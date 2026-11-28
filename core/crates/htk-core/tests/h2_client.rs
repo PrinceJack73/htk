@@ -109,6 +109,22 @@ async fn run(kind: OriginKind, expected_protocol: &str) {
         ]
     );
 
+    // Request trailers go upstream over h2 (skipped for the h1 origin, which
+    // is covered by the h2_upstream request-trailer test and proxy units).
+    if kind == OriginKind::H2 {
+        let (status, _, body, _) = request_with_trailers(
+            &sender,
+            "POST",
+            &format!("{base}/request-trailers"),
+            &[],
+            b"{}",
+            &[("x-req-trailer", "abc")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body, b"abc");
+    }
+
     // The whole exchange is captured, including the upstream protocol.
     let store = Store::open(&dir.join("store")).expect("store");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -270,17 +286,39 @@ async fn request(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> (u16, Vec<(String, String)>, Vec<u8>, Vec<(String, String)>) {
+    request_with_trailers(sender, method, url, headers, body, &[]).await
+}
+
+async fn request_with_trailers(
+    sender: &h2::client::SendRequest<Bytes>,
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    trailers: &[(&str, &str)],
+) -> (u16, Vec<(String, String)>, Vec<u8>, Vec<(String, String)>) {
     let mut builder = http::Request::builder().method(method).uri(url);
     for (name, value) in headers {
         builder = builder.header(*name, *value);
     }
     let request = builder.body(()).expect("request");
     let mut ready = sender.clone().ready().await.expect("h2 ready");
-    let (response, mut stream) = ready.send_request(request, body.is_empty()).expect("send");
+    let end = body.is_empty() && trailers.is_empty();
+    let (response, mut stream) = ready.send_request(request, end).expect("send");
     if !body.is_empty() {
         stream
-            .send_data(Bytes::copy_from_slice(body), true)
+            .send_data(Bytes::copy_from_slice(body), trailers.is_empty())
             .expect("send body");
+    }
+    if !trailers.is_empty() {
+        let mut map = http::HeaderMap::new();
+        for (name, value) in trailers {
+            map.append(
+                http::HeaderName::from_bytes(name.as_bytes()).expect("trailer name"),
+                http::HeaderValue::from_str(value).expect("trailer value"),
+            );
+        }
+        stream.send_trailers(map).expect("send trailers");
     }
 
     let response = response.await.expect("response");
@@ -412,6 +450,25 @@ async fn start_origin(kind: OriginKind, ca: Arc<Ca>) -> SocketAddr {
                                     let chunk = chunk.expect("origin body");
                                     body.extend_from_slice(&chunk);
                                     let _ = recv.flow_control().release_capacity(chunk.len());
+                                }
+                                let request_trailers =
+                                    recv.trailers().await.ok().flatten().unwrap_or_default();
+                                if path == "/request-trailers" {
+                                    let value = request_trailers
+                                        .get("x-req-trailer")
+                                        .map(|value| value.as_bytes().to_vec())
+                                        .unwrap_or_default();
+                                    let response = http::Response::builder()
+                                        .status(200)
+                                        .header("content-length", value.len())
+                                        .header("x-origin", "h2")
+                                        .body(())
+                                        .expect("response");
+                                    let mut send = respond
+                                        .send_response(response, false)
+                                        .expect("response head");
+                                    let _ = send.send_data(Bytes::from(value), true);
+                                    return;
                                 }
                                 if path == "/trailers" {
                                     let response = http::Response::builder()

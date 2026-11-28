@@ -141,6 +141,22 @@ async fn handle_stream(
             .release_capacity(chunk.len())
             .context("release h2 request capacity")?;
     }
+    let request_trailers: Vec<(String, String)> = incoming
+        .trailers()
+        .await
+        .context("read h2 request trailers")?
+        .map(|headers| {
+            headers
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        name.as_str().to_string(),
+                        String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     let request_body =
         if body.is_empty() || config.max_body_bytes == 0 || body.len() > config.max_body_bytes {
@@ -164,11 +180,21 @@ async fn handle_stream(
         headers,
         request_body,
         request_body_len: body.len(),
+        request_trailers,
     };
 
     let fetched = match tokio::time::timeout(
         config.timeout,
-        fetch(&host, port, &path, &method, &meta.headers, &body, config),
+        fetch(
+            &host,
+            port,
+            &path,
+            &method,
+            &meta.headers,
+            &body,
+            &meta.request_trailers,
+            config,
+        ),
     )
     .await
     {
@@ -306,8 +332,14 @@ async fn handle_websocket(
     };
     let mut upstream = upstream;
     let handshake = websocket_handshake(&path, &host, port, &headers);
-    if let Err(error) =
-        write_request(&mut upstream, handshake.as_bytes(), &[], config.timeout).await
+    if let Err(error) = write_request(
+        &mut upstream,
+        handshake.as_bytes(),
+        &[],
+        &[],
+        config.timeout,
+    )
+    .await
     {
         reject(&mut respond, 502);
         return Err(error);
@@ -336,6 +368,7 @@ async fn handle_websocket(
         headers,
         request_body: None,
         request_body_len: 0,
+        request_trailers: Vec::new(),
     };
 
     if status != 101 {
@@ -805,6 +838,7 @@ impl H1Body {
 }
 
 /// Fetch a response for an h2 client stream from the origin, preferring h2.
+#[allow(clippy::too_many_arguments)]
 async fn fetch(
     host: &str,
     port: u16,
@@ -812,6 +846,7 @@ async fn fetch(
     method: &str,
     headers: &[(String, String)],
     body: &[u8],
+    trailers: &[(String, String)],
     config: &ProxyConfig,
 ) -> Result<Fetched> {
     let key = UpstreamKey {
@@ -830,6 +865,7 @@ async fn fetch(
                 path,
                 headers,
                 body,
+                trailers,
                 timeout: config.timeout,
             },
         )
@@ -870,6 +906,7 @@ async fn fetch(
                         path,
                         headers,
                         body,
+                        trailers,
                         timeout: config.timeout,
                     },
                 )
@@ -900,9 +937,16 @@ async fn fetch(
                     true,
                     (!body.is_empty()).then_some(body.len()),
                     false,
+                    !trailers.is_empty(),
                 );
-                if let Err(error) =
-                    write_request(&mut upstream, request.as_bytes(), body, config.timeout).await
+                if let Err(error) = write_request(
+                    &mut upstream,
+                    request.as_bytes(),
+                    body,
+                    trailers,
+                    config.timeout,
+                )
+                .await
                 {
                     if from_pool && attempt == 0 {
                         attempt += 1;

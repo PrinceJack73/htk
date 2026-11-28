@@ -236,7 +236,7 @@ where
         .and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(0);
 
-    let body = if chunked {
+    let (body, request_trailers) = if chunked {
         read_chunked_body(client, VecDeque::from(leftover)).await?
     } else {
         let mut body = leftover;
@@ -249,7 +249,7 @@ where
                 .context("read request body")?;
             body.extend_from_slice(&rest);
         }
-        body
+        (body, Vec::new())
     };
     let had_body = chunked || content_length > 0;
     let request_body =
@@ -272,6 +272,7 @@ where
         tls,
         if had_body { Some(body.len()) } else { None },
         is_upgrade,
+        !request_trailers.is_empty(),
     );
 
     let key = UpstreamKey {
@@ -291,6 +292,7 @@ where
         headers,
         request_body,
         request_body_len: body.len(),
+        request_trailers,
     };
 
     let origin_tls = config.origin_tls()?;
@@ -308,6 +310,7 @@ where
                     path: &path,
                     headers: &meta.headers,
                     body: &body,
+                    trailers: &meta.request_trailers,
                     timeout: config.timeout,
                 },
             )
@@ -364,6 +367,7 @@ where
                         path: &path,
                         headers: &meta.headers,
                         body: &body,
+                        trailers: &meta.request_trailers,
                         timeout: config.timeout,
                     },
                 )
@@ -394,6 +398,7 @@ where
             &mut upstream,
             upstream_request.as_bytes(),
             &body,
+            &meta.request_trailers,
             config.timeout,
         )
         .await
@@ -869,6 +874,7 @@ async fn write_request<U>(
     upstream: &mut U,
     request: &[u8],
     body: &[u8],
+    trailers: &[(String, String)],
     timeout: Duration,
 ) -> Result<()>
 where
@@ -876,8 +882,26 @@ where
 {
     tokio::time::timeout(timeout, async {
         upstream.write_all(request).await?;
-        if !body.is_empty() {
-            upstream.write_all(body).await?;
+        if trailers.is_empty() {
+            if !body.is_empty() {
+                upstream.write_all(body).await?;
+            }
+        } else {
+            // The request head announced chunked encoding.
+            if !body.is_empty() {
+                upstream
+                    .write_all(format!("{:x}\r\n", body.len()).as_bytes())
+                    .await?;
+                upstream.write_all(body).await?;
+                upstream.write_all(b"\r\n").await?;
+            }
+            upstream.write_all(b"0\r\n").await?;
+            for (name, value) in trailers {
+                upstream
+                    .write_all(format!("{name}: {value}\r\n").as_bytes())
+                    .await?;
+            }
+            upstream.write_all(b"\r\n").await?;
         }
         upstream.flush().await?;
         Ok::<_, std::io::Error>(())
@@ -1139,6 +1163,7 @@ struct ExchangeMeta {
     headers: Vec<(String, String)>,
     request_body: Option<BlobRef>,
     request_body_len: usize,
+    request_trailers: Vec<(String, String)>,
 }
 
 struct RecordedResponse<'a> {
@@ -1179,7 +1204,8 @@ fn record_exchange(meta: &ExchangeMeta, response: RecordedResponse<'_>, config: 
         protocol: protocol.to_string(),
         request_headers: redact(&meta.headers),
         response_headers: redact(response_headers),
-        trailers: trailers.to_vec(),
+        request_trailers: redact(&meta.request_trailers),
+        trailers: redact(trailers),
         request_body_bytes: meta.request_body_len,
         response_body_bytes,
         client: meta.peer.to_string(),
@@ -1214,6 +1240,7 @@ fn build_upstream_request(
     tls: bool,
     body_length: Option<usize>,
     upgrade: bool,
+    chunked_trailers: bool,
 ) -> String {
     let mut out = format!("{method} {path} HTTP/1.1\r\n");
     let mut has_host = false;
@@ -1247,7 +1274,9 @@ fn build_upstream_request(
             out.push_str(&format!("Host: {host}:{port}\r\n"));
         }
     }
-    if let Some(length) = body_length {
+    if chunked_trailers {
+        out.push_str("Transfer-Encoding: chunked\r\n");
+    } else if let Some(length) = body_length {
         out.push_str(&format!("Content-Length: {length}\r\n"));
     }
     out.push_str(if upgrade {
@@ -1290,11 +1319,15 @@ fn redact(headers: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
-async fn read_chunked_body<S>(client: &mut S, mut buffered: VecDeque<u8>) -> Result<Vec<u8>>
+async fn read_chunked_body<S>(
+    client: &mut S,
+    mut buffered: VecDeque<u8>,
+) -> Result<(Vec<u8>, Vec<(String, String)>)>
 where
     S: AsyncRead + Unpin,
 {
     let mut body = Vec::new();
+    let mut trailers = Vec::new();
     loop {
         let line = read_crlf_line(client, &mut buffered).await?;
         let size_text = line.trim().split(';').next().unwrap_or("").trim();
@@ -1302,11 +1335,14 @@ where
             .with_context(|| format!("invalid chunk size {size_text:?}"))?;
 
         if size == 0 {
-            // Consume trailers up to the final blank line.
+            // Request trailers (rare): keep them so they can go upstream.
             loop {
                 let trailer = read_crlf_line(client, &mut buffered).await?;
                 if trailer.trim().is_empty() {
                     break;
+                }
+                if let Some((name, value)) = trailer.split_once(':') {
+                    trailers.push((name.trim().to_string(), value.trim().to_string()));
                 }
             }
             break;
@@ -1333,7 +1369,7 @@ where
             bail!("malformed chunk terminator");
         }
     }
-    Ok(body)
+    Ok((body, trailers))
 }
 
 async fn read_crlf_line<S>(client: &mut S, buffered: &mut VecDeque<u8>) -> Result<String>
@@ -1547,27 +1583,48 @@ mod tests {
     #[tokio::test]
     async fn decodes_chunked_body_with_extension() {
         let mut input: &[u8] = b"4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
-        let body = read_chunked_body(&mut input, VecDeque::new())
+        let (body, trailers) = read_chunked_body(&mut input, VecDeque::new())
             .await
             .unwrap();
         assert_eq!(body, b"Wikipedia");
+        assert!(trailers.is_empty());
     }
 
     #[tokio::test]
     async fn decodes_chunked_body_with_trailers() {
         let mut input: &[u8] = b"5\r\nhello\r\n0\r\nX-Checksum: abc\r\n\r\n";
-        let body = read_chunked_body(&mut input, VecDeque::new())
+        let (body, trailers) = read_chunked_body(&mut input, VecDeque::new())
             .await
             .unwrap();
         assert_eq!(body, b"hello");
+        assert_eq!(trailers, [("X-Checksum".to_string(), "abc".to_string())]);
     }
 
     #[tokio::test]
     async fn decodes_chunked_body_split_across_reads() {
         let mut input: &[u8] = b"l\r\n2\r\nlo\r\n0\r\n\r\n";
         let buffered = VecDeque::from(b"3\r\nhe".to_vec());
-        let body = read_chunked_body(&mut input, buffered).await.unwrap();
+        let (body, _) = read_chunked_body(&mut input, buffered).await.unwrap();
         assert_eq!(body, b"hello");
+    }
+
+    #[tokio::test]
+    async fn writes_chunked_request_with_trailers() {
+        let mut output = Vec::new();
+        write_request(
+            &mut output,
+            b"POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"hi",
+            &[("grpc-timeout".to_string(), "1S".to_string())],
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("write");
+        assert_eq!(
+            output,
+            b"POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+              2\r\nhi\r\n0\r\ngrpc-timeout: 1S\r\n\r\n"
+        );
     }
 
     #[test]

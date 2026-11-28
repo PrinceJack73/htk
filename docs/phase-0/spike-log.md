@@ -89,6 +89,18 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1aa — Request trailers and trailer-aware search: **PASS**
+
+- Request trailers are no longer discarded: h1 chunked bodies parse them, h2 request streams read
+  `RecvStream::trailers`, and both are captured on `Exchange.request_trailers` (migrated SQLite column,
+  `StoredExchange`/`ExchangeCompleted`, UI table) and forwarded upstream. h1 upstreams switch to a chunked
+  body with a trailer block; h2 upstreams send `send_trailers`.
+- The FTS index is version 2 and now includes request/response trailers alongside headers. Existing stores
+  detect the old version, drop and rebuild the index once, and keep searching. `htk tail --text` now matches
+  headers and trailers too.
+- Verified: h2 client → h2 origin request trailers echoed back (`x-req-trailer: abc`) and stored; h1
+  chunked body/trailer unit tests; a v1 store migrated to v2 and existing searches still return results.
+
 ## S1z — Trailers, and no server push: **PASS**
 
 - Response trailers are now first-class: `Exchange.trailers` (serde-defaulted), a migrated SQLite `trailers`

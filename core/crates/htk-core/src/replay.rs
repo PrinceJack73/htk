@@ -387,6 +387,7 @@ mod tests {
             status: 200,
             protocol: "http/1.1".to_string(),
             trailers: Vec::new(),
+            request_trailers: Vec::new(),
             request_headers: vec![
                 ("Host".to_string(), "stale.example".to_string()),
                 ("Connection".to_string(), "keep-alive".to_string()),

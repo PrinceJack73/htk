@@ -308,6 +308,7 @@ fn to_stored_exchange(exchange: &Exchange) -> StoredExchange {
         tls: exchange.tls,
         http_version: exchange.protocol.clone(),
         trailers: to_proto_headers(&exchange.trailers),
+        request_trailers: to_proto_headers(&exchange.request_trailers),
         request_headers: to_proto_headers(&exchange.request_headers),
         response_headers: to_proto_headers(&exchange.response_headers),
         request_body: exchange.request_body.as_ref().map(to_proto_blob),
@@ -339,6 +340,7 @@ fn completed_event(exchange: &Exchange, session: &str, sequence: &AtomicU64) -> 
             request_body: exchange.request_body.as_ref().map(to_proto_blob),
             response_body: exchange.response_body.as_ref().map(to_proto_blob),
             trailers: to_proto_headers(&exchange.trailers),
+            request_trailers: to_proto_headers(&exchange.request_trailers),
         })),
     }
 }
@@ -749,6 +751,7 @@ impl CaptureService for Daemon {
             request_body: request_stored.as_ref().map(to_proto_blob),
             response_body: response_stored.as_ref().map(to_proto_blob),
             trailers: to_proto_headers(&trailers),
+            request_trailers: Vec::new(),
         };
 
         // Replays are first-class traffic: record them so they appear as rows
@@ -767,6 +770,7 @@ impl CaptureService for Daemon {
             request_headers: outcome.request_headers.clone(),
             response_headers: outcome.response.headers.clone(),
             trailers: Vec::new(),
+            request_trailers: Vec::new(),
             request_body_bytes: outcome.request_body.len(),
             response_body_bytes: outcome.response.body.len(),
             client: "replay".to_string(),
@@ -867,11 +871,23 @@ fn matches_filter(filter: &Filter, exchange: &Exchange) -> bool {
     }
     if !filter.text.is_empty() {
         let needle = filter.text.to_ascii_lowercase();
-        let haystack = format!(
+        let mut haystack = format!(
             "{} {} {} {}",
             exchange.url, exchange.method, exchange.status, exchange.client
-        )
-        .to_ascii_lowercase();
+        );
+        for (name, value) in exchange
+            .request_headers
+            .iter()
+            .chain(exchange.response_headers.iter())
+            .chain(exchange.request_trailers.iter())
+            .chain(exchange.trailers.iter())
+        {
+            haystack.push(' ');
+            haystack.push_str(name);
+            haystack.push_str(": ");
+            haystack.push_str(value);
+        }
+        let haystack = haystack.to_ascii_lowercase();
         if !haystack.contains(&needle) {
             return false;
         }
@@ -1233,6 +1249,7 @@ mod tests {
             request_headers: Vec::new(),
             response_headers: Vec::new(),
             trailers: Vec::new(),
+            request_trailers: Vec::new(),
             request_body_bytes: 0,
             response_body_bytes: 0,
             client: "127.0.0.1:5000".to_string(),

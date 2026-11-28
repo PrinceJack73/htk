@@ -194,6 +194,7 @@ CaptureEvent _completed(
   int bytes,
   String blobId, {
   List<Header> trailers = const [],
+  List<Header> requestTrailers = const [],
 }) => CaptureEvent(
   sessionId: 'sess_test',
   sequence: Int64(3),
@@ -203,6 +204,7 @@ CaptureEvent _completed(
     responseBodyBytes: Int64(bytes),
     timing: Timing(ttfbMs: 42),
     responseBody: BlobRef(blobId: blobId, size: Int64(bytes)),
+    requestTrailers: requestTrailers,
     trailers: trailers,
   ),
 );
@@ -444,6 +446,7 @@ void main() {
         200,
         2,
         'blob_rpc',
+        requestTrailers: [Header(name: 'x-checksum', value: 'abc')],
         trailers: [
           Header(name: 'grpc-status', value: '0'),
           Header(name: 'grpc-message', value: 'OK'),
@@ -461,6 +464,8 @@ void main() {
 
     await tester.tap(find.text('Headers'));
     await tester.pump();
+    expect(find.text('REQUEST TRAILERS'), findsOneWidget);
+    expect(find.text('x-checksum'), findsOneWidget);
     expect(find.text('RESPONSE TRAILERS'), findsOneWidget);
     expect(find.text('grpc-status'), findsOneWidget);
     expect(find.text('grpc-message'), findsOneWidget);

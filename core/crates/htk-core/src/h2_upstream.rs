@@ -41,6 +41,8 @@ pub struct H2Request<'a> {
     pub path: &'a str,
     pub headers: &'a [(String, String)],
     pub body: &'a [u8],
+    /// Request trailers, sent after the body when non-empty.
+    pub trailers: &'a [(String, String)],
     pub timeout: Duration,
 }
 
@@ -67,6 +69,7 @@ pub async fn send_request(
         path,
         headers,
         body,
+        trailers,
         timeout,
     } = request;
     let authority = if port == 443 {
@@ -116,7 +119,8 @@ pub async fn send_request(
         Err(_) => return Err(anyhow!("h2 connection not ready before timeout")),
     };
 
-    let (response, stream) = match sender.send_request(request, body.is_empty()) {
+    let end_of_stream = body.is_empty() && trailers.is_empty();
+    let (response, stream) = match sender.send_request(request, end_of_stream) {
         Ok(pair) => pair,
         Err(error) => {
             tracing::debug!(%error, "h2 request could not be sent");
@@ -124,8 +128,18 @@ pub async fn send_request(
         }
     };
 
+    let mut stream = stream;
     if !body.is_empty() {
-        send_body(stream, Bytes::copy_from_slice(body)).await?;
+        // Trailers close the stream, so the body must not set END_STREAM.
+        send_body(
+            &mut stream,
+            Bytes::copy_from_slice(body),
+            trailers.is_empty(),
+        )
+        .await?;
+    }
+    if !trailers.is_empty() {
+        send_trailers(&mut stream, trailers)?;
     }
 
     let response = tokio::time::timeout(timeout, response)
@@ -151,7 +165,7 @@ pub async fn send_request(
 
 /// A request body is read completely before going upstream, but h2 still
 /// applies flow control: wait for capacity and send in frame-sized pieces.
-async fn send_body(mut stream: h2::SendStream<Bytes>, body: Bytes) -> Result<()> {
+async fn send_body(stream: &mut h2::SendStream<Bytes>, body: Bytes, end: bool) -> Result<()> {
     let total = body.len();
     let mut offset = 0;
 
@@ -169,13 +183,29 @@ async fn send_body(mut stream: h2::SendStream<Bytes>, body: Bytes) -> Result<()>
         }
 
         let take = available.min(total - offset);
-        let end = offset + take == total;
+        let last = offset + take == total;
         stream
-            .send_data(body.slice(offset..offset + take), end)
+            .send_data(body.slice(offset..offset + take), end && last)
             .context("send h2 request body")?;
         offset += take;
     }
     Ok(())
+}
+
+fn send_trailers(stream: &mut h2::SendStream<Bytes>, trailers: &[(String, String)]) -> Result<()> {
+    let mut headers = http::HeaderMap::new();
+    for (name, value) in trailers {
+        let (Ok(name), Ok(value)) = (
+            http::HeaderName::from_bytes(name.as_bytes()),
+            http::HeaderValue::from_str(value),
+        ) else {
+            continue;
+        };
+        headers.append(name, value);
+    }
+    stream
+        .send_trailers(headers)
+        .context("send h2 request trailers")
 }
 
 /// Relay the response DATA frames to the HTTP/1.1 client, optionally wrapped in
@@ -347,6 +377,7 @@ mod tests {
                     ("content-length".to_string(), "999".to_string()),
                 ],
                 body: b"payload",
+                trailers: &[],
                 timeout: Duration::from_secs(5),
             },
         )
@@ -410,6 +441,7 @@ mod tests {
                 path: "/upload",
                 headers: &[],
                 body: &body,
+                trailers: &[],
                 timeout: Duration::from_secs(5),
             },
         )
@@ -437,6 +469,70 @@ mod tests {
                 .map(|(_, value)| value.as_str()),
             Some("262144")
         );
+    }
+
+    #[tokio::test]
+    async fn sends_request_trailers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let mut connection = server::handshake(socket).await.expect("handshake");
+            while let Some(result) = connection.accept().await {
+                let (request, mut respond) = result.expect("stream");
+                tokio::spawn(async move {
+                    let mut body = request.into_body();
+                    while body.data().await.is_some() {}
+                    let trailers = body.trailers().await.expect("trailers").unwrap_or_default();
+                    let value = trailers
+                        .get("x-checksum")
+                        .map(|value| value.as_bytes().to_vec())
+                        .unwrap_or_default();
+                    let response = http::Response::builder()
+                        .status(200)
+                        .body(())
+                        .expect("response");
+                    let mut send = respond
+                        .send_response(response, false)
+                        .expect("response head");
+                    send.send_data(Bytes::from(value), true).expect("body");
+                });
+            }
+        });
+
+        let socket = TcpStream::connect(addr).await.expect("connect");
+        let (sender, connection) = h2::client::handshake(socket).await.expect("handshake");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        let pending = send_request(
+            &sender,
+            H2Request {
+                method: "POST",
+                host: "origin.test",
+                port: 443,
+                path: "/rpc",
+                headers: &[],
+                body: b"{}",
+                trailers: &[("x-checksum".to_string(), "abc".to_string())],
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .await
+        .expect("send")
+        .expect("sent");
+
+        let (_, captured, _) = relay_body(
+            &mut Vec::new(),
+            pending.body,
+            false,
+            1024,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("relay");
+        assert_eq!(captured, b"abc");
     }
 
     #[tokio::test]
@@ -482,6 +578,7 @@ mod tests {
                 path: "/rpc",
                 headers: &[],
                 body: b"",
+                trailers: &[],
                 timeout: Duration::from_secs(5),
             },
         )
@@ -528,6 +625,7 @@ mod tests {
                 path: "/stream",
                 headers: &[],
                 body: &[],
+                trailers: &[],
                 timeout: Duration::from_secs(5),
             },
         )

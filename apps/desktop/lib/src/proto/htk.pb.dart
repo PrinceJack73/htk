@@ -915,6 +915,7 @@ class ExchangeCompleted extends $pb.GeneratedMessage {
     BlobRef? requestBody,
     BlobRef? responseBody,
     $core.Iterable<Header>? trailers,
+    $core.Iterable<Header>? requestTrailers,
   }) {
     final result = ExchangeCompleted._();
     if (exchangeId != null) result.exchangeId = exchangeId;
@@ -925,6 +926,7 @@ class ExchangeCompleted extends $pb.GeneratedMessage {
     if (requestBody != null) result.requestBody = requestBody;
     if (responseBody != null) result.responseBody = responseBody;
     if (trailers != null) result.trailers.addAll(trailers);
+    if (requestTrailers != null) result.requestTrailers.addAll(requestTrailers);
     return result;
   }
 
@@ -954,6 +956,8 @@ class ExchangeCompleted extends $pb.GeneratedMessage {
     ..aOM<BlobRef>(7, _omitFieldNames ? '' : 'responseBody',
         subBuilder: BlobRef.$_createMessage)
     ..pPM<Header>(8, _omitFieldNames ? '' : 'trailers',
+        subBuilder: Header.$_createMessage)
+    ..pPM<Header>(9, _omitFieldNames ? '' : 'requestTrailers',
         subBuilder: Header.$_createMessage)
     ..hasRequiredFields = false;
 
@@ -1053,6 +1057,10 @@ class ExchangeCompleted extends $pb.GeneratedMessage {
   /// HTTP trailers received after the body (for example gRPC status).
   @$pb.TagNumber(8)
   $pb.PbList<Header> get trailers => $_getList(7);
+
+  /// Trailers the client sent after its request body (rare).
+  @$pb.TagNumber(9)
+  $pb.PbList<Header> get requestTrailers => $_getList(8);
 }
 
 class Timing extends $pb.GeneratedMessage {
@@ -2351,6 +2359,7 @@ class StoredExchange extends $pb.GeneratedMessage {
     BlobRef? responseBody,
     $core.String? httpVersion,
     $core.Iterable<Header>? trailers,
+    $core.Iterable<Header>? requestTrailers,
   }) {
     final result = StoredExchange._();
     if (id != null) result.id = id;
@@ -2368,6 +2377,7 @@ class StoredExchange extends $pb.GeneratedMessage {
     if (responseBody != null) result.responseBody = responseBody;
     if (httpVersion != null) result.httpVersion = httpVersion;
     if (trailers != null) result.trailers.addAll(trailers);
+    if (requestTrailers != null) result.requestTrailers.addAll(requestTrailers);
     return result;
   }
 
@@ -2409,6 +2419,8 @@ class StoredExchange extends $pb.GeneratedMessage {
         subBuilder: BlobRef.$_createMessage)
     ..aOS(14, _omitFieldNames ? '' : 'httpVersion')
     ..pPM<Header>(15, _omitFieldNames ? '' : 'trailers',
+        subBuilder: Header.$_createMessage)
+    ..pPM<Header>(16, _omitFieldNames ? '' : 'requestTrailers',
         subBuilder: Header.$_createMessage)
     ..hasRequiredFields = false;
 
@@ -2555,6 +2567,9 @@ class StoredExchange extends $pb.GeneratedMessage {
 
   @$pb.TagNumber(15)
   $pb.PbList<Header> get trailers => $_getList(14);
+
+  @$pb.TagNumber(16)
+  $pb.PbList<Header> get requestTrailers => $_getList(15);
 }
 
 class StreamEventsRequest extends $pb.GeneratedMessage {

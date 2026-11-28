@@ -97,6 +97,7 @@ impl Store {
                 client TEXT NOT NULL,
                 request_headers TEXT NOT NULL,
                 response_headers TEXT NOT NULL,
+                request_trailers TEXT NOT NULL DEFAULT '[]',
                 trailers TEXT NOT NULL DEFAULT '[]',
                 request_blob TEXT,
                 response_blob TEXT
@@ -179,6 +180,20 @@ impl Store {
             )?;
         }
 
+        let has_request_trailers = {
+            let mut statement = db.prepare("PRAGMA table_info(exchanges)")?;
+            let names: Vec<String> = statement
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            names.iter().any(|name| name == "request_trailers")
+        };
+        if !has_request_trailers {
+            db.execute_batch(
+                "ALTER TABLE exchanges ADD COLUMN request_trailers TEXT NOT NULL DEFAULT '[]'",
+            )?;
+        }
+
         // REPLACE on an existing exchange must fire the search index's delete
         // trigger, which needs recursive triggers.
         db.pragma_update(None, "recursive_triggers", "ON")?;
@@ -188,73 +203,15 @@ impl Store {
 
         // Search index over the metadata users actually search. FTS5 is
         // best-effort: a SQLite build without it degrades to LIKE scans
-        // instead of failing to open the store.
-        let fts = match db.execute_batch(
-            r#"
-            CREATE VIRTUAL TABLE IF NOT EXISTS exchange_search USING fts5(
-                method, url, host, status, request_headers, response_headers,
-                content='exchanges', content_rowid='rowid'
-            );
-            CREATE TRIGGER IF NOT EXISTS exchanges_search_insert
-            AFTER INSERT ON exchanges BEGIN
-                INSERT INTO exchange_search(
-                    rowid, method, url, host, status, request_headers, response_headers
-                ) VALUES (
-                    new.rowid, new.method, new.url, new.host, new.status,
-                    new.request_headers, new.response_headers
-                );
-            END;
-            CREATE TRIGGER IF NOT EXISTS exchanges_search_delete
-            AFTER DELETE ON exchanges BEGIN
-                INSERT INTO exchange_search(
-                    exchange_search, rowid, method, url, host, status,
-                    request_headers, response_headers
-                ) VALUES (
-                    'delete', old.rowid, old.method, old.url, old.host, old.status,
-                    old.request_headers, old.response_headers
-                );
-            END;
-            CREATE TRIGGER IF NOT EXISTS exchanges_search_update
-            AFTER UPDATE ON exchanges BEGIN
-                INSERT INTO exchange_search(
-                    exchange_search, rowid, method, url, host, status,
-                    request_headers, response_headers
-                ) VALUES (
-                    'delete', old.rowid, old.method, old.url, old.host, old.status,
-                    old.request_headers, old.response_headers
-                );
-                INSERT INTO exchange_search(
-                    rowid, method, url, host, status, request_headers, response_headers
-                ) VALUES (
-                    new.rowid, new.method, new.url, new.host, new.status,
-                    new.request_headers, new.response_headers
-                );
-            END;
-            "#,
-        ) {
+        // instead of failing to open the store. The index version changes
+        // when the indexed columns do; older indexes are rebuilt.
+        let fts = match setup_search_index(&db) {
             Ok(()) => true,
             Err(error) => {
                 tracing::warn!(%error, "FTS5 unavailable; search falls back to LIKE");
                 false
             }
         };
-
-        if fts {
-            let built: Option<String> = db
-                .query_row(
-                    "SELECT value FROM meta WHERE key = 'fts_version'",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if built.as_deref() != Some("1") {
-                // Backfill stores created before the index existed.
-                db.execute_batch(
-                    "INSERT INTO exchange_search(exchange_search) VALUES('rebuild');
-                     INSERT OR REPLACE INTO meta(key, value) VALUES ('fts_version', '1');",
-                )?;
-            }
-        }
 
         Ok(Self {
             db: Mutex::new(db),
@@ -395,15 +352,16 @@ impl Store {
                 "INSERT OR REPLACE INTO exchanges (
                     id, started_at, duration_ms, tls, method, url, host, status, protocol,
                     request_body_bytes, response_body_bytes, client,
-                    request_headers, response_headers, trailers,
+                    request_headers, response_headers, request_trailers, trailers,
                     request_blob, response_blob, session_id
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
             )?;
 
             for exchange in exchanges {
                 let host = host_of(&exchange.url);
                 let request_headers = serde_json::to_string(&exchange.request_headers)?;
                 let response_headers = serde_json::to_string(&exchange.response_headers)?;
+                let request_trailers = serde_json::to_string(&exchange.request_trailers)?;
                 let trailers = serde_json::to_string(&exchange.trailers)?;
                 insert.execute(params![
                     exchange.id,
@@ -420,6 +378,7 @@ impl Store {
                     exchange.client,
                     request_headers,
                     response_headers,
+                    request_trailers,
                     trailers,
                     exchange.request_body.as_ref().map(|blob| blob.id.clone()),
                     exchange.response_body.as_ref().map(|blob| blob.id.clone()),
@@ -585,7 +544,8 @@ impl Store {
             "SELECT {EXCHANGE_COLUMNS_ALIASED} FROM exchanges e
              WHERE (e.method LIKE ?1 OR e.url LIKE ?1 OR e.host LIKE ?1
                     OR CAST(e.status AS TEXT) LIKE ?1
-                    OR e.request_headers LIKE ?1 OR e.response_headers LIKE ?1)
+                    OR e.request_headers LIKE ?1 OR e.response_headers LIKE ?1
+                    OR e.request_trailers LIKE ?1 OR e.trailers LIKE ?1)
                AND (?2 = '' OR e.session_id = ?2)
              ORDER BY e.started_at DESC LIMIT ?3"
         ))?;
@@ -715,16 +675,96 @@ impl Store {
     }
 }
 
+/// (Re)build the FTS5 index. `fts_version` tracks the indexed column set: a
+/// store written by an older version drops and rebuilds once on open.
+fn setup_search_index(db: &Connection) -> Result<()> {
+    let version: Option<String> = db
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'fts_version'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let upgrade = version.as_deref() != Some("2");
+    if upgrade {
+        db.execute_batch(
+            "DROP TRIGGER IF EXISTS exchanges_search_insert;
+             DROP TRIGGER IF EXISTS exchanges_search_delete;
+             DROP TRIGGER IF EXISTS exchanges_search_update;
+             DROP TABLE IF EXISTS exchange_search;",
+        )?;
+    }
+
+    db.execute_batch(
+        r#"
+        CREATE VIRTUAL TABLE IF NOT EXISTS exchange_search USING fts5(
+            method, url, host, status,
+            request_headers, response_headers, request_trailers, trailers,
+            content='exchanges', content_rowid='rowid'
+        );
+        CREATE TRIGGER IF NOT EXISTS exchanges_search_insert
+        AFTER INSERT ON exchanges BEGIN
+            INSERT INTO exchange_search(
+                rowid, method, url, host, status,
+                request_headers, response_headers, request_trailers, trailers
+            ) VALUES (
+                new.rowid, new.method, new.url, new.host, new.status,
+                new.request_headers, new.response_headers,
+                new.request_trailers, new.trailers
+            );
+        END;
+        CREATE TRIGGER IF NOT EXISTS exchanges_search_delete
+        AFTER DELETE ON exchanges BEGIN
+            INSERT INTO exchange_search(
+                exchange_search, rowid, method, url, host, status,
+                request_headers, response_headers, request_trailers, trailers
+            ) VALUES (
+                'delete', old.rowid, old.method, old.url, old.host, old.status,
+                old.request_headers, old.response_headers,
+                old.request_trailers, old.trailers
+            );
+        END;
+        CREATE TRIGGER IF NOT EXISTS exchanges_search_update
+        AFTER UPDATE ON exchanges BEGIN
+            INSERT INTO exchange_search(
+                exchange_search, rowid, method, url, host, status,
+                request_headers, response_headers, request_trailers, trailers
+            ) VALUES (
+                'delete', old.rowid, old.method, old.url, old.host, old.status,
+                old.request_headers, old.response_headers,
+                old.request_trailers, old.trailers
+            );
+            INSERT INTO exchange_search(
+                rowid, method, url, host, status,
+                request_headers, response_headers, request_trailers, trailers
+            ) VALUES (
+                new.rowid, new.method, new.url, new.host, new.status,
+                new.request_headers, new.response_headers,
+                new.request_trailers, new.trailers
+            );
+        END;
+        "#,
+    )?;
+
+    if upgrade {
+        db.execute_batch(
+            "INSERT INTO exchange_search(exchange_search) VALUES('rebuild');
+             INSERT OR REPLACE INTO meta(key, value) VALUES ('fts_version', '2');",
+        )?;
+    }
+    Ok(())
+}
+
 const EXCHANGE_COLUMNS: &str = "id, started_at, duration_ms, tls, method, url, status,
         request_body_bytes, response_body_bytes, client,
         request_headers, response_headers, request_blob, response_blob, session_id,
-        protocol, trailers";
+        protocol, request_trailers, trailers";
 
 /// Same columns, qualified for joins against the search index.
 const EXCHANGE_COLUMNS_ALIASED: &str = "e.id, e.started_at, e.duration_ms, e.tls, e.method,
         e.url, e.status, e.request_body_bytes, e.response_body_bytes, e.client,
         e.request_headers, e.response_headers, e.request_blob, e.response_blob,
-        e.session_id, e.protocol, e.trailers";
+        e.session_id, e.protocol, e.request_trailers, e.trailers";
 
 /// Turn free text into an FTS5 query: every whitespace token becomes a quoted
 /// prefix phrase, AND-ed together. Punctuation-only tokens are dropped; `None`
@@ -761,7 +801,8 @@ fn row_to_exchange(row: &rusqlite::Row<'_>) -> rusqlite::Result<Exchange> {
         client: row.get(9)?,
         request_headers: serde_json::from_str(&row.get::<_, String>(10)?).unwrap_or_default(),
         response_headers: serde_json::from_str(&row.get::<_, String>(11)?).unwrap_or_default(),
-        trailers: serde_json::from_str(&row.get::<_, String>(16)?).unwrap_or_default(),
+        request_trailers: serde_json::from_str(&row.get::<_, String>(16)?).unwrap_or_default(),
+        trailers: serde_json::from_str(&row.get::<_, String>(17)?).unwrap_or_default(),
         request_body: row.get::<_, Option<String>>(12)?.map(|id| BlobRef {
             id,
             size: 0,
@@ -824,6 +865,7 @@ mod tests {
             request_headers: vec![("Accept".to_string(), "*/*".to_string())],
             response_headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
             trailers: Vec::new(),
+            request_trailers: Vec::new(),
             request_body_bytes: 0,
             response_body_bytes: 11,
             client: "127.0.0.1:1".to_string(),
@@ -839,6 +881,7 @@ mod tests {
         let mut first = exchange("ex_1");
         first.protocol = "h2".to_string();
         first.trailers = vec![("grpc-status".to_string(), "0".to_string())];
+        first.request_trailers = vec![("x-checksum".to_string(), "abc".to_string())];
         store.insert(&first).expect("insert");
         let rows = store.recent(10).expect("recent");
         assert_eq!(rows.len(), 1);
@@ -962,6 +1005,8 @@ mod tests {
         first.url = "https://api.example.com/items?q=1".to_string();
         first.session_id = Some(first_session.id.clone());
         first.request_headers = vec![("X-Trace".to_string(), "abc123".to_string())];
+        first.request_trailers = vec![("X-Checksum".to_string(), "req-trailer".to_string())];
+        first.trailers = vec![("grpc-status".to_string(), "res-trailer".to_string())];
         store.insert(&first).expect("insert first");
 
         let mut second = exchange("ex_b");
