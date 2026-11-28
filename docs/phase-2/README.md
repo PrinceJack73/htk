@@ -16,7 +16,7 @@ the capture UI still needs to be built out.
 | Replay from the inspector | button sends the stored request; replays are recorded into the active session and appear as rows |
 | Editable request headers | the Headers tab edits values, adds/removes rows, resets one header or all; edits are per-row UI state and only travel with the next replay (removals are sent as `remove_headers`; response headers stay read-only) |
 | Body override | Monaco edits are sent with Replay; an unchanged editor sends no body override |
-| WebSocket Frames tab | direction/opcode/size/preview for a 101 exchange, with Refresh (frames flush ~2/s while open) |
+| WebSocket Frames tab | virtualised list for a 101 exchange with sequence / direction / opcode / payload size / preview columns and Refresh (frames flush ~2/s); direction (All, Client→Server, Server→Client) and kind (All, Text, Binary, Control) filters plus a case-insensitive search over the **preview**, a visible/total count, a filter-specific empty state with Clear, and row selection that survives Refresh and clears on exchange change; the payload detail pane is a reserved slot with a placeholder and is added separately |
 | Search | command-bar search over stored captures (method, URL, host, status, headers) backed by SQLite FTS5; results are a snapshot with a Clear bar that reloads the session |
 | Filter bar | a client-side strip under the column header filters the rows currently shown (live or search results) by method (Any/GET/POST/PUT/PATCH/DELETE/Other), status class (2xx–5xx) and case-insensitive host text; shows visible/total, a Clear action, and a filter-specific empty state |
 | Saved views | the filter bar's **Views** panel saves/applies/deletes named method/status/host sets in `~/.htk/views.json` (directories created on demand; missing or malformed files fall back to none); the store path is injectable for tests |
@@ -61,7 +61,9 @@ transport; tracked below, not done.
 ```
 
 That path is: Dart `HttpClient` → proxy → core → SQLite/blob → gRPC stream → model → `GetBlobRange`.
-Unit + widget coverage lives in `test/live_capture_test.dart`.
+Unit + widget coverage lives in `test/live_capture_test.dart`; the Frames tab has dedicated widget tests
+for direction/kind/preview filtering, the no-matches state, selection across Refresh, and selection reset
+on exchange change (suite: 70 passed, 1 skipped).
 
 ## System integration (macOS)
 
@@ -124,14 +126,14 @@ always re-check inside the built `.app`.
 - Breakpoints pause requests only (no response breakpoints); a paused request waits 120 s, then continues
   unchanged. Response body overrides are UTF-8 text and skip bodies larger than 10 MiB.
 - WebSocket rules apply delay/header/redirect actions to the h1 handshake; mocks are ignored for WebSockets.
-- WebSocket frames are captured with bounded payload blobs (1 MiB/frame, 32 MiB/exchange), but the Frames tab
-  still shows metadata + a 256 B preview; there is no frame payload viewer yet. The list shows what has been
-  flushed (~2/s) and is manually refreshed.
+- WebSocket frames are captured with bounded payload blobs (1 MiB/frame, 32 MiB/exchange). The Frames tab
+  lists metadata + previews, filters by direction/kind/preview (full-payload search is not included), and
+  shows what has been flushed (~2/s); payload details are wired through `frame_detail_pane.dart`.
 - Captured duplicate header names are already collapsed by the model (last wins); added names are matched
   case-insensitively by the daemon.
 
-- Session history loads up to 500 exchanges per session; no pagination yet. Historical sessions are read-only
-  (no rename/delete, no live updates).
+- Session history loads up to 500 exchanges per session; no pagination yet. Historical sessions can be
+  renamed, deleted or exported HAR from the picker (the active session cannot be deleted).
 - A daemon restart still needs Retry (or the first-run panel); there is no background reconnect loop.
 - The inspector's Overview is read-only; request-header edits are not persisted to the capture.
 - Search returns up to 500 matches and ignores live events until cleared; retention has no in-app controls

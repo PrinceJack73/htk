@@ -286,6 +286,39 @@ CaptureEvent _completed(
   ),
 );
 
+WebSocketFrame _wsFrame(
+  int sequence, {
+  required bool clientToServer,
+  required int opcode,
+  required List<int> preview,
+  int? payloadSize,
+}) => WebSocketFrame(
+  sequence: Int64(sequence),
+  clientToServer: clientToServer,
+  opcode: opcode,
+  length: Int64(preview.length),
+  preview: Uint8List.fromList(preview),
+  truncated: false,
+  payloadSize: Int64(payloadSize ?? preview.length),
+);
+
+void _addWsExchange(_FakeClient client, String id, String url) {
+  client.controller.add(_started(id, 'GET', url));
+  client.controller.add(
+    CaptureEvent(
+      sessionId: 'sess_test',
+      sequence: Int64(2),
+      headers: ExchangeHeaders(
+        exchangeId: id,
+        statusCode: 101,
+        requestHeaders: [Header(name: 'upgrade', value: 'websocket')],
+        responseHeaders: [Header(name: 'upgrade', value: 'websocket')],
+      ),
+    ),
+  );
+  client.controller.add(_completed(id, 101, 0, ''));
+}
+
 Future<void> _pumpQueue() async {
   await Future<void>.delayed(Duration.zero);
   await Future<void>.delayed(Duration.zero);
@@ -926,6 +959,301 @@ void main() {
     expect(find.text('2 frames'), findsOneWidget);
     expect(find.text('ping'), findsOneWidget);
     expect(find.text('hello'), findsOneWidget);
+    expect(find.text('Select a frame to inspect the payload'), findsOneWidget);
+  });
+
+  testWidgets('WebSocket frames filter by direction, kind and preview', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..wsFramesResult = [
+        _wsFrame(
+          0,
+          clientToServer: true,
+          opcode: 1,
+          preview: utf8.encode('alpha'),
+        ),
+        _wsFrame(
+          1,
+          clientToServer: false,
+          opcode: 1,
+          preview: utf8.encode('hello'),
+        ),
+        _wsFrame(2, clientToServer: true, opcode: 2, preview: [0x01, 0x02]),
+        _wsFrame(
+          3,
+          clientToServer: false,
+          opcode: 9,
+          preview: utf8.encode('hb'),
+        ),
+        _wsFrame(
+          4,
+          clientToServer: true,
+          opcode: 0,
+          preview: utf8.encode('tail'),
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+    _addWsExchange(client, 'ws_1', 'https://api.example.com/socket');
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.textContaining('api.example.com/socket').last);
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.text('Frames'));
+    await tester.pump();
+    await tester.pump();
+
+    Future<void> tapFilter(String key) async {
+      await tester.tap(find.byKey(ValueKey(key)));
+      await tester.pump();
+    }
+
+    expect(find.text('5 frames'), findsOneWidget);
+    expect(find.text('SEQ'), findsOneWidget);
+    expect(find.text('PREVIEW'), findsOneWidget);
+    expect(find.text('alpha'), findsOneWidget);
+    expect(find.text('hello'), findsOneWidget);
+    expect(find.text('01 02'), findsOneWidget);
+    expect(find.text('hb'), findsOneWidget);
+    expect(find.text('tail'), findsOneWidget);
+
+    // direction: server→client leaves the two server frames.
+    await tapFilter('frame-filter-direction-serverToClient');
+    expect(find.text('2 of 5 visible'), findsOneWidget);
+    expect(find.text('hello'), findsOneWidget);
+    expect(find.text('hb'), findsOneWidget);
+    expect(find.text('alpha'), findsNothing);
+    expect(find.text('tail'), findsNothing);
+
+    await tapFilter('frame-filter-direction-all');
+    expect(find.text('alpha'), findsOneWidget);
+    expect(find.byKey(const ValueKey('frame-visible-count')), findsNothing);
+
+    // kind: binary is hex-formatted and excludes text/control.
+    await tapFilter('frame-filter-kind-binary');
+    expect(find.text('1 of 5 visible'), findsOneWidget);
+    expect(find.text('01 02'), findsOneWidget);
+    expect(find.text('alpha'), findsNothing);
+    expect(find.text('hello'), findsNothing);
+
+    // kind: control covers ping and continuation.
+    await tapFilter('frame-filter-kind-control');
+    expect(find.text('2 of 5 visible'), findsOneWidget);
+    expect(find.text('hb'), findsOneWidget);
+    expect(find.text('tail'), findsOneWidget);
+    expect(find.text('hello'), findsNothing);
+
+    await tapFilter('frame-filter-kind-all');
+    expect(find.text('5 frames'), findsOneWidget);
+    expect(find.byKey(const ValueKey('frame-visible-count')), findsNothing);
+
+    // text search is case-insensitive and preview-only.
+    await tester.enterText(find.byKey(const ValueKey('frame-search')), 'HELLO');
+    await tester.pump();
+    expect(find.text('hello'), findsOneWidget);
+    expect(find.text('alpha'), findsNothing);
+    expect(find.text('1 of 5 visible'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('frame-filter-clear')));
+    await tester.pump();
+    expect(find.text('alpha'), findsOneWidget);
+    expect(find.text('hello'), findsOneWidget);
+    expect(find.text('01 02'), findsOneWidget);
+    expect(find.text('hb'), findsOneWidget);
+    expect(find.text('tail'), findsOneWidget);
+  });
+
+  testWidgets('WebSocket frame filters show a no-matches state with Clear', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..wsFramesResult = [
+        _wsFrame(
+          0,
+          clientToServer: true,
+          opcode: 1,
+          preview: utf8.encode('ping'),
+        ),
+        _wsFrame(
+          1,
+          clientToServer: false,
+          opcode: 1,
+          preview: utf8.encode('hello'),
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+    _addWsExchange(client, 'ws_1', 'https://api.example.com/socket');
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.textContaining('api.example.com/socket').last);
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.text('Frames'));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.enterText(find.byKey(const ValueKey('frame-search')), 'zzz');
+    await tester.pump();
+    expect(find.text('No frames match the filters'), findsOneWidget);
+    expect(find.text('0 of 2 visible'), findsOneWidget);
+    expect(find.text('ping'), findsNothing);
+    expect(find.text('hello'), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('frame-empty-clear')));
+    await tester.pump();
+    expect(find.text('No frames match the filters'), findsNothing);
+    expect(find.text('ping'), findsOneWidget);
+    expect(find.text('hello'), findsOneWidget);
+    expect(find.text('zzz'), findsNothing);
+  });
+
+  testWidgets('WebSocket frame selection survives Refresh with filters', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..wsFramesResult = [
+        _wsFrame(
+          0,
+          clientToServer: true,
+          opcode: 1,
+          preview: utf8.encode('ping'),
+        ),
+        _wsFrame(
+          1,
+          clientToServer: false,
+          opcode: 1,
+          preview: utf8.encode('hello'),
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+    _addWsExchange(client, 'ws_1', 'https://api.example.com/socket');
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.textContaining('api.example.com/socket').last);
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.text('Frames'));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('frame-row-1')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('frame-detail-selected')), findsOneWidget);
+    expect(find.text('#1'), findsOneWidget);
+
+    // Filter, then refresh with a larger list: both filter and selection stay.
+    await tester.enterText(find.byKey(const ValueKey('frame-search')), 'hello');
+    await tester.pump();
+    expect(find.text('1 of 2 visible'), findsOneWidget);
+
+    client.wsFramesResult = [
+      ...client.wsFramesResult,
+      _wsFrame(
+        2,
+        clientToServer: false,
+        opcode: 1,
+        preview: utf8.encode('later'),
+      ),
+    ];
+    await tester.tap(find.byKey(const ValueKey('frame-refresh')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('3 frames'), findsOneWidget);
+    expect(find.text('1 of 3 visible'), findsOneWidget);
+    expect(find.text('later'), findsNothing);
+    expect(find.byKey(const ValueKey('frame-detail-selected')), findsOneWidget);
+    expect(find.text('#1'), findsOneWidget);
+
+    // Clearing the filter keeps the selected frame.
+    await tester.tap(find.byKey(const ValueKey('frame-filter-clear')));
+    await tester.pump();
+    expect(find.text('later'), findsOneWidget);
+    expect(find.byKey(const ValueKey('frame-detail-selected')), findsOneWidget);
+  });
+
+  testWidgets('selecting another WebSocket exchange clears frame selection', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..wsFramesResult = [
+        _wsFrame(
+          0,
+          clientToServer: true,
+          opcode: 1,
+          preview: utf8.encode('ping'),
+        ),
+        _wsFrame(
+          1,
+          clientToServer: false,
+          opcode: 1,
+          preview: utf8.encode('hello'),
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+    _addWsExchange(client, 'ws_1', 'https://api.example.com/socket');
+    _addWsExchange(client, 'ws_2', 'https://api.example.com/other');
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.textContaining('api.example.com/socket').last);
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.text('Frames'));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('frame-row-0')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('frame-detail-selected')), findsOneWidget);
+
+    // Selecting a different exchange drops the frame selection (and tab).
+    await tester.tap(find.textContaining('api.example.com/other').last);
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.text('Frames'));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('2 frames'), findsOneWidget);
+    expect(find.byKey(const ValueKey('frame-detail-selected')), findsNothing);
+    expect(find.text('Select a frame to inspect the payload'), findsOneWidget);
   });
 
   testWidgets('edits request headers and replays the overrides', (

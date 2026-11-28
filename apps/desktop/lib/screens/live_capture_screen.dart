@@ -28,6 +28,7 @@ import '../src/ui/saved_views.dart';
 import 'capture_filter_bar.dart';
 import 'capture_row.dart';
 import 'daemon_connect_panel.dart';
+import 'frame_list.dart';
 import 'rules_overlay.dart';
 import 'paused_overlay.dart';
 
@@ -614,18 +615,6 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         _framesLoading = false;
       });
     }
-  }
-
-  static String _framePreview(WebSocketFrame frame) {
-    if (frame.opcode == 2) {
-      return frame.preview
-          .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
-          .join(' ');
-    }
-    final text = utf8
-        .decode(frame.preview, allowMalformed: true)
-        .replaceAll(RegExp(r'[\x00-\x1F\x7F]'), '·');
-    return frame.truncated ? '$text…' : text;
   }
 
   /// Disposes a draft after the frame that replaces its widgets, so unmounting
@@ -1219,58 +1208,18 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       case _InspectorTab.body:
         return _buildBody(source, exchange);
       case _InspectorTab.frames:
-        return _buildFrames();
+        return _buildFrames(source);
     }
   }
 
-  Widget _buildFrames() {
-    final c = HtkTheme.of(context).c;
-
-    if (_framesLoading) {
-      return const _EmptyState(title: 'Loading frames', detail: '');
-    }
-    if (_framesError != null) {
-      return _EmptyState(title: 'Could not load frames', detail: _framesError!);
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Container(
-          height: 32,
-          padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
-          color: c.surface,
-          child: Row(
-            children: [
-              Text(
-                '${_frames.length} frames',
-                style: HtkType.numeric.copyWith(color: c.textSecondary),
-              ),
-              const Spacer(),
-              HtkButton(
-                label: 'Refresh',
-                icon: HtkIcon.replay,
-                kind: HtkButtonKind.quiet,
-                onPressed: _loadFrames,
-              ),
-            ],
-          ),
-        ),
-        const Hairline(),
-        Expanded(
-          child: _frames.isEmpty
-              ? const _EmptyState(
-                  title: 'No frames captured yet',
-                  detail: 'Frames flush about twice a second while the socket is open.',
-                )
-              : ListView.builder(
-                  padding: EdgeInsets.zero,
-                  itemExtent: 24,
-                  itemCount: _frames.length,
-                  itemBuilder: (context, index) => _frameRow(_frames[index]),
-                ),
-        ),
-      ],
+  Widget _buildFrames(LiveCaptureSource source) {
+    return FrameList(
+      exchangeId: source.selectedId ?? '',
+      frames: _frames,
+      loading: _framesLoading,
+      error: _framesError,
+      onRefresh: () => unawaited(_loadFrames()),
+      loadPayload: source.client.blob,
     );
   }
 
@@ -1358,62 +1307,6 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           ),
         ),
       ],
-    );
-  }
-
-  Widget _frameRow(WebSocketFrame frame) {
-    final c = HtkTheme.of(context).c;
-    final opcode = switch (frame.opcode) {
-      0 => 'cont',
-      1 => 'text',
-      2 => 'binary',
-      8 => 'close',
-      9 => 'ping',
-      10 => 'pong',
-      final other => '0x${other.toRadixString(16)}',
-    };
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
-      decoration: BoxDecoration(
-        border: Border(
-          bottom: BorderSide(color: c.hairline.withValues(alpha: 0.5)),
-        ),
-      ),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 18,
-            child: Text(
-              frame.clientToServer ? '→' : '←',
-              style: HtkType.numeric.copyWith(color: c.signal),
-            ),
-          ),
-          SizedBox(
-            width: 58,
-            child: Text(
-              opcode,
-              style: HtkType.numeric.copyWith(color: c.textSecondary),
-            ),
-          ),
-          SizedBox(
-            width: 76,
-            child: Text(
-              '${frame.length.toInt()} B',
-              textAlign: TextAlign.right,
-              style: HtkType.numeric.copyWith(color: c.textTertiary),
-            ),
-          ),
-          const SizedBox(width: HtkSpace.x2),
-          Expanded(
-            child: Text(
-              _framePreview(frame),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: HtkType.dataStyle.copyWith(color: c.textPrimary),
-            ),
-          ),
-        ],
-      ),
     );
   }
 

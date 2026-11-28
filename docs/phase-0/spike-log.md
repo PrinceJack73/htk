@@ -11,6 +11,25 @@ Recorded measurements and findings. Update after every spike run.
 | Flutter / Dart | 3.50.1 / 3.14.0 |
 | Date | 2026-11-28 |
 
+## S1s2 — WebSocket Frames list (filters + selection): **PASS**
+
+- The inspector's Frames tab is now a purpose-built `FrameList` widget (design primitives only) instead of
+  an inline `ListView` in `live_capture_screen.dart`.
+- Header shows `N frames`, a `visible of total` count while filtering, and Refresh. Filter rows cover
+  direction (All / Client→Server / Server→Client) and kind (All / Text / Binary / Control, where control
+  includes continuation and ping/pong/close), plus a case-insensitive text search. Search matches the
+  frame **preview** only — the daemon caps previews at 256 B, so stored payloads are never scanned.
+- The list stays virtualised (`ListView.builder`, fixed 28 px rows) with sequence, direction arrow, opcode,
+  payload size and preview columns. Tapping a row selects it (stripe + raised background); the selected
+  sequence survives a Refresh that replaces the frames and is cleared when another exchange is selected.
+- Empty states distinguish "No frames captured yet" from "No frames match the filters" (with Clear).
+- A 190 px `FrameDetailPane`-shaped slot sits below the list with the placeholder copy "Select a frame to
+  inspect the payload". The pane itself is not implemented here; the intended call site and API are
+  documented in `frame_list.dart`.
+- Coverage: four new widget tests in `test/live_capture_test.dart` (list columns/rendering, direction/kind
+  and preview filters, no-matches + Clear, selection across Refresh and reset on exchange change).
+  `flutter analyze` clean; `flutter test` 70 passed, 1 pre-existing skip.
+
 ## S1 — Rust MITM interception: **PASS**
 
 Command:
