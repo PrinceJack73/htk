@@ -111,8 +111,11 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     }
     try {
       final service = _service ?? await _system.primaryService();
-      final status = service == null ? null : await _system.proxyStatus(service);
-      final orphan = status != null && status.enabled && _isLoopback(status.host);
+      final status = service == null
+          ? null
+          : await _system.proxyStatus(service);
+      final orphan =
+          status != null && status.enabled && _isLoopback(status.host);
       if (!mounted) return;
       setState(() {
         _service = service;
@@ -287,7 +290,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       }
       final completed = result.completed;
       setState(() {
-        _replayStatus = 'Replay → ${completed.statusCode} in '
+        _replayStatus =
+            'Replay → ${completed.statusCode} in '
             '${completed.hasTiming() ? completed.timing.ttfbMs : 0} ms';
       });
     } catch (exception) {
@@ -317,7 +321,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       final service = _service ?? await _system.primaryService();
       final caPath = _source?.daemon?.caPath;
       final proxy = service == null ? null : await _system.proxyStatus(service);
-      final trusted = caPath == null ? false : await _system.isCaTrusted(caPath);
+      final trusted = caPath == null
+          ? false
+          : await _system.isCaTrusted(caPath);
       if (!mounted) return;
       setState(() {
         _service = service;
@@ -338,7 +344,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     final service = _service;
     final daemon = _source?.daemon;
     if (service == null || daemon == null) return;
-    final enable = !(_proxy?.matches(daemon.proxyHost, daemon.proxyPort) ?? false);
+    final enable =
+        !(_proxy?.matches(daemon.proxyHost, daemon.proxyPort) ?? false);
     setState(() {
       _setupBusy = true;
       _setupError = null;
@@ -389,34 +396,34 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       child: Stack(
         children: [
           Column(
-        children: [
-          _CommandBar(
-            source: _source,
-            follow: _follow,
-            onToggleFollow: () => setState(() => _follow = !_follow),
-            onOpenSetup: _openSetup,
-            onOpenSessions: _openSessions,
-          ),
-          const Hairline(),
-          if (_orphanProxy) ...[
-            _OrphanProxyBanner(
-              busy: _setupBusy,
-              onDisable: _disableOrphanProxy,
-            ),
-            const Hairline(),
-          ],
-          Expanded(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const _Rail(),
-                const Hairline(axis: Axis.vertical),
-                Expanded(flex: 61, child: _buildList()),
-                const Hairline(axis: Axis.vertical),
-                Expanded(flex: 39, child: _buildInspector()),
+            children: [
+              _CommandBar(
+                source: _source,
+                follow: _follow,
+                onToggleFollow: () => setState(() => _follow = !_follow),
+                onOpenSetup: _openSetup,
+                onOpenSessions: _openSessions,
+              ),
+              const Hairline(),
+              if (_orphanProxy) ...[
+                _OrphanProxyBanner(
+                  busy: _setupBusy,
+                  onDisable: _disableOrphanProxy,
+                ),
+                const Hairline(),
               ],
-            ),
-          ),
+              Expanded(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const _Rail(),
+                    const Hairline(axis: Axis.vertical),
+                    Expanded(flex: 61, child: _buildList()),
+                    const Hairline(axis: Axis.vertical),
+                    Expanded(flex: 39, child: _buildInspector()),
+                  ],
+                ),
+              ),
               const Hairline(),
               _StatusBar(source: _source),
             ],
@@ -435,15 +442,15 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           if (_setupOpen)
             Positioned.fill(
               child: _SetupOverlay(
-              service: _service,
-              proxy: _proxy,
-              trusted: _trusted,
-              daemon: _source?.daemon,
-              busy: _setupBusy,
-              error: _setupError,
-              onToggleProxy: _toggleProxy,
-              onToggleTrust: _toggleTrust,
-              onRefresh: _refreshSystem,
+                service: _service,
+                proxy: _proxy,
+                trusted: _trusted,
+                daemon: _source?.daemon,
+                busy: _setupBusy,
+                error: _setupError,
+                onToggleProxy: _toggleProxy,
+                onToggleTrust: _toggleTrust,
+                onRefresh: _refreshSystem,
                 onClose: () => setState(() => _setupOpen = false),
               ),
             ),
@@ -554,8 +561,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                         ),
                         decoration: BoxDecoration(
                           color: c.info.withValues(alpha: 0.10),
-                          borderRadius:
-                              const BorderRadius.all(HtkRadius.pill),
+                          borderRadius: const BorderRadius.all(HtkRadius.pill),
                           border: Border.all(
                             color: c.info.withValues(alpha: 0.25),
                           ),
@@ -603,14 +609,14 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                 HtkTab(
                   label: 'Overview',
                   selected: _tab == _InspectorTab.overview,
-                  onTap: () =>
-                      _selectTab(_InspectorTab.overview, exchange),
+                  onTap: () => _selectTab(_InspectorTab.overview, exchange),
                 ),
                 const SizedBox(width: HtkSpace.x4),
                 HtkTab(
                   label: 'Headers',
                   selected: _tab == _InspectorTab.headers,
-                  count: exchange.requestHeaders.length +
+                  count:
+                      exchange.requestHeaders.length +
                       exchange.responseHeaders.length,
                   onTap: () => _selectTab(_InspectorTab.headers, exchange),
                 ),
@@ -641,13 +647,15 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   Widget _buildTab(LiveCaptureSource source, CapturedExchange exchange) {
     switch (_tab) {
       case _InspectorTab.overview:
-        return _KeyValueList(entries: [
-          ('Method', exchange.method),
-          ('URL', '${exchange.host}${exchange.path}'),
-          ('Status', '${exchange.status}'),
-          ('Duration', '${exchange.durationMs} ms'),
-          ('Size', exchange.size),
-        ]);
+        return _KeyValueList(
+          entries: [
+            ('Method', exchange.method),
+            ('URL', '${exchange.host}${exchange.path}'),
+            ('Status', '${exchange.status}'),
+            ('Duration', '${exchange.durationMs} ms'),
+            ('Size', exchange.size),
+          ],
+        );
       case _InspectorTab.headers:
         return ListView(
           padding: const EdgeInsets.all(HtkSpace.x3),
@@ -733,7 +741,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
       decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: c.hairline.withValues(alpha: 0.5))),
+        border: Border(
+          bottom: BorderSide(color: c.hairline.withValues(alpha: 0.5)),
+        ),
       ),
       child: Row(
         children: [
@@ -746,7 +756,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           ),
           SizedBox(
             width: 58,
-            child: Text(opcode, style: HtkType.numeric.copyWith(color: c.textSecondary)),
+            child: Text(
+              opcode,
+              style: HtkType.numeric.copyWith(color: c.textSecondary),
+            ),
           ),
           SizedBox(
             width: 76,
@@ -893,8 +906,10 @@ class _CommandBar extends StatelessWidget {
           const SizedBox(width: HtkSpace.x2),
           Text(
             'HTK',
-            style: HtkType.bodyMedium
-                .copyWith(color: c.textPrimary, letterSpacing: 0.6),
+            style: HtkType.bodyMedium.copyWith(
+              color: c.textPrimary,
+              letterSpacing: 0.6,
+            ),
           ),
           const SizedBox(width: HtkSpace.x3),
           SizedBox(height: 16, child: Hairline(axis: Axis.vertical)),
@@ -942,9 +957,7 @@ class _CommandBar extends StatelessWidget {
             label: 'Follow',
             kind: HtkButtonKind.quiet,
             onPressed: onToggleFollow,
-            trailing: StatusDot(
-              color: follow ? c.signal : c.textTertiary,
-            ),
+            trailing: StatusDot(color: follow ? c.signal : c.textTertiary),
           ),
           const SizedBox(width: HtkSpace.x2),
           Text(
@@ -996,7 +1009,9 @@ class _StatusBar extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
       child: Row(
         children: [
-          StatusDot(color: source?.connected ?? false ? c.signal : c.textTertiary),
+          StatusDot(
+            color: source?.connected ?? false ? c.signal : c.textTertiary,
+          ),
           const SizedBox(width: 6),
           Text(
             'daemon 127.0.0.1:8090',
@@ -1035,7 +1050,10 @@ class _HeaderTable extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
     if (headers.isEmpty) {
-      return Text('none', style: HtkType.dataStyle.copyWith(color: c.textTertiary));
+      return Text(
+        'none',
+        style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+      );
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1173,7 +1191,8 @@ class _SetupOverlay extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
-    final proxyOn = daemon != null &&
+    final proxyOn =
+        daemon != null &&
         (proxy?.matches(daemon!.proxyHost, daemon!.proxyPort) ?? false);
     final target = daemon == null
         ? 'daemon not connected'
@@ -1221,7 +1240,9 @@ class _SetupOverlay extends StatelessWidget {
                   action: HtkButton(
                     label: proxyOn ? 'Disable' : 'Enable',
                     icon: proxyOn ? HtkIcon.close : HtkIcon.globe,
-                    kind: proxyOn ? HtkButtonKind.outline : HtkButtonKind.signal,
+                    kind: proxyOn
+                        ? HtkButtonKind.outline
+                        : HtkButtonKind.signal,
                     onPressed: busy || service == null || daemon == null
                         ? null
                         : onToggleProxy,
@@ -1306,7 +1327,10 @@ class _SetupRow extends StatelessWidget {
       children: [
         Row(
           children: [
-            Text(title, style: HtkType.bodyMedium.copyWith(color: c.textPrimary)),
+            Text(
+              title,
+              style: HtkType.bodyMedium.copyWith(color: c.textPrimary),
+            ),
             const Spacer(),
             StatusDot(color: statusColor),
             const SizedBox(width: 6),
@@ -1431,21 +1455,20 @@ class _SessionsOverlay extends StatelessWidget {
                       itemBuilder: (context, index) {
                         final session = sessions[index];
                         final selected = session.id == source?.sessionId;
-                        final active =
-                            session.id == source?.activeSessionId;
+                        final active = session.id == source?.activeSessionId;
                         final closed = session.endedAtUnixMs > 0;
                         final paused =
                             active && !closed && source?.recording == false;
                         final color = closed
                             ? c.textTertiary
                             : paused
-                                ? c.warn
-                                : c.signal;
+                            ? c.warn
+                            : c.signal;
                         final state = closed
                             ? 'closed'
                             : paused
-                                ? 'paused'
-                                : 'recording';
+                            ? 'paused'
+                            : 'recording';
                         return GestureDetector(
                           behavior: HitTestBehavior.opaque,
                           onTap: () => onSelect(session.id),

@@ -27,10 +27,10 @@ class _FakeClient implements CaptureClient {
 
   @override
   Future<DaemonStatus> status() async => DaemonStatus(
-        proxyHost: '127.0.0.1',
-        proxyPort: 8081,
-        caPath: '/tmp/htk-ca.pem',
-      );
+    proxyHost: '127.0.0.1',
+    proxyPort: 8081,
+    caPath: '/tmp/htk-ca.pem',
+  );
 
   @override
   Future<ReplayResult> replayExchange(
@@ -52,29 +52,27 @@ class _FakeClient implements CaptureClient {
 
   @override
   Future<List<Session>> listSessions({int limit = 20}) async => [
-        Session(
-          id: 'sess_test',
-          name: 'test',
-          state: SessionState.SESSION_STATE_RECORDING,
-          startedAtUnixMs: Int64(1764342130000),
-          requestCount: Int64(1),
-          bytesCaptured: Int64(16),
-        ),
-      ];
+    Session(
+      id: 'sess_test',
+      name: 'test',
+      state: SessionState.SESSION_STATE_RECORDING,
+      startedAtUnixMs: Int64(1764342130000),
+      requestCount: Int64(1),
+      bytesCaptured: Int64(16),
+    ),
+  ];
 
   @override
   Future<List<StoredExchange>> sessionExchanges(
     String sessionId, {
     int limit = 500,
-  }) async =>
-      storedExchanges;
+  }) async => storedExchanges;
 
   @override
   Future<List<WebSocketFrame>> wsFrames(
     String exchangeId, {
     int limit = 1000,
-  }) async =>
-      wsFramesResult;
+  }) async => wsFramesResult;
 
   @override
   Future<Session> pauseSession() async {
@@ -93,7 +91,11 @@ class _FakeClient implements CaptureClient {
       controller.stream;
 
   @override
-  Future<Uint8List> blob(String blobId, {int offset = 0, int length = 0}) async {
+  Future<Uint8List> blob(
+    String blobId, {
+    int offset = 0,
+    int length = 0,
+  }) async {
     requestedBlob = blobId;
     return Uint8List.fromList(utf8.encode('{"ok":true,"id":1}'));
   }
@@ -112,11 +114,8 @@ class _FakeSystem implements SystemIntegration {
   Future<String?> primaryService() async => 'Wi-Fi';
 
   @override
-  Future<ProxyStatus> proxyStatus(String service) async => ProxyStatus(
-        enabled: proxyEnabled,
-        host: '127.0.0.1',
-        port: 8081,
-      );
+  Future<ProxyStatus> proxyStatus(String service) async =>
+      ProxyStatus(enabled: proxyEnabled, host: '127.0.0.1', port: 8081);
 
   @override
   Future<bool> isCaTrusted(String caPath) async => trusted;
@@ -141,27 +140,27 @@ class _FakeSystem implements SystemIntegration {
 }
 
 CaptureEvent _started(String id, String method, String url) => CaptureEvent(
-      sessionId: 'sess_test',
-      sequence: Int64(1),
-      started: ExchangeStarted(
-        exchangeId: id,
-        startedAtUnixMs: Int64(1764342130000),
-        method: method,
-        url: url,
-        tls: url.startsWith('https'),
-      ),
-    );
+  sessionId: 'sess_test',
+  sequence: Int64(1),
+  started: ExchangeStarted(
+    exchangeId: id,
+    startedAtUnixMs: Int64(1764342130000),
+    method: method,
+    url: url,
+    tls: url.startsWith('https'),
+  ),
+);
 
 CaptureEvent _headers(String id, int status) => CaptureEvent(
-      sessionId: 'sess_test',
-      sequence: Int64(2),
-      headers: ExchangeHeaders(
-        exchangeId: id,
-        statusCode: status,
-        requestHeaders: [Header(name: 'accept', value: '*/*')],
-        responseHeaders: [Header(name: 'content-type', value: 'application/json')],
-      ),
-    );
+  sessionId: 'sess_test',
+  sequence: Int64(2),
+  headers: ExchangeHeaders(
+    exchangeId: id,
+    statusCode: status,
+    requestHeaders: [Header(name: 'accept', value: '*/*')],
+    responseHeaders: [Header(name: 'content-type', value: 'application/json')],
+  ),
+);
 
 CaptureEvent _completed(String id, int status, int bytes, String blobId) =>
     CaptureEvent(
@@ -189,7 +188,9 @@ void main() {
     expect(source.connected, isTrue);
     expect(source.sessionId, 'sess_test');
 
-    client.controller.add(_started('ex_1', 'GET', 'https://api.example.com/v1/items?x=1'));
+    client.controller.add(
+      _started('ex_1', 'GET', 'https://api.example.com/v1/items?x=1'),
+    );
     await _pumpQueue();
     expect(source.rows, hasLength(1));
     expect(source.rows.single.host, 'api.example.com');
@@ -199,7 +200,10 @@ void main() {
     client.controller.add(_headers('ex_1', 200));
     await _pumpQueue();
     expect(source.rows.single.status, 200);
-    expect(source.rows.single.responseHeaders['content-type'], 'application/json');
+    expect(
+      source.rows.single.responseHeaders['content-type'],
+      'application/json',
+    );
 
     client.controller.add(_completed('ex_1', 200, 16, 'blob_1'));
     await _pumpQueue();
@@ -233,9 +237,7 @@ void main() {
           durationMs: Int64(12),
           responseBodyBytes: Int64(5),
           requestHeaders: [Header(name: 'accept', value: '*/*')],
-          responseHeaders: [
-            Header(name: 'content-type', value: 'text/plain'),
-          ],
+          responseHeaders: [Header(name: 'content-type', value: 'text/plain')],
         ),
       ];
     final source = LiveCaptureSource(client);
@@ -264,7 +266,9 @@ void main() {
     final client = _FakeClient();
     final source = LiveCaptureSource(client);
     await source.start();
-    client.controller.add(_started('ex_1', 'GET', 'https://api.example.com/items'));
+    client.controller.add(
+      _started('ex_1', 'GET', 'https://api.example.com/items'),
+    );
 
     await tester.pumpWidget(
       HtkThemeScope(
@@ -328,7 +332,9 @@ void main() {
     final client = _FakeClient();
     final source = LiveCaptureSource(client);
     await source.start();
-    client.controller.add(_started('ex_1', 'GET', 'https://api.example.com/items'));
+    client.controller.add(
+      _started('ex_1', 'GET', 'https://api.example.com/items'),
+    );
     client.controller.add(_headers('ex_1', 200));
     client.controller.add(_completed('ex_1', 200, 16, 'blob_1'));
 
