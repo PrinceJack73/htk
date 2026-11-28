@@ -129,6 +129,7 @@ async fn start_proxy() -> SocketAddr {
             timeout: Duration::from_secs(10),
             max_body_bytes: 0,
             pool: Arc::new(UpstreamPool::default()),
+            upstream_tls: None,
         })
         .await;
     });

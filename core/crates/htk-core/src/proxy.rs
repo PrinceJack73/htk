@@ -1,8 +1,7 @@
-//! Minimal MITM proxy for the Phase 0 spike (S1).
-//!
-//! Scope: HTTP/1.1, HTTPS via CONNECT + per-host leaf certificates, capture
-//! metadata to JSONL. No keep-alive, no WebSocket, no HTTP/2 — those are
-//! Phase 1/3 work.
+//! MITM proxy: HTTP/1.1 on the client side, HTTPS via CONNECT + per-host leaf
+//! certificates, keep-alive pooling, WebSocket tunnelling, and HTTP/2 to
+//! origins that negotiate it via ALPN (captured traffic still comes back to
+//! the client as HTTP/1.1).
 
 use std::{
     collections::VecDeque,
@@ -25,6 +24,7 @@ use tracing::{debug, info, warn};
 use crate::{
     ca::{client_config, Ca},
     capture::{CaptureBus, Exchange},
+    h2_upstream,
     store::BlobRef,
     store::WsFrameRow,
     upstream::{FramedReader, Upstream, UpstreamKey, UpstreamPool},
@@ -40,6 +40,18 @@ pub struct ProxyConfig {
     pub max_body_bytes: usize,
     /// Idle upstream connections, reused across exchanges.
     pub pool: Arc<UpstreamPool>,
+    /// TLS configuration for origin connections. `None` uses the built-in
+    /// roots and ALPN preference; tests inject a config that trusts a local CA.
+    pub upstream_tls: Option<Arc<rustls::ClientConfig>>,
+}
+
+impl ProxyConfig {
+    fn origin_tls(&self) -> Result<Arc<rustls::ClientConfig>> {
+        match &self.upstream_tls {
+            Some(config) => Ok(Arc::clone(config)),
+            None => Ok(Arc::new(client_config()?)),
+        }
+    }
 }
 
 pub async fn run(config: ProxyConfig) -> Result<()> {
@@ -261,25 +273,112 @@ where
         port,
     };
 
+    let meta = ExchangeMeta {
+        id: exchange_id,
+        started_at,
+        started,
+        method,
+        url,
+        tls,
+        peer,
+        headers,
+        request_body,
+        request_body_len: body.len(),
+    };
+
+    let origin_tls = config.origin_tls()?;
+
+    // A pooled HTTP/2 connection can carry this request without a handshake.
+    // WebSocket upgrades stay on HTTP/1.1.
+    if tls && !is_upgrade {
+        if let Some(sender) = config.pool.h2(&key) {
+            match h2_upstream::send_request(
+                &sender,
+                h2_upstream::H2Request {
+                    method: &meta.method,
+                    host: &host,
+                    port,
+                    path: &path,
+                    headers: &meta.headers,
+                    body: &body,
+                    timeout: config.timeout,
+                },
+            )
+            .await
+            {
+                Ok(Some(pending)) => {
+                    return proxy_h2_response(client, pending, client_keep_alive, &meta, config)
+                        .await;
+                }
+                // The pooled connection died while idle and nothing was sent.
+                Ok(None) => config.pool.evict_h2(&key),
+                Err(error) => return fail_upstream(client, error).await,
+            }
+        }
+    }
+
     // One retry: a pooled connection may have been closed by the origin while
     // it sat idle. Only retry when nothing was sent yet or the request is a
     // bodyless GET/HEAD.
     let mut attempt = 0u8;
+    let mut force_h1 = !tls || is_upgrade;
     let (mut upstream, response_head, response_leftover) = loop {
         let pooled = config.pool.take(&key);
         let from_pool = pooled.is_some();
-        let mut upstream = match pooled {
-            Some(upstream) => upstream,
+        let negotiated = match pooled {
+            Some(upstream) => Negotiated::H1(upstream),
             None => {
-                match tokio::time::timeout(config.timeout, connect_stream(&host, port, tls)).await {
-                    Ok(Ok(upstream)) => upstream,
-                    Ok(Err(err)) => {
-                        return fail_upstream(client, err).await;
-                    }
+                match tokio::time::timeout(
+                    config.timeout,
+                    connect_negotiated(&host, port, tls, !force_h1, &origin_tls),
+                )
+                .await
+                {
+                    Ok(Ok(negotiated)) => negotiated,
+                    Ok(Err(err)) => return fail_upstream(client, err).await,
                     Err(_) => {
                         let _ = write_error(client, 504, "HTK2 upstream timeout").await;
                         bail!("upstream timeout");
                     }
+                }
+            }
+        };
+
+        let mut upstream = match negotiated {
+            Negotiated::H1(upstream) => upstream,
+            Negotiated::H2(sender) => {
+                config.pool.put_h2(key.clone(), sender.clone());
+                match h2_upstream::send_request(
+                    &sender,
+                    h2_upstream::H2Request {
+                        method: &meta.method,
+                        host: &host,
+                        port,
+                        path: &path,
+                        headers: &meta.headers,
+                        body: &body,
+                        timeout: config.timeout,
+                    },
+                )
+                .await
+                {
+                    Ok(Some(pending)) => {
+                        return proxy_h2_response(
+                            client,
+                            pending,
+                            client_keep_alive,
+                            &meta,
+                            config,
+                        )
+                        .await;
+                    }
+                    // The fresh connection cannot take a request: use h1.
+                    Ok(None) => {
+                        config.pool.evict_h2(&key);
+                        force_h1 = true;
+                        continue;
+                    }
+                    Err(err) => return fail_upstream(client, err).await,
                 }
             }
         };
@@ -328,19 +427,15 @@ where
         }
         client.flush().await?;
 
-        let meta = ExchangeMeta {
-            id: exchange_id,
-            started_at,
-            started,
-            method,
-            url,
-            tls,
-            peer,
-            headers,
-            request_body,
-            request_body_len: body.len(),
-        };
-        record_exchange(&meta, status, &response_headers, 0, None, config);
+        record_exchange(
+            &meta,
+            status,
+            &response_headers,
+            0,
+            None,
+            "http/1.1",
+            config,
+        );
         info!(url = %meta.url, "websocket upgraded");
         let (sent, received) =
             splice_websocket(client, &mut upstream, &meta.id, config, response_leftover)
@@ -350,7 +445,7 @@ where
         return Ok(false);
     }
 
-    let framing = response_framing(&method, status, &response_headers);
+    let framing = response_framing(&meta.method, status, &response_headers);
     let keep_alive = client_keep_alive && framing != Framing::UntilClose && !upstream_close;
 
     let response_head = rewrite_connection_header(&response_head, keep_alive);
@@ -369,7 +464,7 @@ where
     let (body_bytes, captured) = match tokio::time::timeout(config.timeout, relay).await {
         Ok(Ok(value)) => value,
         Ok(Err(err)) => {
-            warn!(url = %url, error = %err, "response relay failed");
+            warn!(url = %meta.url, error = %err, "response relay failed");
             return Err(err);
         }
         Err(_) => bail!("upstream timeout while relaying body"),
@@ -389,24 +484,13 @@ where
         config.capture.put_body(&decoded)
     };
 
-    let meta = ExchangeMeta {
-        id: exchange_id,
-        started_at,
-        started,
-        method,
-        url,
-        tls,
-        peer,
-        headers,
-        request_body,
-        request_body_len: body.len(),
-    };
     record_exchange(
         &meta,
         status,
         &response_headers,
         body_bytes,
         response_body,
+        "http/1.1",
         config,
     );
 
@@ -459,6 +543,115 @@ fn rewrite_connection_header(head: &str, keep_alive: bool) -> String {
         "Connection: keep-alive\r\n"
     } else {
         "Connection: close\r\n"
+    });
+    out
+}
+
+/// Write an h2 response back to the HTTP/1.1 client. DATA frames are relayed
+/// as-is when a Content-Length is known, otherwise with chunked framing.
+async fn proxy_h2_response<S>(
+    client: &mut S,
+    pending: h2_upstream::PendingResponse,
+    client_keep_alive: bool,
+    meta: &ExchangeMeta,
+    config: &ProxyConfig,
+) -> Result<bool>
+where
+    S: AsyncWrite + Unpin,
+{
+    let h2_upstream::PendingResponse {
+        status,
+        headers: response_headers,
+        body,
+    } = pending;
+
+    let framing = match response_framing(&meta.method, status, &response_headers) {
+        Framing::Empty => Framing::Empty,
+        Framing::Length(length) => Framing::Length(length),
+        _ => Framing::Chunked,
+    };
+    let keep_alive = client_keep_alive;
+
+    // `h2_client_head` already ends with the blank line.
+    let head = h2_client_head(status, &response_headers, framing, keep_alive);
+    client.write_all(head.as_bytes()).await?;
+
+    let (body_bytes, captured) = if framing == Framing::Empty {
+        client.flush().await?;
+        (0usize, Vec::new())
+    } else {
+        h2_upstream::relay_body(
+            client,
+            body,
+            framing == Framing::Chunked,
+            config.max_body_bytes,
+            config.timeout,
+        )
+        .await?
+    };
+
+    let keep_alive = match framing {
+        // A short body would corrupt the next response on a reused connection.
+        Framing::Length(length) => keep_alive && body_bytes == length,
+        _ => keep_alive,
+    };
+
+    let response_body = if captured.is_empty() {
+        None
+    } else {
+        let decoded = decode_content_encoding(
+            captured,
+            header(&response_headers, "content-encoding").as_deref(),
+        );
+        config.capture.put_body(&decoded)
+    };
+    record_exchange(
+        meta,
+        status,
+        &response_headers,
+        body_bytes,
+        response_body,
+        "h2",
+        config,
+    );
+
+    Ok(keep_alive)
+}
+
+fn h2_client_head(
+    status: u16,
+    headers: &[(String, String)],
+    framing: Framing,
+    keep_alive: bool,
+) -> String {
+    let reason = http::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|status| status.canonical_reason())
+        .unwrap_or("");
+    let mut out = format!("HTTP/1.1 {status} {reason}\r\n");
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+        ) {
+            continue;
+        }
+        if framing == Framing::Chunked && lower == "content-length" {
+            continue;
+        }
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(value);
+        out.push_str("\r\n");
+    }
+    if framing == Framing::Chunked {
+        out.push_str("Transfer-Encoding: chunked\r\n");
+    }
+    out.push_str(if keep_alive {
+        "Connection: keep-alive\r\n\r\n"
+    } else {
+        "Connection: close\r\n\r\n"
     });
     out
 }
@@ -655,11 +848,72 @@ where
     Ok(())
 }
 
-async fn connect_stream(host: &str, port: u16, tls: bool) -> Result<Upstream> {
+/// A newly created upstream connection, after ALPN negotiation.
+enum Negotiated {
+    H1(Upstream),
+    H2(h2::client::SendRequest<bytes::Bytes>),
+}
+
+/// Connect, offering h2 when allowed. Origins that decline ALPN (or upgrades,
+/// which need HTTP/1.1) return an [`Upstream`] instead.
+async fn connect_negotiated(
+    host: &str,
+    port: u16,
+    tls: bool,
+    allow_h2: bool,
+    origin_tls: &Arc<rustls::ClientConfig>,
+) -> Result<Negotiated> {
+    if !tls || !allow_h2 {
+        return Ok(Negotiated::H1(
+            connect_stream(host, port, tls, origin_tls).await?,
+        ));
+    }
+
+    let tcp = connect_upstream(host, port).await?;
+    let _ = tcp.set_nodelay(true);
+    let connector = TlsConnector::from(Arc::clone(origin_tls));
+    let name = ServerName::try_from(host.to_string())
+        .map_err(|_| anyhow!("invalid TLS server name {host}"))?;
+    let stream = connector
+        .connect(name, tcp)
+        .await
+        .with_context(|| format!("TLS connect to {host}"))?;
+
+    if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+        return Ok(Negotiated::H1(Upstream::Tls(Box::new(stream))));
+    }
+
+    let mut builder = h2::client::Builder::new();
+    // Uploads are fully buffered locally; larger windows avoid stalling on
+    // frame-by-frame flow control.
+    builder.initial_window_size(1024 * 1024);
+    builder.initial_connection_window_size(4 * 1024 * 1024);
+    let (sender, connection) = builder
+        .handshake(stream)
+        .await
+        .context("h2 upstream handshake")?;
+    tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            debug!(%error, "h2 upstream connection closed");
+        }
+    });
+    Ok(Negotiated::H2(sender))
+}
+
+/// HTTP/1.1-only connection, used for WebSocket upgrades and after an h2
+/// negotiation failure.
+async fn connect_stream(
+    host: &str,
+    port: u16,
+    tls: bool,
+    origin_tls: &Arc<rustls::ClientConfig>,
+) -> Result<Upstream> {
     let tcp = connect_upstream(host, port).await?;
     let _ = tcp.set_nodelay(true);
     if tls {
-        let connector = TlsConnector::from(Arc::new(client_config()?));
+        let mut config = (**origin_tls).clone();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = TlsConnector::from(Arc::new(config));
         let name = ServerName::try_from(host.to_string())
             .map_err(|_| anyhow!("invalid TLS server name {host}"))?;
         let upstream = connector
@@ -852,6 +1106,7 @@ fn record_exchange(
     response_headers: &[(String, String)],
     response_body_bytes: usize,
     response_body: Option<BlobRef>,
+    protocol: &'static str,
     config: &ProxyConfig,
 ) {
     let duration_ms = meta.started.elapsed().as_millis() as u64;
@@ -859,6 +1114,7 @@ fn record_exchange(
         method = %meta.method,
         url = %meta.url,
         status,
+        protocol,
         duration_ms,
         "captured"
     );
@@ -1247,6 +1503,35 @@ mod tests {
         let buffered = VecDeque::from(b"3\r\nhe".to_vec());
         let body = read_chunked_body(&mut input, buffered).await.unwrap();
         assert_eq!(body, b"hello");
+    }
+
+    #[test]
+    fn h2_client_head_frames_the_response_once() {
+        let chunked = h2_client_head(
+            200,
+            &[
+                ("content-type".to_string(), "text/html".to_string()),
+                ("content-length".to_string(), "99".to_string()),
+            ],
+            Framing::Chunked,
+            true,
+        );
+        assert!(chunked.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(chunked.contains("content-type: text/html\r\n"));
+        assert!(chunked.contains("Transfer-Encoding: chunked\r\n"));
+        // The length is replaced by chunked framing.
+        assert!(!chunked.to_ascii_lowercase().contains("content-length"));
+        assert!(chunked.ends_with("Connection: keep-alive\r\n\r\n"));
+
+        let empty = h2_client_head(
+            204,
+            &[("content-length".to_string(), "0".to_string())],
+            Framing::Empty,
+            false,
+        );
+        assert!(empty.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(empty.contains("content-length: 0\r\n"));
+        assert!(empty.ends_with("Connection: close\r\n\r\n"));
     }
 
     #[test]

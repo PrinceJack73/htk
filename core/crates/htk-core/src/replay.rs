@@ -144,7 +144,10 @@ impl ReplaySpec {
             let _ = tcp.set_nodelay(true);
 
             if self.tls {
-                let connector = TlsConnector::from(Arc::new(client_config()?));
+                // Replay writes HTTP/1.1 by hand, so never negotiate h2 here.
+                let mut tls_config = client_config()?;
+                tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+                let connector = TlsConnector::from(Arc::new(tls_config));
                 let name = ServerName::try_from(self.host.clone())
                     .map_err(|_| anyhow!("invalid TLS server name {}", self.host))?;
                 let mut stream = connector

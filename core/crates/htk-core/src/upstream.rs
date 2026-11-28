@@ -14,6 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
+use h2::client::SendRequest;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     net::TcpStream,
@@ -86,6 +88,9 @@ struct Pooled {
 #[derive(Default)]
 pub struct UpstreamPool {
     connections: Mutex<HashMap<UpstreamKey, Vec<Pooled>>>,
+    /// One HTTP/2 sender per origin. Clones share the multiplexed connection;
+    /// the driver task is spawned when the connection is negotiated.
+    h2: Mutex<HashMap<UpstreamKey, SendRequest<Bytes>>>,
 }
 
 impl UpstreamPool {
@@ -98,6 +103,19 @@ impl UpstreamPool {
             }
         }
         None
+    }
+
+    /// A clone of the origin's HTTP/2 sender, if a connection is pooled.
+    pub fn h2(&self, key: &UpstreamKey) -> Option<SendRequest<Bytes>> {
+        self.h2.lock().expect("pool mutex").get(key).cloned()
+    }
+
+    pub fn put_h2(&self, key: UpstreamKey, sender: SendRequest<Bytes>) {
+        self.h2.lock().expect("pool mutex").insert(key, sender);
+    }
+
+    pub fn evict_h2(&self, key: &UpstreamKey) {
+        self.h2.lock().expect("pool mutex").remove(key);
     }
 
     pub fn put(&self, key: UpstreamKey, stream: Upstream) {

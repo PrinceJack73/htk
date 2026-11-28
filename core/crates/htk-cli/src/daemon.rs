@@ -88,6 +88,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         timeout: Duration::from_secs(120),
         max_body_bytes: 1024 * 1024,
         pool: std::sync::Arc::new(htk_core::UpstreamPool::default()),
+        upstream_tls: None,
     };
     tokio::spawn(async move {
         if let Err(error) = htk_core::run(proxy_config).await {

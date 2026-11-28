@@ -72,14 +72,20 @@ impl Ca {
 
     /// Build a TLS acceptor that answers SNI with a freshly signed leaf.
     pub fn acceptor(self: &Arc<Self>) -> Result<TlsAcceptor> {
+        // The MITM server side speaks HTTP/1.1; browsers do not need h2 here.
+        self.acceptor_with_alpn(&[b"http/1.1"])
+    }
+
+    /// Acceptor variant with explicit ALPN protocols (tests use this to stand
+    /// up a local h2 origin behind the same CA).
+    pub fn acceptor_with_alpn(self: &Arc<Self>, alpn: &[&[u8]]) -> Result<TlsAcceptor> {
         let resolver = Arc::new(CaResolver {
             ca: Arc::clone(self),
         });
         let mut config = ServerConfig::builder()
             .with_no_client_auth()
             .with_cert_resolver(resolver);
-        // The proxy speaks HTTP/1.1 only in Phase 0.
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
 
@@ -179,7 +185,9 @@ pub fn client_config() -> Result<rustls::ClientConfig> {
     let mut config = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // Prefer h2 to origins; the proxy also speaks HTTP/1.1 when an origin
+    // declines ALPN or for WebSocket upgrades.
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(config)
 }
 

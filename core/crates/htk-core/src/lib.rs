@@ -6,6 +6,7 @@
 pub mod bench;
 pub mod ca;
 pub mod capture;
+pub mod h2_upstream;
 pub mod har;
 pub mod proxy;
 pub mod replay;

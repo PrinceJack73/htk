@@ -21,6 +21,8 @@ rcgen.workspace = true
 webpki-roots.workspace = true
 tracing.workspace = true
 chrono.workspace = true
+h2.workspace = true
+http.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 zstd = "0.13"
 flate2 = "1"

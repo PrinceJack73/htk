@@ -89,6 +89,25 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1v — HTTP/2 upstream: **PASS**
+
+- Origin connections now advertise `h2` first via ALPN. The client-facing side stays HTTP/1.1, so each
+  exchange is translated: `:authority` replaces `Host`, hop-by-hop headers (`connection`, `te`, `upgrade`,
+  proxy credentials, `expect`) are dropped, and `content-length` is recomputed from the body actually read.
+- One multiplexed h2 connection per origin lives in the pool as an `h2::SendRequest` clone; the driver task
+  is spawned once. A pooled sender that died while idle (`ready`/`send_request` error) is evicted and the
+  request retried on a fresh connection before any bytes were sent.
+- Request bodies are sent under h2 flow control (reserve/poll capacity), with 1 MiB stream and 4 MiB
+  connection windows; a 256 KiB upload test and a real 300 KiB POST through the proxy pass.
+- Response DATA frames are relayed raw when `content-length` is known, otherwise with chunked framing
+  added for the h1 client; `HEAD`/204/304 stay bodyless. A short body closes the client connection rather
+  than poisoning the next keep-alive response.
+- WebSocket upgrades and `htk replay` force `http/1.1` ALPN (both write h1 bytes); otherwise the expanded
+  ALPN list would have broken them.
+- Verified end to end: Cloudflare reports `http=http/2` to the origin, Google/Cloudflare/httpbin (GET, POST,
+  streaming, gzip, 200 KiB download, 204/304/HEAD) work through the proxy, 8 parallel requests multiplex,
+  and replay still returns `200`. `record_exchange` logs `protocol=h2` or `http/1.1`.
+
 ## S1u — Capture search + retention: **PASS**
 
 - `exchanges` gained an FTS5 external-content index plus insert/delete/update triggers, so normal capture
