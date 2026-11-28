@@ -89,6 +89,20 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1w — Desktop interaction polish: **PASS**
+
+- Cmd/Ctrl+F focuses the capture search, Escape clears it, and Up/Down step the selected row
+  (clamped, scrolled minimally into view); arrow handling is skipped while an `EditableText` owns focus.
+- Follow now follows the scroll position: within 2 px of the bottom it is on, farther away it is off. The
+  toolbar toggle still forces it on and jumps to the newest row.
+- Overview gained Copy URL / Copy as cURL (quiet buttons, inline "Copied" pill, no snackbars). cURL skips
+  hop-by-hop and pseudo headers and omits header values containing quotes or line breaks; the row model now
+  carries its scheme so non-loopback plain HTTP copies correctly.
+- Session picker shows relative start times and a `current` marker; paused + empty shows a Resume empty
+  state; the status bar colours recording/paused/historical states.
+- Verified with widget tests: clipboard text is asserted exactly, key events drive selection, drag scroll
+  toggles Follow, helpers cover URL/curl/time/clamping. `flutter analyze` clean, 32 tests pass (1 skipped).
+
 ## S1v — HTTP/2 upstream: **PASS**
 
 - Origin connections now advertise `h2` first via ALPN. The client-facing side stays HTTP/1.1, so each

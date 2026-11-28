@@ -454,6 +454,7 @@ class LiveCaptureSource extends ChangeNotifier {
       status: exchange.status,
       host: uri?.host ?? '',
       path: path,
+      scheme: uri?.scheme ?? '',
       size: exchange.responseBytes > 0 ? _bytes(exchange.responseBytes) : '—',
       durationMs: exchange.durationMs,
       requestHeaders: exchange.requestHeaders,

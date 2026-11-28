@@ -1006,6 +1006,56 @@ void main() {
     await tester.pump(const Duration(milliseconds: 1600));
   });
 
+  testWidgets('copies the captured scheme for non-loopback http', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final clipboardCalls = <MethodCall>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') clipboardCalls.add(call);
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started('ex_plain', 'GET', 'http://intranet.test/page'),
+    );
+    client.controller.add(_headers('ex_plain', 200));
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.textContaining('intranet.test').last);
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('copy-url')));
+    await tester.pump();
+    await tester.pump();
+
+    // Plain HTTP on a non-loopback host must keep its scheme.
+    expect(
+      (clipboardCalls.single.arguments as Map)['text'],
+      'http://intranet.test/page',
+    );
+    await tester.pump(const Duration(milliseconds: 1600));
+  });
+
   testWidgets('paused capture shows a paused empty state and status', (
     tester,
   ) async {

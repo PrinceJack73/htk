@@ -1922,8 +1922,11 @@ class _OverviewTabState extends State<_OverviewTab> {
     super.dispose();
   }
 
-  String get _url =>
-      capturedUrl(host: widget.exchange.host, path: widget.exchange.path);
+  String get _url => capturedUrl(
+    host: widget.exchange.host,
+    path: widget.exchange.path,
+    scheme: widget.exchange.scheme.isEmpty ? null : widget.exchange.scheme,
+  );
 
   Future<void> _copy(String text) async {
     await Clipboard.setData(ClipboardData(text: text));

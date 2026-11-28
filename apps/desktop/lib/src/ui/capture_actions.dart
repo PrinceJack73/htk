@@ -17,10 +17,9 @@ const curlSkippedHeaders = <String>{
 
 /// The absolute URL for a capture row.
 ///
-/// The capture row only keeps `host` and `path` (the daemon's scheme is
-/// dropped from the row model), so the scheme is inferred: loopback hosts
-/// almost always speak plain HTTP during local development, everything else
-/// is assumed to be HTTPS. Pass [scheme] when the caller knows better.
+/// Pass [scheme] when the row knows it (the live source does). Otherwise the
+/// scheme is inferred: loopback hosts almost always speak plain HTTP during
+/// local development, everything else is assumed to be HTTPS.
 String capturedUrl({
   required String host,
   required String path,

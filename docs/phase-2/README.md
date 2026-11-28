@@ -19,7 +19,10 @@ the capture UI still needs to be built out.
 | Search | command-bar search over stored captures (method, URL, host, status, headers) backed by SQLite FTS5; results are a snapshot with a Clear bar that reloads the session |
 | Retention | newest 50 finished sessions and 20k exchanges per session by default (`--max-sessions`, `--max-session-exchanges`), applied at daemon startup and when a session stops; unreferenced bodies are removed after 24 h |
 | Session picker | command-bar session chip opens a list with state and counts; selecting loads the stored exchanges and follows live updates only for the active session |
-| Pause/resume + auto-follow | toolbar toggle; pause keeps the session and subscription, resume continues it; follow scrolls to new rows |
+| Pause/resume + auto-follow | toolbar toggle; pause keeps the session and subscription, resume continues it; Follow is scroll-aware (turns off when you scroll away from the bottom and back on when you return) and scrolls to new rows |
+| Keyboard navigation | Cmd/Ctrl+F focuses search, Escape clears it, Up/Down step the row selection (clamped) and keep the row visible; arrows are ignored while a text field has focus |
+| Copy actions | Overview copies the absolute URL or a `curl -X … -H …` command; header values with quotes/newlines are skipped and hop-by-hop headers are omitted |
+| Session picker details | relative start time (`2m ago` … date) and a `current` marker; paused-and-empty shows a Resume empty state |
 | System integration panel | **System** button: enable/disable the macOS system proxy for the primary service and trust/remove the CA, with status detection |
 
 The Phase 0 design spike moved to `lib/design_main.dart` (golden test only); the live screen reuses its
@@ -114,7 +117,7 @@ always re-check inside the built `.app`.
   flushed (~2/s) and is manually refreshed.
 - Captured duplicate header names are already collapsed by the model (last wins); added names are matched
   case-insensitively by the daemon.
-- Follow is a toolbar toggle, not scroll-aware (scrolling up does not disable it).
+
 - Session history loads up to 500 exchanges per session; no pagination yet. Historical sessions are read-only
   (no rename/delete, no live updates).
 - No connection retry: a daemon restart requires reopening the view.
@@ -125,7 +128,7 @@ always re-check inside the built `.app`.
 ## Next
 
 1. Wire `htk start/stop` and session switching into the command bar.
-2. Auto-follow + pause.
+2. Pagination for long sessions.
 3. Monaco-in-WebView for bodies/editing (S5).
 4. Replace TCP with a UDS-capable transport (or accept TCP as the desktop transport and update ADR-0001).
 5. Onboarding/cert wizard to reach parity with the design document.

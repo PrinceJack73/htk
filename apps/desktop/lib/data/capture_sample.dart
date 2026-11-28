@@ -11,6 +11,7 @@ class CapturedExchange {
     required this.status,
     required this.host,
     required this.path,
+    this.scheme = '',
     required this.size,
     required this.durationMs,
     required this.requestHeaders,
@@ -23,6 +24,9 @@ class CapturedExchange {
   final int status;
   final String host;
   final String path;
+
+  /// `http` or `https` when the daemon knows it; empty for sample rows.
+  final String scheme;
   final String size;
   final int durationMs;
   final Map<String, String> requestHeaders;
