@@ -98,8 +98,8 @@ The Flutter app can read live traffic from the daemon:
 # terminal 1 — grpc-dart has no Unix-socket transport, so expose TCP
 cd core && cargo run -p htk-cli -- daemon --grpc 127.0.0.1:8090
 
-# terminal 2
-cd apps/desktop && flutter run -d macos -t lib/live_main.dart
+# terminal 2 — live UI is the default entrypoint
+cd apps/desktop && flutter run -d macos
 ```
 
 Use the **System** button in the app to enable the macOS system proxy and trust the CA (both need an

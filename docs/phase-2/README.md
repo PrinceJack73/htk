@@ -10,13 +10,14 @@ the capture UI still needs to be built out.
 | Dart gRPC client (`lib/src/daemon/htk_client.dart`) | connect + bearer token, `StartSession`, `StreamEvents`, `GetBlobRange` |
 | Live model (`lib/src/daemon/live_capture.dart`) | maps events onto rows, lazy body fetch, dropped-event counter |
 | Live screen (`lib/screens/live_capture_screen.dart`) | virtualised list, header/body/overview inspector, connection states |
-| Entry point (`lib/live_main.dart`) | `flutter run -d macos -t lib/live_main.dart` |
+| Entry point (`lib/main.dart`) | plain `flutter run -d macos` starts the live UI; `-t lib/live_main.dart` is an alias |
 | Session picker | command-bar session chip opens a list with state and counts; selecting loads the stored exchanges and follows live updates only for the active session |
 | Pause/resume + auto-follow | toolbar toggle; pause keeps the session and subscription, resume continues it; follow scrolls to new rows |
 | System integration panel | **System** button: enable/disable the macOS system proxy for the primary service and trust/remove the CA, with status detection |
 
-The Phase 0 design spike (`lib/main.dart`) and its golden are untouched; the live screen reuses
-its design tokens, primitives and `CaptureRow`.
+The Phase 0 design spike moved to `lib/design_main.dart` (golden test only); the live screen reuses its
+design tokens, primitives and `CaptureRow`. Launching plain `flutter run` before this change opened the static
+spike, where nothing is clickable by design — a confusing failure mode now removed.
 
 ## Transport decision (important)
 

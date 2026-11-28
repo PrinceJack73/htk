@@ -1,7 +1,7 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:htk_desktop/main.dart';
+import 'package:htk_desktop/design_main.dart';
 
 void main() {
   testWidgets('app boots and renders the capture shell', (tester) async {
@@ -10,7 +10,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(const HtkApp());
+    await tester.pumpWidget(const HtkDesignApp());
     await tester.pump();
 
     expect(find.text('Recording'), findsOneWidget);

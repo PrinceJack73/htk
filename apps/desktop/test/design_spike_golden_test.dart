@@ -6,7 +6,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:htk_desktop/main.dart';
+import 'package:htk_desktop/design_main.dart';
 import 'package:htk_desktop/screens/capture_spike.dart';
 
 /// Goldens use Ahem unless real fonts are registered, so load the shipped ones.
@@ -45,7 +45,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(const HtkApp());
+    await tester.pumpWidget(const HtkDesignApp());
     await tester.pump(const Duration(milliseconds: 320));
 
     await expectLater(
