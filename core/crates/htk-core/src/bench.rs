@@ -206,6 +206,7 @@ async fn start_proxy() -> Result<SocketAddr> {
             ca,
             capture,
             timeout: Duration::from_secs(30),
+            max_body_bytes: 0,
         })
         .await;
     });

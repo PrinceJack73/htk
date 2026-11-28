@@ -89,6 +89,16 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1h — Storage slice: **PASS**
+
+- `Store`: SQLite (WAL) for exchange metadata, content-addressed blobs (`sha256`, zstd when smaller),
+  byte-range reads, dedupe, unit tests.
+- Proxy captures request/response bodies up to 1 MiB, removes chunked framing before storing, and attaches
+  `BlobRef`s to the exchange.
+- `ExchangeCompleted` carries body refs; `GetBlobRange` + `htk get-blob` fetch them over UDS.
+- Verified end to end: a chunked 589 B response was stored as a 577 B blob starting `<!doctype html>`, and the
+  full body plus a 40-byte range were read back through gRPC.
+
 ## S1g — UDS transport + server-side filters: **PASS**
 
 - Control plane now defaults to `~/.htk/htk.sock` (0600) via `serve_with_incoming`/`connect_with_connector`;

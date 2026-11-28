@@ -75,6 +75,9 @@ enum Command {
         /// JSONL capture file.
         #[arg(long, default_value = "~/.htk/capture.jsonl")]
         capture: String,
+        /// Durable store directory (SQLite + blobs).
+        #[arg(long, default_value = "~/.htk/store")]
+        store_dir: String,
         /// Bearer-token file, created with 0600 if absent.
         #[arg(long, default_value = "~/.htk/daemon-token")]
         token_file: String,
@@ -106,6 +109,31 @@ enum Command {
         /// Substring match on URL, method, status or client.
         #[arg(long, default_value = "")]
         text: String,
+    },
+
+    /// Fetch a stored body by blob id.
+    GetBlob {
+        /// Unix domain socket of the daemon.
+        #[arg(long, default_value = "~/.htk/htk.sock")]
+        socket: String,
+        /// Connect over TCP instead of a Unix socket.
+        #[arg(long)]
+        grpc: Option<SocketAddr>,
+        /// Bearer-token file.
+        #[arg(long, default_value = "~/.htk/daemon-token")]
+        token_file: String,
+        /// Blob id (sha256) from a capture event.
+        #[arg(long)]
+        id: String,
+        /// Byte offset.
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        /// Byte length; 0 means "to the end".
+        #[arg(long, default_value_t = 0)]
+        length: u64,
+        /// Write to this file instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -146,6 +174,7 @@ async fn main() -> Result<()> {
                 ca,
                 capture: sink,
                 timeout: Duration::from_secs(timeout),
+                max_body_bytes: 1024 * 1024,
             })
             .await
         }
@@ -155,6 +184,7 @@ async fn main() -> Result<()> {
             proxy,
             ca_dir,
             capture,
+            store_dir,
             token_file,
         } => {
             let transport = match grpc {
@@ -166,6 +196,7 @@ async fn main() -> Result<()> {
                 proxy,
                 ca_dir: expand(ca_dir),
                 capture: expand(capture),
+                store_dir: expand(store_dir),
                 token_file: expand(token_file),
             })
             .await
@@ -192,6 +223,33 @@ async fn main() -> Result<()> {
                 text,
             };
             daemon::tail(transport, &expand(token_file), filter).await
+        }
+        Command::GetBlob {
+            socket,
+            grpc,
+            token_file,
+            id,
+            offset,
+            length,
+            out,
+        } => {
+            let transport = match grpc {
+                Some(addr) => daemon::Transport::Tcp(addr),
+                None => daemon::Transport::Uds(expand(socket)),
+            };
+            let bytes =
+                daemon::get_blob(transport, &expand(token_file), &id, offset, length).await?;
+            match out {
+                Some(path) => {
+                    std::fs::write(&path, &bytes)?;
+                    println!("wrote {} bytes to {}", bytes.len(), path.display());
+                }
+                None => {
+                    use std::io::Write;
+                    std::io::stdout().write_all(&bytes)?;
+                }
+            }
+            Ok(())
         }
         Command::Bench {
             requests,

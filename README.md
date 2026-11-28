@@ -67,7 +67,15 @@ cargo run -p htk-cli -- tail --host example.com --method GET --status 2
 ```
 
 Use `--grpc 127.0.0.1:8090` on the daemon (and `--grpc` on `tail`) for TCP, which is required on Windows.
-The blob store, session control, replay and HAR export are the next Phase 1 slices
+
+Captured bodies are stored in `~/.htk/store` (SQLite + content-addressed blobs, ≤ 1 MiB each) and can be
+fetched by the id printed by `tail`:
+
+```sh
+cargo run -p htk-cli -- get-blob --id <sha256> --out /tmp/body.bin
+```
+
+Session control, replay and HAR export are the next Phase 1 slices
 ([`docs/phase-1`](docs/phase-1/README.md)).
 
 ## Documents

@@ -31,6 +31,8 @@ pub struct ProxyConfig {
     pub ca: Arc<Ca>,
     pub capture: CaptureBus,
     pub timeout: Duration,
+    /// Bodies larger than this are relayed but not stored (0 disables storage).
+    pub max_body_bytes: usize,
 }
 
 pub async fn run(config: ProxyConfig) -> Result<()> {
@@ -182,6 +184,12 @@ where
         body
     };
     let had_body = chunked || content_length > 0;
+    let request_body =
+        if body.is_empty() || config.max_body_bytes == 0 || body.len() > config.max_body_bytes {
+            None
+        } else {
+            config.capture.put_body(&body)
+        };
 
     let upstream_request = build_upstream_request(
         &method,
@@ -205,15 +213,29 @@ where
                 .connect(name, tcp)
                 .await
                 .with_context(|| format!("TLS connect to {host}"))?;
-            exchange(&mut upstream, upstream_request.as_bytes(), &body, client).await
+            exchange(
+                &mut upstream,
+                upstream_request.as_bytes(),
+                &body,
+                client,
+                config.max_body_bytes,
+            )
+            .await
         } else {
             let mut upstream = tcp;
-            exchange(&mut upstream, upstream_request.as_bytes(), &body, client).await
+            exchange(
+                &mut upstream,
+                upstream_request.as_bytes(),
+                &body,
+                client,
+                config.max_body_bytes,
+            )
+            .await
         }
     })
     .await;
 
-    let (status, response_headers, response_body_bytes) = match outcome {
+    let (status, response_headers, response_body_bytes, captured_response) = match outcome {
         Ok(Ok(result)) => result,
         Ok(Err(err)) => {
             warn!(%url, error = %err, "upstream failed");
@@ -242,9 +264,103 @@ where
         request_body_bytes: body.len(),
         response_body_bytes,
         client: peer.to_string(),
+        request_body,
+        response_body: if captured_response.is_empty() {
+            None
+        } else {
+            config.capture.put_body(&captured_response)
+        },
     });
 
     Ok(())
+}
+
+/// Accumulates the response payload for storage. Chunked framing is removed;
+/// `Content-Encoding` is left alone (decoded at the UI/blob layer).
+struct CaptureAccumulator {
+    limit: usize,
+    chunked: bool,
+    raw: Vec<u8>,
+    pending: Vec<u8>,
+    payload: Vec<u8>,
+    done: bool,
+    overflow: bool,
+}
+
+impl CaptureAccumulator {
+    fn new(limit: usize, chunked: bool) -> Self {
+        Self {
+            limit,
+            chunked,
+            raw: Vec::new(),
+            pending: Vec::new(),
+            payload: Vec::new(),
+            done: false,
+            overflow: false,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if self.limit == 0 || self.overflow || self.done {
+            return;
+        }
+
+        if !self.chunked {
+            if self.raw.len() + bytes.len() <= self.limit {
+                self.raw.extend_from_slice(bytes);
+            } else {
+                self.overflow = true;
+                self.raw.clear();
+            }
+            return;
+        }
+
+        self.pending.extend_from_slice(bytes);
+        loop {
+            let Some(line_end) = find(&self.pending, b"\r\n") else {
+                return;
+            };
+            let line = String::from_utf8_lossy(&self.pending[..line_end]).to_string();
+            let size_text = line.split(';').next().unwrap_or("").trim();
+            let Ok(size) = usize::from_str_radix(size_text, 16) else {
+                self.overflow = true;
+                self.payload.clear();
+                return;
+            };
+
+            if size == 0 {
+                self.done = true;
+                self.pending.clear();
+                return;
+            }
+
+            let chunk_start = line_end + 2;
+            if self.pending.len() < chunk_start + size + 2 {
+                return;
+            }
+
+            if self.payload.len() + size <= self.limit {
+                self.payload
+                    .extend_from_slice(&self.pending[chunk_start..chunk_start + size]);
+            } else {
+                self.overflow = true;
+                self.payload.clear();
+                return;
+            }
+            self.pending.drain(..chunk_start + size + 2);
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        if self.overflow {
+            return Vec::new();
+        }
+        if self.chunked {
+            self.payload
+        } else {
+            self.raw
+        }
+    }
 }
 
 async fn exchange<U, S>(
@@ -252,7 +368,8 @@ async fn exchange<U, S>(
     request: &[u8],
     body: &[u8],
     client: &mut S,
-) -> Result<(u16, Vec<(String, String)>, usize)>
+    capture_limit: usize,
+) -> Result<(u16, Vec<(String, String)>, usize, Vec<u8>)>
 where
     U: AsyncRead + AsyncWrite + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
@@ -269,9 +386,16 @@ where
     client.write_all(head.as_bytes()).await?;
     client.write_all(b"\r\n\r\n").await?;
     let mut body_bytes = 0usize;
+    let chunked_response = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+    });
+    let mut capture = CaptureAccumulator::new(capture_limit, chunked_response);
+
     if !leftover.is_empty() {
         client.write_all(&leftover).await?;
         body_bytes += leftover.len();
+        capture.push(&leftover);
     }
 
     let mut buf = vec![0u8; 16 * 1024];
@@ -288,10 +412,11 @@ where
         }
         client.write_all(&buf[..n]).await?;
         body_bytes += n;
+        capture.push(&buf[..n]);
     }
     client.flush().await?;
 
-    Ok((status, headers, body_bytes))
+    Ok((status, headers, body_bytes, capture.finish()))
 }
 
 async fn write_error<S>(client: &mut S, status: u16, message: &str) -> Result<()>
@@ -654,6 +779,38 @@ mod tests {
         let buffered = VecDeque::from(b"3\r\nhe".to_vec());
         let body = read_chunked_body(&mut input, buffered).await.unwrap();
         assert_eq!(body, b"hello");
+    }
+
+    #[test]
+    fn capture_passes_raw_bodies_through() {
+        let mut capture = CaptureAccumulator::new(1024, false);
+        capture.push(b"hello ");
+        capture.push(b"world");
+        assert_eq!(capture.finish(), b"hello world");
+    }
+
+    #[test]
+    fn capture_removes_chunked_framing() {
+        let mut capture = CaptureAccumulator::new(1024, true);
+        capture.push(b"f\r\n<!doctype html>");
+        capture.push(b"\r\nd\r\n<html></html>\r\n0\r\n\r\n");
+        assert_eq!(capture.finish(), b"<!doctype html><html></html>");
+    }
+
+    #[test]
+    fn capture_handles_split_chunk_headers() {
+        let mut capture = CaptureAccumulator::new(1024, true);
+        capture.push(b"4");
+        capture.push(b";ext=1\r\nWi");
+        capture.push(b"ki\r\n0\r\n\r\n");
+        assert_eq!(capture.finish(), b"Wiki");
+    }
+
+    #[test]
+    fn capture_drops_bodies_over_the_limit() {
+        let mut capture = CaptureAccumulator::new(8, false);
+        capture.push(b"0123456789");
+        assert!(capture.finish().is_empty());
     }
 
     #[tokio::test]

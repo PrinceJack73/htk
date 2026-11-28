@@ -1,6 +1,6 @@
 # ADR-0003 — SQLite + content-addressed blob store
 
-**Status:** accepted · Phase 0
+**Status:** accepted · Phase 0 — implemented (`Store`)
 
 ## Context
 
@@ -13,7 +13,8 @@ Captures routinely reach hundreds of MB (large bodies, long sessions), and the U
 - **Retention:** per-session policy (size cap, TTL, "drop bodies over N MB"). Eviction deletes blobs only when refcount hits zero.
 - **Migrations:** versioned SQL migrations, forward-only, run by the daemon at startup with a backup checkpoint.
 
-The UI never loads a body it is not displaying; large bodies are `mmap`ed and rendered by line range.
+Implemented in `core/crates/htk-core/src/store.rs`; bodies are capped at 1 MiB per exchange by default and
+`Content-Encoding` is preserved (decoded at the UI/blob layer). The UI never loads a body it is not displaying; large bodies are `mmap`ed and rendered by line range.
 
 ## Consequences
 

@@ -46,12 +46,13 @@ pub struct DaemonConfig {
     pub proxy: SocketAddr,
     pub ca_dir: PathBuf,
     pub capture: PathBuf,
+    pub store_dir: PathBuf,
     pub token_file: PathBuf,
 }
 
 pub async fn run(config: DaemonConfig) -> Result<()> {
     let token = load_or_create_token(&config.token_file)?;
-    let capture = CaptureBus::open(&config.capture)?;
+    let capture = CaptureBus::open_with_store(&config.capture, &config.store_dir)?;
 
     let ca = Arc::new(htk_core::Ca::create(&config.ca_dir)?);
     let proxy_config = ProxyConfig {
@@ -59,6 +60,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         ca,
         capture: capture.clone(),
         timeout: Duration::from_secs(120),
+        max_body_bytes: 1024 * 1024,
     };
     tokio::spawn(async move {
         if let Err(error) = htk_core::run(proxy_config).await {
@@ -76,6 +78,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
     }
     println!("  CA:       {}", config.ca_dir.join("ca.pem").display());
     println!("  capture:  {}", config.capture.display());
+    println!("  store:    {}", config.store_dir.display());
     println!("  token:    {}", config.token_file.display());
     println!();
     println!("Stream events with:");
@@ -209,6 +212,14 @@ fn headers_event(exchange: &Exchange, session: &str, sequence: &AtomicU64) -> Ca
     }
 }
 
+fn to_proto_blob(blob: &htk_core::BlobRef) -> htk_proto::v1::BlobRef {
+    htk_proto::v1::BlobRef {
+        blob_id: blob.id.clone(),
+        size: blob.size,
+        compression: blob.compression.clone(),
+    }
+}
+
 fn completed_event(exchange: &Exchange, session: &str, sequence: &AtomicU64) -> CaptureEvent {
     CaptureEvent {
         session_id: session.to_string(),
@@ -222,6 +233,8 @@ fn completed_event(exchange: &Exchange, session: &str, sequence: &AtomicU64) -> 
                 ttfb_ms: exchange.duration_ms.min(u32::MAX as u64) as u32,
                 ..Default::default()
             }),
+            request_body: exchange.request_body.as_ref().map(to_proto_blob),
+            response_body: exchange.response_body.as_ref().map(to_proto_blob),
         })),
     }
 }
@@ -321,9 +334,46 @@ impl CaptureService for Daemon {
         request: Request<GetBlobRangeRequest>,
     ) -> Result<Response<BlobChunk>, Status> {
         authorize(&request, &self.token)?;
-        Err(Status::unimplemented(
-            "blob store lands with the storage slice",
-        ))
+        let request = request.into_inner();
+
+        if !self.capture.has_store() {
+            return Err(Status::failed_precondition(
+                "this daemon was started without a store",
+            ));
+        }
+
+        let (bytes, last) = if request.length == 0 {
+            let mut collected = Vec::new();
+            let mut offset = request.offset;
+            loop {
+                let chunk = self
+                    .capture
+                    .get_blob_range(&request.blob_id, offset, 64 * 1024)
+                    .ok_or_else(|| Status::not_found("unknown blob"))?;
+                if chunk.is_empty() {
+                    break;
+                }
+                offset += chunk.len() as u64;
+                collected.extend_from_slice(&chunk);
+                if chunk.len() < 64 * 1024 {
+                    break;
+                }
+            }
+            (collected, true)
+        } else {
+            let chunk = self
+                .capture
+                .get_blob_range(&request.blob_id, request.offset, request.length)
+                .ok_or_else(|| Status::not_found("unknown blob"))?;
+            (chunk, true)
+        };
+
+        Ok(Response::new(BlobChunk {
+            blob_id: request.blob_id,
+            offset: request.offset,
+            data: bytes,
+            last,
+        }))
     }
 
     async fn update_filter(
@@ -443,6 +493,32 @@ async fn connect(transport: &Transport) -> Result<CaptureServiceClient<tonic::tr
     }
 }
 
+/// `htk get-blob` — fetch a stored body by id.
+pub async fn get_blob(
+    transport: Transport,
+    token_file: &Path,
+    blob_id: &str,
+    offset: u64,
+    length: u64,
+) -> Result<Vec<u8>> {
+    let token = load_or_create_token(token_file)?;
+    let mut client = connect(&transport).await?;
+
+    let mut request = Request::new(GetBlobRangeRequest {
+        blob_id: blob_id.to_string(),
+        offset,
+        length,
+    });
+    request.metadata_mut().insert(
+        "authorization",
+        tonic::metadata::MetadataValue::try_from(format!("Bearer {token}"))
+            .context("token metadata")?,
+    );
+
+    let response = client.get_blob_range(request).await?.into_inner();
+    Ok(response.data)
+}
+
 /// `htk tail` — stream capture events for the daemon.
 pub async fn tail(transport: Transport, token_file: &Path, filter: Filter) -> Result<()> {
     let token = load_or_create_token(token_file)?;
@@ -502,6 +578,12 @@ pub async fn tail(transport: Transport, token_file: &Path, filter: Filter) -> Re
                     "← {} {} {} ({} ms, {} B)",
                     completed.status_code, method, url, elapsed, completed.response_body_bytes
                 );
+                if let Some(blob) = &completed.response_body {
+                    println!(
+                        "  body {} ({} B, {})",
+                        blob.blob_id, blob.size, blob.compression
+                    );
+                }
             }
             Some(capture_event::Event::Stats(stats)) => {
                 eprintln!("! dropped {} events (backpressure)", stats.dropped_events);
@@ -559,6 +641,8 @@ mod tests {
             request_body_bytes: 0,
             response_body_bytes: 0,
             client: "127.0.0.1:5000".to_string(),
+            request_body: None,
+            response_body: None,
         }
     }
 

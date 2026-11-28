@@ -11,13 +11,14 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | gRPC control plane with bearer auth (`~/.htk/daemon-token`, 0600) | `htk daemon`, wrong token → `Unauthenticated` |
 | Unix domain socket transport (`~/.htk/htk.sock`, 0600) with TCP fallback | `htk daemon --socket …` / `--grpc …`, verified with `htk tail` |
 | Server-side session + filter semantics (hosts, methods, status class, text) | `htk tail --host example.com --method GET`; unit tests in `daemon.rs` |
+| SQLite metadata store (WAL) + content-addressed zstd blob store | `Store` unit tests; `~/.htk/store/{htk.db,blobs}` |
+| Bounded body capture (≤ 1 MiB), de-chunked before storage | 589 B chunked response stored as a 577 B blob, starting `<!doctype` |
+| `GetBlobRange` + `htk get-blob` | full body and byte ranges fetched over UDS |
 
 ## Next
 
 | Slice | Notes |
 |---|---|
-| SQLite metadata store + content-addressed blobs | ADR-0003; bodies never cross the UI bridge |
-| `GetBlobRange` | needs the blob store; chunked reads with mmap on desktop |
 | Session control | start/stop actually toggles capture; sessions become real rows |
 | Replay | `ReplayExchange` with header/body overrides |
 | HAR export | `ExportSession` + round-trip fixtures |

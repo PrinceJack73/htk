@@ -7,11 +7,13 @@ pub mod bench;
 pub mod ca;
 pub mod capture;
 pub mod proxy;
+pub mod store;
 
 pub use bench::{run as run_bench, BenchConfig, BenchReport, Stats};
 pub use ca::Ca;
 pub use capture::{CaptureBus, CaptureSink, Exchange};
 pub use proxy::{run, ProxyConfig};
+pub use store::{BlobRef, Store};
 
 /// Install the process-wide rustls crypto provider exactly once.
 pub fn init_crypto() {

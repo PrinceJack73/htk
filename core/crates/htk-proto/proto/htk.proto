@@ -94,6 +94,10 @@ message ExchangeCompleted {
   uint32 status_code = 3;
   uint64 response_body_bytes = 4;
   Timing timing = 5;
+  // Present when the body was captured and stored (bounded by the daemon's
+  // max body size). Fetch with GetBlobRange.
+  BlobRef request_body = 6;
+  BlobRef response_body = 7;
 }
 
 message Timing {
