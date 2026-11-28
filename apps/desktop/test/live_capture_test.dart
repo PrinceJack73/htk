@@ -6,6 +6,8 @@ import 'package:fixnum/fixnum.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:htk_desktop/design/icons.dart';
+import 'package:htk_desktop/design/primitives.dart';
 import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/live_capture_screen.dart';
 import 'package:htk_desktop/src/daemon/daemon_launcher.dart';
@@ -35,6 +37,7 @@ class _FakeClient implements CaptureClient {
   String rulesJson = '{"rules": []}';
   String? lastRulesJson;
   List<PausedRequest> pausedRequests = const [];
+  int listPausedCalls = 0;
   String? lastResolvedPauseId;
   bool? lastResolveContinue;
   List<(String, String)> lastResolveHeaders = const [];
@@ -120,7 +123,10 @@ class _FakeClient implements CaptureClient {
   }
 
   @override
-  Future<List<PausedRequest>> listPaused() async => pausedRequests;
+  Future<List<PausedRequest>> listPaused() async {
+    listPausedCalls++;
+    return pausedRequests;
+  }
 
   @override
   Future<void> resolvePaused(
@@ -449,6 +455,16 @@ List<StoredExchange> _storedRows(int count) => [
       responseHeaders: [Header(name: 'content-type', value: 'text/plain')],
     ),
 ];
+
+PausedRequest _pausedRequest(String id) => PausedRequest(
+  id: id,
+  method: 'POST',
+  url: 'https://api.test/$id',
+  headers: [Header(name: 'x-original', value: '1')],
+  body: Uint8List.fromList(utf8.encode('original')),
+  bodyBytes: Int64(8),
+  ruleName: 'pause',
+);
 
 void main() {
   test('maps daemon events onto rows and fetches the body', () async {
@@ -2400,6 +2416,160 @@ void main() {
 
     expect(find.text('Waiting for traffic'), findsOneWidget);
     expect(find.text('paused'), findsNothing);
+  });
+
+  testWidgets('rail badge counts paused exchanges', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('rail-pause-badge')), findsNothing);
+
+    client.pausedRequests = [_pausedRequest('ex_1'), _pausedRequest('ex_2')];
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+
+    final badge = find.byKey(const ValueKey('rail-pause-badge'));
+    expect(badge, findsOneWidget);
+    expect(
+      find.descendant(of: badge, matching: find.text('2')),
+      findsOneWidget,
+    );
+
+    // Resolving drops the count back to one and the badge follows immediately,
+    // without waiting for the next poll.
+    client.pausedRequests = [_pausedRequest('ex_1')];
+    await tester.tap(find.text('Abort'));
+    await tester.pump();
+    await tester.pump();
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('rail-pause-badge')),
+        matching: find.text('1'),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('a new pause auto-opens and closing keeps it closed', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byType(PausedOverlay), findsNothing);
+
+    client.pausedRequests = [_pausedRequest('ex_1')];
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(find.byType(PausedOverlay), findsOneWidget);
+
+    // Closing with the count unchanged does not reopen on the next poll.
+    await tester.tap(find.text('Close'));
+    await tester.pump();
+    expect(find.byType(PausedOverlay), findsNothing);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(find.byType(PausedOverlay), findsNothing);
+
+    // A further increase (1 -> 2) auto-opens again.
+    client.pausedRequests = [_pausedRequest('ex_1'), _pausedRequest('ex_2')];
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(find.byType(PausedOverlay), findsOneWidget);
+  });
+
+  testWidgets('a new pause does not auto-open over the rules overlay', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(
+      find.byWidgetPredicate(
+        (widget) => widget is RailButton && widget.icon == HtkIcon.rules,
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(find.byType(RulesOverlay), findsOneWidget);
+
+    client.pausedRequests = [_pausedRequest('ex_1')];
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(find.byType(PausedOverlay), findsNothing);
+    expect(find.byKey(const ValueKey('rail-pause-badge')), findsOneWidget);
+  });
+
+  testWidgets('the rail pause button opens the panel manually', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('rail-pause')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byType(PausedOverlay), findsOneWidget);
+    expect(find.text('Paused exchanges'), findsOneWidget);
+  });
+
+  testWidgets('paused polling stops when the screen is disposed', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+    expect(client.listPausedCalls, greaterThan(0));
+
+    await tester.pumpWidget(const SizedBox());
+    final calls = client.listPausedCalls;
+    await tester.pump(const Duration(seconds: 6));
+    expect(client.listPausedCalls, calls);
   });
 
   testWidgets('filters rows by method, status and host, and Clear restores', (

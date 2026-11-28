@@ -300,10 +300,17 @@ mod tests {
     #[tokio::test]
     async fn timeout_continues_unchanged() {
         let store = std::sync::Arc::new(PauseStore::new(Duration::from_millis(80)));
+        assert_eq!(store.timeout(), Duration::from_millis(80));
         let waiting = std::sync::Arc::clone(&store);
         let task = tokio::spawn(async move { waiting.pause(request("ex_4")).await });
         assert!(matches!(task.await.expect("task"), PauseOutcome::Timeout));
         assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn default_uses_the_shared_pause_timeout() {
+        assert_eq!(PauseStore::default().timeout(), PAUSE_TIMEOUT);
+        assert_eq!(PAUSE_TIMEOUT, Duration::from_secs(120));
     }
 
     #[test]

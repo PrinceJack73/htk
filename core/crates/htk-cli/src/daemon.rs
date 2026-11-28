@@ -59,6 +59,9 @@ pub struct DaemonConfig {
     pub upstream_cas: Vec<PathBuf>,
     /// Interception rules file (JSON).
     pub rules: PathBuf,
+    /// How long a breakpoint waits for a client decision before continuing the
+    /// exchange unchanged.
+    pub pause_timeout_secs: u64,
 }
 
 /// Replays are best-effort debugging calls; 30 s covers a slow origin without
@@ -99,7 +102,9 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         )?))
     };
     let rules = Arc::new(htk_core::RuleStore::open(&config.rules)?);
-    let pause = Arc::new(htk_core::PauseStore::default());
+    let pause = Arc::new(htk_core::PauseStore::new(Duration::from_secs(
+        config.pause_timeout_secs,
+    )));
     let proxy_config = ProxyConfig {
         listen: config.proxy,
         ca,
@@ -129,6 +134,10 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
     println!("  capture:  {}", config.capture.display());
     println!("  store:    {}", config.store_dir.display());
     println!("  token:    {}", config.token_file.display());
+    println!(
+        "  pause:    {} s breakpoint timeout",
+        config.pause_timeout_secs
+    );
     println!();
     println!("Stream events with:");
     let tail_hint = match &config.transport {

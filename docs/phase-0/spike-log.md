@@ -11,6 +11,23 @@ Recorded measurements and findings. Update after every spike run.
 | Flutter / Dart | 3.50.1 / 3.14.0 |
 | Date | 2026-11-28 |
 
+## S1s3 — Breakpoint badge, auto-open and configurable timeout: **PASS**
+
+- Daemon: `htk daemon --pause-timeout-secs <u64>` (default 120) is threaded into
+  `PauseStore::new(Duration::from_secs(..))`; the startup banner prints the effective value.
+  `PauseStore::default()` still uses the core `PAUSE_TIMEOUT` (120 s), so test constructors are unchanged.
+- Live screen: while connected it polls `ListPaused` every 2 s. The rail pause button carries a
+  warn-coloured count badge. A growing count auto-opens `PausedOverlay` when no other overlay is open;
+  closing the panel leaves it closed while the count is unchanged, and a further increase reopens it.
+  Polling stops on disconnect and is cancelled in `dispose`.
+- Resolves still refresh the panel and now report the fresh list back to the screen, so the badge updates
+  immediately instead of waiting for the next tick.
+- Coverage: configured-timeout and default pause unit tests; CLI parse tests for the flag and default;
+  widget tests for the badge count, 0→1 auto-open, closed-with-unchanged count, re-open on 1→2, no
+  auto-open over the rules overlay, manual rail open, and timer cancellation on dispose.
+  `flutter analyze` clean; `flutter test` 137 passed, 1 skipped; `cargo clippy` clean;
+  `cargo test --workspace` 106 passed.
+
 ## S1s2 — WebSocket Frames list (filters + selection): **PASS**
 
 - The inspector's Frames tab is now a purpose-built `FrameList` widget (design primitives only) instead of
@@ -169,7 +186,8 @@ Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are
   redirect (rejecting non-http(s)), and response header actions edit the origin's 101 before capture.
   Mocks do not apply to WebSockets in v1.
 - **Breakpoints.** `pause_request` registers the request in a shared `PauseStore` (method, URL, headers,
-  bounded body, rule name) and waits up to 120 s. `ListPaused`/`ResolvePaused` expose CONTINUE (with optional
+  bounded body, rule name) and waits up to the configured pause timeout (`--pause-timeout-secs`, 120 s
+  default). `ListPaused`/`ResolvePaused` expose CONTINUE (with optional
   header/body replacement) and ABORT (403, captured as `protocol=aborted`); a timeout continues unchanged.
   The desktop rail's pause button opens the breakpoint panel.
 - Verified: cumulative headers reach the origin and post-mock rules do not run; 404 status-only and 201
@@ -183,8 +201,8 @@ Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are
   after rule rewriting (headers + body, 10 MiB cap) and registers a `PauseStore` entry with
   `direction=response`, status, method, URL, headers, the full body, its length and the rule name. The
   buffered response is the one the client sees: rules apply first, then the pause. A body above the cap
-  skips the pause with a warning and relays untouched. Mocks still win. Timeouts (120 s default) send the
-  buffered response unchanged.
+  skips the pause with a warning and relays untouched. Mocks still win. Timeouts (configured with
+  `--pause-timeout-secs`, 120 s default) send the buffered response unchanged.
 - `ResolvePaused` now carries an optional `override_status`; CONTINUE applies status/headers/body and
   re-frames with an exact `Content-Length` (dropping `transfer-encoding` and, when the body changes,
   `content-encoding`). ABORT answers 502 and records the exchange as `protocol=aborted`. The proto additions

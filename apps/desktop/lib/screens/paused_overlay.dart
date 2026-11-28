@@ -2,7 +2,7 @@
 ///
 /// A matching `pause_request`/`pause_response` rule holds the exchange until
 /// Continue (with optional status/header/body edits) or Abort is sent here, or
-/// the daemon's 120 s timeout continues it unchanged.
+/// the daemon's configured pause timeout continues it unchanged.
 library;
 
 import 'dart:async';
@@ -20,10 +20,19 @@ import '../src/proto/htk.pb.dart';
 import '../src/rules/rules_model.dart';
 
 class PausedOverlay extends StatefulWidget {
-  const PausedOverlay({super.key, required this.client, required this.onClose});
+  const PausedOverlay({
+    super.key,
+    required this.client,
+    required this.onClose,
+    this.onChanged,
+  });
 
   final CaptureClient client;
   final VoidCallback onClose;
+
+  /// Reports each freshly loaded list so the rail badge can update immediately
+  /// (for example right after a resolve).
+  final ValueChanged<List<PausedRequest>>? onChanged;
 
   @override
   State<PausedOverlay> createState() => _PausedOverlayState();
@@ -83,6 +92,7 @@ class _PausedOverlayState extends State<PausedOverlay> {
     try {
       final paused = await widget.client.listPaused();
       if (!mounted) return;
+      widget.onChanged?.call(paused);
       setState(() {
         _paused = paused;
         _loading = false;

@@ -89,6 +89,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool _startingDaemon = false;
   bool _onboardingDismissed = false;
   bool _pausedOpen = false;
+  List<PausedRequest> _paused = const [];
+  int _pausedCount = 0;
+  Timer? _pausePoll;
+  bool _pausePollBusy = false;
   bool _replayBusy = false;
   String? _replayStatus;
   List<WebSocketFrame> _frames = const [];
@@ -147,6 +151,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   /// How close to the bottom still counts as "at the bottom" when following.
   static const double _followThreshold = 2;
 
+  /// Breakpoint badge polling cadence.
+  static const Duration _pausePollInterval = Duration(seconds: 2);
+
   @override
   void initState() {
     super.initState();
@@ -170,6 +177,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         _bodyExchangeId = source.selectedId;
       });
       _lastRowCount = source.rows.length;
+      _syncPausePolling();
       unawaited(_refreshSystem());
     } catch (exception) {
       if (!mounted) return;
@@ -253,6 +261,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     if (_source?.connected == false) {
       unawaited(_checkOrphanProxy());
     }
+    _syncPausePolling();
     final count = _filter.isActive
         ? _filteredRows.length
         : (_source?.rows.length ?? 0);
@@ -285,6 +294,74 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
 
   List<IndexedCapture> get _filteredRows =>
       _filter.applyIndexed(_source?.rows ?? const []);
+
+  /// Poll the daemon for breakpoints while connected so the rail badge stays
+  /// current and a new pause can open the panel on its own. The timer stops on
+  /// disconnect and in [dispose].
+  void _syncPausePolling() {
+    final connected = _source?.connected ?? false;
+    if (!connected) {
+      _pausePoll?.cancel();
+      _pausePoll = null;
+      _pausePollBusy = false;
+      if (_pausedCount != 0 || _paused.isNotEmpty) {
+        _paused = const [];
+        _pausedCount = 0;
+        if (mounted) setState(() {});
+      }
+      return;
+    }
+    if (_pausePoll != null) return;
+    _pausePoll = Timer.periodic(_pausePollInterval, (_) {
+      unawaited(_refreshPaused());
+    });
+    unawaited(_refreshPaused());
+  }
+
+  Future<void> _refreshPaused() async {
+    final source = _source;
+    if (!mounted || source == null || !source.connected || _pausePollBusy) {
+      return;
+    }
+    _pausePollBusy = true;
+    try {
+      final paused = await source.client.listPaused();
+      if (!mounted || !identical(source, _source) || !source.connected) {
+        return;
+      }
+      _applyPaused(paused);
+    } catch (_) {
+      // Badge polling is best-effort; the panel reports its own load errors.
+    } finally {
+      _pausePollBusy = false;
+    }
+  }
+
+  /// Adopt a fresh breakpoint list. A growing count opens the panel unless the
+  /// user already has one open (or is in another modal flow); a count that is
+  /// unchanged never reopens a panel the user closed.
+  void _applyPaused(List<PausedRequest> paused) {
+    if (!mounted) return;
+    final count = paused.length;
+    final grew = count > _pausedCount;
+    final canAutoOpen =
+        !_pausedOpen &&
+        !_setupOpen &&
+        !_sessionsOpen &&
+        !_rulesOpen &&
+        !_viewsOpen;
+    setState(() {
+      _paused = paused;
+      _pausedCount = count;
+      if (grew && canAutoOpen) _pausedOpen = true;
+    });
+  }
+
+  void _openPaused() {
+    if (_source == null) return;
+    setState(() => _pausedOpen = true);
+    unawaited(_refreshPaused());
+  }
 
   Future<void> _loadViews() async {
     final views = await _viewsStore.load();
@@ -409,6 +486,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   @override
   void dispose() {
     _searchDebounce?.cancel();
+    _pausePoll?.cancel();
     _searchController.dispose();
     _hostFilterController.dispose();
     _hostFilterFocus.dispose();
@@ -903,8 +981,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       _Rail(
+                        pausedCount: _pausedCount,
                         onOpenRules: () => setState(() => _rulesOpen = true),
-                        onOpenPaused: () => setState(() => _pausedOpen = true),
+                        onOpenPaused: () => _openPaused(),
                       ),
                       const Hairline(axis: Axis.vertical),
                       Expanded(flex: 61, child: _buildList()),
@@ -938,6 +1017,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
             if (_pausedOpen && _source != null)
               PausedOverlay(
                 client: _source!.client,
+                onChanged: _applyPaused,
                 onClose: () => setState(() => _pausedOpen = false),
               ),
             if (_setupOpen)
@@ -2158,8 +2238,9 @@ class _SearchBanner extends StatelessWidget {
 }
 
 class _Rail extends StatelessWidget {
-  const _Rail({this.onOpenRules, this.onOpenPaused});
+  const _Rail({this.pausedCount = 0, this.onOpenRules, this.onOpenPaused});
 
+  final int pausedCount;
   final VoidCallback? onOpenRules;
   final VoidCallback? onOpenPaused;
 
@@ -2174,7 +2255,13 @@ class _Rail extends StatelessWidget {
         children: [
           const RailButton(icon: HtkIcon.globe, selected: true),
           RailButton(icon: HtkIcon.rules, onTap: onOpenRules),
-          RailButton(icon: HtkIcon.pause, onTap: onOpenPaused),
+          RailButton(
+            key: const ValueKey('rail-pause'),
+            icon: HtkIcon.pause,
+            onTap: onOpenPaused,
+            badge: pausedCount,
+            badgeKey: const ValueKey('rail-pause-badge'),
+          ),
           const RailButton(icon: HtkIcon.certificate),
           const Spacer(),
           const RailButton(icon: HtkIcon.device),

@@ -204,11 +204,19 @@ class RailButton extends StatefulWidget {
     required this.icon,
     this.selected = false,
     this.onTap,
+    this.badge,
+    this.badgeKey,
   });
 
   final HtkIcon icon;
   final bool selected;
   final VoidCallback? onTap;
+
+  /// Optional small count in the corner (for example pending breakpoints).
+  final int? badge;
+
+  /// Identifies the badge for tests and semantics when [badge] is shown.
+  final Key? badgeKey;
 
   @override
   State<RailButton> createState() => _RailButtonState();
@@ -220,6 +228,7 @@ class _RailButtonState extends State<RailButton> {
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
+    final badge = widget.badge ?? 0;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
@@ -238,12 +247,38 @@ class _RailButtonState extends State<RailButton> {
                     : const Color(0x00000000),
             borderRadius: const BorderRadius.all(HtkRadius.control),
           ),
-          child: Center(
-            child: HtkGlyph(
-              widget.icon,
-              size: 17,
-              color: widget.selected ? c.signal : c.textSecondary,
-            ),
+          child: Stack(
+            children: [
+              Center(
+                child: HtkGlyph(
+                  widget.icon,
+                  size: 17,
+                  color: widget.selected ? c.signal : c.textSecondary,
+                ),
+              ),
+              if (badge > 0)
+                Positioned(
+                  top: 2,
+                  right: 2,
+                  child: Container(
+                    key: widget.badgeKey,
+                    constraints: const BoxConstraints(minWidth: 14),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 3,
+                      vertical: 1,
+                    ),
+                    decoration: BoxDecoration(
+                      color: c.warn,
+                      borderRadius: const BorderRadius.all(HtkRadius.pill),
+                    ),
+                    child: Text(
+                      badge > 99 ? '99+' : '$badge',
+                      textAlign: TextAlign.center,
+                      style: HtkType.pill.copyWith(color: c.canvas),
+                    ),
+                  ),
+                ),
+            ],
           ),
         ),
       ),

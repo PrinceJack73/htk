@@ -8,6 +8,9 @@ use tracing_subscriber::{fmt, EnvFilter};
 mod daemon;
 mod system_proxy;
 
+/// Default breakpoint wait, shared with `htk_core::pause::PAUSE_TIMEOUT`.
+const DEFAULT_PAUSE_TIMEOUT_SECS: u64 = htk_core::pause::PAUSE_TIMEOUT.as_secs();
+
 #[derive(Parser)]
 #[command(
     name = "htk",
@@ -101,6 +104,10 @@ enum Command {
         /// Interception rules JSON (created empty if absent).
         #[arg(long, default_value = "~/.htk/rules.json")]
         rules: String,
+        /// How long a breakpoint waits for a client decision before continuing
+        /// the exchange unchanged.
+        #[arg(long, default_value_t = DEFAULT_PAUSE_TIMEOUT_SECS)]
+        pause_timeout_secs: u64,
     },
 
     /// Stream capture events from a running daemon.
@@ -418,6 +425,7 @@ async fn main() -> Result<()> {
             max_session_exchanges,
             upstream_cas,
             rules,
+            pause_timeout_secs,
         } => {
             let transport = transport(grpc, socket.clone());
             daemon::run(daemon::DaemonConfig {
@@ -434,6 +442,7 @@ async fn main() -> Result<()> {
                     .map(|path| expand(path.display().to_string()))
                     .collect(),
                 rules: expand(rules),
+                pause_timeout_secs,
             })
             .await
         }
@@ -799,4 +808,33 @@ fn expand(path: String) -> PathBuf {
         }
     }
     PathBuf::from(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn daemon_pause_timeout(args: &[&str]) -> u64 {
+        let cli = Cli::try_parse_from(args).expect("parse");
+        match cli.command {
+            Command::Daemon {
+                pause_timeout_secs, ..
+            } => pause_timeout_secs,
+            _ => panic!("expected a daemon command"),
+        }
+    }
+
+    #[test]
+    fn daemon_pause_timeout_defaults_to_120_seconds() {
+        assert_eq!(DEFAULT_PAUSE_TIMEOUT_SECS, 120);
+        assert_eq!(daemon_pause_timeout(&["htk", "daemon"]), 120);
+    }
+
+    #[test]
+    fn daemon_accepts_a_pause_timeout() {
+        assert_eq!(
+            daemon_pause_timeout(&["htk", "daemon", "--pause-timeout-secs", "5"]),
+            5
+        );
+    }
 }
