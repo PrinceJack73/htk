@@ -307,6 +307,7 @@ fn to_stored_exchange(exchange: &Exchange) -> StoredExchange {
         response_body_bytes: exchange.response_body_bytes as u64,
         tls: exchange.tls,
         http_version: exchange.protocol.clone(),
+        trailers: to_proto_headers(&exchange.trailers),
         request_headers: to_proto_headers(&exchange.request_headers),
         response_headers: to_proto_headers(&exchange.response_headers),
         request_body: exchange.request_body.as_ref().map(to_proto_blob),
@@ -337,6 +338,7 @@ fn completed_event(exchange: &Exchange, session: &str, sequence: &AtomicU64) -> 
             }),
             request_body: exchange.request_body.as_ref().map(to_proto_blob),
             response_body: exchange.response_body.as_ref().map(to_proto_blob),
+            trailers: to_proto_headers(&exchange.trailers),
         })),
     }
 }
@@ -734,6 +736,7 @@ impl CaptureService for Daemon {
                     .map_err(|error| Status::internal(error.to_string()))?,
             )
         };
+        let trailers: Vec<(String, String)> = Vec::new();
         let completed = ExchangeCompleted {
             exchange_id: replay_id.clone(),
             ended_at_unix_ms: now_ms + outcome.response.duration_ms as i64,
@@ -745,6 +748,7 @@ impl CaptureService for Daemon {
             }),
             request_body: request_stored.as_ref().map(to_proto_blob),
             response_body: response_stored.as_ref().map(to_proto_blob),
+            trailers: to_proto_headers(&trailers),
         };
 
         // Replays are first-class traffic: record them so they appear as rows
@@ -762,6 +766,7 @@ impl CaptureService for Daemon {
             protocol: "http/1.1".to_string(),
             request_headers: outcome.request_headers.clone(),
             response_headers: outcome.response.headers.clone(),
+            trailers: Vec::new(),
             request_body_bytes: outcome.request_body.len(),
             response_body_bytes: outcome.response.body.len(),
             client: "replay".to_string(),
@@ -1227,6 +1232,7 @@ mod tests {
             protocol: "http/1.1".to_string(),
             request_headers: Vec::new(),
             response_headers: Vec::new(),
+            trailers: Vec::new(),
             request_body_bytes: 0,
             response_body_bytes: 0,
             client: "127.0.0.1:5000".to_string(),

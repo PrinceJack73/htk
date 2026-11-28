@@ -107,6 +107,8 @@ message ExchangeCompleted {
   // max body size). Fetch with GetBlobRange.
   BlobRef request_body = 6;
   BlobRef response_body = 7;
+  // HTTP trailers received after the body (for example gRPC status).
+  repeated Header trailers = 8;
 }
 
 message Timing {
@@ -244,6 +246,7 @@ message StoredExchange {
   BlobRef response_body = 13;
   // Upstream protocol that carried the exchange: `h2` or `http/1.1`.
   string http_version = 14;
+  repeated Header trailers = 15;
 }
 
 message StreamEventsRequest {

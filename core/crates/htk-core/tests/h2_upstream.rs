@@ -42,15 +42,32 @@ async fn https_origin_on_h2_is_relayed_to_an_http11_client() {
             // Handle each stream separately so the connection keeps being
             // driven (needed for flow-control updates on large uploads).
             tokio::spawn(async move {
-                let line = format!(
-                    "{} {}",
-                    request.method(),
-                    request
-                        .uri()
-                        .path_and_query()
-                        .map(|value| value.as_str())
-                        .unwrap_or_default()
-                );
+                let path = request
+                    .uri()
+                    .path_and_query()
+                    .map(|value| value.as_str().to_string())
+                    .unwrap_or_default();
+                if path == "/trailers" {
+                    let recorded = Arc::clone(&recorded);
+                    let response = http::Response::builder()
+                        .status(200)
+                        .header("x-origin", "h2")
+                        .body(())
+                        .expect("response");
+                    let mut send = respond
+                        .send_response(response, false)
+                        .expect("send response head");
+                    send.send_data(bytes::Bytes::from_static(b"{}"), false)
+                        .expect("body");
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                    trailers.insert("grpc-message", http::HeaderValue::from_static("OK"));
+                    send.send_trailers(trailers).expect("trailers");
+                    *recorded.lock().expect("seen") =
+                        Some((format!("GET {path}"), String::new(), Vec::new(), Vec::new()));
+                    return;
+                }
+                let line = format!("{} {}", request.method(), path);
                 let authority = request
                     .uri()
                     .authority()
@@ -121,6 +138,38 @@ async fn https_origin_on_h2_is_relayed_to_an_http11_client() {
     assert!(headers
         .iter()
         .all(|(name, _)| name != "host" && name != "connection"));
+
+    // A length-less h2 response with trailers is relayed as chunked h1 with
+    // the trailers appended.
+    let response = http_request(
+        proxy_addr,
+        format!(
+            "GET https://localhost:{}/trailers HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Connection: close\r\n\r\n",
+            origin_addr.port()
+        ),
+    )
+    .await;
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "response:\n{response}"
+    );
+    assert!(
+        response.contains("Transfer-Encoding: chunked"),
+        "response:\n{response}"
+    );
+    assert!(response.contains("2\r\n{}\r\n"), "response:\n{response}");
+    assert!(response.contains("0\r\n"), "response:\n{response}");
+    assert!(
+        response.contains("grpc-status: 0\r\n"),
+        "response:\n{response}"
+    );
+    assert!(
+        response.contains("grpc-message: OK\r\n"),
+        "response:\n{response}"
+    );
+    assert!(response.ends_with("\r\n\r\n"), "response:\n{response}");
 }
 
 #[tokio::test]

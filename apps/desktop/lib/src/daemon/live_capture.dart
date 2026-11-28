@@ -30,6 +30,7 @@ class _LiveExchange {
   final bool tls;
 
   String protocol = 'http/1.1';
+  Map<String, String> trailers = const {};
   int status = 0;
   int durationMs = 0;
   int responseBytes = 0;
@@ -164,6 +165,7 @@ class LiveCaptureSource extends ChangeNotifier {
           ..protocol = stored.httpVersion.isEmpty
               ? 'http/1.1'
               : stored.httpVersion
+          ..trailers = _toMap(stored.trailers)
           ..durationMs = stored.durationMs.toInt()
           ..responseBytes = stored.responseBodyBytes.toInt()
           ..requestHeaders = _toMap(stored.requestHeaders)
@@ -420,6 +422,7 @@ class LiveCaptureSource extends ChangeNotifier {
         final exchange = _exchanges[completed.exchangeId];
         if (exchange == null) return;
         exchange.status = completed.statusCode;
+        exchange.trailers = _toMap(completed.trailers);
         exchange.durationMs = completed.hasTiming()
             ? completed.timing.ttfbMs
             : exchange.durationMs;
@@ -464,6 +467,7 @@ class LiveCaptureSource extends ChangeNotifier {
       path: path,
       scheme: uri?.scheme ?? '',
       protocol: exchange.protocol,
+      trailers: exchange.trailers,
       size: exchange.responseBytes > 0 ? _bytes(exchange.responseBytes) : '—',
       durationMs: exchange.durationMs,
       requestHeaders: exchange.requestHeaders,

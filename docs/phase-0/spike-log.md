@@ -89,6 +89,22 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1z — Trailers, and no server push: **PASS**
+
+- Response trailers are now first-class: `Exchange.trailers` (serde-defaulted), a migrated SQLite `trailers`
+  JSON column, `StoredExchange.trailers`, `ExchangeCompleted.trailers`, and a read-only **Response trailers**
+  table in the Headers tab.
+- All four paths carry them: h1 origin → h1 client (chunked trailer block, also captured), h1 origin → h2
+  client (parsed from chunked framing and sent with `send_trailers`), h2 origin → h1 client (chunked, since a
+  Content-Length response cannot express trailers) and h2 origin → h2 client (`RecvStream::trailers` →
+  `SendStream::send_trailers`). Content-Length h1 responses keep trailers in the capture only.
+- Request trailers remain unsupported (the request path buffers bodies before upstream).
+- HTTP/2 server push is explicitly disabled to origins (`ENABLE_PUSH=0`) and never offered to clients: Chrome
+  removed push in 106, so surfacing pushed streams would add complexity with no practical consumer.
+- Verified with a gRPC-style `grpc-status: 0` + `grpc-message: OK` pair over both origin kinds, through both
+  the h1 and h2 client paths, including storage and the UI table. Migration of a pre-trailers store defaults
+  existing rows to `[]`.
+
 ## S1y — HTTP/2 on the client side of the MITM: **PASS**
 
 - The MITM acceptor now offers `h2` and `http/1.1`; connections that negotiate h2 are served by a

@@ -193,6 +193,7 @@ async fn handle_stream(
     let mut captured = Vec::new();
     let mut overflow = false;
     let mut body_bytes = 0usize;
+    let mut trailers = Vec::new();
     if !empty {
         loop {
             let chunk = tokio::time::timeout(config.timeout, body.next_chunk())
@@ -212,7 +213,8 @@ async fn handle_stream(
             }
             send_chunk(&mut send, Bytes::from(chunk)).await?;
         }
-        send.send_data(Bytes::new(), true)?;
+        trailers = body.take_trailers().await?;
+        send_trailers(&mut send, &trailers)?;
     }
 
     if let Some(upstream) = body.into_reusable() {
@@ -237,11 +239,14 @@ async fn handle_stream(
     };
     record_exchange(
         &meta,
-        status,
-        &response_headers,
-        body_bytes,
-        response_body,
-        protocol,
+        RecordedResponse {
+            status,
+            headers: &response_headers,
+            body_bytes,
+            body: response_body,
+            trailers: &trailers,
+            protocol,
+        },
         config,
     );
     Ok(())
@@ -361,11 +366,14 @@ async fn handle_websocket(
         }
         record_exchange(
             &meta,
-            status,
-            &response_headers,
-            body_bytes,
-            None,
-            "http/1.1",
+            RecordedResponse {
+                status,
+                headers: &response_headers,
+                body_bytes,
+                body: None,
+                trailers: &[],
+                protocol: "http/1.1",
+            },
             config,
         );
         return Ok(());
@@ -380,11 +388,14 @@ async fn handle_websocket(
     let mut send = respond.send_response(response.body(()).expect("response"), false)?;
     record_exchange(
         &meta,
-        status,
-        &response_headers,
-        0,
-        None,
-        "http/1.1",
+        RecordedResponse {
+            status,
+            headers: &response_headers,
+            body_bytes: 0,
+            body: None,
+            trailers: &[],
+            protocol: "http/1.1",
+        },
         config,
     );
 
@@ -576,6 +587,30 @@ fn h2_response(status: u16, headers: &[(String, String)]) -> http::Response<()> 
     builder.body(()).expect("valid h2 response")
 }
 
+/// Finish the stream, carrying upstream trailers when there are any.
+fn send_trailers(send: &mut SendStream<Bytes>, trailers: &[(String, String)]) -> Result<()> {
+    if trailers.is_empty() {
+        return send
+            .send_data(Bytes::new(), true)
+            .context("finish h2 client stream");
+    }
+    let mut headers = http::HeaderMap::new();
+    for (name, value) in trailers {
+        if RESPONSE_SKIP.contains(&name.to_ascii_lowercase().as_str()) {
+            continue;
+        }
+        let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) else {
+            continue;
+        };
+        headers.append(name, value);
+    }
+    send.send_trailers(headers)
+        .context("send h2 client trailers")
+}
+
 /// Send one DATA chunk, waiting for stream capacity first.
 async fn send_chunk(send: &mut SendStream<Bytes>, mut data: Bytes) -> Result<()> {
     while !data.is_empty() {
@@ -632,6 +667,26 @@ impl Body {
             Body::H2(_) => None,
         }
     }
+
+    async fn take_trailers(&mut self) -> Result<Vec<(String, String)>> {
+        match self {
+            Body::H1(body) => Ok(body.take_trailers()),
+            Body::H2(recv) => {
+                let Some(headers) = recv.trailers().await.context("read h2 trailers")? else {
+                    return Ok(Vec::new());
+                };
+                Ok(headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.as_str().to_string(),
+                            String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                        )
+                    })
+                    .collect())
+            }
+        }
+    }
 }
 
 enum ChunkState {
@@ -645,6 +700,7 @@ struct H1Body {
     remaining: usize,
     chunk: ChunkState,
     done: bool,
+    trailers: Vec<(String, String)>,
 }
 
 impl H1Body {
@@ -659,6 +715,7 @@ impl H1Body {
             remaining,
             chunk: ChunkState::Size,
             done: framing == Framing::Empty,
+            trailers: Vec::new(),
         }
     }
 
@@ -706,11 +763,16 @@ impl H1Body {
                         let size = usize::from_str_radix(&size_text, 16)
                             .map_err(|_| anyhow!("invalid chunk size {size_text:?}"))?;
                         if size == 0 {
-                            // Trailers cannot cross into HTTP/2 as headers
-                            // here; drain them and finish the stream.
                             loop {
-                                if self.reader.read_line().await? == b"\r\n" {
+                                let line = self.reader.read_line().await?;
+                                if line == b"\r\n" {
                                     break;
+                                }
+                                if let Some((name, value)) =
+                                    String::from_utf8_lossy(&line).split_once(':')
+                                {
+                                    self.trailers
+                                        .push((name.trim().to_string(), value.trim().to_string()));
                                 }
                             }
                             self.done = true;
@@ -735,6 +797,10 @@ impl H1Body {
         } else {
             None
         }
+    }
+
+    fn take_trailers(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.trailers)
     }
 }
 

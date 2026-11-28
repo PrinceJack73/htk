@@ -188,18 +188,24 @@ CaptureEvent _headers(String id, int status) => CaptureEvent(
   ),
 );
 
-CaptureEvent _completed(String id, int status, int bytes, String blobId) =>
-    CaptureEvent(
-      sessionId: 'sess_test',
-      sequence: Int64(3),
-      completed: ExchangeCompleted(
-        exchangeId: id,
-        statusCode: status,
-        responseBodyBytes: Int64(bytes),
-        timing: Timing(ttfbMs: 42),
-        responseBody: BlobRef(blobId: blobId, size: Int64(bytes)),
-      ),
-    );
+CaptureEvent _completed(
+  String id,
+  int status,
+  int bytes,
+  String blobId, {
+  List<Header> trailers = const [],
+}) => CaptureEvent(
+  sessionId: 'sess_test',
+  sequence: Int64(3),
+  completed: ExchangeCompleted(
+    exchangeId: id,
+    statusCode: status,
+    responseBodyBytes: Int64(bytes),
+    timing: Timing(ttfbMs: 42),
+    responseBody: BlobRef(blobId: blobId, size: Int64(bytes)),
+    trailers: trailers,
+  ),
+);
 
 Future<void> _pumpQueue() async {
   await Future<void>.delayed(Duration.zero);
@@ -291,6 +297,7 @@ void main() {
           url: 'https://stored.example/a',
           status: 200,
           httpVersion: 'h2',
+          trailers: [Header(name: 'grpc-status', value: '0')],
           durationMs: Int64(12),
           responseBodyBytes: Int64(5),
           requestHeaders: [Header(name: 'accept', value: '*/*')],
@@ -308,6 +315,7 @@ void main() {
     expect(source.rows.single.host, 'stored.example');
     expect(source.rows.single.status, 200);
     expect(source.rows.single.protocol, 'h2');
+    expect(source.rows.single.trailers['grpc-status'], '0');
 
     await source.selectSession('sess_test');
     expect(source.rows, hasLength(1));
@@ -415,6 +423,47 @@ void main() {
     await tester.tap(find.text('Overview'));
     await tester.pump();
     expect(find.text('h2'), findsOneWidget);
+  });
+
+  testWidgets('shows response trailers on the Headers tab', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started('ex_rpc', 'POST', 'https://api.example.com/rpc'),
+    );
+    client.controller.add(_headers('ex_rpc', 200));
+    client.controller.add(
+      _completed(
+        'ex_rpc',
+        200,
+        2,
+        'blob_rpc',
+        trailers: [
+          Header(name: 'grpc-status', value: '0'),
+          Header(name: 'grpc-message', value: 'OK'),
+        ],
+      ),
+    );
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.textContaining('api.example.com').last);
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.text('Headers'));
+    await tester.pump();
+    expect(find.text('RESPONSE TRAILERS'), findsOneWidget);
+    expect(find.text('grpc-status'), findsOneWidget);
+    expect(find.text('grpc-message'), findsOneWidget);
   });
 
   testWidgets('replays the selected exchange', (tester) async {

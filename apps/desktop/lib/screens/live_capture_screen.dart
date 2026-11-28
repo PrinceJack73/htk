@@ -1074,6 +1074,12 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
               const HtkLabel('Response'),
               const SizedBox(height: HtkSpace.x1),
               _HeaderTable(headers: exchange.responseHeaders),
+              if (exchange.trailers.isNotEmpty) ...[
+                const SizedBox(height: HtkSpace.x4),
+                const HtkLabel('Response trailers'),
+                const SizedBox(height: HtkSpace.x1),
+                _HeaderTable(headers: exchange.trailers),
+              ],
             ],
           ),
         ),

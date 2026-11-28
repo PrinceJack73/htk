@@ -446,6 +446,7 @@ mod tests {
             url: url.to_string(),
             status: 200,
             protocol: "http/1.1".to_string(),
+            trailers: Vec::new(),
             request_headers: vec![
                 ("Accept".to_string(), "*/*".to_string()),
                 ("Cookie".to_string(), "a=1; b=2".to_string()),

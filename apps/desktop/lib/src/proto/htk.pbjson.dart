@@ -353,6 +353,14 @@ const ExchangeCompleted$json = {
       '6': '.htk.v1.BlobRef',
       '10': 'responseBody'
     },
+    {
+      '1': 'trailers',
+      '3': 8,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.Header',
+      '10': 'trailers'
+    },
   ],
 };
 
@@ -363,7 +371,8 @@ final $typed_data.Uint8List exchangeCompletedDescriptor = $convert.base64Decode(
     'ASgNUgpzdGF0dXNDb2RlEi4KE3Jlc3BvbnNlX2JvZHlfYnl0ZXMYBCABKARSEXJlc3BvbnNlQm'
     '9keUJ5dGVzEiYKBnRpbWluZxgFIAEoCzIOLmh0ay52MS5UaW1pbmdSBnRpbWluZxIyCgxyZXF1'
     'ZXN0X2JvZHkYBiABKAsyDy5odGsudjEuQmxvYlJlZlILcmVxdWVzdEJvZHkSNAoNcmVzcG9uc2'
-    'VfYm9keRgHIAEoCzIPLmh0ay52MS5CbG9iUmVmUgxyZXNwb25zZUJvZHk=');
+    'VfYm9keRgHIAEoCzIPLmh0ay52MS5CbG9iUmVmUgxyZXNwb25zZUJvZHkSKgoIdHJhaWxlcnMY'
+    'CCADKAsyDi5odGsudjEuSGVhZGVyUgh0cmFpbGVycw==');
 
 @$core.Deprecated('Use timingDescriptor instead')
 const Timing$json = {
@@ -727,6 +736,14 @@ const StoredExchange$json = {
       '10': 'responseBody'
     },
     {'1': 'http_version', '3': 14, '4': 1, '5': 9, '10': 'httpVersion'},
+    {
+      '1': 'trailers',
+      '3': 15,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.Header',
+      '10': 'trailers'
+    },
   ],
 };
 
@@ -741,7 +758,8 @@ final $typed_data.Uint8List storedExchangeDescriptor = $convert.base64Decode(
     'cXVlc3RIZWFkZXJzEjkKEHJlc3BvbnNlX2hlYWRlcnMYCyADKAsyDi5odGsudjEuSGVhZGVyUg'
     '9yZXNwb25zZUhlYWRlcnMSMgoMcmVxdWVzdF9ib2R5GAwgASgLMg8uaHRrLnYxLkJsb2JSZWZS'
     'C3JlcXVlc3RCb2R5EjQKDXJlc3BvbnNlX2JvZHkYDSABKAsyDy5odGsudjEuQmxvYlJlZlIMcm'
-    'VzcG9uc2VCb2R5EiEKDGh0dHBfdmVyc2lvbhgOIAEoCVILaHR0cFZlcnNpb24=');
+    'VzcG9uc2VCb2R5EiEKDGh0dHBfdmVyc2lvbhgOIAEoCVILaHR0cFZlcnNpb24SKgoIdHJhaWxl'
+    'cnMYDyADKAsyDi5odGsudjEuSGVhZGVyUgh0cmFpbGVycw==');
 
 @$core.Deprecated('Use streamEventsRequestDescriptor instead')
 const StreamEventsRequest$json = {

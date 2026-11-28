@@ -51,6 +51,9 @@ pub struct Exchange {
     pub protocol: String,
     pub request_headers: Vec<(String, String)>,
     pub response_headers: Vec<(String, String)>,
+    /// HTTP trailers received after the response body (gRPC status, checksums).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trailers: Vec<(String, String)>,
     pub request_body_bytes: usize,
     pub response_body_bytes: usize,
     pub client: String,
@@ -582,6 +585,7 @@ mod tests {
             protocol: "http/1.1".to_string(),
             request_headers: Vec::new(),
             response_headers: Vec::new(),
+            trailers: Vec::new(),
             request_body_bytes: 0,
             response_body_bytes: 11,
             client: "127.0.0.1:1".to_string(),

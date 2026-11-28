@@ -13,6 +13,7 @@ class CapturedExchange {
     required this.path,
     this.scheme = '',
     this.protocol = 'http/1.1',
+    this.trailers = const {},
     required this.size,
     required this.durationMs,
     required this.requestHeaders,
@@ -31,6 +32,9 @@ class CapturedExchange {
 
   /// Upstream protocol: `h2` or `http/1.1`.
   final String protocol;
+
+  /// Response trailers (gRPC status, checksums); usually empty.
+  final Map<String, String> trailers;
   final String size;
   final int durationMs;
   final Map<String, String> requestHeaders;

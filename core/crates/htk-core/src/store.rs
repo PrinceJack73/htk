@@ -97,6 +97,7 @@ impl Store {
                 client TEXT NOT NULL,
                 request_headers TEXT NOT NULL,
                 response_headers TEXT NOT NULL,
+                trailers TEXT NOT NULL DEFAULT '[]',
                 request_blob TEXT,
                 response_blob TEXT
             );
@@ -160,6 +161,21 @@ impl Store {
         if !has_protocol {
             db.execute_batch(
                 "ALTER TABLE exchanges ADD COLUMN protocol TEXT NOT NULL DEFAULT 'http/1.1'",
+            )?;
+        }
+
+        // Phase 3 migration: response trailers (mostly gRPC metadata).
+        let has_trailers = {
+            let mut statement = db.prepare("PRAGMA table_info(exchanges)")?;
+            let names: Vec<String> = statement
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            names.iter().any(|name| name == "trailers")
+        };
+        if !has_trailers {
+            db.execute_batch(
+                "ALTER TABLE exchanges ADD COLUMN trailers TEXT NOT NULL DEFAULT '[]'",
             )?;
         }
 
@@ -379,14 +395,16 @@ impl Store {
                 "INSERT OR REPLACE INTO exchanges (
                     id, started_at, duration_ms, tls, method, url, host, status, protocol,
                     request_body_bytes, response_body_bytes, client,
-                    request_headers, response_headers, request_blob, response_blob, session_id
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                    request_headers, response_headers, trailers,
+                    request_blob, response_blob, session_id
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
             )?;
 
             for exchange in exchanges {
                 let host = host_of(&exchange.url);
                 let request_headers = serde_json::to_string(&exchange.request_headers)?;
                 let response_headers = serde_json::to_string(&exchange.response_headers)?;
+                let trailers = serde_json::to_string(&exchange.trailers)?;
                 insert.execute(params![
                     exchange.id,
                     exchange.started_at,
@@ -402,6 +420,7 @@ impl Store {
                     exchange.client,
                     request_headers,
                     response_headers,
+                    trailers,
                     exchange.request_body.as_ref().map(|blob| blob.id.clone()),
                     exchange.response_body.as_ref().map(|blob| blob.id.clone()),
                     exchange.session_id,
@@ -699,13 +718,13 @@ impl Store {
 const EXCHANGE_COLUMNS: &str = "id, started_at, duration_ms, tls, method, url, status,
         request_body_bytes, response_body_bytes, client,
         request_headers, response_headers, request_blob, response_blob, session_id,
-        protocol";
+        protocol, trailers";
 
 /// Same columns, qualified for joins against the search index.
 const EXCHANGE_COLUMNS_ALIASED: &str = "e.id, e.started_at, e.duration_ms, e.tls, e.method,
         e.url, e.status, e.request_body_bytes, e.response_body_bytes, e.client,
         e.request_headers, e.response_headers, e.request_blob, e.response_blob,
-        e.session_id, e.protocol";
+        e.session_id, e.protocol, e.trailers";
 
 /// Turn free text into an FTS5 query: every whitespace token becomes a quoted
 /// prefix phrase, AND-ed together. Punctuation-only tokens are dropped; `None`
@@ -742,6 +761,7 @@ fn row_to_exchange(row: &rusqlite::Row<'_>) -> rusqlite::Result<Exchange> {
         client: row.get(9)?,
         request_headers: serde_json::from_str(&row.get::<_, String>(10)?).unwrap_or_default(),
         response_headers: serde_json::from_str(&row.get::<_, String>(11)?).unwrap_or_default(),
+        trailers: serde_json::from_str(&row.get::<_, String>(16)?).unwrap_or_default(),
         request_body: row.get::<_, Option<String>>(12)?.map(|id| BlobRef {
             id,
             size: 0,
@@ -803,6 +823,7 @@ mod tests {
             protocol: "http/1.1".to_string(),
             request_headers: vec![("Accept".to_string(), "*/*".to_string())],
             response_headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
+            trailers: Vec::new(),
             request_body_bytes: 0,
             response_body_bytes: 11,
             client: "127.0.0.1:1".to_string(),
@@ -817,6 +838,7 @@ mod tests {
         let store = temp_store("exchanges");
         let mut first = exchange("ex_1");
         first.protocol = "h2".to_string();
+        first.trailers = vec![("grpc-status".to_string(), "0".to_string())];
         store.insert(&first).expect("insert");
         let rows = store.recent(10).expect("recent");
         assert_eq!(rows.len(), 1);
@@ -824,6 +846,10 @@ mod tests {
         assert_eq!(rows[0].url, "https://example.com/a?b=1");
         assert_eq!(rows[0].request_headers.len(), 1);
         assert_eq!(rows[0].protocol, "h2");
+        assert_eq!(
+            rows[0].trailers,
+            [("grpc-status".to_string(), "0".to_string())]
+        );
     }
 
     #[test]

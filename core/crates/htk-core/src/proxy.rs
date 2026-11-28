@@ -436,11 +436,14 @@ where
 
         record_exchange(
             &meta,
-            status,
-            &response_headers,
-            0,
-            None,
-            "http/1.1",
+            RecordedResponse {
+                status,
+                headers: &response_headers,
+                body_bytes: 0,
+                body: None,
+                trailers: &[],
+                protocol: "http/1.1",
+            },
             config,
         );
         info!(url = %meta.url, "websocket upgraded");
@@ -468,7 +471,7 @@ where
         config.max_body_bytes,
     );
 
-    let (body_bytes, captured) = match tokio::time::timeout(config.timeout, relay).await {
+    let (body_bytes, captured, trailers) = match tokio::time::timeout(config.timeout, relay).await {
         Ok(Ok(value)) => value,
         Ok(Err(err)) => {
             warn!(url = %meta.url, error = %err, "response relay failed");
@@ -493,11 +496,14 @@ where
 
     record_exchange(
         &meta,
-        status,
-        &response_headers,
-        body_bytes,
-        response_body,
-        "http/1.1",
+        RecordedResponse {
+            status,
+            headers: &response_headers,
+            body_bytes,
+            body: response_body,
+            trailers: &trailers,
+            protocol: "http/1.1",
+        },
         config,
     );
 
@@ -583,18 +589,38 @@ where
     let head = h2_client_head(status, &response_headers, framing, keep_alive);
     client.write_all(head.as_bytes()).await?;
 
-    let (body_bytes, captured) = if framing == Framing::Empty {
+    let (body_bytes, captured, trailers) = if framing == Framing::Empty {
         client.flush().await?;
-        (0usize, Vec::new())
+        (0usize, Vec::new(), Vec::new())
     } else {
-        h2_upstream::relay_body(
+        let relayed = h2_upstream::relay_body(
             client,
             body,
             framing == Framing::Chunked,
             config.max_body_bytes,
             config.timeout,
         )
-        .await?
+        .await?;
+        if framing == Framing::Chunked {
+            // Close the h1 body, carrying any h2 trailers as chunked trailers.
+            client.write_all(b"0\r\n").await?;
+            for (name, value) in &relayed.2 {
+                client.write_all(name.as_bytes()).await?;
+                client.write_all(b": ").await?;
+                client.write_all(value.as_bytes()).await?;
+                client.write_all(b"\r\n").await?;
+            }
+            client.write_all(b"\r\n").await?;
+            client.flush().await?;
+        } else if !relayed.2.is_empty() {
+            // A Content-Length response cannot carry h1 trailers; keep the
+            // metadata in the capture instead.
+            debug!(
+                trailers = relayed.2.len(),
+                "dropped trailers for length-framed h1 client"
+            );
+        }
+        relayed
     };
 
     let keep_alive = match framing {
@@ -614,11 +640,14 @@ where
     };
     record_exchange(
         meta,
-        status,
-        &response_headers,
-        body_bytes,
-        response_body,
-        "h2",
+        RecordedResponse {
+            status,
+            headers: &response_headers,
+            body_bytes,
+            body: response_body,
+            trailers: &trailers,
+            protocol: "h2",
+        },
         config,
     );
 
@@ -669,7 +698,7 @@ async fn relay_body<S, U>(
     leftover: Vec<u8>,
     framing: Framing,
     capture_limit: usize,
-) -> Result<(usize, Vec<u8>)>
+) -> Result<(usize, Vec<u8>, Vec<(String, String)>)>
 where
     S: AsyncWrite + Unpin,
     U: AsyncRead + Unpin,
@@ -678,6 +707,7 @@ where
     let chunked = framing == Framing::Chunked;
     let mut capture = CaptureAccumulator::new(capture_limit, chunked);
     let mut body_bytes = 0usize;
+    let mut trailers = Vec::new();
 
     match framing {
         Framing::Empty => {}
@@ -713,9 +743,11 @@ where
                     let trailer = reader.read_line().await?;
                     client.write_all(&trailer).await?;
                     body_bytes += trailer.len();
-                    capture.push(&trailer);
                     if trailer == b"\r\n" {
                         break;
+                    }
+                    if let Some((name, value)) = String::from_utf8_lossy(&trailer).split_once(':') {
+                        trailers.push((name.trim().to_string(), value.trim().to_string()));
                     }
                 }
                 break;
@@ -738,7 +770,7 @@ where
     }
 
     client.flush().await?;
-    Ok((body_bytes, capture.finish()))
+    Ok((body_bytes, capture.finish(), trailers))
 }
 
 /// Relay the tunnel in both directions while observing frames. Frames flush to
@@ -891,6 +923,8 @@ async fn connect_negotiated(
     }
 
     let mut builder = h2::client::Builder::new();
+    // Browsers removed server push; do not advertise support we do not surface.
+    builder.enable_push(false);
     // Uploads are fully buffered locally; larger windows avoid stalling on
     // frame-by-frame flow control.
     builder.initial_window_size(1024 * 1024);
@@ -1107,15 +1141,24 @@ struct ExchangeMeta {
     request_body_len: usize,
 }
 
-fn record_exchange(
-    meta: &ExchangeMeta,
+struct RecordedResponse<'a> {
     status: u16,
-    response_headers: &[(String, String)],
-    response_body_bytes: usize,
-    response_body: Option<BlobRef>,
+    headers: &'a [(String, String)],
+    body_bytes: usize,
+    body: Option<BlobRef>,
+    trailers: &'a [(String, String)],
     protocol: &'static str,
-    config: &ProxyConfig,
-) {
+}
+
+fn record_exchange(meta: &ExchangeMeta, response: RecordedResponse<'_>, config: &ProxyConfig) {
+    let RecordedResponse {
+        status,
+        headers: response_headers,
+        body_bytes: response_body_bytes,
+        body: response_body,
+        trailers,
+        protocol,
+    } = response;
     let duration_ms = meta.started.elapsed().as_millis() as u64;
     info!(
         method = %meta.method,
@@ -1136,6 +1179,7 @@ fn record_exchange(
         protocol: protocol.to_string(),
         request_headers: redact(&meta.headers),
         response_headers: redact(response_headers),
+        trailers: trailers.to_vec(),
         request_body_bytes: meta.request_body_len,
         response_body_bytes,
         client: meta.peer.to_string(),
@@ -1485,6 +1529,19 @@ mod tests {
         assert_eq!(redacted[0].1, "<redacted: 10 bytes>");
         assert_eq!(redacted[1].1, "<redacted: 3 bytes>");
         assert_eq!(redacted[2].1, "text/html");
+    }
+
+    #[tokio::test]
+    async fn relays_chunked_trailers_and_captures_them() {
+        let mut input: &[u8] = b"2\r\nhi\r\n0\r\ngrpc-status: 0\r\n\r\n";
+        let mut output = Vec::new();
+        let (_, captured, trailers) =
+            relay_body(&mut output, &mut input, Vec::new(), Framing::Chunked, 1024)
+                .await
+                .expect("relay");
+        assert_eq!(captured, b"hi");
+        assert_eq!(trailers, [("grpc-status".to_string(), "0".to_string())]);
+        assert_eq!(output, b"2\r\nhi\r\n0\r\ngrpc-status: 0\r\n\r\n");
     }
 
     #[tokio::test]

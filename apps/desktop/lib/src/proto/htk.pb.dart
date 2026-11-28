@@ -914,6 +914,7 @@ class ExchangeCompleted extends $pb.GeneratedMessage {
     Timing? timing,
     BlobRef? requestBody,
     BlobRef? responseBody,
+    $core.Iterable<Header>? trailers,
   }) {
     final result = ExchangeCompleted._();
     if (exchangeId != null) result.exchangeId = exchangeId;
@@ -923,6 +924,7 @@ class ExchangeCompleted extends $pb.GeneratedMessage {
     if (timing != null) result.timing = timing;
     if (requestBody != null) result.requestBody = requestBody;
     if (responseBody != null) result.responseBody = responseBody;
+    if (trailers != null) result.trailers.addAll(trailers);
     return result;
   }
 
@@ -951,6 +953,8 @@ class ExchangeCompleted extends $pb.GeneratedMessage {
         subBuilder: BlobRef.$_createMessage)
     ..aOM<BlobRef>(7, _omitFieldNames ? '' : 'responseBody',
         subBuilder: BlobRef.$_createMessage)
+    ..pPM<Header>(8, _omitFieldNames ? '' : 'trailers',
+        subBuilder: Header.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -1045,6 +1049,10 @@ class ExchangeCompleted extends $pb.GeneratedMessage {
   void clearResponseBody() => $_clearField(7);
   @$pb.TagNumber(7)
   BlobRef ensureResponseBody() => $_ensure(6);
+
+  /// HTTP trailers received after the body (for example gRPC status).
+  @$pb.TagNumber(8)
+  $pb.PbList<Header> get trailers => $_getList(7);
 }
 
 class Timing extends $pb.GeneratedMessage {
@@ -2342,6 +2350,7 @@ class StoredExchange extends $pb.GeneratedMessage {
     BlobRef? requestBody,
     BlobRef? responseBody,
     $core.String? httpVersion,
+    $core.Iterable<Header>? trailers,
   }) {
     final result = StoredExchange._();
     if (id != null) result.id = id;
@@ -2358,6 +2367,7 @@ class StoredExchange extends $pb.GeneratedMessage {
     if (requestBody != null) result.requestBody = requestBody;
     if (responseBody != null) result.responseBody = responseBody;
     if (httpVersion != null) result.httpVersion = httpVersion;
+    if (trailers != null) result.trailers.addAll(trailers);
     return result;
   }
 
@@ -2398,6 +2408,8 @@ class StoredExchange extends $pb.GeneratedMessage {
     ..aOM<BlobRef>(13, _omitFieldNames ? '' : 'responseBody',
         subBuilder: BlobRef.$_createMessage)
     ..aOS(14, _omitFieldNames ? '' : 'httpVersion')
+    ..pPM<Header>(15, _omitFieldNames ? '' : 'trailers',
+        subBuilder: Header.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -2540,6 +2552,9 @@ class StoredExchange extends $pb.GeneratedMessage {
   $core.bool hasHttpVersion() => $_has(13);
   @$pb.TagNumber(14)
   void clearHttpVersion() => $_clearField(14);
+
+  @$pb.TagNumber(15)
+  $pb.PbList<Header> get trailers => $_getList(14);
 }
 
 class StreamEventsRequest extends $pb.GeneratedMessage {

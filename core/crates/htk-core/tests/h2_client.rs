@@ -73,11 +73,11 @@ async fn run(kind: OriginKind, expected_protocol: &str) {
     });
 
     let base = format!("https://localhost:{}", origin_addr.port());
-    let (status, _, body) = request(&sender, "GET", &format!("{base}/hello"), &[], b"").await;
+    let (status, _, body, _) = request(&sender, "GET", &format!("{base}/hello"), &[], b"").await;
     assert_eq!(status, 200);
     assert_eq!(body, b"hello from origin");
 
-    let (status, _, body) = request(
+    let (status, _, body, _) = request(
         &sender,
         "POST",
         &format!("{base}/post"),
@@ -88,12 +88,26 @@ async fn run(kind: OriginKind, expected_protocol: &str) {
     assert_eq!(status, 200);
     assert_eq!(body, b"uploaded text");
 
-    let (status, headers, body) = request(&sender, "GET", &format!("{base}/big"), &[], b"").await;
+    let (status, headers, body, _) =
+        request(&sender, "GET", &format!("{base}/big"), &[], b"").await;
     assert_eq!(status, 200);
     assert_eq!(body.len(), 256 * 1024);
     assert!(headers
         .iter()
         .any(|(name, value)| name == "x-origin" && value == expected_protocol));
+
+    // Trailers (gRPC-style metadata) survive both origin kinds.
+    let (status, _, body, trailers) =
+        request(&sender, "GET", &format!("{base}/trailers"), &[], b"").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"{}");
+    assert_eq!(
+        trailers,
+        [
+            ("grpc-status".to_string(), "0".to_string()),
+            ("grpc-message".to_string(), "OK".to_string())
+        ]
+    );
 
     // The whole exchange is captured, including the upstream protocol.
     let store = Store::open(&dir.join("store")).expect("store");
@@ -255,7 +269,7 @@ async fn request(
     url: &str,
     headers: &[(&str, &str)],
     body: &[u8],
-) -> (u16, Vec<(String, String)>, Vec<u8>) {
+) -> (u16, Vec<(String, String)>, Vec<u8>, Vec<(String, String)>) {
     let mut builder = http::Request::builder().method(method).uri(url);
     for (name, value) in headers {
         builder = builder.header(*name, *value);
@@ -288,7 +302,23 @@ async fn request(
         body.extend_from_slice(&chunk);
         let _ = recv.flow_control().release_capacity(chunk.len());
     }
-    (status, headers, body)
+    let trailers = recv
+        .trailers()
+        .await
+        .expect("trailers")
+        .map(|headers| {
+            headers
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        name.as_str().to_string(),
+                        String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (status, headers, body, trailers)
 }
 
 async fn start_origin(kind: OriginKind, ca: Arc<Ca>) -> SocketAddr {
@@ -320,6 +350,21 @@ async fn start_origin(kind: OriginKind, ca: Arc<Ca>) -> SocketAddr {
                             let mut body = vec![0u8; length];
                             if length > 0 {
                                 tls.read_exact(&mut body).await.expect("origin body");
+                            }
+                            if path == "/trailers" {
+                                if tls
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\
+                                          X-Origin: http/1.1\r\nConnection: keep-alive\r\n\r\n\
+                                          2\r\n{}\r\n0\r\ngrpc-status: 0\r\ngrpc-message: OK\r\n\r\n",
+                                    )
+                                    .await
+                                    .is_err()
+                                    || tls.flush().await.is_err()
+                                {
+                                    return;
+                                }
+                                continue;
                             }
                             let (status, response_body) = match path.as_str() {
                                 "/big" => (200, vec![b'x'; 256 * 1024]),
@@ -367,6 +412,26 @@ async fn start_origin(kind: OriginKind, ca: Arc<Ca>) -> SocketAddr {
                                     let chunk = chunk.expect("origin body");
                                     body.extend_from_slice(&chunk);
                                     let _ = recv.flow_control().release_capacity(chunk.len());
+                                }
+                                if path == "/trailers" {
+                                    let response = http::Response::builder()
+                                        .status(200)
+                                        .header("x-origin", "h2")
+                                        .body(())
+                                        .expect("response");
+                                    let mut send = respond
+                                        .send_response(response, false)
+                                        .expect("response head");
+                                    let _ = send.send_data(Bytes::from_static(b"{}"), false);
+                                    let mut trailers = http::HeaderMap::new();
+                                    trailers
+                                        .insert("grpc-status", http::HeaderValue::from_static("0"));
+                                    trailers.insert(
+                                        "grpc-message",
+                                        http::HeaderValue::from_static("OK"),
+                                    );
+                                    let _ = send.send_trailers(trailers);
+                                    return;
                                 }
                                 let (status, response_body) = match path.as_str() {
                                     "/big" => (200u16, vec![b'x'; 256 * 1024]),

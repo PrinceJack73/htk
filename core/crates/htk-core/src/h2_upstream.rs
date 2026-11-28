@@ -186,7 +186,7 @@ pub async fn relay_body<S>(
     chunked: bool,
     capture_limit: usize,
     timeout: Duration,
-) -> Result<(usize, Vec<u8>)>
+) -> Result<(usize, Vec<u8>, Vec<(String, String)>)>
 where
     S: AsyncWrite + Unpin,
 {
@@ -232,11 +232,23 @@ where
             .context("release h2 flow control")?;
     }
 
-    if chunked {
-        client.write_all(b"0\r\n\r\n").await?;
-    }
+    let trailers = match tokio::time::timeout(timeout, body.trailers()).await {
+        Ok(Ok(Some(headers))) => headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect(),
+        Ok(Ok(None)) => Vec::new(),
+        Ok(Err(error)) => return Err(error).context("read h2 response trailers"),
+        Err(_) => return Err(anyhow!("h2 response trailers timed out")),
+    };
+
     client.flush().await?;
-    Ok((body_bytes, captured))
+    Ok((body_bytes, captured, trailers))
 }
 
 #[cfg(test)]
@@ -352,7 +364,7 @@ mod tests {
             Some("h2")
         );
 
-        let (bytes, captured) = relay_body(
+        let (bytes, captured, trailers) = relay_body(
             &mut Vec::new(),
             pending.body,
             false,
@@ -363,6 +375,7 @@ mod tests {
         .expect("relay");
         assert_eq!(bytes, 8);
         assert_eq!(captured, b"hello h2");
+        assert!(trailers.is_empty());
 
         let (request_line, headers, body) = seen.lock().expect("seen").clone().expect("request");
         assert_eq!(request_line, "POST /items?q=1");
@@ -404,7 +417,7 @@ mod tests {
         .expect("send")
         .expect("sent");
 
-        let (_, captured) = relay_body(
+        let (_, captured, _) = relay_body(
             &mut Vec::new(),
             pending.body,
             false,
@@ -423,6 +436,77 @@ mod tests {
                 .find(|(name, _)| name == "content-length")
                 .map(|(_, value)| value.as_str()),
             Some("262144")
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_response_trailers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let mut connection = server::handshake(socket).await.expect("handshake");
+            while let Some(result) = connection.accept().await {
+                let (request, mut respond) = result.expect("stream");
+                // Keep the connection driving while the stream responds.
+                tokio::spawn(async move {
+                    drop(request.into_body());
+                    let response = http::Response::builder()
+                        .status(200)
+                        .body(())
+                        .expect("response");
+                    let mut send = respond
+                        .send_response(response, false)
+                        .expect("response head");
+                    send.send_data(Bytes::from_static(b"{}"), false)
+                        .expect("body");
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                    trailers.insert("grpc-message", HeaderValue::from_static("OK"));
+                    send.send_trailers(trailers).expect("trailers");
+                });
+            }
+        });
+
+        let socket = TcpStream::connect(addr).await.expect("connect");
+        let (sender, connection) = h2::client::handshake(socket).await.expect("handshake");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let pending = send_request(
+            &sender,
+            H2Request {
+                method: "GET",
+                host: "origin.test",
+                port: 443,
+                path: "/rpc",
+                headers: &[],
+                body: b"",
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .await
+        .expect("send")
+        .expect("sent");
+
+        let mut client = Vec::new();
+        let (_, captured, trailers) = relay_body(
+            &mut client,
+            pending.body,
+            true,
+            1024,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("relay");
+        assert_eq!(captured, b"{}");
+        assert_eq!(client, b"2\r\n{}\r\n");
+        assert_eq!(
+            trailers,
+            [
+                ("grpc-status".to_string(), "0".to_string()),
+                ("grpc-message".to_string(), "OK".to_string())
+            ]
         );
     }
 
@@ -452,7 +536,7 @@ mod tests {
         .expect("sent");
 
         let mut client = Vec::new();
-        let (bytes, captured) = relay_body(
+        let (bytes, captured, trailers) = relay_body(
             &mut client,
             pending.body,
             true,
@@ -464,6 +548,8 @@ mod tests {
 
         assert_eq!(bytes, 8);
         assert_eq!(captured, b"streamed");
-        assert_eq!(client, b"8\r\nstreamed\r\n0\r\n\r\n");
+        assert!(trailers.is_empty());
+        // The caller writes the 0-chunk so it can append trailers.
+        assert_eq!(client, b"8\r\nstreamed\r\n");
     }
 }
