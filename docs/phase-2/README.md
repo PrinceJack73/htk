@@ -8,10 +8,11 @@ the capture UI still needs to be built out.
 | Piece | State |
 |---|---|
 | Dart gRPC client (`lib/src/daemon/htk_client.dart`) | connect + bearer token, `StartSession`, `StreamEvents`, `GetBlobRange`, `RenameSession`, `DeleteSession`, `ExportSession` |
-| Live model (`lib/src/daemon/live_capture.dart`) | maps events onto rows, lazy body fetch, dropped-event counter |
+| Live model (`lib/src/daemon/live_capture.dart`) | maps events onto rows, lazy request/response body fetch, raw body bytes, dropped-event counter |
 | Live screen (`lib/screens/live_capture_screen.dart`) | virtualised list, header/body/overview inspector, connection states |
 | Entry point (`lib/main.dart`) | plain `flutter run -d macos` starts the live UI; `-t lib/live_main.dart` is an alias |
 | Body editor | Monaco **bundled offline** (no CDN), WKWebView pane, product theme, language detection; binary bodies stay text |
+| Body bytes | the selected exchange exposes the raw response bytes (`selectedBodyBytes`) alongside the rendered text; request bytes load lazily via `loadRequestBody()` (`selectedHasRequestBody`, `selectedRequestBodyBytes`, loading/error state) and are dropped when the selection changes |
 | Replay from the inspector | button sends the stored request; replays are recorded into the active session and appear as rows |
 | Editable request headers | the Headers tab edits values, adds/removes rows, resets one header or all; edits are per-row UI state and only travel with the next replay (removals are sent as `remove_headers`; response headers stay read-only) |
 | Body override | Monaco edits are sent with Replay; an unchanged editor sends no body override |

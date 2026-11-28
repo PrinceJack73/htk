@@ -38,9 +38,25 @@ class _LiveExchange {
   Map<String, String> requestHeaders = const {};
   Map<String, String> responseHeaders = const {};
   String? responseBlobId;
+  String? requestBlobId;
+
+  /// Raw response bytes, kept alongside the rendered [body] for the inspector.
+  Uint8List? bodyBytes;
   String? body;
   bool bodyLoading = false;
   String? bodyError;
+
+  /// Raw request bytes, fetched lazily when the request body is inspected.
+  Uint8List? requestBodyBytes;
+  bool requestBodyLoading = false;
+  String? requestBodyError;
+
+  /// Drop any fetched or in-flight request body when the selection moves on.
+  void resetRequestBody() {
+    requestBodyBytes = null;
+    requestBodyLoading = false;
+    requestBodyError = null;
+  }
 }
 
 class LiveCaptureSource extends ChangeNotifier {
@@ -75,6 +91,9 @@ class LiveCaptureSource extends ChangeNotifier {
 
   /// Guards against an older, slower search response replacing a newer one.
   int _searchRequest = 0;
+
+  /// Invalidates in-flight request-body fetches when the selection changes.
+  int _requestBodyGeneration = 0;
 
   bool get searching => searchQuery != null;
 
@@ -128,10 +147,7 @@ class LiveCaptureSource extends ChangeNotifier {
     _searchRequest++;
     searchQuery = null;
     searchError = null;
-    _order.clear();
-    _exchanges.clear();
-    _index.clear();
-    _rows.clear();
+    _resetRows();
 
     final stored = await client.sessionExchanges(id);
     for (final exchange in stored) {
@@ -178,6 +194,9 @@ class LiveCaptureSource extends ChangeNotifier {
           ..responseHeaders = _toMap(stored.responseHeaders);
     if (stored.hasResponseBody() && stored.responseBody.blobId.isNotEmpty) {
       exchange.responseBlobId = stored.responseBody.blobId;
+    }
+    if (stored.hasRequestBody() && stored.requestBody.blobId.isNotEmpty) {
+      exchange.requestBlobId = stored.requestBody.blobId;
     }
     _index[exchange.id] = _rows.length;
     _exchanges[exchange.id] = exchange;
@@ -244,10 +263,7 @@ class LiveCaptureSource extends ChangeNotifier {
       );
       // A newer query (or session switch/clear) won the race.
       if (request != _searchRequest || id != sessionId) return;
-      _order.clear();
-      _exchanges.clear();
-      _index.clear();
-      _rows.clear();
+      _resetRows();
       // The daemon returns newest first; the list shows oldest first.
       for (final exchange in results.reversed) {
         _applyStored(exchange);
@@ -295,6 +311,7 @@ class LiveCaptureSource extends ChangeNotifier {
   }
 
   void _resetRows() {
+    _requestBodyGeneration++;
     _order.clear();
     _exchanges.clear();
     _index.clear();
@@ -453,26 +470,73 @@ class LiveCaptureSource extends ChangeNotifier {
 
   bool get selectedHasBlob => _selectedLive?.responseBlobId != null;
   String? get selectedBody => _selectedLive?.body;
+
+  /// Raw response bytes behind [selectedBody], for the body inspector.
+  Uint8List? get selectedBodyBytes => _selectedLive?.bodyBytes;
   bool get selectedBodyLoading => _selectedLive?.bodyLoading ?? false;
   String? get selectedBodyError => _selectedLive?.bodyError;
 
+  bool get selectedHasRequestBody => _selectedLive?.requestBlobId != null;
+  String? get selectedRequestBodyBlobId => _selectedLive?.requestBlobId;
+  Uint8List? get selectedRequestBodyBytes => _selectedLive?.requestBodyBytes;
+  bool get selectedRequestBodyLoading =>
+      _selectedLive?.requestBodyLoading ?? false;
+  String? get selectedRequestBodyError => _selectedLive?.requestBodyError;
+
   Future<void> select(int index) async {
+    final previous = _selectedLive;
     selected = index;
+    final exchange = _selectedLive;
+    if (previous != exchange) {
+      // A body fetched for the old row must not land on the new one.
+      _requestBodyGeneration++;
+      previous?.resetRequestBody();
+    }
     notifyListeners();
-    if (index < 0 || index >= _order.length) return;
-    final exchange = _exchanges[_order[index]]!;
+    if (exchange == null) return;
     if (exchange.responseBlobId == null || exchange.body != null) return;
 
     exchange.bodyLoading = true;
     notifyListeners();
     try {
       final bytes = await client.blob(exchange.responseBlobId!);
+      exchange.bodyBytes = bytes;
       exchange.body = _renderBody(bytes);
     } catch (exception) {
       exchange.bodyError = '$exception';
     } finally {
       exchange.bodyLoading = false;
       _refreshRow(exchange);
+      notifyListeners();
+    }
+  }
+
+  /// Fetch the selected exchange's request body on demand. Does nothing when
+  /// the row has no captured body, the bytes are already loaded, or a fetch is
+  /// already in flight. Results from a fetch that started before a selection
+  /// change are dropped.
+  Future<void> loadRequestBody() async {
+    final exchange = _selectedLive;
+    if (exchange == null) return;
+    final blobId = exchange.requestBlobId;
+    if (blobId == null) return;
+    if (exchange.requestBodyBytes != null || exchange.requestBodyLoading) {
+      return;
+    }
+
+    final generation = _requestBodyGeneration;
+    exchange.requestBodyLoading = true;
+    exchange.requestBodyError = null;
+    notifyListeners();
+    try {
+      final bytes = await client.blob(blobId);
+      if (generation != _requestBodyGeneration) return;
+      exchange.requestBodyBytes = bytes;
+    } catch (exception) {
+      if (generation != _requestBodyGeneration) return;
+      exchange.requestBodyError = '$exception';
+    } finally {
+      exchange.requestBodyLoading = false;
       notifyListeners();
     }
   }
@@ -527,6 +591,13 @@ class LiveCaptureSource extends ChangeNotifier {
         exchange.responseBlobId = (blobId == null || blobId.isEmpty)
             ? null
             : blobId;
+        final requestBlobId = completed.hasRequestBody()
+            ? completed.requestBody.blobId
+            : null;
+        exchange.requestBlobId =
+            (requestBlobId == null || requestBlobId.isEmpty)
+            ? null
+            : requestBlobId;
         _refreshRow(exchange);
         if (selected >= 0 &&
             selected < _order.length &&
