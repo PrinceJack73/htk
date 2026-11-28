@@ -89,6 +89,17 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1t — Editable request headers before replay: **PASS**
+
+- The Headers tab renders request headers as editable key/value rows built on a new `HtkTextField`
+  primitive (`EditableText`, no Material decoration, no Overlay dependency).
+- Edit, add, remove, per-row reset and reset-all are per-selected-exchange UI state; the captured
+  exchange is never mutated. Edits are discarded when another row is selected.
+- Replay sends the edited list as `override_headers` only when dirty; otherwise it sends an empty list so
+  the daemon keeps the stored headers. Widget tests cover both paths.
+- Caveat found: the daemon merges overrides (replace-or-append by name), so removals cannot reach the
+  wire without a proto change. Duplicate captured names were already collapsed to a map by the model.
+
 ## S1s — WebSocket frame capture: **PASS**
 
 - The tunnel now parses frames in both directions while relaying bytes (masking, extended lengths, split

@@ -12,7 +12,9 @@ the capture UI still needs to be built out.
 | Live screen (`lib/screens/live_capture_screen.dart`) | virtualised list, header/body/overview inspector, connection states |
 | Entry point (`lib/main.dart`) | plain `flutter run -d macos` starts the live UI; `-t lib/live_main.dart` is an alias |
 | Body editor | Monaco **bundled offline** (no CDN), WKWebView pane, product theme, language detection; binary bodies stay text |
-| Replay from the inspector | button sends the stored request (edited body included); replays are recorded into the active session and appear as rows |
+| Replay from the inspector | button sends the stored request; replays are recorded into the active session and appear as rows |
+| Editable request headers | the Headers tab edits values, adds/removes rows, resets one header or all; edits are per-row UI state and only travel with the next replay (response headers stay read-only) |
+| Body override | Monaco edits are sent with Replay; an unchanged editor sends no body override |
 | WebSocket Frames tab | direction/opcode/size/preview for a 101 exchange, with Refresh (frames flush ~2/s while open) |
 | Session picker | command-bar session chip opens a list with state and counts; selecting loads the stored exchanges and follows live updates only for the active session |
 | Pause/resume + auto-follow | toolbar toggle; pause keeps the session and subscription, resume continues it; follow scrolls to new rows |
@@ -108,12 +110,14 @@ always re-check inside the built `.app`.
 - Only two screens: live list and inspector. Onboarding, cert wizard, rules, replay/export UI are not wired.
 - WebSocket frames are metadata + a 256 B preview, not full payloads; the Frames tab shows what has been
   flushed (~2/s) and is manually refreshed.
+- Header removal does not reach the wire yet: the daemon merges overrides into the stored headers
+  (replace-or-append by name), so a removed row is simply not overridden. Captured duplicate header names
+  are already collapsed by the model (last wins); added names are matched case-insensitively.
 - Follow is a toolbar toggle, not scroll-aware (scrolling up does not disable it).
 - Session history loads up to 500 exchanges per session; no pagination yet. Historical sessions are read-only
   (no rename/delete, no live updates).
 - No connection retry: a daemon restart requires reopening the view.
-- Header/body viewer is plain text (Monaco seam is S5).
-- Sessions are not selectable; the app attaches to the active one.
+- The inspector's Overview is read-only; request-header edits are not persisted to the capture.
 
 ## Next
 
