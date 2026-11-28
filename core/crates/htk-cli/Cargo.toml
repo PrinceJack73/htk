@@ -1,0 +1,18 @@
+[package]
+name = "htk-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HTK2 headless CLI (Phase 0 spike: `htk proxy`)."
+
+[[bin]]
+name = "htk"
+path = "src/main.rs"
+
+[dependencies]
+htk-core = { path = "../htk-core" }
+anyhow.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

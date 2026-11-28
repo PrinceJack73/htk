@@ -1,0 +1,245 @@
+// HTK2 client contract — draft v1 (Phase 0).
+//
+// Rules (ADR-0002):
+//   * bodies never inline: use BlobRef + byte ranges
+//   * additive-only within v1.x; never reuse a field number
+//   * one schema for desktop, mobile, CLI and MCP clients
+syntax = "proto3";
+
+package htk.v1;
+
+option java_package = "tools.htk.proto.v1";
+
+// ---------------------------------------------------------------- sessions
+
+message Session {
+  string id = 1;
+  string name = 2;
+  int64 started_at_unix_ms = 3;
+  int64 ended_at_unix_ms = 4;
+  SessionState state = 5;
+  uint64 request_count = 6;
+  uint64 bytes_captured = 7;
+  string capture_file = 8; // desktop only; mobile captures stream out
+}
+
+enum SessionState {
+  SESSION_STATE_UNSPECIFIED = 0;
+  SESSION_STATE_RECORDING = 1;
+  SESSION_STATE_PAUSED = 2;
+  SESSION_STATE_CLOSED = 3;
+}
+
+// ---------------------------------------------------------------- capture
+
+// Server -> client, ordered per session by (stream_id, sequence).
+message CaptureEvent {
+  string session_id = 1;
+  uint64 sequence = 2;
+  oneof event {
+    ExchangeStarted started = 10;
+    ExchangeHeaders headers = 11;
+    BodyAvailable body = 12;
+    ExchangeCompleted completed = 13;
+    ExchangeFailed failed = 14;
+    CaptureStats stats = 15;
+  }
+}
+
+message ExchangeStarted {
+  string exchange_id = 1;
+  int64 started_at_unix_ms = 2;
+  string method = 3;
+  string url = 4;
+  string http_version = 5;
+  bool tls = 6;
+  string client_address = 7;
+  string parent_exchange_id = 8; // redirects, retries
+}
+
+message ExchangeHeaders {
+  repeated Header request_headers = 1;
+  repeated Header response_headers = 2;
+  uint32 status_code = 3;
+}
+
+message Header {
+  string name = 1;
+  string value = 2;
+  bool sensitive = 3; // redacted at source, never re-expanded
+}
+
+message BodyAvailable {
+  string exchange_id = 1;
+  BodyKind kind = 2;
+  BlobRef blob = 3;
+  int64 encoded_bytes = 4;
+  int64 decoded_bytes = 5;
+  string content_type = 6;
+  string content_encoding = 7;
+  bool truncated = 8;
+}
+
+enum BodyKind {
+  BODY_KIND_UNSPECIFIED = 0;
+  BODY_KIND_REQUEST = 1;
+  BODY_KIND_RESPONSE = 2;
+  BODY_KIND_WEBSOCKET_FRAME = 3;
+  BODY_KIND_SSE_EVENT = 4;
+}
+
+message ExchangeCompleted {
+  string exchange_id = 1;
+  int64 ended_at_unix_ms = 2;
+  uint32 status_code = 3;
+  uint64 response_body_bytes = 4;
+  Timing timing = 5;
+}
+
+message Timing {
+  uint32 dns_ms = 1;
+  uint32 connect_ms = 2;
+  uint32 tls_ms = 3;
+  uint32 ttfb_ms = 4;
+  uint32 download_ms = 5;
+}
+
+message ExchangeFailed {
+  string exchange_id = 1;
+  string code = 2;
+  string message = 3;
+}
+
+message CaptureStats {
+  uint64 total_requests = 1;
+  uint64 total_bytes = 2;
+  uint32 active_connections = 3;
+  uint32 dropped_events = 4; // backpressure signal
+}
+
+// ---------------------------------------------------------------- blobs
+
+message BlobRef {
+  string blob_id = 1; // sha256 hex of the *decoded* content
+  uint64 size = 2;
+  string compression = 3; // "zstd" | "none"
+}
+
+message BlobChunk {
+  string blob_id = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  bool last = 4;
+}
+
+// ---------------------------------------------------------------- control
+
+service CaptureService {
+  rpc StartSession(StartSessionRequest) returns (Session);
+  rpc StopSession(StopSessionRequest) returns (Session);
+  rpc StreamEvents(StreamEventsRequest) returns (stream CaptureEvent);
+  rpc GetBlobRange(GetBlobRangeRequest) returns (BlobChunk);
+  rpc UpdateFilter(UpdateFilterRequest) returns (Filter);
+  rpc ReplayExchange(ReplayExchangeRequest) returns (ExchangeStarted);
+  rpc ExportSession(ExportSessionRequest) returns (ExportSessionResponse);
+}
+
+message StartSessionRequest {
+  string name = 1;
+  RetentionPolicy retention = 2;
+}
+
+message StopSessionRequest {
+  string session_id = 1;
+}
+
+message StreamEventsRequest {
+  string session_id = 1;
+  uint64 from_sequence = 2;
+  Filter filter = 3;
+}
+
+message GetBlobRangeRequest {
+  string blob_id = 1;
+  uint64 offset = 2;
+  uint64 length = 3;
+}
+
+message UpdateFilterRequest {
+  string session_id = 1;
+  Filter filter = 2;
+}
+
+message Filter {
+  repeated string include_hosts = 1;
+  repeated string exclude_hosts = 2;
+  repeated string methods = 3;
+  repeated uint32 status_classes = 4;
+  string text = 5; // FTS5 query
+}
+
+message RetentionPolicy {
+  uint64 max_bytes = 1;
+  uint64 max_age_seconds = 2;
+  uint64 max_body_bytes = 3; // bodies larger than this are stored truncated
+}
+
+message ReplayExchangeRequest {
+  string exchange_id = 1;
+  repeated Header override_headers = 2;
+  BlobRef override_body = 3;
+}
+
+message ExportSessionRequest {
+  string session_id = 1;
+  ExportFormat format = 2;
+}
+
+enum ExportFormat {
+  EXPORT_FORMAT_UNSPECIFIED = 0;
+  EXPORT_FORMAT_HAR = 1;
+}
+
+message ExportSessionResponse {
+  string blob_id = 1; // exported HAR stored as a blob
+  uint64 size = 2;
+}
+
+// ---------------------------------------------------------------- pairing
+
+service PairingService {
+  rpc BeginPairing(BeginPairingRequest) returns (PairingOffer);
+  rpc ClaimPairing(ClaimPairingRequest) returns (PairingResult);
+  rpc RevokeDevice(RevokeDeviceRequest) returns (Empty);
+}
+
+message BeginPairingRequest {
+  string device_name = 1;
+  string device_kind = 2; // "desktop" | "android" | "ios"
+}
+
+message PairingOffer {
+  string pairing_id = 1;
+  string code = 2; // short code shown as QR / digits
+  int64 expires_at_unix_ms = 3;
+}
+
+message ClaimPairingRequest {
+  string pairing_id = 1;
+  string code = 2;
+  string device_public_key = 3;
+}
+
+message PairingResult {
+  string device_id = 1;
+  string access_token = 2;
+  string host = 3; // desktop address for the companion
+  uint32 port = 4;
+  bytes host_certificate_fingerprint = 5;
+}
+
+message RevokeDeviceRequest {
+  string device_id = 1;
+}
+
+message Empty {}

@@ -1,0 +1,3 @@
+tags:
+  golden:
+    description: Pixel goldens rendered on a developer machine; compared in review.

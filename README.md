@@ -1,0 +1,47 @@
+# HTK2
+
+Cross-platform HTTP/TLS debugging proxy: Rust core, Flutter UI, Android + iOS companions.
+
+**Status:** Phase 0 — discovery & spikes.
+**Plan:** [`PLAN.md`](PLAN.md) (Plan B: small team, desktop-first) · **Scope:** [`docs/scope/v1-cut-line.md`](docs/scope/v1-cut-line.md)
+
+## Layout
+
+```
+core/                 Rust workspace
+  crates/htk-core     proxy engine, CA, capture, storage (library)
+  crates/htk-cli      headless CLI / daemon binary (spike: `htk proxy`)
+  crates/htk-proto    protobuf contract (source of truth for every client)
+apps/desktop/         Flutter desktop UI (macOS first)
+docs/                 ADRs, scope, design language, phase plans
+```
+
+## Quick start (spike)
+
+```sh
+cd core
+cargo run -p htk-cli -- proxy --port 8081 --ca-dir ~/.htk/ca --capture capture.jsonl
+```
+
+Then point a client at `http://127.0.0.1:8081`:
+
+```sh
+curl -x http://127.0.0.1:8081 http://example.com/
+curl --proxy http://127.0.0.1:8081 --cacert ~/.htk/ca/ca.pem https://example.com/
+```
+
+Captured exchanges are appended to `capture.jsonl` (one JSON object per request).
+
+Or run the whole check end to end (requires network):
+
+```sh
+cd core && ./scripts/spike-s1.sh
+```
+
+## Documents
+
+- [`PLAN.md`](PLAN.md) — phased plan, gates, risks, staffing
+- [`docs/phase-0/README.md`](docs/phase-0/README.md) — Phase 0 checklist
+- [`docs/scope/v1-cut-line.md`](docs/scope/v1-cut-line.md) — what ships in v1 and what doesn't
+- [`docs/design/ui-direction.md`](docs/design/ui-direction.md) — the design language (deliberately not stock Material)
+- [`docs/adr/`](docs/adr) — architecture decision records

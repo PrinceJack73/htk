@@ -1,0 +1,16 @@
+# build output
+core/target/
+apps/desktop/build/
+apps/desktop/.dart_tool/
+apps/desktop/.flutter-plugins*
+apps/desktop/macos/Flutter/ephemeral/
+**/*.iml
+**/.DS_Store
+
+# local captures & CA material
+*.jsonl
+.htk/
+*.dmg
+
+# rust
+**/*.rs.bk

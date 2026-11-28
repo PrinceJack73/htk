@@ -1,0 +1,17 @@
+//! HTK2 core — Phase 0 spike surface.
+//!
+//! Everything here is spike code. Module boundaries are intended to survive
+//! into Phase 1; implementations are not.
+
+pub mod ca;
+pub mod capture;
+pub mod proxy;
+
+pub use ca::Ca;
+pub use capture::{CaptureSink, Exchange};
+pub use proxy::{run, ProxyConfig};
+
+/// Install the process-wide rustls crypto provider exactly once.
+pub fn init_crypto() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}

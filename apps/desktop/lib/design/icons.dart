@@ -1,0 +1,188 @@
+/// Hand-drawn icon set. 16 px grid, 1.5 px stroke, no icon font, no Material.
+library;
+
+import 'dart:math' as math;
+
+import 'package:flutter/widgets.dart';
+
+import 'tokens.dart';
+
+enum HtkIcon {
+  logo,
+  search,
+  filter,
+  globe,
+  rules,
+  pause,
+  play,
+  settings,
+  chevronRight,
+  close,
+  replay,
+  copy,
+  certificate,
+  device,
+}
+
+class HtkGlyph extends StatelessWidget {
+  const HtkGlyph(this.icon, {super.key, this.size = HtkSize.icon, this.color});
+
+  final HtkIcon icon;
+  final double size;
+  final Color? color;
+
+  @override
+  Widget build(BuildContext context) {
+    final resolved = color ?? HtkTheme.of(context).c.textSecondary;
+    return SizedBox(
+      width: size,
+      height: size,
+      child: CustomPaint(painter: _GlyphPainter(icon, resolved)),
+    );
+  }
+}
+
+class _GlyphPainter extends CustomPainter {
+  _GlyphPainter(this.icon, this.color);
+
+  final HtkIcon icon;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final s = size.width / 16.0;
+    final p = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    void line(double x1, double y1, double x2, double y2) {
+      canvas.drawLine(Offset(x1 * s, y1 * s), Offset(x2 * s, y2 * s), p);
+    }
+
+    void circle(double cx, double cy, double r, {bool fill = false}) {
+      final paint = fill
+          ? (Paint()..color = color)
+          : p;
+      canvas.drawCircle(Offset(cx * s, cy * s), r * s, paint);
+    }
+
+    final path = Path();
+    switch (icon) {
+      case HtkIcon.logo:
+        path
+          ..moveTo(8 * s, 1.5 * s)
+          ..lineTo(14 * s, 5 * s)
+          ..lineTo(14 * s, 11 * s)
+          ..lineTo(8 * s, 14.5 * s)
+          ..lineTo(2 * s, 11 * s)
+          ..lineTo(2 * s, 5 * s)
+          ..close();
+        canvas.drawPath(path, p);
+        canvas.drawPath(
+          Path()
+            ..moveTo(8 * s, 5.5 * s)
+            ..lineTo(11 * s, 8 * s)
+            ..lineTo(8 * s, 10.5 * s)
+            ..lineTo(5 * s, 8 * s)
+            ..close(),
+          Paint()
+            ..color = color
+            ..style = PaintingStyle.fill,
+        );
+      case HtkIcon.search:
+        circle(7, 7, 4.2);
+        line(10.2, 10.2, 13.6, 13.6);
+      case HtkIcon.filter:
+        line(2.5, 4.5, 13.5, 4.5);
+        line(5, 8, 11, 8);
+        line(7, 11.5, 9, 11.5);
+      case HtkIcon.globe:
+        circle(8, 8, 6);
+        canvas.drawOval(Rect.fromCenter(center: Offset(8 * s, 8 * s), width: 6 * s, height: 12 * s), p);
+        line(2, 8, 14, 8);
+      case HtkIcon.rules:
+        line(2.5, 4.5, 13.5, 4.5);
+        circle(5.5, 4.5, 1.6, fill: true);
+        line(2.5, 10.5, 13.5, 10.5);
+        circle(10.5, 10.5, 1.6, fill: true);
+      case HtkIcon.pause:
+        line(6, 3.5, 6, 12.5);
+        line(10, 3.5, 10, 12.5);
+      case HtkIcon.play:
+        path
+          ..moveTo(5.5 * s, 3.5 * s)
+          ..lineTo(12.5 * s, 8 * s)
+          ..lineTo(5.5 * s, 12.5 * s)
+          ..close();
+        canvas.drawPath(path, Paint()..color = color);
+      case HtkIcon.settings:
+        circle(8, 8, 2.4);
+        circle(8, 8, 5.6);
+        for (var i = 0; i < 8; i++) {
+          final a = i * math.pi / 4;
+          line(
+            8 + math.cos(a) * 6.4,
+            8 + math.sin(a) * 6.4,
+            8 + math.cos(a) * 7.4,
+            8 + math.sin(a) * 7.4,
+          );
+        }
+      case HtkIcon.chevronRight:
+        line(6, 3.5, 10.5, 8);
+        line(10.5, 8, 6, 12.5);
+      case HtkIcon.close:
+        line(4, 4, 12, 12);
+        line(12, 4, 4, 12);
+      case HtkIcon.replay:
+        canvas.drawArc(
+          Rect.fromCircle(center: Offset(8 * s, 8 * s), radius: 5.2 * s),
+          -math.pi * 0.35,
+          math.pi * 1.75,
+          false,
+          p,
+        );
+        line(13.2, 3.4, 13.2, 7.2);
+        line(13.2, 3.4, 9.4, 3.4);
+      case HtkIcon.copy:
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(2.5 * s, 5 * s, 8 * s, 9 * s),
+            Radius.circular(1.5 * s),
+          ),
+          p,
+        );
+        path
+          ..moveTo(5.5 * s, 2.5 * s)
+          ..lineTo(12.5 * s, 2.5 * s)
+          ..lineTo(12.5 * s, 9.5 * s);
+        canvas.drawPath(path, p);
+      case HtkIcon.certificate:
+        path
+          ..moveTo(8 * s, 1.8 * s)
+          ..lineTo(13.4 * s, 3.8 * s)
+          ..lineTo(13.4 * s, 8.2 * s)
+          ..quadraticBezierTo(13.4 * s, 12.4 * s, 8 * s, 14.2 * s)
+          ..quadraticBezierTo(2.6 * s, 12.4 * s, 2.6 * s, 8.2 * s)
+          ..lineTo(2.6 * s, 3.8 * s)
+          ..close();
+        canvas.drawPath(path, p);
+        line(5.6, 8, 7.4, 9.8);
+        line(7.4, 9.8, 10.6, 6);
+      case HtkIcon.device:
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(4.5 * s, 1.8 * s, 7 * s, 12.4 * s),
+            Radius.circular(1.8 * s),
+          ),
+          p,
+        );
+        line(7, 12, 9, 12);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_GlyphPainter old) => old.icon != icon || old.color != color;
+}
