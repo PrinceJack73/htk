@@ -17,6 +17,7 @@ import '../design/primitives.dart';
 import '../design/text_field.dart';
 import '../design/tokens.dart';
 import '../src/proto/htk.pb.dart';
+import 'frame_detail_pane.dart';
 
 /// Column widths shared by the header and the rows.
 abstract final class FrameColumns {
@@ -688,20 +689,7 @@ class _FrameRow extends StatelessWidget {
   }
 }
 
-/// Reserved space for the payload detail pane.
-///
-/// `lib/screens/frame_detail_pane.dart` will be added by the frame-detail
-/// work with this shape:
-///
-/// ```dart
-/// FrameDetailPane(
-///   frame: frame,
-///   loadPayload: widget.loadPayload,
-///   saveDirectory: widget.saveDirectory,
-/// )
-/// ```
-///
-/// Until then this slot shows the selection state and the placeholder copy.
+/// Payload detail for the selected frame.
 class _FrameDetailSlot extends StatelessWidget {
   const _FrameDetailSlot({
     required this.frame,
@@ -719,7 +707,7 @@ class _FrameDetailSlot extends StatelessWidget {
     final selected = frame;
     return Container(
       key: const ValueKey('frame-detail-slot'),
-      height: 190,
+      height: 280,
       decoration: BoxDecoration(
         color: c.surface,
         border: Border(top: BorderSide(color: c.hairline)),
@@ -732,43 +720,10 @@ class _FrameDetailSlot extends StatelessWidget {
                 style: HtkType.body.copyWith(color: c.textTertiary),
               ),
             )
-          : Padding(
-              padding: const EdgeInsets.all(HtkSpace.x3),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      const HtkLabel('Selected frame'),
-                      const SizedBox(width: HtkSpace.x2),
-                      Text(
-                        '#${selected.sequence}',
-                        key: const ValueKey('frame-detail-selected'),
-                        style: HtkType.numeric.copyWith(color: c.textSecondary),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: HtkSpace.x2),
-                  Text(
-                    '${frameDirectionLabel(selected)} · '
-                    '${frameOpcodeLabel(selected.opcode)} · '
-                    '${frameSizeLabel(selected)}',
-                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
-                  ),
-                  const SizedBox(height: HtkSpace.x1),
-                  Text(
-                    framePreview(selected),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: HtkType.dataStyle.copyWith(color: c.textSecondary),
-                  ),
-                  const Spacer(),
-                  Text(
-                    'Payload detail pane is provided separately.',
-                    style: HtkType.numeric.copyWith(color: c.textTertiary),
-                  ),
-                ],
-              ),
+          : FrameDetailPane(
+              frame: selected,
+              loadPayload: loadPayload,
+              saveDirectory: saveDirectory,
             ),
     );
   }
