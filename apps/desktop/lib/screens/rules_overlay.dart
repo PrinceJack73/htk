@@ -36,6 +36,8 @@ class _RulesOverlayState extends State<RulesOverlay> {
   final _mockBody = TextEditingController();
   final _setResponse = TextEditingController();
   final _removeResponse = TextEditingController();
+  final _responseStatus = TextEditingController();
+  final _responseBody = TextEditingController();
 
   List<CaptureRule> _rules = [];
   int _selected = -1;
@@ -75,6 +77,8 @@ class _RulesOverlayState extends State<RulesOverlay> {
     _mockBody,
     _setResponse,
     _removeResponse,
+    _responseStatus,
+    _responseBody,
   ];
 
   Future<void> _load() async {
@@ -122,6 +126,10 @@ class _RulesOverlayState extends State<RulesOverlay> {
     _mockBody.text = rule.mock?.body ?? '';
     _setResponse.text = headerBlock(rule.setResponseHeaders);
     _removeResponse.text = nameBlock(rule.removeResponseHeaders);
+    _responseStatus.text = rule.responseStatus == null
+        ? ''
+        : '${rule.responseStatus}';
+    _responseBody.text = rule.responseBody;
     setState(() {
       _enabled = rule.enabled;
       _hasMock = rule.mock != null;
@@ -151,6 +159,8 @@ class _RulesOverlayState extends State<RulesOverlay> {
           : null,
       setResponseHeaders: parseHeaderBlock(_setResponse.text),
       removeResponseHeaders: parseNameBlock(_removeResponse.text),
+      responseStatus: int.tryParse(_responseStatus.text.trim()),
+      responseBody: _responseBody.text,
     );
   }
 
@@ -525,6 +535,28 @@ class _RulesOverlayState extends State<RulesOverlay> {
             _removeResponse,
             key: 'rules-remove-response',
             lines: 2,
+          ),
+          const SizedBox(height: HtkSpace.x2),
+          Row(
+            children: [
+              SizedBox(
+                width: 90,
+                child: _field(
+                  'Status',
+                  _responseStatus,
+                  key: 'rules-response-status',
+                ),
+              ),
+              const SizedBox(width: HtkSpace.x2),
+              Expanded(
+                child: _field(
+                  'Replacement body (UTF-8 text, optional)',
+                  _responseBody,
+                  key: 'rules-response-body',
+                  lines: 3,
+                ),
+              ),
+            ],
           ),
           const SizedBox(height: HtkSpace.x5),
         ],

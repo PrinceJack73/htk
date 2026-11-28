@@ -72,6 +72,12 @@ pub struct Rule {
     pub set_response_headers: Vec<HeaderRule>,
     #[serde(default)]
     pub remove_response_headers: Vec<String>,
+    /// Replace the upstream status code (100..=599).
+    #[serde(default)]
+    pub response_status: Option<u16>,
+    /// Replace the upstream body with UTF-8 text.
+    #[serde(default)]
+    pub response_body: Option<String>,
 }
 
 impl Rule {
@@ -173,11 +179,20 @@ pub struct RuleActions {
     pub delay: Duration,
     /// The first matching mock. Later rules do not apply once it is set.
     pub mock: Option<MockResponse>,
+    /// Last matching rule that sets a response status.
+    pub response_status: Option<u16>,
+    /// Last matching rule that sets a response body.
+    pub response_body: Option<String>,
     /// How many leading rules' response actions apply. A mock stops the rest.
     pub applied: usize,
 }
 
 impl RuleActions {
+    /// True when an upstream response must be rewritten (and therefore
+    /// buffered so a too-large body can skip the override).
+    pub fn has_response_override(&self) -> bool {
+        self.response_status.is_some() || self.response_body.is_some()
+    }
     /// Apply response header set/remove actions from every rule that applied,
     /// in file order.
     pub fn apply_response_headers(&self, rules: &[Rule], headers: &mut Vec<(String, String)>) {
@@ -203,6 +218,12 @@ pub fn apply_request_rules(
     for (index, rule) in rules.iter().enumerate() {
         actions.delay = (actions.delay + rule.delay()).min(MAX_RULE_DELAY);
         rule.apply_request_actions(host, port, tls, path, headers)?;
+        if rule.response_status.is_some() {
+            actions.response_status = rule.response_status;
+        }
+        if rule.response_body.is_some() {
+            actions.response_body = rule.response_body.clone();
+        }
         if let Some(mock) = &rule.mock {
             let mut response_headers: Vec<(String, String)> = mock
                 .headers
@@ -384,6 +405,11 @@ fn normalize_and_validate(rules: &mut [Rule]) -> Result<()> {
         }
         if let Some(redirect) = &rule.redirect {
             parse_redirect(redirect)?;
+        }
+        if let Some(status) = rule.response_status {
+            if !(100..=599).contains(&status) {
+                bail!("response status {status} is outside 100..=599");
+            }
         }
         for header in rule
             .set_request_headers
@@ -692,6 +718,37 @@ mod tests {
     }
 
     #[test]
+    fn last_response_override_wins() {
+        let rules = vec![
+            Rule {
+                response_status: Some(201),
+                response_body: Some("first".into()),
+                ..Default::default()
+            },
+            Rule {
+                response_status: Some(202),
+                ..Default::default()
+            },
+            Rule {
+                response_body: Some("last".into()),
+                ..Default::default()
+            },
+        ];
+        let actions = apply_request_rules(
+            &rules,
+            &mut "host".to_string(),
+            &mut 80,
+            &mut false,
+            &mut "/".to_string(),
+            &mut Vec::new(),
+        )
+        .expect("apply");
+        assert_eq!(actions.response_status, Some(202));
+        assert_eq!(actions.response_body.as_deref(), Some("last"));
+        assert!(actions.has_response_override());
+    }
+
+    #[test]
     fn store_matching_rules_returns_enabled_matches_in_order() {
         let path = temp_path("matches");
         let store = RuleStore::open(&path).expect("open");
@@ -746,6 +803,12 @@ mod tests {
             .is_err());
         assert!(store
             .replace_json(r#"{"rules":[{"redirect":"ftp://x"}]}"#)
+            .is_err());
+        assert!(store
+            .replace_json(r#"{"rules":[{"response_status":99}]}"#)
+            .is_err());
+        assert!(store
+            .replace_json(r#"{"rules":[{"response_status":600}]}"#)
             .is_err());
         let _ = fs::remove_file(path);
     }

@@ -208,6 +208,22 @@ fn send_trailers(stream: &mut h2::SendStream<Bytes>, trailers: &[(String, String
         .context("send h2 request trailers")
 }
 
+/// Read the trailer HEADERS frame after a response DATA stream, if any.
+pub async fn read_trailers(recv: &mut RecvStream) -> Result<Vec<(String, String)>> {
+    let Some(headers) = recv.trailers().await.context("read h2 trailers")? else {
+        return Ok(Vec::new());
+    };
+    Ok(headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect())
+}
+
 /// Relay the response DATA frames to the HTTP/1.1 client, optionally wrapped in
 /// chunked framing. Returns the payload size and the capture-limited copy.
 pub async fn relay_body<S>(

@@ -193,14 +193,15 @@ async fn cumulative_rules_apply_headers_in_order() {
     )
     .await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    let seen = seen.lock().expect("seen");
-    let head = seen.first().expect("origin saw the request");
-    let lower = head.to_ascii_lowercase();
-    assert!(head.starts_with("GET /rewritten HTTP/1.1"), "{head}");
-    assert!(lower.contains("x-order: 2"), "{head}");
-    assert!(lower.contains("x-second: yes"), "{head}");
-    assert!(!lower.contains("x-drop"), "{head}");
-    drop(seen);
+    {
+        let seen = seen.lock().expect("seen");
+        let head = seen.first().expect("origin saw the request");
+        let lower = head.to_ascii_lowercase();
+        assert!(head.starts_with("GET /rewritten HTTP/1.1"), "{head}");
+        assert!(lower.contains("x-order: 2"), "{head}");
+        assert!(lower.contains("x-second: yes"), "{head}");
+        assert!(!lower.contains("x-drop"), "{head}");
+    }
 
     // A mock stops later rules: the response action after it must not apply.
     let response = request(
@@ -215,6 +216,160 @@ async fn cumulative_rules_apply_headers_in_order() {
         !response.to_ascii_lowercase().contains("x-after"),
         "rules after the mock must not apply:\n{response}"
     );
+}
+
+#[tokio::test]
+async fn response_overrides_rewrite_status_and_body() {
+    init_crypto();
+    let dir = temp_dir("rules-response");
+    let huge_len = 10 * 1024 * 1024 + 1;
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = origin.local_addr().expect("origin addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = origin.accept().await {
+            tokio::spawn(async move {
+                let head = read_head(&mut socket).await;
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                match path.as_str() {
+                    "/huge" => {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {huge_len}\r\n\
+                             Connection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let chunk = vec![b'x'; 64 * 1024];
+                        let mut sent = 0;
+                        while sent < huge_len {
+                            let take = (huge_len - sent).min(chunk.len());
+                            if socket.write_all(&chunk[..take]).await.is_err() {
+                                return;
+                            }
+                            sent += take;
+                        }
+                    }
+                    _ => {
+                        let body = if path == "/status" {
+                            "original"
+                        } else {
+                            "original body"
+                        };
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                             Content-Encoding: identity\r\nContent-Length: {}\r\n\
+                             Connection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(body.as_bytes()).await;
+                    }
+                }
+                let _ = socket.flush().await;
+            });
+        }
+    });
+
+    let rules = RuleStore::open(&dir.join("rules.json")).expect("rules");
+    rules
+        .replace_json(
+            &serde_json::json!({
+                "rules": [
+                    {
+                        "name": "status",
+                        "path_contains": "/status",
+                        "response_status": 404
+                    },
+                    {
+                        "name": "body",
+                        "path_contains": "/body",
+                        "response_status": 201,
+                        "response_body": "replaced body"
+                    },
+                    {
+                        "name": "huge",
+                        "path_contains": "/huge",
+                        "response_status": 500
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("save rules");
+    let proxy_addr = start_proxy(&dir, Arc::new(rules)).await;
+
+    // Status-only override keeps the upstream body and its length.
+    let response = request(
+        proxy_addr,
+        &format!(
+            "GET http://127.0.0.1:{}/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Connection: close\r\n\r\n",
+            origin_addr.port()
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    assert!(response.ends_with("original"), "{response}");
+    assert!(response.to_ascii_lowercase().contains("content-length: 8"));
+
+    // Body + status override drops Content-Encoding and sets a fresh length.
+    let response = request(
+        proxy_addr,
+        &format!(
+            "GET http://127.0.0.1:{}/body HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Connection: close\r\n\r\n",
+            origin_addr.port()
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 201"), "{response}");
+    assert!(response.ends_with("replaced body"), "{response}");
+    let lower = response.to_ascii_lowercase();
+    assert!(!lower.contains("content-encoding"), "{response}");
+    assert!(lower.contains("content-length: 13"), "{response}");
+
+    // Oversized bodies skip the override and relay untouched.
+    let response = request(
+        proxy_addr,
+        &format!(
+            "GET http://127.0.0.1:{}/huge HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Connection: close\r\n\r\n",
+            origin_addr.port()
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        response.len() > huge_len,
+        "short huge response: {}",
+        response.len()
+    );
+
+    // The replaced body is captured as the response body.
+    let store = htk_core::Store::open(&dir.join("store")).expect("store");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let recent = store.recent(10).expect("recent");
+        if let Some(exchange) = recent
+            .iter()
+            .find(|exchange| exchange.url.ends_with("/body"))
+        {
+            let body = exchange.response_body.as_ref().expect("captured body");
+            let bytes = store
+                .get_blob(&body.id)
+                .expect("read blob")
+                .expect("blob exists");
+            assert_eq!(bytes, b"replaced body");
+            assert_eq!(exchange.response_body_bytes, bytes.len());
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "capture not written");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn start_proxy(dir: &std::path::Path, rules: Arc<RuleStore>) -> SocketAddr {

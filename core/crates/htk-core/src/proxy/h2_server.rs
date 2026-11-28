@@ -238,37 +238,126 @@ async fn handle_stream(
     actions.apply_response_headers(&matched, &mut fetched.headers);
     let empty = response_framing(&method, fetched.status, &fetched.headers) == Framing::Empty;
     let protocol = fetched.protocol;
-    let status = fetched.status;
-    let response_headers = fetched.headers;
+    let mut status = fetched.status;
+    let mut response_headers = fetched.headers;
     let mut body = fetched.body;
-    let mut send = respond.send_response(h2_response(status, &response_headers), empty)?;
+    let mut replaced_body = false;
 
-    let mut captured = Vec::new();
-    let mut overflow = false;
-    let mut body_bytes = 0usize;
-    let mut trailers = Vec::new();
-    if !empty {
-        loop {
+    let framing = response_framing(&method, status, &response_headers);
+    let override_active = actions.has_response_override()
+        && !empty
+        && !matches!(framing, Framing::Length(length) if length > MAX_OVERRIDE_BODY);
+    if actions.has_response_override() && !empty && !override_active {
+        warn!(url = %meta.url, "response too large for a rule override; relaying normally");
+    }
+
+    let (body_bytes, captured, trailers) = if override_active {
+        // Read every DATA frame before sending HEADERS: an h2 response cannot
+        // revise Content-Length after the head is out.
+        let mut buffered = Vec::new();
+        while buffered.len() <= MAX_OVERRIDE_BODY {
             let chunk = tokio::time::timeout(config.timeout, body.next_chunk())
                 .await
                 .map_err(|_| anyhow!("upstream body timed out"))??;
             let Some(chunk) = chunk else {
                 break;
             };
-            body_bytes += chunk.len();
-            if config.max_body_bytes > 0 && !overflow {
-                if captured.len() + chunk.len() <= config.max_body_bytes {
-                    captured.extend_from_slice(&chunk);
-                } else {
-                    overflow = true;
-                    captured.clear();
-                }
-            }
-            send_chunk(&mut send, Bytes::from(chunk)).await?;
+            buffered.extend_from_slice(&chunk);
         }
-        trailers = body.take_trailers().await?;
-        send_trailers(&mut send, &trailers)?;
-    }
+
+        if buffered.len() > MAX_OVERRIDE_BODY {
+            warn!(url = %meta.url, "response body exceeds the override cap; streaming it untouched");
+            let mut send = respond.send_response(h2_response(status, &response_headers), false)?;
+            let mut captured = buffered.clone();
+            captured.truncate(config.max_body_bytes);
+            let mut body_bytes = buffered.len();
+            send_chunk(&mut send, Bytes::from(buffered)).await?;
+            loop {
+                let chunk = tokio::time::timeout(config.timeout, body.next_chunk())
+                    .await
+                    .map_err(|_| anyhow!("upstream body timed out"))??;
+                let Some(chunk) = chunk else {
+                    break;
+                };
+                body_bytes += chunk.len();
+                send_chunk(&mut send, Bytes::from(chunk)).await?;
+            }
+            let trailers = body.take_trailers().await?;
+            send_trailers(&mut send, &trailers)?;
+            (body_bytes, captured, trailers)
+        } else {
+            replaced_body = actions.response_body.is_some();
+            let mut new_body = match &actions.response_body {
+                Some(text) => text.as_bytes().to_vec(),
+                None => buffered,
+            };
+            if let Some(new_status) = actions.response_status {
+                status = new_status;
+            }
+            let no_body_status = status == 204 || status == 304 || (100..200).contains(&status);
+            let head_only = method.eq_ignore_ascii_case("HEAD");
+            response_headers.retain(|(name, _)| {
+                let lower = name.to_ascii_lowercase();
+                lower != "content-length"
+                    && lower != "transfer-encoding"
+                    && (!replaced_body || lower != "content-encoding")
+            });
+            if no_body_status {
+                new_body.clear();
+            } else {
+                response_headers.push(("content-length".to_string(), new_body.len().to_string()));
+            }
+            let end = new_body.is_empty();
+            let mut send = respond.send_response(h2_response(status, &response_headers), end)?;
+            if !end {
+                send_chunk(&mut send, Bytes::from(new_body.clone())).await?;
+                send.send_data(Bytes::new(), true)?;
+            }
+            // A Content-Length response cannot carry trailers; capture them only.
+            let trailers = body.take_trailers().await?;
+            let body_bytes = new_body.len();
+            let captured = if head_only || no_body_status {
+                Vec::new()
+            } else {
+                new_body
+            };
+            (body_bytes, captured, trailers)
+        }
+    } else {
+        if empty {
+            if let Some(new_status) = actions.response_status {
+                status = new_status;
+            }
+        }
+        let mut send = respond.send_response(h2_response(status, &response_headers), empty)?;
+        let mut captured = Vec::new();
+        let mut overflow = false;
+        let mut body_bytes = 0usize;
+        let mut trailers = Vec::new();
+        if !empty {
+            loop {
+                let chunk = tokio::time::timeout(config.timeout, body.next_chunk())
+                    .await
+                    .map_err(|_| anyhow!("upstream body timed out"))??;
+                let Some(chunk) = chunk else {
+                    break;
+                };
+                body_bytes += chunk.len();
+                if config.max_body_bytes > 0 && !overflow {
+                    if captured.len() + chunk.len() <= config.max_body_bytes {
+                        captured.extend_from_slice(&chunk);
+                    } else {
+                        overflow = true;
+                        captured.clear();
+                    }
+                }
+                send_chunk(&mut send, Bytes::from(chunk)).await?;
+            }
+            trailers = body.take_trailers().await?;
+            send_trailers(&mut send, &trailers)?;
+        }
+        (body_bytes, captured, trailers)
+    };
 
     if let Some(upstream) = body.into_reusable() {
         config.pool.put(
@@ -284,10 +373,14 @@ async fn handle_stream(
     let response_body = if captured.is_empty() {
         None
     } else {
-        let decoded = decode_content_encoding(
-            captured,
-            header(&response_headers, "content-encoding").as_deref(),
-        );
+        let decoded = if replaced_body {
+            captured
+        } else {
+            decode_content_encoding(
+                captured,
+                header(&response_headers, "content-encoding").as_deref(),
+            )
+        };
         config.capture.put_body(&decoded)
     };
     record_exchange(

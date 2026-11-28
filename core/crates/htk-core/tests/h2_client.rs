@@ -43,7 +43,20 @@ async fn run(kind: OriginKind, expected_protocol: &str) {
 
     let proxy_ca = Arc::new(Ca::load_or_create(&dir.join("mitm-ca")).expect("MITM CA"));
     let origin_tls = trust(origin_ca.ca_pem(), &[b"h2", b"http/1.1"]);
-    let proxy_addr = start_proxy(&dir, Arc::clone(&proxy_ca), origin_tls, None).await;
+    let rules = Arc::new(RuleStore::open(&dir.join("rules.json")).expect("rules"));
+    rules
+        .replace_json(
+            r#"{"rules":[{"name":"override","path_contains":"/override",
+                 "response_status":202,"response_body":"rewritten by rule"}]}"#,
+        )
+        .expect("save rules");
+    let proxy_addr = start_proxy(
+        &dir,
+        Arc::clone(&proxy_ca),
+        origin_tls,
+        Some(Arc::clone(&rules)),
+    )
+    .await;
 
     // CONNECT to the origin, then TLS with ALPN h2 to the proxy.
     let mut tcp = TcpStream::connect(proxy_addr).await.expect("connect proxy");
@@ -107,6 +120,19 @@ async fn run(kind: OriginKind, expected_protocol: &str) {
             ("grpc-status".to_string(), "0".to_string()),
             ("grpc-message".to_string(), "OK".to_string())
         ]
+    );
+
+    // A response override is buffered and rewritten before the h2 HEADERS
+    // frame goes out, for both origin kinds.
+    let (status, headers, body, _) =
+        request(&sender, "GET", &format!("{base}/override"), &[], b"").await;
+    assert_eq!(status, 202);
+    assert_eq!(body, b"rewritten by rule");
+    assert!(
+        headers
+            .iter()
+            .any(|(name, value)| name == "content-length" && value == "17"),
+        "{headers:?}"
     );
 
     // Request trailers go upstream over h2 (skipped for the h1 origin, which

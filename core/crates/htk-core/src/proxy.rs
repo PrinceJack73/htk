@@ -462,7 +462,7 @@ where
         }
     };
 
-    let (status, mut response_headers) = parse_status_line(&response_head)?;
+    let (mut status, mut response_headers) = parse_status_line(&response_head)?;
     actions.apply_response_headers(&matched, &mut response_headers);
     let upstream_close = header(&response_headers, "connection")
         .is_some_and(|value| value.to_ascii_lowercase().contains("close"));
@@ -497,33 +497,50 @@ where
     }
 
     let framing = response_framing(&meta.method, status, &response_headers);
-    let keep_alive = client_keep_alive && framing != Framing::UntilClose && !upstream_close;
+    let mut keep_alive = client_keep_alive && framing != Framing::UntilClose && !upstream_close;
+    let rebuild_head = !matched.is_empty();
 
-    let response_head = if !matched.is_empty() {
-        // Rebuild so rule header edits reach the wire, not just the capture.
-        build_response_head(status, &response_headers, keep_alive)
+    // A body override must be buffered before the head is written, because the
+    // replacement changes Content-Length and drops Content-Encoding. When the
+    // origin already declared more than the cap, skip the override entirely and
+    // relay as usual.
+    let override_active = actions.has_response_override()
+        && !matches!(framing, Framing::Length(length) if length > MAX_OVERRIDE_BODY);
+    if actions.has_response_override() && !override_active {
+        warn!(url = %meta.url, "response too large for a rule override; relaying normally");
+    }
+
+    let mut replaced_body = false;
+    let (body_bytes, captured, trailers) = if override_active {
+        let relayed = relay_body_override(
+            client,
+            &mut upstream,
+            response_leftover,
+            framing,
+            &meta.method,
+            &mut status,
+            &mut response_headers,
+            &actions,
+            client_keep_alive && !upstream_close,
+        )
+        .await?;
+        replaced_body = relayed.replaced;
+        keep_alive = relayed.keep_alive;
+        (relayed.body_bytes, relayed.captured, relayed.trailers)
     } else {
-        rewrite_connection_header(&response_head, keep_alive)
-    };
-    client.write_all(response_head.as_bytes()).await?;
-    // `rewrite_connection_header` ends with a CRLF, so one more closes the head.
-    client.write_all(b"\r\n").await?;
-
-    let relay = relay_body(
-        client,
-        &mut upstream,
-        response_leftover,
-        framing,
-        config.max_body_bytes,
-    );
-
-    let (body_bytes, captured, trailers) = match tokio::time::timeout(config.timeout, relay).await {
-        Ok(Ok(value)) => value,
-        Ok(Err(err)) => {
-            warn!(url = %meta.url, error = %err, "response relay failed");
-            return Err(err);
-        }
-        Err(_) => bail!("upstream timeout while relaying body"),
+        relay_normal_h1(
+            client,
+            &mut upstream,
+            response_leftover,
+            framing,
+            &response_head,
+            status,
+            &response_headers,
+            rebuild_head,
+            keep_alive,
+            config,
+        )
+        .await?
     };
 
     if framing != Framing::UntilClose && !upstream_close && !is_upgrade {
@@ -533,10 +550,14 @@ where
     let response_body = if captured.is_empty() {
         None
     } else {
-        let decoded = decode_content_encoding(
-            captured,
-            header(&response_headers, "content-encoding").as_deref(),
-        );
+        let decoded = if replaced_body {
+            captured
+        } else {
+            decode_content_encoding(
+                captured,
+                header(&response_headers, "content-encoding").as_deref(),
+            )
+        };
         config.capture.put_body(&decoded)
     };
 
@@ -730,9 +751,9 @@ where
     S: AsyncWrite + Unpin,
 {
     let h2_upstream::PendingResponse {
-        status,
+        mut status,
         headers: mut response_headers,
-        body,
+        mut body,
     } = pending;
     actions.apply_response_headers(matched, &mut response_headers);
 
@@ -742,27 +763,58 @@ where
         _ => Framing::Chunked,
     };
     let keep_alive = client_keep_alive;
+    let mut replaced_body = false;
 
-    // `h2_client_head` already ends with the blank line.
-    let head = h2_client_head(status, &response_headers, framing, keep_alive);
-    client.write_all(head.as_bytes()).await?;
+    let override_active = actions.has_response_override()
+        && framing != Framing::Empty
+        && !matches!(framing, Framing::Length(length) if length > MAX_OVERRIDE_BODY);
+    if actions.has_response_override() && framing != Framing::Empty && !override_active {
+        warn!(url = %meta.url, "response too large for a rule override; relaying normally");
+    }
 
-    let (body_bytes, captured, trailers) = if framing == Framing::Empty {
-        client.flush().await?;
-        (0usize, Vec::new(), Vec::new())
-    } else {
-        let relayed = h2_upstream::relay_body(
-            client,
-            body,
-            framing == Framing::Chunked,
-            config.max_body_bytes,
-            config.timeout,
-        )
-        .await?;
-        if framing == Framing::Chunked {
-            // Close the h1 body, carrying any h2 trailers as chunked trailers.
+    let (body_bytes, captured, trailers) = if override_active {
+        // Read every DATA frame before sending headers: h2 has no way to
+        // revise Content-Length once the response head is out.
+        let mut buffered = Vec::new();
+        while buffered.len() <= MAX_OVERRIDE_BODY {
+            let next = tokio::time::timeout(config.timeout, body.data())
+                .await
+                .map_err(|_| anyhow!("upstream body timed out"))?;
+            let Some(chunk) = next.transpose().context("read h2 response body")? else {
+                break;
+            };
+            let length = chunk.len();
+            body.flow_control()
+                .release_capacity(length)
+                .context("release h2 response capacity")?;
+            buffered.extend_from_slice(&chunk);
+        }
+
+        if buffered.len() > MAX_OVERRIDE_BODY {
+            warn!(url = %meta.url, "response body exceeds the override cap; streaming it untouched");
+            let head = h2_client_head(status, &response_headers, Framing::Chunked, keep_alive);
+            client.write_all(head.as_bytes()).await?;
+            let mut captured = buffered.clone();
+            captured.truncate(config.max_body_bytes);
+            let mut body_bytes = buffered.len();
+            write_http_chunk(client, &buffered).await?;
+            loop {
+                let next = tokio::time::timeout(config.timeout, body.data())
+                    .await
+                    .map_err(|_| anyhow!("upstream body timed out"))?;
+                let Some(chunk) = next.transpose().context("read h2 response body")? else {
+                    break;
+                };
+                let length = chunk.len();
+                body.flow_control()
+                    .release_capacity(length)
+                    .context("release h2 response capacity")?;
+                body_bytes += length;
+                write_http_chunk(client, &chunk).await?;
+            }
+            let trailers = h2_upstream::read_trailers(&mut body).await?;
             client.write_all(b"0\r\n").await?;
-            for (name, value) in &relayed.2 {
+            for (name, value) in &trailers {
                 client.write_all(name.as_bytes()).await?;
                 client.write_all(b": ").await?;
                 client.write_all(value.as_bytes()).await?;
@@ -770,30 +822,115 @@ where
             }
             client.write_all(b"\r\n").await?;
             client.flush().await?;
-        } else if !relayed.2.is_empty() {
-            // A Content-Length response cannot carry h1 trailers; keep the
-            // metadata in the capture instead.
-            debug!(
-                trailers = relayed.2.len(),
-                "dropped trailers for length-framed h1 client"
+            (body_bytes, captured, trailers)
+        } else {
+            replaced_body = actions.response_body.is_some();
+            let mut new_body = match &actions.response_body {
+                Some(text) => text.as_bytes().to_vec(),
+                None => buffered,
+            };
+            if let Some(new_status) = actions.response_status {
+                status = new_status;
+            }
+            let no_body_status = status == 204 || status == 304 || (100..200).contains(&status);
+            let head_only = meta.method.eq_ignore_ascii_case("HEAD");
+            response_headers.retain(|(name, _)| {
+                let lower = name.to_ascii_lowercase();
+                lower != "content-length"
+                    && lower != "transfer-encoding"
+                    && (!replaced_body || lower != "content-encoding")
+            });
+            if no_body_status {
+                new_body.clear();
+            } else {
+                response_headers.push(("content-length".to_string(), new_body.len().to_string()));
+            }
+            let head = h2_client_head(
+                status,
+                &response_headers,
+                Framing::Length(new_body.len()),
+                keep_alive,
             );
+            client.write_all(head.as_bytes()).await?;
+            if !head_only && !no_body_status && !new_body.is_empty() {
+                client.write_all(&new_body).await?;
+            }
+            client.flush().await?;
+            let trailers = h2_upstream::read_trailers(&mut body).await?;
+            let body_bytes = new_body.len();
+            let captured = if head_only || no_body_status {
+                Vec::new()
+            } else {
+                new_body
+            };
+            (body_bytes, captured, trailers)
         }
-        relayed
+    } else {
+        if let Some(new_status) = actions.response_status {
+            status = new_status;
+        }
+        // `h2_client_head` already ends with the blank line.
+        let head = h2_client_head(status, &response_headers, framing, keep_alive);
+        client.write_all(head.as_bytes()).await?;
+
+        if framing == Framing::Empty {
+            client.flush().await?;
+            (0usize, Vec::new(), Vec::new())
+        } else {
+            let relayed = h2_upstream::relay_body(
+                client,
+                body,
+                framing == Framing::Chunked,
+                config.max_body_bytes,
+                config.timeout,
+            )
+            .await?;
+            if framing == Framing::Chunked {
+                // Close the h1 body, carrying any h2 trailers as chunked trailers.
+                client.write_all(b"0\r\n").await?;
+                for (name, value) in &relayed.2 {
+                    client.write_all(name.as_bytes()).await?;
+                    client.write_all(b": ").await?;
+                    client.write_all(value.as_bytes()).await?;
+                    client.write_all(b"\r\n").await?;
+                }
+                client.write_all(b"\r\n").await?;
+                client.flush().await?;
+            } else if !relayed.2.is_empty() {
+                // A Content-Length response cannot carry h1 trailers; keep the
+                // metadata in the capture instead.
+                debug!(
+                    trailers = relayed.2.len(),
+                    "dropped trailers for length-framed h1 client"
+                );
+            }
+            relayed
+        }
     };
 
-    let keep_alive = match framing {
-        // A short body would corrupt the next response on a reused connection.
-        Framing::Length(length) => keep_alive && body_bytes == length,
-        _ => keep_alive,
+    let keep_alive = if override_active {
+        // The replacement was framed with an exact Content-Length (or a closed
+        // chunked stream), so the client connection is safe to reuse.
+        keep_alive
+    } else {
+        match framing {
+            // A short body would corrupt the next response on a reused connection.
+            Framing::Length(length) => keep_alive && body_bytes == length,
+            _ => keep_alive,
+        }
     };
 
     let response_body = if captured.is_empty() {
         None
     } else {
-        let decoded = decode_content_encoding(
-            captured,
-            header(&response_headers, "content-encoding").as_deref(),
-        );
+        let decoded = if replaced_body {
+            captured
+        } else {
+            decode_content_encoding(
+                captured,
+                header(&response_headers, "content-encoding").as_deref(),
+            )
+        };
         config.capture.put_body(&decoded)
     };
     record_exchange(
@@ -929,6 +1066,236 @@ where
 
     client.flush().await?;
     Ok((body_bytes, capture.finish(), trailers))
+}
+
+/// Upper bound on an upstream body buffered for a rule override. Larger
+/// bodies relay untouched so a rule cannot exhaust memory.
+const MAX_OVERRIDE_BODY: usize = 10 * 1024 * 1024;
+
+struct OverrideRelay {
+    body_bytes: usize,
+    captured: Vec<u8>,
+    trailers: Vec<(String, String)>,
+    /// `captured` is the replacement body and must not be content-decoded.
+    replaced: bool,
+    keep_alive: bool,
+}
+
+async fn write_http_chunk<S>(client: &mut S, data: &[u8]) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    if data.is_empty() {
+        return Ok(());
+    }
+    client
+        .write_all(format!("{:x}\r\n", data.len()).as_bytes())
+        .await?;
+    client.write_all(data).await?;
+    client.write_all(b"\r\n").await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_normal_h1<S, U>(
+    client: &mut S,
+    upstream: &mut U,
+    leftover: Vec<u8>,
+    framing: Framing,
+    original_head: &str,
+    status: u16,
+    response_headers: &[(String, String)],
+    rebuilt: bool,
+    keep_alive: bool,
+    config: &ProxyConfig,
+) -> Result<(usize, Vec<u8>, Vec<(String, String)>)>
+where
+    S: AsyncWrite + Unpin,
+    U: AsyncRead + Unpin,
+{
+    let head = if rebuilt {
+        // Rebuild so rule header edits reach the wire, not just the capture.
+        build_response_head(status, response_headers, keep_alive)
+    } else {
+        rewrite_connection_header(original_head, keep_alive)
+    };
+    client.write_all(head.as_bytes()).await?;
+    // Both builders finish after the last CRLF, so one more closes the head.
+    client.write_all(b"\r\n").await?;
+
+    let relay = relay_body(client, upstream, leftover, framing, config.max_body_bytes);
+    match tokio::time::timeout(config.timeout, relay).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => {
+            warn!(error = %err, "response relay failed");
+            Err(err)
+        }
+        Err(_) => bail!("upstream timeout while relaying body"),
+    }
+}
+
+/// Buffer an upstream body so a rule can replace its status/body.
+///
+/// Bodies larger than [`MAX_OVERRIDE_BODY`] stream through with chunked framing
+/// instead: the override is skipped, but the connection stays usable.
+#[allow(clippy::too_many_arguments)]
+async fn relay_body_override<S, U>(
+    client: &mut S,
+    upstream: &mut U,
+    leftover: Vec<u8>,
+    framing: Framing,
+    method: &str,
+    status: &mut u16,
+    headers: &mut Vec<(String, String)>,
+    actions: &crate::rules::RuleActions,
+    keep_alive: bool,
+) -> Result<OverrideRelay>
+where
+    S: AsyncWrite + Unpin,
+    U: AsyncRead + Unpin,
+{
+    let mut reader = FramedReader::new(upstream, leftover);
+    let mut payload = Vec::new();
+    let mut trailers = Vec::new();
+    let mut total = 0usize;
+    let mut overflow = false;
+
+    match framing {
+        Framing::Empty => {}
+        Framing::Length(length) => {
+            let mut remaining = length;
+            while remaining > 0 {
+                let chunk = reader.read_upto(remaining.min(16 * 1024)).await?;
+                if chunk.is_empty() {
+                    break;
+                }
+                remaining -= chunk.len();
+                total += chunk.len();
+                payload.extend_from_slice(&chunk);
+            }
+        }
+        Framing::Chunked => loop {
+            let line = reader.read_line().await?;
+            let size_text = String::from_utf8_lossy(&line)
+                .trim()
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let size = usize::from_str_radix(&size_text, 16)
+                .with_context(|| format!("invalid chunk size {size_text:?}"))?;
+            if size == 0 {
+                loop {
+                    let line = reader.read_line().await?;
+                    if line == b"\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = String::from_utf8_lossy(&line).split_once(':') {
+                        trailers.push((name.trim().to_string(), value.trim().to_string()));
+                    }
+                }
+                break;
+            }
+            let mut data = reader.read_exact_vec(size + 2).await?;
+            data.truncate(size);
+            total += data.len();
+            if !overflow && payload.len() + data.len() > MAX_OVERRIDE_BODY {
+                overflow = true;
+                warn!("response body exceeds the override cap; streaming it untouched");
+                let head = h2_client_head(*status, headers, Framing::Chunked, keep_alive);
+                client.write_all(head.as_bytes()).await?;
+            }
+            if overflow {
+                write_http_chunk(client, &data).await?;
+            } else {
+                payload.extend_from_slice(&data);
+            }
+        },
+        Framing::UntilClose => loop {
+            let chunk = reader.read_upto(16 * 1024).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            total += chunk.len();
+            if !overflow && payload.len() + chunk.len() > MAX_OVERRIDE_BODY {
+                overflow = true;
+                warn!("response body exceeds the override cap; streaming it untouched");
+                let head = h2_client_head(*status, headers, Framing::Chunked, keep_alive);
+                client.write_all(head.as_bytes()).await?;
+            }
+            if overflow {
+                write_http_chunk(client, &chunk).await?;
+            } else {
+                payload.extend_from_slice(&chunk);
+            }
+        },
+    }
+
+    if overflow {
+        client.write_all(b"0\r\n").await?;
+        for (name, value) in &trailers {
+            client.write_all(name.as_bytes()).await?;
+            client.write_all(b": ").await?;
+            client.write_all(value.as_bytes()).await?;
+            client.write_all(b"\r\n").await?;
+        }
+        client.write_all(b"\r\n").await?;
+        client.flush().await?;
+        return Ok(OverrideRelay {
+            body_bytes: total,
+            captured: payload,
+            trailers,
+            replaced: false,
+            keep_alive,
+        });
+    }
+
+    // The whole body fits: replace it (or keep it for a status-only override)
+    // and re-frame with an exact Content-Length.
+    let replaced = actions.response_body.is_some();
+    let mut body = match &actions.response_body {
+        Some(text) => text.as_bytes().to_vec(),
+        None => payload,
+    };
+    if let Some(new_status) = actions.response_status {
+        *status = new_status;
+    }
+    let no_body_status = *status == 204 || *status == 304 || (100..200).contains(status);
+    let head_only = method.eq_ignore_ascii_case("HEAD");
+    headers.retain(|(name, _)| {
+        let lower = name.to_ascii_lowercase();
+        lower != "content-length"
+            && lower != "transfer-encoding"
+            && (!replaced || lower != "content-encoding")
+    });
+    if no_body_status {
+        body.clear();
+    } else {
+        headers.push(("content-length".to_string(), body.len().to_string()));
+    }
+
+    let head = build_response_head(*status, headers, keep_alive);
+    client.write_all(head.as_bytes()).await?;
+    client.write_all(b"\r\n").await?;
+    if !head_only && !no_body_status && !body.is_empty() {
+        client.write_all(&body).await?;
+    }
+    client.flush().await?;
+
+    let body_bytes = body.len();
+    let captured = if head_only || no_body_status {
+        Vec::new()
+    } else {
+        body
+    };
+    Ok(OverrideRelay {
+        body_bytes,
+        captured,
+        trailers,
+        replaced,
+        keep_alive,
+    })
 }
 
 /// Relay the tunnel in both directions while observing frames. Frames flush to
