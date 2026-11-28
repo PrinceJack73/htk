@@ -17,12 +17,14 @@ import '../design/icons.dart';
 import '../design/primitives.dart';
 import '../design/text_field.dart';
 import '../design/tokens.dart';
+import '../src/daemon/daemon_launcher.dart';
 import '../src/daemon/live_capture.dart';
 import '../src/editor/monaco_pane.dart';
 import '../src/platform/macos_system.dart';
 import '../src/proto/htk.pb.dart';
 import '../src/ui/capture_actions.dart';
 import 'capture_row.dart';
+import 'daemon_connect_panel.dart';
 import 'rules_overlay.dart';
 
 enum _InspectorTab { overview, headers, body, frames }
@@ -32,11 +34,15 @@ class LiveCaptureScreen extends StatefulWidget {
     super.key,
     this.connect,
     this.system,
+    this.startDaemon,
     this.monacoEnabled = true,
   });
 
   /// Overridable for tests and for pointing at a different daemon.
   final Future<LiveCaptureSource> Function()? connect;
+
+  /// Overridable for tests; defaults to probing/launching the daemon binary.
+  final Future<DaemonLaunchResult> Function()? startDaemon;
 
   /// System integration (proxy/trust); injectable for tests.
   final SystemIntegration? system;
@@ -59,6 +65,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool _orphanProxy = false;
   bool _sessionsOpen = false;
   bool _rulesOpen = false;
+  bool _startingDaemon = false;
+  bool _onboardingDismissed = false;
   bool _replayBusy = false;
   String? _replayStatus;
   List<WebSocketFrame> _frames = const [];
@@ -113,6 +121,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         _connecting = false;
       });
       _lastRowCount = source.rows.length;
+      unawaited(_refreshSystem());
     } catch (exception) {
       if (!mounted) return;
       setState(() {
@@ -212,6 +221,23 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       _error = null;
     });
     await _connect();
+  }
+
+  Future<void> _startDaemon() async {
+    if (_startingDaemon) return;
+    setState(() {
+      _startingDaemon = true;
+      _error = null;
+    });
+    final result = await (widget.startDaemon ?? launchDaemon)();
+    if (!mounted) return;
+    setState(() {
+      _startingDaemon = false;
+      if (!result.started) _error = result.message;
+    });
+    if (result.started) {
+      await _retry();
+    }
   }
 
   @override
@@ -706,35 +732,42 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
 
   Widget _buildList() {
     final source = _source;
-    if (_connecting) {
-      return const _EmptyState(
-        title: 'Connecting to the daemon',
-        detail: 'htk daemon --grpc 127.0.0.1:8090',
-      );
-    }
-    if (source == null) {
-      return _EmptyState(
-        title: 'No daemon connection',
-        detail: _error ?? 'Start the daemon, then retry.',
-        action: HtkButton(
-          label: 'Retry',
-          icon: HtkIcon.replay,
-          kind: HtkButtonKind.outline,
-          onPressed: _retry,
-        ),
-      );
-    }
+    final daemon = source?.daemon;
+    final proxyOn =
+        daemon != null &&
+        (_proxy?.matches(daemon.proxyHost, daemon.proxyPort) ?? false);
+    final needsOnboarding =
+        _connecting ||
+        _startingDaemon ||
+        source == null ||
+        !source.connected ||
+        (!_onboardingDismissed &&
+            source.rows.isEmpty &&
+            !source.searching &&
+            source.recording &&
+            ((_trusted ?? false) == false || !proxyOn));
 
-    if (!source.connected) {
-      return _EmptyState(
-        title: 'Daemon unreachable',
-        detail: source.error ?? 'Start the daemon, then retry.',
-        action: HtkButton(
-          label: 'Retry',
-          icon: HtkIcon.replay,
-          kind: HtkButtonKind.outline,
-          onPressed: () => source.reconnect(),
-        ),
+    if (needsOnboarding) {
+      final connected = source?.connected ?? false;
+      return DaemonConnectPanel(
+        connected: connected,
+        busy: _connecting || _startingDaemon || _setupBusy,
+        starting: _startingDaemon,
+        trusted: _trusted,
+        proxyEnabled: proxyOn,
+        service: _service,
+        daemonLabel: daemon == null
+            ? '127.0.0.1:8090'
+            : '${daemon.proxyHost}:${daemon.proxyPort}',
+        error: _error ?? source?.error,
+        onStartDaemon: () => unawaited(_startDaemon()),
+        onRetry: connected
+            ? () => unawaited(source?.reconnect() ?? Future<void>.value())
+            : _retry,
+        onTrust: connected ? () => unawaited(_toggleTrust()) : null,
+        onProxy: connected ? () => unawaited(_toggleProxy()) : null,
+        onOpenSetup: () => unawaited(_openSetup()),
+        onDismiss: () => setState(() => _onboardingDismissed = true),
       );
     }
 

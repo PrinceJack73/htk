@@ -22,6 +22,7 @@ the capture UI still needs to be built out.
 | Pause/resume + auto-follow | toolbar toggle; pause keeps the session and subscription, resume continues it; Follow is scroll-aware (turns off when you scroll away from the bottom and back on when you return) and scrolls to new rows |
 | Keyboard navigation | Cmd/Ctrl+F focuses search, Escape clears it, Up/Down step the row selection (clamped) and keep the row visible; arrows are ignored while a text field has focus |
 | Trailers | the Headers tab shows read-only `Request trailers` / `Response trailers` tables when present (gRPC status, checksums); the command-bar search covers them |
+| First-run / offline panel | when the daemon is missing or the CA/proxy are not set up, the list pane shows numbered steps with **Start daemon** (probes `HTK_BIN`, `~/.cargo/bin/htk`, `/opt/homebrew/bin`, `/usr/local/bin`), Retry, Trust certificate and Enable proxy; once traffic arrives or both steps are done it gives way to the capture list |
 | Rules screen | the rail's rules button opens an editor: match (host/method/path/delay), request actions (set/remove headers, redirect), mock responses (status/body), and response header actions. Save persists via `SetRules` and applies to the next request |
 | Upstream protocol | the inspector shows an `H2` badge for HTTP/2 origin exchanges and an Overview `Protocol` row (`h2` / `http/1.1`); the value travels with live events and stored rows |
 | Copy actions | Overview copies the absolute URL or a `curl -X … -H …` command; header values with quotes/newlines are skipped and hop-by-hop headers are omitted |
@@ -124,7 +125,7 @@ always re-check inside the built `.app`.
 
 - Session history loads up to 500 exchanges per session; no pagination yet. Historical sessions are read-only
   (no rename/delete, no live updates).
-- No connection retry: a daemon restart requires reopening the view.
+- A daemon restart still needs Retry (or the first-run panel); there is no background reconnect loop.
 - The inspector's Overview is read-only; request-header edits are not persisted to the capture.
 - Search returns up to 500 matches and ignores live events until cleared; retention has no in-app controls
   yet (daemon flags only) and never trims the active session while it records.

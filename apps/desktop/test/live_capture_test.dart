@@ -9,6 +9,7 @@ import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/live_capture_screen.dart';
 import 'package:htk_desktop/screens/rules_overlay.dart';
 import 'package:htk_desktop/src/daemon/htk_client.dart';
+import 'package:htk_desktop/src/daemon/daemon_launcher.dart';
 import 'package:htk_desktop/src/daemon/live_capture.dart';
 import 'package:htk_desktop/src/platform/macos_system.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart';
@@ -227,20 +228,21 @@ Future<void> _pumpQueue() async {
   await Future<void>.delayed(Duration.zero);
 }
 
-Widget _liveScreen(LiveCaptureSource source) => HtkThemeScope(
-  brightness: Brightness.dark,
-  child: Directionality(
-    textDirection: TextDirection.ltr,
-    child: MediaQuery(
-      data: const MediaQueryData(size: Size(1440, 900)),
-      child: LiveCaptureScreen(
-        connect: () async => source,
-        system: _FakeSystem(),
-        monacoEnabled: false,
+Widget _liveScreen(LiveCaptureSource source, {_FakeSystem? system}) =>
+    HtkThemeScope(
+      brightness: Brightness.dark,
+      child: Directionality(
+        textDirection: TextDirection.ltr,
+        child: MediaQuery(
+          data: const MediaQueryData(size: Size(1440, 900)),
+          child: LiveCaptureScreen(
+            connect: () async => source,
+            system: system ?? _FakeSystem(),
+            monacoEnabled: false,
+          ),
+        ),
       ),
-    ),
-  ),
-);
+    );
 
 List<StoredExchange> _storedRows(int count) => [
   for (var i = 0; i < count; i++)
@@ -956,6 +958,84 @@ void main() {
     expect(find.textContaining('Saved'), findsOneWidget);
   });
 
+  testWidgets('offers to start the daemon when offline', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    var attempts = 0;
+    await tester.pumpWidget(
+      HtkThemeScope(
+        brightness: Brightness.dark,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(1440, 900)),
+            child: LiveCaptureScreen(
+              connect: () async => throw StateError('daemon offline'),
+              system: _FakeSystem(),
+              startDaemon: () async {
+                attempts++;
+                return const DaemonLaunchResult(
+                  started: false,
+                  message: 'Could not find the htk binary',
+                );
+              },
+              monacoEnabled: false,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('Connect HTK'), findsOneWidget);
+    await tester.tap(find.text('Start daemon'));
+    await tester.pump();
+    await tester.pump();
+
+    expect(attempts, 1);
+    expect(
+      find.textContaining('Could not find the htk binary'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('first-run panel guides CA trust and proxy setup', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    final system = _FakeSystem();
+
+    await tester.pumpWidget(_liveScreen(source, system: system));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('Finish setting up'), findsOneWidget);
+    await tester.tap(find.text('Trust certificate'));
+    await tester.pump();
+    await tester.pump();
+    expect(system.trusted, isTrue);
+
+    await tester.tap(find.text('Enable proxy'));
+    await tester.pump();
+    await tester.pump();
+    expect(system.proxyEnabled, isTrue);
+
+    // Once both steps are done, the panel gives way to the capture view.
+    await tester.pump();
+    expect(find.text('Waiting for traffic'), findsOneWidget);
+  });
+
   testWidgets('warns and recovers when the proxy outlives the daemon', (
     tester,
   ) async {
@@ -1238,7 +1318,14 @@ void main() {
     final source = LiveCaptureSource(client);
     await source.start();
 
-    await tester.pumpWidget(_liveScreen(source));
+    await tester.pumpWidget(
+      _liveScreen(
+        source,
+        system: _FakeSystem()
+          ..trusted = true
+          ..proxyEnabled = true,
+      ),
+    );
     await tester.pump();
     await tester.pump();
 

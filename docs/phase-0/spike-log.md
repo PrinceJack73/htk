@@ -89,6 +89,18 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1ac — First-run connection panel + daemon auto-start: **PASS**
+
+- The offline list pane is now a guided panel: start the daemon, trust the CA, enable the system proxy.
+  Binary discovery probes `HTK_BIN`, `~/.cargo/bin/htk`, `/opt/homebrew/bin/htk`, `/usr/local/bin/htk`
+  and `/usr/bin/htk` (a GUI app inherits a minimal PATH), launches `htk daemon --grpc <host:port>`
+  detached, and polls the port for up to 8 s. An already-listening daemon is reused.
+- Once connected, the panel keeps showing until the CA is trusted and the proxy routes through HTK, then
+  disappears (or can be dismissed); System settings stays one click away. The paused/search empty states
+  take precedence so they are never hidden.
+- Verified with widget tests: offline start-daemon callback and error, connected trust -> proxy flow, and
+  the panel yielding to the capture list; launcher candidate/override unit tests.
+
 ## S1ab — Interception rules v1: **PASS**
 
 - `rules.json` is the source of truth: flat rules matched on host (`exact`, `*.suffix`, `*`), method and path
