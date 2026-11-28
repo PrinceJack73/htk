@@ -1,10 +1,13 @@
 //! Durable capture storage: SQLite metadata + a content-addressed blob store
 //! (ADR-0003).
 //!
-//! Phase 1 slice: correct and durable, not yet batched. Writes happen on the
-//! capture path; moving them to a batching writer is tracked in `docs/phase-1`.
+//! Exchange rows are written by the capture batch writer through
+//! [`Store::insert_batch`]: one transaction per batch, with per-session
+//! counters updated in the same transaction. [`Store::insert`] remains as a
+//! single-row convenience for tests and tools.
 
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -178,48 +181,75 @@ impl Store {
     }
 
     pub fn insert(&self, exchange: &Exchange) -> Result<()> {
-        let host = host_of(&exchange.url);
-        let request_headers = serde_json::to_string(&exchange.request_headers)?;
-        let response_headers = serde_json::to_string(&exchange.response_headers)?;
-        let connection = self.db.lock().expect("store mutex");
-        connection.execute(
-            "INSERT OR REPLACE INTO exchanges (
-                id, started_at, duration_ms, tls, method, url, host, status,
-                request_body_bytes, response_body_bytes, client,
-                request_headers, response_headers, request_blob, response_blob, session_id
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
-            params![
-                exchange.id,
-                exchange.started_at,
-                exchange.duration_ms as i64,
-                exchange.tls as i64,
-                exchange.method,
-                exchange.url,
-                host,
-                exchange.status as i64,
-                exchange.request_body_bytes as i64,
-                exchange.response_body_bytes as i64,
-                exchange.client,
-                request_headers,
-                response_headers,
-                exchange.request_body.as_ref().map(|blob| blob.id.clone()),
-                exchange.response_body.as_ref().map(|blob| blob.id.clone()),
-                exchange.session_id,
-            ],
-        )?;
+        self.insert_batch(std::slice::from_ref(exchange))
+    }
 
-        if let Some(session_id) = &exchange.session_id {
-            connection.execute(
-                "UPDATE sessions
-                 SET request_count = request_count + 1,
-                     bytes_captured = bytes_captured + ?2
-                 WHERE id = ?1",
-                params![
-                    session_id,
-                    (exchange.request_body_bytes + exchange.response_body_bytes) as i64
-                ],
-            )?;
+    /// Insert exchanges in one transaction and fold their session counters
+    /// into the same commit.
+    pub fn insert_batch(&self, exchanges: &[Exchange]) -> Result<()> {
+        if exchanges.is_empty() {
+            return Ok(());
         }
+
+        let mut connection = self.db.lock().expect("store mutex");
+        let transaction = connection.transaction()?;
+
+        // Aggregate counters so one session costs one UPDATE, not one per row.
+        let mut counters: HashMap<&str, (i64, i64)> = HashMap::new();
+        {
+            let mut insert = transaction.prepare_cached(
+                "INSERT OR REPLACE INTO exchanges (
+                    id, started_at, duration_ms, tls, method, url, host, status,
+                    request_body_bytes, response_body_bytes, client,
+                    request_headers, response_headers, request_blob, response_blob, session_id
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            )?;
+
+            for exchange in exchanges {
+                let host = host_of(&exchange.url);
+                let request_headers = serde_json::to_string(&exchange.request_headers)?;
+                let response_headers = serde_json::to_string(&exchange.response_headers)?;
+                insert.execute(params![
+                    exchange.id,
+                    exchange.started_at,
+                    exchange.duration_ms as i64,
+                    exchange.tls as i64,
+                    exchange.method,
+                    exchange.url,
+                    host,
+                    exchange.status as i64,
+                    exchange.request_body_bytes as i64,
+                    exchange.response_body_bytes as i64,
+                    exchange.client,
+                    request_headers,
+                    response_headers,
+                    exchange.request_body.as_ref().map(|blob| blob.id.clone()),
+                    exchange.response_body.as_ref().map(|blob| blob.id.clone()),
+                    exchange.session_id,
+                ])?;
+
+                if let Some(session_id) = &exchange.session_id {
+                    let counter = counters.entry(session_id.as_str()).or_default();
+                    counter.0 += 1;
+                    counter.1 +=
+                        (exchange.request_body_bytes + exchange.response_body_bytes) as i64;
+                }
+            }
+        }
+
+        if !counters.is_empty() {
+            let mut update = transaction.prepare_cached(
+                "UPDATE sessions
+                 SET request_count = request_count + ?2,
+                     bytes_captured = bytes_captured + ?3
+                 WHERE id = ?1",
+            )?;
+            for (session_id, (count, bytes)) in counters {
+                update.execute(params![session_id, count, bytes])?;
+            }
+        }
+
+        transaction.commit()?;
         Ok(())
     }
 
@@ -454,6 +484,33 @@ mod tests {
     fn missing_blob_is_none() {
         let store = temp_store("missing");
         assert_eq!(store.get_blob("does-not-exist").expect("get"), None);
+    }
+
+    #[test]
+    fn inserts_batches_with_counters() {
+        let store = temp_store("batch");
+        let session = store.create_session("batch").expect("session");
+        let exchanges: Vec<Exchange> = (0..50)
+            .map(|index| {
+                let mut ex = exchange(&format!("ex_batch_{index}"));
+                ex.session_id = Some(session.id.clone());
+                ex
+            })
+            .collect();
+
+        store.insert_batch(&exchanges).expect("batch");
+        assert_eq!(store.recent(100).expect("recent").len(), 50);
+
+        let loaded = store.session(&session.id).expect("get").expect("exists");
+        assert_eq!(loaded.request_count, 50);
+        assert_eq!(loaded.bytes_captured, 50 * 11);
+    }
+
+    #[test]
+    fn empty_batch_is_a_noop() {
+        let store = temp_store("empty-batch");
+        store.insert_batch(&[]).expect("empty batch");
+        assert!(store.recent(10).expect("recent").is_empty());
     }
 
     #[test]

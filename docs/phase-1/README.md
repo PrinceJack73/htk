@@ -16,6 +16,7 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | `GetBlobRange` + `htk get-blob` | full body and byte ranges fetched over UDS |
 | Session control: start/stop, capture pause, per-session counts | `htk start/stop/sessions`; requests while stopped are relayed but not recorded |
 | Session-scoped event streaming | `StreamEvents` rejects unknown sessions and filters by `exchange.session_id` |
+| Bounded, batched capture writer; JSONL + SQLite off the request path | `capture.rs` / `store.rs` tests; `docs/phase-1/batching.md` |
 
 ## Next
 
@@ -24,7 +25,6 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | Replay | `ReplayExchange` with header/body overrides |
 | HAR export | `ExportSession` + round-trip fixtures |
 | Peer-credential auth on UDS | replaces the bearer token on Unix; token stays for TCP |
-| Capture batching | move the JSONL writer off the request path (p99 tail from S1c) |
 
 ## Gate reminders
 
