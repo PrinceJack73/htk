@@ -12,6 +12,13 @@ option java_package = "tools.htk.proto.v1";
 
 // ---------------------------------------------------------------- sessions
 
+message DaemonStatus {
+  string proxy_host = 1;
+  uint32 proxy_port = 2;
+  string ca_path = 3;
+  string store_path = 4;
+}
+
 message Session {
   string id = 1;
   string name = 2;
@@ -141,6 +148,7 @@ message BlobChunk {
 // ---------------------------------------------------------------- control
 
 service CaptureService {
+  rpc GetStatus(Empty) returns (DaemonStatus);
   rpc StartSession(StartSessionRequest) returns (Session);
   rpc StopSession(StopSessionRequest) returns (Session);
   // Pause keeps the session open (state PAUSED); resume continues it.

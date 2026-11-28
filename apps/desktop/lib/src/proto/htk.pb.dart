@@ -21,6 +21,99 @@ export 'package:protobuf/protobuf.dart' show GeneratedMessageGenericExtensions;
 
 export 'htk.pbenum.dart';
 
+class DaemonStatus extends $pb.GeneratedMessage {
+  factory DaemonStatus({
+    $core.String? proxyHost,
+    $core.int? proxyPort,
+    $core.String? caPath,
+    $core.String? storePath,
+  }) {
+    final result = DaemonStatus._();
+    if (proxyHost != null) result.proxyHost = proxyHost;
+    if (proxyPort != null) result.proxyPort = proxyPort;
+    if (caPath != null) result.caPath = caPath;
+    if (storePath != null) result.storePath = storePath;
+    return result;
+  }
+
+  DaemonStatus._();
+
+  factory DaemonStatus.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      DaemonStatus()..mergeFromBuffer(data, registry);
+  factory DaemonStatus.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      DaemonStatus()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'DaemonStatus',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: DaemonStatus.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'proxyHost')
+    ..aI(2, _omitFieldNames ? '' : 'proxyPort', fieldType: $pb.PbFieldType.OU3)
+    ..aOS(3, _omitFieldNames ? '' : 'caPath')
+    ..aOS(4, _omitFieldNames ? '' : 'storePath')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  DaemonStatus clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  DaemonStatus copyWith(void Function(DaemonStatus) updates) =>
+      super.copyWith((message) => updates(message as DaemonStatus))
+          as DaemonStatus;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use DaemonStatus() / DaemonStatus.new instead')
+  static DaemonStatus create() => DaemonStatus._();
+  static $pb.GeneratedMessage $_createMessage() => DaemonStatus._();
+  @$core.override
+  DaemonStatus createEmptyInstance() => DaemonStatus._();
+  @$core.pragma('dart2js:noInline')
+  static DaemonStatus getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<DaemonStatus>(
+          DaemonStatus.$_createMessage);
+  static DaemonStatus? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get proxyHost => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set proxyHost($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasProxyHost() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearProxyHost() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.int get proxyPort => $_getIZ(1);
+  @$pb.TagNumber(2)
+  set proxyPort($core.int value) => $_setUnsignedInt32(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasProxyPort() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearProxyPort() => $_clearField(2);
+
+  @$pb.TagNumber(3)
+  $core.String get caPath => $_getSZ(2);
+  @$pb.TagNumber(3)
+  set caPath($core.String value) => $_setString(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasCaPath() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearCaPath() => $_clearField(3);
+
+  @$pb.TagNumber(4)
+  $core.String get storePath => $_getSZ(3);
+  @$pb.TagNumber(4)
+  set storePath($core.String value) => $_setString(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasStorePath() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearStorePath() => $_clearField(4);
+}
+
 class Session extends $pb.GeneratedMessage {
   factory Session({
     $core.String? id,

@@ -9,6 +9,7 @@ import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/live_capture_screen.dart';
 import 'package:htk_desktop/src/daemon/htk_client.dart';
 import 'package:htk_desktop/src/daemon/live_capture.dart';
+import 'package:htk_desktop/src/platform/macos_system.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart';
 
 class _FakeClient implements CaptureClient {
@@ -19,6 +20,13 @@ class _FakeClient implements CaptureClient {
   @override
   Future<Session> startSession({String name = 'desktop'}) async =>
       Session(id: 'sess_test', name: name);
+
+  @override
+  Future<DaemonStatus> status() async => DaemonStatus(
+        proxyHost: '127.0.0.1',
+        proxyPort: 8081,
+        caPath: '/tmp/htk-ca.pem',
+      );
 
   @override
   Future<Session> pauseSession() async {
@@ -45,6 +53,42 @@ class _FakeClient implements CaptureClient {
   @override
   Future<void> close() async {
     await controller.close();
+  }
+}
+
+class _FakeSystem implements SystemIntegration {
+  bool proxyEnabled = false;
+  bool trusted = false;
+
+  @override
+  Future<String?> primaryService() async => 'Wi-Fi';
+
+  @override
+  Future<ProxyStatus> proxyStatus(String service) async => ProxyStatus(
+        enabled: proxyEnabled,
+        host: '127.0.0.1',
+        port: 8081,
+      );
+
+  @override
+  Future<bool> isCaTrusted(String caPath) async => trusted;
+
+  @override
+  Future<void> setProxy({
+    required String service,
+    required String host,
+    required int port,
+    required bool enabled,
+  }) async {
+    proxyEnabled = enabled;
+  }
+
+  @override
+  Future<void> setCaTrust({
+    required String caPath,
+    required bool trusted,
+  }) async {
+    this.trusted = trusted;
   }
 }
 
@@ -142,7 +186,10 @@ void main() {
           textDirection: TextDirection.ltr,
           child: MediaQuery(
             data: const MediaQueryData(size: Size(1440, 900)),
-            child: LiveCaptureScreen(connect: () async => source),
+            child: LiveCaptureScreen(
+              connect: () async => source,
+              system: _FakeSystem(),
+            ),
           ),
         ),
       ),
@@ -160,5 +207,17 @@ void main() {
     await tester.pump();
     expect(find.text('Resume'), findsOneWidget);
     expect(find.text('GET'), findsWidgets);
+
+    await tester.tap(find.text('System'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('SYSTEM INTEGRATION'), findsOneWidget);
+    expect(find.text('Wi-Fi · 127.0.0.1:8081'), findsOneWidget);
+    expect(find.text('Trust CA'), findsOneWidget);
+
+    await tester.tap(find.text('Trust CA'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Remove trust'), findsOneWidget);
   });
 }

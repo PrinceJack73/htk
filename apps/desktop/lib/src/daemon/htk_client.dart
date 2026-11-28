@@ -28,6 +28,7 @@ const _defaultTokenRelativePath = '.htk/daemon-token';
 
 /// The client surface the UI depends on; faked in tests.
 abstract class CaptureClient {
+  Future<DaemonStatus> status();
   Future<Session> startSession({String name});
   Future<Session> pauseSession();
   Future<Session> resumeSession();
@@ -91,6 +92,10 @@ class HtkClient implements CaptureClient {
     }
     return token;
   }
+
+  @override
+  Future<DaemonStatus> status() =>
+      _stub.getStatus(Empty(), options: _options);
 
   /// Idempotent while a session is recording.
   @override

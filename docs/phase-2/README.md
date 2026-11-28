@@ -12,6 +12,7 @@ the capture UI still needs to be built out.
 | Live screen (`lib/screens/live_capture_screen.dart`) | virtualised list, header/body/overview inspector, connection states |
 | Entry point (`lib/live_main.dart`) | `flutter run -d macos -t lib/live_main.dart` |
 | Pause/resume + auto-follow | toolbar toggle; pause keeps the session and subscription, resume continues it; follow scrolls to new rows |
+| System integration panel | **System** button: enable/disable the macOS system proxy for the primary service and trust/remove the CA, with status detection |
 
 The Phase 0 design spike (`lib/main.dart`) and its golden are untouched; the live screen reuses
 its design tokens, primitives and `CaptureRow`.
@@ -41,6 +42,30 @@ transport; tracked below, not done.
 
 That path is: Dart `HttpClient` → proxy → core → SQLite/blob → gRPC stream → model → `GetBlobRange`.
 Unit + widget coverage lives in `test/live_capture_test.dart`.
+
+## System integration (macOS)
+
+The **System** panel performs the two steps that make real browser traffic show up:
+
+- **System proxy** — reads `networksetup -getwebproxy/-getsecurewebproxy`, writes via
+  `networksetup -setwebproxy/-setsecurewebproxy <service> <host> <port>`. The service is resolved from the
+  default route interface (`route -n get default` → `networksetup -listnetworkserviceorder`).
+- **HTTPS certificate** — trusts `~/.htk/ca/ca.pem` with
+  `security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain`, removes it with
+  `security remove-trusted-cert`. Status is checked with `security verify-cert` (no admin needed).
+
+Writes run through `osascript … with administrator privileges`, so macOS shows its normal authorisation
+prompt. Reads are unprivileged. This is Apple-documented OS usage; no reference implementation was consulted.
+
+Recovery if the daemon stops while the system proxy is on:
+
+```sh
+networksetup -setwebproxystate "Wi-Fi" off
+networksetup -setsecurewebproxystate "Wi-Fi" off
+```
+
+Not covered by automated tests (privileged): parsing and the panel are unit/widget-tested with a fake
+`SystemIntegration`, but the actual `networksetup`/`security` writes are verified manually.
 
 ## macOS sandbox
 

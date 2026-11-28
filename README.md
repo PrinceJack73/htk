@@ -102,7 +102,9 @@ cd core && cargo run -p htk-cli -- daemon --grpc 127.0.0.1:8090
 cd apps/desktop && flutter run -d macos -t lib/live_main.dart
 ```
 
-`lib/main.dart` remains the static design spike. See [`docs/phase-2`](docs/phase-2/README.md).
+Use the **System** button in the app to enable the macOS system proxy and trust the CA (both need an
+administrator prompt). `lib/main.dart` remains the static design spike. See
+[`docs/phase-2`](docs/phase-2/README.md).
 
 ## Documents
 

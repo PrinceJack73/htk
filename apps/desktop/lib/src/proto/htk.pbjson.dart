@@ -64,6 +64,23 @@ final $typed_data.Uint8List exportFormatDescriptor = $convert.base64Decode(
     'CgxFeHBvcnRGb3JtYXQSHQoZRVhQT1JUX0ZPUk1BVF9VTlNQRUNJRklFRBAAEhUKEUVYUE9SVF'
     '9GT1JNQVRfSEFSEAE=');
 
+@$core.Deprecated('Use daemonStatusDescriptor instead')
+const DaemonStatus$json = {
+  '1': 'DaemonStatus',
+  '2': [
+    {'1': 'proxy_host', '3': 1, '4': 1, '5': 9, '10': 'proxyHost'},
+    {'1': 'proxy_port', '3': 2, '4': 1, '5': 13, '10': 'proxyPort'},
+    {'1': 'ca_path', '3': 3, '4': 1, '5': 9, '10': 'caPath'},
+    {'1': 'store_path', '3': 4, '4': 1, '5': 9, '10': 'storePath'},
+  ],
+};
+
+/// Descriptor for `DaemonStatus`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List daemonStatusDescriptor = $convert.base64Decode(
+    'CgxEYWVtb25TdGF0dXMSHQoKcHJveHlfaG9zdBgBIAEoCVIJcHJveHlIb3N0Eh0KCnByb3h5X3'
+    'BvcnQYAiABKA1SCXByb3h5UG9ydBIXCgdjYV9wYXRoGAMgASgJUgZjYVBhdGgSHQoKc3RvcmVf'
+    'cGF0aBgEIAEoCVIJc3RvcmVQYXRo');
+
 @$core.Deprecated('Use sessionDescriptor instead')
 const Session$json = {
   '1': 'Session',

@@ -12,15 +12,20 @@ import '../design/icons.dart';
 import '../design/primitives.dart';
 import '../design/tokens.dart';
 import '../src/daemon/live_capture.dart';
+import '../src/platform/macos_system.dart';
+import '../src/proto/htk.pb.dart';
 import 'capture_row.dart';
 
 enum _InspectorTab { overview, headers, body }
 
 class LiveCaptureScreen extends StatefulWidget {
-  const LiveCaptureScreen({super.key, this.connect});
+  const LiveCaptureScreen({super.key, this.connect, this.system});
 
   /// Overridable for tests and for pointing at a different daemon.
   final Future<LiveCaptureSource> Function()? connect;
+
+  /// System integration (proxy/trust); injectable for tests.
+  final SystemIntegration? system;
 
   @override
   State<LiveCaptureScreen> createState() => _LiveCaptureScreenState();
@@ -31,6 +36,13 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   String? _error;
   bool _connecting = true;
   bool _follow = true;
+  late final SystemIntegration _system = widget.system ?? MacosSystem();
+  bool _setupOpen = false;
+  bool _setupBusy = false;
+  String? _setupError;
+  String? _service;
+  ProxyStatus? _proxy;
+  bool? _trusted;
   int _lastRowCount = 0;
   final ScrollController _scroll = ScrollController();
   _InspectorTab _tab = _InspectorTab.body;
@@ -92,17 +104,97 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     super.dispose();
   }
 
+  Future<void> _openSetup() async {
+    setState(() {
+      _setupOpen = true;
+      _setupBusy = true;
+      _setupError = null;
+    });
+    await _refreshSystem();
+  }
+
+  Future<void> _refreshSystem() async {
+    try {
+      final service = _service ?? await _system.primaryService();
+      final caPath = _source?.daemon?.caPath;
+      final proxy = service == null ? null : await _system.proxyStatus(service);
+      final trusted = caPath == null ? false : await _system.isCaTrusted(caPath);
+      if (!mounted) return;
+      setState(() {
+        _service = service;
+        _proxy = proxy;
+        _trusted = trusted;
+        _setupBusy = false;
+      });
+    } catch (exception) {
+      if (!mounted) return;
+      setState(() {
+        _setupError = '$exception';
+        _setupBusy = false;
+      });
+    }
+  }
+
+  Future<void> _toggleProxy() async {
+    final service = _service;
+    final daemon = _source?.daemon;
+    if (service == null || daemon == null) return;
+    final enable = !(_proxy?.matches(daemon.proxyHost, daemon.proxyPort) ?? false);
+    setState(() {
+      _setupBusy = true;
+      _setupError = null;
+    });
+    try {
+      await _system.setProxy(
+        service: service,
+        host: daemon.proxyHost,
+        port: daemon.proxyPort,
+        enabled: enable,
+      );
+      await _refreshSystem();
+    } catch (exception) {
+      if (!mounted) return;
+      setState(() {
+        _setupError = '$exception';
+        _setupBusy = false;
+      });
+    }
+  }
+
+  Future<void> _toggleTrust() async {
+    final caPath = _source?.daemon?.caPath;
+    if (caPath == null) return;
+    final trust = !(_trusted ?? false);
+    setState(() {
+      _setupBusy = true;
+      _setupError = null;
+    });
+    try {
+      await _system.setCaTrust(caPath: caPath, trusted: trust);
+      await _refreshSystem();
+    } catch (exception) {
+      if (!mounted) return;
+      setState(() {
+        _setupError = '$exception';
+        _setupBusy = false;
+      });
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
     return ColoredBox(
       color: c.canvas,
-      child: Column(
+      child: Stack(
+        children: [
+          Column(
         children: [
           _CommandBar(
             source: _source,
             follow: _follow,
             onToggleFollow: () => setState(() => _follow = !_follow),
+            onOpenSetup: _openSetup,
           ),
           const Hairline(),
           Expanded(
@@ -117,8 +209,25 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
               ],
             ),
           ),
-          const Hairline(),
-          _StatusBar(source: _source),
+              const Hairline(),
+              _StatusBar(source: _source),
+            ],
+          ),
+          if (_setupOpen)
+            Positioned.fill(
+              child: _SetupOverlay(
+              service: _service,
+              proxy: _proxy,
+              trusted: _trusted,
+              daemon: _source?.daemon,
+              busy: _setupBusy,
+              error: _setupError,
+              onToggleProxy: _toggleProxy,
+              onToggleTrust: _toggleTrust,
+              onRefresh: _refreshSystem,
+                onClose: () => setState(() => _setupOpen = false),
+              ),
+            ),
         ],
       ),
     );
@@ -343,11 +452,13 @@ class _CommandBar extends StatelessWidget {
     this.source,
     this.follow = true,
     this.onToggleFollow,
+    this.onOpenSetup,
   });
 
   final LiveCaptureSource? source;
   final bool follow;
   final VoidCallback? onToggleFollow;
+  final VoidCallback? onOpenSetup;
 
   @override
   Widget build(BuildContext context) {
@@ -385,6 +496,13 @@ class _CommandBar extends StatelessWidget {
             ),
           ],
           const Spacer(),
+          HtkButton(
+            label: 'System',
+            icon: HtkIcon.settings,
+            kind: HtkButtonKind.quiet,
+            onPressed: onOpenSetup,
+          ),
+          const SizedBox(width: HtkSpace.x2),
           if (source != null && source!.connected)
             HtkButton(
               label: source!.recording ? 'Pause' : 'Resume',
@@ -408,8 +526,6 @@ class _CommandBar extends StatelessWidget {
             '${source?.rows.length ?? 0} requests',
             style: HtkType.numeric.copyWith(color: c.textSecondary),
           ),
-          const SizedBox(width: HtkSpace.x2),
-          const RailButton(icon: HtkIcon.settings),
         ],
       ),
     );
@@ -602,6 +718,188 @@ class _EmptyState extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _SetupOverlay extends StatelessWidget {
+  const _SetupOverlay({
+    required this.service,
+    required this.proxy,
+    required this.trusted,
+    required this.daemon,
+    required this.busy,
+    required this.error,
+    required this.onToggleProxy,
+    required this.onToggleTrust,
+    required this.onRefresh,
+    required this.onClose,
+  });
+
+  final String? service;
+  final ProxyStatus? proxy;
+  final bool? trusted;
+  final DaemonStatus? daemon;
+  final bool busy;
+  final String? error;
+  final VoidCallback onToggleProxy;
+  final VoidCallback onToggleTrust;
+  final VoidCallback onRefresh;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final proxyOn = daemon != null &&
+        (proxy?.matches(daemon!.proxyHost, daemon!.proxyPort) ?? false);
+    final target = daemon == null
+        ? 'daemon not connected'
+        : '${daemon!.proxyHost}:${daemon!.proxyPort}';
+    final caPath = daemon?.caPath ?? 'CA path unavailable';
+
+    return Stack(
+      children: [
+        Positioned.fill(
+          child: GestureDetector(
+            onTap: onClose,
+            child: const ColoredBox(color: Color(0x8C000000)),
+          ),
+        ),
+        Center(
+          child: Container(
+            width: 480,
+            padding: const EdgeInsets.all(HtkSpace.x5),
+            decoration: BoxDecoration(
+              color: c.overlay,
+              borderRadius: const BorderRadius.all(HtkRadius.panel),
+              border: Border.all(color: c.hairline),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const HtkLabel('System integration'),
+                    const Spacer(),
+                    RailButton(icon: HtkIcon.close, onTap: onClose),
+                  ],
+                ),
+                const SizedBox(height: HtkSpace.x3),
+                const Hairline(),
+                const SizedBox(height: HtkSpace.x4),
+                _SetupRow(
+                  title: 'System proxy',
+                  value: service == null
+                      ? 'No active network service found'
+                      : '$service · $target',
+                  status: proxyOn ? 'On' : 'Off',
+                  statusColor: proxyOn ? c.signal : c.textTertiary,
+                  action: HtkButton(
+                    label: proxyOn ? 'Disable' : 'Enable',
+                    icon: proxyOn ? HtkIcon.close : HtkIcon.globe,
+                    kind: proxyOn ? HtkButtonKind.outline : HtkButtonKind.signal,
+                    onPressed: busy || service == null || daemon == null
+                        ? null
+                        : onToggleProxy,
+                  ),
+                ),
+                const SizedBox(height: HtkSpace.x4),
+                _SetupRow(
+                  title: 'HTTPS certificate',
+                  value: caPath,
+                  status: trusted == true ? 'Trusted' : 'Not trusted',
+                  statusColor: trusted == true ? c.signal : c.textTertiary,
+                  action: HtkButton(
+                    label: trusted == true ? 'Remove trust' : 'Trust CA',
+                    icon: trusted == true ? HtkIcon.close : HtkIcon.certificate,
+                    kind: trusted == true
+                        ? HtkButtonKind.outline
+                        : HtkButtonKind.signal,
+                    onPressed: busy ? null : onToggleTrust,
+                  ),
+                ),
+                if (busy) ...[
+                  const SizedBox(height: HtkSpace.x3),
+                  Text(
+                    'Waiting for macOS authorisation…',
+                    style: HtkType.numeric.copyWith(color: c.textTertiary),
+                  ),
+                ],
+                if (error != null) ...[
+                  const SizedBox(height: HtkSpace.x3),
+                  Text(
+                    error!,
+                    style: HtkType.dataStyle.copyWith(color: c.danger),
+                  ),
+                ],
+                const SizedBox(height: HtkSpace.x4),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Changes use an administrator prompt and only affect this Mac.',
+                        style: HtkType.body.copyWith(color: c.textTertiary),
+                      ),
+                    ),
+                    const SizedBox(width: HtkSpace.x2),
+                    HtkButton(
+                      label: 'Refresh',
+                      icon: HtkIcon.replay,
+                      kind: HtkButtonKind.quiet,
+                      onPressed: busy ? null : onRefresh,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _SetupRow extends StatelessWidget {
+  const _SetupRow({
+    required this.title,
+    required this.value,
+    required this.status,
+    required this.statusColor,
+    required this.action,
+  });
+
+  final String title;
+  final String value;
+  final String status;
+  final Color statusColor;
+  final Widget action;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text(title, style: HtkType.bodyMedium.copyWith(color: c.textPrimary)),
+            const Spacer(),
+            StatusDot(color: statusColor),
+            const SizedBox(width: 6),
+            Text(status, style: HtkType.numeric.copyWith(color: statusColor)),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          value,
+          style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        const SizedBox(height: HtkSpace.x2),
+        Align(alignment: Alignment.centerLeft, child: action),
+      ],
     );
   }
 }

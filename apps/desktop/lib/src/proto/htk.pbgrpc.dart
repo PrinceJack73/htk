@@ -32,6 +32,13 @@ class CaptureServiceClient extends $grpc.Client {
 
   CaptureServiceClient(super.channel, {super.options, super.interceptors});
 
+  $grpc.ResponseFuture<$0.DaemonStatus> getStatus(
+    $0.Empty request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$getStatus, request, options: options);
+  }
+
   $grpc.ResponseFuture<$0.Session> startSession(
     $0.StartSessionRequest request, {
     $grpc.CallOptions? options,
@@ -107,6 +114,10 @@ class CaptureServiceClient extends $grpc.Client {
 
   // method descriptors
 
+  static final _$getStatus = $grpc.ClientMethod<$0.Empty, $0.DaemonStatus>(
+      '/htk.v1.CaptureService/GetStatus',
+      ($0.Empty value) => value.writeToBuffer(),
+      $0.DaemonStatus.fromBuffer);
   static final _$startSession =
       $grpc.ClientMethod<$0.StartSessionRequest, $0.Session>(
           '/htk.v1.CaptureService/StartSession',
@@ -164,6 +175,13 @@ abstract class CaptureServiceBase extends $grpc.Service {
   $core.String get $name => 'htk.v1.CaptureService';
 
   CaptureServiceBase() {
+    $addMethod($grpc.ServiceMethod<$0.Empty, $0.DaemonStatus>(
+        'GetStatus',
+        getStatus_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) => $0.Empty.fromBuffer(value),
+        ($0.DaemonStatus value) => value.writeToBuffer()));
     $addMethod($grpc.ServiceMethod<$0.StartSessionRequest, $0.Session>(
         'StartSession',
         startSession_Pre,
@@ -247,6 +265,14 @@ abstract class CaptureServiceBase extends $grpc.Service {
                 $0.ExportSessionRequest.fromBuffer(value),
             ($0.ExportSessionResponse value) => value.writeToBuffer()));
   }
+
+  $async.Future<$0.DaemonStatus> getStatus_Pre(
+      $grpc.ServiceCall $call, $async.Future<$0.Empty> $request) async {
+    return getStatus($call, await $request);
+  }
+
+  $async.Future<$0.DaemonStatus> getStatus(
+      $grpc.ServiceCall call, $0.Empty request);
 
   $async.Future<$0.Session> startSession_Pre($grpc.ServiceCall $call,
       $async.Future<$0.StartSessionRequest> $request) async {

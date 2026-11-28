@@ -52,6 +52,7 @@ class LiveCaptureSource extends ChangeNotifier {
 
   StreamSubscription<CaptureEvent>? _subscription;
   String? sessionId;
+  DaemonStatus? daemon;
   String? error;
   int droppedEvents = 0;
   bool connected = false;
@@ -78,6 +79,7 @@ class LiveCaptureSource extends ChangeNotifier {
 
     for (var attempt = 0; attempt < 5; attempt++) {
       try {
+        daemon = await client.status();
         final session = await client.startSession(name: 'desktop');
         sessionId = session.id;
         connected = true;

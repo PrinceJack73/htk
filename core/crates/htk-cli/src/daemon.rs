@@ -19,11 +19,11 @@ use htk_proto::v1::{
     capture_event,
     capture_service_client::CaptureServiceClient,
     capture_service_server::{CaptureService, CaptureServiceServer},
-    BlobChunk, CaptureEvent, CaptureStats, ExchangeCompleted, ExchangeHeaders, ExchangeStarted,
-    ExportFormat, ExportSessionRequest, ExportSessionResponse, Filter, GetBlobRangeRequest,
-    Header as ProtoHeader, ListSessionsRequest, ListSessionsResponse, ReplayExchangeRequest,
-    ReplayResult, Session, SessionControlRequest, SessionState, StartSessionRequest,
-    StopSessionRequest, StreamEventsRequest, Timing, UpdateFilterRequest,
+    BlobChunk, CaptureEvent, CaptureStats, DaemonStatus, Empty, ExchangeCompleted, ExchangeHeaders,
+    ExchangeStarted, ExportFormat, ExportSessionRequest, ExportSessionResponse, Filter,
+    GetBlobRangeRequest, Header as ProtoHeader, ListSessionsRequest, ListSessionsResponse,
+    ReplayExchangeRequest, ReplayResult, Session, SessionControlRequest, SessionState,
+    StartSessionRequest, StopSessionRequest, StreamEventsRequest, Timing, UpdateFilterRequest,
 };
 use tokio::net::TcpStream;
 use tokio_stream::{Stream, StreamExt};
@@ -97,6 +97,12 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         store,
         token: Arc::new(token),
         sequence: Arc::new(AtomicU64::new(0)),
+        status: DaemonStatus {
+            proxy_host: config.proxy.ip().to_string(),
+            proxy_port: config.proxy.port() as u32,
+            ca_path: config.ca_dir.join("ca.pem").display().to_string(),
+            store_path: config.store_dir.display().to_string(),
+        },
     };
 
     serve(config.transport, daemon).await
@@ -152,6 +158,7 @@ struct Daemon {
     store: Arc<Store>,
     token: Arc<String>,
     sequence: Arc<AtomicU64>,
+    status: DaemonStatus,
 }
 
 #[allow(clippy::result_large_err)] // tonic::Status is the contract's error type
@@ -283,6 +290,11 @@ fn stats_event(dropped: u64, session: &str, sequence: &AtomicU64) -> CaptureEven
 impl CaptureService for Daemon {
     type StreamEventsStream =
         Pin<Box<dyn Stream<Item = Result<CaptureEvent, Status>> + Send + 'static>>;
+
+    async fn get_status(&self, request: Request<Empty>) -> Result<Response<DaemonStatus>, Status> {
+        authorize(&request, &self.token)?;
+        Ok(Response::new(self.status.clone()))
+    }
 
     async fn start_session(
         &self,
