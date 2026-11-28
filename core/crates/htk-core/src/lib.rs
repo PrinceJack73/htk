@@ -19,7 +19,9 @@ pub mod ws;
 pub use bench::{run as run_bench, BenchConfig, BenchReport, Stats};
 pub use ca::Ca;
 pub use capture::{CaptureBus, CaptureSink, Exchange};
-pub use pause::{PauseDecision, PauseError, PauseOutcome, PauseStore, PausedRequest};
+pub use pause::{
+    PauseDecision, PauseDirection, PauseError, PauseOutcome, PauseStore, PausedRequest,
+};
 pub use proxy::{run, ProxyConfig};
 pub use rules::{Rule, RuleSet, RuleStore};
 pub use store::{BlobRef, SessionRow, Store, WsFrameRow};

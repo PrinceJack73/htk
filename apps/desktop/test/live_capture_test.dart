@@ -34,6 +34,7 @@ class _FakeClient implements CaptureClient {
   bool? lastResolveContinue;
   List<(String, String)> lastResolveHeaders = const [];
   Uint8List? lastResolveBody;
+  int? lastResolveStatus;
 
   @override
   Future<Session> startSession({String name = 'desktop'}) async =>
@@ -114,11 +115,13 @@ class _FakeClient implements CaptureClient {
     required bool continueRequest,
     List<(String, String)> headers = const [],
     Uint8List? body,
+    int? status,
   }) async {
     lastResolvedPauseId = id;
     lastResolveContinue = continueRequest;
     lastResolveHeaders = headers;
     lastResolveBody = body;
+    lastResolveStatus = status;
   }
 
   @override
@@ -968,6 +971,13 @@ void main() {
       'teapot',
     );
 
+    await tester.tap(find.text('Pause response (breakpoint) off'));
+    await tester.pump();
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-response-body-base64')),
+      'AAEC/w==',
+    );
+
     await tester.tap(find.text('Save'));
     await tester.pump();
     await tester.pump();
@@ -977,6 +987,8 @@ void main() {
     expect(saved, contains('ads.test'));
     expect(saved, contains('418'));
     expect(saved, contains('teapot'));
+    expect(saved, contains('"pause_response": true'));
+    expect(saved, contains('"response_body_base64": "AAEC/w=="'));
     expect(find.textContaining('Saved'), findsOneWidget);
   });
 
@@ -1015,7 +1027,7 @@ void main() {
     await tester.pump();
     await tester.pump();
 
-    expect(find.text('Paused requests'), findsOneWidget);
+    expect(find.text('Paused exchanges'), findsOneWidget);
     expect(find.textContaining('https://api.test/items'), findsWidgets);
     expect(find.textContaining('pause'), findsWidgets);
 
@@ -1032,6 +1044,72 @@ void main() {
     expect(client.lastResolveContinue, isTrue);
     expect(client.lastResolveHeaders, [('x-edited', '2')]);
     expect(utf8.decode(client.lastResolveBody ?? const []), 'edited');
+  });
+
+  testWidgets('paused overlay edits a response breakpoint', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..pausedRequests = [
+        PausedRequest(
+          id: 'ex_response',
+          method: 'GET',
+          url: 'https://api.test/image',
+          headers: [Header(name: 'content-type', value: 'image/png')],
+          body: Uint8List.fromList([0, 1, 2, 255]),
+          bodyBytes: Int64(4),
+          ruleName: 'pause-response',
+          direction: PauseDirection.PAUSE_DIRECTION_RESPONSE,
+          status: 200,
+        ),
+      ];
+    await tester.pumpWidget(
+      HtkThemeScope(
+        brightness: Brightness.dark,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(1440, 900)),
+            child: Stack(
+              children: [PausedOverlay(client: client, onClose: () {})],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.textContaining('response 200'), findsOneWidget);
+    expect(find.text('RESPONSE STATUS'), findsOneWidget);
+    expect(find.text('RESPONSE HEADERS'), findsOneWidget);
+    // The binary body is not valid UTF-8, so the editor starts in base64.
+    expect(find.text('Base64 on'), findsOneWidget);
+    expect(find.text('200'), findsWidgets);
+
+    await tester.enterText(find.byKey(const ValueKey('pause-status')), '202');
+    await tester.enterText(
+      find.byKey(const ValueKey('pause-headers')),
+      'content-type: application/octet-stream\nx-paused: 1',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('pause-body')),
+      base64Encode([9, 8, 7]),
+    );
+    await tester.tap(find.text('Continue'));
+    await tester.pump();
+    await tester.pump();
+
+    expect(client.lastResolvedPauseId, 'ex_response');
+    expect(client.lastResolveStatus, 202);
+    expect(client.lastResolveHeaders, [
+      ('content-type', 'application/octet-stream'),
+      ('x-paused', '1'),
+    ]);
+    expect(client.lastResolveBody, [9, 8, 7]);
   });
 
   testWidgets('offers to start the daemon when offline', (tester) async {

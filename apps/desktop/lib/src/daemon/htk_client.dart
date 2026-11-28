@@ -51,6 +51,7 @@ abstract class CaptureClient {
     required bool continueRequest,
     List<(String, String)> headers,
     Uint8List? body,
+    int? status,
   });
   Future<Session> startSession({String name});
   Future<Session> pauseSession();
@@ -213,6 +214,7 @@ class HtkClient implements CaptureClient {
     required bool continueRequest,
     List<(String, String)> headers = const [],
     Uint8List? body,
+    int? status,
   }) async {
     await _stub.resolvePaused(
       ResolvePausedRequest(
@@ -224,6 +226,7 @@ class HtkClient implements CaptureClient {
           for (final (name, value) in headers) Header(name: name, value: value),
         ],
         overrideBody: body,
+        overrideStatus: status,
       ),
       options: _options,
     );

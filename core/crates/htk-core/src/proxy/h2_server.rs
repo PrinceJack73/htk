@@ -189,6 +189,7 @@ async fn handle_stream(
             let outcome = pause
                 .pause(crate::pause::PausedRequest {
                     id: exchange_id.clone(),
+                    direction: crate::pause::PauseDirection::Request,
                     method: method.clone(),
                     url: url.clone(),
                     headers: headers.clone(),
@@ -197,6 +198,7 @@ async fn handle_stream(
                     body_truncated: preview_len < body.len(),
                     rule_name: rule_name.clone(),
                     paused_at_unix_ms: chrono::Utc::now().timestamp_millis(),
+                    status: None,
                 })
                 .await;
             match outcome {
@@ -297,6 +299,7 @@ async fn handle_stream(
     };
 
     let mut fetched = fetched;
+    let original_content_type = header(&fetched.headers, "content-type");
     actions.apply_response_headers(&matched, &mut fetched.headers);
     let empty = response_framing(&method, fetched.status, &fetched.headers) == Framing::Empty;
     let protocol = fetched.protocol;
@@ -306,14 +309,22 @@ async fn handle_stream(
     let mut replaced_body = false;
 
     let framing = response_framing(&method, status, &response_headers);
-    let override_active = actions.has_response_override()
-        && !empty
+    let pause_rule = actions
+        .pause_response
+        .clone()
+        .filter(|_| config.pause.is_some());
+    let buffering = (actions.has_response_override() || pause_rule.is_some())
         && !matches!(framing, Framing::Length(length) if length > MAX_OVERRIDE_BODY);
-    if actions.has_response_override() && !empty && !override_active {
-        warn!(url = %meta.url, "response too large for a rule override; relaying normally");
+    if (actions.has_response_override() || pause_rule.is_some()) && !buffering {
+        if actions.has_response_override() {
+            warn!(url = %meta.url, "response too large for a rule override; relaying normally");
+        }
+        if pause_rule.is_some() {
+            warn!(url = %meta.url, "response too large for a breakpoint; continuing without pausing");
+        }
     }
 
-    let (body_bytes, captured, trailers) = if override_active {
+    let (body_bytes, captured, trailers) = if buffering {
         // Read every DATA frame before sending HEADERS: an h2 response cannot
         // revise Content-Length after the head is out.
         let mut buffered = Vec::new();
@@ -348,36 +359,83 @@ async fn handle_stream(
             send_trailers(&mut send, &trailers)?;
             (body_bytes, captured, trailers)
         } else {
-            replaced_body = actions.response_body.is_some();
-            let mut new_body = match &actions.response_body {
-                Some(text) => text.as_bytes().to_vec(),
-                None => buffered,
-            };
-            if let Some(new_status) = actions.response_status {
-                status = new_status;
+            let RewrittenBody {
+                body: mut new_body,
+                replaced,
+            } = rewrite_response_for_rules(
+                &mut status,
+                &mut response_headers,
+                buffered,
+                &actions,
+                replace_multipart_content_type(
+                    original_content_type.as_deref(),
+                    actions.response_content_type_override,
+                ),
+            );
+            replaced_body = replaced;
+            // Drain trailers before deciding: the whole body is in hand.
+            let trailers = body.take_trailers().await?;
+
+            if let (Some(rule_name), Some(pause)) = (pause_rule.as_deref(), config.pause.as_ref()) {
+                let outcome = pause_response(
+                    pause,
+                    rule_name,
+                    &meta,
+                    status,
+                    &response_headers,
+                    &new_body,
+                )
+                .await;
+                match outcome {
+                    crate::pause::PauseOutcome::Continue(decision) => {
+                        let replace =
+                            is_multipart(header(&response_headers, "content-type").as_deref())
+                                && decision.headers.as_ref().is_none_or(|headers| {
+                                    header(headers, "content-type").is_none()
+                                });
+                        apply_response_decision(
+                            decision,
+                            &mut status,
+                            &mut response_headers,
+                            &mut new_body,
+                            &mut replaced_body,
+                            replace,
+                        );
+                    }
+                    crate::pause::PauseOutcome::Abort(_) => {
+                        record_exchange(
+                            &meta,
+                            RecordedResponse {
+                                status: 502,
+                                headers: &[],
+                                body_bytes: 0,
+                                body: None,
+                                trailers: &[],
+                                protocol: "aborted",
+                            },
+                            config,
+                        );
+                        reject(&mut respond, 502);
+                        return Ok(());
+                    }
+                    crate::pause::PauseOutcome::Timeout => {}
+                }
             }
+
             let no_body_status = status == 204 || status == 304 || (100..200).contains(&status);
             let head_only = method.eq_ignore_ascii_case("HEAD");
-            response_headers.retain(|(name, _)| {
-                let lower = name.to_ascii_lowercase();
-                lower != "content-length"
-                    && lower != "transfer-encoding"
-                    && (!replaced_body || lower != "content-encoding")
-            });
-            if no_body_status {
-                new_body.clear();
-            } else {
-                response_headers.push(("content-length".to_string(), new_body.len().to_string()));
-            }
-            let end = new_body.is_empty();
+            let end = new_body.is_empty() || head_only || no_body_status;
             let mut send = respond.send_response(h2_response(status, &response_headers), end)?;
             if !end {
                 send_chunk(&mut send, Bytes::from(new_body.clone())).await?;
                 send.send_data(Bytes::new(), true)?;
             }
             // A Content-Length response cannot carry trailers; capture them only.
-            let trailers = body.take_trailers().await?;
-            let body_bytes = new_body.len();
+            let body_bytes = if head_only || no_body_status {
+                0
+            } else {
+                new_body.len()
+            };
             let captured = if head_only || no_body_status {
                 Vec::new()
             } else {

@@ -2249,6 +2249,8 @@ class PausedRequest extends $pb.GeneratedMessage {
     $core.bool? bodyTruncated,
     $core.String? ruleName,
     $fixnum.Int64? pausedAtUnixMs,
+    PauseDirection? direction,
+    $core.int? status,
   }) {
     final result = PausedRequest._();
     if (id != null) result.id = id;
@@ -2260,6 +2262,8 @@ class PausedRequest extends $pb.GeneratedMessage {
     if (bodyTruncated != null) result.bodyTruncated = bodyTruncated;
     if (ruleName != null) result.ruleName = ruleName;
     if (pausedAtUnixMs != null) result.pausedAtUnixMs = pausedAtUnixMs;
+    if (direction != null) result.direction = direction;
+    if (status != null) result.status = status;
     return result;
   }
 
@@ -2289,6 +2293,9 @@ class PausedRequest extends $pb.GeneratedMessage {
     ..aOB(7, _omitFieldNames ? '' : 'bodyTruncated')
     ..aOS(8, _omitFieldNames ? '' : 'ruleName')
     ..aInt64(9, _omitFieldNames ? '' : 'pausedAtUnixMs')
+    ..aE<PauseDirection>(10, _omitFieldNames ? '' : 'direction',
+        enumValues: PauseDirection.values)
+    ..aI(11, _omitFieldNames ? '' : 'status', fieldType: $pb.PbFieldType.OU3)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -2343,7 +2350,7 @@ class PausedRequest extends $pb.GeneratedMessage {
   @$pb.TagNumber(4)
   $pb.PbList<Header> get headers => $_getList(3);
 
-  /// Body preview, bounded by the daemon's max body size.
+  /// Body preview for requests; the full buffered body for responses.
   @$pb.TagNumber(5)
   $core.List<$core.int> get body => $_getN(4);
   @$pb.TagNumber(5)
@@ -2388,6 +2395,26 @@ class PausedRequest extends $pb.GeneratedMessage {
   $core.bool hasPausedAtUnixMs() => $_has(8);
   @$pb.TagNumber(9)
   void clearPausedAtUnixMs() => $_clearField(9);
+
+  /// Request or response breakpoint. Additive.
+  @$pb.TagNumber(10)
+  PauseDirection get direction => $_getN(9);
+  @$pb.TagNumber(10)
+  set direction(PauseDirection value) => $_setField(10, value);
+  @$pb.TagNumber(10)
+  $core.bool hasDirection() => $_has(9);
+  @$pb.TagNumber(10)
+  void clearDirection() => $_clearField(10);
+
+  /// Upstream status for response pauses; 0 for requests.
+  @$pb.TagNumber(11)
+  $core.int get status => $_getIZ(10);
+  @$pb.TagNumber(11)
+  set status($core.int value) => $_setUnsignedInt32(10, value);
+  @$pb.TagNumber(11)
+  $core.bool hasStatus() => $_has(10);
+  @$pb.TagNumber(11)
+  void clearStatus() => $_clearField(11);
 }
 
 class ListPausedRequest extends $pb.GeneratedMessage {
@@ -2489,12 +2516,14 @@ class ResolvePausedRequest extends $pb.GeneratedMessage {
     PauseAction? action,
     $core.Iterable<Header>? overrideHeaders,
     $core.List<$core.int>? overrideBody,
+    $core.int? overrideStatus,
   }) {
     final result = ResolvePausedRequest._();
     if (id != null) result.id = id;
     if (action != null) result.action = action;
     if (overrideHeaders != null) result.overrideHeaders.addAll(overrideHeaders);
     if (overrideBody != null) result.overrideBody = overrideBody;
+    if (overrideStatus != null) result.overrideStatus = overrideStatus;
     return result;
   }
 
@@ -2518,6 +2547,8 @@ class ResolvePausedRequest extends $pb.GeneratedMessage {
         subBuilder: Header.$_createMessage)
     ..a<$core.List<$core.int>>(
         4, _omitFieldNames ? '' : 'overrideBody', $pb.PbFieldType.OY)
+    ..aI(5, _omitFieldNames ? '' : 'overrideStatus',
+        fieldType: $pb.PbFieldType.OU3)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -2561,11 +2592,11 @@ class ResolvePausedRequest extends $pb.GeneratedMessage {
   @$pb.TagNumber(2)
   void clearAction() => $_clearField(2);
 
-  /// Replace the request headers when non-empty; leave the originals otherwise.
+  /// Replace the headers when non-empty; leave the originals otherwise.
   @$pb.TagNumber(3)
   $pb.PbList<Header> get overrideHeaders => $_getList(2);
 
-  /// Replace the request body when present.
+  /// Replace the body when present.
   @$pb.TagNumber(4)
   $core.List<$core.int> get overrideBody => $_getN(3);
   @$pb.TagNumber(4)
@@ -2574,6 +2605,16 @@ class ResolvePausedRequest extends $pb.GeneratedMessage {
   $core.bool hasOverrideBody() => $_has(3);
   @$pb.TagNumber(4)
   void clearOverrideBody() => $_clearField(4);
+
+  /// Replace the response status when present (response pauses only). Additive.
+  @$pb.TagNumber(5)
+  $core.int get overrideStatus => $_getIZ(4);
+  @$pb.TagNumber(5)
+  set overrideStatus($core.int value) => $_setUnsignedInt32(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasOverrideStatus() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearOverrideStatus() => $_clearField(5);
 }
 
 class WebSocketFramesRequest extends $pb.GeneratedMessage {

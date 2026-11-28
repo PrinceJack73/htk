@@ -233,12 +233,22 @@ message PausedRequest {
   string method = 2;
   string url = 3;
   repeated Header headers = 4;
-  // Body preview, bounded by the daemon's max body size.
+  // Body preview for requests; the full buffered body for responses.
   bytes body = 5;
   uint64 body_bytes = 6;
   bool body_truncated = 7;
   string rule_name = 8;
   int64 paused_at_unix_ms = 9;
+  // Request or response breakpoint. Additive.
+  PauseDirection direction = 10;
+  // Upstream status for response pauses; 0 for requests.
+  uint32 status = 11;
+}
+
+enum PauseDirection {
+  PAUSE_DIRECTION_UNSPECIFIED = 0;
+  PAUSE_DIRECTION_REQUEST = 1;
+  PAUSE_DIRECTION_RESPONSE = 2;
 }
 
 message ListPausedRequest {}
@@ -256,10 +266,12 @@ enum PauseAction {
 message ResolvePausedRequest {
   string id = 1;
   PauseAction action = 2;
-  // Replace the request headers when non-empty; leave the originals otherwise.
+  // Replace the headers when non-empty; leave the originals otherwise.
   repeated Header override_headers = 3;
-  // Replace the request body when present.
+  // Replace the body when present.
   optional bytes override_body = 4;
+  // Replace the response status when present (response pauses only). Additive.
+  optional uint32 override_status = 5;
 }
 
 message WebSocketFramesRequest {

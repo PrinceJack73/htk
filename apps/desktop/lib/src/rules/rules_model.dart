@@ -65,7 +65,9 @@ class CaptureRule {
     this.removeResponseHeaders = const [],
     this.responseStatus,
     this.responseBody = '',
+    this.responseBodyBase64 = '',
     this.pauseRequest = false,
+    this.pauseResponse = false,
   });
 
   String id;
@@ -83,7 +85,9 @@ class CaptureRule {
   List<String> removeResponseHeaders;
   int? responseStatus;
   String responseBody;
+  String responseBodyBase64;
   bool pauseRequest;
+  bool pauseResponse;
 
   Map<String, dynamic> toJson() => {
     if (id.isNotEmpty) 'id': id,
@@ -109,7 +113,10 @@ class CaptureRule {
       'remove_response_headers': removeResponseHeaders,
     if (responseStatus != null) 'response_status': responseStatus,
     if (responseBody.isNotEmpty) 'response_body': responseBody,
+    if (responseBodyBase64.isNotEmpty)
+      'response_body_base64': responseBodyBase64,
     if (pauseRequest) 'pause_request': true,
+    if (pauseResponse) 'pause_response': true,
   };
 
   static CaptureRule fromJson(Map<String, dynamic> json) => CaptureRule(
@@ -130,7 +137,9 @@ class CaptureRule {
     removeResponseHeaders: namesFromJson(json['remove_response_headers']),
     responseStatus: (json['response_status'] as num?)?.toInt(),
     responseBody: json['response_body'] as String? ?? '',
+    responseBodyBase64: json['response_body_base64'] as String? ?? '',
     pauseRequest: json['pause_request'] as bool? ?? false,
+    pauseResponse: json['pause_response'] as bool? ?? false,
   );
 
   CaptureRule copy() => CaptureRule.fromJson(toJson());

@@ -372,6 +372,99 @@ async fn response_overrides_rewrite_status_and_body() {
     }
 }
 
+#[tokio::test]
+async fn base64_body_rewrites_binary_and_retags_multipart() {
+    init_crypto();
+    let dir = temp_dir("rules-base64");
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = origin.local_addr().expect("origin addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = origin.accept().await {
+            tokio::spawn(async move {
+                let head = read_head(&mut socket).await;
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let content_type = if path == "/multipart" {
+                    "multipart/form-data; boundary=x"
+                } else {
+                    "text/plain"
+                };
+                let body = b"original";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n\
+                     Content-Encoding: identity\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+                let _ = socket.flush().await;
+            });
+        }
+    });
+
+    let rules = RuleStore::open(&dir.join("rules.json")).expect("rules");
+    rules
+        .replace_json(
+            &serde_json::json!({
+                "rules": [
+                    {
+                        "name": "binary",
+                        "path_contains": "/multipart",
+                        "response_body_base64": "AAEC/w=="
+                    },
+                    {
+                        "name": "typed",
+                        "path_contains": "/typed",
+                        "response_body": "ignored",
+                        "response_body_base64": "AAEC/w==",
+                        "set_response_headers": [
+                            {"name": "Content-Type", "value": "application/x-custom"}
+                        ]
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("save binary base64 rules");
+    let proxy_addr = start_proxy(&dir, Arc::new(rules)).await;
+    let base = format!("http://127.0.0.1:{}", origin_addr.port());
+
+    let response = request_raw(
+        proxy_addr,
+        format!("GET {base}/multipart HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    let lower = String::from_utf8_lossy(&response).to_ascii_lowercase();
+    assert!(lower.starts_with("http/1.1 200"), "{lower}");
+    assert!(
+        lower.contains("content-type: application/octet-stream"),
+        "multipart body replacement must retag as octet-stream:\n{lower}"
+    );
+    assert!(lower.contains("content-length: 4"), "{lower}");
+    assert!(!lower.contains("transfer-encoding"), "{lower}");
+    assert!(!lower.contains("content-encoding"), "{lower}");
+    assert!(response.ends_with(&[0x00, 0x01, 0x02, 0xff]), "{lower}");
+
+    let response = request_raw(
+        proxy_addr,
+        format!("GET {base}/typed HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    let lower = String::from_utf8_lossy(&response).to_ascii_lowercase();
+    assert!(
+        lower.contains("content-type: application/x-custom"),
+        "an explicit content-type wins:\n{lower}"
+    );
+    // base64 takes precedence over the UTF-8 body.
+    assert!(response.ends_with(&[0x00, 0x01, 0x02, 0xff]), "{lower}");
+}
+
 async fn start_proxy(dir: &std::path::Path, rules: Arc<RuleStore>) -> SocketAddr {
     let probe = TcpListener::bind("127.0.0.1:0").await.expect("reserve");
     let addr = probe.local_addr().expect("addr");
@@ -405,12 +498,16 @@ async fn start_proxy(dir: &std::path::Path, rules: Arc<RuleStore>) -> SocketAddr
 }
 
 async fn request(proxy: SocketAddr, request: &str) -> String {
+    String::from_utf8_lossy(&request_raw(proxy, request.to_string()).await).into_owned()
+}
+
+async fn request_raw(proxy: SocketAddr, request: String) -> Vec<u8> {
     let mut client = TcpStream::connect(proxy).await.expect("connect");
     client.write_all(request.as_bytes()).await.expect("write");
     client.flush().await.expect("flush");
     let mut response = Vec::new();
     client.read_to_end(&mut response).await.expect("read");
-    String::from_utf8_lossy(&response).into_owned()
+    response
 }
 
 async fn read_head<S>(stream: &mut S) -> String

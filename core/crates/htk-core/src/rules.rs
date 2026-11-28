@@ -78,9 +78,16 @@ pub struct Rule {
     /// Replace the upstream body with UTF-8 text.
     #[serde(default)]
     pub response_body: Option<String>,
+    /// Replace the upstream body with arbitrary bytes, base64-encoded. Takes
+    /// precedence over `response_body`.
+    #[serde(default)]
+    pub response_body_base64: Option<String>,
     /// Pause the request until a client decides (breakpoint).
     #[serde(default)]
     pub pause_request: bool,
+    /// Pause the buffered response until a client decides (breakpoint).
+    #[serde(default)]
+    pub pause_response: bool,
 }
 
 impl Rule {
@@ -184,10 +191,15 @@ pub struct RuleActions {
     pub mock: Option<MockResponse>,
     /// Last matching rule that sets a response status.
     pub response_status: Option<u16>,
-    /// Last matching rule that sets a response body.
-    pub response_body: Option<String>,
+    /// Last matching rule that replaces the response body, already decoded
+    /// (`response_body_base64` wins over `response_body` within one rule).
+    pub response_body_bytes: Option<Vec<u8>>,
+    /// An applied rule sets a response `content-type` header explicitly.
+    pub response_content_type_override: bool,
     /// Name of the first rule that pauses this request (mocks win over pauses).
     pub pause: Option<String>,
+    /// Name of the first rule that pauses this response (mocks win over pauses).
+    pub pause_response: Option<String>,
     /// How many leading rules' response actions apply. A mock stops the rest.
     pub applied: usize,
 }
@@ -196,7 +208,7 @@ impl RuleActions {
     /// True when an upstream response must be rewritten (and therefore
     /// buffered so a too-large body can skip the override).
     pub fn has_response_override(&self) -> bool {
-        self.response_status.is_some() || self.response_body.is_some()
+        self.response_status.is_some() || self.response_body_bytes.is_some()
     }
     /// Apply response header set/remove actions from every rule that applied,
     /// in file order.
@@ -221,17 +233,30 @@ pub fn apply_request_rules(
 ) -> Result<RuleActions> {
     let mut actions = RuleActions::default();
     let mut pause_rule: Option<String> = None;
+    let mut pause_response_rule: Option<String> = None;
     for (index, rule) in rules.iter().enumerate() {
         actions.delay = (actions.delay + rule.delay()).min(MAX_RULE_DELAY);
         rule.apply_request_actions(host, port, tls, path, headers)?;
         if rule.pause_request && pause_rule.is_none() {
             pause_rule = Some(rule.name.clone());
         }
+        if rule.pause_response && pause_response_rule.is_none() {
+            pause_response_rule = Some(rule.name.clone());
+        }
         if rule.response_status.is_some() {
             actions.response_status = rule.response_status;
         }
-        if rule.response_body.is_some() {
-            actions.response_body = rule.response_body.clone();
+        if let Some(encoded) = &rule.response_body_base64 {
+            actions.response_body_bytes = Some(decode_base64(encoded)?);
+        } else if let Some(text) = &rule.response_body {
+            actions.response_body_bytes = Some(text.as_bytes().to_vec());
+        }
+        if rule
+            .set_response_headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case("content-type"))
+        {
+            actions.response_content_type_override = true;
         }
         if let Some(mock) = &rule.mock {
             let mut response_headers: Vec<(String, String)> = mock
@@ -255,6 +280,7 @@ pub fn apply_request_rules(
         }
     }
     actions.pause = pause_rule;
+    actions.pause_response = pause_response_rule;
     actions.applied = rules.len();
     Ok(actions)
 }
@@ -421,6 +447,9 @@ fn normalize_and_validate(rules: &mut [Rule]) -> Result<()> {
                 bail!("response status {status} is outside 100..=599");
             }
         }
+        if let Some(encoded) = &rule.response_body_base64 {
+            decode_base64(encoded).context("response_body_base64 is not valid base64")?;
+        }
         for header in rule
             .set_request_headers
             .iter()
@@ -445,6 +474,20 @@ fn normalize_and_validate(rules: &mut [Rule]) -> Result<()> {
 
 fn valid_header(name: &str, value: &str) -> bool {
     !name.trim().is_empty() && !name.contains(['\r', '\n', ':']) && !value.contains(['\r', '\n'])
+}
+
+/// Decode `response_body_base64`, tolerating wrapped lines. Standard and
+/// unpadded standard alphabets are accepted; URL-safe input is not.
+fn decode_base64(value: &str) -> Result<Vec<u8>> {
+    use base64::Engine as _;
+    let compact: String = value
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(&compact)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&compact))
+        .map_err(|error| anyhow::anyhow!("invalid base64: {error}"))
 }
 
 fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
@@ -806,8 +849,93 @@ mod tests {
         )
         .expect("apply");
         assert_eq!(actions.response_status, Some(202));
-        assert_eq!(actions.response_body.as_deref(), Some("last"));
+        assert_eq!(actions.response_body_bytes.as_deref(), Some(&b"last"[..]));
         assert!(actions.has_response_override());
+    }
+
+    #[test]
+    fn base64_body_wins_over_text_and_marks_content_type() {
+        let rules = vec![
+            Rule {
+                response_body: Some("text".into()),
+                ..Default::default()
+            },
+            Rule {
+                response_body: Some("ignored".into()),
+                response_body_base64: Some("AAEC/w==".into()),
+                set_response_headers: vec![header("Content-Type", "image/png")],
+                ..Default::default()
+            },
+        ];
+        let actions = apply_request_rules(
+            &rules,
+            &mut "host".to_string(),
+            &mut 80,
+            &mut false,
+            &mut "/".to_string(),
+            &mut Vec::new(),
+        )
+        .expect("apply");
+        assert_eq!(
+            actions.response_body_bytes.as_deref(),
+            Some(&[0, 1, 2, 255][..])
+        );
+        assert!(actions.response_content_type_override);
+    }
+
+    #[test]
+    fn response_pause_is_reported_unless_a_mock_wins() {
+        let rules = vec![
+            Rule {
+                name: "pause".into(),
+                pause_response: true,
+                ..Default::default()
+            },
+            Rule {
+                name: "second pause".into(),
+                pause_response: true,
+                ..Default::default()
+            },
+        ];
+        let actions = apply_request_rules(
+            &rules,
+            &mut "host".to_string(),
+            &mut 80,
+            &mut false,
+            &mut "/".to_string(),
+            &mut Vec::new(),
+        )
+        .expect("apply");
+        assert_eq!(actions.pause_response.as_deref(), Some("pause"));
+
+        let with_mock = vec![
+            Rule {
+                name: "pause".into(),
+                pause_response: true,
+                ..Default::default()
+            },
+            Rule {
+                name: "mock".into(),
+                mock: Some(MockResponse {
+                    status: 200,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+        let actions = apply_request_rules(
+            &with_mock,
+            &mut "host".to_string(),
+            &mut 80,
+            &mut false,
+            &mut "/".to_string(),
+            &mut Vec::new(),
+        )
+        .expect("apply");
+        assert!(
+            actions.pause_response.is_none(),
+            "a mock answers before any pause"
+        );
     }
 
     #[test]
@@ -872,6 +1000,12 @@ mod tests {
         assert!(store
             .replace_json(r#"{"rules":[{"response_status":600}]}"#)
             .is_err());
+        assert!(store
+            .replace_json(r#"{"rules":[{"response_body_base64":"not base64!"}]}"#)
+            .is_err());
+        assert!(store
+            .replace_json(r#"{"rules":[{"response_body_base64":"AAEC"}]}"#)
+            .is_ok());
         let _ = fs::remove_file(path);
     }
 }

@@ -5,7 +5,7 @@ use std::{
     net::SocketAddr,
     path::Path,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::Engine;
@@ -107,7 +107,7 @@ async fn https_origin_on_h2_is_relayed_to_an_http11_client() {
         }
     });
 
-    let proxy_addr = start_proxy(&dir, trust_origin(&origin_ca)).await;
+    let proxy_addr = start_proxy(&dir, trust_origin(&origin_ca), None, None).await;
     let response = http_request(
         proxy_addr,
         format!(
@@ -201,7 +201,7 @@ async fn https_origin_declining_h2_falls_back_to_http11() {
         tls.flush().await.expect("flush");
     });
 
-    let proxy_addr = start_proxy(&dir, trust_origin(&origin_ca)).await;
+    let proxy_addr = start_proxy(&dir, trust_origin(&origin_ca), None, None).await;
     let response = http_request(
         proxy_addr,
         format!(
@@ -223,8 +223,99 @@ async fn https_origin_declining_h2_falls_back_to_http11() {
     assert!(head.contains("Host: localhost"), "head:\n{head}");
 }
 
+#[tokio::test]
+async fn response_pause_rewrites_an_h2_upstream_response() {
+    init_crypto();
+    let dir = temp_dir("h2-upstream-pause");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("CA"));
+    let acceptor = origin_ca.acceptor_with_alpn(&[b"h2"]).expect("h2 acceptor");
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = origin.local_addr().expect("origin addr");
+    tokio::spawn(async move {
+        let (socket, _) = origin.accept().await.expect("accept origin");
+        let tls = acceptor.accept(socket).await.expect("origin TLS");
+        let mut connection = h2::server::handshake(tls).await.expect("origin h2");
+        while let Some(Ok((request, mut respond))) = connection.accept().await {
+            tokio::spawn(async move {
+                let mut recv = request.into_body();
+                while recv.data().await.is_some() {}
+                let response = http::Response::builder()
+                    .status(200)
+                    .header("content-length", 13)
+                    .header("x-origin", "h2")
+                    .body(())
+                    .expect("response");
+                let mut send = respond
+                    .send_response(response, false)
+                    .expect("response head");
+                send.send_data(bytes::Bytes::from_static(b"hello from h2"), true)
+                    .expect("body");
+            });
+        }
+    });
+
+    let rules = Arc::new(htk_core::RuleStore::open(&dir.join("rules.json")).expect("rules"));
+    rules
+        .replace_json(
+            r#"{"rules":[{"name":"pause-h2","path_contains":"/paused",
+                 "pause_response":true}]}"#,
+        )
+        .expect("save rules");
+    let pause = Arc::new(htk_core::PauseStore::new(Duration::from_secs(5)));
+    let proxy_addr = start_proxy(
+        &dir,
+        trust_origin(&origin_ca),
+        Some(rules),
+        Some(Arc::clone(&pause)),
+    )
+    .await;
+
+    let request = format!(
+        "GET https://localhost:{}/paused HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Connection: close\r\n\r\n",
+        origin_addr.port()
+    );
+    let task = tokio::spawn(async move { http_request(proxy_addr, request).await });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let paused = loop {
+        if let Some(paused) = pause
+            .list()
+            .into_iter()
+            .find(|entry| entry.rule_name == "pause-h2")
+        {
+            break paused;
+        }
+        assert!(Instant::now() < deadline, "response was not paused");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(paused.status, Some(200));
+    assert_eq!(paused.body, b"hello from h2");
+    pause
+        .resolve(
+            &paused.id,
+            htk_core::PauseDecision {
+                continue_request: true,
+                status: Some(203),
+                body: Some(b"paused h1 body".to_vec()),
+                ..Default::default()
+            },
+        )
+        .expect("resolve");
+    let response = task.await.expect("task");
+    assert!(response.starts_with("HTTP/1.1 203"), "{response}");
+    assert!(response.ends_with("paused h1 body"), "{response}");
+    assert!(response.to_ascii_lowercase().contains("content-length: 14"));
+}
+
 /// Start the proxy with origin TLS trusting `origin_ca` only.
-async fn start_proxy(dir: &Path, upstream_tls: Arc<rustls::ClientConfig>) -> SocketAddr {
+async fn start_proxy(
+    dir: &Path,
+    upstream_tls: Arc<rustls::ClientConfig>,
+    rules: Option<Arc<htk_core::RuleStore>>,
+    pause: Option<Arc<htk_core::PauseStore>>,
+) -> SocketAddr {
     let probe = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("reserve port");
@@ -244,8 +335,8 @@ async fn start_proxy(dir: &Path, upstream_tls: Arc<rustls::ClientConfig>) -> Soc
             max_body_bytes: 1024 * 1024,
             pool: Arc::new(UpstreamPool::default()),
             upstream_tls: Some(upstream_tls),
-            rules: None,
-            pause: None,
+            rules,
+            pause,
         })
         .await;
     });
