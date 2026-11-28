@@ -2697,6 +2697,9 @@ class WebSocketFrame extends $pb.GeneratedMessage {
     $fixnum.Int64? timestampMs,
     $core.List<$core.int>? preview,
     $core.bool? truncated,
+    $core.String? payloadBlobId,
+    $core.bool? payloadTruncated,
+    $fixnum.Int64? payloadSize,
   }) {
     final result = WebSocketFrame._();
     if (sequence != null) result.sequence = sequence;
@@ -2706,6 +2709,9 @@ class WebSocketFrame extends $pb.GeneratedMessage {
     if (timestampMs != null) result.timestampMs = timestampMs;
     if (preview != null) result.preview = preview;
     if (truncated != null) result.truncated = truncated;
+    if (payloadBlobId != null) result.payloadBlobId = payloadBlobId;
+    if (payloadTruncated != null) result.payloadTruncated = payloadTruncated;
+    if (payloadSize != null) result.payloadSize = payloadSize;
     return result;
   }
 
@@ -2733,6 +2739,11 @@ class WebSocketFrame extends $pb.GeneratedMessage {
     ..a<$core.List<$core.int>>(
         6, _omitFieldNames ? '' : 'preview', $pb.PbFieldType.OY)
     ..aOB(7, _omitFieldNames ? '' : 'truncated')
+    ..aOS(8, _omitFieldNames ? '' : 'payloadBlobId')
+    ..aOB(9, _omitFieldNames ? '' : 'payloadTruncated')
+    ..a<$fixnum.Int64>(
+        10, _omitFieldNames ? '' : 'payloadSize', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -2819,6 +2830,36 @@ class WebSocketFrame extends $pb.GeneratedMessage {
   $core.bool hasTruncated() => $_has(6);
   @$pb.TagNumber(7)
   void clearTruncated() => $_clearField(7);
+
+  /// Full payload stored as a blob (empty when not captured or over budget).
+  @$pb.TagNumber(8)
+  $core.String get payloadBlobId => $_getSZ(7);
+  @$pb.TagNumber(8)
+  set payloadBlobId($core.String value) => $_setString(7, value);
+  @$pb.TagNumber(8)
+  $core.bool hasPayloadBlobId() => $_has(7);
+  @$pb.TagNumber(8)
+  void clearPayloadBlobId() => $_clearField(8);
+
+  /// True when the payload blob is partial or was skipped by the budget.
+  @$pb.TagNumber(9)
+  $core.bool get payloadTruncated => $_getBF(8);
+  @$pb.TagNumber(9)
+  set payloadTruncated($core.bool value) => $_setBool(8, value);
+  @$pb.TagNumber(9)
+  $core.bool hasPayloadTruncated() => $_has(8);
+  @$pb.TagNumber(9)
+  void clearPayloadTruncated() => $_clearField(9);
+
+  /// Uncompressed payload size actually stored in the blob.
+  @$pb.TagNumber(10)
+  $fixnum.Int64 get payloadSize => $_getI64(9);
+  @$pb.TagNumber(10)
+  set payloadSize($fixnum.Int64 value) => $_setInt64(9, value);
+  @$pb.TagNumber(10)
+  $core.bool hasPayloadSize() => $_has(9);
+  @$pb.TagNumber(10)
+  void clearPayloadSize() => $_clearField(10);
 }
 
 class WebSocketFramesResponse extends $pb.GeneratedMessage {

@@ -837,6 +837,15 @@ const WebSocketFrame$json = {
     {'1': 'timestamp_ms', '3': 5, '4': 1, '5': 3, '10': 'timestampMs'},
     {'1': 'preview', '3': 6, '4': 1, '5': 12, '10': 'preview'},
     {'1': 'truncated', '3': 7, '4': 1, '5': 8, '10': 'truncated'},
+    {'1': 'payload_blob_id', '3': 8, '4': 1, '5': 9, '10': 'payloadBlobId'},
+    {
+      '1': 'payload_truncated',
+      '3': 9,
+      '4': 1,
+      '5': 8,
+      '10': 'payloadTruncated'
+    },
+    {'1': 'payload_size', '3': 10, '4': 1, '5': 4, '10': 'payloadSize'},
   ],
 };
 
@@ -846,7 +855,9 @@ final $typed_data.Uint8List webSocketFrameDescriptor = $convert.base64Decode(
     'RvX3NlcnZlchgCIAEoCFIOY2xpZW50VG9TZXJ2ZXISFgoGb3Bjb2RlGAMgASgNUgZvcGNvZGUS'
     'FgoGbGVuZ3RoGAQgASgEUgZsZW5ndGgSIQoMdGltZXN0YW1wX21zGAUgASgDUgt0aW1lc3RhbX'
     'BNcxIYCgdwcmV2aWV3GAYgASgMUgdwcmV2aWV3EhwKCXRydW5jYXRlZBgHIAEoCFIJdHJ1bmNh'
-    'dGVk');
+    'dGVkEiYKD3BheWxvYWRfYmxvYl9pZBgIIAEoCVINcGF5bG9hZEJsb2JJZBIrChFwYXlsb2FkX3'
+    'RydW5jYXRlZBgJIAEoCFIQcGF5bG9hZFRydW5jYXRlZBIhCgxwYXlsb2FkX3NpemUYCiABKARS'
+    'C3BheWxvYWRTaXpl');
 
 @$core.Deprecated('Use webSocketFramesResponseDescriptor instead')
 const WebSocketFramesResponse$json = {

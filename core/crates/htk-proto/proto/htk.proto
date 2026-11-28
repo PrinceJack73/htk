@@ -292,6 +292,12 @@ message WebSocketFrame {
   int64 timestamp_ms = 5;
   bytes preview = 6;
   bool truncated = 7;
+  // Full payload stored as a blob (empty when not captured or over budget).
+  string payload_blob_id = 8;
+  // True when the payload blob is partial or was skipped by the budget.
+  bool payload_truncated = 9;
+  // Uncompressed payload size actually stored in the blob.
+  uint64 payload_size = 10;
 }
 
 message WebSocketFramesResponse {

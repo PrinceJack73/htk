@@ -764,6 +764,9 @@ impl CaptureService for Daemon {
                     timestamp_ms: frame.timestamp_ms,
                     preview: frame.preview.clone(),
                     truncated: frame.truncated,
+                    payload_blob_id: String::new(),
+                    payload_truncated: false,
+                    payload_size: 0,
                 })
                 .collect(),
         }))
