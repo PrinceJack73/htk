@@ -244,6 +244,7 @@ async fn start_proxy(dir: &Path, upstream_tls: Arc<rustls::ClientConfig>) -> Soc
             max_body_bytes: 1024 * 1024,
             pool: Arc::new(UpstreamPool::default()),
             upstream_tls: Some(upstream_tls),
+            rules: None,
         })
         .await;
     });

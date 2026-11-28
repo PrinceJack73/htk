@@ -623,6 +623,39 @@ final $typed_data.Uint8List searchExchangesResponseDescriptor =
         'ChdTZWFyY2hFeGNoYW5nZXNSZXNwb25zZRI0CglleGNoYW5nZXMYASADKAsyFi5odGsudjEuU3'
         'RvcmVkRXhjaGFuZ2VSCWV4Y2hhbmdlcw==');
 
+@$core.Deprecated('Use getRulesRequestDescriptor instead')
+const GetRulesRequest$json = {
+  '1': 'GetRulesRequest',
+};
+
+/// Descriptor for `GetRulesRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List getRulesRequestDescriptor =
+    $convert.base64Decode('Cg9HZXRSdWxlc1JlcXVlc3Q=');
+
+@$core.Deprecated('Use setRulesRequestDescriptor instead')
+const SetRulesRequest$json = {
+  '1': 'SetRulesRequest',
+  '2': [
+    {'1': 'json', '3': 1, '4': 1, '5': 9, '10': 'json'},
+  ],
+};
+
+/// Descriptor for `SetRulesRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List setRulesRequestDescriptor = $convert
+    .base64Decode('Cg9TZXRSdWxlc1JlcXVlc3QSEgoEanNvbhgBIAEoCVIEanNvbg==');
+
+@$core.Deprecated('Use rulesDocumentDescriptor instead')
+const RulesDocument$json = {
+  '1': 'RulesDocument',
+  '2': [
+    {'1': 'json', '3': 1, '4': 1, '5': 9, '10': 'json'},
+  ],
+};
+
+/// Descriptor for `RulesDocument`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List rulesDocumentDescriptor =
+    $convert.base64Decode('Cg1SdWxlc0RvY3VtZW50EhIKBGpzb24YASABKAlSBGpzb24=');
+
 @$core.Deprecated('Use webSocketFramesRequestDescriptor instead')
 const WebSocketFramesRequest$json = {
   '1': 'WebSocketFramesRequest',

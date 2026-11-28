@@ -7,6 +7,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/live_capture_screen.dart';
+import 'package:htk_desktop/screens/rules_overlay.dart';
 import 'package:htk_desktop/src/daemon/htk_client.dart';
 import 'package:htk_desktop/src/daemon/live_capture.dart';
 import 'package:htk_desktop/src/platform/macos_system.dart';
@@ -24,6 +25,8 @@ class _FakeClient implements CaptureClient {
   List<StoredExchange> searchResults = const [];
   String? lastSearchQuery;
   List<WebSocketFrame> wsFramesResult = const [];
+  String rulesJson = '{"rules": []}';
+  String? lastRulesJson;
 
   @override
   Future<Session> startSession({String name = 'desktop'}) async =>
@@ -83,6 +86,16 @@ class _FakeClient implements CaptureClient {
   }) async {
     lastSearchQuery = query;
     return searchResults;
+  }
+
+  @override
+  Future<String> getRules() async => rulesJson;
+
+  @override
+  Future<String> setRules(String json) async {
+    lastRulesJson = json;
+    rulesJson = json;
+    return json;
   }
 
   @override
@@ -881,6 +894,66 @@ void main() {
 
     expect(client.lastReplayId, 'ex_1');
     expect(client.lastReplayHeaders, isEmpty);
+  });
+
+  testWidgets('rules overlay adds and saves a mock rule', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    await tester.pumpWidget(
+      HtkThemeScope(
+        brightness: Brightness.dark,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(1440, 900)),
+            child: Stack(
+              children: [RulesOverlay(client: client, onClose: () {})],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('No rules yet'), findsOneWidget);
+    await tester.tap(find.text('Add rule'));
+    await tester.pump();
+
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-name')),
+      'Block ads',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-host')),
+      'ads.test',
+    );
+
+    await tester.tap(find.text('Mock off'));
+    await tester.pump();
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-mock-status')),
+      '418',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-mock-body')),
+      'teapot',
+    );
+
+    await tester.tap(find.text('Save'));
+    await tester.pump();
+    await tester.pump();
+
+    final saved = client.lastRulesJson ?? '';
+    expect(saved, contains('Block ads'));
+    expect(saved, contains('ads.test'));
+    expect(saved, contains('418'));
+    expect(saved, contains('teapot'));
+    expect(find.textContaining('Saved'), findsOneWidget);
   });
 
   testWidgets('warns and recovers when the proxy outlives the daemon', (

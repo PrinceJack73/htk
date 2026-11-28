@@ -2083,6 +2083,161 @@ class SearchExchangesResponse extends $pb.GeneratedMessage {
   $pb.PbList<StoredExchange> get exchanges => $_getList(0);
 }
 
+class GetRulesRequest extends $pb.GeneratedMessage {
+  factory GetRulesRequest() => GetRulesRequest._();
+
+  GetRulesRequest._();
+
+  factory GetRulesRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      GetRulesRequest()..mergeFromBuffer(data, registry);
+  factory GetRulesRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      GetRulesRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'GetRulesRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: GetRulesRequest.$_createMessage)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  GetRulesRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  GetRulesRequest copyWith(void Function(GetRulesRequest) updates) =>
+      super.copyWith((message) => updates(message as GetRulesRequest))
+          as GetRulesRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use GetRulesRequest() / GetRulesRequest.new instead')
+  static GetRulesRequest create() => GetRulesRequest._();
+  static $pb.GeneratedMessage $_createMessage() => GetRulesRequest._();
+  @$core.override
+  GetRulesRequest createEmptyInstance() => GetRulesRequest._();
+  @$core.pragma('dart2js:noInline')
+  static GetRulesRequest getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<GetRulesRequest>(
+          GetRulesRequest.$_createMessage);
+  static GetRulesRequest? _defaultInstance;
+}
+
+class SetRulesRequest extends $pb.GeneratedMessage {
+  factory SetRulesRequest({
+    $core.String? json,
+  }) {
+    final result = SetRulesRequest._();
+    if (json != null) result.json = json;
+    return result;
+  }
+
+  SetRulesRequest._();
+
+  factory SetRulesRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SetRulesRequest()..mergeFromBuffer(data, registry);
+  factory SetRulesRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SetRulesRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SetRulesRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: SetRulesRequest.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'json')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SetRulesRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SetRulesRequest copyWith(void Function(SetRulesRequest) updates) =>
+      super.copyWith((message) => updates(message as SetRulesRequest))
+          as SetRulesRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use SetRulesRequest() / SetRulesRequest.new instead')
+  static SetRulesRequest create() => SetRulesRequest._();
+  static $pb.GeneratedMessage $_createMessage() => SetRulesRequest._();
+  @$core.override
+  SetRulesRequest createEmptyInstance() => SetRulesRequest._();
+  @$core.pragma('dart2js:noInline')
+  static SetRulesRequest getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<SetRulesRequest>(
+          SetRulesRequest.$_createMessage);
+  static SetRulesRequest? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get json => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set json($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasJson() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearJson() => $_clearField(1);
+}
+
+class RulesDocument extends $pb.GeneratedMessage {
+  factory RulesDocument({
+    $core.String? json,
+  }) {
+    final result = RulesDocument._();
+    if (json != null) result.json = json;
+    return result;
+  }
+
+  RulesDocument._();
+
+  factory RulesDocument.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      RulesDocument()..mergeFromBuffer(data, registry);
+  factory RulesDocument.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      RulesDocument()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'RulesDocument',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: RulesDocument.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'json')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  RulesDocument clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  RulesDocument copyWith(void Function(RulesDocument) updates) =>
+      super.copyWith((message) => updates(message as RulesDocument))
+          as RulesDocument;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use RulesDocument() / RulesDocument.new instead')
+  static RulesDocument create() => RulesDocument._();
+  static $pb.GeneratedMessage $_createMessage() => RulesDocument._();
+  @$core.override
+  RulesDocument createEmptyInstance() => RulesDocument._();
+  @$core.pragma('dart2js:noInline')
+  static RulesDocument getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<RulesDocument>(
+          RulesDocument.$_createMessage);
+  static RulesDocument? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get json => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set json($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasJson() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearJson() => $_clearField(1);
+}
+
 class WebSocketFramesRequest extends $pb.GeneratedMessage {
   factory WebSocketFramesRequest({
     $core.String? exchangeId,

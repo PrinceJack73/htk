@@ -45,6 +45,8 @@ pub struct ProxyConfig {
     /// TLS configuration for origin connections. `None` uses the built-in
     /// roots and ALPN preference; tests inject a config that trusts a local CA.
     pub upstream_tls: Option<Arc<rustls::ClientConfig>>,
+    /// Interception rules; `None` leaves traffic untouched.
+    pub rules: Option<Arc<crate::rules::RuleStore>>,
 }
 
 impl ProxyConfig {
@@ -201,19 +203,18 @@ where
         method,
         head,
         leftover,
-        path,
-        host,
-        port,
-        tls,
+        mut path,
+        mut host,
+        mut port,
+        mut tls,
         peer,
     } = request;
 
-    let headers = parse_headers(&head);
+    let mut headers = parse_headers(&head);
     let started_at = chrono::Local::now()
         .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
         .to_string();
     let started = Instant::now();
-    let url = format_url(&host, port, tls, &path);
     let exchange_id = format!(
         "ex_{}",
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
@@ -259,27 +260,24 @@ where
             config.capture.put_body(&body)
         };
 
+    // Interception rules: the first match may delay, rewrite headers/target,
+    // or answer locally.
+    let rule = config
+        .rules
+        .as_ref()
+        .and_then(|store| store.match_request(&method, &host, &path));
+    let mut mock = None;
+    if let Some(rule) = &rule {
+        if !rule.delay().is_zero() {
+            tokio::time::sleep(rule.delay()).await;
+        }
+        mock = rule.apply_request(&mut host, &mut port, &mut tls, &mut path, &mut headers)?;
+    }
+
+    let url = format_url(&host, port, tls, &path);
     let is_upgrade = header(&headers, "upgrade").is_some()
         && header(&headers, "connection")
             .is_some_and(|value| value.to_ascii_lowercase().contains("upgrade"));
-
-    let upstream_request = build_upstream_request(
-        &method,
-        &path,
-        &headers,
-        &host,
-        port,
-        tls,
-        if had_body { Some(body.len()) } else { None },
-        is_upgrade,
-        !request_trailers.is_empty(),
-    );
-
-    let key = UpstreamKey {
-        tls,
-        host: host.clone(),
-        port,
-    };
 
     let meta = ExchangeMeta {
         id: exchange_id,
@@ -293,6 +291,28 @@ where
         request_body,
         request_body_len: body.len(),
         request_trailers,
+    };
+
+    if let Some(mock) = mock {
+        return respond_mock_h1(client, mock, client_keep_alive, &meta, config).await;
+    }
+
+    let upstream_request = build_upstream_request(
+        &meta.method,
+        &path,
+        &meta.headers,
+        &host,
+        port,
+        tls,
+        if had_body { Some(body.len()) } else { None },
+        is_upgrade,
+        !meta.request_trailers.is_empty(),
+    );
+
+    let key = UpstreamKey {
+        tls,
+        host: host.clone(),
+        port,
     };
 
     let origin_tls = config.origin_tls()?;
@@ -317,8 +337,15 @@ where
             .await
             {
                 Ok(Some(pending)) => {
-                    return proxy_h2_response(client, pending, client_keep_alive, &meta, config)
-                        .await;
+                    return proxy_h2_response(
+                        client,
+                        pending,
+                        client_keep_alive,
+                        &meta,
+                        rule.as_ref(),
+                        config,
+                    )
+                    .await;
                 }
                 // The pooled connection died while idle and nothing was sent.
                 Ok(None) => config.pool.evict_h2(&key),
@@ -379,6 +406,7 @@ where
                             pending,
                             client_keep_alive,
                             &meta,
+                            rule.as_ref(),
                             config,
                         )
                         .await;
@@ -427,7 +455,10 @@ where
         }
     };
 
-    let (status, response_headers) = parse_status_line(&response_head)?;
+    let (status, mut response_headers) = parse_status_line(&response_head)?;
+    if let Some(rule) = &rule {
+        rule.apply_response_headers(&mut response_headers);
+    }
     let upstream_close = header(&response_headers, "connection")
         .is_some_and(|value| value.to_ascii_lowercase().contains("close"));
 
@@ -463,7 +494,12 @@ where
     let framing = response_framing(&meta.method, status, &response_headers);
     let keep_alive = client_keep_alive && framing != Framing::UntilClose && !upstream_close;
 
-    let response_head = rewrite_connection_header(&response_head, keep_alive);
+    let response_head = if rule.is_some() {
+        // Rebuild so rule header edits reach the wire, not just the capture.
+        build_response_head(status, &response_headers, keep_alive)
+    } else {
+        rewrite_connection_header(&response_head, keep_alive)
+    };
     client.write_all(response_head.as_bytes()).await?;
     // `rewrite_connection_header` ends with a CRLF, so one more closes the head.
     client.write_all(b"\r\n").await?;
@@ -544,6 +580,33 @@ fn response_framing(method: &str, status: u16, headers: &[(String, String)]) -> 
     Framing::UntilClose
 }
 
+fn build_response_head(status: u16, headers: &[(String, String)], keep_alive: bool) -> String {
+    let reason = http::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|status| status.canonical_reason())
+        .unwrap_or("");
+    let mut out = format!("HTTP/1.1 {status} {reason}\r\n");
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "connection" | "keep-alive" | "proxy-connection" | "upgrade"
+        ) {
+            continue;
+        }
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(value);
+        out.push_str("\r\n");
+    }
+    out.push_str(if keep_alive {
+        "Connection: keep-alive\r\n"
+    } else {
+        "Connection: close\r\n"
+    });
+    out
+}
+
 fn rewrite_connection_header(head: &str, keep_alive: bool) -> String {
     let mut out = String::with_capacity(head.len() + 32);
     for (index, line) in head.lines().enumerate() {
@@ -565,11 +628,10 @@ fn rewrite_connection_header(head: &str, keep_alive: bool) -> String {
     out
 }
 
-/// Write an h2 response back to the HTTP/1.1 client. DATA frames are relayed
-/// as-is when a Content-Length is known, otherwise with chunked framing.
-async fn proxy_h2_response<S>(
+/// Answer a request locally from a rule mock.
+async fn respond_mock_h1<S>(
     client: &mut S,
-    pending: h2_upstream::PendingResponse,
+    mock: crate::rules::MockResponse,
     client_keep_alive: bool,
     meta: &ExchangeMeta,
     config: &ProxyConfig,
@@ -577,11 +639,98 @@ async fn proxy_h2_response<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    let status = mock.status;
+    let declared_length = mock.body.len();
+    let no_body = meta.method.eq_ignore_ascii_case("HEAD")
+        || status == 204
+        || status == 304
+        || (100..200).contains(&status);
+    let body = if no_body {
+        Vec::new()
+    } else {
+        mock.body.into_bytes()
+    };
+    let mut headers: Vec<(String, String)> = mock
+        .headers
+        .iter()
+        .map(|header| (header.name.clone(), header.value.clone()))
+        .collect();
+    if header(&headers, "content-length").is_none() && status != 204 && status != 304 {
+        headers.push(("content-length".to_string(), declared_length.to_string()));
+    }
+
+    let response_body =
+        if body.is_empty() || config.max_body_bytes == 0 || body.len() > config.max_body_bytes {
+            None
+        } else {
+            config.capture.put_body(&body)
+        };
+
+    let reason = http::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|status| status.canonical_reason())
+        .unwrap_or("");
+    let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
+    for (name, value) in &headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+        ) {
+            continue;
+        }
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str(if client_keep_alive {
+        "Connection: keep-alive\r\n\r\n"
+    } else {
+        "Connection: close\r\n\r\n"
+    });
+    client.write_all(head.as_bytes()).await?;
+    if !body.is_empty() {
+        client.write_all(&body).await?;
+    }
+    client.flush().await?;
+
+    record_exchange(
+        meta,
+        RecordedResponse {
+            status,
+            headers: &headers,
+            body_bytes: body.len(),
+            body: response_body,
+            trailers: &[],
+            protocol: "mock",
+        },
+        config,
+    );
+    Ok(client_keep_alive)
+}
+
+/// Write an h2 response back to the HTTP/1.1 client. DATA frames are relayed
+/// as-is when a Content-Length is known, otherwise with chunked framing.
+async fn proxy_h2_response<S>(
+    client: &mut S,
+    pending: h2_upstream::PendingResponse,
+    client_keep_alive: bool,
+    meta: &ExchangeMeta,
+    rule: Option<&crate::rules::Rule>,
+    config: &ProxyConfig,
+) -> Result<bool>
+where
+    S: AsyncWrite + Unpin,
+{
     let h2_upstream::PendingResponse {
         status,
-        headers: response_headers,
+        headers: mut response_headers,
         body,
     } = pending;
+    if let Some(rule) = rule {
+        rule.apply_response_headers(&mut response_headers);
+    }
 
     let framing = match response_framing(&meta.method, status, &response_headers) {
         Framing::Empty => Framing::Empty,

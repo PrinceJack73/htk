@@ -89,6 +89,21 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1ab — Interception rules v1: **PASS**
+
+- `rules.json` is the source of truth: flat rules matched on host (`exact`, `*.suffix`, `*`), method and path
+  substring. The first enabled match applies; the file is polled (~500 ms) so manual edits take effect.
+- Request actions: set/remove headers, absolute-URL redirect, delay, and a local mock (status/headers/body).
+  Mock responses are recorded as `protocol=mock`; response header set/remove actions apply to real and mock
+  responses. h1 response heads are rebuilt when a rule edits them so the wire matches the capture.
+- Rules run on both client paths (HTTP/1.1 and MITM h2) and before either upstream protocol is chosen.
+  `GetRules`/`SetRules` carry the JSON document; `htk rules show|set --file` cover the CLI.
+- Desktop: the rail's rules button opens an editor with match fields, request/response header blocks,
+  redirect, delay, mock status/body, enable toggle, add/delete and Save (live apply).
+- Verified: a `mock.test` rule returns 418 without touching an origin; a redirect rewrites the path and
+  adds/removes headers; response headers are edited/removed on the wire; an h2 client receives a mock; a
+  hand edit of `rules.json` changes the mock status after reload.
+
 ## S1aa — Request trailers and trailer-aware search: **PASS**
 
 - Request trailers are no longer discarded: h1 chunked bodies parse them, h2 request streams read

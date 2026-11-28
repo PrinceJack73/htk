@@ -206,6 +206,7 @@ async fn start_proxy() -> SocketAddr {
             max_body_bytes: 0,
             pool: std::sync::Arc::new(htk_core::UpstreamPool::default()),
             upstream_tls: None,
+            rules: None,
         })
         .await;
     });

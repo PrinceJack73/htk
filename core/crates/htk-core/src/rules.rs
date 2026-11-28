@@ -1,0 +1,514 @@
+//! Interception rules: match an exchange and rewrite it before/after the
+//! upstream round trip.
+//!
+//! Rules are intentionally data-driven and live in `~/.htk/rules.json`, so they
+//! can be edited by the daemon RPCs or by hand. The first enabled matching rule
+//! applies; its header edits are cumulative, a redirect retargets the upstream,
+//! and a mock short-circuits it entirely.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime},
+};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeaderRule {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MockResponse {
+    #[serde(default = "default_status")]
+    pub status: u16,
+    #[serde(default)]
+    pub headers: Vec<HeaderRule>,
+    #[serde(default)]
+    pub body: String,
+}
+
+fn default_status() -> u16 {
+    200
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Rule {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// Exact host, `*.suffix`, or `*`.
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub path_contains: Option<String>,
+    #[serde(default)]
+    pub delay_ms: u64,
+    #[serde(default)]
+    pub set_request_headers: Vec<HeaderRule>,
+    #[serde(default)]
+    pub remove_request_headers: Vec<String>,
+    /// Absolute `http(s)://` URL to retarget the request to.
+    #[serde(default)]
+    pub redirect: Option<String>,
+    #[serde(default)]
+    pub mock: Option<MockResponse>,
+    #[serde(default)]
+    pub set_response_headers: Vec<HeaderRule>,
+    #[serde(default)]
+    pub remove_response_headers: Vec<String>,
+}
+
+impl Rule {
+    pub fn matches(&self, method: &str, host: &str, path: &str) -> bool {
+        self.enabled
+            && self
+                .host
+                .as_deref()
+                .is_none_or(|pattern| host_matches(host, pattern))
+            && self
+                .method
+                .as_deref()
+                .is_none_or(|value| value.eq_ignore_ascii_case(method))
+            && self
+                .path_contains
+                .as_deref()
+                .is_none_or(|needle| path.contains(needle))
+    }
+
+    /// Apply request-side actions in place and return a mock if the request
+    /// should not reach the origin.
+    pub fn apply_request(
+        &self,
+        host: &mut String,
+        port: &mut u16,
+        tls: &mut bool,
+        path: &mut String,
+        headers: &mut Vec<(String, String)>,
+    ) -> Result<Option<MockResponse>> {
+        for header in &self.set_request_headers {
+            if valid_header(&header.name, &header.value) {
+                set_header(headers, &header.name, &header.value);
+            }
+        }
+        for name in &self.remove_request_headers {
+            headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+        }
+        if let Some(redirect) = &self.redirect {
+            let (new_tls, new_host, new_port, new_path) = parse_redirect(redirect)?;
+            *tls = new_tls;
+            *host = new_host;
+            *port = new_port;
+            *path = new_path;
+        }
+        let mut mock = self.mock.clone();
+        if let Some(mock) = &mut mock {
+            // Response header actions also shape a mock response.
+            let mut headers: Vec<(String, String)> = mock
+                .headers
+                .iter()
+                .map(|header| (header.name.clone(), header.value.clone()))
+                .collect();
+            self.apply_response_headers(&mut headers);
+            mock.headers = headers
+                .into_iter()
+                .map(|(name, value)| HeaderRule { name, value })
+                .collect();
+        }
+        Ok(mock)
+    }
+
+    pub fn apply_response_headers(&self, headers: &mut Vec<(String, String)>) {
+        for header in &self.set_response_headers {
+            if valid_header(&header.name, &header.value) {
+                set_header(headers, &header.name, &header.value);
+            }
+        }
+        for name in &self.remove_response_headers {
+            headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+        }
+    }
+
+    pub fn delay(&self) -> Duration {
+        Duration::from_millis(self.delay_ms)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RuleSet {
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+}
+
+/// Rules persisted on disk and reloaded when the file changes.
+pub struct RuleStore {
+    path: PathBuf,
+    state: Mutex<State>,
+}
+
+struct State {
+    rules: Vec<Rule>,
+    modified: Option<SystemTime>,
+    checked: Instant,
+}
+
+/// How often the rule file's metadata is polled for manual edits.
+const RELOAD_INTERVAL: Duration = Duration::from_millis(500);
+
+impl RuleStore {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create rules dir {}", parent.display()))?;
+        }
+        if !path.exists() {
+            fs::write(path, "{\n  \"rules\": []\n}\n")
+                .with_context(|| format!("create rules file {}", path.display()))?;
+        }
+        let state = load_state(path).unwrap_or_else(|error| {
+            tracing::warn!(%error, path = %path.display(), "rules file unreadable; starting empty");
+            State {
+                rules: Vec::new(),
+                modified: None,
+                checked: Instant::now(),
+            }
+        });
+        Ok(Self {
+            path: path.to_path_buf(),
+            state: Mutex::new(state),
+        })
+    }
+
+    /// Rules for this request, after reloading the file if it changed.
+    pub fn match_request(&self, method: &str, host: &str, path: &str) -> Option<Rule> {
+        let mut state = self.state.lock().expect("rules mutex");
+        refresh(&self.path, &mut state);
+        state
+            .rules
+            .iter()
+            .find(|rule| rule.matches(method, host, path))
+            .cloned()
+    }
+
+    pub fn snapshot(&self) -> Vec<Rule> {
+        let mut state = self.state.lock().expect("rules mutex");
+        refresh(&self.path, &mut state);
+        state.rules.clone()
+    }
+
+    pub fn document(&self) -> String {
+        let rules = self.snapshot();
+        serde_json::to_string_pretty(&RuleSet { rules }).unwrap_or_else(|_| "{\"rules\":[]}".into())
+    }
+
+    /// Validate and persist a new rule set, returning the canonical document.
+    pub fn replace_json(&self, json: &str) -> Result<String> {
+        let mut set: RuleSet = serde_json::from_str(json).context("parse rules JSON")?;
+        normalize_and_validate(&mut set.rules)?;
+        let document = serde_json::to_string_pretty(&set)?;
+        let temporary = self.path.with_extension("json.tmp");
+        fs::write(&temporary, format!("{document}\n"))
+            .with_context(|| format!("write rules {}", temporary.display()))?;
+        fs::rename(&temporary, &self.path)
+            .with_context(|| format!("replace rules {}", self.path.display()))?;
+
+        let mut state = self.state.lock().expect("rules mutex");
+        state.rules = set.rules;
+        state.modified = fs::metadata(&self.path)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        state.checked = Instant::now();
+        Ok(document)
+    }
+}
+
+fn load_state(path: &Path) -> Result<State> {
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let mut set: RuleSet = serde_json::from_str(&text).context("parse rules file")?;
+    normalize_and_validate(&mut set.rules)?;
+    Ok(State {
+        rules: set.rules,
+        modified: fs::metadata(path)
+            .ok()
+            .and_then(|meta| meta.modified().ok()),
+        checked: Instant::now(),
+    })
+}
+
+fn refresh(path: &Path, state: &mut State) {
+    if state.checked.elapsed() < RELOAD_INTERVAL {
+        return;
+    }
+    state.checked = Instant::now();
+    let Ok(metadata) = fs::metadata(path) else {
+        return;
+    };
+    let modified = metadata.modified().ok();
+    if modified == state.modified {
+        return;
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    match serde_json::from_str::<RuleSet>(&text) {
+        Ok(mut set) => match normalize_and_validate(&mut set.rules) {
+            Ok(()) => {
+                state.rules = set.rules;
+                state.modified = modified;
+            }
+            Err(error) => tracing::warn!(%error, "ignoring invalid rules file"),
+        },
+        Err(error) => tracing::warn!(%error, "ignoring unparsable rules file"),
+    }
+}
+
+fn normalize_and_validate(rules: &mut [Rule]) -> Result<()> {
+    let mut counter = 0usize;
+    for rule in rules.iter_mut() {
+        if rule.id.is_empty() {
+            counter += 1;
+            rule.id = format!("rule_{}_{}", chrono::Utc::now().timestamp_millis(), counter);
+        }
+        if rule.name.trim().is_empty() {
+            rule.name = "Untitled rule".to_string();
+        }
+        if let Some(mock) = &rule.mock {
+            if !(100..=599).contains(&mock.status) {
+                bail!("mock status {} is outside 100..=599", mock.status);
+            }
+            for header in &mock.headers {
+                if !valid_header(&header.name, &header.value) {
+                    bail!("invalid mock header {:?}", header.name);
+                }
+            }
+        }
+        if let Some(redirect) = &rule.redirect {
+            parse_redirect(redirect)?;
+        }
+        for header in rule
+            .set_request_headers
+            .iter()
+            .chain(rule.set_response_headers.iter())
+        {
+            if !valid_header(&header.name, &header.value) {
+                bail!("invalid header {:?}", header.name);
+            }
+        }
+        for name in rule
+            .remove_request_headers
+            .iter()
+            .chain(rule.remove_response_headers.iter())
+        {
+            if name.trim().is_empty() || name.contains(['\r', '\n', ':']) {
+                bail!("invalid header name {name:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn valid_header(name: &str, value: &str) -> bool {
+    !name.trim().is_empty() && !name.contains(['\r', '\n', ':']) && !value.contains(['\r', '\n'])
+}
+
+fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
+    headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+    headers.push((name.to_string(), value.to_string()));
+}
+
+fn host_matches(host: &str, pattern: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let pattern = pattern.to_ascii_lowercase();
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        return host == suffix || host.ends_with(&format!(".{suffix}"));
+    }
+    host == pattern
+}
+
+/// Split an absolute `http(s)://host[:port]/path` redirect URL.
+fn parse_redirect(url: &str) -> Result<(bool, String, u16, String)> {
+    let (tls, rest) = if let Some(rest) = url.strip_prefix("http://") {
+        (false, rest)
+    } else if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else {
+        bail!("redirect must be an absolute http(s) URL, got {url:?}");
+    };
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        bail!("redirect URL has no host: {url:?}");
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() => {
+            (host.trim_matches(['[', ']']).to_string(), port.parse()?)
+        }
+        _ => (
+            authority.trim_matches(['[', ']']).to_string(),
+            if tls { 443 } else { 80 },
+        ),
+    };
+    Ok((tls, host, port, path.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "htk-rules-{}-{name}-{}.json",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ))
+    }
+
+    fn header(name: &str, value: &str) -> HeaderRule {
+        HeaderRule {
+            name: name.to_string(),
+            value: value.to_string(),
+        }
+    }
+
+    #[test]
+    fn matches_host_wildcards_method_and_path() {
+        let rule = Rule {
+            host: Some("*.example.com".to_string()),
+            method: Some("get".to_string()),
+            path_contains: Some("/items".to_string()),
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(rule.matches("GET", "api.example.com", "/items?q=1"));
+        assert!(rule.matches("get", "example.com", "/items"));
+        assert!(!rule.matches("POST", "api.example.com", "/items"));
+        assert!(!rule.matches("GET", "api.example.com", "/other"));
+        assert!(!rule.matches("GET", "example.org", "/items"));
+        assert!(!Rule {
+            enabled: false,
+            ..rule
+        }
+        .matches("GET", "api.example.com", "/items"));
+    }
+
+    #[test]
+    fn applies_headers_redirect_and_mock() {
+        let rule = Rule {
+            set_request_headers: vec![header("X-Debug", "1"), header("accept", "*/*")],
+            remove_request_headers: vec!["cookie".to_string()],
+            redirect: Some("https://other.test:8443/new?x=1".to_string()),
+            mock: Some(MockResponse {
+                status: 418,
+                headers: vec![],
+                body: "teapot".to_string(),
+            }),
+            ..Default::default()
+        };
+        let mut headers = vec![
+            ("Accept".to_string(), "text/html".to_string()),
+            ("Cookie".to_string(), "a=b".to_string()),
+        ];
+        let (mut host, mut port, mut tls, mut path) =
+            ("api.example.com".to_string(), 443, true, "/old".to_string());
+        let mock = rule
+            .apply_request(&mut host, &mut port, &mut tls, &mut path, &mut headers)
+            .expect("apply");
+        assert_eq!(host, "other.test");
+        assert_eq!(port, 8443);
+        assert_eq!(path, "/new?x=1");
+        assert_eq!(mock.expect("mock").status, 418);
+        assert_eq!(
+            headers,
+            [
+                ("X-Debug".to_string(), "1".to_string()),
+                ("accept".to_string(), "*/*".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn response_actions_shape_a_mock() {
+        let rule = Rule {
+            mock: Some(MockResponse {
+                status: 200,
+                headers: vec![header("content-type", "text/plain")],
+                body: "ok".to_string(),
+            }),
+            set_response_headers: vec![header("x-rule", "1")],
+            remove_response_headers: vec!["content-type".to_string()],
+            ..Default::default()
+        };
+        let mut headers = Vec::new();
+        let mock = rule
+            .apply_request(
+                &mut "host".to_string(),
+                &mut 80,
+                &mut false,
+                &mut "/".to_string(),
+                &mut headers,
+            )
+            .expect("apply")
+            .expect("mock");
+        assert_eq!(
+            mock.headers,
+            [HeaderRule {
+                name: "x-rule".to_string(),
+                value: "1".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn store_round_trips_and_hot_reloads() {
+        let path = temp_path("store");
+        let store = RuleStore::open(&path).expect("open");
+        assert!(store.snapshot().is_empty());
+
+        let json =
+            r#"{"rules":[{"name":"block","host":"ads.test","mock":{"status":403,"body":"no"}}]}"#;
+        let document = store.replace_json(json).expect("save");
+        assert!(document.contains("\"id\""));
+        let loaded = store.snapshot();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "block");
+
+        // Manual edits are picked up after the reload interval.
+        std::thread::sleep(RELOAD_INTERVAL + Duration::from_millis(20));
+        fs::write(&path, r#"{"rules":[]}"#).expect("write");
+        assert!(store.snapshot().is_empty());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn rejects_invalid_mocks_and_redirects() {
+        let path = temp_path("invalid");
+        let store = RuleStore::open(&path).expect("open");
+        assert!(store
+            .replace_json(r#"{"rules":[{"mock":{"status":42}}]}"#)
+            .is_err());
+        assert!(store
+            .replace_json(r#"{"rules":[{"redirect":"ftp://x"}]}"#)
+            .is_err());
+        let _ = fs::remove_file(path);
+    }
+}

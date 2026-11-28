@@ -21,9 +21,10 @@ use htk_proto::v1::{
     capture_service_server::{CaptureService, CaptureServiceServer},
     BlobChunk, CaptureEvent, CaptureStats, DaemonStatus, Empty, ExchangeCompleted, ExchangeHeaders,
     ExchangeStarted, ExportFormat, ExportSessionRequest, ExportSessionResponse, Filter,
-    GetBlobRangeRequest, Header as ProtoHeader, ListSessionsRequest, ListSessionsResponse,
-    ReplayExchangeRequest, ReplayResult, SearchExchangesRequest, SearchExchangesResponse, Session,
-    SessionControlRequest, SessionExchangesRequest, SessionExchangesResponse, SessionState,
+    GetBlobRangeRequest, GetRulesRequest, Header as ProtoHeader, ListSessionsRequest,
+    ListSessionsResponse, ReplayExchangeRequest, ReplayResult, RulesDocument,
+    SearchExchangesRequest, SearchExchangesResponse, Session, SessionControlRequest,
+    SessionExchangesRequest, SessionExchangesResponse, SessionState, SetRulesRequest,
     StartSessionRequest, StopSessionRequest, StoredExchange, StreamEventsRequest, Timing,
     UpdateFilterRequest, WebSocketFrame, WebSocketFramesRequest, WebSocketFramesResponse,
 };
@@ -55,6 +56,8 @@ pub struct DaemonConfig {
     pub max_session_exchanges: usize,
     /// Extra PEM roots trusted for upstream TLS.
     pub upstream_cas: Vec<PathBuf>,
+    /// Interception rules file (JSON).
+    pub rules: PathBuf,
 }
 
 /// Replays are best-effort debugging calls; 30 s covers a slow origin without
@@ -94,6 +97,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
             &certificates,
         )?))
     };
+    let rules = Arc::new(htk_core::RuleStore::open(&config.rules)?);
     let proxy_config = ProxyConfig {
         listen: config.proxy,
         ca,
@@ -102,6 +106,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         max_body_bytes: 1024 * 1024,
         pool: std::sync::Arc::new(htk_core::UpstreamPool::default()),
         upstream_tls,
+        rules: Some(Arc::clone(&rules)),
     };
     tokio::spawn(async move {
         if let Err(error) = htk_core::run(proxy_config).await {
@@ -132,6 +137,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
     let daemon = Daemon {
         capture,
         store,
+        rules,
         retention: Retention {
             max_sessions: config.max_sessions,
             max_session_exchanges: config.max_session_exchanges,
@@ -203,6 +209,7 @@ struct Retention {
 struct Daemon {
     capture: CaptureBus,
     store: Arc<Store>,
+    rules: Arc<htk_core::RuleStore>,
     retention: Retention,
     token: Arc<String>,
     sequence: Arc<AtomicU64>,
@@ -606,6 +613,28 @@ impl CaptureService for Daemon {
         Ok(Response::new(SessionExchangesResponse {
             exchanges: exchanges.iter().map(to_stored_exchange).collect(),
         }))
+    }
+
+    async fn get_rules(
+        &self,
+        request: Request<GetRulesRequest>,
+    ) -> Result<Response<RulesDocument>, Status> {
+        authorize(&request, &self.token)?;
+        Ok(Response::new(RulesDocument {
+            json: self.rules.document(),
+        }))
+    }
+
+    async fn set_rules(
+        &self,
+        request: Request<SetRulesRequest>,
+    ) -> Result<Response<RulesDocument>, Status> {
+        authorize(&request, &self.token)?;
+        let document = self
+            .rules
+            .replace_json(&request.into_inner().json)
+            .map_err(|error| Status::invalid_argument(format!("invalid rules: {error:#}")))?;
+        Ok(Response::new(RulesDocument { json: document }))
     }
 
     async fn search_exchanges(
@@ -1093,6 +1122,35 @@ pub async fn export(
     }
     std::fs::write(out, &bytes).with_context(|| format!("write {}", out.display()))?;
     Ok(response)
+}
+
+/// `htk rules` — read or replace the interception rules.
+pub async fn rules(transport: Transport, token_file: &Path, set: Option<PathBuf>) -> Result<()> {
+    let token = load_or_create_token(token_file)?;
+    let mut client = connect(&transport).await?;
+
+    if let Some(path) = set {
+        let json = std::fs::read_to_string(&path)
+            .with_context(|| format!("read rules {}", path.display()))?;
+        let mut request = Request::new(SetRulesRequest { json });
+        request.metadata_mut().insert(
+            "authorization",
+            tonic::metadata::MetadataValue::try_from(format!("Bearer {token}"))
+                .context("token metadata")?,
+        );
+        let document = client.set_rules(request).await?.into_inner();
+        println!("{}", document.json);
+    } else {
+        let mut request = Request::new(GetRulesRequest {});
+        request.metadata_mut().insert(
+            "authorization",
+            tonic::metadata::MetadataValue::try_from(format!("Bearer {token}"))
+                .context("token metadata")?,
+        );
+        let document = client.get_rules(request).await?.into_inner();
+        println!("{}", document.json);
+    }
+    Ok(())
 }
 
 /// `htk search` — full-text search over stored captures.

@@ -91,6 +91,21 @@ class CaptureServiceClient extends $grpc.Client {
     return $createUnaryCall(_$searchExchanges, request, options: options);
   }
 
+  /// Interception rules (JSON document) shared by the desktop app and CLI.
+  $grpc.ResponseFuture<$0.RulesDocument> getRules(
+    $0.GetRulesRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$getRules, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.RulesDocument> setRules(
+    $0.SetRulesRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$setRules, request, options: options);
+  }
+
   $grpc.ResponseFuture<$0.WebSocketFramesResponse> getWebSocketFrames(
     $0.WebSocketFramesRequest request, {
     $grpc.CallOptions? options,
@@ -176,6 +191,16 @@ class CaptureServiceClient extends $grpc.Client {
           '/htk.v1.CaptureService/SearchExchanges',
           ($0.SearchExchangesRequest value) => value.writeToBuffer(),
           $0.SearchExchangesResponse.fromBuffer);
+  static final _$getRules =
+      $grpc.ClientMethod<$0.GetRulesRequest, $0.RulesDocument>(
+          '/htk.v1.CaptureService/GetRules',
+          ($0.GetRulesRequest value) => value.writeToBuffer(),
+          $0.RulesDocument.fromBuffer);
+  static final _$setRules =
+      $grpc.ClientMethod<$0.SetRulesRequest, $0.RulesDocument>(
+          '/htk.v1.CaptureService/SetRules',
+          ($0.SetRulesRequest value) => value.writeToBuffer(),
+          $0.RulesDocument.fromBuffer);
   static final _$getWebSocketFrames =
       $grpc.ClientMethod<$0.WebSocketFramesRequest, $0.WebSocketFramesResponse>(
           '/htk.v1.CaptureService/GetWebSocketFrames',
@@ -279,6 +304,20 @@ abstract class CaptureServiceBase extends $grpc.Service {
         ($core.List<$core.int> value) =>
             $0.SearchExchangesRequest.fromBuffer(value),
         ($0.SearchExchangesResponse value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.GetRulesRequest, $0.RulesDocument>(
+        'GetRules',
+        getRules_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) => $0.GetRulesRequest.fromBuffer(value),
+        ($0.RulesDocument value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.SetRulesRequest, $0.RulesDocument>(
+        'SetRules',
+        setRules_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) => $0.SetRulesRequest.fromBuffer(value),
+        ($0.RulesDocument value) => value.writeToBuffer()));
     $addMethod($grpc.ServiceMethod<$0.WebSocketFramesRequest,
             $0.WebSocketFramesResponse>(
         'GetWebSocketFrames',
@@ -397,6 +436,22 @@ abstract class CaptureServiceBase extends $grpc.Service {
 
   $async.Future<$0.SearchExchangesResponse> searchExchanges(
       $grpc.ServiceCall call, $0.SearchExchangesRequest request);
+
+  $async.Future<$0.RulesDocument> getRules_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.GetRulesRequest> $request) async {
+    return getRules($call, await $request);
+  }
+
+  $async.Future<$0.RulesDocument> getRules(
+      $grpc.ServiceCall call, $0.GetRulesRequest request);
+
+  $async.Future<$0.RulesDocument> setRules_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.SetRulesRequest> $request) async {
+    return setRules($call, await $request);
+  }
+
+  $async.Future<$0.RulesDocument> setRules(
+      $grpc.ServiceCall call, $0.SetRulesRequest request);
 
   $async.Future<$0.WebSocketFramesResponse> getWebSocketFrames_Pre(
       $grpc.ServiceCall $call,

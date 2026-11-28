@@ -163,6 +163,9 @@ service CaptureService {
   // Full-text search over captured exchanges (method, URL, host, status and
   // headers), newest first.
   rpc SearchExchanges(SearchExchangesRequest) returns (SearchExchangesResponse);
+  // Interception rules (JSON document) shared by the desktop app and CLI.
+  rpc GetRules(GetRulesRequest) returns (RulesDocument);
+  rpc SetRules(SetRulesRequest) returns (RulesDocument);
   rpc GetWebSocketFrames(WebSocketFramesRequest) returns (WebSocketFramesResponse);
   rpc StreamEvents(StreamEventsRequest) returns (stream CaptureEvent);
   rpc GetBlobRange(GetBlobRangeRequest) returns (BlobChunk);
@@ -210,6 +213,16 @@ message SearchExchangesRequest {
 
 message SearchExchangesResponse {
   repeated StoredExchange exchanges = 1;
+}
+
+message GetRulesRequest {}
+
+message SetRulesRequest {
+  string json = 1;
+}
+
+message RulesDocument {
+  string json = 1;
 }
 
 message WebSocketFramesRequest {

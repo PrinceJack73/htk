@@ -98,6 +98,9 @@ enum Command {
         /// Extra PEM root certificate(s) trusted for upstream TLS (repeatable).
         #[arg(long = "upstream-ca")]
         upstream_cas: Vec<PathBuf>,
+        /// Interception rules JSON (created empty if absent).
+        #[arg(long, default_value = "~/.htk/rules.json")]
+        rules: String,
     },
 
     /// Stream capture events from a running daemon.
@@ -249,6 +252,18 @@ enum Command {
         limit: u32,
     },
 
+    /// Read or replace the live interception rules.
+    Rules {
+        #[arg(long, default_value = "~/.htk/htk.sock")]
+        socket: String,
+        #[arg(long)]
+        grpc: Option<SocketAddr>,
+        #[arg(long, default_value = "~/.htk/daemon-token")]
+        token_file: String,
+        #[command(subcommand)]
+        action: RulesAction,
+    },
+
     /// Export a recorded session as a HAR file.
     Export {
         #[arg(long, default_value = "~/.htk/htk.sock")]
@@ -263,6 +278,17 @@ enum Command {
         /// Destination HAR path.
         #[arg(long)]
         out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum RulesAction {
+    /// Print the current rules document.
+    Show,
+    /// Replace the rules with a JSON file.
+    Set {
+        #[arg(long)]
+        file: PathBuf,
     },
 }
 
@@ -326,6 +352,7 @@ async fn main() -> Result<()> {
                 max_body_bytes: 1024 * 1024,
                 pool: std::sync::Arc::new(htk_core::UpstreamPool::default()),
                 upstream_tls: None,
+                rules: None,
             })
             .await
         }
@@ -367,6 +394,7 @@ async fn main() -> Result<()> {
             max_sessions,
             max_session_exchanges,
             upstream_cas,
+            rules,
         } => {
             let transport = transport(grpc, socket.clone());
             daemon::run(daemon::DaemonConfig {
@@ -382,6 +410,7 @@ async fn main() -> Result<()> {
                     .iter()
                     .map(|path| expand(path.display().to_string()))
                     .collect(),
+                rules: expand(rules),
             })
             .await
         }
@@ -404,6 +433,19 @@ async fn main() -> Result<()> {
                 text,
             };
             daemon::tail(transport, &expand(token_file), filter).await
+        }
+        Command::Rules {
+            socket,
+            grpc,
+            token_file,
+            action,
+        } => {
+            let transport = transport(grpc, socket);
+            let set = match action {
+                RulesAction::Show => None,
+                RulesAction::Set { file } => Some(expand(file.display().to_string())),
+            };
+            daemon::rules(transport, &expand(token_file), set).await
         }
         Command::Search {
             socket,

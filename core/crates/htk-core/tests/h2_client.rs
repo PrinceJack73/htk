@@ -9,7 +9,7 @@ use std::{
 
 use base64::Engine;
 use bytes::Bytes;
-use htk_core::{init_crypto, Ca, CaptureBus, ProxyConfig, Store, UpstreamPool};
+use htk_core::{init_crypto, Ca, CaptureBus, ProxyConfig, RuleStore, Store, UpstreamPool};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -43,7 +43,7 @@ async fn run(kind: OriginKind, expected_protocol: &str) {
 
     let proxy_ca = Arc::new(Ca::load_or_create(&dir.join("mitm-ca")).expect("MITM CA"));
     let origin_tls = trust(origin_ca.ca_pem(), &[b"h2", b"http/1.1"]);
-    let proxy_addr = start_proxy(&dir, Arc::clone(&proxy_ca), origin_tls).await;
+    let proxy_addr = start_proxy(&dir, Arc::clone(&proxy_ca), origin_tls, None).await;
 
     // CONNECT to the origin, then TLS with ALPN h2 to the proxy.
     let mut tcp = TcpStream::connect(proxy_addr).await.expect("connect proxy");
@@ -144,6 +144,54 @@ async fn run(kind: OriginKind, expected_protocol: &str) {
 }
 
 #[tokio::test]
+async fn h2_client_rules_can_mock_a_response() {
+    init_crypto();
+    let dir = temp_dir("h2-client-rules");
+    let proxy_ca = Arc::new(Ca::load_or_create(&dir.join("mitm-ca")).expect("MITM CA"));
+    let rules = Arc::new(RuleStore::open(&dir.join("rules.json")).expect("rules"));
+    rules
+        .replace_json(
+            r#"{"rules":[{"name":"mock","host":"mocked.test","mock":{"status":201,"headers":[{"name":"x-rule","value":"mock"}],"body":"mocked body"}}]}"#,
+        )
+        .expect("save rules");
+    let proxy_addr = start_proxy(
+        &dir,
+        Arc::clone(&proxy_ca),
+        trust(proxy_ca.ca_pem(), &[b"h2", b"http/1.1"]),
+        Some(rules),
+    )
+    .await;
+
+    // CONNECT target is only an authority for the tunnel; the mock answers
+    // before any origin connection is made.
+    let mut tcp = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    tcp.write_all(b"CONNECT mocked.test:443 HTTP/1.1\r\nHost: mocked.test:443\r\n\r\n")
+        .await
+        .expect("CONNECT");
+    tcp.flush().await.expect("flush");
+    assert!(read_head(&mut tcp).await.starts_with("HTTP/1.1 200"));
+
+    let client_tls = trust(proxy_ca.ca_pem(), &[b"h2"]);
+    let name = rustls::pki_types::ServerName::try_from("mocked.test").expect("name");
+    let tls = TlsConnector::from(client_tls)
+        .connect(name, tcp)
+        .await
+        .expect("TLS");
+    let (sender, connection) = h2::client::handshake(tls).await.expect("h2");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let (status, headers, body, _) =
+        request(&sender, "GET", "https://mocked.test/anything", &[], b"").await;
+    assert_eq!(status, 201);
+    assert_eq!(body, b"mocked body");
+    assert!(headers
+        .iter()
+        .any(|(name, value)| name == "x-rule" && value == "mock"));
+}
+
+#[tokio::test]
 async fn h2_client_extended_connect_carries_websocket_frames() {
     init_crypto();
     let dir = temp_dir("h2-client-ws");
@@ -191,7 +239,7 @@ async fn h2_client_extended_connect_carries_websocket_frames() {
 
     let proxy_ca = Arc::new(Ca::load_or_create(&dir.join("mitm-ca")).expect("MITM CA"));
     let origin_tls = trust(origin_ca.ca_pem(), &[b"h2", b"http/1.1"]);
-    let proxy_addr = start_proxy(&dir, Arc::clone(&proxy_ca), origin_tls).await;
+    let proxy_addr = start_proxy(&dir, Arc::clone(&proxy_ca), origin_tls, None).await;
 
     // CONNECT + TLS + h2 with RFC 8441 enabled.
     let mut tcp = TcpStream::connect(proxy_addr).await.expect("connect proxy");
@@ -519,6 +567,7 @@ async fn start_proxy(
     dir: &std::path::Path,
     ca: Arc<Ca>,
     upstream_tls: Arc<rustls::ClientConfig>,
+    rules: Option<Arc<RuleStore>>,
 ) -> SocketAddr {
     let probe = TcpListener::bind("127.0.0.1:0")
         .await
@@ -537,6 +586,7 @@ async fn start_proxy(
             max_body_bytes: 1024 * 1024,
             pool: Arc::new(UpstreamPool::default()),
             upstream_tls: Some(upstream_tls),
+            rules,
         })
         .await;
     });

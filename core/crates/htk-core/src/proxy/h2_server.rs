@@ -106,17 +106,17 @@ async fn handle_stream(
         return handle_websocket(request, respond, tunnel_host, peer, config).await;
     }
 
-    let path = request
+    let mut path = request
         .uri()
         .path_and_query()
         .map(|value| value.as_str().to_string())
         .filter(|path| path.starts_with('/'))
         .unwrap_or_else(|| "/".to_string());
-    let (host, port) = match request.uri().authority() {
+    let (mut host, mut port) = match request.uri().authority() {
         Some(authority) => split_host_port(authority.as_str(), 443),
         None => (tunnel_host.to_string(), 443),
     };
-    let headers: Vec<(String, String)> = request
+    let mut headers: Vec<(String, String)> = request
         .headers()
         .iter()
         .map(|(name, value)| {
@@ -164,7 +164,21 @@ async fn handle_stream(
         } else {
             config.capture.put_body(&body)
         };
-    let url = format_url(&host, port, true, &path);
+
+    let rule = config
+        .rules
+        .as_ref()
+        .and_then(|store| store.match_request(&method, &host, &path));
+    let mut mock = None;
+    let mut tls = true;
+    if let Some(rule) = &rule {
+        if !rule.delay().is_zero() {
+            tokio::time::sleep(rule.delay()).await;
+        }
+        mock = rule.apply_request(&mut host, &mut port, &mut tls, &mut path, &mut headers)?;
+    }
+
+    let url = format_url(&host, port, tls, &path);
     let exchange_id = format!(
         "ex_{}",
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
@@ -175,7 +189,7 @@ async fn handle_stream(
         started,
         method: method.clone(),
         url,
-        tls: true,
+        tls,
         peer,
         headers,
         request_body,
@@ -183,11 +197,17 @@ async fn handle_stream(
         request_trailers,
     };
 
+    if let Some(mock) = mock {
+        respond_mock_h2(&mut respond, mock, &meta, config).await?;
+        return Ok(());
+    }
+
     let fetched = match tokio::time::timeout(
         config.timeout,
         fetch(
             &host,
             port,
+            tls,
             &path,
             &method,
             &meta.headers,
@@ -209,6 +229,10 @@ async fn handle_stream(
         }
     };
 
+    let mut fetched = fetched;
+    if let Some(rule) = &rule {
+        rule.apply_response_headers(&mut fetched.headers);
+    }
     let empty = response_framing(&method, fetched.status, &fetched.headers) == Framing::Empty;
     let protocol = fetched.protocol;
     let status = fetched.status;
@@ -595,6 +619,58 @@ fn flush_frames(config: &ProxyConfig, exchange_id: &str, frames: &mut Vec<WsFram
     }
 }
 
+/// Answer an h2 stream locally from a rule mock.
+async fn respond_mock_h2(
+    respond: &mut SendResponse<Bytes>,
+    mock: crate::rules::MockResponse,
+    meta: &ExchangeMeta,
+    config: &ProxyConfig,
+) -> Result<()> {
+    let status = mock.status;
+    let declared_length = mock.body.len();
+    let no_body = meta.method.eq_ignore_ascii_case("HEAD")
+        || status == 204
+        || status == 304
+        || (100..200).contains(&status);
+    let body = if no_body {
+        Vec::new()
+    } else {
+        mock.body.into_bytes()
+    };
+    let mut headers: Vec<(String, String)> = mock
+        .headers
+        .iter()
+        .map(|header| (header.name.clone(), header.value.clone()))
+        .collect();
+    if header(&headers, "content-length").is_none() && status != 204 && status != 304 {
+        headers.push(("content-length".to_string(), declared_length.to_string()));
+    }
+    let response_body =
+        if body.is_empty() || config.max_body_bytes == 0 || body.len() > config.max_body_bytes {
+            None
+        } else {
+            config.capture.put_body(&body)
+        };
+
+    let mut send = respond.send_response(h2_response(status, &headers), body.is_empty())?;
+    if !body.is_empty() {
+        send.send_data(Bytes::from(body.clone()), true)?;
+    }
+    record_exchange(
+        meta,
+        RecordedResponse {
+            status,
+            headers: &headers,
+            body_bytes: body.len(),
+            body: response_body,
+            trailers: &[],
+            protocol: "mock",
+        },
+        config,
+    );
+    Ok(())
+}
+
 fn reject(respond: &mut SendResponse<Bytes>, status: u16) {
     let response = http::Response::builder()
         .status(status)
@@ -842,6 +918,7 @@ impl H1Body {
 async fn fetch(
     host: &str,
     port: u16,
+    tls: bool,
     path: &str,
     method: &str,
     headers: &[(String, String)],
@@ -850,36 +927,38 @@ async fn fetch(
     config: &ProxyConfig,
 ) -> Result<Fetched> {
     let key = UpstreamKey {
-        tls: true,
+        tls,
         host: host.to_string(),
         port,
     };
 
-    if let Some(sender) = config.pool.h2(&key) {
-        match h2_upstream::send_request(
-            &sender,
-            h2_upstream::H2Request {
-                method,
-                host,
-                port,
-                path,
-                headers,
-                body,
-                trailers,
-                timeout: config.timeout,
-            },
-        )
-        .await?
-        {
-            Some(pending) => {
-                return Ok(Fetched {
-                    status: pending.status,
-                    headers: pending.headers,
-                    body: Body::H2(pending.body),
-                    protocol: "h2",
-                })
+    if tls {
+        if let Some(sender) = config.pool.h2(&key) {
+            match h2_upstream::send_request(
+                &sender,
+                h2_upstream::H2Request {
+                    method,
+                    host,
+                    port,
+                    path,
+                    headers,
+                    body,
+                    trailers,
+                    timeout: config.timeout,
+                },
+            )
+            .await?
+            {
+                Some(pending) => {
+                    return Ok(Fetched {
+                        status: pending.status,
+                        headers: pending.headers,
+                        body: Body::H2(pending.body),
+                        protocol: "h2",
+                    })
+                }
+                None => config.pool.evict_h2(&key),
             }
-            None => config.pool.evict_h2(&key),
         }
     }
 
@@ -934,7 +1013,7 @@ async fn fetch(
                     headers,
                     host,
                     port,
-                    true,
+                    tls,
                     (!body.is_empty()).then_some(body.len()),
                     false,
                     !trailers.is_empty(),

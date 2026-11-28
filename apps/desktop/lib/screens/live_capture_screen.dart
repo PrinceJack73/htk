@@ -23,6 +23,7 @@ import '../src/platform/macos_system.dart';
 import '../src/proto/htk.pb.dart';
 import '../src/ui/capture_actions.dart';
 import 'capture_row.dart';
+import 'rules_overlay.dart';
 
 enum _InspectorTab { overview, headers, body, frames }
 
@@ -57,6 +58,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool _setupBusy = false;
   bool _orphanProxy = false;
   bool _sessionsOpen = false;
+  bool _rulesOpen = false;
   bool _replayBusy = false;
   String? _replayStatus;
   List<WebSocketFrame> _frames = const [];
@@ -649,7 +651,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      const _Rail(),
+                      _Rail(
+                        onOpenRules: () => setState(() => _rulesOpen = true),
+                      ),
                       const Hairline(axis: Axis.vertical),
                       Expanded(flex: 61, child: _buildList()),
                       const Hairline(axis: Axis.vertical),
@@ -673,6 +677,11 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                   },
                   onClose: () => setState(() => _sessionsOpen = false),
                 ),
+              ),
+            if (_rulesOpen && _source != null)
+              RulesOverlay(
+                client: _source!.client,
+                onClose: () => setState(() => _rulesOpen = false),
               ),
             if (_setupOpen)
               Positioned.fill(
@@ -1813,7 +1822,9 @@ class _SearchBanner extends StatelessWidget {
 }
 
 class _Rail extends StatelessWidget {
-  const _Rail();
+  const _Rail({this.onOpenRules});
+
+  final VoidCallback? onOpenRules;
 
   @override
   Widget build(BuildContext context) {
@@ -1822,14 +1833,14 @@ class _Rail extends StatelessWidget {
       width: HtkSize.rail,
       color: c.surface,
       padding: const EdgeInsets.symmetric(vertical: HtkSpace.x2),
-      child: const Column(
+      child: Column(
         children: [
-          RailButton(icon: HtkIcon.globe, selected: true),
-          RailButton(icon: HtkIcon.rules),
-          RailButton(icon: HtkIcon.certificate),
-          Spacer(),
-          RailButton(icon: HtkIcon.device),
-          RailButton(icon: HtkIcon.settings),
+          const RailButton(icon: HtkIcon.globe, selected: true),
+          RailButton(icon: HtkIcon.rules, onTap: onOpenRules),
+          const RailButton(icon: HtkIcon.certificate),
+          const Spacer(),
+          const RailButton(icon: HtkIcon.device),
+          const RailButton(icon: HtkIcon.settings),
         ],
       ),
     );

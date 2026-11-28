@@ -22,6 +22,7 @@ class HtkTextField extends StatefulWidget {
     this.onCancel,
     this.style,
     this.textAlign = TextAlign.start,
+    this.maxLines = 1,
     this.autofocus = false,
     this.readOnly = false,
     this.cursorColor,
@@ -54,6 +55,10 @@ class HtkTextField extends StatefulWidget {
 
   final TextStyle? style;
   final TextAlign textAlign;
+
+  /// More than one line turns this into a soft-wrapping multi-line editor.
+  final int maxLines;
+
   final bool autofocus;
   final bool readOnly;
   final Color? cursorColor;
@@ -146,9 +151,13 @@ class _HtkTextFieldState extends State<HtkTextField> {
                             c.signal.withValues(alpha: 0.25),
                         readOnly: widget.readOnly,
                         autofocus: widget.autofocus,
-                        maxLines: 1,
-                        textInputAction: TextInputAction.done,
-                        keyboardType: TextInputType.text,
+                        maxLines: widget.maxLines,
+                        textInputAction: widget.maxLines > 1
+                            ? TextInputAction.newline
+                            : TextInputAction.done,
+                        keyboardType: widget.maxLines > 1
+                            ? TextInputType.multiline
+                            : TextInputType.text,
                         autocorrect: false,
                         enableSuggestions: false,
                         scrollPadding: EdgeInsets.zero,

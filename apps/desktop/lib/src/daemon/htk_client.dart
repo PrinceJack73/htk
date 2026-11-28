@@ -43,6 +43,8 @@ abstract class CaptureClient {
     int limit,
   });
   Future<List<WebSocketFrame>> wsFrames(String exchangeId, {int limit});
+  Future<String> getRules();
+  Future<String> setRules(String json);
   Future<Session> startSession({String name});
   Future<Session> pauseSession();
   Future<Session> resumeSession();
@@ -172,6 +174,21 @@ class HtkClient implements CaptureClient {
       options: _options,
     );
     return response.exchanges;
+  }
+
+  @override
+  Future<String> getRules() async {
+    final document = await _stub.getRules(GetRulesRequest(), options: _options);
+    return document.json;
+  }
+
+  @override
+  Future<String> setRules(String json) async {
+    final document = await _stub.setRules(
+      SetRulesRequest(json: json),
+      options: _options,
+    );
+    return document.json;
   }
 
   @override
