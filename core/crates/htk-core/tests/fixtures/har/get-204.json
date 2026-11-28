@@ -1,0 +1,22 @@
+{
+  "name": "get-204",
+  "request": {
+    "method": "GET",
+    "path": "/nocontent",
+    "headers": [],
+    "body": null,
+    "chunked": false
+  },
+  "origin": {
+    "status": 204,
+    "reason": "No Content",
+    "headers": [],
+    "body": "",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 204,
+    "body": "",
+    "redacted_headers": []
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "name": "percent-path",
+  "request": {
+    "method": "GET",
+    "path": "/a%2Fb/c?x=%E2%9C%93",
+    "headers": [],
+    "body": null,
+    "chunked": false
+  },
+  "origin": {
+    "status": 200,
+    "reason": "OK",
+    "headers": [],
+    "body": "encoded",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 200,
+    "body": "encoded",
+    "redacted_headers": []
+  }
+}

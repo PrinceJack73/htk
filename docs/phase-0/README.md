@@ -51,6 +51,7 @@ Phase 0 is a gate, not a formality. Nothing in `core/` or `apps/` is production 
 - [x] ADR-0006 clean-room licensing
 - [x] `htk-proto` v1 draft written (freeze after S4 feedback)
 - [x] Spike hardening: chunked bodies, tolerant TLS shutdown, header redaction
+- [x] HAR conformance suite: 25 fixtures, 100% pass ([`conformance.md`](conformance.md))
 - [ ] Error model and versioning rules
 
 ### C. Engineering foundation (owner: platform engineer)

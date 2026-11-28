@@ -1,0 +1,33 @@
+{
+  "name": "patch-json",
+  "request": {
+    "method": "PATCH",
+    "path": "/patch",
+    "headers": [
+      [
+        "Content-Type",
+        "application/json"
+      ]
+    ],
+    "body": "{\"x\":2}",
+    "chunked": false
+  },
+  "origin": {
+    "status": 200,
+    "reason": "OK",
+    "headers": [
+      [
+        "Content-Type",
+        "application/json"
+      ]
+    ],
+    "body": "{\"x\":2}",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 200,
+    "body": "{\"x\":2}",
+    "request_body_bytes": 7,
+    "redacted_headers": []
+  }
+}

@@ -80,6 +80,12 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1e — HAR conformance suite: **PASS**
+
+25 fixtures covering status codes, methods, body framing (content-length/chunked/EOF), 64 KB bodies, duplicate
+headers, query/percent-encoded URLs, and capture redaction. All pass; the harness was verified to fail on a
+deliberately corrupted expectation. See [`conformance.md`](conformance.md).
+
 ## S1c — Benchmark baseline: **PASS** — see [`benchmark.md`](benchmark.md)
 
 | Profile | direct p50 | proxied p50 | Overhead |

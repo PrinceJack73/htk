@@ -1,0 +1,29 @@
+{
+  "name": "redact-authorization",
+  "request": {
+    "method": "GET",
+    "path": "/auth",
+    "headers": [
+      [
+        "Authorization",
+        "Bearer supersecret123"
+      ]
+    ],
+    "body": null,
+    "chunked": false
+  },
+  "origin": {
+    "status": 200,
+    "reason": "OK",
+    "headers": [],
+    "body": "ok",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 200,
+    "body": "ok",
+    "redacted_headers": [
+      "Authorization"
+    ]
+  }
+}

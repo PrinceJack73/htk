@@ -1,0 +1,27 @@
+{
+  "name": "get-304",
+  "request": {
+    "method": "GET",
+    "path": "/not-modified",
+    "headers": [],
+    "body": null,
+    "chunked": false
+  },
+  "origin": {
+    "status": 304,
+    "reason": "Not Modified",
+    "headers": [
+      [
+        "ETag",
+        "\"abc\""
+      ]
+    ],
+    "body": "",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 304,
+    "body": "",
+    "redacted_headers": []
+  }
+}

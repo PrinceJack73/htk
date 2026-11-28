@@ -1,0 +1,22 @@
+{
+  "name": "response-empty",
+  "request": {
+    "method": "GET",
+    "path": "/empty",
+    "headers": [],
+    "body": null,
+    "chunked": false
+  },
+  "origin": {
+    "status": 200,
+    "reason": "OK",
+    "headers": [],
+    "body": "",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 200,
+    "body": "",
+    "redacted_headers": []
+  }
+}

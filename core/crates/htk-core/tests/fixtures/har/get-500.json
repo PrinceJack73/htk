@@ -1,0 +1,22 @@
+{
+  "name": "get-500",
+  "request": {
+    "method": "GET",
+    "path": "/boom",
+    "headers": [],
+    "body": null,
+    "chunked": false
+  },
+  "origin": {
+    "status": 500,
+    "reason": "Internal Server Error",
+    "headers": [],
+    "body": "boom",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 500,
+    "body": "boom",
+    "redacted_headers": []
+  }
+}

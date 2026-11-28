@@ -40,6 +40,12 @@ Or run the whole check end to end (requires network):
 cd core && ./scripts/spike-s1.sh
 ```
 
+Tests (25-case HTTP conformance suite + unit tests):
+
+```sh
+cd core && cargo test
+```
+
 ## Documents
 
 - [`PLAN.md`](PLAN.md) — phased plan, gates, risks, staffing

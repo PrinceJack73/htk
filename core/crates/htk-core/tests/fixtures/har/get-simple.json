@@ -1,0 +1,36 @@
+{
+  "name": "get-simple",
+  "request": {
+    "method": "GET",
+    "path": "/simple",
+    "headers": [
+      [
+        "Accept",
+        "*/*"
+      ]
+    ],
+    "body": null,
+    "chunked": false
+  },
+  "origin": {
+    "status": 200,
+    "reason": "OK",
+    "headers": [
+      [
+        "X-Test",
+        "one"
+      ],
+      [
+        "Content-Type",
+        "text/plain"
+      ]
+    ],
+    "body": "hello world",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 200,
+    "body": "hello world",
+    "redacted_headers": []
+  }
+}

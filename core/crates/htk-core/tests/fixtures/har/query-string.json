@@ -1,0 +1,22 @@
+{
+  "name": "query-string",
+  "request": {
+    "method": "GET",
+    "path": "/search?q=hello%20world&x=1",
+    "headers": [],
+    "body": null,
+    "chunked": false
+  },
+  "origin": {
+    "status": 200,
+    "reason": "OK",
+    "headers": [],
+    "body": "results",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 200,
+    "body": "results",
+    "redacted_headers": []
+  }
+}

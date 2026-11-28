@@ -1,0 +1,27 @@
+{
+  "name": "get-404",
+  "request": {
+    "method": "GET",
+    "path": "/missing",
+    "headers": [],
+    "body": null,
+    "chunked": false
+  },
+  "origin": {
+    "status": 404,
+    "reason": "Not Found",
+    "headers": [
+      [
+        "Content-Type",
+        "text/plain"
+      ]
+    ],
+    "body": "missing",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 404,
+    "body": "missing",
+    "redacted_headers": []
+  }
+}

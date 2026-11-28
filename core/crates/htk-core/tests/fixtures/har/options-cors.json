@@ -1,0 +1,27 @@
+{
+  "name": "options-cors",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/cors",
+    "headers": [],
+    "body": null,
+    "chunked": false
+  },
+  "origin": {
+    "status": 204,
+    "reason": "No Content",
+    "headers": [
+      [
+        "Access-Control-Allow-Origin",
+        "*"
+      ]
+    ],
+    "body": "",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 204,
+    "body": "",
+    "redacted_headers": []
+  }
+}

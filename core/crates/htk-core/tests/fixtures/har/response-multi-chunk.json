@@ -1,0 +1,22 @@
+{
+  "name": "response-multi-chunk",
+  "request": {
+    "method": "GET",
+    "path": "/multi-chunk",
+    "headers": [],
+    "body": null,
+    "chunked": false
+  },
+  "origin": {
+    "status": 200,
+    "reason": "OK",
+    "headers": [],
+    "body": "chunk-00 chunk-01 chunk-02 chunk-03 chunk-04 chunk-05 chunk-06 chunk-07 chunk-08 chunk-09 chunk-10 chunk-11 chunk-12 chunk-13 chunk-14 chunk-15 chunk-16 chunk-17 chunk-18 chunk-19 chunk-20 chunk-21 chunk-22 chunk-23 chunk-24 chunk-25 chunk-26 chunk-27 chunk-28 chunk-29 ",
+    "framing": "chunked"
+  },
+  "expect": {
+    "status": 200,
+    "body": "chunk-00 chunk-01 chunk-02 chunk-03 chunk-04 chunk-05 chunk-06 chunk-07 chunk-08 chunk-09 chunk-10 chunk-11 chunk-12 chunk-13 chunk-14 chunk-15 chunk-16 chunk-17 chunk-18 chunk-19 chunk-20 chunk-21 chunk-22 chunk-23 chunk-24 chunk-25 chunk-26 chunk-27 chunk-28 chunk-29 ",
+    "redacted_headers": []
+  }
+}

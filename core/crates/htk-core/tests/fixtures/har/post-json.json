@@ -1,0 +1,33 @@
+{
+  "name": "post-json",
+  "request": {
+    "method": "POST",
+    "path": "/json",
+    "headers": [
+      [
+        "Content-Type",
+        "application/json"
+      ]
+    ],
+    "body": "{\"a\":1}",
+    "chunked": false
+  },
+  "origin": {
+    "status": 200,
+    "reason": "OK",
+    "headers": [
+      [
+        "Content-Type",
+        "application/json"
+      ]
+    ],
+    "body": "{\"ok\":true}",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 200,
+    "body": "{\"ok\":true}",
+    "request_body_bytes": 7,
+    "redacted_headers": []
+  }
+}

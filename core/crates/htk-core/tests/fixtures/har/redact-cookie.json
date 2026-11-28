@@ -1,0 +1,29 @@
+{
+  "name": "redact-cookie",
+  "request": {
+    "method": "GET",
+    "path": "/cookie",
+    "headers": [
+      [
+        "Cookie",
+        "session=abc123"
+      ]
+    ],
+    "body": null,
+    "chunked": false
+  },
+  "origin": {
+    "status": 200,
+    "reason": "OK",
+    "headers": [],
+    "body": "ok",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 200,
+    "body": "ok",
+    "redacted_headers": [
+      "Cookie"
+    ]
+  }
+}

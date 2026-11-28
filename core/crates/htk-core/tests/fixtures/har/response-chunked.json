@@ -1,0 +1,27 @@
+{
+  "name": "response-chunked",
+  "request": {
+    "method": "GET",
+    "path": "/chunked-response",
+    "headers": [],
+    "body": null,
+    "chunked": false
+  },
+  "origin": {
+    "status": 200,
+    "reason": "OK",
+    "headers": [
+      [
+        "Content-Type",
+        "text/plain"
+      ]
+    ],
+    "body": "chunk one two three",
+    "framing": "chunked"
+  },
+  "expect": {
+    "status": 200,
+    "body": "chunk one two three",
+    "redacted_headers": []
+  }
+}

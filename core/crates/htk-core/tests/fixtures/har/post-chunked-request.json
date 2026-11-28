@@ -1,0 +1,28 @@
+{
+  "name": "post-chunked-request",
+  "request": {
+    "method": "POST",
+    "path": "/chunked-request",
+    "headers": [
+      [
+        "Content-Type",
+        "text/plain"
+      ]
+    ],
+    "body": "chunked upload body",
+    "chunked": true
+  },
+  "origin": {
+    "status": 200,
+    "reason": "OK",
+    "headers": [],
+    "body": "received",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 200,
+    "body": "received",
+    "request_body_bytes": 19,
+    "redacted_headers": []
+  }
+}

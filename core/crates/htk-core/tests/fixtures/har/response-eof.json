@@ -1,0 +1,27 @@
+{
+  "name": "response-eof",
+  "request": {
+    "method": "GET",
+    "path": "/eof",
+    "headers": [],
+    "body": null,
+    "chunked": false
+  },
+  "origin": {
+    "status": 200,
+    "reason": "OK",
+    "headers": [
+      [
+        "Content-Type",
+        "text/plain"
+      ]
+    ],
+    "body": "until close",
+    "framing": "eof"
+  },
+  "expect": {
+    "status": 200,
+    "body": "until close",
+    "redacted_headers": []
+  }
+}

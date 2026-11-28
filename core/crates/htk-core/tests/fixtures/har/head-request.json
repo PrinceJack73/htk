@@ -1,0 +1,27 @@
+{
+  "name": "head-request",
+  "request": {
+    "method": "HEAD",
+    "path": "/head",
+    "headers": [],
+    "body": null,
+    "chunked": false
+  },
+  "origin": {
+    "status": 200,
+    "reason": "OK",
+    "headers": [
+      [
+        "X-Test",
+        "head"
+      ]
+    ],
+    "body": "",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 200,
+    "body": "",
+    "redacted_headers": []
+  }
+}

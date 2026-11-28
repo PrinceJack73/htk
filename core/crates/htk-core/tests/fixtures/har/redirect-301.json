@@ -1,0 +1,27 @@
+{
+  "name": "redirect-301",
+  "request": {
+    "method": "GET",
+    "path": "/old",
+    "headers": [],
+    "body": null,
+    "chunked": false
+  },
+  "origin": {
+    "status": 301,
+    "reason": "Moved Permanently",
+    "headers": [
+      [
+        "Location",
+        "/simple"
+      ]
+    ],
+    "body": "",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 301,
+    "body": "",
+    "redacted_headers": []
+  }
+}

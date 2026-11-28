@@ -1,0 +1,27 @@
+{
+  "name": "redirect-302",
+  "request": {
+    "method": "GET",
+    "path": "/temp",
+    "headers": [],
+    "body": null,
+    "chunked": false
+  },
+  "origin": {
+    "status": 302,
+    "reason": "Found",
+    "headers": [
+      [
+        "Location",
+        "/simple"
+      ]
+    ],
+    "body": "",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 302,
+    "body": "",
+    "redacted_headers": []
+  }
+}

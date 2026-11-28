@@ -1,0 +1,28 @@
+{
+  "name": "put-body",
+  "request": {
+    "method": "PUT",
+    "path": "/put",
+    "headers": [
+      [
+        "Content-Type",
+        "text/plain"
+      ]
+    ],
+    "body": "new value",
+    "chunked": false
+  },
+  "origin": {
+    "status": 200,
+    "reason": "OK",
+    "headers": [],
+    "body": "updated",
+    "framing": "content-length"
+  },
+  "expect": {
+    "status": 200,
+    "body": "updated",
+    "request_body_bytes": 9,
+    "redacted_headers": []
+  }
+}
