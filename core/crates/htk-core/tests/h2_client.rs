@@ -233,10 +233,15 @@ async fn h2_client_extended_connect_carries_websocket_frames() {
         let (socket, _) = listener.accept().await.expect("accept");
         let mut tls = acceptor.accept(socket).await.expect("origin TLS");
         let head = read_head(&mut tls).await;
-        assert!(head.starts_with("GET /ws HTTP/1.1"), "handshake:\n{head}");
+        assert!(
+            head.starts_with("GET /ws-redirected HTTP/1.1"),
+            "handshake:\n{head}"
+        );
         let lower = head.to_ascii_lowercase();
         assert!(lower.contains("upgrade: websocket"));
         assert!(lower.contains("sec-websocket-key:"));
+        assert!(lower.contains("x-rule: ws"), "rule header missing:\n{head}");
+        assert!(!lower.contains("x-drop"), "removed header present:\n{head}");
         tls.write_all(
             b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
               Connection: Upgrade\r\nSec-WebSocket-Accept: test-accept\r\n\r\n",
@@ -265,7 +270,30 @@ async fn h2_client_extended_connect_carries_websocket_frames() {
 
     let proxy_ca = Arc::new(Ca::load_or_create(&dir.join("mitm-ca")).expect("MITM CA"));
     let origin_tls = trust(origin_ca.ca_pem(), &[b"h2", b"http/1.1"]);
-    let proxy_addr = start_proxy(&dir, Arc::clone(&proxy_ca), origin_tls, None).await;
+    let rules = Arc::new(RuleStore::open(&dir.join("rules.json")).expect("rules"));
+    rules
+        .replace_json(
+            &serde_json::json!({
+                "rules": [{
+                    "name": "ws",
+                    "host": "localhost",
+                    "method": "GET",
+                    "set_request_headers": [{"name": "x-rule", "value": "ws"}],
+                    "remove_request_headers": ["x-drop"],
+                    "redirect": format!("https://localhost:{}/ws-redirected", origin_addr.port()),
+                    "set_response_headers": [{"name": "x-response-rule", "value": "1"}]
+                }]
+            })
+            .to_string(),
+        )
+        .expect("save rules");
+    let proxy_addr = start_proxy(
+        &dir,
+        Arc::clone(&proxy_ca),
+        origin_tls,
+        Some(Arc::clone(&rules)),
+    )
+    .await;
 
     // CONNECT + TLS + h2 with RFC 8441 enabled.
     let mut tcp = TcpStream::connect(proxy_addr).await.expect("connect proxy");
@@ -298,6 +326,7 @@ async fn h2_client_extended_connect_carries_websocket_frames() {
     let mut request = http::Request::builder()
         .method("CONNECT")
         .uri(uri)
+        .header("x-drop", "yes")
         .body(())
         .expect("request");
     request
@@ -340,6 +369,15 @@ async fn h2_client_extended_connect_carries_websocket_frames() {
     loop {
         let recent = store.recent(10).expect("recent");
         if let Some(exchange) = recent.iter().find(|exchange| exchange.status == 101) {
+            assert!(
+                exchange
+                    .response_headers
+                    .iter()
+                    .any(|(name, value)| name.eq_ignore_ascii_case("x-response-rule")
+                        && value == "1"),
+                "response header rule missing: {:?}",
+                exchange.response_headers
+            );
             let frames = store.ws_frames(&exchange.id, 10).expect("frames");
             if frames.len() >= 2 {
                 assert_eq!(frames[0].preview, b"hello ws");

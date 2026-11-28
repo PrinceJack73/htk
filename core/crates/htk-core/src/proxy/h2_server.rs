@@ -401,6 +401,11 @@ async fn handle_stream(
 /// RFC 8441: a CONNECT stream with `:protocol=websocket`. The upstream is
 /// always HTTP/1.1 (the existing WebSocket implementation), and DATA frames
 /// carry the raw WebSocket bytes in both directions.
+///
+/// Rules apply to the h1 handshake: delay, request header set/remove and the
+/// last redirect retarget the upstream `wss` connection, and response header
+/// actions edit the origin's 101 before capture. Mocks are ignored for
+/// WebSockets in v1 (there is no framed response body to replace).
 async fn handle_websocket(
     request: http::Request<RecvStream>,
     mut respond: SendResponse<Bytes>,
@@ -412,17 +417,17 @@ async fn handle_websocket(
         .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
         .to_string();
     let started = Instant::now();
-    let path = request
+    let mut path = request
         .uri()
         .path_and_query()
         .map(|value| value.as_str().to_string())
         .filter(|path| path.starts_with('/'))
         .unwrap_or_else(|| "/".to_string());
-    let (host, port) = match request.uri().authority() {
+    let (mut host, mut port) = match request.uri().authority() {
         Some(authority) => split_host_port(authority.as_str(), 443),
         None => (tunnel_host.to_string(), 443),
     };
-    let headers: Vec<(String, String)> = request
+    let mut headers: Vec<(String, String)> = request
         .headers()
         .iter()
         .map(|(name, value)| {
@@ -432,14 +437,37 @@ async fn handle_websocket(
             )
         })
         .collect();
-    let url = format_url(&host, port, true, &path);
+    let mut tls = true;
+
+    // The extended CONNECT method is CONNECT, but rules match it as a GET
+    // upgrade; apply every match because a mock never short-circuits here.
+    let matched = config
+        .rules
+        .as_ref()
+        .map(|store| store.matching_rules("GET", &host, &path))
+        .unwrap_or_default();
+    let mut delay = Duration::ZERO;
+    for rule in &matched {
+        delay = (delay + rule.delay()).min(crate::rules::MAX_RULE_DELAY);
+        if let Err(error) =
+            rule.apply_request_actions(&mut host, &mut port, &mut tls, &mut path, &mut headers)
+        {
+            reject(&mut respond, 502);
+            return Err(error);
+        }
+    }
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+
+    let url = format_url(&host, port, tls, &path);
     let exchange_id = format!(
         "ex_{}",
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
     );
 
     let origin_tls = config.origin_tls()?;
-    let upstream = match connect_negotiated(&host, port, true, false, &origin_tls).await {
+    let upstream = match connect_negotiated(&host, port, tls, false, &origin_tls).await {
         Ok(Negotiated::H1(upstream)) => upstream,
         Ok(Negotiated::H2(_)) => {
             reject(&mut respond, 502);
@@ -451,7 +479,7 @@ async fn handle_websocket(
         }
     };
     let mut upstream = upstream;
-    let handshake = websocket_handshake(&path, &host, port, &headers);
+    let handshake = websocket_handshake(&path, &host, port, tls, &headers);
     if let Err(error) = write_request(
         &mut upstream,
         handshake.as_bytes(),
@@ -475,7 +503,10 @@ async fn handle_websocket(
             return Err(anyhow!("websocket origin timed out"));
         }
     };
-    let (status, response_headers) = parse_status_line(&head)?;
+    let (status, mut response_headers) = parse_status_line(&head)?;
+    for rule in &matched {
+        rule.apply_response_headers(&mut response_headers);
+    }
 
     let meta = ExchangeMeta {
         id: exchange_id,
@@ -483,7 +514,7 @@ async fn handle_websocket(
         started,
         method: "GET".to_string(),
         url,
-        tls: true,
+        tls,
         peer,
         headers,
         request_body: None,
@@ -558,8 +589,15 @@ async fn handle_websocket(
     Ok(())
 }
 
-fn websocket_handshake(path: &str, host: &str, port: u16, headers: &[(String, String)]) -> String {
-    let authority = if port == 443 {
+fn websocket_handshake(
+    path: &str,
+    host: &str,
+    port: u16,
+    tls: bool,
+    headers: &[(String, String)],
+) -> String {
+    let default_port = if tls { 443 } else { 80 };
+    let authority = if port == default_port {
         host.to_string()
     } else {
         format!("{host}:{port}")
