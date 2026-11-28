@@ -1,0 +1,479 @@
+//! HTTP/2 from the client side of the MITM tunnel: a browser-style CONNECT +
+//! TLS + h2 client talks to the proxy, which fetches from an h2 or h1 origin.
+
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use base64::Engine;
+use bytes::Bytes;
+use htk_core::{init_crypto, Ca, CaptureBus, ProxyConfig, Store, UpstreamPool};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use tokio_rustls::TlsConnector;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OriginKind {
+    H1,
+    H2,
+}
+
+#[tokio::test]
+async fn h2_client_to_h2_origin() {
+    run(OriginKind::H2, "h2").await;
+}
+
+#[tokio::test]
+async fn h2_client_to_h1_origin() {
+    run(OriginKind::H1, "http/1.1").await;
+}
+
+async fn run(kind: OriginKind, expected_protocol: &str) {
+    init_crypto();
+    let dir = temp_dir(match kind {
+        OriginKind::H1 => "h2-client-h1",
+        OriginKind::H2 => "h2-client-h2",
+    });
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let origin_addr = start_origin(kind, Arc::clone(&origin_ca)).await;
+
+    let proxy_ca = Arc::new(Ca::load_or_create(&dir.join("mitm-ca")).expect("MITM CA"));
+    let origin_tls = trust(origin_ca.ca_pem(), &[b"h2", b"http/1.1"]);
+    let proxy_addr = start_proxy(&dir, Arc::clone(&proxy_ca), origin_tls).await;
+
+    // CONNECT to the origin, then TLS with ALPN h2 to the proxy.
+    let mut tcp = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    let connect = format!(
+        "CONNECT localhost:{} HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+        origin_addr.port(),
+        origin_addr.port()
+    );
+    tcp.write_all(connect.as_bytes())
+        .await
+        .expect("CONNECT write");
+    tcp.flush().await.expect("CONNECT flush");
+    let head = read_head(&mut tcp).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "CONNECT reply:\n{head}");
+
+    let client_tls = trust(proxy_ca.ca_pem(), &[b"h2"]);
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+    let tls = TlsConnector::from(client_tls)
+        .connect(name, tcp)
+        .await
+        .expect("TLS to proxy");
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+
+    let (sender, connection) = h2::client::handshake(tls).await.expect("h2 handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let base = format!("https://localhost:{}", origin_addr.port());
+    let (status, _, body) = request(&sender, "GET", &format!("{base}/hello"), &[], b"").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"hello from origin");
+
+    let (status, _, body) = request(
+        &sender,
+        "POST",
+        &format!("{base}/post"),
+        &[("x-trace", "abc123")],
+        b"uploaded text",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"uploaded text");
+
+    let (status, headers, body) = request(&sender, "GET", &format!("{base}/big"), &[], b"").await;
+    assert_eq!(status, 200);
+    assert_eq!(body.len(), 256 * 1024);
+    assert!(headers
+        .iter()
+        .any(|(name, value)| name == "x-origin" && value == expected_protocol));
+
+    // The whole exchange is captured, including the upstream protocol.
+    let store = Store::open(&dir.join("store")).expect("store");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let recent = store.recent(10).expect("recent");
+        if recent.len() >= 3 {
+            assert!(recent
+                .iter()
+                .all(|exchange| exchange.protocol == expected_protocol));
+            assert!(recent.iter().any(|exchange| exchange.method == "POST"
+                && exchange.request_body_bytes == b"uploaded text".len()));
+            return;
+        }
+        assert!(Instant::now() < deadline, "exchanges not captured yet");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn h2_client_extended_connect_carries_websocket_frames() {
+    init_crypto();
+    let dir = temp_dir("h2-client-ws");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+
+    // Minimal h1 WebSocket origin: upgrade, greet, then echo one frame.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = listener.local_addr().expect("origin addr");
+    let acceptor = origin_ca
+        .acceptor_with_alpn(&[b"http/1.1"])
+        .expect("h1 acceptor");
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.expect("accept");
+        let mut tls = acceptor.accept(socket).await.expect("origin TLS");
+        let head = read_head(&mut tls).await;
+        assert!(head.starts_with("GET /ws HTTP/1.1"), "handshake:\n{head}");
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("upgrade: websocket"));
+        assert!(lower.contains("sec-websocket-key:"));
+        tls.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+              Connection: Upgrade\r\nSec-WebSocket-Accept: test-accept\r\n\r\n",
+        )
+        .await
+        .expect("101");
+        tls.write_all(&[0x81, 8]).await.expect("head");
+        tls.write_all(b"hello ws").await.expect("greeting");
+        tls.flush().await.expect("flush");
+
+        let mut header = [0u8; 2];
+        tls.read_exact(&mut header).await.expect("client frame");
+        let length = (header[1] & 0x7f) as usize;
+        let mut mask = [0u8; 4];
+        tls.read_exact(&mut mask).await.expect("mask");
+        let mut payload = vec![0u8; length];
+        tls.read_exact(&mut payload).await.expect("payload");
+        for (index, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[index % 4];
+        }
+        let mut echo = vec![0x81, payload.len() as u8];
+        echo.extend_from_slice(&payload);
+        tls.write_all(&echo).await.expect("echo");
+        tls.flush().await.expect("flush");
+    });
+
+    let proxy_ca = Arc::new(Ca::load_or_create(&dir.join("mitm-ca")).expect("MITM CA"));
+    let origin_tls = trust(origin_ca.ca_pem(), &[b"h2", b"http/1.1"]);
+    let proxy_addr = start_proxy(&dir, Arc::clone(&proxy_ca), origin_tls).await;
+
+    // CONNECT + TLS + h2 with RFC 8441 enabled.
+    let mut tcp = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    tcp.write_all(
+        format!(
+            "CONNECT localhost:{} HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        )
+        .as_bytes(),
+    )
+    .await
+    .expect("CONNECT");
+    tcp.flush().await.expect("flush");
+    assert!(read_head(&mut tcp).await.starts_with("HTTP/1.1 200"));
+
+    let client_tls = trust(proxy_ca.ca_pem(), &[b"h2"]);
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+    let tls = TlsConnector::from(client_tls)
+        .connect(name, tcp)
+        .await
+        .expect("TLS to proxy");
+
+    let (sender, connection) = h2::client::handshake(tls).await.expect("h2 handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let uri = format!("https://localhost:{}/ws", origin_addr.port());
+    let mut request = http::Request::builder()
+        .method("CONNECT")
+        .uri(uri)
+        .body(())
+        .expect("request");
+    request
+        .extensions_mut()
+        .insert(h2::ext::Protocol::from_static("websocket"));
+    let mut ready = sender.clone().ready().await.expect("h2 ready");
+    let (response, mut stream) = ready.send_request(request, false).expect("CONNECT sent");
+    let response = response.await.expect("upgrade response");
+    assert_eq!(response.status().as_u16(), 200);
+    let mut recv = response.into_body();
+
+    // Origin greeting arrives as a DATA frame carrying a WebSocket frame.
+    let greeting = recv
+        .data()
+        .await
+        .expect("greeting data")
+        .expect("greeting chunk");
+    assert_eq!(&greeting[..2], &[0x81, 8]);
+    assert_eq!(&greeting[2..], b"hello ws");
+    let _ = recv.flow_control().release_capacity(greeting.len());
+
+    // Client -> origin masked frame, echoed back unmasked.
+    let mask = [1u8, 2, 3, 4];
+    let mut frame = vec![0x81, 0x80 | 4, 1, 2, 3, 4];
+    for (index, byte) in b"ping".iter().enumerate() {
+        frame.push(byte ^ mask[index % 4]);
+    }
+    stream
+        .send_data(Bytes::from(frame), false)
+        .expect("client frame");
+
+    let echo = recv.data().await.expect("echo data").expect("echo chunk");
+    assert_eq!(&echo[..2], &[0x81, 4]);
+    assert_eq!(&echo[2..], b"ping");
+    let _ = recv.flow_control().release_capacity(echo.len());
+
+    // The upgrade is captured as a WebSocket exchange with frames.
+    let store = Store::open(&dir.join("store")).expect("store");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let recent = store.recent(10).expect("recent");
+        if let Some(exchange) = recent.iter().find(|exchange| exchange.status == 101) {
+            let frames = store.ws_frames(&exchange.id, 10).expect("frames");
+            if frames.len() >= 2 {
+                assert_eq!(frames[0].preview, b"hello ws");
+                assert_eq!(frames[1].preview, b"ping");
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "websocket exchange not captured");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// One h2 request; returns status, headers and the full body.
+async fn request(
+    sender: &h2::client::SendRequest<Bytes>,
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let mut builder = http::Request::builder().method(method).uri(url);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let request = builder.body(()).expect("request");
+    let mut ready = sender.clone().ready().await.expect("h2 ready");
+    let (response, mut stream) = ready.send_request(request, body.is_empty()).expect("send");
+    if !body.is_empty() {
+        stream
+            .send_data(Bytes::copy_from_slice(body), true)
+            .expect("send body");
+    }
+
+    let response = response.await.expect("response");
+    let status = response.status().as_u16();
+    let headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    let mut recv = response.into_body();
+    let mut body = Vec::new();
+    while let Some(chunk) = recv.data().await {
+        let chunk = chunk.expect("body chunk");
+        body.extend_from_slice(&chunk);
+        let _ = recv.flow_control().release_capacity(chunk.len());
+    }
+    (status, headers, body)
+}
+
+async fn start_origin(kind: OriginKind, ca: Arc<Ca>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let addr = listener.local_addr().expect("origin addr");
+    match kind {
+        OriginKind::H1 => {
+            let acceptor = ca.acceptor_with_alpn(&[b"http/1.1"]).expect("h1 acceptor");
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut tls) = acceptor.accept(socket).await else {
+                            return;
+                        };
+                        loop {
+                            let head = read_head(&mut tls).await;
+                            if head.is_empty() {
+                                return;
+                            }
+                            let mut lines = head.lines();
+                            let line = lines.next().unwrap_or_default();
+                            let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                            let length = lines
+                                .filter_map(|line| line.split_once(':'))
+                                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, value)| value.trim().parse().ok())
+                                .unwrap_or(0);
+                            let mut body = vec![0u8; length];
+                            if length > 0 {
+                                tls.read_exact(&mut body).await.expect("origin body");
+                            }
+                            let (status, response_body) = match path.as_str() {
+                                "/big" => (200, vec![b'x'; 256 * 1024]),
+                                "/post" => (200, body),
+                                _ => (200, b"hello from origin".to_vec()),
+                            };
+                            let head = format!(
+                                "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\n\
+                                 X-Origin: http/1.1\r\nConnection: keep-alive\r\n\r\n",
+                                response_body.len()
+                            );
+                            if tls.write_all(head.as_bytes()).await.is_err()
+                                || tls.write_all(&response_body).await.is_err()
+                                || tls.flush().await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        OriginKind::H2 => {
+            let acceptor = ca.acceptor_with_alpn(&[b"h2"]).expect("h2 acceptor");
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(socket).await else {
+                            return;
+                        };
+                        let Ok(mut connection) = h2::server::handshake(tls).await else {
+                            return;
+                        };
+                        while let Some(Ok((request, mut respond))) = connection.accept().await {
+                            tokio::spawn(async move {
+                                let path = request
+                                    .uri()
+                                    .path_and_query()
+                                    .map(|value| value.as_str().to_string())
+                                    .unwrap_or_default();
+                                let mut body = Vec::new();
+                                let mut recv = request.into_body();
+                                while let Some(chunk) = recv.data().await {
+                                    let chunk = chunk.expect("origin body");
+                                    body.extend_from_slice(&chunk);
+                                    let _ = recv.flow_control().release_capacity(chunk.len());
+                                }
+                                let (status, response_body) = match path.as_str() {
+                                    "/big" => (200u16, vec![b'x'; 256 * 1024]),
+                                    "/post" => (200, body),
+                                    _ => (200, b"hello from origin".to_vec()),
+                                };
+                                let response = http::Response::builder()
+                                    .status(status)
+                                    .header("content-length", response_body.len())
+                                    .header("x-origin", "h2")
+                                    .body(())
+                                    .expect("response");
+                                let mut send = respond
+                                    .send_response(response, false)
+                                    .expect("response head");
+                                let _ = send.send_data(Bytes::from(response_body), true);
+                            });
+                        }
+                    });
+                }
+            });
+        }
+    }
+    addr
+}
+
+async fn start_proxy(
+    dir: &std::path::Path,
+    ca: Arc<Ca>,
+    upstream_tls: Arc<rustls::ClientConfig>,
+) -> SocketAddr {
+    let probe = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("reserve port");
+    let addr = probe.local_addr().expect("proxy addr");
+    drop(probe);
+
+    let capture = CaptureBus::open_with_store(&dir.join("capture.jsonl"), &dir.join("store"))
+        .expect("capture");
+    tokio::spawn(async move {
+        let _ = htk_core::run(ProxyConfig {
+            listen: addr,
+            ca,
+            capture,
+            timeout: Duration::from_secs(10),
+            max_body_bytes: 1024 * 1024,
+            pool: Arc::new(UpstreamPool::default()),
+            upstream_tls: Some(upstream_tls),
+        })
+        .await;
+    });
+
+    for _ in 0..200 {
+        if TcpStream::connect(addr).await.is_ok() {
+            return addr;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("proxy did not start");
+}
+
+fn trust(pem: &str, alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(pem_to_der(pem)).expect("trust CA");
+    let mut config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|value| value.to_vec()).collect();
+    Arc::new(config)
+}
+
+/// Read one byte at a time so tunnel payload is not consumed as headers.
+async fn read_head<S>(stream: &mut S) -> String
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => head.push(byte[0]),
+        }
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "htk-{name}-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn pem_to_der(pem: &str) -> rustls::pki_types::CertificateDer<'static> {
+    let body: String = pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .expect("decode CA PEM");
+    rustls::pki_types::CertificateDer::from(der)
+}

@@ -134,17 +134,22 @@ impl UpstreamPool {
 /// Reads from an upstream that may already have buffered bytes (the leftover
 /// returned by `read_head`). Keeps framing explicit so a connection can be
 /// reused after the body ends.
-pub struct FramedReader<'a, U> {
-    inner: &'a mut U,
+pub struct FramedReader<U> {
+    inner: U,
     buffered: VecDeque<u8>,
 }
 
-impl<'a, U: AsyncRead + Unpin> FramedReader<'a, U> {
-    pub fn new(inner: &'a mut U, leftover: Vec<u8>) -> Self {
+impl<U: AsyncRead + Unpin> FramedReader<U> {
+    pub fn new(inner: U, leftover: Vec<u8>) -> Self {
         Self {
             inner,
             buffered: VecDeque::from(leftover),
         }
+    }
+
+    /// The wrapped stream, for returning a reusable connection to the pool.
+    pub fn into_inner(self) -> U {
+        self.inner
     }
 
     async fn read_byte(&mut self) -> io::Result<u8> {
@@ -218,9 +223,5 @@ impl<'a, U: AsyncRead + Unpin> FramedReader<'a, U> {
             out.extend_from_slice(&chunk[..read]);
         }
         Ok(out)
-    }
-
-    pub fn into_inner(self) -> &'a mut U {
-        self.inner
     }
 }

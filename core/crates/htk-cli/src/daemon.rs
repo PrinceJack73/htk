@@ -53,6 +53,8 @@ pub struct DaemonConfig {
     pub max_sessions: usize,
     /// Exchanges to keep per session; `0` keeps every exchange.
     pub max_session_exchanges: usize,
+    /// Extra PEM roots trusted for upstream TLS.
+    pub upstream_cas: Vec<PathBuf>,
 }
 
 /// Replays are best-effort debugging calls; 30 s covers a slow origin without
@@ -81,6 +83,17 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
     }
 
     let ca = Arc::new(htk_core::Ca::load_or_create(&config.ca_dir)?);
+    let upstream_tls = if config.upstream_cas.is_empty() {
+        None
+    } else {
+        let mut certificates = Vec::new();
+        for path in &config.upstream_cas {
+            certificates.extend(htk_core::ca::load_certificates(path)?);
+        }
+        Some(Arc::new(htk_core::ca::client_config_with_extra_roots(
+            &certificates,
+        )?))
+    };
     let proxy_config = ProxyConfig {
         listen: config.proxy,
         ca,
@@ -88,7 +101,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         timeout: Duration::from_secs(120),
         max_body_bytes: 1024 * 1024,
         pool: std::sync::Arc::new(htk_core::UpstreamPool::default()),
-        upstream_tls: None,
+        upstream_tls,
     };
     tokio::spawn(async move {
         if let Err(error) = htk_core::run(proxy_config).await {

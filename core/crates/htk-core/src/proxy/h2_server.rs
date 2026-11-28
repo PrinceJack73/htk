@@ -1,0 +1,870 @@
+//! HTTP/2 on the client-facing side of the MITM tunnel.
+//!
+//! Browsers negotiate `h2` with the proxy for HTTPS. Each h2 stream becomes one
+//! captured exchange: the request is translated to the upstream protocol (h1
+//! or h2, whichever the origin prefers) and the response is relayed back as
+//! HEADERS + DATA frames. WebSocket-over-h2 is not offered, so clients fall
+//! back to HTTP/1.1 for upgrades.
+
+use std::{
+    net::SocketAddr,
+    sync::{atomic::AtomicU64, Arc as StdArc},
+    time::{Duration, Instant},
+};
+
+use anyhow::{anyhow, Context, Result};
+use base64::Engine as _;
+use bytes::Bytes;
+use h2::{server::SendResponse, RecvStream, SendStream};
+use http::{HeaderName, HeaderValue};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    time::timeout,
+};
+use tracing::{debug, warn};
+
+use super::*;
+use crate::{h2_upstream, upstream::UpstreamKey, ws::FrameParser};
+
+/// Hop-by-hop headers that cannot appear in an HTTP/2 response.
+const RESPONSE_SKIP: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "upgrade",
+];
+
+pub(super) async fn serve<S>(
+    stream: S,
+    peer: SocketAddr,
+    config: StdArc<ProxyConfig>,
+    tunnel_host: String,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut builder = h2::server::Builder::new();
+    // Advertise RFC 8441 so browsers keep WebSockets on the h2 connection.
+    builder.enable_connect_protocol();
+    builder.initial_window_size(1024 * 1024);
+    builder.initial_connection_window_size(4 * 1024 * 1024);
+    let mut connection = builder
+        .handshake(stream)
+        .await
+        .context("h2 client handshake")?;
+
+    while let Some(result) = connection.accept().await {
+        let (request, respond) = match result {
+            Ok(pair) => pair,
+            Err(error) => {
+                debug!(%error, "h2 client stream rejected");
+                continue;
+            }
+        };
+        let config = StdArc::clone(&config);
+        let host = tunnel_host.clone();
+        // Each stream is handled separately so the connection keeps being
+        // driven (flow control, new streams) while a response streams.
+        tokio::spawn(async move {
+            if let Err(error) = handle_stream(request, respond, &host, peer, &config).await {
+                warn!(%error, "h2 client exchange failed");
+            }
+        });
+    }
+    Ok(())
+}
+
+async fn handle_stream(
+    request: http::Request<RecvStream>,
+    mut respond: SendResponse<Bytes>,
+    tunnel_host: &str,
+    peer: SocketAddr,
+    config: &ProxyConfig,
+) -> Result<()> {
+    let started_at = chrono::Local::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
+        .to_string();
+    let started = Instant::now();
+    let method = request.method().as_str().to_string();
+    debug!(
+        method = %method,
+        uri = %request.uri(),
+        protocol = ?request.extensions().get::<h2::ext::Protocol>(),
+        "h2 client request"
+    );
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let protocol = request
+            .extensions()
+            .get::<h2::ext::Protocol>()
+            .map(|protocol| protocol.as_str());
+        if protocol != Some("websocket") {
+            reject(&mut respond, 501);
+            return Ok(());
+        }
+        return handle_websocket(request, respond, tunnel_host, peer, config).await;
+    }
+
+    let path = request
+        .uri()
+        .path_and_query()
+        .map(|value| value.as_str().to_string())
+        .filter(|path| path.starts_with('/'))
+        .unwrap_or_else(|| "/".to_string());
+    let (host, port) = match request.uri().authority() {
+        Some(authority) => split_host_port(authority.as_str(), 443),
+        None => (tunnel_host.to_string(), 443),
+    };
+    let headers: Vec<(String, String)> = request
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+
+    let mut incoming = request.into_body();
+    let mut body = Vec::new();
+    while let Some(chunk) = incoming
+        .data()
+        .await
+        .transpose()
+        .context("read h2 request body")?
+    {
+        body.extend_from_slice(&chunk);
+        incoming
+            .flow_control()
+            .release_capacity(chunk.len())
+            .context("release h2 request capacity")?;
+    }
+
+    let request_body =
+        if body.is_empty() || config.max_body_bytes == 0 || body.len() > config.max_body_bytes {
+            None
+        } else {
+            config.capture.put_body(&body)
+        };
+    let url = format_url(&host, port, true, &path);
+    let exchange_id = format!(
+        "ex_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let meta = ExchangeMeta {
+        id: exchange_id,
+        started_at,
+        started,
+        method: method.clone(),
+        url,
+        tls: true,
+        peer,
+        headers,
+        request_body,
+        request_body_len: body.len(),
+    };
+
+    let fetched = match tokio::time::timeout(
+        config.timeout,
+        fetch(&host, port, &path, &method, &meta.headers, &body, config),
+    )
+    .await
+    {
+        Ok(Ok(fetched)) => fetched,
+        Ok(Err(error)) => {
+            reject(&mut respond, 502);
+            return Err(error);
+        }
+        Err(_) => {
+            reject(&mut respond, 504);
+            return Err(anyhow!("upstream timed out"));
+        }
+    };
+
+    let empty = response_framing(&method, fetched.status, &fetched.headers) == Framing::Empty;
+    let protocol = fetched.protocol;
+    let status = fetched.status;
+    let response_headers = fetched.headers;
+    let mut body = fetched.body;
+    let mut send = respond.send_response(h2_response(status, &response_headers), empty)?;
+
+    let mut captured = Vec::new();
+    let mut overflow = false;
+    let mut body_bytes = 0usize;
+    if !empty {
+        loop {
+            let chunk = tokio::time::timeout(config.timeout, body.next_chunk())
+                .await
+                .map_err(|_| anyhow!("upstream body timed out"))??;
+            let Some(chunk) = chunk else {
+                break;
+            };
+            body_bytes += chunk.len();
+            if config.max_body_bytes > 0 && !overflow {
+                if captured.len() + chunk.len() <= config.max_body_bytes {
+                    captured.extend_from_slice(&chunk);
+                } else {
+                    overflow = true;
+                    captured.clear();
+                }
+            }
+            send_chunk(&mut send, Bytes::from(chunk)).await?;
+        }
+        send.send_data(Bytes::new(), true)?;
+    }
+
+    if let Some(upstream) = body.into_reusable() {
+        config.pool.put(
+            UpstreamKey {
+                tls: true,
+                host: host.clone(),
+                port,
+            },
+            upstream,
+        );
+    }
+
+    let response_body = if captured.is_empty() {
+        None
+    } else {
+        let decoded = decode_content_encoding(
+            captured,
+            header(&response_headers, "content-encoding").as_deref(),
+        );
+        config.capture.put_body(&decoded)
+    };
+    record_exchange(
+        &meta,
+        status,
+        &response_headers,
+        body_bytes,
+        response_body,
+        protocol,
+        config,
+    );
+    Ok(())
+}
+
+/// RFC 8441: a CONNECT stream with `:protocol=websocket`. The upstream is
+/// always HTTP/1.1 (the existing WebSocket implementation), and DATA frames
+/// carry the raw WebSocket bytes in both directions.
+async fn handle_websocket(
+    request: http::Request<RecvStream>,
+    mut respond: SendResponse<Bytes>,
+    tunnel_host: &str,
+    peer: SocketAddr,
+    config: &ProxyConfig,
+) -> Result<()> {
+    let started_at = chrono::Local::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
+        .to_string();
+    let started = Instant::now();
+    let path = request
+        .uri()
+        .path_and_query()
+        .map(|value| value.as_str().to_string())
+        .filter(|path| path.starts_with('/'))
+        .unwrap_or_else(|| "/".to_string());
+    let (host, port) = match request.uri().authority() {
+        Some(authority) => split_host_port(authority.as_str(), 443),
+        None => (tunnel_host.to_string(), 443),
+    };
+    let headers: Vec<(String, String)> = request
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    let url = format_url(&host, port, true, &path);
+    let exchange_id = format!(
+        "ex_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+
+    let origin_tls = config.origin_tls()?;
+    let upstream = match connect_negotiated(&host, port, true, false, &origin_tls).await {
+        Ok(Negotiated::H1(upstream)) => upstream,
+        Ok(Negotiated::H2(_)) => {
+            reject(&mut respond, 502);
+            return Err(anyhow!("websocket origin negotiated h2"));
+        }
+        Err(error) => {
+            reject(&mut respond, 502);
+            return Err(error);
+        }
+    };
+    let mut upstream = upstream;
+    let handshake = websocket_handshake(&path, &host, port, &headers);
+    if let Err(error) =
+        write_request(&mut upstream, handshake.as_bytes(), &[], config.timeout).await
+    {
+        reject(&mut respond, 502);
+        return Err(error);
+    }
+    let (head, leftover) = match timeout(config.timeout, read_head(&mut upstream)).await {
+        Ok(Ok(head)) => head,
+        Ok(Err(error)) => {
+            reject(&mut respond, 502);
+            return Err(error);
+        }
+        Err(_) => {
+            reject(&mut respond, 504);
+            return Err(anyhow!("websocket origin timed out"));
+        }
+    };
+    let (status, response_headers) = parse_status_line(&head)?;
+
+    let meta = ExchangeMeta {
+        id: exchange_id,
+        started_at,
+        started,
+        method: "GET".to_string(),
+        url,
+        tls: true,
+        peer,
+        headers,
+        request_body: None,
+        request_body_len: 0,
+    };
+
+    if status != 101 {
+        // The origin refused the upgrade: relay its response like any request.
+        let framing = response_framing("GET", status, &response_headers);
+        let empty = framing == Framing::Empty;
+        let mut send = respond.send_response(h2_response(status, &response_headers), empty)?;
+        let mut body = H1Body::new(upstream, leftover, framing);
+        let mut captured = Vec::new();
+        let mut body_bytes = 0usize;
+        if !empty {
+            loop {
+                let chunk = timeout(config.timeout, body.next_chunk())
+                    .await
+                    .map_err(|_| anyhow!("websocket refusal timed out"))??;
+                let Some(chunk) = chunk else {
+                    break;
+                };
+                body_bytes += chunk.len();
+                if config.max_body_bytes > 0
+                    && captured.len() + chunk.len() <= config.max_body_bytes
+                {
+                    captured.extend_from_slice(&chunk);
+                }
+                send_chunk(&mut send, Bytes::from(chunk)).await?;
+            }
+            send.send_data(Bytes::new(), true)?;
+        }
+        record_exchange(
+            &meta,
+            status,
+            &response_headers,
+            body_bytes,
+            None,
+            "http/1.1",
+            config,
+        );
+        return Ok(());
+    }
+
+    let mut response = http::Response::builder().status(200);
+    if let Some(protocol) = header(&response_headers, "sec-websocket-protocol") {
+        if let Ok(value) = HeaderValue::from_str(&protocol) {
+            response = response.header("sec-websocket-protocol", value);
+        }
+    }
+    let mut send = respond.send_response(response.body(()).expect("response"), false)?;
+    record_exchange(
+        &meta,
+        status,
+        &response_headers,
+        0,
+        None,
+        "http/1.1",
+        config,
+    );
+
+    let client_body = request.into_body();
+    tunnel_websocket(client_body, &mut send, upstream, &meta.id, config, leftover).await?;
+    let _ = send.send_data(Bytes::new(), true);
+    Ok(())
+}
+
+fn websocket_handshake(path: &str, host: &str, port: u16, headers: &[(String, String)]) -> String {
+    let authority = if port == 443 {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut out = format!(
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\n         Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: {}\r\n",
+        websocket_key()
+    );
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "connection"
+                | "upgrade"
+                | "content-length"
+                | "transfer-encoding"
+                | "sec-websocket-key"
+                | "sec-websocket-version"
+                | "sec-websocket-accept"
+        ) {
+            continue;
+        }
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(value);
+        out.push_str("\r\n");
+    }
+    out.push_str("\r\n");
+    out
+}
+
+fn websocket_key() -> String {
+    let mut bytes = [0u8; 16];
+    let random = std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut bytes));
+    if random.is_err() {
+        let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        bytes.copy_from_slice(&now.to_be_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+async fn tunnel_websocket(
+    mut client_body: RecvStream,
+    send: &mut SendStream<Bytes>,
+    upstream: Upstream,
+    exchange_id: &str,
+    config: &ProxyConfig,
+    initial_server_bytes: Vec<u8>,
+) -> Result<()> {
+    let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
+    let sequence = StdArc::new(AtomicU64::new(0));
+
+    let to_upstream = client_to_upstream(
+        &mut client_body,
+        &mut upstream_write,
+        exchange_id,
+        config,
+        StdArc::clone(&sequence),
+    );
+    let to_client = upstream_to_client(
+        &mut upstream_read,
+        send,
+        exchange_id,
+        config,
+        sequence,
+        initial_server_bytes,
+    );
+
+    // Either side ending closes the tunnel; the other half is dropped.
+    tokio::select! {
+        result = to_upstream => result?,
+        result = to_client => result?,
+    }
+    Ok(())
+}
+
+async fn client_to_upstream<W>(
+    body: &mut RecvStream,
+    upstream: &mut W,
+    exchange_id: &str,
+    config: &ProxyConfig,
+    sequence: StdArc<AtomicU64>,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut parser = FrameParser::new(true, sequence);
+    let mut pending: Vec<WsFrameRow> = Vec::new();
+    loop {
+        match timeout(Duration::from_millis(500), body.data()).await {
+            Err(_) => flush_frames(config, exchange_id, &mut pending),
+            Ok(None) => break,
+            Ok(Some(Err(error))) => return Err(error).context("read h2 websocket frame"),
+            Ok(Some(Ok(chunk))) => {
+                upstream.write_all(&chunk).await?;
+                body.flow_control()
+                    .release_capacity(chunk.len())
+                    .context("release h2 websocket capacity")?;
+                parser.push(&chunk, &mut pending);
+                if pending.len() >= 200 {
+                    flush_frames(config, exchange_id, &mut pending);
+                }
+            }
+        }
+    }
+    flush_frames(config, exchange_id, &mut pending);
+    let _ = upstream.shutdown().await;
+    Ok(())
+}
+
+async fn upstream_to_client<R>(
+    upstream: &mut R,
+    send: &mut SendStream<Bytes>,
+    exchange_id: &str,
+    config: &ProxyConfig,
+    sequence: StdArc<AtomicU64>,
+    initial: Vec<u8>,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut parser = FrameParser::new(false, sequence);
+    let mut pending: Vec<WsFrameRow> = Vec::new();
+    let mut buffer = vec![0u8; 16 * 1024];
+    if !initial.is_empty() {
+        send_chunk(send, Bytes::from(initial.clone())).await?;
+        parser.push(&initial, &mut pending);
+    }
+    loop {
+        match timeout(Duration::from_millis(500), upstream.read(&mut buffer)).await {
+            Err(_) => flush_frames(config, exchange_id, &mut pending),
+            Ok(Ok(0)) | Ok(Err(_)) => break,
+            Ok(Ok(read)) => {
+                send_chunk(send, Bytes::copy_from_slice(&buffer[..read])).await?;
+                parser.push(&buffer[..read], &mut pending);
+                if pending.len() >= 200 {
+                    flush_frames(config, exchange_id, &mut pending);
+                }
+            }
+        }
+    }
+    flush_frames(config, exchange_id, &mut pending);
+    Ok(())
+}
+
+fn flush_frames(config: &ProxyConfig, exchange_id: &str, frames: &mut Vec<WsFrameRow>) {
+    if !frames.is_empty() {
+        config.capture.record_frames(exchange_id, frames);
+        frames.clear();
+    }
+}
+
+fn reject(respond: &mut SendResponse<Bytes>, status: u16) {
+    let response = http::Response::builder()
+        .status(status)
+        .body(())
+        .expect("valid rejection");
+    let _ = respond.send_response(response, true);
+}
+
+fn h2_response(status: u16, headers: &[(String, String)]) -> http::Response<()> {
+    let mut builder = http::Response::builder().status(status);
+    for (name, value) in headers {
+        if RESPONSE_SKIP.contains(&name.to_ascii_lowercase().as_str()) {
+            continue;
+        }
+        let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) else {
+            continue;
+        };
+        builder = builder.header(name, value);
+    }
+    builder.body(()).expect("valid h2 response")
+}
+
+/// Send one DATA chunk, waiting for stream capacity first.
+async fn send_chunk(send: &mut SendStream<Bytes>, mut data: Bytes) -> Result<()> {
+    while !data.is_empty() {
+        let available = send.capacity();
+        if available == 0 {
+            send.reserve_capacity(data.len().clamp(1, 64 * 1024));
+            match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => {
+                    return Err(anyhow!("h2 client stream closed while writing: {error}"))
+                }
+                None => return Err(anyhow!("h2 client stream closed while writing")),
+            }
+        }
+        let take = available.min(data.len());
+        let part = data.split_to(take);
+        send.send_data(part, false).context("send h2 client data")?;
+    }
+    Ok(())
+}
+
+struct Fetched {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Body,
+    protocol: &'static str,
+}
+
+enum Body {
+    H1(H1Body),
+    H2(RecvStream),
+}
+
+impl Body {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        match self {
+            Body::H1(body) => body.next_chunk().await,
+            Body::H2(recv) => {
+                let Some(chunk) = recv.data().await.transpose().context("read h2 body")? else {
+                    return Ok(None);
+                };
+                let length = chunk.len();
+                recv.flow_control()
+                    .release_capacity(length)
+                    .context("release h2 capacity")?;
+                Ok(Some(chunk.to_vec()))
+            }
+        }
+    }
+
+    fn into_reusable(self) -> Option<Upstream> {
+        match self {
+            Body::H1(body) => body.into_reusable(),
+            Body::H2(_) => None,
+        }
+    }
+}
+
+enum ChunkState {
+    Size,
+    Data(usize),
+}
+
+struct H1Body {
+    reader: FramedReader<Upstream>,
+    framing: Framing,
+    remaining: usize,
+    chunk: ChunkState,
+    done: bool,
+}
+
+impl H1Body {
+    fn new(upstream: Upstream, leftover: Vec<u8>, framing: Framing) -> Self {
+        let remaining = match framing {
+            Framing::Length(length) => length,
+            _ => 0,
+        };
+        Self {
+            reader: FramedReader::new(upstream, leftover),
+            framing,
+            remaining,
+            chunk: ChunkState::Size,
+            done: framing == Framing::Empty,
+        }
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.done {
+            return Ok(None);
+        }
+        match self.framing {
+            Framing::Empty => {
+                self.done = true;
+                Ok(None)
+            }
+            Framing::Length(_) => {
+                if self.remaining == 0 {
+                    self.done = true;
+                    return Ok(None);
+                }
+                let chunk = self.reader.read_upto(self.remaining.min(16 * 1024)).await?;
+                if chunk.is_empty() {
+                    self.done = true;
+                    return Ok(None);
+                }
+                self.remaining -= chunk.len();
+                Ok(Some(chunk))
+            }
+            Framing::UntilClose => {
+                let chunk = self.reader.read_upto(16 * 1024).await?;
+                if chunk.is_empty() {
+                    self.done = true;
+                    return Ok(None);
+                }
+                Ok(Some(chunk))
+            }
+            Framing::Chunked => loop {
+                match self.chunk {
+                    ChunkState::Size => {
+                        let line = self.reader.read_line().await?;
+                        let size_text = String::from_utf8_lossy(&line)
+                            .trim()
+                            .split(';')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let size = usize::from_str_radix(&size_text, 16)
+                            .map_err(|_| anyhow!("invalid chunk size {size_text:?}"))?;
+                        if size == 0 {
+                            // Trailers cannot cross into HTTP/2 as headers
+                            // here; drain them and finish the stream.
+                            loop {
+                                if self.reader.read_line().await? == b"\r\n" {
+                                    break;
+                                }
+                            }
+                            self.done = true;
+                            return Ok(None);
+                        }
+                        self.chunk = ChunkState::Data(size);
+                    }
+                    ChunkState::Data(size) => {
+                        let mut data = self.reader.read_exact_vec(size + 2).await?;
+                        data.truncate(size);
+                        self.chunk = ChunkState::Size;
+                        return Ok(Some(data));
+                    }
+                }
+            },
+        }
+    }
+
+    fn into_reusable(self) -> Option<Upstream> {
+        if self.done && self.framing != Framing::UntilClose {
+            Some(self.reader.into_inner())
+        } else {
+            None
+        }
+    }
+}
+
+/// Fetch a response for an h2 client stream from the origin, preferring h2.
+async fn fetch(
+    host: &str,
+    port: u16,
+    path: &str,
+    method: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    config: &ProxyConfig,
+) -> Result<Fetched> {
+    let key = UpstreamKey {
+        tls: true,
+        host: host.to_string(),
+        port,
+    };
+
+    if let Some(sender) = config.pool.h2(&key) {
+        match h2_upstream::send_request(
+            &sender,
+            h2_upstream::H2Request {
+                method,
+                host,
+                port,
+                path,
+                headers,
+                body,
+                timeout: config.timeout,
+            },
+        )
+        .await?
+        {
+            Some(pending) => {
+                return Ok(Fetched {
+                    status: pending.status,
+                    headers: pending.headers,
+                    body: Body::H2(pending.body),
+                    protocol: "h2",
+                })
+            }
+            None => config.pool.evict_h2(&key),
+        }
+    }
+
+    let origin_tls = config.origin_tls()?;
+    let mut attempt = 0u8;
+    let mut force_h1 = false;
+    loop {
+        let pooled = config.pool.take(&key);
+        let from_pool = pooled.is_some();
+        let negotiated = match pooled {
+            Some(upstream) => Negotiated::H1(upstream),
+            None => connect_negotiated(host, port, true, !force_h1, &origin_tls).await?,
+        };
+
+        match negotiated {
+            Negotiated::H2(sender) => {
+                config.pool.put_h2(key.clone(), sender.clone());
+                match h2_upstream::send_request(
+                    &sender,
+                    h2_upstream::H2Request {
+                        method,
+                        host,
+                        port,
+                        path,
+                        headers,
+                        body,
+                        timeout: config.timeout,
+                    },
+                )
+                .await?
+                {
+                    Some(pending) => {
+                        return Ok(Fetched {
+                            status: pending.status,
+                            headers: pending.headers,
+                            body: Body::H2(pending.body),
+                            protocol: "h2",
+                        })
+                    }
+                    None => {
+                        config.pool.evict_h2(&key);
+                        force_h1 = true;
+                        continue;
+                    }
+                }
+            }
+            Negotiated::H1(mut upstream) => {
+                let request = build_upstream_request(
+                    method,
+                    path,
+                    headers,
+                    host,
+                    port,
+                    true,
+                    (!body.is_empty()).then_some(body.len()),
+                    false,
+                );
+                if let Err(error) =
+                    write_request(&mut upstream, request.as_bytes(), body, config.timeout).await
+                {
+                    if from_pool && attempt == 0 {
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(error);
+                }
+                let (head, leftover) =
+                    match tokio::time::timeout(config.timeout, read_head(&mut upstream)).await {
+                        Ok(Ok(head)) => head,
+                        Ok(Err(error)) => {
+                            if from_pool && attempt == 0 && body.is_empty() {
+                                attempt += 1;
+                                continue;
+                            }
+                            return Err(error);
+                        }
+                        Err(_) => return Err(anyhow!("upstream timed out")),
+                    };
+                let (status, response_headers) = parse_status_line(&head)?;
+                let framing = response_framing(method, status, &response_headers);
+                return Ok(Fetched {
+                    status,
+                    headers: response_headers,
+                    body: Body::H1(H1Body::new(upstream, leftover, framing)),
+                    protocol: "http/1.1",
+                });
+            }
+        }
+    }
+}

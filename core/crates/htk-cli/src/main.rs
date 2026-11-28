@@ -95,6 +95,9 @@ enum Command {
         /// Exchanges to keep per session (0 = unlimited).
         #[arg(long, default_value_t = 20_000)]
         max_session_exchanges: usize,
+        /// Extra PEM root certificate(s) trusted for upstream TLS (repeatable).
+        #[arg(long = "upstream-ca")]
+        upstream_cas: Vec<PathBuf>,
     },
 
     /// Stream capture events from a running daemon.
@@ -363,6 +366,7 @@ async fn main() -> Result<()> {
             token_file,
             max_sessions,
             max_session_exchanges,
+            upstream_cas,
         } => {
             let transport = transport(grpc, socket.clone());
             daemon::run(daemon::DaemonConfig {
@@ -374,6 +378,10 @@ async fn main() -> Result<()> {
                 token_file: expand(token_file),
                 max_sessions,
                 max_session_exchanges,
+                upstream_cas: upstream_cas
+                    .iter()
+                    .map(|path| expand(path.display().to_string()))
+                    .collect(),
             })
             .await
         }

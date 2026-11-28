@@ -21,6 +21,8 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
+mod h2_server;
+
 use crate::{
     ca::{client_config, Ca},
     capture::{CaptureBus, Exchange},
@@ -71,8 +73,8 @@ pub async fn run(config: ProxyConfig) -> Result<()> {
         };
         let config = Arc::clone(&config);
         tokio::spawn(async move {
-            if let Err(err) = handle(stream, peer, &config).await {
-                debug!(%peer, error = %err, "connection closed with error");
+            if let Err(err) = handle(stream, peer, config).await {
+                debug!(%peer, error = %format!("{err:#}"), "connection closed with error");
             }
         });
     }
@@ -96,7 +98,7 @@ mod incoming {
     }
 }
 
-async fn handle(mut stream: TcpStream, peer: SocketAddr, config: &ProxyConfig) -> Result<()> {
+async fn handle(mut stream: TcpStream, peer: SocketAddr, config: Arc<ProxyConfig>) -> Result<()> {
     let _ = stream.set_nodelay(true);
     let (head, leftover) = read_head(&mut stream).await?;
     let (method, target, _version) = parse_request_line(&head)?;
@@ -108,23 +110,28 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, config: &ProxyConfig) -
             .await?;
         stream.flush().await?;
 
-        let acceptor = config.ca.acceptor()?;
+        let acceptor = config
+            .ca
+            .acceptor_for_alpn(Some(&host), &[b"h2", b"http/1.1"])?;
         let mut tls = acceptor
             .accept(stream)
             .await
             .context("TLS handshake with client failed")?;
+        if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+            return h2_server::serve(tls, peer, Arc::clone(&config), host).await;
+        }
         let (inner_head, inner_leftover) = read_head(&mut tls).await?;
         serve_connection(
             &mut tls,
             inner_head,
             inner_leftover,
             peer,
-            config,
+            &config,
             Some(host),
         )
         .await
     } else {
-        serve_connection(&mut stream, head, leftover, peer, config, None).await
+        serve_connection(&mut stream, head, leftover, peer, &config, None).await
     }
 }
 

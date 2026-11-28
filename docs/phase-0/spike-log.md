@@ -89,6 +89,23 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1y — HTTP/2 on the client side of the MITM: **PASS**
+
+- The MITM acceptor now offers `h2` and `http/1.1`; connections that negotiate h2 are served by a
+  `h2::server` loop where each stream is one exchange. Request bodies are read under flow control and
+  response DATA is written with capacity waits; h1 and h2 upstream fetches share the same acquisition
+  logic, so an h2 client can talk to an h1-only origin.
+- Extended CONNECT (RFC 8441) is enabled: a WebSocket arrives as `CONNECT` + `:protocol=websocket`, the
+  proxy upgrades to the origin over HTTP/1.1, returns 200 on the h2 stream, and relays DATA both ways while
+  feeding the existing WebSocket frame parser and capture. Frames that arrive with the 101 are seeded into
+  the parser.
+- Clients that omit SNI (IP literals) get a certificate for the CONNECT target via a fallback in the SNI
+  resolver; `--upstream-ca <pem>` adds custom origin roots for local/enterprise origins.
+- Verified end to end: headless Chrome browses `https://example.com` through the proxy and both exchanges
+  are stored with `protocol=h2`; curl `--http2` handles GET/POST (200 KiB upload), streaming and a 200 KiB
+  download; an h1-only client still works. `tests/h2_client.rs` covers CONNECT + TLS + h2 against h1 and h2
+  origins, request/response bodies, and extended-CONNECT WebSocket frames in both directions.
+
 ## S1x — Upstream protocol in captures: **PASS**
 
 - `Exchange` gained a serde-defaulted `protocol` (`h2` / `http/1.1`); SQLite adds a migrated `protocol`

@@ -11,6 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use base64::Engine as _;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose, SanType};
 use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
@@ -72,15 +73,27 @@ impl Ca {
 
     /// Build a TLS acceptor that answers SNI with a freshly signed leaf.
     pub fn acceptor(self: &Arc<Self>) -> Result<TlsAcceptor> {
-        // The MITM server side speaks HTTP/1.1; browsers do not need h2 here.
-        self.acceptor_with_alpn(&[b"http/1.1"])
+        // Browsers may use h2 through the tunnel; HTTP/1.1 remains the
+        // fallback for clients that do not offer it and for WebSockets.
+        self.acceptor_with_alpn(&[b"h2", b"http/1.1"])
     }
 
     /// Acceptor variant with explicit ALPN protocols (tests use this to stand
     /// up a local h2 origin behind the same CA).
     pub fn acceptor_with_alpn(self: &Arc<Self>, alpn: &[&[u8]]) -> Result<TlsAcceptor> {
+        self.acceptor_for_alpn(None, alpn)
+    }
+
+    /// Acceptor for a known CONNECT target. Clients that omit SNI (IP literals)
+    /// still receive a certificate for that host.
+    pub fn acceptor_for_alpn(
+        self: &Arc<Self>,
+        fallback_host: Option<&str>,
+        alpn: &[&[u8]],
+    ) -> Result<TlsAcceptor> {
         let resolver = Arc::new(CaResolver {
             ca: Arc::clone(self),
+            fallback: fallback_host.map(str::to_string),
         });
         let mut config = ServerConfig::builder()
             .with_no_client_auth()
@@ -163,6 +176,7 @@ fn write_secret(path: &Path, contents: &str) -> Result<()> {
 
 struct CaResolver {
     ca: Arc<Ca>,
+    fallback: Option<String>,
 }
 
 impl std::fmt::Debug for CaResolver {
@@ -173,15 +187,33 @@ impl std::fmt::Debug for CaResolver {
 
 impl ResolvesServerCert for CaResolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let name = hello.server_name()?;
+        let Some(name) = hello.server_name() else {
+            return self
+                .fallback
+                .as_deref()
+                .and_then(|host| self.ca.leaf_for(host));
+        };
         self.ca.leaf_for(name)
     }
 }
 
 /// Client-side TLS for origin connections (rustls + webpki roots only).
 pub fn client_config() -> Result<rustls::ClientConfig> {
+    client_config_with_extra_roots(&[])
+}
+
+/// Upstream TLS config with additional trust anchors (enterprise CAs, local
+/// development origins). The built-in webpki roots remain trusted.
+pub fn client_config_with_extra_roots(
+    extra: &[CertificateDer<'static>],
+) -> Result<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for cert in extra {
+        roots
+            .add(cert.clone())
+            .with_context(|| "add extra upstream root certificate")?;
+    }
     let mut config = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -189,6 +221,32 @@ pub fn client_config() -> Result<rustls::ClientConfig> {
     // declines ALPN or for WebSocket upgrades.
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(config)
+}
+
+/// Load every certificate in a PEM file as an upstream trust anchor.
+pub fn load_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
+    let pem = std::fs::read_to_string(path)
+        .with_context(|| format!("read upstream CA {}", path.display()))?;
+    let mut certificates = Vec::new();
+    for block in pem.split("-----BEGIN CERTIFICATE-----").skip(1) {
+        let body = block
+            .split("-----END CERTIFICATE-----")
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<String>();
+        if body.is_empty() {
+            continue;
+        }
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .with_context(|| format!("decode certificate in {}", path.display()))?;
+        certificates.push(CertificateDer::from(der));
+    }
+    if certificates.is_empty() {
+        anyhow::bail!("no certificates found in {}", path.display());
+    }
+    Ok(certificates)
 }
 
 #[cfg(test)]
@@ -204,6 +262,34 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn loads_pem_certificates_as_extra_upstream_roots() {
+        let dir = temp_dir("extra-roots");
+        let ca = Ca::load_or_create(&dir).expect("CA");
+        let certificates = load_certificates(&dir.join("ca.pem")).expect("load");
+        assert_eq!(certificates.len(), 1);
+        assert_eq!(certificates[0], pem_to_der(ca.ca_pem()));
+
+        let config = client_config_with_extra_roots(&certificates).expect("config");
+        assert_eq!(
+            config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+    }
+
+    fn pem_to_der(pem: &str) -> CertificateDer<'static> {
+        let body: String = pem
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
+        use base64::Engine as _;
+        CertificateDer::from(
+            base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .expect("decode"),
+        )
     }
 
     #[test]
