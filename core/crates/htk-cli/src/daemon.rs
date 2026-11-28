@@ -19,12 +19,12 @@ use htk_proto::v1::{
     capture_event,
     capture_service_client::CaptureServiceClient,
     capture_service_server::{CaptureService, CaptureServiceServer},
-    BlobChunk, CaptureEvent, CaptureStats, DaemonStatus, Empty, ExchangeCompleted, ExchangeHeaders,
-    ExchangeStarted, ExportFormat, ExportSessionRequest, ExportSessionResponse, Filter,
-    GetBlobRangeRequest, GetRulesRequest, Header as ProtoHeader, ListPausedRequest,
-    ListPausedResponse, ListSessionsRequest, ListSessionsResponse, PauseAction, PausedRequest,
-    ReplayExchangeRequest, ReplayResult, ResolvePausedRequest, RulesDocument,
-    SearchExchangesRequest, SearchExchangesResponse, Session, SessionControlRequest,
+    BlobChunk, CaptureEvent, CaptureStats, DaemonStatus, DeleteSessionRequest, Empty,
+    ExchangeCompleted, ExchangeHeaders, ExchangeStarted, ExportFormat, ExportSessionRequest,
+    ExportSessionResponse, Filter, GetBlobRangeRequest, GetRulesRequest, Header as ProtoHeader,
+    ListPausedRequest, ListPausedResponse, ListSessionsRequest, ListSessionsResponse, PauseAction,
+    PausedRequest, RenameSessionRequest, ReplayExchangeRequest, ReplayResult, ResolvePausedRequest,
+    RulesDocument, SearchExchangesRequest, SearchExchangesResponse, Session, SessionControlRequest,
     SessionExchangesRequest, SessionExchangesResponse, SessionState, SetRulesRequest,
     StartSessionRequest, StopSessionRequest, StoredExchange, StreamEventsRequest, Timing,
     UpdateFilterRequest, WebSocketFrame, WebSocketFramesRequest, WebSocketFramesResponse,
@@ -918,6 +918,59 @@ impl CaptureService for Daemon {
             size: blob.size,
         }))
     }
+
+    async fn rename_session(
+        &self,
+        request: Request<RenameSessionRequest>,
+    ) -> Result<Response<Session>, Status> {
+        authorize(&request, &self.token)?;
+        let request = request.into_inner();
+        if request.session_id.is_empty() {
+            return Err(Status::invalid_argument("session_id is required"));
+        }
+        let name = request.name.trim();
+        if name.is_empty() {
+            return Err(Status::invalid_argument("name must not be empty"));
+        }
+        let session = self
+            .capture
+            .rename_session(&request.session_id, name)
+            .map_err(|error| Status::internal(error.to_string()))?
+            .ok_or_else(|| Status::not_found("unknown session"))?;
+        let recording = self.capture.is_recording()
+            && self
+                .capture
+                .active_session()
+                .is_some_and(|active| active.id == session.id);
+        Ok(Response::new(to_proto_session(&session, recording)))
+    }
+
+    async fn delete_session(
+        &self,
+        request: Request<DeleteSessionRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        authorize(&request, &self.token)?;
+        let session_id = request.into_inner().session_id;
+        if session_id.is_empty() {
+            return Err(Status::invalid_argument("session_id is required"));
+        }
+        // The active session is still receiving captures (recording or paused);
+        // deleting it would pull rows out from under the live view.
+        if self
+            .capture
+            .active_session()
+            .is_some_and(|active| active.id == session_id)
+        {
+            return Err(Status::failed_precondition(
+                "cannot delete the active session; stop it first",
+            ));
+        }
+        self.store
+            .delete_session(&session_id)
+            .map_err(|error| Status::internal(error.to_string()))?
+            .ok_or_else(|| Status::not_found("unknown session"))?;
+        Ok(Response::new(Empty {}))
+    }
 }
 
 fn host_of(url: &str) -> &str {
@@ -1108,6 +1161,46 @@ pub async fn list_sessions(
         .list_sessions(authorized(ListSessionsRequest { limit }, &token)?)
         .await?;
     Ok(response.into_inner().sessions)
+}
+
+/// `htk sessions rename` — set a session's display name.
+pub async fn rename_session(
+    transport: Transport,
+    token_file: &Path,
+    session_id: &str,
+    name: &str,
+) -> Result<Session> {
+    let token = load_or_create_token(token_file)?;
+    let mut client = connect(&transport).await?;
+    let response = client
+        .rename_session(authorized(
+            RenameSessionRequest {
+                session_id: session_id.to_string(),
+                name: name.to_string(),
+            },
+            &token,
+        )?)
+        .await?;
+    Ok(response.into_inner())
+}
+
+/// `htk sessions delete` — remove a historical session and its data.
+pub async fn delete_session(
+    transport: Transport,
+    token_file: &Path,
+    session_id: &str,
+) -> Result<()> {
+    let token = load_or_create_token(token_file)?;
+    let mut client = connect(&transport).await?;
+    client
+        .delete_session(authorized(
+            DeleteSessionRequest {
+                session_id: session_id.to_string(),
+            },
+            &token,
+        )?)
+        .await?;
+    Ok(())
 }
 
 /// `htk get-blob` — fetch a stored body by id.
@@ -1483,6 +1576,155 @@ mod tests {
             &Filter::default(),
             &exchange("GET", "http://x.test/", 200)
         ));
+    }
+
+    #[tokio::test]
+    async fn rename_session_rpc_updates_the_active_session() {
+        let (daemon, token, dir) = test_daemon("rename");
+        let session = daemon.capture.start_session("before").expect("start");
+
+        let renamed = daemon
+            .rename_session(
+                authorized(
+                    RenameSessionRequest {
+                        session_id: session.id.clone(),
+                        name: "  After  ".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("rename")
+            .into_inner();
+        assert_eq!(renamed.name, "After");
+        assert_eq!(renamed.state, SessionState::Recording as i32);
+        assert_eq!(
+            daemon.capture.active_session().expect("active").name,
+            "After"
+        );
+        assert_eq!(
+            daemon
+                .store
+                .session(&session.id)
+                .expect("session")
+                .expect("row")
+                .name,
+            "After"
+        );
+
+        let blank = daemon
+            .rename_session(
+                authorized(
+                    RenameSessionRequest {
+                        session_id: session.id.clone(),
+                        name: "   ".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect_err("blank name");
+        assert_eq!(blank.code(), tonic::Code::InvalidArgument);
+
+        let missing = daemon
+            .rename_session(
+                authorized(
+                    RenameSessionRequest {
+                        session_id: "sess_missing".to_string(),
+                        name: "x".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect_err("missing");
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn delete_session_rpc_rejects_the_active_session_and_removes_history() {
+        let (daemon, token, dir) = test_daemon("delete");
+        let active = daemon.capture.start_session("active").expect("start");
+
+        let rejected = daemon
+            .delete_session(
+                authorized(
+                    DeleteSessionRequest {
+                        session_id: active.id.clone(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect_err("active delete");
+        assert_eq!(rejected.code(), tonic::Code::FailedPrecondition);
+        assert!(daemon.store.session(&active.id).expect("get").is_some());
+
+        let old = daemon.store.create_session("old").expect("old");
+        let mut former = exchange("GET", "https://old.test/", 200);
+        former.session_id = Some(old.id.clone());
+        daemon.store.insert(&former).expect("insert");
+
+        daemon
+            .delete_session(
+                authorized(
+                    DeleteSessionRequest {
+                        session_id: old.id.clone(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("delete");
+        assert!(daemon.store.session(&old.id).expect("get").is_none());
+        assert!(daemon.store.recent(10).expect("recent").is_empty());
+
+        let missing = daemon
+            .delete_session(
+                authorized(DeleteSessionRequest { session_id: old.id }, &token)
+                    .expect("authorized"),
+            )
+            .await
+            .expect_err("missing");
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn test_daemon(name: &str) -> (Daemon, Arc<String>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "htk-daemon-{name}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let capture = CaptureBus::open_with_store(&dir.join("capture.jsonl"), &dir.join("store"))
+            .expect("capture");
+        let store = Arc::new(Store::open(&dir.join("store")).expect("store"));
+        let rules = Arc::new(htk_core::RuleStore::open(&dir.join("rules.json")).expect("rules"));
+        let pause = Arc::new(htk_core::PauseStore::default());
+        let token = Arc::new("test-token".to_string());
+        let daemon = Daemon {
+            capture,
+            store,
+            rules,
+            pause,
+            retention: Retention {
+                max_sessions: 0,
+                max_session_exchanges: 0,
+            },
+            token: Arc::clone(&token),
+            sequence: Arc::new(AtomicU64::new(0)),
+            status: DaemonStatus::default(),
+        };
+        (daemon, token, dir)
     }
 
     #[tokio::test]

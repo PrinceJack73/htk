@@ -300,6 +300,26 @@ Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are
   **p99 dropped from 5.46 ms to 1.69 ms**. The bench client still opens one connection per request, so the
   client-side reuse gain is not reflected there.
 
+## S1q — Session rename/delete + HAR export from the picker: **PASS**
+
+- `RenameSession { session_id, name } → Session` trims the name, rejects an empty one with `INVALID_ARGUMENT`,
+  persists it in SQLite and updates `CaptureBus`'s live active-session copy so pause/resume/stop report the new
+  name without a restart. The active session is renameable.
+- `DeleteSession { session_id } → Empty` rejects the active (recording or paused) session with
+  `FAILED_PRECONDITION`, then removes the session row, its exchanges and their `ws_frames`, and every blob no
+  remaining exchange references. Content-addressed bodies shared with other sessions survive. The blob GC is
+  one helper used by both `prune` (1-day grace, unchanged) and explicit deletes (immediate orphans).
+- CLI: `htk sessions rename --session <id> --name <name>` and `htk sessions delete --session <id>` (listing
+  stays `htk sessions`). RPCs are additive; Dart protos regenerated.
+- Desktop: the session picker gives non-active sessions inline **Rename** (via `HtkTextField`), **Export HAR**
+  and **Delete** (two-step confirmation). Export calls `ExportSession`, fetches the HAR blob and writes
+  `~/Downloads/htk-<safe-session-name>.har` (Downloads created if missing, `$HOME` fallback), showing the path
+  inline; deleting the selected historical session selects the active one again.
+- Verified: store tests (rename persistence, exchange/frame cascade, shared blob survival, orphan removal),
+  daemon RPC tests (trimmed active rename, blank/missing errors, active delete rejection, historical delete),
+  model tests (rename/delete/selection, HAR file write into an injected directory) and a widget test for the
+  whole picker flow.
+
 ## S1p — Session history + picker: **PASS**
 
 - `GetSessionExchanges` (limit clamp 1–5000) reads a session's exchanges from SQLite, oldest first, with

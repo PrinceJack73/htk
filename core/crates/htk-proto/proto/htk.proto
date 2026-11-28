@@ -175,6 +175,11 @@ service CaptureService {
   rpc UpdateFilter(UpdateFilterRequest) returns (Filter);
   rpc ReplayExchange(ReplayExchangeRequest) returns (ReplayResult);
   rpc ExportSession(ExportSessionRequest) returns (ExportSessionResponse);
+  // Rename any stored session, including the active one.
+  rpc RenameSession(RenameSessionRequest) returns (Session);
+  // Delete a historical session, its exchanges, frames and unreferenced
+  // bodies. The active session is rejected with FAILED_PRECONDITION.
+  rpc DeleteSession(DeleteSessionRequest) returns (Empty);
 }
 
 message StartSessionRequest {
@@ -367,6 +372,16 @@ enum ExportFormat {
 message ExportSessionResponse {
   string blob_id = 1; // exported HAR stored as a blob
   uint64 size = 2;
+}
+
+message RenameSessionRequest {
+  string session_id = 1;
+  // Trimmed, non-empty display name.
+  string name = 2;
+}
+
+message DeleteSessionRequest {
+  string session_id = 1;
 }
 
 // ---------------------------------------------------------------- pairing

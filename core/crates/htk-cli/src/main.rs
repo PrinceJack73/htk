@@ -174,16 +174,19 @@ enum Command {
         token_file: String,
     },
 
-    /// List recording sessions.
+    /// List, rename or delete recorded sessions.
     Sessions {
-        #[arg(long, default_value = "~/.htk/htk.sock")]
+        #[arg(long, global = true, default_value = "~/.htk/htk.sock")]
         socket: String,
-        #[arg(long)]
+        #[arg(long, global = true)]
         grpc: Option<SocketAddr>,
-        #[arg(long, default_value = "~/.htk/daemon-token")]
+        #[arg(long, global = true, default_value = "~/.htk/daemon-token")]
         token_file: String,
         #[arg(long, default_value_t = 20)]
         limit: u32,
+        /// Optional action; omit to list sessions.
+        #[command(subcommand)]
+        action: Option<SessionsAction>,
     },
 
     /// Fetch a stored body by blob id.
@@ -278,6 +281,25 @@ enum Command {
         /// Destination HAR path.
         #[arg(long)]
         out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionsAction {
+    /// Rename a session (active sessions included).
+    Rename {
+        /// Session id to rename.
+        #[arg(long)]
+        session: String,
+        /// New display name (trimmed; must not be empty).
+        #[arg(long)]
+        name: String,
+    },
+    /// Delete a historical session, its exchanges and unreferenced bodies.
+    Delete {
+        /// Session id to delete.
+        #[arg(long)]
+        session: String,
     },
 }
 
@@ -531,30 +553,45 @@ async fn main() -> Result<()> {
             grpc,
             token_file,
             limit,
+            action,
         } => {
             let transport = transport(grpc, socket);
-            let sessions = daemon::list_sessions(transport, &expand(token_file), limit).await?;
-            if sessions.is_empty() {
-                println!("no sessions");
-            } else {
-                println!(
-                    "{:<22}{:<12}{:>10}{:>14}  name",
-                    "id", "state", "requests", "bytes"
-                );
-                for session in sessions {
-                    let state = if session.ended_at_unix_ms == 0 {
-                        "recording"
+            let token_file = expand(token_file);
+            match action {
+                Some(SessionsAction::Rename { session, name }) => {
+                    let renamed =
+                        daemon::rename_session(transport, &token_file, &session, &name).await?;
+                    println!("renamed {} — {}", renamed.id, renamed.name);
+                }
+                Some(SessionsAction::Delete { session }) => {
+                    daemon::delete_session(transport, &token_file, &session).await?;
+                    println!("deleted {session}");
+                }
+                None => {
+                    let sessions = daemon::list_sessions(transport, &token_file, limit).await?;
+                    if sessions.is_empty() {
+                        println!("no sessions");
                     } else {
-                        "closed"
-                    };
-                    println!(
-                        "{:<22}{:<12}{:>10}{:>14}  {}",
-                        session.id,
-                        state,
-                        session.request_count,
-                        session.bytes_captured,
-                        session.name
-                    );
+                        println!(
+                            "{:<22}{:<12}{:>10}{:>14}  name",
+                            "id", "state", "requests", "bytes"
+                        );
+                        for session in sessions {
+                            let state = if session.ended_at_unix_ms == 0 {
+                                "recording"
+                            } else {
+                                "closed"
+                            };
+                            println!(
+                                "{:<22}{:<12}{:>10}{:>14}  {}",
+                                session.id,
+                                state,
+                                session.request_count,
+                                session.bytes_captured,
+                                session.name
+                            );
+                        }
+                    }
                 }
             }
             Ok(())

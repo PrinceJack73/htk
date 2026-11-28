@@ -2394,7 +2394,7 @@ class _OrphanProxyBanner extends StatelessWidget {
   }
 }
 
-class _SessionsOverlay extends StatelessWidget {
+class _SessionsOverlay extends StatefulWidget {
   const _SessionsOverlay({
     required this.source,
     required this.onSelect,
@@ -2406,23 +2406,112 @@ class _SessionsOverlay extends StatelessWidget {
   final VoidCallback onClose;
 
   @override
+  State<_SessionsOverlay> createState() => _SessionsOverlayState();
+}
+
+class _SessionsOverlayState extends State<_SessionsOverlay> {
+  final TextEditingController _rename = TextEditingController();
+  String? _renamingId;
+  String? _confirmDeleteId;
+  String? _busyId;
+  final Map<String, String> _messages = {};
+
+  @override
+  void dispose() {
+    _rename.dispose();
+    super.dispose();
+  }
+
+  void _startRename(Session session) {
+    _rename.text = session.name;
+    _rename.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: _rename.text.length,
+    );
+    setState(() {
+      _renamingId = session.id;
+      _confirmDeleteId = null;
+      _messages.remove(session.id);
+    });
+  }
+
+  Future<void> _submitRename(Session session) async {
+    final source = widget.source;
+    final name = _rename.text.trim();
+    if (source == null) return;
+    if (name.isEmpty) {
+      setState(() => _messages[session.id] = 'Name must not be empty');
+      return;
+    }
+    setState(() => _busyId = session.id);
+    try {
+      await source.renameSession(session.id, name);
+      if (!mounted) return;
+      setState(() {
+        _renamingId = null;
+        _messages.remove(session.id);
+      });
+    } catch (exception) {
+      if (!mounted) return;
+      setState(() => _messages[session.id] = 'Rename failed: $exception');
+    } finally {
+      if (mounted) setState(() => _busyId = null);
+    }
+  }
+
+  Future<void> _delete(Session session) async {
+    final source = widget.source;
+    if (source == null) return;
+    setState(() => _busyId = session.id);
+    try {
+      await source.deleteSession(session.id);
+      if (!mounted) return;
+      setState(() {
+        _confirmDeleteId = null;
+        _messages.remove(session.id);
+      });
+    } catch (exception) {
+      if (!mounted) return;
+      setState(() => _messages[session.id] = 'Delete failed: $exception');
+    } finally {
+      if (mounted) setState(() => _busyId = null);
+    }
+  }
+
+  Future<void> _export(Session session) async {
+    final source = widget.source;
+    if (source == null) return;
+    setState(() => _busyId = session.id);
+    try {
+      final path = await source.exportHar(session.id, name: session.name);
+      if (!mounted) return;
+      setState(() => _messages[session.id] = 'Saved $path');
+    } catch (exception) {
+      if (!mounted) return;
+      setState(() => _messages[session.id] = 'Export failed: $exception');
+    } finally {
+      if (mounted) setState(() => _busyId = null);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
-    final source = this.source;
+    final source = widget.source;
     final sessions = source?.sessions ?? const [];
 
     return Stack(
       children: [
         Positioned.fill(
           child: GestureDetector(
-            onTap: onClose,
+            onTap: widget.onClose,
             child: const ColoredBox(color: Color(0x8C000000)),
           ),
         ),
         Center(
           child: Container(
             width: 560,
-            constraints: const BoxConstraints(maxHeight: 520),
+            constraints: const BoxConstraints(maxHeight: 560),
             padding: const EdgeInsets.all(HtkSpace.x5),
             decoration: BoxDecoration(
               color: c.overlay,
@@ -2437,7 +2526,7 @@ class _SessionsOverlay extends StatelessWidget {
                   children: [
                     const HtkLabel('Sessions'),
                     const Spacer(),
-                    RailButton(icon: HtkIcon.close, onTap: onClose),
+                    RailButton(icon: HtkIcon.close, onTap: widget.onClose),
                   ],
                 ),
                 const SizedBox(height: HtkSpace.x3),
@@ -2456,139 +2545,8 @@ class _SessionsOverlay extends StatelessWidget {
                     child: ListView.builder(
                       shrinkWrap: true,
                       itemCount: sessions.length,
-                      itemBuilder: (context, index) {
-                        final session = sessions[index];
-                        final selected = session.id == source?.sessionId;
-                        final active = session.id == source?.activeSessionId;
-                        final closed = session.endedAtUnixMs > 0;
-                        final paused =
-                            active && !closed && source?.recording == false;
-                        final color = closed
-                            ? c.textTertiary
-                            : paused
-                            ? c.warn
-                            : c.signal;
-                        final state = closed
-                            ? 'closed'
-                            : paused
-                            ? 'paused'
-                            : 'recording';
-                        final startedAt = session.startedAtUnixMs > 0
-                            ? relativeTimeLabel(
-                                DateTime.fromMillisecondsSinceEpoch(
-                                  session.startedAtUnixMs.toInt(),
-                                ),
-                              )
-                            : '';
-                        return GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: () => onSelect(session.id),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: HtkSpace.x2,
-                              vertical: HtkSpace.x2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: selected
-                                  ? c.raised
-                                  : const Color(0x00000000),
-                              borderRadius: const BorderRadius.all(
-                                HtkRadius.control,
-                              ),
-                            ),
-                            child: Row(
-                              children: [
-                                StatusDot(color: color),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Row(
-                                        children: [
-                                          Flexible(
-                                            child: Text(
-                                              session.name.isEmpty
-                                                  ? session.id
-                                                  : session.name,
-                                              style: HtkType.bodyMedium
-                                                  .copyWith(
-                                                    color: c.textPrimary,
-                                                  ),
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                            ),
-                                          ),
-                                          if (selected) ...[
-                                            const SizedBox(width: 6),
-                                            _HeaderTag(
-                                              label: 'current',
-                                              color: c.signal,
-                                            ),
-                                          ],
-                                        ],
-                                      ),
-                                      Row(
-                                        children: [
-                                          Flexible(
-                                            child: Text(
-                                              session.id,
-                                              style: HtkType.numeric.copyWith(
-                                                color: c.textTertiary,
-                                              ),
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                            ),
-                                          ),
-                                          if (startedAt.isNotEmpty) ...[
-                                            const SizedBox(width: 8),
-                                            Text(
-                                              startedAt,
-                                              style: HtkType.numeric.copyWith(
-                                                color: c.textTertiary,
-                                              ),
-                                            ),
-                                          ],
-                                        ],
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                const SizedBox(width: HtkSpace.x2),
-                                Column(
-                                  crossAxisAlignment: CrossAxisAlignment.end,
-                                  children: [
-                                    Text(
-                                      '${session.requestCount.toInt()} req',
-                                      style: HtkType.numeric.copyWith(
-                                        color: c.textSecondary,
-                                      ),
-                                    ),
-                                    Text(
-                                      '${session.bytesCaptured.toInt()} B',
-                                      style: HtkType.numeric.copyWith(
-                                        color: c.textTertiary,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(width: HtkSpace.x3),
-                                SizedBox(
-                                  width: 64,
-                                  child: Text(
-                                    state,
-                                    textAlign: TextAlign.right,
-                                    style: HtkType.numeric.copyWith(
-                                      color: color,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
+                      itemBuilder: (context, index) =>
+                          _sessionRow(context, sessions[index], source),
                     ),
                   ),
                 const SizedBox(height: HtkSpace.x3),
@@ -2602,6 +2560,235 @@ class _SessionsOverlay extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _sessionRow(
+    BuildContext context,
+    Session session,
+    LiveCaptureSource? source,
+  ) {
+    final c = HtkTheme.of(context).c;
+    final selected = session.id == source?.sessionId;
+    final active = session.id == source?.activeSessionId;
+    final closed = session.endedAtUnixMs > 0;
+    final paused = active && !closed && source?.recording == false;
+    final color = closed
+        ? c.textTertiary
+        : paused
+        ? c.warn
+        : c.signal;
+    final state = closed
+        ? 'closed'
+        : paused
+        ? 'paused'
+        : 'recording';
+    final startedAt = session.startedAtUnixMs > 0
+        ? relativeTimeLabel(
+            DateTime.fromMillisecondsSinceEpoch(
+              session.startedAtUnixMs.toInt(),
+            ),
+          )
+        : '';
+    final name = session.name.isEmpty ? session.id : session.name;
+    final busy = _busyId == session.id;
+    final message = _messages[session.id];
+
+    return Container(
+      padding: const EdgeInsets.symmetric(
+        horizontal: HtkSpace.x2,
+        vertical: HtkSpace.x2,
+      ),
+      decoration: BoxDecoration(
+        color: selected ? c.raised : const Color(0x00000000),
+        borderRadius: const BorderRadius.all(HtkRadius.control),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => widget.onSelect(session.id),
+            child: Row(
+              children: [
+                StatusDot(color: color),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              name,
+                              style: HtkType.bodyMedium.copyWith(
+                                color: c.textPrimary,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          if (selected) ...[
+                            const SizedBox(width: 6),
+                            _HeaderTag(label: 'current', color: c.signal),
+                          ],
+                        ],
+                      ),
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              session.id,
+                              style: HtkType.numeric.copyWith(
+                                color: c.textTertiary,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          if (startedAt.isNotEmpty) ...[
+                            const SizedBox(width: 8),
+                            Text(
+                              startedAt,
+                              style: HtkType.numeric.copyWith(
+                                color: c.textTertiary,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Text(
+                      '${session.requestCount.toInt()} req',
+                      style: HtkType.numeric.copyWith(color: c.textSecondary),
+                    ),
+                    Text(
+                      '${session.bytesCaptured.toInt()} B',
+                      style: HtkType.numeric.copyWith(color: c.textTertiary),
+                    ),
+                  ],
+                ),
+                const SizedBox(width: HtkSpace.x3),
+                SizedBox(
+                  width: 64,
+                  child: Text(
+                    state,
+                    textAlign: TextAlign.right,
+                    style: HtkType.numeric.copyWith(color: color),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          // The active session is controlled from the command bar; only
+          // historical sessions get destructive actions.
+          if (!active) ...[
+            const SizedBox(height: HtkSpace.x1),
+            if (_renamingId == session.id)
+              Row(
+                children: [
+                  Expanded(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        border: Border.all(color: c.hairline),
+                        borderRadius: const BorderRadius.all(HtkRadius.control),
+                      ),
+                      child: HtkTextField(
+                        key: ValueKey('session-rename-field-${session.id}'),
+                        controller: _rename,
+                        autofocus: true,
+                        placeholder: 'Session name',
+                        onSubmitted: (_) => _submitRename(session),
+                        onCancel: () => setState(() => _renamingId = null),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: HtkSpace.x1),
+                  HtkButton(
+                    key: ValueKey('session-rename-save-${session.id}'),
+                    label: 'Save',
+                    kind: HtkButtonKind.outline,
+                    onPressed: busy ? null : () => _submitRename(session),
+                  ),
+                  HtkButton(
+                    label: 'Cancel',
+                    onPressed: () => setState(() => _renamingId = null),
+                  ),
+                ],
+              )
+            else if (_confirmDeleteId == session.id)
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Delete “$name”? Its exchanges and unreferenced bodies '
+                      'are removed.',
+                      style: HtkType.body.copyWith(color: c.danger),
+                    ),
+                  ),
+                  const SizedBox(width: HtkSpace.x1),
+                  HtkButton(
+                    key: ValueKey('session-delete-confirm-${session.id}'),
+                    label: 'Delete',
+                    kind: HtkButtonKind.outline,
+                    onPressed: busy ? null : () => _delete(session),
+                  ),
+                  HtkButton(
+                    label: 'Cancel',
+                    onPressed: () => setState(() => _confirmDeleteId = null),
+                  ),
+                ],
+              )
+            else
+              Row(
+                children: [
+                  const Spacer(),
+                  HtkButton(
+                    key: ValueKey('session-rename-${session.id}'),
+                    label: 'Rename',
+                    onPressed: busy ? null : () => _startRename(session),
+                  ),
+                  HtkButton(
+                    key: ValueKey('session-export-${session.id}'),
+                    label: 'Export HAR',
+                    onPressed: busy ? null : () => _export(session),
+                  ),
+                  HtkButton(
+                    key: ValueKey('session-delete-${session.id}'),
+                    label: 'Delete',
+                    onPressed: busy
+                        ? null
+                        : () => setState(() {
+                            _confirmDeleteId = session.id;
+                            _renamingId = null;
+                            _messages.remove(session.id);
+                          }),
+                  ),
+                ],
+              ),
+            if (message != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  message,
+                  key: ValueKey('session-message-${session.id}'),
+                  style: HtkType.numeric.copyWith(
+                    color: message.contains('failed')
+                        ? c.danger
+                        : c.textTertiary,
+                  ),
+                ),
+              ),
+          ],
+        ],
+      ),
     );
   }
 }
