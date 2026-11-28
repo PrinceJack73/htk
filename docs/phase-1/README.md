@@ -22,7 +22,7 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | WebSocket pass-through: `Upgrade` preserved, `101` relayed, bidirectional tunnel, handshake captured | `tests/websocket.rs` (local echo origin) |
 | Content-Encoding decoding before storage (gzip, deflate, br, zstd, stacked, 4 MiB cap) | gzip 412 B wire body stored as 577 B `<!doctype html>`; unit tests round-trip and fall back on corrupt/unknown |
 | Bounded, batched capture writer; JSONL + SQLite off the request path | `capture.rs` / `store.rs` tests; `docs/phase-1/batching.md` |
-| Replay (`ReplayExchange` / `htk replay`) | direct-to-origin HTTP/1.1, header/body overrides; unit test + daemon e2e |
+| Replay (`ReplayExchange` / `htk replay`) | direct-to-origin HTTP/1.1, header/body overrides; replays are recorded as new exchanges and streamed to the active session |
 | HAR 1.2 export (`ExportSession` / `htk export`) | text inlined, binary base64; 3 unit tests + daemon e2e |
 
 ## Next

@@ -6,6 +6,8 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/widgets.dart';
@@ -23,13 +25,21 @@ import 'capture_row.dart';
 enum _InspectorTab { overview, headers, body }
 
 class LiveCaptureScreen extends StatefulWidget {
-  const LiveCaptureScreen({super.key, this.connect, this.system});
+  const LiveCaptureScreen({
+    super.key,
+    this.connect,
+    this.system,
+    this.monacoEnabled = true,
+  });
 
   /// Overridable for tests and for pointing at a different daemon.
   final Future<LiveCaptureSource> Function()? connect;
 
   /// System integration (proxy/trust); injectable for tests.
   final SystemIntegration? system;
+
+  /// Tests disable the WebView-hosted editor (no platform channel).
+  final bool monacoEnabled;
 
   @override
   State<LiveCaptureScreen> createState() => _LiveCaptureScreenState();
@@ -45,6 +55,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool _setupBusy = false;
   bool _orphanProxy = false;
   bool _sessionsOpen = false;
+  bool _replayBusy = false;
+  String? _replayStatus;
+  final MonacoController _bodyController = MonacoController();
   String? _orphanService;
   bool _proxyEnabledByUs = false;
   late final AppLifecycleListener _lifecycle;
@@ -181,6 +194,52 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _source?.dispose();
     _scroll.dispose();
     super.dispose();
+  }
+
+  Future<void> _selectRow(int index) async {
+    setState(() => _replayStatus = null);
+    await _source?.select(index);
+  }
+
+  Future<void> _replay() async {
+    final source = _source;
+    final id = source?.selectedId;
+    if (source == null || id == null) return;
+
+    setState(() {
+      _replayBusy = true;
+      _replayStatus = null;
+    });
+
+    try {
+      Uint8List? override;
+      if (widget.monacoEnabled) {
+        final edited = await _bodyController.getValue();
+        final original = source.selectedBody ?? '';
+        // An editor that is still loading returns ''; never replay an empty
+        // body by accident.
+        if (edited != original && (edited.isNotEmpty || original.isEmpty)) {
+          override = Uint8List.fromList(utf8.encode(edited));
+        }
+      }
+
+      final result = await source.replay(id, body: override);
+      if (!mounted) return;
+      if (!result.hasCompleted()) {
+        setState(() => _replayStatus = 'Replay sent');
+        return;
+      }
+      final completed = result.completed;
+      setState(() {
+        _replayStatus = 'Replay → ${completed.statusCode} in '
+            '${completed.hasTiming() ? completed.timing.ttfbMs : 0} ms';
+      });
+    } catch (exception) {
+      if (!mounted) return;
+      setState(() => _replayStatus = 'Replay failed: $exception');
+    } finally {
+      if (mounted) setState(() => _replayBusy = false);
+    }
   }
 
   Future<void> _openSessions() async {
@@ -388,7 +447,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                   itemCount: rows.length,
                   itemBuilder: (context, index) => GestureDetector(
                     behavior: HitTestBehavior.opaque,
-                    onTap: () => source.select(index),
+                    onTap: () => _selectRow(index),
                     child: CaptureRow(
                       exchange: rows[index],
                       selected: source.selected == index,
@@ -544,40 +603,82 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
 
   Widget _buildBody(LiveCaptureSource source, CapturedExchange exchange) {
     final c = HtkTheme.of(context).c;
+    final body = source.selectedBody;
+
+    final Widget content;
     if (source.selectedBodyLoading) {
-      return const _EmptyState(title: 'Loading body', detail: '');
-    }
-    if (source.selectedBodyError != null) {
-      return _EmptyState(
+      content = const _EmptyState(title: 'Loading body', detail: '');
+    } else if (source.selectedBodyError != null) {
+      content = _EmptyState(
         title: 'Could not load body',
         detail: source.selectedBodyError!,
       );
-    }
-    final body = source.selectedBody;
-    if (body == null) {
-      return _EmptyState(
+    } else if (body == null) {
+      content = _EmptyState(
         title: source.selectedHasBlob ? 'Body not loaded' : 'No body captured',
         detail: source.selectedHasBlob
             ? 'Select the row to fetch it.'
             : 'Bodies over 1 MiB are not stored.',
       );
-    }
-
-    if (body.startsWith('<binary')) {
-      return SingleChildScrollView(
+    } else if (body.startsWith('<binary') || !widget.monacoEnabled) {
+      content = SingleChildScrollView(
         padding: const EdgeInsets.all(HtkSpace.x3),
         child: Text(
           body,
           style: HtkType.dataStyle.copyWith(color: c.textPrimary, height: 1.45),
         ),
       );
+    } else {
+      content = MonacoPane(
+        key: ValueKey('monaco-${_languageFor(exchange, body)}'),
+        text: body,
+        language: _languageFor(exchange, body),
+        controller: _bodyController,
+      );
     }
 
-    final language = _languageFor(exchange, body);
-    return MonacoPane(
-      key: ValueKey('monaco-$language'),
-      text: body,
-      language: language,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          height: 36,
+          padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+          color: c.surface,
+          child: Row(
+            children: [
+              HtkButton(
+                label: 'Replay',
+                icon: HtkIcon.play,
+                kind: HtkButtonKind.outline,
+                onPressed: _replayBusy ? null : _replay,
+              ),
+              const SizedBox(width: HtkSpace.x2),
+              if (_replayBusy)
+                Text(
+                  'Replaying…',
+                  style: HtkType.numeric.copyWith(color: c.textSecondary),
+                )
+              else if (_replayStatus != null)
+                Expanded(
+                  child: Text(
+                    _replayStatus!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: HtkType.numeric.copyWith(
+                      color: _replayStatus!.startsWith('Replay failed')
+                          ? c.danger
+                          : c.textSecondary,
+                    ),
+                  ),
+                )
+              else
+                const Spacer(),
+            ],
+          ),
+        ),
+        const Hairline(),
+        Expanded(child: content),
+      ],
     );
   }
 

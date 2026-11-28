@@ -89,6 +89,16 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1r — Replay from the UI: **PASS**
+
+- `ReplayExchange` remains the engine; the daemon now records each replay as a fresh exchange (`rp_…`) into
+  the active session, so it appears in the list and survives in the store.
+- Dart client gained `replayExchange`; the inspector has a **Replay** button in the body toolbar. If the
+  Monaco body was edited, the editor value is sent as `override_body_bytes`; an editor that is still loading
+  can never send an empty body by accident.
+- Verified: widget test asserts the RPC id and result text; the real smoke test replays the captured request,
+  gets 200, and sees the new row arrive over the live stream.
+
 ## S5 — Monaco editor seam: **PASS**
 
 - Monaco 0.52 runs in a macOS WKWebView (`webview_flutter` 4.14.1, official plugin) with the product theme.

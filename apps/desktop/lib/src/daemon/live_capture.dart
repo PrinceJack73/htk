@@ -195,6 +195,20 @@ class LiveCaptureSource extends ChangeNotifier {
     }
   }
 
+  /// Replay a stored exchange; edits are sent as a body override.
+  Future<ReplayResult> replay(
+    String exchangeId, {
+    List<(String, String)> headers = const [],
+    Uint8List? body,
+  }) async {
+    final result = await client.replayExchange(
+      exchangeId,
+      headers: headers,
+      body: body,
+    );
+    return result;
+  }
+
   /// User-initiated retry from the error panel.
   Future<void> reconnect() => start();
 
@@ -227,6 +241,9 @@ class LiveCaptureSource extends ChangeNotifier {
   }
 
   List<CapturedExchange> get rows => List.unmodifiable(_rows);
+
+  String? get selectedId =>
+      selected >= 0 && selected < _order.length ? _order[selected] : null;
 
   CapturedExchange? get selectedExchange =>
       selected >= 0 && selected < _rows.length ? _rows[selected] : null;

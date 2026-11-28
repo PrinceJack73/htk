@@ -594,8 +594,12 @@ impl CaptureService for Daemon {
         .ok_or_else(|| Status::not_found("unknown exchange"))?;
 
         let now_ms = chrono::Utc::now().timestamp_millis();
+        let replay_id = format!(
+            "rp_{now_ms}_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
         let started = ExchangeStarted {
-            exchange_id: outcome.exchange.id.clone(),
+            exchange_id: replay_id.clone(),
             started_at_unix_ms: now_ms,
             method: outcome.exchange.method.clone(),
             url: outcome.exchange.url.clone(),
@@ -604,28 +608,26 @@ impl CaptureService for Daemon {
             client_address: "replay".to_string(),
             parent_exchange_id: String::new(),
         };
-        let request_blob = if outcome.request_body.is_empty() {
+        let request_stored = if outcome.request_body.is_empty() {
             None
         } else {
-            Some(to_proto_blob(
-                &self
-                    .store
+            Some(
+                self.store
                     .put_blob(&outcome.request_body)
                     .map_err(|error| Status::internal(error.to_string()))?,
-            ))
+            )
         };
-        let response_blob = if outcome.response.body.is_empty() {
+        let response_stored = if outcome.response.body.is_empty() {
             None
         } else {
-            Some(to_proto_blob(
-                &self
-                    .store
+            Some(
+                self.store
                     .put_blob(&outcome.response.body)
                     .map_err(|error| Status::internal(error.to_string()))?,
-            ))
+            )
         };
         let completed = ExchangeCompleted {
-            exchange_id: outcome.exchange.id.clone(),
+            exchange_id: replay_id.clone(),
             ended_at_unix_ms: now_ms + outcome.response.duration_ms as i64,
             status_code: outcome.response.status as u32,
             response_body_bytes: outcome.response.body.len() as u64,
@@ -633,9 +635,31 @@ impl CaptureService for Daemon {
                 ttfb_ms: outcome.response.duration_ms.min(u32::MAX as u64) as u32,
                 ..Default::default()
             }),
-            request_body: request_blob,
-            response_body: response_blob,
+            request_body: request_stored.as_ref().map(to_proto_blob),
+            response_body: response_stored.as_ref().map(to_proto_blob),
         };
+
+        // Replays are first-class traffic: record them so they appear as rows
+        // in the active session and survive alongside captures.
+        self.capture.record(&Exchange {
+            id: replay_id,
+            started_at: chrono::Local::now()
+                .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
+                .to_string(),
+            duration_ms: outcome.response.duration_ms,
+            tls: outcome.exchange.tls,
+            method: outcome.exchange.method.clone(),
+            url: outcome.exchange.url.clone(),
+            status: outcome.response.status,
+            request_headers: outcome.exchange.request_headers.clone(),
+            response_headers: outcome.response.headers.clone(),
+            request_body_bytes: outcome.request_body.len(),
+            response_body_bytes: outcome.response.body.len(),
+            client: "replay".to_string(),
+            session_id: None,
+            request_body: request_stored,
+            response_body: response_stored,
+        });
 
         Ok(Response::new(ReplayResult {
             started: Some(started),

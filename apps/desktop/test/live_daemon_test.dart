@@ -55,6 +55,19 @@ void main() {
       final sessionId = source.sessionId!;
       await source.selectSession(sessionId);
       expect(source.rows, isNotEmpty);
+      await source.select(0);
+
+      // Replay is first-class traffic: it is recorded and streamed back.
+      final beforeReplay = source.rows.length;
+      final replayed = await source.replay(source.selectedId!);
+      expect(replayed.hasCompleted(), isTrue);
+      expect(replayed.completed.statusCode, 200);
+      for (var attempt = 0;
+          attempt < 100 && source.rows.length <= beforeReplay;
+          attempt++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(source.rows.length, greaterThan(beforeReplay));
 
       // Pause: the proxy still relays, but nothing is recorded.
       final before = source.rows.length;

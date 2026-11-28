@@ -16,6 +16,8 @@ class _FakeClient implements CaptureClient {
   final controller = StreamController<CaptureEvent>.broadcast();
   String? requestedBlob;
   bool paused = false;
+  String? lastReplayId;
+  Uint8List? lastReplayBody;
   List<StoredExchange> storedExchanges = const [];
 
   @override
@@ -28,6 +30,24 @@ class _FakeClient implements CaptureClient {
         proxyPort: 8081,
         caPath: '/tmp/htk-ca.pem',
       );
+
+  @override
+  Future<ReplayResult> replayExchange(
+    String exchangeId, {
+    List<(String, String)> headers = const [],
+    Uint8List? body,
+  }) async {
+    lastReplayId = exchangeId;
+    lastReplayBody = body;
+    return ReplayResult(
+      completed: ExchangeCompleted(
+        exchangeId: exchangeId,
+        statusCode: 200,
+        responseBodyBytes: Int64(2),
+        timing: Timing(ttfbMs: 5),
+      ),
+    );
+  }
 
   @override
   Future<List<Session>> listSessions({int limit = 20}) async => [
@@ -289,6 +309,51 @@ void main() {
     expect(find.text('SESSIONS'), findsOneWidget);
     expect(find.text('sess_test'), findsOneWidget);
     expect(find.text('1 req'), findsOneWidget);
+  });
+
+  testWidgets('replays the selected exchange', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(_started('ex_1', 'GET', 'https://api.example.com/items'));
+    client.controller.add(_headers('ex_1', 200));
+    client.controller.add(_completed('ex_1', 200, 16, 'blob_1'));
+
+    await tester.pumpWidget(
+      HtkThemeScope(
+        brightness: Brightness.dark,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(1440, 900)),
+            child: LiveCaptureScreen(
+              connect: () async => source,
+              system: _FakeSystem(),
+              monacoEnabled: false,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.textContaining('api.example.com').last);
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('Replay'), findsOneWidget);
+    await tester.tap(find.text('Replay'));
+    await tester.pump();
+    await tester.pump();
+
+    expect(client.lastReplayId, 'ex_1');
+    expect(find.textContaining('Replay → 200'), findsOneWidget);
   });
 
   testWidgets('warns and recovers when the proxy outlives the daemon', (
