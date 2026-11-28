@@ -220,4 +220,42 @@ void main() {
     await tester.pump();
     expect(find.text('Remove trust'), findsOneWidget);
   });
+
+  testWidgets('warns and recovers when the proxy outlives the daemon', (
+    tester,
+  ) async {
+    final system = _FakeSystem()..proxyEnabled = true;
+
+    await tester.pumpWidget(
+      HtkThemeScope(
+        brightness: Brightness.dark,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(1440, 900)),
+            child: LiveCaptureScreen(
+              connect: () async => throw StateError('daemon offline'),
+              system: system,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(
+      find.textContaining('System proxy is on but the daemon is offline'),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text('Disable proxy'));
+    await tester.pump();
+    await tester.pump();
+    expect(system.proxyEnabled, isFalse);
+    expect(
+      find.textContaining('System proxy is on but the daemon is offline'),
+      findsNothing,
+    );
+  });
 }

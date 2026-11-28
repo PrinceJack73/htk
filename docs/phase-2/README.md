@@ -69,6 +69,14 @@ security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db 
 security remove-trusted-cert ~/.htk/ca/ca.pem
 ```
 
+Safety net:
+
+- The app shows a warning bar with **Disable proxy** whenever a loopback proxy is on but the daemon is
+  unreachable (including at startup, before any connection succeeds).
+- Quitting the app disables a proxy that the app itself enabled (`AppLifecycleListener.onExitRequested`).
+- `htk system-proxy off` is the recovery path when the app is already closed, and `htk system-proxy on`
+  does the opposite.
+
 Recovery if the daemon stops while the system proxy is on:
 
 ```sh

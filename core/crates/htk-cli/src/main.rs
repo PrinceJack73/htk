@@ -6,6 +6,7 @@ use htk_core::{init_crypto, run_bench, BenchConfig, Ca, CaptureBus, ProxyConfig}
 use tracing_subscriber::{fmt, EnvFilter};
 
 mod daemon;
+mod system_proxy;
 
 #[derive(Parser)]
 #[command(
@@ -56,6 +57,12 @@ enum Command {
         /// Print machine-readable JSON.
         #[arg(long)]
         json: bool,
+    },
+
+    /// Turn the macOS system proxy on or off (recovery when the app is closed).
+    SystemProxy {
+        #[command(subcommand)]
+        action: SystemProxyAction,
     },
 
     /// Run the capture daemon (proxy + gRPC control plane).
@@ -227,6 +234,25 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum SystemProxyAction {
+    /// Point the system proxy at the daemon.
+    On {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8081)]
+        port: u16,
+        /// Network service name; defaults to the one behind the default route.
+        #[arg(long)]
+        service: Option<String>,
+    },
+    /// Turn the system proxy off.
+    Off {
+        #[arg(long)]
+        service: Option<String>,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     init_tracing();
@@ -268,6 +294,33 @@ async fn main() -> Result<()> {
                 max_body_bytes: 1024 * 1024,
             })
             .await
+        }
+        Command::SystemProxy { action } => {
+            let (enabled, target, service) = match action {
+                SystemProxyAction::On {
+                    host,
+                    port,
+                    service,
+                } => (true, system_proxy::ProxyTarget { host, port }, service),
+                SystemProxyAction::Off { service } => (
+                    false,
+                    system_proxy::ProxyTarget {
+                        host: "127.0.0.1".to_string(),
+                        port: 8081,
+                    },
+                    service,
+                ),
+            };
+            let service = system_proxy::set(enabled, &target, service.as_deref())?;
+            if enabled {
+                println!(
+                    "system proxy on for {service} -> {}:{}",
+                    target.host, target.port
+                );
+            } else {
+                println!("system proxy off for {service}");
+            }
+            Ok(())
         }
         Command::Daemon {
             socket,

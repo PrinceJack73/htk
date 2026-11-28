@@ -103,7 +103,11 @@ cd apps/desktop && flutter run -d macos -t lib/live_main.dart
 ```
 
 Use the **System** button in the app to enable the macOS system proxy and trust the CA (both need an
-administrator prompt). `lib/main.dart` remains the static design spike. See
+administrator prompt). If the proxy is ever left on after the daemon stops, browsing breaks; recover with:
+
+```sh
+cd core && cargo run -p htk-cli -- system-proxy off
+``` `lib/main.dart` remains the static design spike. See
 [`docs/phase-2`](docs/phase-2/README.md).
 
 ## Documents

@@ -5,6 +5,9 @@
 /// but reads rows from [LiveCaptureSource] instead of sample data.
 library;
 
+import 'dart:async';
+import 'dart:ui' show AppExitResponse;
+
 import 'package:flutter/widgets.dart';
 
 import '../data/capture_sample.dart';
@@ -39,6 +42,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   late final SystemIntegration _system = widget.system ?? MacosSystem();
   bool _setupOpen = false;
   bool _setupBusy = false;
+  bool _orphanProxy = false;
+  String? _orphanService;
+  bool _proxyEnabledByUs = false;
+  late final AppLifecycleListener _lifecycle;
   String? _setupError;
   String? _service;
   ProxyStatus? _proxy;
@@ -50,6 +57,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   @override
   void initState() {
     super.initState();
+    _lifecycle = AppLifecycleListener(onExitRequested: _handleExitRequested);
     _connect();
   }
 
@@ -72,10 +80,78 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         _error = '$exception';
         _connecting = false;
       });
+      unawaited(_checkOrphanProxy());
     }
   }
 
+  /// If the daemon is unreachable but a loopback proxy is still enabled, the
+  /// machine cannot browse. Surface it and offer one-click recovery.
+  Future<void> _checkOrphanProxy() async {
+    if (_source?.connected == true) {
+      if (mounted && _orphanProxy) setState(() => _orphanProxy = false);
+      return;
+    }
+    try {
+      final service = _service ?? await _system.primaryService();
+      final status = service == null ? null : await _system.proxyStatus(service);
+      final orphan = status != null && status.enabled && _isLoopback(status.host);
+      if (!mounted) return;
+      setState(() {
+        _service = service;
+        _orphanService = service;
+        _orphanProxy = orphan;
+      });
+    } catch (_) {
+      // Detection is best-effort; never block the UI on it.
+    }
+  }
+
+  static bool _isLoopback(String host) =>
+      host == '127.0.0.1' || host == 'localhost' || host == '::1';
+
+  Future<void> _disableOrphanProxy() async {
+    final service = _orphanService;
+    if (service == null) return;
+    setState(() => _setupBusy = true);
+    try {
+      await _system.setProxy(
+        service: service,
+        host: '127.0.0.1',
+        port: 8081,
+        enabled: false,
+      );
+      _proxyEnabledByUs = false;
+      if (mounted) setState(() => _orphanProxy = false);
+    } catch (exception) {
+      if (mounted) setState(() => _setupError = '$exception');
+    } finally {
+      if (mounted) setState(() => _setupBusy = false);
+    }
+  }
+
+  Future<AppExitResponse> _handleExitRequested() async {
+    if (_proxyEnabledByUs) {
+      try {
+        final service = _service ?? await _system.primaryService();
+        if (service != null) {
+          await _system.setProxy(
+            service: service,
+            host: '127.0.0.1',
+            port: 8081,
+            enabled: false,
+          );
+        }
+      } catch (_) {
+        // Best effort: the exit must not be blocked by a failed prompt.
+      }
+    }
+    return AppExitResponse.exit;
+  }
+
   void _onSourceChanged() {
+    if (_source?.connected == false) {
+      unawaited(_checkOrphanProxy());
+    }
     final count = _source?.rows.length ?? 0;
     final grew = count > _lastRowCount;
     _lastRowCount = count;
@@ -98,6 +174,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
 
   @override
   void dispose() {
+    _lifecycle.dispose();
     _source?.removeListener(_onSourceChanged);
     _source?.dispose();
     _scroll.dispose();
@@ -151,6 +228,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         port: daemon.proxyPort,
         enabled: enable,
       );
+      _proxyEnabledByUs = enable;
       await _refreshSystem();
     } catch (exception) {
       if (!mounted) return;
@@ -197,6 +275,13 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
             onOpenSetup: _openSetup,
           ),
           const Hairline(),
+          if (_orphanProxy) ...[
+            _OrphanProxyBanner(
+              busy: _setupBusy,
+              onDisable: _disableOrphanProxy,
+            ),
+            const Hairline(),
+          ],
           Expanded(
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -922,6 +1007,45 @@ class _SetupRow extends StatelessWidget {
         const SizedBox(height: HtkSpace.x2),
         Align(alignment: Alignment.centerLeft, child: action),
       ],
+    );
+  }
+}
+
+class _OrphanProxyBanner extends StatelessWidget {
+  const _OrphanProxyBanner({required this.busy, required this.onDisable});
+
+  final bool busy;
+  final VoidCallback onDisable;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Container(
+      padding: const EdgeInsets.symmetric(
+        horizontal: HtkSpace.x3,
+        vertical: HtkSpace.x1,
+      ),
+      color: c.warn.withValues(alpha: 0.08),
+      child: Row(
+        children: [
+          StatusDot(color: c.warn),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'System proxy is on but the daemon is offline — browsing will fail '
+              'until it is disabled.',
+              style: HtkType.body.copyWith(color: c.textPrimary),
+            ),
+          ),
+          const SizedBox(width: HtkSpace.x2),
+          HtkButton(
+            label: 'Disable proxy',
+            icon: HtkIcon.close,
+            kind: HtkButtonKind.outline,
+            onPressed: busy ? null : onDisable,
+          ),
+        ],
+      ),
     );
   }
 }
