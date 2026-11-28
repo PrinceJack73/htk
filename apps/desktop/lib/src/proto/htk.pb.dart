@@ -1929,6 +1929,264 @@ class SessionExchangesResponse extends $pb.GeneratedMessage {
   $pb.PbList<StoredExchange> get exchanges => $_getList(0);
 }
 
+class WebSocketFramesRequest extends $pb.GeneratedMessage {
+  factory WebSocketFramesRequest({
+    $core.String? exchangeId,
+    $core.int? limit,
+  }) {
+    final result = WebSocketFramesRequest._();
+    if (exchangeId != null) result.exchangeId = exchangeId;
+    if (limit != null) result.limit = limit;
+    return result;
+  }
+
+  WebSocketFramesRequest._();
+
+  factory WebSocketFramesRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      WebSocketFramesRequest()..mergeFromBuffer(data, registry);
+  factory WebSocketFramesRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      WebSocketFramesRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'WebSocketFramesRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: WebSocketFramesRequest.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'exchangeId')
+    ..aI(2, _omitFieldNames ? '' : 'limit', fieldType: $pb.PbFieldType.OU3)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  WebSocketFramesRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  WebSocketFramesRequest copyWith(
+          void Function(WebSocketFramesRequest) updates) =>
+      super.copyWith((message) => updates(message as WebSocketFramesRequest))
+          as WebSocketFramesRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated(
+      'Use WebSocketFramesRequest() / WebSocketFramesRequest.new instead')
+  static WebSocketFramesRequest create() => WebSocketFramesRequest._();
+  static $pb.GeneratedMessage $_createMessage() => WebSocketFramesRequest._();
+  @$core.override
+  WebSocketFramesRequest createEmptyInstance() => WebSocketFramesRequest._();
+  @$core.pragma('dart2js:noInline')
+  static WebSocketFramesRequest getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<WebSocketFramesRequest>(
+          WebSocketFramesRequest.$_createMessage);
+  static WebSocketFramesRequest? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get exchangeId => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set exchangeId($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasExchangeId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearExchangeId() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.int get limit => $_getIZ(1);
+  @$pb.TagNumber(2)
+  set limit($core.int value) => $_setUnsignedInt32(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasLimit() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearLimit() => $_clearField(2);
+}
+
+class WebSocketFrame extends $pb.GeneratedMessage {
+  factory WebSocketFrame({
+    $fixnum.Int64? sequence,
+    $core.bool? clientToServer,
+    $core.int? opcode,
+    $fixnum.Int64? length,
+    $fixnum.Int64? timestampMs,
+    $core.List<$core.int>? preview,
+    $core.bool? truncated,
+  }) {
+    final result = WebSocketFrame._();
+    if (sequence != null) result.sequence = sequence;
+    if (clientToServer != null) result.clientToServer = clientToServer;
+    if (opcode != null) result.opcode = opcode;
+    if (length != null) result.length = length;
+    if (timestampMs != null) result.timestampMs = timestampMs;
+    if (preview != null) result.preview = preview;
+    if (truncated != null) result.truncated = truncated;
+    return result;
+  }
+
+  WebSocketFrame._();
+
+  factory WebSocketFrame.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      WebSocketFrame()..mergeFromBuffer(data, registry);
+  factory WebSocketFrame.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      WebSocketFrame()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'WebSocketFrame',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: WebSocketFrame.$_createMessage)
+    ..a<$fixnum.Int64>(
+        1, _omitFieldNames ? '' : 'sequence', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..aOB(2, _omitFieldNames ? '' : 'clientToServer')
+    ..aI(3, _omitFieldNames ? '' : 'opcode', fieldType: $pb.PbFieldType.OU3)
+    ..a<$fixnum.Int64>(4, _omitFieldNames ? '' : 'length', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..aInt64(5, _omitFieldNames ? '' : 'timestampMs')
+    ..a<$core.List<$core.int>>(
+        6, _omitFieldNames ? '' : 'preview', $pb.PbFieldType.OY)
+    ..aOB(7, _omitFieldNames ? '' : 'truncated')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  WebSocketFrame clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  WebSocketFrame copyWith(void Function(WebSocketFrame) updates) =>
+      super.copyWith((message) => updates(message as WebSocketFrame))
+          as WebSocketFrame;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use WebSocketFrame() / WebSocketFrame.new instead')
+  static WebSocketFrame create() => WebSocketFrame._();
+  static $pb.GeneratedMessage $_createMessage() => WebSocketFrame._();
+  @$core.override
+  WebSocketFrame createEmptyInstance() => WebSocketFrame._();
+  @$core.pragma('dart2js:noInline')
+  static WebSocketFrame getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<WebSocketFrame>(
+          WebSocketFrame.$_createMessage);
+  static WebSocketFrame? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $fixnum.Int64 get sequence => $_getI64(0);
+  @$pb.TagNumber(1)
+  set sequence($fixnum.Int64 value) => $_setInt64(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasSequence() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearSequence() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.bool get clientToServer => $_getBF(1);
+  @$pb.TagNumber(2)
+  set clientToServer($core.bool value) => $_setBool(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasClientToServer() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearClientToServer() => $_clearField(2);
+
+  @$pb.TagNumber(3)
+  $core.int get opcode => $_getIZ(2);
+  @$pb.TagNumber(3)
+  set opcode($core.int value) => $_setUnsignedInt32(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasOpcode() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearOpcode() => $_clearField(3);
+
+  @$pb.TagNumber(4)
+  $fixnum.Int64 get length => $_getI64(3);
+  @$pb.TagNumber(4)
+  set length($fixnum.Int64 value) => $_setInt64(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasLength() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearLength() => $_clearField(4);
+
+  @$pb.TagNumber(5)
+  $fixnum.Int64 get timestampMs => $_getI64(4);
+  @$pb.TagNumber(5)
+  set timestampMs($fixnum.Int64 value) => $_setInt64(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasTimestampMs() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearTimestampMs() => $_clearField(5);
+
+  @$pb.TagNumber(6)
+  $core.List<$core.int> get preview => $_getN(5);
+  @$pb.TagNumber(6)
+  set preview($core.List<$core.int> value) => $_setBytes(5, value);
+  @$pb.TagNumber(6)
+  $core.bool hasPreview() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearPreview() => $_clearField(6);
+
+  @$pb.TagNumber(7)
+  $core.bool get truncated => $_getBF(6);
+  @$pb.TagNumber(7)
+  set truncated($core.bool value) => $_setBool(6, value);
+  @$pb.TagNumber(7)
+  $core.bool hasTruncated() => $_has(6);
+  @$pb.TagNumber(7)
+  void clearTruncated() => $_clearField(7);
+}
+
+class WebSocketFramesResponse extends $pb.GeneratedMessage {
+  factory WebSocketFramesResponse({
+    $core.Iterable<WebSocketFrame>? frames,
+  }) {
+    final result = WebSocketFramesResponse._();
+    if (frames != null) result.frames.addAll(frames);
+    return result;
+  }
+
+  WebSocketFramesResponse._();
+
+  factory WebSocketFramesResponse.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      WebSocketFramesResponse()..mergeFromBuffer(data, registry);
+  factory WebSocketFramesResponse.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      WebSocketFramesResponse()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'WebSocketFramesResponse',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: WebSocketFramesResponse.$_createMessage)
+    ..pPM<WebSocketFrame>(1, _omitFieldNames ? '' : 'frames',
+        subBuilder: WebSocketFrame.$_createMessage)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  WebSocketFramesResponse clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  WebSocketFramesResponse copyWith(
+          void Function(WebSocketFramesResponse) updates) =>
+      super.copyWith((message) => updates(message as WebSocketFramesResponse))
+          as WebSocketFramesResponse;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated(
+      'Use WebSocketFramesResponse() / WebSocketFramesResponse.new instead')
+  static WebSocketFramesResponse create() => WebSocketFramesResponse._();
+  static $pb.GeneratedMessage $_createMessage() => WebSocketFramesResponse._();
+  @$core.override
+  WebSocketFramesResponse createEmptyInstance() => WebSocketFramesResponse._();
+  @$core.pragma('dart2js:noInline')
+  static WebSocketFramesResponse getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<WebSocketFramesResponse>(
+          WebSocketFramesResponse.$_createMessage);
+  static WebSocketFramesResponse? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $pb.PbList<WebSocketFrame> get frames => $_getList(0);
+}
+
 /// A captured exchange read back from the store (no live-only fields).
 class StoredExchange extends $pb.GeneratedMessage {
   factory StoredExchange({

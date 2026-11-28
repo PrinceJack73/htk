@@ -36,6 +36,7 @@ abstract class CaptureClient {
   });
   Future<List<Session>> listSessions({int limit});
   Future<List<StoredExchange>> sessionExchanges(String sessionId, {int limit});
+  Future<List<WebSocketFrame>> wsFrames(String exchangeId, {int limit});
   Future<Session> startSession({String name});
   Future<Session> pauseSession();
   Future<Session> resumeSession();
@@ -151,6 +152,18 @@ class HtkClient implements CaptureClient {
       options: _options,
     );
     return response.exchanges;
+  }
+
+  @override
+  Future<List<WebSocketFrame>> wsFrames(
+    String exchangeId, {
+    int limit = 1000,
+  }) async {
+    final response = await _stub.getWebSocketFrames(
+      WebSocketFramesRequest(exchangeId: exchangeId, limit: limit),
+      options: _options,
+    );
+    return response.frames;
   }
 
   @override

@@ -24,7 +24,8 @@ use htk_proto::v1::{
     GetBlobRangeRequest, Header as ProtoHeader, ListSessionsRequest, ListSessionsResponse,
     ReplayExchangeRequest, ReplayResult, Session, SessionControlRequest, SessionExchangesRequest,
     SessionExchangesResponse, SessionState, StartSessionRequest, StopSessionRequest,
-    StoredExchange, StreamEventsRequest, Timing, UpdateFilterRequest,
+    StoredExchange, StreamEventsRequest, Timing, UpdateFilterRequest, WebSocketFrame,
+    WebSocketFramesRequest, WebSocketFramesResponse,
 };
 use tokio::net::TcpStream;
 use tokio_stream::{Stream, StreamExt};
@@ -546,6 +547,37 @@ impl CaptureService for Daemon {
 
         Ok(Response::new(SessionExchangesResponse {
             exchanges: exchanges.iter().map(to_stored_exchange).collect(),
+        }))
+    }
+
+    async fn get_web_socket_frames(
+        &self,
+        request: Request<WebSocketFramesRequest>,
+    ) -> Result<Response<WebSocketFramesResponse>, Status> {
+        authorize(&request, &self.token)?;
+        let request = request.into_inner();
+        if request.exchange_id.is_empty() {
+            return Err(Status::invalid_argument("exchange_id is required"));
+        }
+        let limit = request.limit.clamp(1, 10_000) as usize;
+        let frames = self
+            .store
+            .ws_frames(&request.exchange_id, limit)
+            .map_err(|error| Status::internal(error.to_string()))?;
+
+        Ok(Response::new(WebSocketFramesResponse {
+            frames: frames
+                .iter()
+                .map(|frame| WebSocketFrame {
+                    sequence: frame.sequence,
+                    client_to_server: frame.client_to_server,
+                    opcode: frame.opcode as u32,
+                    length: frame.length,
+                    timestamp_ms: frame.timestamp_ms,
+                    preview: frame.preview.clone(),
+                    truncated: frame.truncated,
+                })
+                .collect(),
         }))
     }
 

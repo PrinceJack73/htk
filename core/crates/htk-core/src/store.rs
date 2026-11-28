@@ -32,6 +32,17 @@ pub struct BlobRef {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsFrameRow {
+    pub sequence: u64,
+    pub client_to_server: bool,
+    pub opcode: u8,
+    pub length: u64,
+    pub timestamp_ms: i64,
+    pub preview: Vec<u8>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRow {
     pub id: String,
     pub name: String,
@@ -87,6 +98,18 @@ impl Store {
                 stored_bytes INTEGER NOT NULL,
                 compression TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ws_frames (
+                exchange_id TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                client_to_server INTEGER NOT NULL,
+                opcode INTEGER NOT NULL,
+                length INTEGER NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                preview BLOB NOT NULL,
+                truncated INTEGER NOT NULL,
+                PRIMARY KEY (exchange_id, sequence)
             );
 
             CREATE TABLE IF NOT EXISTS sessions (
@@ -177,6 +200,56 @@ impl Store {
              FROM sessions ORDER BY started_at DESC LIMIT ?1",
         )?;
         let rows = statement.query_map(params![limit as i64], row_to_session)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Append WebSocket frame metadata for an exchange (previews only).
+    pub fn insert_ws_frames(&self, exchange_id: &str, frames: &[WsFrameRow]) -> Result<()> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.db.lock().expect("store mutex");
+        let transaction = connection.transaction()?;
+        {
+            let mut statement = transaction.prepare(
+                "INSERT OR REPLACE INTO ws_frames
+                 (exchange_id, sequence, client_to_server, opcode, length, timestamp_ms, preview, truncated)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            )?;
+            for frame in frames {
+                statement.execute(params![
+                    exchange_id,
+                    frame.sequence as i64,
+                    frame.client_to_server as i64,
+                    frame.opcode as i64,
+                    frame.length as i64,
+                    frame.timestamp_ms,
+                    frame.preview,
+                    frame.truncated as i64,
+                ])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn ws_frames(&self, exchange_id: &str, limit: usize) -> Result<Vec<WsFrameRow>> {
+        let connection = self.db.lock().expect("store mutex");
+        let mut statement = connection.prepare(
+            "SELECT sequence, client_to_server, opcode, length, timestamp_ms, preview, truncated
+             FROM ws_frames WHERE exchange_id = ?1 ORDER BY sequence ASC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![exchange_id, limit as i64], |row| {
+            Ok(WsFrameRow {
+                sequence: row.get::<_, i64>(0)? as u64,
+                client_to_server: row.get::<_, i64>(1)? != 0,
+                opcode: row.get::<_, i64>(2)? as u8,
+                length: row.get::<_, i64>(3)? as u64,
+                timestamp_ms: row.get(4)?,
+                preview: row.get(5)?,
+                truncated: row.get::<_, i64>(6)? != 0,
+            })
+        })?;
         Ok(rows.filter_map(Result::ok).collect())
     }
 
@@ -571,6 +644,39 @@ mod tests {
 
         let rows = store.recent(1).expect("recent");
         assert_eq!(rows[0].session_id.as_deref(), Some(session.id.as_str()));
+    }
+
+    #[test]
+    fn stores_websocket_frames() {
+        let store = temp_store("ws-frames");
+        let frames = vec![
+            WsFrameRow {
+                sequence: 0,
+                client_to_server: true,
+                opcode: 1,
+                length: 4,
+                timestamp_ms: 1,
+                preview: b"ping".to_vec(),
+                truncated: false,
+            },
+            WsFrameRow {
+                sequence: 1,
+                client_to_server: false,
+                opcode: 1,
+                length: 5,
+                timestamp_ms: 2,
+                preview: b"hello".to_vec(),
+                truncated: false,
+            },
+        ];
+        store
+            .insert_ws_frames("ex_ws", &frames)
+            .expect("insert frames");
+        let loaded = store.ws_frames("ex_ws", 100).expect("read frames");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].preview, b"ping");
+        assert!(loaded[0].client_to_server);
+        assert!(!loaded[1].client_to_server);
     }
 
     #[test]

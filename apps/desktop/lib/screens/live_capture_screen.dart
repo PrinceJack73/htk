@@ -22,7 +22,7 @@ import '../src/platform/macos_system.dart';
 import '../src/proto/htk.pb.dart';
 import 'capture_row.dart';
 
-enum _InspectorTab { overview, headers, body }
+enum _InspectorTab { overview, headers, body, frames }
 
 class LiveCaptureScreen extends StatefulWidget {
   const LiveCaptureScreen({
@@ -57,6 +57,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool _sessionsOpen = false;
   bool _replayBusy = false;
   String? _replayStatus;
+  List<WebSocketFrame> _frames = const [];
+  bool _framesLoading = false;
+  String? _framesError;
   final MonacoController _bodyController = MonacoController();
   String? _orphanService;
   bool _proxyEnabledByUs = false;
@@ -197,8 +200,61 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   }
 
   Future<void> _selectRow(int index) async {
-    setState(() => _replayStatus = null);
+    setState(() {
+      _replayStatus = null;
+      _frames = const [];
+      _framesError = null;
+      if (_tab == _InspectorTab.frames) _tab = _InspectorTab.body;
+    });
     await _source?.select(index);
+  }
+
+  static bool _isWebSocket(CapturedExchange exchange) =>
+      exchange.status == 101 ||
+      exchange.responseHeaders['upgrade']?.toLowerCase() == 'websocket';
+
+  void _selectTab(_InspectorTab tab, CapturedExchange exchange) {
+    setState(() => _tab = tab);
+    if (tab == _InspectorTab.frames) {
+      unawaited(_loadFrames());
+    }
+  }
+
+  Future<void> _loadFrames() async {
+    final source = _source;
+    final id = source?.selectedId;
+    if (source == null || id == null) return;
+
+    setState(() {
+      _framesLoading = true;
+      _framesError = null;
+    });
+    try {
+      final frames = await source.frames(id);
+      if (!mounted || _source?.selectedId != id) return;
+      setState(() {
+        _frames = frames;
+        _framesLoading = false;
+      });
+    } catch (exception) {
+      if (!mounted) return;
+      setState(() {
+        _framesError = '$exception';
+        _framesLoading = false;
+      });
+    }
+  }
+
+  static String _framePreview(WebSocketFrame frame) {
+    if (frame.opcode == 2) {
+      return frame.preview
+          .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+          .join(' ');
+    }
+    final text = utf8
+        .decode(frame.preview, allowMalformed: true)
+        .replaceAll(RegExp(r'[\x00-\x1F\x7F]'), '·');
+    return frame.truncated ? '$text…' : text;
   }
 
   Future<void> _replay() async {
@@ -547,7 +603,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                 HtkTab(
                   label: 'Overview',
                   selected: _tab == _InspectorTab.overview,
-                  onTap: () => setState(() => _tab = _InspectorTab.overview),
+                  onTap: () =>
+                      _selectTab(_InspectorTab.overview, exchange),
                 ),
                 const SizedBox(width: HtkSpace.x4),
                 HtkTab(
@@ -555,14 +612,22 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                   selected: _tab == _InspectorTab.headers,
                   count: exchange.requestHeaders.length +
                       exchange.responseHeaders.length,
-                  onTap: () => setState(() => _tab = _InspectorTab.headers),
+                  onTap: () => _selectTab(_InspectorTab.headers, exchange),
                 ),
                 const SizedBox(width: HtkSpace.x4),
                 HtkTab(
                   label: 'Body',
                   selected: _tab == _InspectorTab.body,
-                  onTap: () => setState(() => _tab = _InspectorTab.body),
+                  onTap: () => _selectTab(_InspectorTab.body, exchange),
                 ),
+                if (_isWebSocket(exchange)) ...[
+                  const SizedBox(width: HtkSpace.x4),
+                  HtkTab(
+                    label: 'Frames',
+                    selected: _tab == _InspectorTab.frames,
+                    onTap: () => _selectTab(_InspectorTab.frames, exchange),
+                  ),
+                ],
               ],
             ),
           ),
@@ -598,7 +663,111 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         );
       case _InspectorTab.body:
         return _buildBody(source, exchange);
+      case _InspectorTab.frames:
+        return _buildFrames();
     }
+  }
+
+  Widget _buildFrames() {
+    final c = HtkTheme.of(context).c;
+
+    if (_framesLoading) {
+      return const _EmptyState(title: 'Loading frames', detail: '');
+    }
+    if (_framesError != null) {
+      return _EmptyState(title: 'Could not load frames', detail: _framesError!);
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          height: 32,
+          padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+          color: c.surface,
+          child: Row(
+            children: [
+              Text(
+                '${_frames.length} frames',
+                style: HtkType.numeric.copyWith(color: c.textSecondary),
+              ),
+              const Spacer(),
+              HtkButton(
+                label: 'Refresh',
+                icon: HtkIcon.replay,
+                kind: HtkButtonKind.quiet,
+                onPressed: _loadFrames,
+              ),
+            ],
+          ),
+        ),
+        const Hairline(),
+        Expanded(
+          child: _frames.isEmpty
+              ? const _EmptyState(
+                  title: 'No frames captured yet',
+                  detail: 'Frames flush about twice a second while the socket is open.',
+                )
+              : ListView.builder(
+                  padding: EdgeInsets.zero,
+                  itemExtent: 24,
+                  itemCount: _frames.length,
+                  itemBuilder: (context, index) => _frameRow(_frames[index]),
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _frameRow(WebSocketFrame frame) {
+    final c = HtkTheme.of(context).c;
+    final opcode = switch (frame.opcode) {
+      0 => 'cont',
+      1 => 'text',
+      2 => 'binary',
+      8 => 'close',
+      9 => 'ping',
+      10 => 'pong',
+      final other => '0x${other.toRadixString(16)}',
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: c.hairline.withValues(alpha: 0.5))),
+      ),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 18,
+            child: Text(
+              frame.clientToServer ? '→' : '←',
+              style: HtkType.numeric.copyWith(color: c.signal),
+            ),
+          ),
+          SizedBox(
+            width: 58,
+            child: Text(opcode, style: HtkType.numeric.copyWith(color: c.textSecondary)),
+          ),
+          SizedBox(
+            width: 76,
+            child: Text(
+              '${frame.length.toInt()} B',
+              textAlign: TextAlign.right,
+              style: HtkType.numeric.copyWith(color: c.textTertiary),
+            ),
+          ),
+          const SizedBox(width: HtkSpace.x2),
+          Expanded(
+            child: Text(
+              _framePreview(frame),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _buildBody(LiveCaptureSource source, CapturedExchange exchange) {

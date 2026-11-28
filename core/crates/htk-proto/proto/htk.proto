@@ -156,6 +156,7 @@ service CaptureService {
   rpc ResumeSession(SessionControlRequest) returns (Session);
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
   rpc GetSessionExchanges(SessionExchangesRequest) returns (SessionExchangesResponse);
+  rpc GetWebSocketFrames(WebSocketFramesRequest) returns (WebSocketFramesResponse);
   rpc StreamEvents(StreamEventsRequest) returns (stream CaptureEvent);
   rpc GetBlobRange(GetBlobRangeRequest) returns (BlobChunk);
   rpc UpdateFilter(UpdateFilterRequest) returns (Filter);
@@ -191,6 +192,25 @@ message SessionExchangesRequest {
 
 message SessionExchangesResponse {
   repeated StoredExchange exchanges = 1;
+}
+
+message WebSocketFramesRequest {
+  string exchange_id = 1;
+  uint32 limit = 2;
+}
+
+message WebSocketFrame {
+  uint64 sequence = 1;
+  bool client_to_server = 2;
+  uint32 opcode = 3;
+  uint64 length = 4;
+  int64 timestamp_ms = 5;
+  bytes preview = 6;
+  bool truncated = 7;
+}
+
+message WebSocketFramesResponse {
+  repeated WebSocketFrame frames = 1;
 }
 
 // A captured exchange read back from the store (no live-only fields).

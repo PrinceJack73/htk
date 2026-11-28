@@ -89,6 +89,17 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1s — WebSocket frame capture: **PASS**
+
+- The tunnel now parses frames in both directions while relaying bytes (masking, extended lengths, split
+  delivery, zero-length and control frames) and stores direction, opcode, length, timestamp and a 256 B preview.
+- Sequences are shared across directions (a per-direction counter caused one side to overwrite the other in
+  `(exchange_id, sequence)`).
+- Frames that arrive in the same packet as the `101` head are seeded into the parser instead of being dropped.
+- Flushed to SQLite every ~500 ms and on close; `GetWebSocketFrames` serves them and the inspector gained a
+  **Frames** tab (refresh).
+- Verified end to end: tunnel test captured a client `ping` and a server `hello`, both directions, in the store.
+
 ## S1r — Replay from the UI: **PASS**
 
 - `ReplayExchange` remains the engine; the daemon now records each replay as a fresh exchange (`rp_…`) into

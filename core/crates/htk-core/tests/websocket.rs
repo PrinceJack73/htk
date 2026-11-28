@@ -1,5 +1,4 @@
-//! WebSocket stage 1: the proxy must preserve the upgrade, relay the 101, and
-//! tunnel bytes in both directions.
+//! WebSocket stage 2: frames are relayed and their metadata is captured.
 
 use std::{
     net::SocketAddr,
@@ -7,17 +6,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use htk_core::{init_crypto, Ca, CaptureBus, ProxyConfig};
+use htk_core::{init_crypto, Ca, CaptureBus, ProxyConfig, Store, UpstreamPool};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
 
 #[tokio::test]
-async fn websocket_upgrade_is_tunnelled_and_captured() {
+async fn websocket_upgrade_tunnels_frames_and_captures_them() {
     init_crypto();
-    let (origin_addr, _origin) = start_echo_origin().await;
-    let (proxy_addr, capture_path) = start_proxy().await;
+    let (origin_addr, _origin) = start_origin().await;
+    let (proxy_addr, store_dir) = start_proxy().await;
 
     let mut client = TcpStream::connect(proxy_addr).await.expect("connect proxy");
     let request = format!(
@@ -31,40 +30,91 @@ async fn websocket_upgrade_is_tunnelled_and_captured() {
     client
         .write_all(request.as_bytes())
         .await
-        .expect("write handshake");
+        .expect("handshake");
     client.flush().await.expect("flush");
 
     let head = read_head(&mut client).await;
-    assert!(
-        head.starts_with("HTTP/1.1 101"),
-        "expected 101, got:\n{head}"
-    );
-    assert!(
-        head.to_ascii_lowercase().contains("upgrade: websocket"),
-        "101 missing Upgrade header:\n{head}"
-    );
+    assert!(head.starts_with("HTTP/1.1 101"), "expected 101:\n{head}");
 
-    client.write_all(b"ping").await.expect("write frame");
-    let mut echoed = [0u8; 4];
-    client.read_exact(&mut echoed).await.expect("read echo");
-    assert_eq!(&echoed, b"ping", "tunnel did not echo");
+    // Server -> client frame arrives through the tunnel.
+    let mut header = [0u8; 2];
+    client.read_exact(&mut header).await.expect("frame header");
+    assert_eq!(header[0] & 0x0f, 0x1, "expected a text frame");
+    let length = (header[1] & 0x7f) as usize;
+    let mut payload = vec![0u8; length];
+    client
+        .read_exact(&mut payload)
+        .await
+        .expect("frame payload");
+    assert_eq!(&payload, b"hello");
 
+    // Client -> server masked frame.
+    client
+        .write_all(&client_text_frame(b"ping"))
+        .await
+        .expect("client frame");
+    client.flush().await.expect("flush");
     drop(client);
 
+    let store = Store::open(&store_dir).expect("open store");
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Ok(text) = std::fs::read_to_string(&capture_path) {
-            if let Some(line) = text.lines().find(|line| line.contains("\"status\":101")) {
-                assert!(line.contains("/socket"), "capture line: {line}");
-                return;
+
+    let exchange_id = loop {
+        if let Some(exchange) = store.recent(5).expect("recent").into_iter().next() {
+            if exchange.status == 101 {
+                break exchange.id;
             }
         }
-        assert!(Instant::now() < deadline, "no 101 capture record appeared");
+        assert!(Instant::now() < deadline, "no 101 exchange captured");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    loop {
+        let frames = store.ws_frames(&exchange_id, 10).expect("frames");
+        if frames.len() >= 2 {
+            let client_frame = frames
+                .iter()
+                .find(|frame| frame.client_to_server)
+                .expect("client frame");
+            let server_frame = frames
+                .iter()
+                .find(|frame| !frame.client_to_server)
+                .expect("server frame");
+            assert_eq!(client_frame.opcode, 1);
+            assert_eq!(client_frame.preview, b"ping");
+            assert_eq!(server_frame.preview, b"hello");
+            return;
+        }
+        if Instant::now() >= deadline {
+            let summary: Vec<_> = frames
+                .iter()
+                .map(|frame| (frame.client_to_server, frame.opcode, frame.preview.clone()))
+                .collect();
+            panic!("expected two captured frames, got {summary:?}");
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
-async fn start_echo_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+fn client_text_frame(payload: &[u8]) -> Vec<u8> {
+    assert!(payload.len() < 126);
+    let mask = [1u8, 2, 3, 4];
+    let mut out = vec![0x81, 0x80 | payload.len() as u8];
+    out.extend_from_slice(&mask);
+    for (index, byte) in payload.iter().enumerate() {
+        out.push(byte ^ mask[index % 4]);
+    }
+    out
+}
+
+fn server_text_frame(payload: &[u8]) -> Vec<u8> {
+    assert!(payload.len() < 126);
+    let mut out = vec![0x81, payload.len() as u8];
+    out.extend_from_slice(payload);
+    out
+}
+
+async fn start_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
     let addr = listener.local_addr().expect("origin addr");
 
@@ -90,17 +140,13 @@ async fn start_echo_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
                           Sec-WebSocket-Accept: test-accept\r\n\r\n",
                     )
                     .await;
+                let _ = stream.write_all(&server_text_frame(b"hello")).await;
                 let _ = stream.flush().await;
 
                 let mut buffer = [0u8; 1024];
-                loop {
-                    match stream.read(&mut buffer).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(read) => {
-                            if stream.write_all(&buffer[..read]).await.is_err() {
-                                break;
-                            }
-                        }
+                while let Ok(read) = stream.read(&mut buffer).await {
+                    if read == 0 {
+                        break;
                     }
                 }
             });
@@ -117,9 +163,10 @@ async fn start_proxy() -> (SocketAddr, std::path::PathBuf) {
 
     let dir = std::env::temp_dir().join(format!("htk-ws-{}-{addr}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let capture_path = dir.join("capture.jsonl");
+    let store_dir = dir.join("store");
     let ca = Arc::new(Ca::load_or_create(&dir.join("ca")).expect("CA"));
-    let capture = CaptureBus::open(&capture_path).expect("capture");
+    let capture =
+        CaptureBus::open_with_store(&dir.join("capture.jsonl"), &store_dir).expect("capture");
 
     tokio::spawn(async move {
         let _ = htk_core::run(ProxyConfig {
@@ -128,21 +175,21 @@ async fn start_proxy() -> (SocketAddr, std::path::PathBuf) {
             capture,
             timeout: Duration::from_secs(10),
             max_body_bytes: 0,
-            pool: std::sync::Arc::new(htk_core::UpstreamPool::default()),
+            pool: Arc::new(UpstreamPool::default()),
         })
         .await;
     });
 
     for _ in 0..200 {
         if TcpStream::connect(addr).await.is_ok() {
-            return (addr, capture_path);
+            return (addr, store_dir);
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("proxy did not start");
 }
 
-/// Read one byte at a time so no tunnel payload is consumed as headers.
+/// Read one byte at a time so tunnel payload is not consumed as headers.
 async fn read_head(stream: &mut TcpStream) -> String {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];

@@ -26,7 +26,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::store::{BlobRef, SessionRow, Store};
+use crate::store::{BlobRef, SessionRow, Store, WsFrameRow};
 
 /// Events buffered between the request path and the writer task.
 const QUEUE_CAPACITY: usize = 8192;
@@ -350,6 +350,16 @@ impl CaptureBus {
     }
 
     /// Exchanges recorded in a session, oldest first (store order).
+    /// Persist WebSocket frame metadata for a captured upgrade.
+    pub fn record_frames(&self, exchange_id: &str, frames: &[WsFrameRow]) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        if let Err(error) = store.insert_ws_frames(exchange_id, frames) {
+            tracing::warn!(%error, "store websocket frames failed");
+        }
+    }
+
     pub fn session_exchanges(&self, session_id: &str) -> anyhow::Result<Vec<Exchange>> {
         match &self.store {
             Some(store) => store.session_exchanges(session_id),

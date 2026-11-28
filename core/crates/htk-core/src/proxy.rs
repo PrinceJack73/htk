@@ -8,6 +8,7 @@ use std::{
     collections::VecDeque,
     io::Read,
     net::SocketAddr,
+    sync::atomic::AtomicU64,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -25,7 +26,9 @@ use crate::{
     ca::{client_config, Ca},
     capture::{CaptureBus, Exchange},
     store::BlobRef,
+    store::WsFrameRow,
     upstream::{FramedReader, Upstream, UpstreamKey, UpstreamPool},
+    ws::FrameParser,
 };
 
 pub struct ProxyConfig {
@@ -192,6 +195,10 @@ where
         .to_string();
     let started = Instant::now();
     let url = format_url(&host, port, tls, &path);
+    let exchange_id = format!(
+        "ex_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
 
     let version = head
         .lines()
@@ -322,6 +329,7 @@ where
         client.flush().await?;
 
         let meta = ExchangeMeta {
+            id: exchange_id,
             started_at,
             started,
             method,
@@ -334,9 +342,10 @@ where
         };
         record_exchange(&meta, status, &response_headers, 0, None, config);
         info!(url = %meta.url, "websocket upgraded");
-        let (sent, received) = tokio::io::copy_bidirectional(client, &mut upstream)
-            .await
-            .context("websocket tunnel")?;
+        let (sent, received) =
+            splice_websocket(client, &mut upstream, &meta.id, config, response_leftover)
+                .await
+                .context("websocket tunnel")?;
         info!(url = %meta.url, sent, received, "websocket closed");
         return Ok(false);
     }
@@ -381,6 +390,7 @@ where
     };
 
     let meta = ExchangeMeta {
+        id: exchange_id,
         started_at,
         started,
         method,
@@ -529,6 +539,98 @@ where
 
     client.flush().await?;
     Ok((body_bytes, capture.finish()))
+}
+
+/// Relay the tunnel in both directions while observing frames. Frames flush to
+/// the store about twice a second so the UI can show them before the socket
+/// closes.
+async fn splice_websocket<S, U>(
+    client: &mut S,
+    upstream: &mut U,
+    exchange_id: &str,
+    config: &ProxyConfig,
+    initial_server_bytes: Vec<u8>,
+) -> Result<(u64, u64)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let (client_read, client_write) = tokio::io::split(client);
+    let (upstream_read, upstream_write) = tokio::io::split(upstream);
+    let sequence = Arc::new(AtomicU64::new(0));
+
+    let to_upstream = pump_websocket(
+        client_read,
+        upstream_write,
+        true,
+        exchange_id,
+        config,
+        Vec::new(),
+        Arc::clone(&sequence),
+    );
+    let to_client = pump_websocket(
+        upstream_read,
+        client_write,
+        false,
+        exchange_id,
+        config,
+        initial_server_bytes,
+        Arc::clone(&sequence),
+    );
+
+    let (sent, received) = tokio::join!(to_upstream, to_client);
+    Ok((sent?, received?))
+}
+
+async fn pump_websocket<R, W>(
+    mut read: R,
+    mut write: W,
+    client_to_server: bool,
+    exchange_id: &str,
+    config: &ProxyConfig,
+    initial: Vec<u8>,
+    sequence: Arc<AtomicU64>,
+) -> Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut parser = FrameParser::new(client_to_server, sequence);
+    let mut pending: Vec<WsFrameRow> = Vec::new();
+    let mut buffer = vec![0u8; 16 * 1024];
+    let mut total = 0u64;
+
+    // Bytes that arrived in the same read as the 101 head were already sent to
+    // the peer; they only need to be parsed here.
+    if !initial.is_empty() {
+        parser.push(&initial, &mut pending);
+    }
+
+    let flush = |frames: &mut Vec<WsFrameRow>| {
+        if !frames.is_empty() {
+            config.capture.record_frames(exchange_id, frames);
+            frames.clear();
+        }
+    };
+
+    loop {
+        match tokio::time::timeout(Duration::from_millis(500), read.read(&mut buffer)).await {
+            Err(_) => flush(&mut pending),
+            Ok(Ok(0)) | Ok(Err(_)) => break,
+            Ok(Ok(n)) => {
+                write.write_all(&buffer[..n]).await?;
+                total += n as u64;
+                parser.push(&buffer[..n], &mut pending);
+                if pending.len() >= 200 {
+                    flush(&mut pending);
+                }
+            }
+        }
+    }
+
+    flush(&mut pending);
+    let _ = write.shutdown().await;
+    Ok(total)
 }
 
 async fn write_request<U>(
@@ -732,6 +834,7 @@ fn read_limited<R: Read>(mut reader: R) -> Option<Vec<u8>> {
 }
 
 struct ExchangeMeta {
+    id: String,
     started_at: String,
     started: Instant,
     method: String,
@@ -760,7 +863,7 @@ fn record_exchange(
         "captured"
     );
     config.capture.record(&Exchange {
-        id: format!("ex_{duration_ms:x}_{}", meta.started.elapsed().as_nanos()),
+        id: meta.id.clone(),
         started_at: meta.started_at.clone(),
         duration_ms,
         tls: meta.tls,

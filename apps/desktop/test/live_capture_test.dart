@@ -19,6 +19,7 @@ class _FakeClient implements CaptureClient {
   String? lastReplayId;
   Uint8List? lastReplayBody;
   List<StoredExchange> storedExchanges = const [];
+  List<WebSocketFrame> wsFramesResult = const [];
 
   @override
   Future<Session> startSession({String name = 'desktop'}) async =>
@@ -67,6 +68,13 @@ class _FakeClient implements CaptureClient {
     int limit = 500,
   }) async =>
       storedExchanges;
+
+  @override
+  Future<List<WebSocketFrame>> wsFrames(
+    String exchangeId, {
+    int limit = 1000,
+  }) async =>
+      wsFramesResult;
 
   @override
   Future<Session> pauseSession() async {
@@ -354,6 +362,83 @@ void main() {
 
     expect(client.lastReplayId, 'ex_1');
     expect(find.textContaining('Replay → 200'), findsOneWidget);
+  });
+
+  testWidgets('shows WebSocket frames', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..wsFramesResult = [
+        WebSocketFrame(
+          sequence: Int64(0),
+          clientToServer: true,
+          opcode: 1,
+          length: Int64(4),
+          preview: Uint8List.fromList(utf8.encode('ping')),
+          truncated: false,
+        ),
+        WebSocketFrame(
+          sequence: Int64(1),
+          clientToServer: false,
+          opcode: 1,
+          length: Int64(5),
+          preview: Uint8List.fromList(utf8.encode('hello')),
+          truncated: false,
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    client.controller.add(
+      _started('ws_1', 'GET', 'https://api.example.com/socket'),
+    );
+    client.controller.add(
+      CaptureEvent(
+        sessionId: 'sess_test',
+        sequence: Int64(2),
+        headers: ExchangeHeaders(
+          exchangeId: 'ws_1',
+          statusCode: 101,
+          requestHeaders: [Header(name: 'upgrade', value: 'websocket')],
+          responseHeaders: [Header(name: 'upgrade', value: 'websocket')],
+        ),
+      ),
+    );
+    client.controller.add(_completed('ws_1', 101, 0, ''));
+
+    await tester.pumpWidget(
+      HtkThemeScope(
+        brightness: Brightness.dark,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(1440, 900)),
+            child: LiveCaptureScreen(
+              connect: () async => source,
+              system: _FakeSystem(),
+              monacoEnabled: false,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.textContaining('api.example.com/socket').last);
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.text('Frames'));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('2 frames'), findsOneWidget);
+    expect(find.text('ping'), findsOneWidget);
+    expect(find.text('hello'), findsOneWidget);
   });
 
   testWidgets('warns and recovers when the proxy outlives the daemon', (

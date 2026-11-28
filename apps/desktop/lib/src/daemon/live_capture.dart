@@ -195,6 +195,10 @@ class LiveCaptureSource extends ChangeNotifier {
     }
   }
 
+  /// WebSocket frames recorded for an exchange (captured up to ~500 ms ago).
+  Future<List<WebSocketFrame>> frames(String exchangeId) =>
+      client.wsFrames(exchangeId);
+
   /// Replay a stored exchange; edits are sent as a body override.
   Future<ReplayResult> replay(
     String exchangeId, {
