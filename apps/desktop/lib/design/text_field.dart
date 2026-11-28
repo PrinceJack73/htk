@@ -1,0 +1,175 @@
+/// Inline single-line text editor.
+///
+/// Built directly on [EditableText] so it has no Material decoration, ink,
+/// or implicit theme. Intended for inspector rows: monospace text, a 1 px
+/// hairline supplied by the caller, and no chrome until focused (the cursor
+/// is the only focus indicator).
+library;
+
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+
+import 'tokens.dart';
+
+class HtkTextField extends StatefulWidget {
+  const HtkTextField({
+    super.key,
+    required this.controller,
+    this.focusNode,
+    this.placeholder,
+    this.onChanged,
+    this.onSubmitted,
+    this.onCancel,
+    this.style,
+    this.textAlign = TextAlign.start,
+    this.autofocus = false,
+    this.readOnly = false,
+    this.cursorColor,
+    this.selectionColor,
+    this.padding = const EdgeInsets.symmetric(
+      horizontal: HtkSpace.x1,
+      vertical: 4,
+    ),
+    this.minHeight = HtkSize.hitTarget,
+  });
+
+  /// Owned by the caller, so resets can rewrite the text in place.
+  final TextEditingController controller;
+
+  /// Optional caller-owned node, used by rows that move focus on Enter.
+  /// When omitted the field creates and disposes its own node.
+  final FocusNode? focusNode;
+
+  /// Shown (dimmed) while the field is empty. Never hit-tested.
+  final String? placeholder;
+
+  final ValueChanged<String>? onChanged;
+
+  /// Called on Enter. The field does not change focus itself; the caller
+  /// decides whether Enter commits or moves to the next cell.
+  final ValueChanged<String>? onSubmitted;
+
+  /// Called on Escape. The caller restores the previous value.
+  final VoidCallback? onCancel;
+
+  final TextStyle? style;
+  final TextAlign textAlign;
+  final bool autofocus;
+  final bool readOnly;
+  final Color? cursorColor;
+  final Color? selectionColor;
+  final EdgeInsets padding;
+  final double minHeight;
+
+  @override
+  State<HtkTextField> createState() => _HtkTextFieldState();
+}
+
+class _HtkTextFieldState extends State<HtkTextField> {
+  FocusNode? _ownedFocus;
+
+  FocusNode get _focus => widget.focusNode ?? (_ownedFocus ??= FocusNode());
+
+  @override
+  void didUpdateWidget(HtkTextField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.focusNode != widget.focusNode &&
+        _ownedFocus != null &&
+        widget.focusNode != null) {
+      _ownedFocus!.dispose();
+      _ownedFocus = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _ownedFocus?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final style = (widget.style ?? HtkType.dataStyle).copyWith(
+      color: c.textPrimary,
+    );
+
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onKeyEvent: (node, event) {
+        if (widget.onCancel != null &&
+            event is KeyDownEvent &&
+            event.logicalKey == LogicalKeyboardKey.escape) {
+          widget.onCancel!();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: MouseRegion(
+        cursor: widget.readOnly
+            ? SystemMouseCursors.basic
+            : SystemMouseCursors.text,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.readOnly ? null : _focus.requestFocus,
+          child: Container(
+            constraints: BoxConstraints(minHeight: widget.minHeight),
+            padding: widget.padding,
+            child: Row(
+              children: [
+                Expanded(
+                  child: Stack(
+                    alignment: Alignment.centerLeft,
+                    children: [
+                      if (widget.placeholder != null)
+                        ValueListenableBuilder<TextEditingValue>(
+                          valueListenable: widget.controller,
+                          builder: (context, value, _) => IgnorePointer(
+                            child: Text(
+                              value.text.isEmpty ? widget.placeholder! : '',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: style.copyWith(color: c.textTertiary),
+                            ),
+                          ),
+                        ),
+                      EditableText(
+                        controller: widget.controller,
+                        focusNode: _focus,
+                        style: style,
+                        textAlign: widget.textAlign,
+                        cursorColor: widget.cursorColor ?? c.signal,
+                        backgroundCursorColor: c.textTertiary,
+                        selectionColor:
+                            widget.selectionColor ??
+                            c.signal.withValues(alpha: 0.25),
+                        readOnly: widget.readOnly,
+                        autofocus: widget.autofocus,
+                        maxLines: 1,
+                        textInputAction: TextInputAction.done,
+                        keyboardType: TextInputType.text,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        scrollPadding: EdgeInsets.zero,
+                        cursorWidth: 1.5,
+                        cursorHeight: 15,
+                        onChanged: widget.onChanged,
+                        onSubmitted: widget.onSubmitted,
+                        onTapOutside: (_) => _focus.unfocus(),
+                        // No selection overlay: it would require an Overlay
+                        // ancestor and Material/Cupertino selection chrome.
+                        // Keyboard selection still works.
+                        enableInteractiveSelection: true,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

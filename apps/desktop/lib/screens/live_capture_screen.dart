@@ -15,6 +15,7 @@ import 'package:flutter/widgets.dart';
 import '../data/capture_sample.dart';
 import '../design/icons.dart';
 import '../design/primitives.dart';
+import '../design/text_field.dart';
 import '../design/tokens.dart';
 import '../src/daemon/live_capture.dart';
 import '../src/editor/monaco_pane.dart';
@@ -61,6 +62,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool _framesLoading = false;
   String? _framesError;
   final MonacoController _bodyController = MonacoController();
+
+  /// Request-header edits for the selected exchange only. Replaced (and
+  /// discarded) when another row is selected or the session changes.
+  _HeaderDraft? _headerDraft;
   String? _orphanService;
   bool _proxyEnabledByUs = false;
   late final AppLifecycleListener _lifecycle;
@@ -196,6 +201,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   @override
   void dispose() {
     _lifecycle.dispose();
+    _headerDraft?.dispose();
     _source?.removeListener(_onSourceChanged);
     _source?.dispose();
     _scroll.dispose();
@@ -203,6 +209,12 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   }
 
   Future<void> _selectRow(int index) async {
+    if (index != _source?.selected) {
+      // Header edits are scoped to one exchange; switching rows drops them
+      // silently (the captured headers are never mutated).
+      _retireHeaderDraft(_headerDraft);
+      _headerDraft = null;
+    }
     setState(() {
       _replayStatus = null;
       _frames = const [];
@@ -260,6 +272,49 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     return frame.truncated ? '$text…' : text;
   }
 
+  /// Disposes a draft after the frame that replaces its widgets, so unmounting
+  /// fields never touch a controller that is already gone.
+  void _retireHeaderDraft(_HeaderDraft? draft) {
+    if (draft == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) => draft.dispose());
+  }
+
+  /// The draft for the selected exchange, seeded from its request headers.
+  ///
+  /// Re-seeds while untouched if the live headers arrive or change; once the
+  /// user has edited something the draft wins until the row is left.
+  _HeaderDraft _headerDraftFor(String exchangeId, CapturedExchange exchange) {
+    var draft = _headerDraft;
+    if (draft == null || draft.exchangeId != exchangeId) {
+      _retireHeaderDraft(draft);
+      draft = _headerDraft = _HeaderDraft(exchangeId, exchange.requestHeaders);
+    } else if (!draft.isDirty &&
+        !_sameHeaders(draft.captured, exchange.requestHeaders)) {
+      _retireHeaderDraft(draft);
+      draft = _headerDraft = _HeaderDraft(exchangeId, exchange.requestHeaders);
+    }
+    return draft;
+  }
+
+  static bool _sameHeaders(Map<String, String> a, Map<String, String> b) {
+    if (a.length != b.length) return false;
+    for (final entry in a.entries) {
+      if (b[entry.key] != entry.value) return false;
+    }
+    return true;
+  }
+
+  /// Header overrides for a replay: the full edited request-header list, or
+  /// an empty list when nothing changed so the daemon keeps the stored
+  /// headers untouched.
+  List<(String, String)> _headerOverride(
+    String exchangeId,
+    CapturedExchange exchange,
+  ) {
+    final draft = _headerDraftFor(exchangeId, exchange);
+    return draft.isDirty ? draft.overrides : const [];
+  }
+
   Future<void> _replay() async {
     final source = _source;
     final id = source?.selectedId;
@@ -271,6 +326,11 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     });
 
     try {
+      final exchange = source.selectedExchange;
+      final headers = exchange == null
+          ? const <(String, String)>[]
+          : _headerOverride(id, exchange);
+
       Uint8List? override;
       if (widget.monacoEnabled) {
         final edited = await _bodyController.getValue();
@@ -282,7 +342,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         }
       }
 
-      final result = await source.replay(id, body: override);
+      final result = await source.replay(id, headers: headers, body: override);
       if (!mounted) return;
       if (!result.hasCompleted()) {
         setState(() => _replayStatus = 'Replay sent');
@@ -657,18 +717,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           ],
         );
       case _InspectorTab.headers:
-        return ListView(
-          padding: const EdgeInsets.all(HtkSpace.x3),
-          children: [
-            const HtkLabel('Request'),
-            const SizedBox(height: HtkSpace.x1),
-            _HeaderTable(headers: exchange.requestHeaders),
-            const SizedBox(height: HtkSpace.x4),
-            const HtkLabel('Response'),
-            const SizedBox(height: HtkSpace.x1),
-            _HeaderTable(headers: exchange.responseHeaders),
-          ],
-        );
+        return _buildHeaders(source, exchange);
       case _InspectorTab.body:
         return _buildBody(source, exchange);
       case _InspectorTab.frames:
@@ -722,6 +771,81 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                   itemCount: _frames.length,
                   itemBuilder: (context, index) => _frameRow(_frames[index]),
                 ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildHeaders(LiveCaptureSource source, CapturedExchange exchange) {
+    final id = source.selectedId ?? '';
+    final draft = _headerDraftFor(id, exchange);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildReplayBar(),
+        const Hairline(),
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.all(HtkSpace.x3),
+            children: [
+              Row(
+                children: [
+                  const HtkLabel('Request'),
+                  if (draft.editedCount > 0) ...[
+                    const SizedBox(width: HtkSpace.x2),
+                    _HeaderTag(
+                      label: '${draft.editedCount} edited',
+                      color: HtkTheme.of(context).c.warn,
+                    ),
+                  ],
+                  const Spacer(),
+                  HtkButton(
+                    label: 'Reset all',
+                    kind: HtkButtonKind.quiet,
+                    onPressed: draft.isDirty
+                        ? () => setState(draft.resetAll)
+                        : null,
+                  ),
+                ],
+              ),
+              const SizedBox(height: HtkSpace.x1),
+              if (draft.rows.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: HtkSpace.x1),
+                  child: Text(
+                    'No request headers',
+                    style: HtkType.dataStyle.copyWith(
+                      color: HtkTheme.of(context).c.textTertiary,
+                    ),
+                  ),
+                )
+              else
+                for (final row in draft.rows)
+                  _RequestHeaderRow(
+                    key: ValueKey('header-row-${row.key}'),
+                    row: row,
+                    onChanged: () => setState(() {}),
+                    onReset: () => setState(() => row.reset()),
+                    onRemove: () => setState(() => draft.remove(row)),
+                    onSubmitValue: () => _submitHeaderValue(draft, row),
+                    onRevertName: () => setState(row.revertName),
+                    onRevertValue: () => setState(row.revertValue),
+                  ),
+              const SizedBox(height: HtkSpace.x2),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: HtkButton(
+                  label: 'Add header',
+                  kind: HtkButtonKind.outline,
+                  onPressed: () => _addHeaderRow(draft),
+                ),
+              ),
+              const SizedBox(height: HtkSpace.x5),
+              const HtkLabel('Response'),
+              const SizedBox(height: HtkSpace.x1),
+              _HeaderTable(headers: exchange.responseHeaders),
+            ],
+          ),
         ),
       ],
     );
@@ -783,6 +907,68 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     );
   }
 
+  void _addHeaderRow(_HeaderDraft draft) {
+    final row = draft.addRow();
+    setState(() {});
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) row.nameFocus.requestFocus();
+    });
+  }
+
+  /// Enter in a value cell commits and, on the last row, opens a fresh row.
+  void _submitHeaderValue(_HeaderDraft draft, _HeaderDraftRow row) {
+    final isLast = draft.rows.isNotEmpty && identical(draft.rows.last, row);
+    if (!isLast || row.isBlank) {
+      FocusScope.of(context).unfocus();
+      return;
+    }
+    final next = draft.addRow();
+    setState(() {});
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) next.nameFocus.requestFocus();
+    });
+  }
+
+  Widget _buildReplayBar() {
+    final c = HtkTheme.of(context).c;
+    return Container(
+      height: 36,
+      padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+      color: c.surface,
+      child: Row(
+        children: [
+          HtkButton(
+            label: 'Replay',
+            icon: HtkIcon.play,
+            kind: HtkButtonKind.outline,
+            onPressed: _replayBusy ? null : _replay,
+          ),
+          const SizedBox(width: HtkSpace.x2),
+          if (_replayBusy)
+            Text(
+              'Replaying…',
+              style: HtkType.numeric.copyWith(color: c.textSecondary),
+            )
+          else if (_replayStatus != null)
+            Expanded(
+              child: Text(
+                _replayStatus!,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: HtkType.numeric.copyWith(
+                  color: _replayStatus!.startsWith('Replay failed')
+                      ? c.danger
+                      : c.textSecondary,
+                ),
+              ),
+            )
+          else
+            const Spacer(),
+        ],
+      ),
+    );
+  }
+
   Widget _buildBody(LiveCaptureSource source, CapturedExchange exchange) {
     final c = HtkTheme.of(context).c;
     final body = source.selectedBody;
@@ -822,42 +1008,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Container(
-          height: 36,
-          padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
-          color: c.surface,
-          child: Row(
-            children: [
-              HtkButton(
-                label: 'Replay',
-                icon: HtkIcon.play,
-                kind: HtkButtonKind.outline,
-                onPressed: _replayBusy ? null : _replay,
-              ),
-              const SizedBox(width: HtkSpace.x2),
-              if (_replayBusy)
-                Text(
-                  'Replaying…',
-                  style: HtkType.numeric.copyWith(color: c.textSecondary),
-                )
-              else if (_replayStatus != null)
-                Expanded(
-                  child: Text(
-                    _replayStatus!,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: HtkType.numeric.copyWith(
-                      color: _replayStatus!.startsWith('Replay failed')
-                          ? c.danger
-                          : c.textSecondary,
-                    ),
-                  ),
-                )
-              else
-                const Spacer(),
-            ],
-          ),
-        ),
+        _buildReplayBar(),
         const Hairline(),
         Expanded(child: content),
       ],
@@ -874,6 +1025,321 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     final trimmed = body.trimLeft();
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) return 'json';
     return 'plaintext';
+  }
+}
+
+/// A row in the editable request-header list.
+class _HeaderDraftRow {
+  _HeaderDraftRow({
+    required this.key,
+    this.capturedName,
+    this.capturedValue,
+    String name = '',
+    String value = '',
+  }) : nameController = TextEditingController(text: name),
+       valueController = TextEditingController(text: value);
+
+  /// Stable identity: the captured name, or a generated id for a new row.
+  final String key;
+
+  /// Null for a row the user added.
+  final String? capturedName;
+  final String? capturedValue;
+
+  final TextEditingController nameController;
+  final TextEditingController valueController;
+  final FocusNode nameFocus = FocusNode();
+  final FocusNode valueFocus = FocusNode();
+
+  bool get isNew => capturedName == null;
+
+  bool get isBlank =>
+      nameController.text.trim().isEmpty && valueController.text.isEmpty;
+
+  bool get valueEdited =>
+      !isNew && valueController.text != (capturedValue ?? '');
+
+  /// Whether this row would be part of a replay override.
+  String? get overrideName => isNew ? nameController.text.trim() : capturedName;
+
+  void reset() {
+    valueController.text = capturedValue ?? '';
+  }
+
+  void revertName() {
+    if (isNew) nameController.text = '';
+  }
+
+  void revertValue() {
+    valueController.text = capturedValue ?? '';
+  }
+
+  bool _disposed = false;
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    nameController.dispose();
+    valueController.dispose();
+    nameFocus.dispose();
+    valueFocus.dispose();
+  }
+}
+
+/// Per-exchange editable view of the captured request headers.
+///
+/// The captured map is kept as the reset baseline; the captured exchange is
+/// never mutated. Duplicate header names are already collapsed by the
+/// daemon's map representation, so each row is one name; the original casing
+/// is preserved and the daemon matches override names case-insensitively.
+class _HeaderDraft {
+  _HeaderDraft(this.exchangeId, Map<String, String> captured)
+    : captured = Map.of(captured) {
+    _seed();
+  }
+
+  final String exchangeId;
+  final Map<String, String> captured;
+  final List<_HeaderDraftRow> rows = [];
+  int _nextId = 0;
+
+  void _seed() {
+    for (final entry in captured.entries) {
+      rows.add(
+        _HeaderDraftRow(
+          key: entry.key,
+          capturedName: entry.key,
+          capturedValue: entry.value,
+          name: entry.key,
+          value: entry.value,
+        ),
+      );
+    }
+  }
+
+  _HeaderDraftRow addRow() {
+    final row = _HeaderDraftRow(key: 'new-${_nextId++}');
+    rows.add(row);
+    return row;
+  }
+
+  void remove(_HeaderDraftRow row) {
+    if (rows.remove(row)) _retire(row);
+  }
+
+  void resetAll() {
+    for (final row in rows) {
+      _retire(row);
+    }
+    rows.clear();
+    _seed();
+  }
+
+  /// Row widgets may still be mounted in this frame; dispose after they have
+  /// been replaced.
+  static void _retire(_HeaderDraftRow row) {
+    WidgetsBinding.instance.addPostFrameCallback((_) => row.dispose());
+  }
+
+  /// How many visible changes the draft holds: edited values, added rows and
+  /// removed captured headers.
+  int get editedCount {
+    var count = 0;
+    final seen = <String>{};
+    for (final row in rows) {
+      if (row.isNew) {
+        if (!row.isBlank) count++;
+      } else {
+        seen.add(row.capturedName!);
+        if (row.valueEdited) count++;
+      }
+    }
+    for (final name in captured.keys) {
+      if (!seen.contains(name)) count++;
+    }
+    return count;
+  }
+
+  bool get isDirty => editedCount > 0;
+
+  /// The edited request headers, in display order. Empty-named new rows are
+  /// ignored. Note: the daemon merges these by name, so removals cannot be
+  /// expressed with the current proto and are not sent.
+  List<(String, String)> get overrides => [
+    for (final row in rows)
+      if (row.overrideName != null && row.overrideName!.isNotEmpty)
+        (row.overrideName!, row.valueController.text),
+  ];
+
+  void dispose() {
+    for (final row in rows) {
+      row.dispose();
+    }
+    rows.clear();
+  }
+}
+
+class _HeaderTag extends StatelessWidget {
+  const _HeaderTag({required this.label, required this.color});
+
+  final String label;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.10),
+        borderRadius: const BorderRadius.all(HtkRadius.pill),
+        border: Border.all(color: color.withValues(alpha: 0.25)),
+      ),
+      child: Text(label, style: HtkType.pill.copyWith(color: color)),
+    );
+  }
+}
+
+/// One editable request-header line: name, value, reset and remove.
+class _RequestHeaderRow extends StatelessWidget {
+  const _RequestHeaderRow({
+    super.key,
+    required this.row,
+    required this.onChanged,
+    required this.onReset,
+    required this.onRemove,
+    required this.onSubmitValue,
+    required this.onRevertName,
+    required this.onRevertValue,
+  });
+
+  final _HeaderDraftRow row;
+  final VoidCallback onChanged;
+  final VoidCallback onReset;
+  final VoidCallback onRemove;
+  final VoidCallback onSubmitValue;
+  final VoidCallback onRevertName;
+  final VoidCallback onRevertValue;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final edited = row.valueEdited;
+    return Container(
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: c.hairline)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          SizedBox(
+            width: 170,
+            child: row.isNew
+                ? HtkTextField(
+                    key: ValueKey('header-name-${row.key}'),
+                    controller: row.nameController,
+                    focusNode: row.nameFocus,
+                    placeholder: 'header name',
+                    onChanged: (_) => onChanged(),
+                    onSubmitted: (_) => row.valueFocus.requestFocus(),
+                    onCancel: onRevertName,
+                  )
+                : Text(
+                    row.capturedName!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: HtkType.dataStyle.copyWith(color: c.textSecondary),
+                  ),
+          ),
+          const SizedBox(width: HtkSpace.x1),
+          Expanded(
+            child: HtkTextField(
+              key: ValueKey('header-value-${row.key}'),
+              controller: row.valueController,
+              focusNode: row.valueFocus,
+              placeholder: row.isNew ? 'value' : null,
+              onChanged: (_) => onChanged(),
+              onSubmitted: (_) => onSubmitValue(),
+              onCancel: onRevertValue,
+            ),
+          ),
+          if (edited || row.isNew) ...[
+            const SizedBox(width: HtkSpace.x1),
+            _HeaderTag(
+              label: row.isNew ? 'new' : 'edited',
+              color: row.isNew ? c.info : c.warn,
+            ),
+          ],
+          const SizedBox(width: HtkSpace.x1),
+          _HeaderRowAction(
+            key: ValueKey('header-reset-${row.key}'),
+            icon: HtkIcon.replay,
+            label: 'Reset ${row.isNew ? 'new header' : row.capturedName}',
+            onTap: onReset,
+          ),
+          _HeaderRowAction(
+            key: ValueKey('header-remove-${row.key}'),
+            icon: HtkIcon.close,
+            label: 'Remove ${row.isNew ? 'new header' : row.capturedName}',
+            onTap: onRemove,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Compact 24 px glyph button used inside editable rows.
+class _HeaderRowAction extends StatefulWidget {
+  const _HeaderRowAction({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  final HtkIcon icon;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  State<_HeaderRowAction> createState() => _HeaderRowActionState();
+}
+
+class _HeaderRowActionState extends State<_HeaderRowAction> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Semantics(
+      button: true,
+      label: widget.label,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          child: Container(
+            width: 24,
+            height: 24,
+            margin: const EdgeInsets.symmetric(horizontal: 1),
+            decoration: BoxDecoration(
+              color: _hovered ? c.raised : const Color(0x00000000),
+              borderRadius: const BorderRadius.all(HtkRadius.control),
+            ),
+            child: Center(
+              child: HtkGlyph(
+                widget.icon,
+                size: 13,
+                color: _hovered ? c.textPrimary : c.textTertiary,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 

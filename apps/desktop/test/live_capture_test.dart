@@ -18,6 +18,7 @@ class _FakeClient implements CaptureClient {
   bool paused = false;
   String? lastReplayId;
   Uint8List? lastReplayBody;
+  List<(String, String)> lastReplayHeaders = const [];
   List<StoredExchange> storedExchanges = const [];
   List<WebSocketFrame> wsFramesResult = const [];
 
@@ -40,6 +41,7 @@ class _FakeClient implements CaptureClient {
   }) async {
     lastReplayId = exchangeId;
     lastReplayBody = body;
+    lastReplayHeaders = headers;
     return ReplayResult(
       completed: ExchangeCompleted(
         exchangeId: exchangeId,
@@ -157,7 +159,10 @@ CaptureEvent _headers(String id, int status) => CaptureEvent(
   headers: ExchangeHeaders(
     exchangeId: id,
     statusCode: status,
-    requestHeaders: [Header(name: 'accept', value: '*/*')],
+    requestHeaders: [
+      Header(name: 'accept', value: '*/*'),
+      Header(name: 'x-trace', value: 'abc'),
+    ],
     responseHeaders: [Header(name: 'content-type', value: 'application/json')],
   ),
 );
@@ -445,6 +450,136 @@ void main() {
     expect(find.text('2 frames'), findsOneWidget);
     expect(find.text('ping'), findsOneWidget);
     expect(find.text('hello'), findsOneWidget);
+  });
+
+  testWidgets('edits request headers and replays the overrides', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started('ex_1', 'GET', 'https://api.example.com/items'),
+    );
+    client.controller.add(_headers('ex_1', 200));
+    client.controller.add(_completed('ex_1', 200, 16, 'blob_1'));
+
+    await tester.pumpWidget(
+      HtkThemeScope(
+        brightness: Brightness.dark,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(1440, 900)),
+            child: LiveCaptureScreen(
+              connect: () async => source,
+              system: _FakeSystem(),
+              monacoEnabled: false,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.textContaining('api.example.com').last);
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.text('Headers'));
+    await tester.pump();
+
+    final valueField = find.byKey(const ValueKey('header-value-accept'));
+    expect(valueField, findsOneWidget);
+    expect(find.text('*/*'), findsOneWidget);
+
+    await tester.enterText(valueField, 'application/json');
+    await tester.pump();
+
+    expect(find.text('1 edited'), findsOneWidget);
+    expect(find.text('application/json'), findsWidgets);
+
+    await tester.tap(find.text('Replay'));
+    await tester.pump();
+    await tester.pump();
+
+    expect(client.lastReplayId, 'ex_1');
+    expect(client.lastReplayHeaders, contains(('accept', 'application/json')));
+    // Unchanged captured headers ride along untouched.
+    expect(client.lastReplayHeaders, contains(('x-trace', 'abc')));
+    // The capture itself is never edited.
+    expect(source.selectedExchange!.requestHeaders['accept'], '*/*');
+    expect(source.selectedExchange!.requestHeaders['x-trace'], 'abc');
+  });
+
+  testWidgets('reset all clears header edits and replays without overrides', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started('ex_1', 'GET', 'https://api.example.com/items'),
+    );
+    client.controller.add(_headers('ex_1', 200));
+    client.controller.add(_completed('ex_1', 200, 16, 'blob_1'));
+
+    await tester.pumpWidget(
+      HtkThemeScope(
+        brightness: Brightness.dark,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(1440, 900)),
+            child: LiveCaptureScreen(
+              connect: () async => source,
+              system: _FakeSystem(),
+              monacoEnabled: false,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.textContaining('api.example.com').last);
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.text('Headers'));
+    await tester.pump();
+
+    await tester.enterText(
+      find.byKey(const ValueKey('header-value-accept')),
+      'text/plain',
+    );
+    await tester.pump();
+    expect(find.text('1 edited'), findsOneWidget);
+
+    await tester.tap(find.text('Reset all'));
+    await tester.pump();
+
+    expect(find.textContaining('edited'), findsNothing);
+    expect(find.text('*/*'), findsOneWidget);
+
+    await tester.tap(find.text('Replay'));
+    await tester.pump();
+    await tester.pump();
+
+    expect(client.lastReplayId, 'ex_1');
+    expect(client.lastReplayHeaders, isEmpty);
   });
 
   testWidgets('warns and recovers when the proxy outlives the daemon', (
