@@ -7,9 +7,9 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 import 'dart:ui' show AppExitResponse;
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../data/capture_sample.dart';
@@ -21,6 +21,7 @@ import '../src/daemon/live_capture.dart';
 import '../src/editor/monaco_pane.dart';
 import '../src/platform/macos_system.dart';
 import '../src/proto/htk.pb.dart';
+import '../src/ui/capture_actions.dart';
 import 'capture_row.dart';
 
 enum _InspectorTab { overview, headers, body, frames }
@@ -76,12 +77,23 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   int _lastRowCount = 0;
   final ScrollController _scroll = ScrollController();
   final TextEditingController _searchController = TextEditingController();
+
+  /// Scope for the whole screen: the primary focus falls back here after a
+  /// text field is left, so arrows and Cmd/Ctrl+F keep working.
+  final FocusScopeNode _screenScope = FocusScopeNode(
+    debugLabel: 'live-capture',
+  );
+  final FocusNode _searchFocus = FocusNode(debugLabel: 'capture-search');
   Timer? _searchDebounce;
   _InspectorTab _tab = _InspectorTab.body;
+
+  /// How close to the bottom still counts as "at the bottom" when following.
+  static const double _followThreshold = 2;
 
   @override
   void initState() {
     super.initState();
+    _scroll.addListener(_onScrollChanged);
     _lifecycle = AppLifecycleListener(onExitRequested: _handleExitRequested);
     _connect();
   }
@@ -208,7 +220,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _headerDraft?.dispose();
     _source?.removeListener(_onSourceChanged);
     _source?.dispose();
+    _scroll.removeListener(_onScrollChanged);
     _scroll.dispose();
+    _searchFocus.dispose();
+    _screenScope.dispose();
     super.dispose();
   }
 
@@ -228,6 +243,119 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _searchDebounce?.cancel();
     _searchController.clear();
     await _source?.clearSearch();
+  }
+
+  /// Escape in the search field: clear the query and hand focus back to the
+  /// screen so arrows and Cmd/Ctrl+F keep working. Focus moves first so it
+  /// does not wait on the daemon round trip behind [clearSearch].
+  void _cancelSearch() {
+    // Unfocusing the field promotes the screen scope back to primary focus.
+    _searchFocus.unfocus();
+    unawaited(_clearSearch());
+  }
+
+  void _focusSearch() {
+    _searchFocus.requestFocus();
+    // Select the existing query so typing replaces it.
+    final text = _searchController.text;
+    _searchController.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: text.length,
+    );
+  }
+
+  /// Whether a text field (search, header editor, Monaco is separate) owns the
+  /// arrow keys right now. Text editing must win over row selection.
+  bool _editableHasFocus() {
+    if (_searchFocus.hasFocus) return true;
+    final primary = FocusManager.instance.primaryFocus;
+    if (primary == null) return false;
+    return primary.context?.findAncestorWidgetOfExactType<EditableText>() !=
+        null;
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    final keyboard = HardwareKeyboard.instance;
+
+    // Cmd+F (macOS) / Ctrl+F anywhere on the screen focuses search.
+    if (key == LogicalKeyboardKey.keyF &&
+        (keyboard.isMetaPressed || keyboard.isControlPressed) &&
+        !keyboard.isAltPressed &&
+        !keyboard.isShiftPressed) {
+      if (_sessionsOpen || _setupOpen) return KeyEventResult.ignored;
+      _focusSearch();
+      return KeyEventResult.handled;
+    }
+
+    // Escape clears search even if the field's own handler missed it.
+    if (key == LogicalKeyboardKey.escape && _searchFocus.hasFocus) {
+      _cancelSearch();
+      return KeyEventResult.handled;
+    }
+
+    if (key == LogicalKeyboardKey.arrowDown ||
+        key == LogicalKeyboardKey.arrowUp) {
+      if (_editableHasFocus()) return KeyEventResult.ignored;
+      if (_sessionsOpen || _setupOpen) return KeyEventResult.ignored;
+      final rows = _source?.rows ?? const [];
+      if (rows.isEmpty) return KeyEventResult.handled;
+      _moveSelection(
+        steppedSelection(
+          current: _source?.selected ?? -1,
+          delta: key == LogicalKeyboardKey.arrowDown ? 1 : -1,
+          count: rows.length,
+        ),
+      );
+      return KeyEventResult.handled;
+    }
+
+    return KeyEventResult.ignored;
+  }
+
+  void _moveSelection(int index) {
+    if (index < 0 || index == _source?.selected) return;
+    unawaited(_selectRow(index));
+    _revealRow(index);
+  }
+
+  /// Scroll the list just enough to keep [index] visible.
+  void _revealRow(int index) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) return;
+      final top = index * HtkSize.row;
+      final bottom = top + HtkSize.row;
+      final position = _scroll.position;
+      if (top < position.pixels) {
+        _scroll.jumpTo(top);
+      } else if (bottom > position.pixels + position.viewportDimension) {
+        _scroll.jumpTo(bottom - position.viewportDimension);
+      }
+    });
+  }
+
+  /// Follow turns off as soon as the list is scrolled away from the bottom and
+  /// on again when it reaches the bottom. A manual toggle only sets the flag;
+  /// it is never overwritten until the next actual scroll.
+  void _onScrollChanged() {
+    if (!_scroll.hasClients) return;
+    if (_sessionsOpen || _setupOpen) return;
+    final atBottom = _scroll.position.extentAfter <= _followThreshold;
+    if (atBottom == _follow) return;
+    setState(() => _follow = atBottom);
+  }
+
+  void _toggleFollow() {
+    final follow = !_follow;
+    setState(() => _follow = follow);
+    // Turning follow on is an explicit "jump to live"; turning it off leaves
+    // the viewport exactly where the user is.
+    if (follow && _scroll.hasClients) {
+      _scroll.jumpTo(_scroll.position.maxScrollExtent);
+    }
   }
 
   Future<void> _selectRow(int index) async {
@@ -480,77 +608,84 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
-    return ColoredBox(
-      color: c.canvas,
-      child: Stack(
-        children: [
-          Column(
-            children: [
-              _CommandBar(
-                source: _source,
-                follow: _follow,
-                onToggleFollow: () => setState(() => _follow = !_follow),
-                onOpenSetup: _openSetup,
-                onOpenSessions: _openSessions,
-                searchController: _searchController,
-                searching: _source?.searching ?? false,
-                onSearchChanged: _onSearchChanged,
-                onSearchSubmitted: _submitSearch,
-                onClearSearch: _clearSearch,
-              ),
-              const Hairline(),
-              if (_orphanProxy) ...[
-                _OrphanProxyBanner(
-                  busy: _setupBusy,
-                  onDisable: _disableOrphanProxy,
+    return FocusScope(
+      node: _screenScope,
+      autofocus: true,
+      onKeyEvent: _handleKeyEvent,
+      child: ColoredBox(
+        color: c.canvas,
+        child: Stack(
+          children: [
+            Column(
+              children: [
+                _CommandBar(
+                  source: _source,
+                  follow: _follow,
+                  onToggleFollow: _toggleFollow,
+                  onOpenSetup: _openSetup,
+                  onOpenSessions: _openSessions,
+                  searchController: _searchController,
+                  searchFocus: _searchFocus,
+                  searching: _source?.searching ?? false,
+                  onSearchChanged: _onSearchChanged,
+                  onSearchSubmitted: _submitSearch,
+                  onClearSearch: _clearSearch,
+                  onCancelSearch: _cancelSearch,
                 ),
                 const Hairline(),
+                if (_orphanProxy) ...[
+                  _OrphanProxyBanner(
+                    busy: _setupBusy,
+                    onDisable: _disableOrphanProxy,
+                  ),
+                  const Hairline(),
+                ],
+                Expanded(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const _Rail(),
+                      const Hairline(axis: Axis.vertical),
+                      Expanded(flex: 61, child: _buildList()),
+                      const Hairline(axis: Axis.vertical),
+                      Expanded(flex: 39, child: _buildInspector()),
+                    ],
+                  ),
+                ),
+                const Hairline(),
+                _StatusBar(source: _source),
               ],
-              Expanded(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    const _Rail(),
-                    const Hairline(axis: Axis.vertical),
-                    Expanded(flex: 61, child: _buildList()),
-                    const Hairline(axis: Axis.vertical),
-                    Expanded(flex: 39, child: _buildInspector()),
-                  ],
+            ),
+            if (_sessionsOpen)
+              Positioned.fill(
+                child: _SessionsOverlay(
+                  source: _source,
+                  onSelect: (id) {
+                    _searchDebounce?.cancel();
+                    _searchController.clear();
+                    unawaited(_source?.selectSession(id));
+                    setState(() => _sessionsOpen = false);
+                  },
+                  onClose: () => setState(() => _sessionsOpen = false),
                 ),
               ),
-              const Hairline(),
-              _StatusBar(source: _source),
-            ],
-          ),
-          if (_sessionsOpen)
-            Positioned.fill(
-              child: _SessionsOverlay(
-                source: _source,
-                onSelect: (id) {
-                  _searchDebounce?.cancel();
-                  _searchController.clear();
-                  unawaited(_source?.selectSession(id));
-                  setState(() => _sessionsOpen = false);
-                },
-                onClose: () => setState(() => _sessionsOpen = false),
+            if (_setupOpen)
+              Positioned.fill(
+                child: _SetupOverlay(
+                  service: _service,
+                  proxy: _proxy,
+                  trusted: _trusted,
+                  daemon: _source?.daemon,
+                  busy: _setupBusy,
+                  error: _setupError,
+                  onToggleProxy: _toggleProxy,
+                  onToggleTrust: _toggleTrust,
+                  onRefresh: _refreshSystem,
+                  onClose: () => setState(() => _setupOpen = false),
+                ),
               ),
-            ),
-          if (_setupOpen)
-            Positioned.fill(
-              child: _SetupOverlay(
-                service: _service,
-                proxy: _proxy,
-                trusted: _trusted,
-                daemon: _source?.daemon,
-                busy: _setupBusy,
-                error: _setupError,
-                onToggleProxy: _toggleProxy,
-                onToggleTrust: _toggleTrust,
-                onRefresh: _refreshSystem,
-                onClose: () => setState(() => _setupOpen = false),
-              ),
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -591,6 +726,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
 
     final rows = source.rows;
     final searchNotice = source.searching || source.searchError != null;
+    // Only the active session can be paused; a historical session is simply
+    // empty, not paused.
+    final paused = !source.recording && source.canControl;
     return Column(
       children: [
         const CaptureColumnHeader(),
@@ -608,9 +746,13 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
               ? _EmptyState(
                   title: source.searching
                       ? 'No matches'
+                      : paused
+                      ? 'Capture paused'
                       : 'Waiting for traffic',
                   detail: source.searching
                       ? 'Nothing stored matches that query yet.'
+                      : paused
+                      ? 'Recording is paused. Resume to capture new traffic.'
                       : 'Send a request through the proxy to see it here.',
                   action: source.searching
                       ? HtkButton(
@@ -618,16 +760,30 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                           kind: HtkButtonKind.outline,
                           onPressed: _clearSearch,
                         )
+                      : paused
+                      ? HtkButton(
+                          key: const ValueKey('resume-capture'),
+                          label: 'Resume',
+                          icon: HtkIcon.play,
+                          kind: HtkButtonKind.signal,
+                          onPressed: () => unawaited(source.resume()),
+                        )
                       : null,
                 )
               : ListView.builder(
+                  key: const ValueKey('capture-list'),
                   controller: _scroll,
                   padding: EdgeInsets.zero,
                   itemExtent: HtkSize.row,
                   itemCount: rows.length,
                   itemBuilder: (context, index) => GestureDetector(
                     behavior: HitTestBehavior.opaque,
-                    onTap: () => _selectRow(index),
+                    onTap: () {
+                      // Keep the screen scope primary so arrows keep working
+                      // after clicking a row.
+                      _searchFocus.unfocus();
+                      unawaited(_selectRow(index));
+                    },
                     child: CaptureRow(
                       exchange: rows[index],
                       selected: source.selected == index,
@@ -764,15 +920,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   Widget _buildTab(LiveCaptureSource source, CapturedExchange exchange) {
     switch (_tab) {
       case _InspectorTab.overview:
-        return _KeyValueList(
-          entries: [
-            ('Method', exchange.method),
-            ('URL', '${exchange.host}${exchange.path}'),
-            ('Status', '${exchange.status}'),
-            ('Duration', '${exchange.durationMs} ms'),
-            ('Size', exchange.size),
-          ],
-        );
+        return _OverviewTab(exchange: exchange);
       case _InspectorTab.headers:
         return _buildHeaders(source, exchange);
       case _InspectorTab.body:
@@ -1420,10 +1568,12 @@ class _CommandBar extends StatelessWidget {
     this.onOpenSetup,
     this.onOpenSessions,
     this.searchController,
+    this.searchFocus,
     this.searching = false,
     this.onSearchChanged,
     this.onSearchSubmitted,
     this.onClearSearch,
+    this.onCancelSearch,
   });
 
   final LiveCaptureSource? source;
@@ -1432,10 +1582,12 @@ class _CommandBar extends StatelessWidget {
   final VoidCallback? onOpenSetup;
   final VoidCallback? onOpenSessions;
   final TextEditingController? searchController;
+  final FocusNode? searchFocus;
   final bool searching;
   final ValueChanged<String>? onSearchChanged;
   final ValueChanged<String>? onSearchSubmitted;
   final VoidCallback? onClearSearch;
+  final VoidCallback? onCancelSearch;
 
   @override
   Widget build(BuildContext context) {
@@ -1507,13 +1659,14 @@ class _CommandBar extends StatelessWidget {
                     child: HtkTextField(
                       key: const ValueKey('capture-search'),
                       controller: searchController!,
+                      focusNode: searchFocus,
                       placeholder: 'Search URL, headers, status…',
                       style: HtkType.dataStyle.copyWith(color: c.textPrimary),
                       padding: EdgeInsets.zero,
                       minHeight: 22,
                       onChanged: onSearchChanged,
                       onSubmitted: onSearchSubmitted,
-                      onCancel: onClearSearch,
+                      onCancel: onCancelSearch ?? onClearSearch,
                     ),
                   ),
                   if (searching)
@@ -1552,6 +1705,7 @@ class _CommandBar extends StatelessWidget {
             ),
           const SizedBox(width: HtkSpace.x2),
           HtkButton(
+            key: ValueKey(follow ? 'follow-on' : 'follow-off'),
             label: 'Follow',
             kind: HtkButtonKind.quiet,
             onPressed: onToggleFollow,
@@ -1654,6 +1808,15 @@ class _StatusBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
     final source = this.source;
+    final state = source?.stateLabel ?? 'disconnected';
+    // Recording/paused/closed are visually distinct, matching the session
+    // picker: green recording, amber paused, dim closed.
+    final stateColor = switch (state) {
+      'recording' => c.signal,
+      'paused' => c.warn,
+      'historical' => c.info,
+      _ => c.textTertiary,
+    };
     return Container(
       height: HtkSize.statusBar,
       color: c.surface,
@@ -1671,10 +1834,9 @@ class _StatusBar extends StatelessWidget {
           const SizedBox(width: HtkSpace.x3),
           SizedBox(height: 10, child: Hairline(axis: Axis.vertical)),
           const SizedBox(width: HtkSpace.x3),
-          Text(
-            source?.stateLabel ?? 'disconnected',
-            style: HtkType.numeric.copyWith(color: c.textTertiary),
-          ),
+          StatusDot(color: stateColor),
+          const SizedBox(width: 6),
+          Text(state, style: HtkType.numeric.copyWith(color: stateColor)),
           const Spacer(),
           if ((source?.droppedEvents ?? 0) > 0)
             Text(
@@ -1731,6 +1893,102 @@ class _HeaderTable extends StatelessWidget {
               ],
             ),
           ),
+      ],
+    );
+  }
+}
+
+/// Overview tab: scalar facts plus copy actions.
+///
+/// Copy confirms inline with a small "Copied" tag for ~1.5 s; no snackbars.
+class _OverviewTab extends StatefulWidget {
+  const _OverviewTab({required this.exchange});
+
+  final CapturedExchange exchange;
+
+  @override
+  State<_OverviewTab> createState() => _OverviewTabState();
+}
+
+class _OverviewTabState extends State<_OverviewTab> {
+  static const Duration _confirmation = Duration(milliseconds: 1500);
+
+  Timer? _copiedTimer;
+  bool _copied = false;
+
+  @override
+  void dispose() {
+    _copiedTimer?.cancel();
+    super.dispose();
+  }
+
+  String get _url =>
+      capturedUrl(host: widget.exchange.host, path: widget.exchange.path);
+
+  Future<void> _copy(String text) async {
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    _copiedTimer?.cancel();
+    setState(() => _copied = true);
+    _copiedTimer = Timer(_confirmation, () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final exchange = widget.exchange;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          height: 36,
+          padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+          color: c.surface,
+          child: Row(
+            children: [
+              HtkButton(
+                key: const ValueKey('copy-url'),
+                label: 'Copy URL',
+                icon: HtkIcon.copy,
+                kind: HtkButtonKind.quiet,
+                onPressed: () => unawaited(_copy(_url)),
+              ),
+              const SizedBox(width: HtkSpace.x2),
+              HtkButton(
+                key: const ValueKey('copy-curl'),
+                label: 'Copy as cURL',
+                icon: HtkIcon.copy,
+                kind: HtkButtonKind.quiet,
+                onPressed: () => unawaited(
+                  _copy(
+                    buildCurlCommand(
+                      method: exchange.method,
+                      url: _url,
+                      headers: exchange.requestHeaders,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: HtkSpace.x2),
+              if (_copied) _HeaderTag(label: 'Copied', color: c.signal),
+            ],
+          ),
+        ),
+        const Hairline(),
+        Expanded(
+          child: _KeyValueList(
+            entries: [
+              ('Method', exchange.method),
+              // Shown with the same inferred scheme Copy URL uses.
+              ('URL', _url),
+              ('Status', '${exchange.status}'),
+              ('Duration', '${exchange.durationMs} ms'),
+              ('Size', exchange.size),
+            ],
+          ),
+        ),
       ],
     );
   }
@@ -2120,6 +2378,13 @@ class _SessionsOverlay extends StatelessWidget {
                             : paused
                             ? 'paused'
                             : 'recording';
+                        final startedAt = session.startedAtUnixMs > 0
+                            ? relativeTimeLabel(
+                                DateTime.fromMillisecondsSinceEpoch(
+                                  session.startedAtUnixMs.toInt(),
+                                ),
+                              )
+                            : '';
                         return GestureDetector(
                           behavior: HitTestBehavior.opaque,
                           onTap: () => onSelect(session.id),
@@ -2145,23 +2410,52 @@ class _SessionsOverlay extends StatelessWidget {
                                     crossAxisAlignment:
                                         CrossAxisAlignment.start,
                                     children: [
-                                      Text(
-                                        session.name.isEmpty
-                                            ? session.id
-                                            : session.name,
-                                        style: HtkType.bodyMedium.copyWith(
-                                          color: c.textPrimary,
-                                        ),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
+                                      Row(
+                                        children: [
+                                          Flexible(
+                                            child: Text(
+                                              session.name.isEmpty
+                                                  ? session.id
+                                                  : session.name,
+                                              style: HtkType.bodyMedium
+                                                  .copyWith(
+                                                    color: c.textPrimary,
+                                                  ),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
+                                          ),
+                                          if (selected) ...[
+                                            const SizedBox(width: 6),
+                                            _HeaderTag(
+                                              label: 'current',
+                                              color: c.signal,
+                                            ),
+                                          ],
+                                        ],
                                       ),
-                                      Text(
-                                        session.id,
-                                        style: HtkType.numeric.copyWith(
-                                          color: c.textTertiary,
-                                        ),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
+                                      Row(
+                                        children: [
+                                          Flexible(
+                                            child: Text(
+                                              session.id,
+                                              style: HtkType.numeric.copyWith(
+                                                color: c.textTertiary,
+                                              ),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
+                                          ),
+                                          if (startedAt.isNotEmpty) ...[
+                                            const SizedBox(width: 8),
+                                            Text(
+                                              startedAt,
+                                              style: HtkType.numeric.copyWith(
+                                                color: c.textTertiary,
+                                              ),
+                                            ),
+                                          ],
+                                        ],
                                       ),
                                     ],
                                   ),

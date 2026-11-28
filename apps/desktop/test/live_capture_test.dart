@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:fixnum/fixnum.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:htk_desktop/design/tokens.dart';
@@ -200,6 +200,36 @@ Future<void> _pumpQueue() async {
   await Future<void>.delayed(Duration.zero);
 }
 
+Widget _liveScreen(LiveCaptureSource source) => HtkThemeScope(
+  brightness: Brightness.dark,
+  child: Directionality(
+    textDirection: TextDirection.ltr,
+    child: MediaQuery(
+      data: const MediaQueryData(size: Size(1440, 900)),
+      child: LiveCaptureScreen(
+        connect: () async => source,
+        system: _FakeSystem(),
+        monacoEnabled: false,
+      ),
+    ),
+  ),
+);
+
+List<StoredExchange> _storedRows(int count) => [
+  for (var i = 0; i < count; i++)
+    StoredExchange(
+      id: 'ex_$i',
+      startedAtUnixMs: Int64(1764342000000 + i * 1000),
+      method: 'GET',
+      url: 'https://api.example.com/item/$i',
+      status: 200,
+      durationMs: Int64(12),
+      responseBodyBytes: Int64(5),
+      requestHeaders: [Header(name: 'accept', value: '*/*')],
+      responseHeaders: [Header(name: 'content-type', value: 'text/plain')],
+    ),
+];
+
 void main() {
   test('maps daemon events onto rows and fetches the body', () async {
     final client = _FakeClient();
@@ -341,6 +371,7 @@ void main() {
     expect(find.text('SESSIONS'), findsOneWidget);
     expect(find.text('sess_test'), findsOneWidget);
     expect(find.text('1 req'), findsOneWidget);
+    expect(find.text('current'), findsOneWidget);
   });
 
   testWidgets('replays the selected exchange', (tester) async {
@@ -796,5 +827,216 @@ void main() {
       find.textContaining('System proxy is on but the daemon is offline'),
       findsNothing,
     );
+  });
+
+  testWidgets('Cmd+F focuses search, Escape clears it and arrows select rows', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()..storedExchanges = _storedRows(3);
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    expect(source.selected, -1);
+
+    // Cmd+F focuses the search field.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyF);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyF);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pump();
+
+    final search = find.byKey(const ValueKey('capture-search'));
+    final editable = tester.widget<EditableText>(
+      find.descendant(of: search, matching: find.byType(EditableText)),
+    );
+    expect(editable.focusNode.hasFocus, isTrue);
+
+    // Arrow keys stay with the text field while it is focused.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(source.selected, -1);
+
+    await tester.enterText(search, 'example');
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    await tester.pump();
+    expect(client.lastSearchQuery, 'example');
+    expect(source.searching, isTrue);
+
+    // Escape clears the query and returns focus to the screen.
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    await tester.pump();
+    expect(source.searching, isFalse);
+    expect(editable.focusNode.hasFocus, isFalse);
+    expect(find.text('3 requests'), findsWidgets);
+
+    // Down walks the list and clamps at the last row; Up walks back.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(source.selected, 0);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(source.selected, 1);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(source.selected, 2);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(source.selected, 2, reason: 'clamped at the last row');
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pump();
+    expect(source.selected, 1);
+  });
+
+  testWidgets('scrolling drives Follow and manual toggles still work', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()..storedExchanges = _storedRows(80);
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    final list = find.byKey(const ValueKey('capture-list'));
+    expect(find.byKey(const ValueKey('follow-on')), findsOneWidget);
+
+    // Scrolling away from the bottom turns Follow off.
+    await tester.drag(list, const Offset(0, -120));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('follow-off')), findsOneWidget);
+
+    // The manual toggle jumps back to live and is not overridden.
+    await tester.tap(find.byKey(const ValueKey('follow-off')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('follow-on')), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('follow-on')), findsOneWidget);
+
+    // Scrolling away again turns it off... (drag down from the bottom)
+    await tester.drag(list, const Offset(0, 120));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('follow-off')), findsOneWidget);
+
+    // ...and reaching the bottom turns it back on.
+    await tester.drag(list, const Offset(0, -20000));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('follow-on')), findsOneWidget);
+  });
+
+  testWidgets('Overview copies the URL and a curl command', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final clipboardCalls = <MethodCall>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') clipboardCalls.add(call);
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started('ex_1', 'GET', 'https://api.example.com/items'),
+    );
+    client.controller.add(_headers('ex_1', 200));
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.textContaining('api.example.com').last);
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('copy-url')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(clipboardCalls, hasLength(1));
+    expect(
+      (clipboardCalls.single.arguments as Map)['text'],
+      'https://api.example.com/items',
+    );
+    expect(find.text('Copied'), findsOneWidget);
+
+    // The confirmation resets on its own.
+    await tester.pump(const Duration(milliseconds: 1600));
+    await tester.pump();
+    expect(find.text('Copied'), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('copy-curl')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(clipboardCalls, hasLength(2));
+    expect(
+      (clipboardCalls.last.arguments as Map)['text'],
+      "curl -X GET 'https://api.example.com/items' "
+      "-H 'accept: */*' -H 'x-trace: abc'",
+    );
+    expect(find.text('Copied'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 1600));
+  });
+
+  testWidgets('paused capture shows a paused empty state and status', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('Waiting for traffic'), findsOneWidget);
+
+    await tester.tap(find.text('Pause'));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('Capture paused'), findsOneWidget);
+    expect(find.textContaining('Resume to capture'), findsOneWidget);
+    expect(find.text('paused'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('resume-capture')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('Waiting for traffic'), findsOneWidget);
+    expect(find.text('paused'), findsNothing);
   });
 }
