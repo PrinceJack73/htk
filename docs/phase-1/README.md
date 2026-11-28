@@ -17,14 +17,17 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | Session control: start/stop, capture pause, per-session counts | `htk start/stop/sessions`; requests while stopped are relayed but not recorded |
 | Session-scoped event streaming | `StreamEvents` rejects unknown sessions and filters by `exchange.session_id` |
 | Bounded, batched capture writer; JSONL + SQLite off the request path | `capture.rs` / `store.rs` tests; `docs/phase-1/batching.md` |
+| Replay (`ReplayExchange` / `htk replay`) | direct-to-origin HTTP/1.1, header/body overrides; unit test + daemon e2e |
+| HAR 1.2 export (`ExportSession` / `htk export`) | text inlined, binary base64; 3 unit tests + daemon e2e |
 
 ## Next
 
 | Slice | Notes |
 |---|---|
-| Replay | `ReplayExchange` with header/body overrides |
-| HAR export | `ExportSession` + round-trip fixtures |
 | Peer-credential auth on UDS | replaces the bearer token on Unix; token stays for TCP |
+| Replay follow-ups | HTTPS path implemented but only HTTP covered by the local e2e (verify against public origins); redirect policy and HTTP/2 |
+| HAR follow-ups | `Content-Encoding` (gzip/br) decoding; `serverIPAddress`/`connection` from connect events |
+| Blob writes | `put_body` is still synchronous on the request path |
 
 ## Gate reminders
 

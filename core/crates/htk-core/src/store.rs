@@ -344,43 +344,67 @@ impl Store {
     /// Most recent exchanges, newest first. Used by tests and the CLI.
     pub fn recent(&self, limit: usize) -> Result<Vec<Exchange>> {
         let connection = self.db.lock().expect("store mutex");
-        let mut statement = connection.prepare(
-            "SELECT id, started_at, duration_ms, tls, method, url, status,
-                    request_body_bytes, response_body_bytes, client,
-                    request_headers, response_headers, request_blob, response_blob, session_id
-             FROM exchanges ORDER BY started_at DESC LIMIT ?1",
-        )?;
-        let rows = statement.query_map(params![limit as i64], |row| {
-            Ok(Exchange {
-                id: row.get(0)?,
-                started_at: row.get(1)?,
-                duration_ms: row.get::<_, i64>(2)? as u64,
-                tls: row.get::<_, i64>(3)? != 0,
-                method: row.get(4)?,
-                url: row.get(5)?,
-                status: row.get::<_, i64>(6)? as u16,
-                request_body_bytes: row.get::<_, i64>(7)? as usize,
-                response_body_bytes: row.get::<_, i64>(8)? as usize,
-                client: row.get(9)?,
-                request_headers: serde_json::from_str(&row.get::<_, String>(10)?)
-                    .unwrap_or_default(),
-                response_headers: serde_json::from_str(&row.get::<_, String>(11)?)
-                    .unwrap_or_default(),
-                request_body: row.get::<_, Option<String>>(12)?.map(|id| BlobRef {
-                    id,
-                    size: 0,
-                    compression: String::new(),
-                }),
-                response_body: row.get::<_, Option<String>>(13)?.map(|id| BlobRef {
-                    id,
-                    size: 0,
-                    compression: String::new(),
-                }),
-                session_id: row.get(14)?,
-            })
-        })?;
+        let mut statement = connection.prepare(&format!(
+            "SELECT {EXCHANGE_COLUMNS} FROM exchanges ORDER BY started_at DESC LIMIT ?1"
+        ))?;
+        let rows = statement.query_map(params![limit as i64], row_to_exchange)?;
         Ok(rows.filter_map(Result::ok).collect())
     }
+
+    /// One exchange by id, or `None` when it was never captured.
+    pub fn exchange(&self, id: &str) -> Result<Option<Exchange>> {
+        let connection = self.db.lock().expect("store mutex");
+        Ok(connection
+            .query_row(
+                &format!("SELECT {EXCHANGE_COLUMNS} FROM exchanges WHERE id = ?1"),
+                params![id],
+                row_to_exchange,
+            )
+            .optional()?)
+    }
+
+    /// Every exchange recorded in a session, oldest first (HAR order).
+    pub fn session_exchanges(&self, session_id: &str) -> Result<Vec<Exchange>> {
+        let connection = self.db.lock().expect("store mutex");
+        let mut statement = connection.prepare(&format!(
+            "SELECT {EXCHANGE_COLUMNS} FROM exchanges
+             WHERE session_id = ?1 ORDER BY started_at ASC"
+        ))?;
+        let rows = statement.query_map(params![session_id], row_to_exchange)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+}
+
+const EXCHANGE_COLUMNS: &str = "id, started_at, duration_ms, tls, method, url, status,
+        request_body_bytes, response_body_bytes, client,
+        request_headers, response_headers, request_blob, response_blob, session_id";
+
+fn row_to_exchange(row: &rusqlite::Row<'_>) -> rusqlite::Result<Exchange> {
+    Ok(Exchange {
+        id: row.get(0)?,
+        started_at: row.get(1)?,
+        duration_ms: row.get::<_, i64>(2)? as u64,
+        tls: row.get::<_, i64>(3)? != 0,
+        method: row.get(4)?,
+        url: row.get(5)?,
+        status: row.get::<_, i64>(6)? as u16,
+        request_body_bytes: row.get::<_, i64>(7)? as usize,
+        response_body_bytes: row.get::<_, i64>(8)? as usize,
+        client: row.get(9)?,
+        request_headers: serde_json::from_str(&row.get::<_, String>(10)?).unwrap_or_default(),
+        response_headers: serde_json::from_str(&row.get::<_, String>(11)?).unwrap_or_default(),
+        request_body: row.get::<_, Option<String>>(12)?.map(|id| BlobRef {
+            id,
+            size: 0,
+            compression: String::new(),
+        }),
+        response_body: row.get::<_, Option<String>>(13)?.map(|id| BlobRef {
+            id,
+            size: 0,
+            compression: String::new(),
+        }),
+        session_id: row.get(14)?,
+    })
 }
 
 fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {

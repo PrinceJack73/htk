@@ -170,6 +170,41 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+
+    /// Resend a captured exchange directly to its origin.
+    Replay {
+        #[arg(long, default_value = "~/.htk/htk.sock")]
+        socket: String,
+        #[arg(long)]
+        grpc: Option<SocketAddr>,
+        #[arg(long, default_value = "~/.htk/daemon-token")]
+        token_file: String,
+        /// Exchange id to replay.
+        #[arg(long)]
+        id: String,
+        /// Replace or add a request header (`name:value`, repeatable).
+        #[arg(long = "header")]
+        headers: Vec<String>,
+        /// Replace the request body with this file's contents.
+        #[arg(long)]
+        body: Option<PathBuf>,
+    },
+
+    /// Export a recorded session as a HAR file.
+    Export {
+        #[arg(long, default_value = "~/.htk/htk.sock")]
+        socket: String,
+        #[arg(long)]
+        grpc: Option<SocketAddr>,
+        #[arg(long, default_value = "~/.htk/daemon-token")]
+        token_file: String,
+        /// Session id to export.
+        #[arg(long)]
+        session: String,
+        /// Destination HAR path.
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -344,6 +379,65 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Export {
+            socket,
+            grpc,
+            token_file,
+            session,
+            out,
+        } => {
+            let transport = transport(grpc, socket);
+            let response = daemon::export(transport, &expand(token_file), &session, &out).await?;
+            println!(
+                "exported {} — {} bytes -> {} (blob {})",
+                session,
+                response.size,
+                out.display(),
+                response.blob_id
+            );
+            Ok(())
+        }
+        Command::Replay {
+            socket,
+            grpc,
+            token_file,
+            id,
+            headers,
+            body,
+        } => {
+            let transport = transport(grpc, socket);
+            let headers = parse_headers(headers)?;
+            let body = match body {
+                Some(path) => Some(
+                    std::fs::read(&path)
+                        .with_context(|| format!("read replay body {}", path.display()))?,
+                ),
+                None => None,
+            };
+            let result = daemon::replay(transport, &expand(token_file), &id, headers, body).await?;
+            let started = result.started.unwrap_or_default();
+            let completed = result.completed.unwrap_or_default();
+            let elapsed = completed
+                .timing
+                .as_ref()
+                .map(|timing| timing.ttfb_ms)
+                .unwrap_or(0);
+            let blob = completed
+                .response_body
+                .as_ref()
+                .map(|blob| format!(", body blob {}", blob.blob_id))
+                .unwrap_or_default();
+            println!(
+                "replayed {} {} -> {} ({} B, {} ms{})",
+                started.method,
+                started.url,
+                completed.status_code,
+                completed.response_body_bytes,
+                elapsed,
+                blob
+            );
+            Ok(())
+        }
         Command::Bench {
             requests,
             concurrency,
@@ -419,6 +513,21 @@ async fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn parse_headers(raw: Vec<String>) -> Result<Vec<(String, String)>> {
+    raw.into_iter()
+        .map(|header| {
+            let (name, value) = header
+                .split_once(':')
+                .with_context(|| format!("--header must be `name:value`, got {header:?}"))?;
+            let name = name.trim();
+            if name.is_empty() {
+                anyhow::bail!("--header needs a name: {header:?}");
+            }
+            Ok((name.to_string(), value.trim().to_string()))
+        })
+        .collect()
 }
 
 fn init_tracing() {

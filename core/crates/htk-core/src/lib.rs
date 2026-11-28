@@ -6,7 +6,9 @@
 pub mod bench;
 pub mod ca;
 pub mod capture;
+pub mod har;
 pub mod proxy;
+pub mod replay;
 pub mod store;
 
 pub use bench::{run as run_bench, BenchConfig, BenchReport, Stats};

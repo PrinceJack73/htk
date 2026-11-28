@@ -145,7 +145,7 @@ service CaptureService {
   rpc StreamEvents(StreamEventsRequest) returns (stream CaptureEvent);
   rpc GetBlobRange(GetBlobRangeRequest) returns (BlobChunk);
   rpc UpdateFilter(UpdateFilterRequest) returns (Filter);
-  rpc ReplayExchange(ReplayExchangeRequest) returns (ExchangeStarted);
+  rpc ReplayExchange(ReplayExchangeRequest) returns (ReplayResult);
   rpc ExportSession(ExportSessionRequest) returns (ExportSessionResponse);
 }
 
@@ -201,6 +201,18 @@ message ReplayExchangeRequest {
   string exchange_id = 1;
   repeated Header override_headers = 2;
   BlobRef override_body = 3;
+  // Inline body for CLI/desktop clients; preferred over `override_body` when
+  // set. Additive: proto3 presence distinguishes "no override" from empty.
+  optional bytes override_body_bytes = 4;
+}
+
+// Result of a replay. Draft v1 change: this replaces the previous
+// `ExchangeStarted` return type; an additive change was not possible because
+// the old reply had no room for the outcome. Both fields are populated: the
+// request that was sent and the response that came back.
+message ReplayResult {
+  ExchangeStarted started = 1;
+  ExchangeCompleted completed = 2;
 }
 
 message ExportSessionRequest {

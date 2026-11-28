@@ -14,16 +14,16 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use htk_core::{CaptureBus, Exchange, ProxyConfig, SessionRow};
+use htk_core::{har, replay, CaptureBus, Exchange, ProxyConfig, SessionRow, Store};
 use htk_proto::v1::{
     capture_event,
     capture_service_client::CaptureServiceClient,
     capture_service_server::{CaptureService, CaptureServiceServer},
     BlobChunk, CaptureEvent, CaptureStats, ExchangeCompleted, ExchangeHeaders, ExchangeStarted,
-    ExportSessionRequest, ExportSessionResponse, Filter, GetBlobRangeRequest,
+    ExportFormat, ExportSessionRequest, ExportSessionResponse, Filter, GetBlobRangeRequest,
     Header as ProtoHeader, ListSessionsRequest, ListSessionsResponse, ReplayExchangeRequest,
-    Session, SessionState, StartSessionRequest, StopSessionRequest, StreamEventsRequest, Timing,
-    UpdateFilterRequest,
+    ReplayResult, Session, SessionState, StartSessionRequest, StopSessionRequest,
+    StreamEventsRequest, Timing, UpdateFilterRequest,
 };
 use tokio::net::TcpStream;
 use tokio_stream::{Stream, StreamExt};
@@ -49,9 +49,14 @@ pub struct DaemonConfig {
     pub token_file: PathBuf,
 }
 
+/// Replays are best-effort debugging calls; 30 s covers a slow origin without
+/// hanging a CLI invocation forever.
+const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub async fn run(config: DaemonConfig) -> Result<()> {
     let token = load_or_create_token(&config.token_file)?;
     let capture = CaptureBus::open_with_store(&config.capture, &config.store_dir)?;
+    let store = Arc::new(Store::open(&config.store_dir)?);
 
     let ca = Arc::new(htk_core::Ca::create(&config.ca_dir)?);
     let proxy_config = ProxyConfig {
@@ -89,6 +94,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
 
     let daemon = Daemon {
         capture,
+        store,
         token: Arc::new(token),
         sequence: Arc::new(AtomicU64::new(0)),
     };
@@ -143,6 +149,7 @@ async fn wait_for_listener(addr: SocketAddr) -> Result<()> {
 
 struct Daemon {
     capture: CaptureBus,
+    store: Arc<Store>,
     token: Arc<String>,
     sequence: Arc<AtomicU64>,
 }
@@ -437,9 +444,87 @@ impl CaptureService for Daemon {
     async fn replay_exchange(
         &self,
         request: Request<ReplayExchangeRequest>,
-    ) -> Result<Response<ExchangeStarted>, Status> {
+    ) -> Result<Response<ReplayResult>, Status> {
         authorize(&request, &self.token)?;
-        Err(Status::unimplemented("replay lands after the rules slice"))
+        let request = request.into_inner();
+
+        let body_override = match (&request.override_body_bytes, &request.override_body) {
+            (Some(bytes), _) => Some(bytes.clone()),
+            (None, Some(blob)) if !blob.blob_id.is_empty() => Some(
+                self.store
+                    .get_blob(&blob.blob_id)
+                    .map_err(|error| Status::internal(error.to_string()))?
+                    .ok_or_else(|| Status::not_found("unknown override body blob"))?,
+            ),
+            _ => None,
+        };
+        let overrides = replay::ReplayOverrides {
+            headers: request
+                .override_headers
+                .iter()
+                .map(|header| (header.name.clone(), header.value.clone()))
+                .collect(),
+            body: body_override,
+        };
+
+        let outcome = replay::replay(
+            &self.store,
+            &request.exchange_id,
+            &overrides,
+            REPLAY_TIMEOUT,
+        )
+        .await
+        .map_err(|error| Status::unavailable(format!("replay failed: {error:#}")))?
+        .ok_or_else(|| Status::not_found("unknown exchange"))?;
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let started = ExchangeStarted {
+            exchange_id: outcome.exchange.id.clone(),
+            started_at_unix_ms: now_ms,
+            method: outcome.exchange.method.clone(),
+            url: outcome.exchange.url.clone(),
+            http_version: "HTTP/1.1".to_string(),
+            tls: outcome.exchange.tls,
+            client_address: "replay".to_string(),
+            parent_exchange_id: String::new(),
+        };
+        let request_blob = if outcome.request_body.is_empty() {
+            None
+        } else {
+            Some(to_proto_blob(
+                &self
+                    .store
+                    .put_blob(&outcome.request_body)
+                    .map_err(|error| Status::internal(error.to_string()))?,
+            ))
+        };
+        let response_blob = if outcome.response.body.is_empty() {
+            None
+        } else {
+            Some(to_proto_blob(
+                &self
+                    .store
+                    .put_blob(&outcome.response.body)
+                    .map_err(|error| Status::internal(error.to_string()))?,
+            ))
+        };
+        let completed = ExchangeCompleted {
+            exchange_id: outcome.exchange.id.clone(),
+            ended_at_unix_ms: now_ms + outcome.response.duration_ms as i64,
+            status_code: outcome.response.status as u32,
+            response_body_bytes: outcome.response.body.len() as u64,
+            timing: Some(Timing {
+                ttfb_ms: outcome.response.duration_ms.min(u32::MAX as u64) as u32,
+                ..Default::default()
+            }),
+            request_body: request_blob,
+            response_body: response_blob,
+        };
+
+        Ok(Response::new(ReplayResult {
+            started: Some(started),
+            completed: Some(completed),
+        }))
     }
 
     async fn export_session(
@@ -447,7 +532,32 @@ impl CaptureService for Daemon {
         request: Request<ExportSessionRequest>,
     ) -> Result<Response<ExportSessionResponse>, Status> {
         authorize(&request, &self.token)?;
-        Err(Status::unimplemented("export lands with the HAR writer"))
+        let request = request.into_inner();
+        let format = ExportFormat::try_from(request.format).unwrap_or(ExportFormat::Unspecified);
+        if !matches!(format, ExportFormat::Unspecified | ExportFormat::Har) {
+            return Err(Status::invalid_argument("only HAR export is supported"));
+        }
+
+        let session = self
+            .store
+            .session(&request.session_id)
+            .map_err(|error| Status::internal(error.to_string()))?
+            .ok_or_else(|| Status::not_found("unknown session"))?;
+        let exchanges = self
+            .store
+            .session_exchanges(&session.id)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let har = har::export(&session, &exchanges, &self.store)
+            .map_err(|error| Status::internal(format!("HAR export failed: {error:#}")))?;
+        let blob = self
+            .store
+            .put_blob(&har)
+            .map_err(|error| Status::internal(error.to_string()))?;
+
+        Ok(Response::new(ExportSessionResponse {
+            blob_id: blob.id,
+            size: blob.size,
+        }))
     }
 }
 
@@ -623,6 +733,64 @@ pub async fn get_blob(
 
     let response = client.get_blob_range(request).await?.into_inner();
     Ok(response.data)
+}
+
+/// `htk replay` — resend a stored exchange to its origin.
+pub async fn replay(
+    transport: Transport,
+    token_file: &Path,
+    exchange_id: &str,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+) -> Result<ReplayResult> {
+    let token = load_or_create_token(token_file)?;
+    let mut client = connect(&transport).await?;
+
+    let request = ReplayExchangeRequest {
+        exchange_id: exchange_id.to_string(),
+        override_headers: headers
+            .into_iter()
+            .map(|(name, value)| ProtoHeader {
+                name,
+                value,
+                sensitive: false,
+            })
+            .collect(),
+        override_body: None,
+        override_body_bytes: body,
+    };
+
+    let response = client.replay_exchange(authorized(request, &token)?).await?;
+    Ok(response.into_inner())
+}
+
+/// `htk export` — build a HAR for a session and write it to `out`.
+pub async fn export(
+    transport: Transport,
+    token_file: &Path,
+    session_id: &str,
+    out: &Path,
+) -> Result<ExportSessionResponse> {
+    let token = load_or_create_token(token_file)?;
+    let mut client = connect(&transport).await?;
+
+    let response = client
+        .export_session(authorized(
+            ExportSessionRequest {
+                session_id: session_id.to_string(),
+                format: ExportFormat::Har as i32,
+            },
+            &token,
+        )?)
+        .await?
+        .into_inner();
+
+    let bytes = get_blob(transport, token_file, &response.blob_id, 0, 0).await?;
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::write(out, &bytes).with_context(|| format!("write {}", out.display()))?;
+    Ok(response)
 }
 
 /// `htk tail` — stream capture events for the daemon.
