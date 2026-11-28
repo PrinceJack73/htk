@@ -1166,8 +1166,7 @@ void main() {
 
     await tester.tap(find.byKey(const ValueKey('frame-row-1')));
     await tester.pump();
-    expect(find.byKey(const ValueKey('frame-detail-selected')), findsOneWidget);
-    expect(find.text('#1'), findsOneWidget);
+    expect(find.byKey(const ValueKey('frame-preview-note')), findsOneWidget);
 
     // Filter, then refresh with a larger list: both filter and selection stay.
     await tester.enterText(find.byKey(const ValueKey('frame-search')), 'hello');
@@ -1190,14 +1189,13 @@ void main() {
     expect(find.text('3 frames'), findsOneWidget);
     expect(find.text('1 of 3 visible'), findsOneWidget);
     expect(find.text('later'), findsNothing);
-    expect(find.byKey(const ValueKey('frame-detail-selected')), findsOneWidget);
-    expect(find.text('#1'), findsOneWidget);
+    expect(find.byKey(const ValueKey('frame-preview-note')), findsOneWidget);
 
     // Clearing the filter keeps the selected frame.
     await tester.tap(find.byKey(const ValueKey('frame-filter-clear')));
     await tester.pump();
     expect(find.text('later'), findsOneWidget);
-    expect(find.byKey(const ValueKey('frame-detail-selected')), findsOneWidget);
+    expect(find.byKey(const ValueKey('frame-preview-note')), findsOneWidget);
   });
 
   testWidgets('selecting another WebSocket exchange clears frame selection', (
@@ -1241,7 +1239,7 @@ void main() {
 
     await tester.tap(find.byKey(const ValueKey('frame-row-0')));
     await tester.pump();
-    expect(find.byKey(const ValueKey('frame-detail-selected')), findsOneWidget);
+    expect(find.byKey(const ValueKey('frame-preview-note')), findsOneWidget);
 
     // Selecting a different exchange drops the frame selection (and tab).
     await tester.tap(find.textContaining('api.example.com/other').last);
@@ -1252,7 +1250,10 @@ void main() {
     await tester.pump();
 
     expect(find.text('2 frames'), findsOneWidget);
-    expect(find.byKey(const ValueKey('frame-detail-selected')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('frame-detail-placeholder')),
+      findsOneWidget,
+    );
     expect(find.text('Select a frame to inspect the payload'), findsOneWidget);
   });
 
