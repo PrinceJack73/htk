@@ -31,6 +31,8 @@ curl --proxy http://127.0.0.1:8081 --cacert ~/.htk/ca/ca.pem https://example.com
 ```
 
 Captured exchanges are appended to `capture.jsonl` (one JSON object per request).
+Sensitive headers (`authorization`, `cookie`, `set-cookie`, API keys) are redacted by default;
+set `HTK_CAPTURE_SECRETS=1` to capture them verbatim for local debugging.
 
 Or run the whole check end to end (requires network):
 

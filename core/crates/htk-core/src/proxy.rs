@@ -5,6 +5,8 @@
 //! Phase 1/3 work.
 
 use std::{
+    collections::VecDeque,
+    io::ErrorKind,
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -158,32 +160,38 @@ where
     let started = Instant::now();
     let url = format_url(&host, port, tls, &path);
 
-    if header(&headers, "transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
-    {
-        return write_error(
-            client,
-            501,
-            "chunked request bodies are not supported by this spike",
-        )
-        .await;
-    }
-
+    let chunked = header(&headers, "transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
     let content_length = header(&headers, "content-length")
-        .and_then(|v| v.trim().parse::<usize>().ok())
+        .and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(0);
-    let mut body = leftover;
-    body.truncate(content_length);
-    if body.len() < content_length {
-        let mut rest = vec![0u8; content_length - body.len()];
-        client
-            .read_exact(&mut rest)
-            .await
-            .context("read request body")?;
-        body.extend_from_slice(&rest);
-    }
 
-    let upstream_request = build_upstream_request(&method, &path, &headers, &host, port, tls);
+    let body = if chunked {
+        read_chunked_body(client, VecDeque::from(leftover)).await?
+    } else {
+        let mut body = leftover;
+        body.truncate(content_length);
+        if body.len() < content_length {
+            let mut rest = vec![0u8; content_length - body.len()];
+            client
+                .read_exact(&mut rest)
+                .await
+                .context("read request body")?;
+            body.extend_from_slice(&rest);
+        }
+        body
+    };
+    let had_body = chunked || content_length > 0;
+
+    let upstream_request = build_upstream_request(
+        &method,
+        &path,
+        &headers,
+        &host,
+        port,
+        tls,
+        if had_body { Some(body.len()) } else { None },
+    );
 
     let outcome = tokio::time::timeout(config.timeout, async {
         let tcp = connect_upstream(&host, port).await?;
@@ -229,8 +237,8 @@ where
         method,
         url,
         status,
-        request_headers: headers,
-        response_headers,
+        request_headers: redact(&headers),
+        response_headers: redact(&response_headers),
         request_body_bytes: body.len(),
         response_body_bytes,
         client: peer.to_string(),
@@ -268,7 +276,13 @@ where
 
     let mut buf = vec![0u8; 16 * 1024];
     loop {
-        let n = upstream.read(&mut buf).await?;
+        let n = match upstream.read(&mut buf).await {
+            Ok(n) => n,
+            // Many origins (notably Google) close TLS without close_notify.
+            // After a complete response that is a truncation, not a failure.
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => 0,
+            Err(err) => return Err(err.into()),
+        };
         if n == 0 {
             break;
         }
@@ -302,6 +316,7 @@ fn build_upstream_request(
     host: &str,
     port: u16,
     tls: bool,
+    body_length: Option<usize>,
 ) -> String {
     let mut out = format!("{method} {path} HTTP/1.1\r\n");
     let mut has_host = false;
@@ -309,7 +324,13 @@ fn build_upstream_request(
         let lower = name.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "proxy-connection" | "connection" | "keep-alive" | "te" | "upgrade"
+            "proxy-connection"
+                | "connection"
+                | "keep-alive"
+                | "te"
+                | "upgrade"
+                | "transfer-encoding"
+                | "content-length"
         ) {
             continue;
         }
@@ -329,8 +350,117 @@ fn build_upstream_request(
             out.push_str(&format!("Host: {host}:{port}\r\n"));
         }
     }
+    if let Some(length) = body_length {
+        out.push_str(&format!("Content-Length: {length}\r\n"));
+    }
     out.push_str("Connection: close\r\n\r\n");
     out
+}
+
+const SENSITIVE_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "x-auth-token",
+    "api-key",
+    "x-amz-security-token",
+    "x-goog-api-key",
+];
+
+/// Secrets never reach the capture store. `HTK_CAPTURE_SECRETS=1` disables
+/// redaction for local debugging only.
+fn redact(headers: &[(String, String)]) -> Vec<(String, String)> {
+    let capture_secrets = std::env::var("HTK_CAPTURE_SECRETS").is_ok_and(|value| value == "1");
+    headers
+        .iter()
+        .map(|(name, value)| {
+            if !capture_secrets
+                && SENSITIVE_HEADERS
+                    .iter()
+                    .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+            {
+                (name.clone(), format!("<redacted: {} bytes>", value.len()))
+            } else {
+                (name.clone(), value.clone())
+            }
+        })
+        .collect()
+}
+
+async fn read_chunked_body<S>(client: &mut S, mut buffered: VecDeque<u8>) -> Result<Vec<u8>>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut body = Vec::new();
+    loop {
+        let line = read_crlf_line(client, &mut buffered).await?;
+        let size_text = line.trim().split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16)
+            .with_context(|| format!("invalid chunk size {size_text:?}"))?;
+
+        if size == 0 {
+            // Consume trailers up to the final blank line.
+            loop {
+                let trailer = read_crlf_line(client, &mut buffered).await?;
+                if trailer.trim().is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+
+        let mut remaining = size;
+        while remaining > 0 {
+            match buffered.pop_front() {
+                Some(byte) => {
+                    body.push(byte);
+                    remaining -= 1;
+                }
+                None => {
+                    let mut chunk = vec![0u8; remaining];
+                    client.read_exact(&mut chunk).await.context("read chunk")?;
+                    body.extend_from_slice(&chunk);
+                    remaining = 0;
+                }
+            }
+        }
+
+        let terminator = read_crlf_line(client, &mut buffered).await?;
+        if !terminator.trim().is_empty() {
+            bail!("malformed chunk terminator");
+        }
+    }
+    Ok(body)
+}
+
+async fn read_crlf_line<S>(client: &mut S, buffered: &mut VecDeque<u8>) -> Result<String>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut line = Vec::new();
+    loop {
+        let byte = match buffered.pop_front() {
+            Some(byte) => byte,
+            None => {
+                let mut one = [0u8; 1];
+                let read = client.read(&mut one).await.context("read chunked line")?;
+                if read == 0 {
+                    bail!("unexpected EOF in chunked body");
+                }
+                one[0]
+            }
+        };
+        line.push(byte);
+        if line.ends_with(b"\r\n") {
+            break;
+        }
+        if line.len() > 8 * 1024 {
+            bail!("chunked line too long");
+        }
+    }
+    Ok(String::from_utf8_lossy(&line).into_owned())
 }
 
 struct AbsoluteUrl {
@@ -478,4 +608,59 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_only_sensitive_headers() {
+        if std::env::var("HTK_CAPTURE_SECRETS").is_ok() {
+            return;
+        }
+        let headers = vec![
+            ("Authorization".to_string(), "Bearer abc".to_string()),
+            ("Cookie".to_string(), "a=b".to_string()),
+            ("Accept".to_string(), "text/html".to_string()),
+        ];
+        let redacted = redact(&headers);
+        assert_eq!(redacted[0].1, "<redacted: 10 bytes>");
+        assert_eq!(redacted[1].1, "<redacted: 3 bytes>");
+        assert_eq!(redacted[2].1, "text/html");
+    }
+
+    #[tokio::test]
+    async fn decodes_chunked_body_with_extension() {
+        let mut input: &[u8] = b"4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
+        let body = read_chunked_body(&mut input, VecDeque::new())
+            .await
+            .unwrap();
+        assert_eq!(body, b"Wikipedia");
+    }
+
+    #[tokio::test]
+    async fn decodes_chunked_body_with_trailers() {
+        let mut input: &[u8] = b"5\r\nhello\r\n0\r\nX-Checksum: abc\r\n\r\n";
+        let body = read_chunked_body(&mut input, VecDeque::new())
+            .await
+            .unwrap();
+        assert_eq!(body, b"hello");
+    }
+
+    #[tokio::test]
+    async fn decodes_chunked_body_split_across_reads() {
+        let mut input: &[u8] = b"l\r\n2\r\nlo\r\n0\r\n\r\n";
+        let buffered = VecDeque::from(b"3\r\nhe".to_vec());
+        let body = read_chunked_body(&mut input, buffered).await.unwrap();
+        assert_eq!(body, b"hello");
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_chunk_size() {
+        let mut input: &[u8] = b"ZZ\r\nnope\r\n";
+        assert!(read_chunked_body(&mut input, VecDeque::new())
+            .await
+            .is_err());
+    }
 }

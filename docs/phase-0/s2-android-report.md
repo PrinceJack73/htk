@@ -37,6 +37,10 @@ Chrome's process, so it did not fix trust. This is the single most important And
 For the spike, Chrome was launched with `--ignore-certificate-errors` (device is `ro.debuggable=1`, so
 `/data/local/tmp/chrome-command-line` is honoured) to isolate routing from trust.
 
+### Hardening already applied (S1d)
+
+Chunked request bodies, tolerant TLS shutdown, and header redaction are fixed; see `spike-log.md`.
+
 ### Consequences recorded for Phase 5 (ADR-0007)
 
 1. **CA distribution is a product decision, not an implementation detail.** Plan for user-cert install,
@@ -56,7 +60,7 @@ For the spike, Chrome was launched with `--ignore-certificate-errors` (device is
 Several Google endpoints abort TLS without `close_notify`, and `rustls` reports
 `UnexpectedEof`; the spike returns 502 and logs `upstream failed`. Chrome hides it by retrying, but the
 real engine must treat a missing `close_notify` after a complete response as a tolerated truncation, not a
-hard failure (tracked for Phase 1).
+hard failure. **Fixed in S1d** (see `spike-log.md`).
 
 ## How to reproduce
 

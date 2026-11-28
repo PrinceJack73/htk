@@ -20,7 +20,7 @@ Phase 0 is a gate, not a formality. Nothing in `core/` or `apps/` is production 
 | # | Spike | Timebox | Pass criteria | Status |
 |---|---|---|---|---|
 | S1 | Rust MITM: CA + HTTP/HTTPS interception | 3 days | `curl` HTTP and HTTPS captured end-to-end; CA generated, leaf certs per host; no panics | **PASS** — [`spike-log.md`](spike-log.md) |
-| S2 | Android `VpnService` + `setHttpProxy` into Rust core | 5 days | One real app's HTTPS traffic captured on a device | **PASS (caveats)** — [`s2-android-report.md`](s2-android-report.md) |
+| S2 | Android `VpnService` + `setHttpProxy` into Rust core | 5 days | One real app's HTTPS traffic captured on a device | **PASS (caveats + hardened)** — [`s2-android-report.md`](s2-android-report.md) |
 | S3 | iOS `NEPacketTunnelProvider` + Rust (C ABI) | 5 days | One real app's HTTPS traffic captured; extension memory measured | not started |
 | S4 | Flutter capture list at 50k rows | 2 days | 60 fps sustained, < 200 MB RSS growth | **PARTIAL** — render done, perf gate open |
 | S5 | Monaco-in-WebView editor seam | 2 days | Load, edit, save a 2 MB JSON body at 60 fps; keyboard shortcuts intact | not started |
@@ -49,7 +49,8 @@ Phase 0 is a gate, not a formality. Nothing in `core/` or `apps/` is production 
 - [x] ADR-0005 TLS/cross-compile strategy
 - [x] ADR-0004 Flutter + custom design system
 - [x] ADR-0006 clean-room licensing
-- [ ] `htk-proto` v1 message set frozen after S1/S4 feedback
+- [x] `htk-proto` v1 draft written (freeze after S4 feedback)
+- [x] Spike hardening: chunked bodies, tolerant TLS shutdown, header redaction
 - [ ] Error model and versioning rules
 
 ### C. Engineering foundation (owner: platform engineer)

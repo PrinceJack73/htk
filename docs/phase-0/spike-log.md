@@ -67,6 +67,19 @@ this way; the spike currently 502s them).
 
 Require a physical Android device, an iOS signing team, and the WebView editor harness respectively.
 
+## S1d — Spike hardening: **PASS**
+
+Three defects found during S2 are fixed and tested:
+
+| Fix | Verification |
+|---|---|
+| Chunked request bodies decoded and re-sent with `Content-Length` | `curl -H "Transfer-Encoding: chunked" --data-binary "hello chunked world"` → 200, capture shows 19 request bytes |
+| Missing TLS `close_notify` tolerated after a complete response | `accounts.google.com/ListAccounts` → its own 400, zero `upstream failed` log lines |
+| Sensitive headers redacted at capture time | `Authorization: Bearer supersecret123` recorded as `<redacted: 21 bytes>`; `HTK_CAPTURE_SECRETS=1` disables |
+
+Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
+Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
+
 ## S1c — Benchmark baseline: **PASS** — see [`benchmark.md`](benchmark.md)
 
 | Profile | direct p50 | proxied p50 | Overhead |
