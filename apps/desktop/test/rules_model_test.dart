@@ -16,7 +16,9 @@ void main() {
         removeResponseHeaders: const ['content-type'],
         responseStatus: 201,
         responseBody: 'rewritten',
+        responseBodyBase64: 'AAEC/w==',
         pauseRequest: true,
+        pauseResponse: true,
         mock: RuleMock(status: 403, body: 'no'),
       ),
     ];
@@ -34,7 +36,9 @@ void main() {
     expect(parsed.removeResponseHeaders, ['content-type']);
     expect(parsed.responseStatus, 201);
     expect(parsed.responseBody, 'rewritten');
+    expect(parsed.responseBodyBase64, 'AAEC/w==');
     expect(parsed.pauseRequest, isTrue);
+    expect(parsed.pauseResponse, isTrue);
     expect(parsed.mock?.status, 403);
     expect(parsed.mock?.body, 'no');
   });

@@ -23,11 +23,11 @@ use htk_proto::v1::{
     ExchangeCompleted, ExchangeHeaders, ExchangeStarted, ExportFormat, ExportSessionRequest,
     ExportSessionResponse, Filter, GetBlobRangeRequest, GetRulesRequest, Header as ProtoHeader,
     ListPausedRequest, ListPausedResponse, ListSessionsRequest, ListSessionsResponse, PauseAction,
-    PausedRequest, RenameSessionRequest, ReplayExchangeRequest, ReplayResult, ResolvePausedRequest,
-    RulesDocument, SearchExchangesRequest, SearchExchangesResponse, Session, SessionControlRequest,
-    SessionExchangesRequest, SessionExchangesResponse, SessionState, SetRulesRequest,
-    StartSessionRequest, StopSessionRequest, StoredExchange, StreamEventsRequest, Timing,
-    UpdateFilterRequest, WebSocketFrame, WebSocketFramesRequest, WebSocketFramesResponse,
+    PauseDirection, PausedRequest, RenameSessionRequest, ReplayExchangeRequest, ReplayResult,
+    ResolvePausedRequest, RulesDocument, SearchExchangesRequest, SearchExchangesResponse, Session,
+    SessionControlRequest, SessionExchangesRequest, SessionExchangesResponse, SessionState,
+    SetRulesRequest, StartSessionRequest, StopSessionRequest, StoredExchange, StreamEventsRequest,
+    Timing, UpdateFilterRequest, WebSocketFrame, WebSocketFramesRequest, WebSocketFramesResponse,
 };
 use tokio::net::TcpStream;
 use tokio_stream::{Stream, StreamExt};
@@ -661,6 +661,11 @@ impl CaptureService for Daemon {
                 body_truncated: paused.body_truncated,
                 rule_name: paused.rule_name,
                 paused_at_unix_ms: paused.paused_at_unix_ms,
+                direction: match paused.direction {
+                    htk_core::pause::PauseDirection::Request => PauseDirection::Request as i32,
+                    htk_core::pause::PauseDirection::Response => PauseDirection::Response as i32,
+                },
+                status: paused.status.map(u32::from).unwrap_or(0),
             })
             .collect();
         Ok(Response::new(ListPausedResponse { requests }))
@@ -687,6 +692,9 @@ impl CaptureService for Daemon {
                         .collect()
                 }),
                 body: request.override_body.clone(),
+                status: request
+                    .override_status
+                    .and_then(|status| u16::try_from(status).ok()),
             },
             PauseAction::Abort => htk_core::PauseDecision {
                 continue_request: false,
@@ -1760,6 +1768,7 @@ mod tests {
             waiting
                 .pause(htk_core::PausedRequest {
                     id: "ex_pause".to_string(),
+                    direction: htk_core::PauseDirection::Request,
                     method: "POST".to_string(),
                     url: "https://api.test/items".to_string(),
                     headers: vec![("x-original".to_string(), "1".to_string())],
@@ -1768,6 +1777,7 @@ mod tests {
                     body_truncated: false,
                     rule_name: "pause".to_string(),
                     paused_at_unix_ms: 1,
+                    status: None,
                 })
                 .await
         });
@@ -1794,6 +1804,7 @@ mod tests {
                             sensitive: false,
                         }],
                         override_body: Some(b"edited".to_vec()),
+                        override_status: None,
                     },
                     &token,
                 )
@@ -1806,6 +1817,65 @@ mod tests {
             htk_core::PauseOutcome::Continue(decision) => {
                 assert_eq!(decision.body.as_deref(), Some(&b"edited"[..]));
                 assert_eq!(decision.headers.expect("headers")[0].0, "x-edited");
+            }
+            other => panic!("unexpected outcome {other:?}"),
+        }
+
+        // Response pauses expose their status and accept a status override.
+        let waiting = Arc::clone(&pause);
+        let task = tokio::spawn(async move {
+            waiting
+                .pause(htk_core::PausedRequest {
+                    id: "ex_response".to_string(),
+                    direction: htk_core::PauseDirection::Response,
+                    method: "GET".to_string(),
+                    url: "https://api.test/items".to_string(),
+                    headers: vec![("content-type".to_string(), "image/png".to_string())],
+                    body: vec![0x89, b'P', b'N', b'G'],
+                    body_len: 4,
+                    body_truncated: false,
+                    rule_name: "pause-response".to_string(),
+                    paused_at_unix_ms: 2,
+                    status: Some(200),
+                })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let listed = daemon
+            .list_paused(authorized(ListPausedRequest {}, &token).expect("authorized"))
+            .await
+            .expect("list")
+            .into_inner();
+        let response = listed
+            .requests
+            .iter()
+            .find(|request| request.id == "ex_response")
+            .expect("response pause listed");
+        assert_eq!(response.direction, PauseDirection::Response as i32);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, vec![0x89, b'P', b'N', b'G']);
+
+        daemon
+            .resolve_paused(
+                authorized(
+                    ResolvePausedRequest {
+                        id: "ex_response".to_string(),
+                        action: PauseAction::Continue as i32,
+                        override_headers: Vec::new(),
+                        override_body: None,
+                        override_status: Some(204),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("resolve response");
+        match task.await.expect("task") {
+            htk_core::PauseOutcome::Continue(decision) => {
+                assert_eq!(decision.status, Some(204));
+                assert!(decision.body.is_none());
             }
             other => panic!("unexpected outcome {other:?}"),
         }

@@ -1,8 +1,8 @@
-/// Request breakpoints: paused requests waiting for a decision.
+/// Breakpoints: paused requests and responses waiting for a decision.
 ///
-/// A matching `pause_request` rule holds the request until Continue (with
-/// optional header/body edits) or Abort is sent here, or the daemon's 120 s
-/// timeout continues it unchanged.
+/// A matching `pause_request`/`pause_response` rule holds the exchange until
+/// Continue (with optional status/header/body edits) or Abort is sent here, or
+/// the daemon's 120 s timeout continues it unchanged.
 library;
 
 import 'dart:async';
@@ -32,10 +32,12 @@ class PausedOverlay extends StatefulWidget {
 class _PausedOverlayState extends State<PausedOverlay> {
   final _headers = TextEditingController();
   final _body = TextEditingController();
+  final _status = TextEditingController();
 
   List<PausedRequest> _paused = [];
   String? _selected;
   String _loadedBody = '';
+  bool _bodyBase64 = false;
   bool _loading = true;
   bool _busy = false;
   String? _error;
@@ -50,6 +52,7 @@ class _PausedOverlayState extends State<PausedOverlay> {
   void dispose() {
     _headers.dispose();
     _body.dispose();
+    _status.dispose();
     super.dispose();
   }
 
@@ -58,6 +61,18 @@ class _PausedOverlayState extends State<PausedOverlay> {
       if (request.id == _selected) return request;
     }
     return null;
+  }
+
+  static bool _isResponse(PausedRequest request) =>
+      request.direction == PauseDirection.PAUSE_DIRECTION_RESPONSE;
+
+  static bool _validUtf8(List<int> bytes) {
+    try {
+      utf8.decode(bytes);
+      return true;
+    } on FormatException {
+      return false;
+    }
   }
 
   Future<void> _load() async {
@@ -90,15 +105,37 @@ class _PausedOverlayState extends State<PausedOverlay> {
     if (request == null) {
       _headers.text = '';
       _body.text = '';
+      _status.text = '';
       _loadedBody = '';
+      _bodyBase64 = false;
       return;
     }
+    final response = _isResponse(request);
     _headers.text = headerBlock([
       for (final header in request.headers)
         RuleHeader(header.name, header.value),
     ]);
-    _body.text = utf8.decode(request.body, allowMalformed: true);
+    _status.text = response && request.status > 0 ? '${request.status}' : '';
+    _bodyBase64 = response && !_validUtf8(request.body);
+    _body.text = _bodyBase64
+        ? base64Encode(request.body)
+        : utf8.decode(request.body, allowMalformed: true);
     _loadedBody = _body.text;
+  }
+
+  void _setBase64(bool value) {
+    if (value == _bodyBase64) return;
+    if (value) {
+      _body.text = base64Encode(utf8.encode(_body.text));
+    } else {
+      try {
+        _body.text = utf8.decode(base64Decode(_body.text), allowMalformed: true);
+      } on FormatException {
+        setState(() => _error = 'Body is not valid base64');
+        return;
+      }
+    }
+    setState(() => _bodyBase64 = value);
   }
 
   void _select(String id) {
@@ -109,6 +146,7 @@ class _PausedOverlayState extends State<PausedOverlay> {
   Future<void> _resolve({required bool continueRequest}) async {
     final request = _current;
     if (request == null || _busy) return;
+    final response = _isResponse(request);
     setState(() {
       _busy = true;
       _error = null;
@@ -117,9 +155,21 @@ class _PausedOverlayState extends State<PausedOverlay> {
       // An unedited truncated preview must not replace the real body with the
       // preview: send no body override in that case.
       final bodyChanged = _body.text != _loadedBody;
-      final body = !continueRequest || (request.bodyTruncated && !bodyChanged)
-          ? null
-          : Uint8List.fromList(utf8.encode(_body.text));
+      final Uint8List? body;
+      if (!continueRequest || (request.bodyTruncated && !bodyChanged)) {
+        body = null;
+      } else if (_bodyBase64) {
+        body = Uint8List.fromList(base64Decode(_body.text.trim()));
+      } else {
+        body = Uint8List.fromList(utf8.encode(_body.text));
+      }
+      int? status;
+      if (continueRequest && response && _status.text.trim().isNotEmpty) {
+        status = int.tryParse(_status.text.trim());
+        if (status == null || status < 100 || status > 599) {
+          throw const FormatException('Status must be 100..599');
+        }
+      }
       await widget.client.resolvePaused(
         request.id,
         continueRequest: continueRequest,
@@ -130,6 +180,7 @@ class _PausedOverlayState extends State<PausedOverlay> {
               ]
             : const [],
         body: body,
+        status: status,
       );
       if (!mounted) return;
       setState(() => _busy = false);
@@ -188,6 +239,8 @@ class _PausedOverlayState extends State<PausedOverlay> {
 
   Widget _header() {
     final c = HtkTheme.of(context).c;
+    final current = _current;
+    final response = current != null && _isResponse(current);
     return Padding(
       padding: const EdgeInsets.symmetric(
         horizontal: HtkSpace.x3,
@@ -198,13 +251,15 @@ class _PausedOverlayState extends State<PausedOverlay> {
           HtkGlyph(HtkIcon.pause, size: 15, color: c.warn),
           const SizedBox(width: HtkSpace.x2),
           Text(
-            'Paused requests',
+            'Paused exchanges',
             style: HtkType.bodyMedium.copyWith(color: c.textPrimary),
           ),
           const SizedBox(width: HtkSpace.x2),
           Expanded(
             child: Text(
-              'Continue edits and releases the request · Abort answers 403',
+              response
+                  ? 'Continue sends the response · Abort answers 502'
+                  : 'Continue edits and releases the request · Abort answers 403',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: HtkType.numeric.copyWith(color: c.textTertiary),
@@ -242,7 +297,9 @@ class _PausedOverlayState extends State<PausedOverlay> {
     return _paused.isEmpty
         ? const _PausedEmpty(
             title: 'Nothing paused',
-            detail: 'Add a rule with pause_request to hold a request here.',
+            detail:
+                'Add a rule with pause_request or pause_response to hold an '
+                'exchange here.',
           )
         : ListView.builder(
             padding: EdgeInsets.zero,
@@ -250,6 +307,7 @@ class _PausedOverlayState extends State<PausedOverlay> {
             itemBuilder: (context, index) {
               final request = _paused[index];
               final selected = request.id == _selected;
+              final response = _isResponse(request);
               return GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTap: () => _select(request.id),
@@ -278,7 +336,9 @@ class _PausedOverlayState extends State<PausedOverlay> {
                               ),
                             ),
                             Text(
-                              '${request.ruleName} · ${request.bodyBytes} B',
+                              '${response ? 'response' : 'request'}'
+                              '${response && request.status > 0 ? ' ${request.status}' : ''}'
+                              ' · ${request.ruleName} · ${request.bodyBytes} B',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: HtkType.numeric.copyWith(
@@ -300,10 +360,11 @@ class _PausedOverlayState extends State<PausedOverlay> {
     final request = _current;
     if (request == null) {
       return const _PausedEmpty(
-        title: 'Select a paused request',
+        title: 'Select a paused exchange',
         detail: 'Refresh to pick up new breakpoints.',
       );
     }
+    final response = _isResponse(request);
     final c = HtkTheme.of(context).c;
     return SingleChildScrollView(
       padding: const EdgeInsets.all(HtkSpace.x3),
@@ -316,14 +377,33 @@ class _PausedOverlayState extends State<PausedOverlay> {
           ),
           const SizedBox(height: 2),
           Text(
-            request.bodyTruncated
-                ? 'Rule ${request.ruleName} · body preview truncated to '
-                      '${request.body.length} of ${request.bodyBytes} B'
-                : 'Rule ${request.ruleName} · ${request.bodyBytes} B body',
+            response
+                ? 'Response breakpoint · rule ${request.ruleName} · '
+                      'status ${request.status} · ${request.bodyBytes} B body'
+                : request.bodyTruncated
+                ? 'Request breakpoint · rule ${request.ruleName} · body '
+                      'preview truncated to ${request.body.length} of '
+                      '${request.bodyBytes} B'
+                : 'Request breakpoint · rule ${request.ruleName} · '
+                      '${request.bodyBytes} B body',
             style: HtkType.numeric.copyWith(color: c.textTertiary),
           ),
+          if (response) ...[
+            const SizedBox(height: HtkSpace.x3),
+            const HtkLabel('Response status'),
+            const SizedBox(height: HtkSpace.x1),
+            SizedBox(
+              width: 110,
+              child: _field(
+                'Status',
+                _status,
+                key: 'pause-status',
+                lines: 1,
+              ),
+            ),
+          ],
           const SizedBox(height: HtkSpace.x3),
-          const HtkLabel('Request headers'),
+          HtkLabel(response ? 'Response headers' : 'Request headers'),
           const SizedBox(height: HtkSpace.x1),
           _field(
             'Name: value per line (non-empty replaces all headers)',
@@ -332,9 +412,32 @@ class _PausedOverlayState extends State<PausedOverlay> {
             lines: 5,
           ),
           const SizedBox(height: HtkSpace.x2),
-          const HtkLabel('Request body (UTF-8 text)'),
+          Row(
+            children: [
+              HtkLabel(
+                response
+                    ? 'Response body'
+                    : 'Request body (UTF-8 text)',
+              ),
+              if (response) ...[
+                const SizedBox(width: HtkSpace.x2),
+                HtkButton(
+                  label: _bodyBase64 ? 'Base64 on' : 'Base64 off',
+                  kind: _bodyBase64
+                      ? HtkButtonKind.signal
+                      : HtkButtonKind.outline,
+                  onPressed: _busy ? null : () => _setBase64(!_bodyBase64),
+                ),
+              ],
+            ],
+          ),
           const SizedBox(height: HtkSpace.x1),
-          _field('Body', _body, key: 'pause-body', lines: 6),
+          _field(
+            response && _bodyBase64 ? 'Body (base64)' : 'Body',
+            _body,
+            key: 'pause-body',
+            lines: 6,
+          ),
           const SizedBox(height: HtkSpace.x3),
           Row(
             children: [

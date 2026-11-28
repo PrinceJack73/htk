@@ -286,6 +286,7 @@ where
             let outcome = pause
                 .pause(crate::pause::PausedRequest {
                     id: exchange_id.clone(),
+                    direction: crate::pause::PauseDirection::Request,
                     method: method.clone(),
                     url: url.clone(),
                     headers: headers.clone(),
@@ -294,6 +295,7 @@ where
                     body_truncated: preview_len < body.len(),
                     rule_name: rule_name.clone(),
                     paused_at_unix_ms: chrono::Utc::now().timestamp_millis(),
+                    status: None,
                 })
                 .await;
             match outcome {
@@ -323,7 +325,15 @@ where
                         request_body_len: body.len(),
                         request_trailers,
                     };
-                    return respond_abort_h1(client, &meta, client_keep_alive, config).await;
+                    return respond_abort_h1(
+                        client,
+                        &meta,
+                        client_keep_alive,
+                        config,
+                        403,
+                        b"Request aborted by breakpoint\n",
+                    )
+                    .await;
                 }
                 crate::pause::PauseOutcome::Timeout => {}
             }
@@ -520,6 +530,7 @@ where
     };
 
     let (mut status, mut response_headers) = parse_status_line(&response_head)?;
+    let original_content_type = header(&response_headers, "content-type");
     actions.apply_response_headers(&matched, &mut response_headers);
     let upstream_close = header(&response_headers, "connection")
         .is_some_and(|value| value.to_ascii_lowercase().contains("close"));
@@ -557,30 +568,48 @@ where
     let mut keep_alive = client_keep_alive && framing != Framing::UntilClose && !upstream_close;
     let rebuild_head = !matched.is_empty();
 
-    // A body override must be buffered before the head is written, because the
-    // replacement changes Content-Length and drops Content-Encoding. When the
-    // origin already declared more than the cap, skip the override entirely and
-    // relay as usual.
-    let override_active = actions.has_response_override()
+    // A body override or breakpoint must be buffered before the head is
+    // written, because the replacement changes Content-Length and drops
+    // Content-Encoding. When the origin already declared more than the cap,
+    // skip the override/pause entirely and relay as usual.
+    let pause_rule = actions
+        .pause_response
+        .clone()
+        .filter(|_| config.pause.is_some());
+    let buffering = (actions.has_response_override() || pause_rule.is_some())
         && !matches!(framing, Framing::Length(length) if length > MAX_OVERRIDE_BODY);
-    if actions.has_response_override() && !override_active {
-        warn!(url = %meta.url, "response too large for a rule override; relaying normally");
+    if (actions.has_response_override() || pause_rule.is_some()) && !buffering {
+        if actions.has_response_override() {
+            warn!(url = %meta.url, "response too large for a rule override; relaying normally");
+        }
+        if pause_rule.is_some() {
+            warn!(url = %meta.url, "response too large for a breakpoint; continuing without pausing");
+        }
     }
 
     let mut replaced_body = false;
-    let (body_bytes, captured, trailers) = if override_active {
-        let relayed = relay_body_override(
+    let (body_bytes, captured, trailers) = if buffering {
+        let relayed = relay_body_buffered(
             client,
             &mut upstream,
             response_leftover,
             framing,
-            &meta.method,
+            &meta,
             &mut status,
             &mut response_headers,
             &actions,
+            replace_multipart_content_type(
+                original_content_type.as_deref(),
+                actions.response_content_type_override,
+            ),
+            pause_rule.as_deref(),
             client_keep_alive && !upstream_close,
+            config,
         )
         .await?;
+        if relayed.aborted {
+            return Ok(relayed.keep_alive);
+        }
         replaced_body = relayed.replaced;
         keep_alive = relayed.keep_alive;
         (relayed.body_bytes, relayed.captured, relayed.trailers)
@@ -793,18 +822,19 @@ where
     Ok(client_keep_alive)
 }
 
-/// Answer a paused request that the client aborted. The exchange is recorded
-/// as `protocol=aborted` so it appears in the capture with status 403.
+/// Answer a paused exchange that the client aborted. The exchange is recorded
+/// as `protocol=aborted` so it appears in the capture with the error status.
 async fn respond_abort_h1<S>(
     client: &mut S,
     meta: &ExchangeMeta,
     client_keep_alive: bool,
     config: &ProxyConfig,
+    status: u16,
+    body: &[u8],
 ) -> Result<bool>
 where
     S: AsyncWrite + Unpin,
 {
-    let body = b"Request aborted by breakpoint\n";
     let headers = vec![
         (
             "content-type".to_string(),
@@ -812,8 +842,12 @@ where
         ),
         ("content-length".to_string(), body.len().to_string()),
     ];
+    let reason = http::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|status| status.canonical_reason())
+        .unwrap_or("");
     let head = format!(
-        "HTTP/1.1 403 Forbidden\r\ncontent-type: text/plain; charset=utf-8\r\n\
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: text/plain; charset=utf-8\r\n\
          content-length: {}\r\nconnection: {}\r\n\r\n",
         body.len(),
         if client_keep_alive {
@@ -826,15 +860,16 @@ where
     client.write_all(body).await?;
     client.flush().await?;
 
-    let response_body = if config.max_body_bytes == 0 || body.len() > config.max_body_bytes {
-        None
-    } else {
-        config.capture.put_body(body)
-    };
+    let response_body =
+        if body.is_empty() || config.max_body_bytes == 0 || body.len() > config.max_body_bytes {
+            None
+        } else {
+            config.capture.put_body(body)
+        };
     record_exchange(
         meta,
         RecordedResponse {
-            status: 403,
+            status,
             headers: &headers,
             body_bytes: body.len(),
             body: response_body,
@@ -865,6 +900,7 @@ where
         headers: mut response_headers,
         mut body,
     } = pending;
+    let original_content_type = header(&response_headers, "content-type");
     actions.apply_response_headers(matched, &mut response_headers);
 
     let framing = match response_framing(&meta.method, status, &response_headers) {
@@ -875,14 +911,22 @@ where
     let keep_alive = client_keep_alive;
     let mut replaced_body = false;
 
-    let override_active = actions.has_response_override()
-        && framing != Framing::Empty
+    let pause_rule = actions
+        .pause_response
+        .clone()
+        .filter(|_| config.pause.is_some());
+    let buffering = (actions.has_response_override() || pause_rule.is_some())
         && !matches!(framing, Framing::Length(length) if length > MAX_OVERRIDE_BODY);
-    if actions.has_response_override() && framing != Framing::Empty && !override_active {
-        warn!(url = %meta.url, "response too large for a rule override; relaying normally");
+    if (actions.has_response_override() || pause_rule.is_some()) && !buffering {
+        if actions.has_response_override() {
+            warn!(url = %meta.url, "response too large for a rule override; relaying normally");
+        }
+        if pause_rule.is_some() {
+            warn!(url = %meta.url, "response too large for a breakpoint; continuing without pausing");
+        }
     }
 
-    let (body_bytes, captured, trailers) = if override_active {
+    let (body_bytes, captured, trailers) = if buffering {
         // Read every DATA frame before sending headers: h2 has no way to
         // revise Content-Length once the response head is out.
         let mut buffered = Vec::new();
@@ -934,27 +978,61 @@ where
             client.flush().await?;
             (body_bytes, captured, trailers)
         } else {
-            replaced_body = actions.response_body.is_some();
-            let mut new_body = match &actions.response_body {
-                Some(text) => text.as_bytes().to_vec(),
-                None => buffered,
-            };
-            if let Some(new_status) = actions.response_status {
-                status = new_status;
+            let RewrittenBody {
+                body: mut new_body,
+                replaced,
+            } = rewrite_response_for_rules(
+                &mut status,
+                &mut response_headers,
+                buffered,
+                actions,
+                replace_multipart_content_type(
+                    original_content_type.as_deref(),
+                    actions.response_content_type_override,
+                ),
+            );
+            replaced_body = replaced;
+            // Drain any trailers before deciding: the whole body is in hand.
+            let trailers = h2_upstream::read_trailers(&mut body).await?;
+
+            if let (Some(rule_name), Some(pause)) = (pause_rule.as_deref(), config.pause.as_ref()) {
+                let outcome =
+                    pause_response(pause, rule_name, meta, status, &response_headers, &new_body)
+                        .await;
+                match outcome {
+                    crate::pause::PauseOutcome::Continue(decision) => {
+                        let replace =
+                            is_multipart(header(&response_headers, "content-type").as_deref())
+                                && decision.headers.as_ref().is_none_or(|headers| {
+                                    header(headers, "content-type").is_none()
+                                });
+                        apply_response_decision(
+                            decision,
+                            &mut status,
+                            &mut response_headers,
+                            &mut new_body,
+                            &mut replaced_body,
+                            replace,
+                        );
+                    }
+                    crate::pause::PauseOutcome::Abort(_) => {
+                        let keep_alive = respond_abort_h1(
+                            client,
+                            meta,
+                            keep_alive,
+                            config,
+                            502,
+                            b"Response aborted by breakpoint\n",
+                        )
+                        .await?;
+                        return Ok(keep_alive);
+                    }
+                    crate::pause::PauseOutcome::Timeout => {}
+                }
             }
+
             let no_body_status = status == 204 || status == 304 || (100..200).contains(&status);
             let head_only = meta.method.eq_ignore_ascii_case("HEAD");
-            response_headers.retain(|(name, _)| {
-                let lower = name.to_ascii_lowercase();
-                lower != "content-length"
-                    && lower != "transfer-encoding"
-                    && (!replaced_body || lower != "content-encoding")
-            });
-            if no_body_status {
-                new_body.clear();
-            } else {
-                response_headers.push(("content-length".to_string(), new_body.len().to_string()));
-            }
             let head = h2_client_head(
                 status,
                 &response_headers,
@@ -966,7 +1044,6 @@ where
                 client.write_all(&new_body).await?;
             }
             client.flush().await?;
-            let trailers = h2_upstream::read_trailers(&mut body).await?;
             let body_bytes = new_body.len();
             let captured = if head_only || no_body_status {
                 Vec::new()
@@ -1018,7 +1095,7 @@ where
         }
     };
 
-    let keep_alive = if override_active {
+    let keep_alive = if buffering {
         // The replacement was framed with an exact Content-Length (or a closed
         // chunked stream), so the client connection is safe to reuse.
         keep_alive
@@ -1189,6 +1266,137 @@ struct OverrideRelay {
     /// `captured` is the replacement body and must not be content-decoded.
     replaced: bool,
     keep_alive: bool,
+    /// The client aborted the paused response; the exchange is already recorded.
+    aborted: bool,
+}
+
+/// A body after rule/pause rewriting, ready to send.
+struct RewrittenBody {
+    body: Vec<u8>,
+    /// The body no longer matches the upstream Content-Encoding.
+    replaced: bool,
+}
+
+fn is_multipart(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|value| {
+        value
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("multipart/")
+    })
+}
+
+/// Whether replacing the body should also retag a multipart payload. The
+/// original `content-type` decides, unless a rule/decision sets one explicitly.
+fn replace_multipart_content_type(original: Option<&str>, explicit: bool) -> bool {
+    is_multipart(original) && !explicit
+}
+
+/// Drop framing headers and set an exact Content-Length for a re-framed body.
+fn finish_rewritten_headers(
+    status: u16,
+    headers: &mut Vec<(String, String)>,
+    body: &[u8],
+    replaced: bool,
+    replace_content_type: bool,
+) {
+    headers.retain(|(name, _)| {
+        let lower = name.to_ascii_lowercase();
+        lower != "content-length"
+            && lower != "transfer-encoding"
+            && (!replaced || lower != "content-encoding")
+    });
+    if replaced && replace_content_type {
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+        headers.push((
+            "content-type".to_string(),
+            "application/octet-stream".to_string(),
+        ));
+    }
+    let no_body_status = status == 204 || status == 304 || (100..200).contains(&status);
+    if !no_body_status {
+        headers.push(("content-length".to_string(), body.len().to_string()));
+    }
+}
+
+/// Apply the accumulated rule response actions to a fully buffered body.
+fn rewrite_response_for_rules(
+    status: &mut u16,
+    headers: &mut Vec<(String, String)>,
+    payload: Vec<u8>,
+    actions: &crate::rules::RuleActions,
+    replace_content_type: bool,
+) -> RewrittenBody {
+    let replaced = actions.response_body_bytes.is_some();
+    let mut body = actions.response_body_bytes.clone().unwrap_or(payload);
+    if let Some(new_status) = actions.response_status {
+        *status = new_status;
+    }
+    let no_body_status = *status == 204 || *status == 304 || (100..200).contains(status);
+    if no_body_status {
+        body.clear();
+    }
+    finish_rewritten_headers(*status, headers, &body, replaced, replace_content_type);
+    RewrittenBody { body, replaced }
+}
+
+/// Apply a pause decision to an already rule-rewritten response.
+fn apply_response_decision(
+    decision: crate::pause::PauseDecision,
+    status: &mut u16,
+    headers: &mut Vec<(String, String)>,
+    body: &mut Vec<u8>,
+    replaced: &mut bool,
+    replace_content_type: bool,
+) {
+    let mut changed = false;
+    if let Some(new_status) = decision.status {
+        *status = new_status;
+        changed = true;
+    }
+    if let Some(new_headers) = decision.headers {
+        *headers = new_headers;
+        changed = true;
+    }
+    if let Some(new_body) = decision.body {
+        *body = new_body;
+        *replaced = true;
+        changed = true;
+    }
+    if changed {
+        let no_body_status = *status == 204 || *status == 304 || (100..200).contains(status);
+        if no_body_status {
+            body.clear();
+        }
+        finish_rewritten_headers(*status, headers, body, *replaced, replace_content_type);
+    }
+}
+
+/// Pause a buffered response and report whether the client aborted it.
+async fn pause_response(
+    pause: &crate::pause::PauseStore,
+    rule_name: &str,
+    meta: &ExchangeMeta,
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> crate::pause::PauseOutcome {
+    let preview_len = body.len().min(MAX_OVERRIDE_BODY);
+    pause
+        .pause(crate::pause::PausedRequest {
+            id: meta.id.clone(),
+            direction: crate::pause::PauseDirection::Response,
+            method: meta.method.clone(),
+            url: meta.url.clone(),
+            headers: headers.to_vec(),
+            body: body[..preview_len].to_vec(),
+            body_len: body.len(),
+            body_truncated: preview_len < body.len(),
+            rule_name: rule_name.to_string(),
+            paused_at_unix_ms: chrono::Utc::now().timestamp_millis(),
+            status: Some(status),
+        })
+        .await
 }
 
 async fn write_http_chunk<S>(client: &mut S, data: &[u8]) -> Result<()>
@@ -1244,21 +1452,25 @@ where
     }
 }
 
-/// Buffer an upstream body so a rule can replace its status/body.
+/// Buffer an upstream body so a rule can replace its status/body, or so a
+/// response breakpoint can show and edit it.
 ///
 /// Bodies larger than [`MAX_OVERRIDE_BODY`] stream through with chunked framing
-/// instead: the override is skipped, but the connection stays usable.
+/// instead: the override/pause is skipped, but the connection stays usable.
 #[allow(clippy::too_many_arguments)]
-async fn relay_body_override<S, U>(
+async fn relay_body_buffered<S, U>(
     client: &mut S,
     upstream: &mut U,
     leftover: Vec<u8>,
     framing: Framing,
-    method: &str,
+    meta: &ExchangeMeta,
     status: &mut u16,
     headers: &mut Vec<(String, String)>,
     actions: &crate::rules::RuleActions,
+    replace_content_type: bool,
+    pause_rule: Option<&str>,
     keep_alive: bool,
+    config: &ProxyConfig,
 ) -> Result<OverrideRelay>
 where
     S: AsyncWrite + Unpin,
@@ -1358,33 +1570,60 @@ where
             trailers,
             replaced: false,
             keep_alive,
+            aborted: false,
         });
     }
 
-    // The whole body fits: replace it (or keep it for a status-only override)
-    // and re-frame with an exact Content-Length.
-    let replaced = actions.response_body.is_some();
-    let mut body = match &actions.response_body {
-        Some(text) => text.as_bytes().to_vec(),
-        None => payload,
-    };
-    if let Some(new_status) = actions.response_status {
-        *status = new_status;
-    }
-    let no_body_status = *status == 204 || *status == 304 || (100..200).contains(status);
-    let head_only = method.eq_ignore_ascii_case("HEAD");
-    headers.retain(|(name, _)| {
-        let lower = name.to_ascii_lowercase();
-        lower != "content-length"
-            && lower != "transfer-encoding"
-            && (!replaced || lower != "content-encoding")
-    });
-    if no_body_status {
-        body.clear();
-    } else {
-        headers.push(("content-length".to_string(), body.len().to_string()));
+    // The whole body fits: rewrite it, then optionally pause the result.
+    let RewrittenBody {
+        mut body,
+        mut replaced,
+    } = rewrite_response_for_rules(status, headers, payload, actions, replace_content_type);
+
+    if let (Some(rule_name), Some(pause)) = (pause_rule, config.pause.as_ref()) {
+        let outcome = pause_response(pause, rule_name, meta, *status, headers, &body).await;
+        match outcome {
+            crate::pause::PauseOutcome::Continue(decision) => {
+                let replace = is_multipart(header(headers, "content-type").as_deref())
+                    && decision
+                        .headers
+                        .as_ref()
+                        .is_none_or(|headers| header(headers, "content-type").is_none());
+                apply_response_decision(
+                    decision,
+                    status,
+                    headers,
+                    &mut body,
+                    &mut replaced,
+                    replace,
+                );
+            }
+            crate::pause::PauseOutcome::Abort(_) => {
+                let keep_alive = respond_abort_h1(
+                    client,
+                    meta,
+                    keep_alive,
+                    config,
+                    502,
+                    b"Response aborted by breakpoint\n",
+                )
+                .await?;
+                return Ok(OverrideRelay {
+                    body_bytes: 0,
+                    captured: Vec::new(),
+                    trailers,
+                    replaced: false,
+                    keep_alive,
+                    aborted: true,
+                });
+            }
+            crate::pause::PauseOutcome::Timeout => {}
+        }
     }
 
+    // Re-frame the body with an exact Content-Length.
+    let no_body_status = *status == 204 || *status == 304 || (100..200).contains(status);
+    let head_only = meta.method.eq_ignore_ascii_case("HEAD");
     let head = build_response_head(*status, headers, keep_alive);
     client.write_all(head.as_bytes()).await?;
     client.write_all(b"\r\n").await?;
@@ -1405,6 +1644,7 @@ where
         trailers,
         replaced,
         keep_alive,
+        aborted: false,
     })
 }
 

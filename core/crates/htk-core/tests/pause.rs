@@ -118,6 +118,7 @@ async fn pause_continue_abort_and_timeout() {
                     ("content-length".to_string(), "6".to_string()),
                 ]),
                 body: Some(b"edited".to_vec()),
+                status: None,
             },
         )
         .expect("resolve continue");
@@ -178,6 +179,210 @@ async fn pause_continue_abort_and_timeout() {
     assert!(pause.list().is_empty(), "timed-out pause was not removed");
 }
 
+#[tokio::test]
+async fn response_pause_continue_override_abort_and_timeout() {
+    init_crypto();
+    let dir = temp_dir("response-pause");
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = origin.local_addr().expect("origin addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = origin.accept().await {
+            tokio::spawn(async move {
+                let head = read_head(&mut socket).await;
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let (content_type, body): (&str, Vec<u8>) = match path.as_str() {
+                    "/multipart" => (
+                        "multipart/form-data; boundary=x",
+                        b"--x\r\ncontent\r\n--x--\r\n".to_vec(),
+                    ),
+                    _ => ("text/plain", b"original body".to_vec()),
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+                let _ = socket.flush().await;
+            });
+        }
+    });
+
+    let rules = RuleStore::open(&dir.join("rules.json")).expect("rules");
+    rules
+        .replace_json(
+            &serde_json::json!({
+                "rules": [
+                    {
+                        "name": "resp-continue",
+                        "host": "127.0.0.1",
+                        "path_contains": "/continue",
+                        "pause_response": true
+                    },
+                    {
+                        "name": "resp-override",
+                        "host": "127.0.0.1",
+                        "path_contains": "/override",
+                        "response_status": 201,
+                        "response_body": "rule body",
+                        "pause_response": true
+                    },
+                    {
+                        "name": "resp-abort",
+                        "host": "127.0.0.1",
+                        "path_contains": "/abort",
+                        "pause_response": true
+                    },
+                    {
+                        "name": "resp-timeout",
+                        "host": "127.0.0.1",
+                        "path_contains": "/timeout",
+                        "pause_response": true
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("save rules");
+    let pause = Arc::new(PauseStore::new(Duration::from_millis(300)));
+    let proxy_addr = start_proxy(&dir, Arc::new(rules), Arc::clone(&pause)).await;
+    let base = format!("http://127.0.0.1:{}", origin_addr.port());
+
+    // CONTINUE unchanged: the buffered upstream response is sent as-is.
+    let task = tokio::spawn(request_raw(
+        proxy_addr,
+        format!("GET {base}/continue HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+    ));
+    let paused = wait_for_pause(&pause, "resp-continue").await;
+    assert_eq!(paused.direction, htk_core::PauseDirection::Response);
+    assert_eq!(paused.status, Some(200));
+    assert_eq!(paused.body, b"original body");
+    assert_eq!(paused.method, "GET");
+    assert!(paused.url.ends_with("/continue"));
+    pause
+        .resolve(
+            &paused.id,
+            htk_core::PauseDecision {
+                continue_request: true,
+                ..Default::default()
+            },
+        )
+        .expect("resolve continue");
+    let response = task.await.expect("task");
+    assert!(
+        response.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        lossy(&response)
+    );
+    assert!(response.ends_with(b"original body"), "{}", lossy(&response));
+
+    // Rule overrides apply before the pause; CONTINUE then applies the
+    // decision's binary body, status and headers.
+    let task = tokio::spawn(request_raw(
+        proxy_addr,
+        format!("GET {base}/override HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+    ));
+    let paused = wait_for_pause(&pause, "resp-override").await;
+    assert_eq!(paused.status, Some(201), "rule status precedes the pause");
+    assert_eq!(paused.body, b"rule body", "rule body precedes the pause");
+    assert_eq!(paused.body_len, b"rule body".len());
+    pause
+        .resolve(
+            &paused.id,
+            htk_core::PauseDecision {
+                continue_request: true,
+                status: Some(202),
+                headers: Some(vec![
+                    (
+                        "content-type".to_string(),
+                        "application/octet-stream".to_string(),
+                    ),
+                    ("x-paused".to_string(), "1".to_string()),
+                ]),
+                body: Some(vec![0x00, 0x01, 0x02, 0xff]),
+            },
+        )
+        .expect("resolve override");
+    let response = task.await.expect("task");
+    assert!(
+        response.starts_with(b"HTTP/1.1 202"),
+        "{}",
+        lossy(&response)
+    );
+    let lower = String::from_utf8_lossy(&response).to_ascii_lowercase();
+    assert!(lower.contains("x-paused: 1"), "{lower}");
+    assert!(lower.contains("content-length: 4"), "{lower}");
+    assert!(!lower.contains("transfer-encoding"), "{lower}");
+    assert!(
+        response.ends_with(&[0x00, 0x01, 0x02, 0xff]),
+        "{}",
+        lossy(&response)
+    );
+
+    // ABORT answers 502 and records the exchange as aborted.
+    let task = tokio::spawn(request_raw(
+        proxy_addr,
+        format!("GET {base}/abort HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+    ));
+    let paused = wait_for_pause(&pause, "resp-abort").await;
+    assert_eq!(paused.body, b"original body");
+    pause
+        .resolve(
+            &paused.id,
+            htk_core::PauseDecision {
+                continue_request: false,
+                ..Default::default()
+            },
+        )
+        .expect("resolve abort");
+    let response = task.await.expect("task");
+    assert!(
+        response.starts_with(b"HTTP/1.1 502"),
+        "{}",
+        lossy(&response)
+    );
+
+    let store = htk_core::Store::open(&dir.join("store")).expect("store");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let recent = store.recent(10).expect("recent");
+        if let Some(exchange) = recent
+            .iter()
+            .find(|exchange| exchange.protocol == "aborted")
+        {
+            assert_eq!(exchange.status, 502);
+            break;
+        }
+        assert!(Instant::now() < deadline, "aborted exchange not captured");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // No decision: the short pause timeout sends the buffered response.
+    let response = request_raw(
+        proxy_addr,
+        format!("GET {base}/timeout HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(
+        response.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        lossy(&response)
+    );
+    assert!(response.ends_with(b"original body"), "{}", lossy(&response));
+    assert!(pause.list().is_empty(), "timed-out pause was not removed");
+}
+
+fn lossy(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 async fn wait_for_pause(pause: &PauseStore, rule: &str) -> htk_core::PausedRequest {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -230,12 +435,16 @@ async fn start_proxy(
 }
 
 async fn request(proxy: SocketAddr, request: String) -> String {
+    String::from_utf8_lossy(&request_raw(proxy, request).await).into_owned()
+}
+
+async fn request_raw(proxy: SocketAddr, request: String) -> Vec<u8> {
     let mut client = TcpStream::connect(proxy).await.expect("connect");
     client.write_all(request.as_bytes()).await.expect("write");
     client.flush().await.expect("flush");
     let mut response = Vec::new();
     client.read_to_end(&mut response).await.expect("read");
-    String::from_utf8_lossy(&response).into_owned()
+    response
 }
 
 async fn read_head<S>(stream: &mut S) -> String

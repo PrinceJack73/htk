@@ -67,6 +67,28 @@ class BodyKind extends $pb.ProtobufEnum {
   const BodyKind._(super.value, super.name);
 }
 
+class PauseDirection extends $pb.ProtobufEnum {
+  static const PauseDirection PAUSE_DIRECTION_UNSPECIFIED =
+      PauseDirection._(0, _omitEnumNames ? '' : 'PAUSE_DIRECTION_UNSPECIFIED');
+  static const PauseDirection PAUSE_DIRECTION_REQUEST =
+      PauseDirection._(1, _omitEnumNames ? '' : 'PAUSE_DIRECTION_REQUEST');
+  static const PauseDirection PAUSE_DIRECTION_RESPONSE =
+      PauseDirection._(2, _omitEnumNames ? '' : 'PAUSE_DIRECTION_RESPONSE');
+
+  static const $core.List<PauseDirection> values = <PauseDirection>[
+    PAUSE_DIRECTION_UNSPECIFIED,
+    PAUSE_DIRECTION_REQUEST,
+    PAUSE_DIRECTION_RESPONSE,
+  ];
+
+  static final $core.List<PauseDirection?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 2);
+  static PauseDirection? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const PauseDirection._(super.value, super.name);
+}
+
 class PauseAction extends $pb.ProtobufEnum {
   static const PauseAction PAUSE_ACTION_UNSPECIFIED =
       PauseAction._(0, _omitEnumNames ? '' : 'PAUSE_ACTION_UNSPECIFIED');

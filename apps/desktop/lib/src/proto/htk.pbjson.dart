@@ -50,6 +50,21 @@ final $typed_data.Uint8List bodyKindDescriptor = $convert.base64Decode(
     'VTVBABEhYKEkJPRFlfS0lORF9SRVNQT05TRRACEh0KGUJPRFlfS0lORF9XRUJTT0NLRVRfRlJB'
     'TUUQAxIXChNCT0RZX0tJTkRfU1NFX0VWRU5UEAQ=');
 
+@$core.Deprecated('Use pauseDirectionDescriptor instead')
+const PauseDirection$json = {
+  '1': 'PauseDirection',
+  '2': [
+    {'1': 'PAUSE_DIRECTION_UNSPECIFIED', '2': 0},
+    {'1': 'PAUSE_DIRECTION_REQUEST', '2': 1},
+    {'1': 'PAUSE_DIRECTION_RESPONSE', '2': 2},
+  ],
+};
+
+/// Descriptor for `PauseDirection`. Decode as a `google.protobuf.EnumDescriptorProto`.
+final $typed_data.Uint8List pauseDirectionDescriptor = $convert.base64Decode(
+    'Cg5QYXVzZURpcmVjdGlvbhIfChtQQVVTRV9ESVJFQ1RJT05fVU5TUEVDSUZJRUQQABIbChdQQV'
+    'VTRV9ESVJFQ1RJT05fUkVRVUVTVBABEhwKGFBBVVNFX0RJUkVDVElPTl9SRVNQT05TRRAC');
+
 @$core.Deprecated('Use pauseActionDescriptor instead')
 const PauseAction$json = {
   '1': 'PauseAction',
@@ -691,6 +706,15 @@ const PausedRequest$json = {
     {'1': 'body_truncated', '3': 7, '4': 1, '5': 8, '10': 'bodyTruncated'},
     {'1': 'rule_name', '3': 8, '4': 1, '5': 9, '10': 'ruleName'},
     {'1': 'paused_at_unix_ms', '3': 9, '4': 1, '5': 3, '10': 'pausedAtUnixMs'},
+    {
+      '1': 'direction',
+      '3': 10,
+      '4': 1,
+      '5': 14,
+      '6': '.htk.v1.PauseDirection',
+      '10': 'direction'
+    },
+    {'1': 'status', '3': 11, '4': 1, '5': 13, '10': 'status'},
   ],
 };
 
@@ -700,8 +724,9 @@ final $typed_data.Uint8List pausedRequestDescriptor = $convert.base64Decode(
     'IQCgN1cmwYAyABKAlSA3VybBIoCgdoZWFkZXJzGAQgAygLMg4uaHRrLnYxLkhlYWRlclIHaGVh'
     'ZGVycxISCgRib2R5GAUgASgMUgRib2R5Eh0KCmJvZHlfYnl0ZXMYBiABKARSCWJvZHlCeXRlcx'
     'IlCg5ib2R5X3RydW5jYXRlZBgHIAEoCFINYm9keVRydW5jYXRlZBIbCglydWxlX25hbWUYCCAB'
-    'KAlSCHJ1bGVOYW1lEikKEXBhdXNlZF9hdF91bml4X21zGAkgASgDUg5wYXVzZWRBdFVuaXhNcw'
-    '==');
+    'KAlSCHJ1bGVOYW1lEikKEXBhdXNlZF9hdF91bml4X21zGAkgASgDUg5wYXVzZWRBdFVuaXhNcx'
+    'I0CglkaXJlY3Rpb24YCiABKA4yFi5odGsudjEuUGF1c2VEaXJlY3Rpb25SCWRpcmVjdGlvbhIW'
+    'CgZzdGF0dXMYCyABKA1SBnN0YXR1cw==');
 
 @$core.Deprecated('Use listPausedRequestDescriptor instead')
 const ListPausedRequest$json = {
@@ -762,9 +787,19 @@ const ResolvePausedRequest$json = {
       '10': 'overrideBody',
       '17': true
     },
+    {
+      '1': 'override_status',
+      '3': 5,
+      '4': 1,
+      '5': 13,
+      '9': 1,
+      '10': 'overrideStatus',
+      '17': true
+    },
   ],
   '8': [
     {'1': '_override_body'},
+    {'1': '_override_status'},
   ],
 };
 
@@ -773,7 +808,8 @@ final $typed_data.Uint8List resolvePausedRequestDescriptor = $convert.base64Deco
     'ChRSZXNvbHZlUGF1c2VkUmVxdWVzdBIOCgJpZBgBIAEoCVICaWQSKwoGYWN0aW9uGAIgASgOMh'
     'MuaHRrLnYxLlBhdXNlQWN0aW9uUgZhY3Rpb24SOQoQb3ZlcnJpZGVfaGVhZGVycxgDIAMoCzIO'
     'Lmh0ay52MS5IZWFkZXJSD292ZXJyaWRlSGVhZGVycxIoCg1vdmVycmlkZV9ib2R5GAQgASgMSA'
-    'BSDG92ZXJyaWRlQm9keYgBAUIQCg5fb3ZlcnJpZGVfYm9keQ==');
+    'BSDG92ZXJyaWRlQm9keYgBARIsCg9vdmVycmlkZV9zdGF0dXMYBSABKA1IAVIOb3ZlcnJpZGVT'
+    'dGF0dXOIAQFCEAoOX292ZXJyaWRlX2JvZHlCEgoQX292ZXJyaWRlX3N0YXR1cw==');
 
 @$core.Deprecated('Use webSocketFramesRequestDescriptor instead')
 const WebSocketFramesRequest$json = {

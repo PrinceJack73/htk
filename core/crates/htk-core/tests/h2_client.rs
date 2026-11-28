@@ -55,6 +55,7 @@ async fn run(kind: OriginKind, expected_protocol: &str) {
         Arc::clone(&proxy_ca),
         origin_tls,
         Some(Arc::clone(&rules)),
+        None,
     )
     .await;
 
@@ -185,6 +186,7 @@ async fn h2_client_rules_can_mock_a_response() {
         Arc::clone(&proxy_ca),
         trust(proxy_ca.ca_pem(), &[b"h2", b"http/1.1"]),
         Some(rules),
+        None,
     )
     .await;
 
@@ -292,6 +294,7 @@ async fn h2_client_extended_connect_carries_websocket_frames() {
         Arc::clone(&proxy_ca),
         origin_tls,
         Some(Arc::clone(&rules)),
+        None,
     )
     .await;
 
@@ -387,6 +390,159 @@ async fn h2_client_extended_connect_carries_websocket_frames() {
         }
         assert!(Instant::now() < deadline, "websocket exchange not captured");
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn h2_client_response_pause_to_h2_origin() {
+    response_pause(OriginKind::H2).await;
+}
+
+#[tokio::test]
+async fn h2_client_response_pause_to_h1_origin() {
+    response_pause(OriginKind::H1).await;
+}
+
+async fn response_pause(kind: OriginKind) {
+    init_crypto();
+    let dir = temp_dir(match kind {
+        OriginKind::H1 => "h2-client-pause-h1",
+        OriginKind::H2 => "h2-client-pause-h2",
+    });
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let origin_addr = start_origin(kind, Arc::clone(&origin_ca)).await;
+
+    let proxy_ca = Arc::new(Ca::load_or_create(&dir.join("mitm-ca")).expect("MITM CA"));
+    let origin_tls = trust(origin_ca.ca_pem(), &[b"h2", b"http/1.1"]);
+    let rules = Arc::new(RuleStore::open(&dir.join("rules.json")).expect("rules"));
+    rules
+        .replace_json(
+            r#"{"rules":[{"name":"pause-response","path_contains":"/paused",
+                 "pause_response":true}]}"#,
+        )
+        .expect("save rules");
+    let pause = Arc::new(htk_core::PauseStore::new(Duration::from_secs(5)));
+    let proxy_addr = start_proxy(
+        &dir,
+        Arc::clone(&proxy_ca),
+        origin_tls,
+        Some(Arc::clone(&rules)),
+        Some(Arc::clone(&pause)),
+    )
+    .await;
+
+    let mut tcp = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    tcp.write_all(
+        format!(
+            "CONNECT localhost:{} HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        )
+        .as_bytes(),
+    )
+    .await
+    .expect("CONNECT");
+    tcp.flush().await.expect("flush");
+    assert!(read_head(&mut tcp).await.starts_with("HTTP/1.1 200"));
+
+    let client_tls = trust(proxy_ca.ca_pem(), &[b"h2"]);
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
+    let tls = TlsConnector::from(client_tls)
+        .connect(name, tcp)
+        .await
+        .expect("TLS");
+    let (sender, connection) = h2::client::handshake(tls).await.expect("h2");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let url = format!("https://localhost:{}/paused", origin_addr.port());
+
+    // CONTINUE unchanged.
+    let request_sender = sender.clone();
+    let request_url = url.clone();
+    let task =
+        tokio::spawn(async move { request(&request_sender, "GET", &request_url, &[], b"").await });
+    let paused = wait_for_response_pause(&pause).await;
+    assert_eq!(paused.direction, htk_core::PauseDirection::Response);
+    assert_eq!(paused.status, Some(200));
+    assert_eq!(paused.body, b"hello from origin");
+    assert_eq!(paused.url, url);
+    pause
+        .resolve(
+            &paused.id,
+            htk_core::PauseDecision {
+                continue_request: true,
+                ..Default::default()
+            },
+        )
+        .expect("resolve continue");
+    let (status, _, body, _) = task.await.expect("task");
+    assert_eq!(status, 200);
+    assert_eq!(body, b"hello from origin");
+
+    // CONTINUE with status, headers and a binary body.
+    let request_sender = sender.clone();
+    let request_url = url.clone();
+    let task =
+        tokio::spawn(async move { request(&request_sender, "GET", &request_url, &[], b"").await });
+    let paused = wait_for_response_pause(&pause).await;
+    pause
+        .resolve(
+            &paused.id,
+            htk_core::PauseDecision {
+                continue_request: true,
+                status: Some(202),
+                headers: Some(vec![(
+                    "content-type".to_string(),
+                    "application/octet-stream".to_string(),
+                )]),
+                body: Some(vec![0x00, 0x01, 0x02, 0xff]),
+            },
+        )
+        .expect("resolve override");
+    let (status, headers, body, _) = task.await.expect("task");
+    assert_eq!(status, 202);
+    assert_eq!(body, vec![0x00, 0x01, 0x02, 0xff]);
+    assert!(
+        headers
+            .iter()
+            .any(|(name, value)| name == "content-length" && value == "4"),
+        "{headers:?}"
+    );
+
+    // ABORT answers 502.
+    let request_sender = sender.clone();
+    let request_url = url.clone();
+    let task =
+        tokio::spawn(async move { request(&request_sender, "GET", &request_url, &[], b"").await });
+    let paused = wait_for_response_pause(&pause).await;
+    pause
+        .resolve(
+            &paused.id,
+            htk_core::PauseDecision {
+                continue_request: false,
+                ..Default::default()
+            },
+        )
+        .expect("resolve abort");
+    let (status, _, body, _) = task.await.expect("task");
+    assert_eq!(status, 502);
+    assert!(body.is_empty());
+    assert!(pause.list().is_empty());
+}
+
+async fn wait_for_response_pause(pause: &htk_core::PauseStore) -> htk_core::PausedRequest {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(paused) = pause
+            .list()
+            .into_iter()
+            .find(|entry| entry.rule_name == "pause-response")
+        {
+            return paused;
+        }
+        assert!(Instant::now() < deadline, "response was not paused");
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -632,6 +788,7 @@ async fn start_proxy(
     ca: Arc<Ca>,
     upstream_tls: Arc<rustls::ClientConfig>,
     rules: Option<Arc<RuleStore>>,
+    pause: Option<Arc<htk_core::PauseStore>>,
 ) -> SocketAddr {
     let probe = TcpListener::bind("127.0.0.1:0")
         .await
@@ -651,7 +808,7 @@ async fn start_proxy(
             pool: Arc::new(UpstreamPool::default()),
             upstream_tls: Some(upstream_tls),
             rules,
-            pause: None,
+            pause,
         })
         .await;
     });

@@ -1,10 +1,10 @@
-//! Request breakpoints: pause a matching request until a client decides.
+//! Breakpoints: pause a matching request or response until a client decides.
 //!
-//! The proxy registers an in-flight request in a [`PauseStore`] and awaits a
-//! decision. A CONTINUE lets the request proceed (optionally with an edited
-//! header list/body), an ABORT answers the client with 403, and a timeout
-//! continues the request unchanged so a disconnected client cannot wedge the
-//! proxy forever.
+//! The proxy registers an in-flight exchange in a [`PauseStore`] and awaits a
+//! decision. A CONTINUE lets the exchange proceed (optionally with an edited
+//! header list/body, and for responses an edited status), an ABORT answers the
+//! client with an error, and a timeout continues unchanged so a disconnected
+//! client cannot wedge the proxy forever.
 
 use std::{
     collections::HashMap,
@@ -14,34 +14,56 @@ use std::{
 
 use tokio::sync::Notify;
 
-/// Default time a request waits for a decision before continuing unchanged.
+/// Default time an exchange waits for a decision before continuing unchanged.
 pub const PAUSE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// A request currently waiting for a client decision.
+/// Which side of the exchange a breakpoint holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PauseDirection {
+    Request,
+    Response,
+}
+
+impl PauseDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Response => "response",
+        }
+    }
+}
+
+/// An exchange currently waiting for a client decision.
 #[derive(Clone, Debug)]
 pub struct PausedRequest {
     pub id: String,
+    pub direction: PauseDirection,
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    /// The request body, bounded by the proxy's `max_body_bytes`.
+    /// Body preview for requests; the full buffered body for responses (up to
+    /// the proxy's 10 MiB breakpoint cap).
     pub body: Vec<u8>,
     /// Original body length, even when `body` was truncated.
     pub body_len: usize,
     pub body_truncated: bool,
     pub rule_name: String,
     pub paused_at_unix_ms: i64,
+    /// Upstream status for response pauses; `None` for requests.
+    pub status: Option<u16>,
 }
 
-/// A client decision for a paused request.
+/// A client decision for a paused exchange.
 #[derive(Clone, Debug, Default)]
 pub struct PauseDecision {
-    /// `false` aborts the exchange with 403.
+    /// `false` aborts the exchange with an error response.
     pub continue_request: bool,
-    /// Replaces the request headers when `Some` (an empty list clears them).
+    /// Replaces the headers when `Some` (an empty list clears them).
     pub headers: Option<Vec<(String, String)>>,
-    /// Replaces the request body when `Some`.
+    /// Replaces the body when `Some`.
     pub body: Option<Vec<u8>>,
+    /// Replaces the response status when `Some` (response pauses only).
+    pub status: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +85,7 @@ struct Pending {
     notify: std::sync::Arc<Notify>,
 }
 
-/// Shared registry of paused requests, read by the daemon RPCs.
+/// Shared registry of paused exchanges, read by the daemon RPCs.
 pub struct PauseStore {
     pending: Mutex<HashMap<String, Pending>>,
     timeout: Duration,
@@ -83,12 +105,12 @@ impl PauseStore {
         }
     }
 
-    /// How long a request waits before continuing unchanged.
+    /// How long an exchange waits before continuing unchanged.
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
 
-    /// Register a request and wait for its decision. Always removes the entry.
+    /// Register an exchange and wait for its decision. Always removes the entry.
     pub async fn pause(&self, request: PausedRequest) -> PauseOutcome {
         let id = request.id.clone();
         let notify = {
@@ -134,7 +156,7 @@ impl PauseStore {
         }
     }
 
-    /// Currently paused requests, oldest first.
+    /// Currently paused exchanges, oldest first.
     pub fn list(&self) -> Vec<PausedRequest> {
         let pending = self.pending.lock().expect("pause mutex");
         let mut requests: Vec<_> = pending
@@ -169,6 +191,7 @@ mod tests {
     fn request(id: &str) -> PausedRequest {
         PausedRequest {
             id: id.to_string(),
+            direction: PauseDirection::Request,
             method: "POST".to_string(),
             url: "https://api.test/items".to_string(),
             headers: vec![("x-original".to_string(), "1".to_string())],
@@ -177,6 +200,23 @@ mod tests {
             body_truncated: false,
             rule_name: "pause".to_string(),
             paused_at_unix_ms: 1,
+            status: None,
+        }
+    }
+
+    fn response(id: &str) -> PausedRequest {
+        PausedRequest {
+            id: id.to_string(),
+            direction: PauseDirection::Response,
+            method: "GET".to_string(),
+            url: "https://api.test/items".to_string(),
+            headers: vec![("content-type".to_string(), "image/png".to_string())],
+            body: vec![0x89, b'P', b'N', b'G'],
+            body_len: 4,
+            body_truncated: false,
+            rule_name: "pause-response".to_string(),
+            paused_at_unix_ms: 2,
+            status: Some(200),
         }
     }
 
@@ -194,6 +234,7 @@ mod tests {
                     continue_request: true,
                     headers: Some(vec![("x-edited".to_string(), "2".to_string())]),
                     body: Some(b"edited".to_vec()),
+                    status: None,
                 },
             )
             .expect("resolve");
@@ -226,10 +267,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn response_pause_carries_status_and_body() {
+        let store = std::sync::Arc::new(PauseStore::new(Duration::from_secs(2)));
+        let waiting = std::sync::Arc::clone(&store);
+        let task = tokio::spawn(async move { waiting.pause(response("ex_3")).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let listed = store.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].direction, PauseDirection::Response);
+        assert_eq!(listed[0].status, Some(200));
+        assert_eq!(listed[0].body, vec![0x89, b'P', b'N', b'G']);
+        store
+            .resolve(
+                "ex_3",
+                PauseDecision {
+                    continue_request: true,
+                    status: Some(201),
+                    body: Some(vec![0, 1, 2]),
+                    ..Default::default()
+                },
+            )
+            .expect("resolve");
+        match task.await.expect("task") {
+            PauseOutcome::Continue(decision) => {
+                assert_eq!(decision.status, Some(201));
+                assert_eq!(decision.body.as_deref(), Some(&[0, 1, 2][..]));
+            }
+            other => panic!("unexpected outcome {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn timeout_continues_unchanged() {
         let store = std::sync::Arc::new(PauseStore::new(Duration::from_millis(80)));
         let waiting = std::sync::Arc::clone(&store);
-        let task = tokio::spawn(async move { waiting.pause(request("ex_3")).await });
+        let task = tokio::spawn(async move { waiting.pause(request("ex_4")).await });
         assert!(matches!(task.await.expect("task"), PauseOutcome::Timeout));
         assert!(store.list().is_empty());
     }

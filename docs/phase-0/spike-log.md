@@ -158,6 +158,33 @@ Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are
   override; a valid `wss` redirect/header rewrite on the extended CONNECT; continue/abort/timeout through
   the proxy plus a daemon RPC round-trip.
 
+## S1ad — Response breakpoints and binary response bodies: **PASS**
+
+- **Response breakpoints.** `pause_response` (independent of `pause_request`) buffers the upstream response
+  after rule rewriting (headers + body, 10 MiB cap) and registers a `PauseStore` entry with
+  `direction=response`, status, method, URL, headers, the full body, its length and the rule name. The
+  buffered response is the one the client sees: rules apply first, then the pause. A body above the cap
+  skips the pause with a warning and relays untouched. Mocks still win. Timeouts (120 s default) send the
+  buffered response unchanged.
+- `ResolvePaused` now carries an optional `override_status`; CONTINUE applies status/headers/body and
+  re-frames with an exact `Content-Length` (dropping `transfer-encoding` and, when the body changes,
+  `content-encoding`). ABORT answers 502 and records the exchange as `protocol=aborted`. The proto additions
+  are additive: `PauseDirection`, `PausedRequest.direction/status`, `ResolvePausedRequest.override_status`.
+- **Binary/multipart response bodies.** `response_body_base64` is validated at save time, decoded on apply,
+  and takes precedence over the UTF-8 `response_body`. A replaced body drops
+  `content-encoding`/`transfer-encoding`/`content-length`, gets a correct `Content-Length`, and a multipart
+  upstream `content-type` is retagged `application/octet-stream` unless a rule sets one explicitly (so a
+  browser does not try to parse edited bytes as multipart). The replaced bytes are captured.
+- **Desktop.** The breakpoint panel shows the direction, and for responses the status, headers and a body
+  editor with a base64 toggle (enabled automatically for non-UTF-8 bodies); Continue sends the status /
+  headers / bytes and Abort asks the daemon to fail the response. Refresh stays manual. The rules editor
+  gained a `pause_response` toggle and a base64 body field.
+- Verified: continue-unchanged, status/header/binary-body override, abort and timeout on the h1 client;
+  continue/override/abort through both an h1 and an h2 client; an h2 upstream paused from an h1 client;
+  base64 rules (including multipart retagging and explicit `content-type`) and invalid-base64 rejection;
+  widget tests for response-pause rendering and the resolve payload.
+
+
 ## S1aa — Request trailers and trailer-aware search: **PASS**
 
 - Request trailers are no longer discarded: h1 chunked bodies parse them, h2 request streams read
