@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use htk_core::{init_crypto, Ca, CaptureBus, ProxyConfig, Store, UpstreamPool};
+use htk_core::{init_crypto, Ca, CaptureBus, ProxyConfig, RuleStore, Store, UpstreamPool};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -117,6 +117,210 @@ async fn websocket_upgrade_tunnels_frames_and_captures_them() {
     }
 }
 
+#[tokio::test]
+async fn websocket_mock_handshakes_plays_frames_and_is_captured() {
+    init_crypto();
+    let dir = temp_dir("ws-mock");
+    let rules = RuleStore::open(&dir.join("rules.json")).expect("rules");
+    rules
+        .replace_json(
+            &serde_json::json!({
+                "rules": [{
+                    "name": "ws-mock",
+                    "host": "mockws.test",
+                    "mock_websocket": {
+                        "subprotocol": "chat",
+                        "frames": [{"text": "hello"}, {"binary_base64": "AAEC"}]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .expect("save rules");
+    let (proxy_addr, store_dir) = start_proxy_with_rules(Some(Arc::new(rules))).await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    client
+        .write_all(
+            b"GET http://mockws.test/socket HTTP/1.1\r\n\
+              Host: mockws.test\r\n\
+              Upgrade: websocket\r\n\
+              Connection: Upgrade\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+              Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .expect("handshake");
+    client.flush().await.expect("flush");
+
+    let head = read_head(&mut client).await;
+    let lower = head.to_ascii_lowercase();
+    assert!(head.starts_with("HTTP/1.1 101"), "expected 101:\n{head}");
+    assert!(lower.contains("upgrade: websocket"), "{head}");
+    assert!(lower.contains("connection: upgrade"), "{head}");
+    assert!(
+        lower.contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo="),
+        "accept must be derived from the client key:\n{head}"
+    );
+    assert!(lower.contains("sec-websocket-protocol: chat"), "{head}");
+
+    assert_eq!(
+        read_server_frame(&mut client).await,
+        (0x1, b"hello".to_vec())
+    );
+    assert_eq!(
+        read_server_frame(&mut client).await,
+        (0x2, vec![0x00, 0x01, 0x02])
+    );
+    assert_eq!(
+        read_server_frame(&mut client).await,
+        (0x8, 1000u16.to_be_bytes().to_vec()),
+        "close_after defaults to true"
+    );
+
+    let store = Store::open(&store_dir).expect("store");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let recent = store.recent(5).expect("recent");
+        if let Some(exchange) = recent
+            .iter()
+            .find(|exchange| exchange.url.contains("mockws.test"))
+        {
+            assert_eq!(exchange.status, 101);
+            assert!(
+                exchange
+                    .response_headers
+                    .iter()
+                    .any(|(name, value)| name.eq_ignore_ascii_case("upgrade")
+                        && value.eq_ignore_ascii_case("websocket")),
+                "captured upgrade header missing: {:?}",
+                exchange.response_headers
+            );
+            let frames = store.ws_frames(&exchange.id, 10).expect("frames");
+            if frames.len() >= 3 {
+                assert!(frames.iter().all(|frame| !frame.client_to_server));
+                assert_eq!(frames[0].opcode, 1);
+                assert_eq!(frames[0].preview, b"hello");
+                assert_eq!(frames[1].opcode, 2);
+                assert_eq!(frames[1].preview, &[0x00, 0x01, 0x02]);
+                assert_eq!(frames[2].opcode, 8);
+                let blob = frames[1]
+                    .payload_blob
+                    .as_deref()
+                    .expect("binary payload blob");
+                assert_eq!(
+                    store.get_blob(blob).expect("blob"),
+                    Some(vec![0x00, 0x01, 0x02])
+                );
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "mock websocket not captured");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn websocket_mock_can_stay_open_after_frames() {
+    init_crypto();
+    let dir = temp_dir("ws-mock-open");
+    let rules = RuleStore::open(&dir.join("rules.json")).expect("rules");
+    rules
+        .replace_json(
+            &serde_json::json!({
+                "rules": [{
+                    "name": "ws-open",
+                    "host": "mockws.test",
+                    "mock_websocket": {
+                        "frames": [{"text": "stay"}],
+                        "close_after": false
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .expect("save rules");
+    let (proxy_addr, _store_dir) = start_proxy_with_rules(Some(Arc::new(rules))).await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    client
+        .write_all(
+            b"GET http://mockws.test/socket HTTP/1.1\r\n\
+              Host: mockws.test\r\n\
+              Upgrade: websocket\r\n\
+              Connection: Upgrade\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+              Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .expect("handshake");
+    client.flush().await.expect("flush");
+    let head = read_head(&mut client).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    assert_eq!(
+        read_server_frame(&mut client).await,
+        (0x1, b"stay".to_vec())
+    );
+
+    // No close frame (or EOF) follows on its own.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), client.read_u8())
+            .await
+            .is_err(),
+        "close_after=false must leave the socket open"
+    );
+
+    // Client frames are accepted and discarded without a reply.
+    client
+        .write_all(&client_text_frame(b"ping"))
+        .await
+        .expect("client frame");
+    client.flush().await.expect("flush");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), client.read_u8())
+            .await
+            .is_err(),
+        "the mock must not answer client frames"
+    );
+}
+
+async fn read_server_frame(client: &mut TcpStream) -> (u8, Vec<u8>) {
+    let mut header = [0u8; 2];
+    client.read_exact(&mut header).await.expect("frame header");
+    assert_eq!(header[1] & 0x80, 0, "server frames are unmasked");
+    assert_eq!(header[0] & 0x80, 0x80, "FIN expected");
+    let opcode = header[0] & 0x0f;
+    let length = match header[1] & 0x7f {
+        126 => {
+            let mut extended = [0u8; 2];
+            client
+                .read_exact(&mut extended)
+                .await
+                .expect("extended length");
+            u16::from_be_bytes(extended) as usize
+        }
+        length => length as usize,
+    };
+    let mut payload = vec![0u8; length];
+    if length > 0 {
+        client
+            .read_exact(&mut payload)
+            .await
+            .expect("frame payload");
+    }
+    (opcode, payload)
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "htk-{name}-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 fn client_text_frame(payload: &[u8]) -> Vec<u8> {
     assert!(payload.len() < 126);
     let mask = [1u8, 2, 3, 4];
@@ -178,6 +382,10 @@ async fn start_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 }
 
 async fn start_proxy() -> (SocketAddr, std::path::PathBuf) {
+    start_proxy_with_rules(None).await
+}
+
+async fn start_proxy_with_rules(rules: Option<Arc<RuleStore>>) -> (SocketAddr, std::path::PathBuf) {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
     let addr = probe.local_addr().expect("proxy addr");
     drop(probe);
@@ -198,7 +406,7 @@ async fn start_proxy() -> (SocketAddr, std::path::PathBuf) {
             max_body_bytes: 0,
             pool: Arc::new(UpstreamPool::default()),
             upstream_tls: None,
-            rules: None,
+            rules,
             pause: None,
         })
         .await;

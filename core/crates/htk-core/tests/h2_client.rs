@@ -341,15 +341,19 @@ async fn h2_client_extended_connect_carries_websocket_frames() {
     assert_eq!(response.status().as_u16(), 200);
     let mut recv = response.into_body();
 
-    // Origin greeting arrives as a DATA frame carrying a WebSocket frame.
-    let greeting = recv
-        .data()
-        .await
-        .expect("greeting data")
-        .expect("greeting chunk");
+    // Origin greeting arrives as DATA frame(s) carrying a WebSocket frame.
+    let mut greeting = Vec::new();
+    while greeting.len() < 10 {
+        let chunk = recv
+            .data()
+            .await
+            .expect("greeting data")
+            .expect("greeting chunk");
+        let _ = recv.flow_control().release_capacity(chunk.len());
+        greeting.extend_from_slice(&chunk);
+    }
     assert_eq!(&greeting[..2], &[0x81, 8]);
-    assert_eq!(&greeting[2..], b"hello ws");
-    let _ = recv.flow_control().release_capacity(greeting.len());
+    assert_eq!(&greeting[2..10], b"hello ws");
 
     // Client -> origin masked frame, echoed back unmasked.
     let mask = [1u8, 2, 3, 4];
@@ -361,10 +365,14 @@ async fn h2_client_extended_connect_carries_websocket_frames() {
         .send_data(Bytes::from(frame), false)
         .expect("client frame");
 
-    let echo = recv.data().await.expect("echo data").expect("echo chunk");
+    let mut echo = Vec::new();
+    while echo.len() < 6 {
+        let chunk = recv.data().await.expect("echo data").expect("echo chunk");
+        let _ = recv.flow_control().release_capacity(chunk.len());
+        echo.extend_from_slice(&chunk);
+    }
     assert_eq!(&echo[..2], &[0x81, 4]);
-    assert_eq!(&echo[2..], b"ping");
-    let _ = recv.flow_control().release_capacity(echo.len());
+    assert_eq!(&echo[2..6], b"ping");
 
     // The upgrade is captured as a WebSocket exchange with frames.
     let store = Store::open(&dir.join("store")).expect("store");
@@ -407,6 +415,122 @@ async fn h2_client_extended_connect_carries_websocket_frames() {
             }
         }
         assert!(Instant::now() < deadline, "websocket exchange not captured");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn h2_client_extended_connect_websocket_mock() {
+    init_crypto();
+    let dir = temp_dir("h2-client-ws-mock");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let proxy_ca = Arc::new(Ca::load_or_create(&dir.join("mitm-ca")).expect("MITM CA"));
+    let origin_tls = trust(origin_ca.ca_pem(), &[b"h2", b"http/1.1"]);
+
+    let rules = Arc::new(RuleStore::open(&dir.join("rules.json")).expect("rules"));
+    rules
+        .replace_json(
+            &serde_json::json!({
+                "rules": [{
+                    "name": "ws-mock",
+                    "host": "mockws.test",
+                    "path_regex": "^/socket$",
+                    "mock_websocket": {
+                        "subprotocol": "chat",
+                        "frames": [{"text": "hello"}, {"binary_base64": "AAEC"}]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .expect("save rules");
+    let proxy_addr = start_proxy(&dir, proxy_ca.clone(), origin_tls, Some(rules), None).await;
+
+    let mut tcp = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    tcp.write_all(b"CONNECT mockws.test:443 HTTP/1.1\r\nHost: mockws.test:443\r\n\r\n")
+        .await
+        .expect("CONNECT");
+    tcp.flush().await.expect("flush");
+    assert!(read_head(&mut tcp).await.starts_with("HTTP/1.1 200"));
+
+    let client_tls = trust(proxy_ca.ca_pem(), &[b"h2"]);
+    let name = rustls::pki_types::ServerName::try_from("mockws.test").expect("server name");
+    let tls = TlsConnector::from(client_tls)
+        .connect(name, tcp)
+        .await
+        .expect("TLS to proxy");
+    let (sender, connection) = h2::client::handshake(tls).await.expect("h2 handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let mut request = http::Request::builder()
+        .method("CONNECT")
+        .uri("https://mockws.test/socket")
+        .body(())
+        .expect("request");
+    request
+        .extensions_mut()
+        .insert(h2::ext::Protocol::from_static("websocket"));
+    let mut ready = sender.clone().ready().await.expect("h2 ready");
+    let (response, _stream) = ready.send_request(request, false).expect("CONNECT sent");
+    let response = response.await.expect("mock upgrade response");
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|value| value.to_str().ok()),
+        Some("chat")
+    );
+    let mut recv = response.into_body();
+    let mut data = Vec::new();
+    loop {
+        let Some(chunk) = recv.data().await else {
+            break;
+        };
+        let chunk = chunk.expect("mock chunk");
+        let _ = recv.flow_control().release_capacity(chunk.len());
+        data.extend_from_slice(&chunk);
+        if data.len() >= 12 {
+            break;
+        }
+    }
+    let mut expected = vec![0x81, 5];
+    expected.extend_from_slice(b"hello");
+    expected.extend_from_slice(&[0x82, 3, 0x00, 0x01, 0x02]);
+    expected.extend_from_slice(&[0x88, 2, 0x03, 0xe8]);
+    assert_eq!(data, expected, "scripted frames plus close");
+
+    let store = Store::open(&dir.join("store")).expect("store");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let recent = store.recent(5).expect("recent");
+        if let Some(exchange) = recent
+            .iter()
+            .find(|exchange| exchange.url.contains("mockws.test"))
+        {
+            assert_eq!(exchange.status, 101);
+            assert!(
+                exchange
+                    .response_headers
+                    .iter()
+                    .any(|(name, value)| name.eq_ignore_ascii_case("upgrade")
+                        && value.eq_ignore_ascii_case("websocket")),
+                "captured upgrade header missing: {:?}",
+                exchange.response_headers
+            );
+            let frames = store.ws_frames(&exchange.id, 10).expect("frames");
+            if frames.len() >= 3 {
+                assert!(frames.iter().all(|frame| !frame.client_to_server));
+                assert_eq!(frames[0].preview, b"hello");
+                assert_eq!(frames[1].opcode, 2);
+                assert_eq!(frames[1].preview, &[0x00, 0x01, 0x02]);
+                assert_eq!(frames[2].opcode, 8);
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "mock websocket not captured");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }

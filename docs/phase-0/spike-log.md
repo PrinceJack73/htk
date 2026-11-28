@@ -11,6 +11,53 @@ Recorded measurements and findings. Update after every spike run.
 | Flutter / Dart | 3.50.1 / 3.14.0 |
 | Date | 2026-11-28 |
 
+## S1u — Interception rules v3 (regex, request bodies, WebSocket mocks): **PASS**
+
+- **Regex matchers.** Rules gained optional `host_regex` and `path_regex` (Rust `regex` crate) alongside the
+  exact/wildcard `host`, `method` and `path_contains` fields. Matching stays conjunctive: every configured
+  criterion must match. Regexes see the host without a scheme/port and the origin-form path **including the
+  query**. Both patterns are compiled during save/load; `SetRules` rejects invalid patterns and a manually
+  edited reload warns and skips only the invalid rule (the rest load; a file that fails to parse keeps the
+  previous rules).
+- **Request-body rewriting.** `request_body` (UTF-8) and `request_body_base64` (standard base64, wins within
+  a rule) replace the body after it is read from the client and before capture/upstream. The replacement
+  drops `Content-Length`/`Transfer-Encoding`/`Content-Encoding`/`Trailer`, clears request trailers, and
+  re-frames with a fresh Content-Length (none for an empty body). Works for h1 and h2 clients against h1 and
+  h2 origins; the captured `request_body` is the bytes actually sent.
+- **WebSocket mocks.** `mock_websocket` answers a matching upgrade without contacting the origin:
+  `subprotocol` is echoed, `frames` (`{"text": …}` or `{"binary_base64": …}`) are sent server→client as
+  unmasked text/binary frames immediately after the handshake, and `close_after` (default `true`) follows
+  them with a normal 1000 close and a half-close; `false` keeps reading/discarding client frames until the
+  peer closes. h1 replies `101` with `Sec-WebSocket-Accept = base64(SHA-1(client key + GUID))`; RFC 8441
+  answers the CONNECT stream with `200` plus the same subprotocol header. Delay, request header/redirect
+  rules still apply first; an HTTP `mock` on the same rule wins over `mock_websocket`, and the first mock in
+  file order still short-circuits later rules. The exchange is captured with status `101`,
+  `upgrade: websocket`, `protocol=mock`, and mock frames go through the normal frame parser/blob store.
+- Coverage: `rules.rs` unit tests (regex matching/validation, body precedence and re-framing, mock JSON
+  defaults/validation/ordering), `tests/rules.rs` (regex matching through the proxy; text, base64 and
+  trailer-clearing request rewrites to an h1 origin with captured bodies), `tests/h2_upstream.rs` (request
+  body rewrite to an h2 origin), `tests/websocket.rs` (h1 handshake/accept/subprotocol/frames/close,
+  `close_after=false`, captured exchange + frames), `tests/h2_client.rs` (RFC 8441 mock). `cargo fmt --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` are green.
+
+JSON (additive; omitted fields keep their previous meaning):
+
+```json
+{
+  "rules": [{
+    "host_regex": "^api[0-9]+\\.example\\.com$",
+    "path_regex": "^/v[0-9]+/items(\\?.*)?$",
+    "method": "POST",
+    "request_body": "{\"replaced\":true}",
+    "mock_websocket": {
+      "subprotocol": "chat",
+      "frames": [{"text": "hello"}, {"binary_base64": "AAEC"}],
+      "close_after": true
+    }
+  }]
+}
+```
+
 ## S1s2 — WebSocket Frames list (filters + selection): **PASS**
 
 - The inspector's Frames tab is now a purpose-built `FrameList` widget (design primitives only) instead of

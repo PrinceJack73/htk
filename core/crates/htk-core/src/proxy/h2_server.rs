@@ -3,8 +3,8 @@
 //! Browsers negotiate `h2` with the proxy for HTTPS. Each h2 stream becomes one
 //! captured exchange: the request is translated to the upstream protocol (h1
 //! or h2, whichever the origin prefers) and the response is relayed back as
-//! HEADERS + DATA frames. WebSocket-over-h2 is not offered, so clients fall
-//! back to HTTP/1.1 for upgrades.
+//! HEADERS + DATA frames. RFC 8441 extended CONNECT carries WebSocket upgrades
+//! (and WebSocket rule mocks) over the same connection.
 
 use std::{
     net::SocketAddr,
@@ -13,7 +13,6 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
-use base64::Engine as _;
 use bytes::Bytes;
 use h2::{server::SendResponse, RecvStream, SendStream};
 use http::{HeaderName, HeaderValue};
@@ -26,6 +25,7 @@ use tracing::{debug, warn};
 use super::*;
 use crate::{
     h2_upstream,
+    rules::{MockWebSocket, Rule, RuleActions},
     upstream::UpstreamKey,
     ws::{CapturedFrame, FrameObserver},
 };
@@ -178,6 +178,17 @@ async fn handle_stream(
     )?;
     if !actions.delay.is_zero() {
         tokio::time::sleep(actions.delay).await;
+    }
+
+    // Request-body rewrites replace the bytes read above, before capture and
+    // before anything goes upstream.
+    if let Some(replacement) = &actions.request_body_bytes {
+        crate::rules::apply_request_body_rewrite(
+            &mut headers,
+            &mut body,
+            &mut request_trailers,
+            replacement,
+        );
     }
 
     let url = format_url(&host, port, tls, &path);
@@ -526,10 +537,11 @@ async fn handle_stream(
 /// always HTTP/1.1 (the existing WebSocket implementation), and DATA frames
 /// carry the raw WebSocket bytes in both directions.
 ///
-/// Rules apply to the h1 handshake: delay, request header set/remove and the
-/// last redirect retarget the upstream `wss` connection, and response header
-/// actions edit the origin's 101 before capture. Mocks are ignored for
-/// WebSockets in v1 (there is no framed response body to replace).
+/// Rules are matched as a `GET` upgrade: delay, request header set/remove and
+/// the last redirect retarget the upstream `wss` connection, response header
+/// actions edit the origin's 101 before capture, and `mock_websocket` answers
+/// the stream with 200 plus scripted DATA frames without contacting an origin.
+/// An HTTP `mock` on the same rule wins over `mock_websocket`.
 async fn handle_websocket(
     request: http::Request<RecvStream>,
     mut respond: SendResponse<Bytes>,
@@ -564,24 +576,30 @@ async fn handle_websocket(
     let mut tls = true;
 
     // The extended CONNECT method is CONNECT, but rules match it as a GET
-    // upgrade; apply every match because a mock never short-circuits here.
+    // upgrade. Delay, request headers, redirects and mocks all apply; the
+    // first HTTP mock short-circuits, then the first WebSocket mock.
     let matched = config
         .rules
         .as_ref()
         .map(|store| store.matching_rules("GET", &host, &path))
         .unwrap_or_default();
-    let mut delay = Duration::ZERO;
-    for rule in &matched {
-        delay = (delay + rule.delay()).min(crate::rules::MAX_RULE_DELAY);
-        if let Err(error) =
-            rule.apply_request_actions(&mut host, &mut port, &mut tls, &mut path, &mut headers)
-        {
+    let actions = match crate::rules::apply_request_rules_for(
+        &matched,
+        true,
+        &mut host,
+        &mut port,
+        &mut tls,
+        &mut path,
+        &mut headers,
+    ) {
+        Ok(actions) => actions,
+        Err(error) => {
             reject(&mut respond, 502);
             return Err(error);
         }
-    }
-    if !delay.is_zero() {
-        tokio::time::sleep(delay).await;
+    };
+    if !actions.delay.is_zero() {
+        tokio::time::sleep(actions.delay).await;
     }
 
     let url = format_url(&host, port, tls, &path);
@@ -589,6 +607,37 @@ async fn handle_websocket(
         "ex_{}",
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
     );
+    let meta = ExchangeMeta {
+        id: exchange_id,
+        started_at,
+        started,
+        method: "GET".to_string(),
+        url,
+        tls,
+        peer,
+        headers: headers.clone(),
+        request_body: None,
+        request_body_len: 0,
+        request_trailers: Vec::new(),
+    };
+
+    // An HTTP mock on the same rule wins over its WebSocket mock.
+    if let Some(mock) = actions.mock.clone() {
+        respond_mock_h2(&mut respond, mock, &meta, config).await?;
+        return Ok(());
+    }
+    if let Some(mock) = actions.mock_websocket.clone() {
+        return respond_websocket_mock_h2(
+            request.into_body(),
+            &mut respond,
+            mock,
+            &matched,
+            &actions,
+            &meta,
+            config,
+        )
+        .await;
+    }
 
     let origin_tls = config.origin_tls()?;
     let upstream = match connect_negotiated(&host, port, tls, false, &origin_tls).await {
@@ -628,23 +677,7 @@ async fn handle_websocket(
         }
     };
     let (status, mut response_headers) = parse_status_line(&head)?;
-    for rule in &matched {
-        rule.apply_response_headers(&mut response_headers);
-    }
-
-    let meta = ExchangeMeta {
-        id: exchange_id,
-        started_at,
-        started,
-        method: "GET".to_string(),
-        url,
-        tls,
-        peer,
-        headers,
-        request_body: None,
-        request_body_len: 0,
-        request_trailers: Vec::new(),
-    };
+    actions.apply_response_headers(&matched, &mut response_headers);
 
     if status != 101 {
         // The origin refused the upgrade: relay its response like any request.
@@ -928,6 +961,88 @@ async fn respond_mock_h2(
         },
         config,
     );
+    Ok(())
+}
+
+/// Answer an RFC 8441 WebSocket CONNECT locally: `200` on the stream, then the
+/// rule's frames as DATA. Captured with status 101 and an `upgrade` header so
+/// the UI treats it exactly like a tunnelled WebSocket.
+#[allow(clippy::too_many_arguments)]
+async fn respond_websocket_mock_h2(
+    mut client_body: RecvStream,
+    respond: &mut SendResponse<Bytes>,
+    mock: MockWebSocket,
+    matched: &[Rule],
+    actions: &RuleActions,
+    meta: &ExchangeMeta,
+    config: &ProxyConfig,
+) -> Result<()> {
+    let mut headers = vec![("upgrade".to_string(), "websocket".to_string())];
+    if let Some(subprotocol) = &mock.subprotocol {
+        headers.push(("sec-websocket-protocol".to_string(), subprotocol.clone()));
+    }
+    actions.apply_response_headers(matched, &mut headers);
+    super::set_or_replace_header(&mut headers, "upgrade", "websocket");
+
+    let mut wire = Vec::new();
+    for frame in &mock.frames {
+        if let Some((opcode, payload)) = frame.encode()? {
+            wire.extend_from_slice(&encode_server_websocket_frame(opcode, &payload));
+        }
+    }
+    if mock.close_after {
+        wire.extend_from_slice(&encode_server_websocket_frame(0x8, &1000u16.to_be_bytes()));
+    }
+
+    // `h2_response` drops hop-by-hop headers (`upgrade`) from the wire but the
+    // capture below keeps them.
+    let mut send = respond.send_response(h2_response(200, &headers), false)?;
+    if !wire.is_empty() {
+        send_chunk(&mut send, Bytes::from(wire.clone())).await?;
+    }
+
+    let observer = FrameObserver::new();
+    let mut parser = observer.parser(false);
+    let mut frames: Vec<CapturedFrame> = Vec::new();
+    parser.push(&wire, &mut frames);
+    record_exchange(
+        meta,
+        RecordedResponse {
+            status: 101,
+            headers: &headers,
+            body_bytes: 0,
+            body: None,
+            trailers: &[],
+            protocol: "mock",
+        },
+        config,
+    );
+    if !frames.is_empty() {
+        config.capture.record_frames(&meta.id, &frames);
+    }
+
+    if mock.close_after {
+        send.send_data(Bytes::new(), true)
+            .context("finish mock websocket stream")?;
+        return Ok(());
+    }
+
+    // Keep the stream open, discarding client frames until the peer ends it.
+    loop {
+        match timeout(Duration::from_millis(500), client_body.data()).await {
+            Err(_) => continue,
+            Ok(None) => break,
+            Ok(Some(Err(error))) => return Err(error).context("read h2 websocket frame"),
+            Ok(Some(Ok(chunk))) => {
+                client_body
+                    .flow_control()
+                    .release_capacity(chunk.len())
+                    .context("release h2 websocket capacity")?;
+            }
+        }
+    }
+    send.send_data(Bytes::new(), true)
+        .context("finish mock websocket stream")?;
     Ok(())
 }
 

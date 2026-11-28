@@ -12,6 +12,7 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
 use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -26,6 +27,7 @@ use crate::{
     ca::{client_config, Ca},
     capture::{CaptureBus, Exchange},
     h2_upstream,
+    rules::{MockWebSocket, Rule, RuleActions},
     store::BlobRef,
     upstream::{FramedReader, Upstream, UpstreamKey, UpstreamPool},
     ws::{CapturedFrame, FrameObserver},
@@ -256,13 +258,16 @@ where
 
     // Interception rules: every match may delay, rewrite headers/target, or
     // answer locally. The first mock short-circuits the rest.
+    let websocket_upgrade = websocket_upgrade_requested(&headers);
+    let client_websocket_key = header(&headers, "sec-websocket-key");
     let matched = config
         .rules
         .as_ref()
         .map(|store| store.matching_rules(&method, &host, &path))
         .unwrap_or_default();
-    let actions = crate::rules::apply_request_rules(
+    let actions = crate::rules::apply_request_rules_for(
         &matched,
+        websocket_upgrade,
         &mut host,
         &mut port,
         &mut tls,
@@ -273,12 +278,24 @@ where
         tokio::time::sleep(actions.delay).await;
     }
 
+    // Request-body rewrites replace the bytes read above, before capture and
+    // before anything goes upstream.
+    if let Some(replacement) = &actions.request_body_bytes {
+        crate::rules::apply_request_body_rewrite(
+            &mut headers,
+            &mut body,
+            &mut request_trailers,
+            replacement,
+        );
+        had_body = !body.is_empty();
+    }
+
     let url = format_url(&host, port, tls, &path);
 
     // A breakpoint pauses the request before it reaches the upstream. Timeouts
     // continue unchanged; only the client's decision can edit or abort it.
     if let (Some(rule_name), Some(pause)) = (&actions.pause, config.pause.as_ref()) {
-        if actions.mock.is_none() {
+        if actions.mock.is_none() && actions.mock_websocket.is_none() {
             let limit = config.max_body_bytes;
             let preview_len = if limit == 0 { 0 } else { body.len().min(limit) };
             let outcome = pause
@@ -365,6 +382,23 @@ where
 
     if let Some(mock) = actions.mock.clone() {
         return respond_mock_h1(client, mock, client_keep_alive, &meta, config).await;
+    }
+
+    // A WebSocket mock answers the handshake itself; an HTTP mock above wins
+    // when a single rule carries both.
+    if let Some(mock) = actions.mock_websocket.clone() {
+        if websocket_upgrade {
+            return respond_websocket_mock_h1(
+                client,
+                mock,
+                client_websocket_key.as_deref(),
+                &matched,
+                &actions,
+                &meta,
+                config,
+            )
+            .await;
+        }
     }
 
     let upstream_request = build_upstream_request(
@@ -818,6 +852,172 @@ where
         config,
     );
     Ok(client_keep_alive)
+}
+
+/// True when the request asks to upgrade to WebSocket (`Upgrade: websocket`
+/// plus a `Connection` token containing `upgrade`).
+fn websocket_upgrade_requested(headers: &[(String, String)]) -> bool {
+    let upgrade = header(headers, "upgrade").is_some_and(|value| {
+        value
+            .split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("websocket"))
+    });
+    let connection = header(headers, "connection").is_some_and(|value| {
+        value
+            .split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+    });
+    upgrade && connection
+}
+
+/// RFC 6455 accept value: base64(SHA-1(key + GUID)).
+fn websocket_accept(key: &str) -> String {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(key.trim().as_bytes());
+    hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+}
+
+/// One unmasked server-to-client frame (FIN set).
+fn encode_server_websocket_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 10);
+    out.push(0x80 | (opcode & 0x0f));
+    match payload.len() {
+        length @ 0..=125 => out.push(length as u8),
+        length @ 126..=65_535 => {
+            out.push(126);
+            out.extend_from_slice(&(length as u16).to_be_bytes());
+        }
+        length => {
+            out.push(127);
+            out.extend_from_slice(&(length as u64).to_be_bytes());
+        }
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+fn set_or_replace_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
+    headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+    headers.push((name.to_string(), value.to_string()));
+}
+
+/// Complete a WebSocket handshake locally and play the rule's scripted server.
+///
+/// The origin is never contacted. Frames are written immediately after the
+/// `101`; `close_after` (the default) follows them with a normal 1000 close and
+/// half-closes the client, otherwise the connection stays open and client
+/// frames are read and discarded until the peer closes.
+async fn respond_websocket_mock_h1<S>(
+    client: &mut S,
+    mock: MockWebSocket,
+    client_key: Option<&str>,
+    matched: &[Rule],
+    actions: &RuleActions,
+    meta: &ExchangeMeta,
+    config: &ProxyConfig,
+) -> Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some(key) = client_key else {
+        let body = b"missing Sec-WebSocket-Key\n";
+        let _ = write_error(client, 400, "missing Sec-WebSocket-Key").await;
+        record_exchange(
+            meta,
+            RecordedResponse {
+                status: 400,
+                headers: &[],
+                body_bytes: body.len(),
+                body: None,
+                trailers: &[],
+                protocol: "mock",
+            },
+            config,
+        );
+        return Ok(false);
+    };
+
+    let mut headers = vec![
+        ("Upgrade".to_string(), "websocket".to_string()),
+        ("Connection".to_string(), "Upgrade".to_string()),
+        ("Sec-WebSocket-Accept".to_string(), websocket_accept(key)),
+    ];
+    if let Some(subprotocol) = &mock.subprotocol {
+        headers.push(("Sec-WebSocket-Protocol".to_string(), subprotocol.clone()));
+    }
+    actions.apply_response_headers(matched, &mut headers);
+    // Handshake-critical headers always reflect this client, whatever the
+    // rule's response header actions did.
+    set_or_replace_header(&mut headers, "Upgrade", "websocket");
+    set_or_replace_header(&mut headers, "Connection", "Upgrade");
+    set_or_replace_header(&mut headers, "Sec-WebSocket-Accept", &websocket_accept(key));
+
+    let mut wire = Vec::new();
+    for frame in &mock.frames {
+        if let Some((opcode, payload)) = frame.encode()? {
+            wire.extend_from_slice(&encode_server_websocket_frame(opcode, &payload));
+        }
+    }
+    if mock.close_after {
+        wire.extend_from_slice(&encode_server_websocket_frame(0x8, &1000u16.to_be_bytes()));
+    }
+
+    let mut head = String::from("HTTP/1.1 101 Switching Protocols\r\n");
+    for (name, value) in &headers {
+        if name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
+        }
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    client.write_all(head.as_bytes()).await?;
+    if !wire.is_empty() {
+        client.write_all(&wire).await?;
+    }
+    client.flush().await?;
+
+    // Reuse the tunnel parser so mock frames are stored exactly like real ones.
+    let observer = FrameObserver::new();
+    let mut parser = observer.parser(false);
+    let mut frames: Vec<CapturedFrame> = Vec::new();
+    parser.push(&wire, &mut frames);
+    record_exchange(
+        meta,
+        RecordedResponse {
+            status: 101,
+            headers: &headers,
+            body_bytes: 0,
+            body: None,
+            trailers: &[],
+            protocol: "mock",
+        },
+        config,
+    );
+    if !frames.is_empty() {
+        config.capture.record_frames(&meta.id, &frames);
+    }
+
+    if mock.close_after {
+        let _ = client.shutdown().await;
+        return Ok(false);
+    }
+
+    // Keep the mock socket open, discarding client frames until it closes.
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        match tokio::time::timeout(IDLE_KEEPALIVE, client.read(&mut buffer)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(_)) => {}
+        }
+    }
+    Ok(false)
 }
 
 /// Answer a paused exchange that the client aborted. The exchange is recorded
@@ -2093,7 +2293,7 @@ where
     let response = format!(
         "HTTP/1.1 {status} {reason}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len(),
-        reason = if status == 501 { "Not Implemented" } else if status == 504 { "Gateway Timeout" } else { "Bad Gateway" }
+        reason = if status == 400 { "Bad Request" } else if status == 501 { "Not Implemented" } else if status == 504 { "Gateway Timeout" } else { "Bad Gateway" }
     );
     client.write_all(response.as_bytes()).await?;
     client.flush().await?;
