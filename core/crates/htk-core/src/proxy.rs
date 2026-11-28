@@ -6,7 +6,7 @@
 
 use std::{
     collections::VecDeque,
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -269,7 +269,11 @@ where
         response_body: if captured_response.is_empty() {
             None
         } else {
-            config.capture.put_body(&captured_response)
+            let decoded = decode_content_encoding(
+                captured_response,
+                header(&response_headers, "content-encoding").as_deref(),
+            );
+            config.capture.put_body(&decoded)
         },
     });
 
@@ -361,6 +365,71 @@ impl CaptureAccumulator {
         } else {
             self.raw
         }
+    }
+}
+
+/// Decoded bodies are capped so a compressed bomb cannot exhaust memory.
+const MAX_DECODED_BODY: usize = 4 * 1024 * 1024;
+
+/// Apply `Content-Encoding` in reverse order (gzip, br, …). Returns the input
+/// unchanged when any step is unsupported or fails, so capture never loses the
+/// bytes the origin actually sent.
+fn decode_content_encoding(body: Vec<u8>, header: Option<&str>) -> Vec<u8> {
+    let Some(value) = header else {
+        return body;
+    };
+
+    let encodings: Vec<&str> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && !part.eq_ignore_ascii_case("identity"))
+        .collect();
+    if encodings.is_empty() {
+        return body;
+    }
+
+    let original = body.clone();
+    let mut current = body;
+    for encoding in encodings.iter().rev() {
+        match decode_one(current, encoding) {
+            Some(decoded) => current = decoded,
+            None => return original,
+        }
+    }
+    current
+}
+
+fn decode_one(body: Vec<u8>, encoding: &str) -> Option<Vec<u8>> {
+    if body.len() > MAX_DECODED_BODY {
+        return None;
+    }
+    match encoding.to_ascii_lowercase().as_str() {
+        "gzip" | "x-gzip" => read_limited(flate2::read::GzDecoder::new(body.as_slice())),
+        "deflate" => read_limited(flate2::read::ZlibDecoder::new(body.as_slice()))
+            .or_else(|| read_limited(flate2::read::DeflateDecoder::new(body.as_slice()))),
+        "br" => read_limited(brotli_decompressor::Decompressor::new(
+            body.as_slice(),
+            4096,
+        )),
+        "zstd" => zstd::stream::decode_all(body.as_slice())
+            .ok()
+            .filter(|decoded| decoded.len() <= MAX_DECODED_BODY),
+        _ => None,
+    }
+}
+
+fn read_limited<R: Read>(mut reader: R) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = reader.read(&mut buffer).ok()?;
+        if read == 0 {
+            return Some(out);
+        }
+        if out.len() + read > MAX_DECODED_BODY {
+            return None;
+        }
+        out.extend_from_slice(&buffer[..read]);
     }
 }
 
@@ -812,6 +881,57 @@ mod tests {
         let mut capture = CaptureAccumulator::new(8, false);
         capture.push(b"0123456789");
         assert!(capture.finish().is_empty());
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data).expect("write");
+        encoder.finish().expect("finish")
+    }
+
+    #[test]
+    fn decodes_gzip_bodies() {
+        let encoded = gzip(b"hello gzip");
+        assert_eq!(
+            decode_content_encoding(encoded, Some("gzip")),
+            b"hello gzip"
+        );
+    }
+
+    #[test]
+    fn decodes_zlib_deflate_bodies() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write;
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"hello deflate").expect("write");
+        let encoded = encoder.finish().expect("finish");
+        assert_eq!(
+            decode_content_encoding(encoded, Some("deflate")),
+            b"hello deflate"
+        );
+    }
+
+    #[test]
+    fn decodes_stacked_encodings_in_reverse() {
+        let encoded = gzip(&gzip(b"stacked"));
+        assert_eq!(
+            decode_content_encoding(encoded, Some("gzip, gzip")),
+            b"stacked"
+        );
+    }
+
+    #[test]
+    fn leaves_unknown_and_corrupt_bodies_untouched() {
+        let body = b"raw bytes".to_vec();
+        assert_eq!(decode_content_encoding(body.clone(), Some("snappy")), body);
+        let corrupt = vec![0x1f, 0x8b, 0x00];
+        assert_eq!(
+            decode_content_encoding(corrupt.clone(), Some("gzip")),
+            corrupt
+        );
+        assert_eq!(decode_content_encoding(body.clone(), None), body);
     }
 
     #[tokio::test]

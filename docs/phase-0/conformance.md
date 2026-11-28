@@ -66,4 +66,5 @@ Do not put `Content-Length` or `Transfer-Encoding` in `origin.headers`; the harn
 - HTTP/2, gRPC, WebSocket upgrade.
 - `Expect: 100-continue` (known gap).
 - Chunked trailers (consumed, not forwarded).
-- Content-Encoding decoding (the proxy relays encoded bytes; decoding belongs to the UI/blob layer).
+- Content-Encoding decoding is covered by unit tests and an e2e check rather than a fixture, because the
+  relaxed client sees decoded bytes either way.

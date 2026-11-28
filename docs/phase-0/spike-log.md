@@ -89,6 +89,15 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1n — Compressed bodies: **PASS**
+
+- Captured bodies are decoded from `Content-Encoding` before storage (`gzip`, `deflate`, `br`, `zstd`,
+  stacked encodings in reverse order) with a 4 MiB decoded cap; corrupt/unknown encodings fall back to the
+  raw bytes so capture never loses data.
+- Verified: a gzip response (412 B on the wire) is stored as 577 B of `<!doctype html>…`, so the inspector
+  shows text instead of `<binary>`.
+- Unit tests: gzip, zlib deflate, stacked gzip, unknown/corrupt fallbacks.
+
 ## S1m — Pause/resume: **PASS**
 
 - `PauseSession`/`ResumeSession` toggle recording without closing the session; `SessionState::Paused` is
