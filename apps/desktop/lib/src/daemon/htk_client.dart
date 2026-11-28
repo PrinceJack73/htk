@@ -1,0 +1,126 @@
+/// Minimal gRPC client for the HTK2 daemon.
+///
+/// The daemon speaks gRPC over a Unix socket by default; `grpc-dart` only
+/// supports TCP, so the desktop app (Phase 2 spike) connects with
+/// `htk daemon --grpc 127.0.0.1:8090` and bearer-token auth.
+library;
+
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:fixnum/fixnum.dart';
+import 'package:grpc/grpc.dart';
+
+import '../proto/htk.pbgrpc.dart';
+
+class HtkClientException implements Exception {
+  HtkClientException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => 'HtkClientException: $message';
+}
+
+/// Token file written by `htk daemon` (0600).
+const _defaultTokenRelativePath = '.htk/daemon-token';
+
+/// The client surface the UI depends on; faked in tests.
+abstract class CaptureClient {
+  Future<Session> startSession({String name});
+  Stream<CaptureEvent> events({Filter? filter, String sessionId});
+  Future<Uint8List> blob(String blobId, {int offset, int length});
+  Future<void> close();
+}
+
+class HtkClient implements CaptureClient {
+  HtkClient._(this._channel, this._token)
+      : _stub = CaptureServiceClient(_channel);
+
+  final ClientChannel _channel;
+  final CaptureServiceClient _stub;
+  final String _token;
+
+  static const defaultHost = '127.0.0.1';
+  static const defaultPort = 8090;
+
+  CallOptions get _options =>
+      CallOptions(metadata: {'authorization': 'Bearer $_token'});
+
+  /// Connect to a running daemon. Fails fast with [HtkClientException] when
+  /// the token is missing; connection errors surface when the first RPC runs.
+  static Future<HtkClient> connect({
+    String host = defaultHost,
+    int port = defaultPort,
+    String? tokenPath,
+  }) async {
+    final token = await _readToken(tokenPath);
+    final channel = ClientChannel(
+      host,
+      port: port,
+      options: const ChannelOptions(credentials: ChannelCredentials.insecure()),
+    );
+    return HtkClient._(channel, token);
+  }
+
+  static Future<String> _readToken(String? tokenPath) async {
+    final home = Platform.environment['HOME'];
+    final path = tokenPath ??
+        Platform.environment['HTK_TOKEN_FILE'] ??
+        (home == null
+            ? null
+            : '$home${Platform.pathSeparator}$_defaultTokenRelativePath');
+    if (path == null) {
+      throw HtkClientException(
+        'HOME is not set; pass an explicit daemon token path',
+      );
+    }
+    final file = File(path);
+    if (!file.existsSync()) {
+      throw HtkClientException(
+        'No daemon token at $path. Start the daemon with '
+        '`htk daemon --grpc $defaultHost:$defaultPort`.',
+      );
+    }
+    final token = (await file.readAsString()).trim();
+    if (token.isEmpty) {
+      throw HtkClientException('Daemon token at $path is empty');
+    }
+    return token;
+  }
+
+  /// Idempotent while a session is recording.
+  @override
+  Future<Session> startSession({String name = 'desktop'}) {
+    return _stub.startSession(
+      StartSessionRequest(name: name),
+      options: _options,
+    );
+  }
+
+  @override
+  Stream<CaptureEvent> events({Filter? filter, String sessionId = ''}) {
+    return _stub.streamEvents(
+      StreamEventsRequest(sessionId: sessionId, filter: filter),
+      options: _options,
+    );
+  }
+
+  /// Fetch a stored body. `length == 0` means "to the end".
+  @override
+  Future<Uint8List> blob(String blobId, {int offset = 0, int length = 0}) async {
+    final chunk = await _stub.getBlobRange(
+      GetBlobRangeRequest(
+        blobId: blobId,
+        offset: Int64(offset),
+        length: Int64(length),
+      ),
+      options: _options,
+    );
+    return Uint8List.fromList(chunk.data);
+  }
+
+  @override
+  Future<void> close() => _channel.shutdown();
+}

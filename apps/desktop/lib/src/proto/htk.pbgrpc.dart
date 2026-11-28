@@ -1,0 +1,383 @@
+// This is a generated file - do not edit.
+//
+// Generated from htk.proto.
+
+// @dart = 3.3
+
+// ignore_for_file: annotate_overrides, camel_case_types, comment_references
+// ignore_for_file: constant_identifier_names
+// ignore_for_file: curly_braces_in_flow_control_structures
+// ignore_for_file: deprecated_member_use_from_same_package, library_prefixes
+// ignore_for_file: non_constant_identifier_names, prefer_relative_imports
+
+import 'dart:async' as $async;
+import 'dart:core' as $core;
+
+import 'package:grpc/service_api.dart' as $grpc;
+import 'package:protobuf/protobuf.dart' as $pb;
+
+import 'htk.pb.dart' as $0;
+
+export 'htk.pb.dart';
+
+@$pb.GrpcServiceName('htk.v1.CaptureService')
+class CaptureServiceClient extends $grpc.Client {
+  /// The hostname for this service.
+  static const $core.String defaultHost = '';
+
+  /// OAuth scopes needed for the client.
+  static const $core.List<$core.String> oauthScopes = [
+    '',
+  ];
+
+  CaptureServiceClient(super.channel, {super.options, super.interceptors});
+
+  $grpc.ResponseFuture<$0.Session> startSession(
+    $0.StartSessionRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$startSession, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.Session> stopSession(
+    $0.StopSessionRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$stopSession, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.ListSessionsResponse> listSessions(
+    $0.ListSessionsRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$listSessions, request, options: options);
+  }
+
+  $grpc.ResponseStream<$0.CaptureEvent> streamEvents(
+    $0.StreamEventsRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createStreamingCall(
+        _$streamEvents, $async.Stream.fromIterable([request]),
+        options: options);
+  }
+
+  $grpc.ResponseFuture<$0.BlobChunk> getBlobRange(
+    $0.GetBlobRangeRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$getBlobRange, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.Filter> updateFilter(
+    $0.UpdateFilterRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$updateFilter, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.ReplayResult> replayExchange(
+    $0.ReplayExchangeRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$replayExchange, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.ExportSessionResponse> exportSession(
+    $0.ExportSessionRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$exportSession, request, options: options);
+  }
+
+  // method descriptors
+
+  static final _$startSession =
+      $grpc.ClientMethod<$0.StartSessionRequest, $0.Session>(
+          '/htk.v1.CaptureService/StartSession',
+          ($0.StartSessionRequest value) => value.writeToBuffer(),
+          $0.Session.fromBuffer);
+  static final _$stopSession =
+      $grpc.ClientMethod<$0.StopSessionRequest, $0.Session>(
+          '/htk.v1.CaptureService/StopSession',
+          ($0.StopSessionRequest value) => value.writeToBuffer(),
+          $0.Session.fromBuffer);
+  static final _$listSessions =
+      $grpc.ClientMethod<$0.ListSessionsRequest, $0.ListSessionsResponse>(
+          '/htk.v1.CaptureService/ListSessions',
+          ($0.ListSessionsRequest value) => value.writeToBuffer(),
+          $0.ListSessionsResponse.fromBuffer);
+  static final _$streamEvents =
+      $grpc.ClientMethod<$0.StreamEventsRequest, $0.CaptureEvent>(
+          '/htk.v1.CaptureService/StreamEvents',
+          ($0.StreamEventsRequest value) => value.writeToBuffer(),
+          $0.CaptureEvent.fromBuffer);
+  static final _$getBlobRange =
+      $grpc.ClientMethod<$0.GetBlobRangeRequest, $0.BlobChunk>(
+          '/htk.v1.CaptureService/GetBlobRange',
+          ($0.GetBlobRangeRequest value) => value.writeToBuffer(),
+          $0.BlobChunk.fromBuffer);
+  static final _$updateFilter =
+      $grpc.ClientMethod<$0.UpdateFilterRequest, $0.Filter>(
+          '/htk.v1.CaptureService/UpdateFilter',
+          ($0.UpdateFilterRequest value) => value.writeToBuffer(),
+          $0.Filter.fromBuffer);
+  static final _$replayExchange =
+      $grpc.ClientMethod<$0.ReplayExchangeRequest, $0.ReplayResult>(
+          '/htk.v1.CaptureService/ReplayExchange',
+          ($0.ReplayExchangeRequest value) => value.writeToBuffer(),
+          $0.ReplayResult.fromBuffer);
+  static final _$exportSession =
+      $grpc.ClientMethod<$0.ExportSessionRequest, $0.ExportSessionResponse>(
+          '/htk.v1.CaptureService/ExportSession',
+          ($0.ExportSessionRequest value) => value.writeToBuffer(),
+          $0.ExportSessionResponse.fromBuffer);
+}
+
+@$pb.GrpcServiceName('htk.v1.CaptureService')
+abstract class CaptureServiceBase extends $grpc.Service {
+  $core.String get $name => 'htk.v1.CaptureService';
+
+  CaptureServiceBase() {
+    $addMethod($grpc.ServiceMethod<$0.StartSessionRequest, $0.Session>(
+        'StartSession',
+        startSession_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.StartSessionRequest.fromBuffer(value),
+        ($0.Session value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.StopSessionRequest, $0.Session>(
+        'StopSession',
+        stopSession_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.StopSessionRequest.fromBuffer(value),
+        ($0.Session value) => value.writeToBuffer()));
+    $addMethod(
+        $grpc.ServiceMethod<$0.ListSessionsRequest, $0.ListSessionsResponse>(
+            'ListSessions',
+            listSessions_Pre,
+            false,
+            false,
+            ($core.List<$core.int> value) =>
+                $0.ListSessionsRequest.fromBuffer(value),
+            ($0.ListSessionsResponse value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.StreamEventsRequest, $0.CaptureEvent>(
+        'StreamEvents',
+        streamEvents_Pre,
+        false,
+        true,
+        ($core.List<$core.int> value) =>
+            $0.StreamEventsRequest.fromBuffer(value),
+        ($0.CaptureEvent value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.GetBlobRangeRequest, $0.BlobChunk>(
+        'GetBlobRange',
+        getBlobRange_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.GetBlobRangeRequest.fromBuffer(value),
+        ($0.BlobChunk value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.UpdateFilterRequest, $0.Filter>(
+        'UpdateFilter',
+        updateFilter_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.UpdateFilterRequest.fromBuffer(value),
+        ($0.Filter value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.ReplayExchangeRequest, $0.ReplayResult>(
+        'ReplayExchange',
+        replayExchange_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.ReplayExchangeRequest.fromBuffer(value),
+        ($0.ReplayResult value) => value.writeToBuffer()));
+    $addMethod(
+        $grpc.ServiceMethod<$0.ExportSessionRequest, $0.ExportSessionResponse>(
+            'ExportSession',
+            exportSession_Pre,
+            false,
+            false,
+            ($core.List<$core.int> value) =>
+                $0.ExportSessionRequest.fromBuffer(value),
+            ($0.ExportSessionResponse value) => value.writeToBuffer()));
+  }
+
+  $async.Future<$0.Session> startSession_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.StartSessionRequest> $request) async {
+    return startSession($call, await $request);
+  }
+
+  $async.Future<$0.Session> startSession(
+      $grpc.ServiceCall call, $0.StartSessionRequest request);
+
+  $async.Future<$0.Session> stopSession_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.StopSessionRequest> $request) async {
+    return stopSession($call, await $request);
+  }
+
+  $async.Future<$0.Session> stopSession(
+      $grpc.ServiceCall call, $0.StopSessionRequest request);
+
+  $async.Future<$0.ListSessionsResponse> listSessions_Pre(
+      $grpc.ServiceCall $call,
+      $async.Future<$0.ListSessionsRequest> $request) async {
+    return listSessions($call, await $request);
+  }
+
+  $async.Future<$0.ListSessionsResponse> listSessions(
+      $grpc.ServiceCall call, $0.ListSessionsRequest request);
+
+  $async.Stream<$0.CaptureEvent> streamEvents_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.StreamEventsRequest> $request) async* {
+    yield* streamEvents($call, await $request);
+  }
+
+  $async.Stream<$0.CaptureEvent> streamEvents(
+      $grpc.ServiceCall call, $0.StreamEventsRequest request);
+
+  $async.Future<$0.BlobChunk> getBlobRange_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.GetBlobRangeRequest> $request) async {
+    return getBlobRange($call, await $request);
+  }
+
+  $async.Future<$0.BlobChunk> getBlobRange(
+      $grpc.ServiceCall call, $0.GetBlobRangeRequest request);
+
+  $async.Future<$0.Filter> updateFilter_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.UpdateFilterRequest> $request) async {
+    return updateFilter($call, await $request);
+  }
+
+  $async.Future<$0.Filter> updateFilter(
+      $grpc.ServiceCall call, $0.UpdateFilterRequest request);
+
+  $async.Future<$0.ReplayResult> replayExchange_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.ReplayExchangeRequest> $request) async {
+    return replayExchange($call, await $request);
+  }
+
+  $async.Future<$0.ReplayResult> replayExchange(
+      $grpc.ServiceCall call, $0.ReplayExchangeRequest request);
+
+  $async.Future<$0.ExportSessionResponse> exportSession_Pre(
+      $grpc.ServiceCall $call,
+      $async.Future<$0.ExportSessionRequest> $request) async {
+    return exportSession($call, await $request);
+  }
+
+  $async.Future<$0.ExportSessionResponse> exportSession(
+      $grpc.ServiceCall call, $0.ExportSessionRequest request);
+}
+
+@$pb.GrpcServiceName('htk.v1.PairingService')
+class PairingServiceClient extends $grpc.Client {
+  /// The hostname for this service.
+  static const $core.String defaultHost = '';
+
+  /// OAuth scopes needed for the client.
+  static const $core.List<$core.String> oauthScopes = [
+    '',
+  ];
+
+  PairingServiceClient(super.channel, {super.options, super.interceptors});
+
+  $grpc.ResponseFuture<$0.PairingOffer> beginPairing(
+    $0.BeginPairingRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$beginPairing, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.PairingResult> claimPairing(
+    $0.ClaimPairingRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$claimPairing, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.Empty> revokeDevice(
+    $0.RevokeDeviceRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$revokeDevice, request, options: options);
+  }
+
+  // method descriptors
+
+  static final _$beginPairing =
+      $grpc.ClientMethod<$0.BeginPairingRequest, $0.PairingOffer>(
+          '/htk.v1.PairingService/BeginPairing',
+          ($0.BeginPairingRequest value) => value.writeToBuffer(),
+          $0.PairingOffer.fromBuffer);
+  static final _$claimPairing =
+      $grpc.ClientMethod<$0.ClaimPairingRequest, $0.PairingResult>(
+          '/htk.v1.PairingService/ClaimPairing',
+          ($0.ClaimPairingRequest value) => value.writeToBuffer(),
+          $0.PairingResult.fromBuffer);
+  static final _$revokeDevice =
+      $grpc.ClientMethod<$0.RevokeDeviceRequest, $0.Empty>(
+          '/htk.v1.PairingService/RevokeDevice',
+          ($0.RevokeDeviceRequest value) => value.writeToBuffer(),
+          $0.Empty.fromBuffer);
+}
+
+@$pb.GrpcServiceName('htk.v1.PairingService')
+abstract class PairingServiceBase extends $grpc.Service {
+  $core.String get $name => 'htk.v1.PairingService';
+
+  PairingServiceBase() {
+    $addMethod($grpc.ServiceMethod<$0.BeginPairingRequest, $0.PairingOffer>(
+        'BeginPairing',
+        beginPairing_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.BeginPairingRequest.fromBuffer(value),
+        ($0.PairingOffer value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.ClaimPairingRequest, $0.PairingResult>(
+        'ClaimPairing',
+        claimPairing_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.ClaimPairingRequest.fromBuffer(value),
+        ($0.PairingResult value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.RevokeDeviceRequest, $0.Empty>(
+        'RevokeDevice',
+        revokeDevice_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.RevokeDeviceRequest.fromBuffer(value),
+        ($0.Empty value) => value.writeToBuffer()));
+  }
+
+  $async.Future<$0.PairingOffer> beginPairing_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.BeginPairingRequest> $request) async {
+    return beginPairing($call, await $request);
+  }
+
+  $async.Future<$0.PairingOffer> beginPairing(
+      $grpc.ServiceCall call, $0.BeginPairingRequest request);
+
+  $async.Future<$0.PairingResult> claimPairing_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.ClaimPairingRequest> $request) async {
+    return claimPairing($call, await $request);
+  }
+
+  $async.Future<$0.PairingResult> claimPairing(
+      $grpc.ServiceCall call, $0.ClaimPairingRequest request);
+
+  $async.Future<$0.Empty> revokeDevice_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.RevokeDeviceRequest> $request) async {
+    return revokeDevice($call, await $request);
+  }
+
+  $async.Future<$0.Empty> revokeDevice(
+      $grpc.ServiceCall call, $0.RevokeDeviceRequest request);
+}

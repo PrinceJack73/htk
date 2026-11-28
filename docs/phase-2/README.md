@@ -1,0 +1,58 @@
+# Phase 2 — desktop UI on the daemon
+
+Status: **spike complete** — the Flutter app reads live traffic from the daemon; the rest of
+the capture UI still needs to be built out.
+
+## What is connected
+
+| Piece | State |
+|---|---|
+| Dart gRPC client (`lib/src/daemon/htk_client.dart`) | connect + bearer token, `StartSession`, `StreamEvents`, `GetBlobRange` |
+| Live model (`lib/src/daemon/live_capture.dart`) | maps events onto rows, lazy body fetch, dropped-event counter |
+| Live screen (`lib/screens/live_capture_screen.dart`) | virtualised list, header/body/overview inspector, connection states |
+| Entry point (`lib/live_main.dart`) | `flutter run -d macos -t lib/live_main.dart` |
+
+The Phase 0 design spike (`lib/main.dart`) and its golden are untouched; the live screen reuses
+its design tokens, primitives and `CaptureRow`.
+
+## Transport decision (important)
+
+`grpc-dart` does not support Unix domain sockets, so the desktop app connects over **TCP loopback**
+with the existing bearer token:
+
+```sh
+htk daemon --grpc 127.0.0.1:8090
+```
+
+UDS remains the default for the CLI. Revisiting this needs either a small Rust shim or an FFI
+transport; tracked below, not done.
+
+## Verified
+
+`apps/desktop/tool/live_smoke.sh` starts a real daemon and a local origin, then runs
+`test/live_daemon_test.dart`:
+
+```
+==> running live client test
+00:00 +0: streams a real request through the daemon
+00:00 +1: All tests passed!
+```
+
+That path is: Dart `HttpClient` → proxy → core → SQLite/blob → gRPC stream → model → `GetBlobRange`.
+Unit + widget coverage lives in `test/live_capture_test.dart`.
+
+## Gaps
+
+- Only two screens: live list and inspector. Onboarding, cert wizard, rules, replay/export UI are not wired.
+- The list does not auto-scroll or follow new requests; no pause/resume control in the UI.
+- No connection retry: a daemon restart requires reopening the view.
+- Header/body viewer is plain text (Monaco seam is S5).
+- Sessions are not selectable; the app attaches to the active one.
+
+## Next
+
+1. Wire `htk start/stop` and session switching into the command bar.
+2. Auto-follow + pause.
+3. Monaco-in-WebView for bodies/editing (S5).
+4. Replace TCP with a UDS-capable transport (or accept TCP as the desktop transport and update ADR-0001).
+5. Onboarding/cert wizard to reach parity with the design document.

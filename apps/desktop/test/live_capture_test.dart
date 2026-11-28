@@ -1,0 +1,139 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:fixnum/fixnum.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:htk_desktop/design/tokens.dart';
+import 'package:htk_desktop/screens/live_capture_screen.dart';
+import 'package:htk_desktop/src/daemon/htk_client.dart';
+import 'package:htk_desktop/src/daemon/live_capture.dart';
+import 'package:htk_desktop/src/proto/htk.pb.dart';
+
+class _FakeClient implements CaptureClient {
+  final controller = StreamController<CaptureEvent>.broadcast();
+  String? requestedBlob;
+
+  @override
+  Future<Session> startSession({String name = 'desktop'}) async =>
+      Session(id: 'sess_test', name: name);
+
+  @override
+  Stream<CaptureEvent> events({Filter? filter, String sessionId = ''}) =>
+      controller.stream;
+
+  @override
+  Future<Uint8List> blob(String blobId, {int offset = 0, int length = 0}) async {
+    requestedBlob = blobId;
+    return Uint8List.fromList(utf8.encode('{"ok":true,"id":1}'));
+  }
+
+  @override
+  Future<void> close() async {
+    await controller.close();
+  }
+}
+
+CaptureEvent _started(String id, String method, String url) => CaptureEvent(
+      sessionId: 'sess_test',
+      sequence: Int64(1),
+      started: ExchangeStarted(
+        exchangeId: id,
+        startedAtUnixMs: Int64(1764342130000),
+        method: method,
+        url: url,
+        tls: url.startsWith('https'),
+      ),
+    );
+
+CaptureEvent _headers(String id, int status) => CaptureEvent(
+      sessionId: 'sess_test',
+      sequence: Int64(2),
+      headers: ExchangeHeaders(
+        exchangeId: id,
+        statusCode: status,
+        requestHeaders: [Header(name: 'accept', value: '*/*')],
+        responseHeaders: [Header(name: 'content-type', value: 'application/json')],
+      ),
+    );
+
+CaptureEvent _completed(String id, int status, int bytes, String blobId) =>
+    CaptureEvent(
+      sessionId: 'sess_test',
+      sequence: Int64(3),
+      completed: ExchangeCompleted(
+        exchangeId: id,
+        statusCode: status,
+        responseBodyBytes: Int64(bytes),
+        timing: Timing(ttfbMs: 42),
+        responseBody: BlobRef(blobId: blobId, size: Int64(bytes)),
+      ),
+    );
+
+Future<void> _pumpQueue() async {
+  await Future<void>.delayed(Duration.zero);
+  await Future<void>.delayed(Duration.zero);
+}
+
+void main() {
+  test('maps daemon events onto rows and fetches the body', () async {
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    expect(source.connected, isTrue);
+    expect(source.sessionId, 'sess_test');
+
+    client.controller.add(_started('ex_1', 'GET', 'https://api.example.com/v1/items?x=1'));
+    await _pumpQueue();
+    expect(source.rows, hasLength(1));
+    expect(source.rows.single.host, 'api.example.com');
+    expect(source.rows.single.path, '/v1/items?x=1');
+    expect(source.rows.single.status, 0);
+
+    client.controller.add(_headers('ex_1', 200));
+    await _pumpQueue();
+    expect(source.rows.single.status, 200);
+    expect(source.rows.single.responseHeaders['content-type'], 'application/json');
+
+    client.controller.add(_completed('ex_1', 200, 16, 'blob_1'));
+    await _pumpQueue();
+    expect(source.rows.single.durationMs, 42);
+    expect(source.rows.single.size, '16 B');
+
+    await source.select(0);
+    expect(client.requestedBlob, 'blob_1');
+    expect(source.selectedBody, contains('"ok": true'));
+    expect(source.selectedExchange?.responseBody, contains('"id": 1'));
+
+    source.dispose();
+  });
+
+  testWidgets('live screen renders rows and inspector', (tester) async {
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(_started('ex_1', 'GET', 'https://api.example.com/items'));
+
+    await tester.pumpWidget(
+      HtkThemeScope(
+        brightness: Brightness.dark,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(1440, 900)),
+            child: LiveCaptureScreen(connect: () async => source),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('1 requests'), findsWidgets);
+    expect(find.textContaining('api.example.com'), findsWidgets);
+
+    expect(find.text('GET'), findsWidgets);
+  });
+}

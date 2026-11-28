@@ -1,0 +1,804 @@
+// This is a generated file - do not edit.
+//
+// Generated from htk.proto.
+
+// @dart = 3.3
+
+// ignore_for_file: annotate_overrides, camel_case_types, comment_references
+// ignore_for_file: constant_identifier_names
+// ignore_for_file: curly_braces_in_flow_control_structures
+// ignore_for_file: deprecated_member_use_from_same_package, library_prefixes
+// ignore_for_file: non_constant_identifier_names, prefer_relative_imports
+// ignore_for_file: unused_import
+
+import 'dart:convert' as $convert;
+import 'dart:core' as $core;
+import 'dart:typed_data' as $typed_data;
+
+@$core.Deprecated('Use sessionStateDescriptor instead')
+const SessionState$json = {
+  '1': 'SessionState',
+  '2': [
+    {'1': 'SESSION_STATE_UNSPECIFIED', '2': 0},
+    {'1': 'SESSION_STATE_RECORDING', '2': 1},
+    {'1': 'SESSION_STATE_PAUSED', '2': 2},
+    {'1': 'SESSION_STATE_CLOSED', '2': 3},
+  ],
+};
+
+/// Descriptor for `SessionState`. Decode as a `google.protobuf.EnumDescriptorProto`.
+final $typed_data.Uint8List sessionStateDescriptor = $convert.base64Decode(
+    'CgxTZXNzaW9uU3RhdGUSHQoZU0VTU0lPTl9TVEFURV9VTlNQRUNJRklFRBAAEhsKF1NFU1NJT0'
+    '5fU1RBVEVfUkVDT1JESU5HEAESGAoUU0VTU0lPTl9TVEFURV9QQVVTRUQQAhIYChRTRVNTSU9O'
+    'X1NUQVRFX0NMT1NFRBAD');
+
+@$core.Deprecated('Use bodyKindDescriptor instead')
+const BodyKind$json = {
+  '1': 'BodyKind',
+  '2': [
+    {'1': 'BODY_KIND_UNSPECIFIED', '2': 0},
+    {'1': 'BODY_KIND_REQUEST', '2': 1},
+    {'1': 'BODY_KIND_RESPONSE', '2': 2},
+    {'1': 'BODY_KIND_WEBSOCKET_FRAME', '2': 3},
+    {'1': 'BODY_KIND_SSE_EVENT', '2': 4},
+  ],
+};
+
+/// Descriptor for `BodyKind`. Decode as a `google.protobuf.EnumDescriptorProto`.
+final $typed_data.Uint8List bodyKindDescriptor = $convert.base64Decode(
+    'CghCb2R5S2luZBIZChVCT0RZX0tJTkRfVU5TUEVDSUZJRUQQABIVChFCT0RZX0tJTkRfUkVRVU'
+    'VTVBABEhYKEkJPRFlfS0lORF9SRVNQT05TRRACEh0KGUJPRFlfS0lORF9XRUJTT0NLRVRfRlJB'
+    'TUUQAxIXChNCT0RZX0tJTkRfU1NFX0VWRU5UEAQ=');
+
+@$core.Deprecated('Use exportFormatDescriptor instead')
+const ExportFormat$json = {
+  '1': 'ExportFormat',
+  '2': [
+    {'1': 'EXPORT_FORMAT_UNSPECIFIED', '2': 0},
+    {'1': 'EXPORT_FORMAT_HAR', '2': 1},
+  ],
+};
+
+/// Descriptor for `ExportFormat`. Decode as a `google.protobuf.EnumDescriptorProto`.
+final $typed_data.Uint8List exportFormatDescriptor = $convert.base64Decode(
+    'CgxFeHBvcnRGb3JtYXQSHQoZRVhQT1JUX0ZPUk1BVF9VTlNQRUNJRklFRBAAEhUKEUVYUE9SVF'
+    '9GT1JNQVRfSEFSEAE=');
+
+@$core.Deprecated('Use sessionDescriptor instead')
+const Session$json = {
+  '1': 'Session',
+  '2': [
+    {'1': 'id', '3': 1, '4': 1, '5': 9, '10': 'id'},
+    {'1': 'name', '3': 2, '4': 1, '5': 9, '10': 'name'},
+    {
+      '1': 'started_at_unix_ms',
+      '3': 3,
+      '4': 1,
+      '5': 3,
+      '10': 'startedAtUnixMs'
+    },
+    {'1': 'ended_at_unix_ms', '3': 4, '4': 1, '5': 3, '10': 'endedAtUnixMs'},
+    {
+      '1': 'state',
+      '3': 5,
+      '4': 1,
+      '5': 14,
+      '6': '.htk.v1.SessionState',
+      '10': 'state'
+    },
+    {'1': 'request_count', '3': 6, '4': 1, '5': 4, '10': 'requestCount'},
+    {'1': 'bytes_captured', '3': 7, '4': 1, '5': 4, '10': 'bytesCaptured'},
+    {'1': 'capture_file', '3': 8, '4': 1, '5': 9, '10': 'captureFile'},
+  ],
+};
+
+/// Descriptor for `Session`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List sessionDescriptor = $convert.base64Decode(
+    'CgdTZXNzaW9uEg4KAmlkGAEgASgJUgJpZBISCgRuYW1lGAIgASgJUgRuYW1lEisKEnN0YXJ0ZW'
+    'RfYXRfdW5peF9tcxgDIAEoA1IPc3RhcnRlZEF0VW5peE1zEicKEGVuZGVkX2F0X3VuaXhfbXMY'
+    'BCABKANSDWVuZGVkQXRVbml4TXMSKgoFc3RhdGUYBSABKA4yFC5odGsudjEuU2Vzc2lvblN0YX'
+    'RlUgVzdGF0ZRIjCg1yZXF1ZXN0X2NvdW50GAYgASgEUgxyZXF1ZXN0Q291bnQSJQoOYnl0ZXNf'
+    'Y2FwdHVyZWQYByABKARSDWJ5dGVzQ2FwdHVyZWQSIQoMY2FwdHVyZV9maWxlGAggASgJUgtjYX'
+    'B0dXJlRmlsZQ==');
+
+@$core.Deprecated('Use captureEventDescriptor instead')
+const CaptureEvent$json = {
+  '1': 'CaptureEvent',
+  '2': [
+    {'1': 'session_id', '3': 1, '4': 1, '5': 9, '10': 'sessionId'},
+    {'1': 'sequence', '3': 2, '4': 1, '5': 4, '10': 'sequence'},
+    {
+      '1': 'started',
+      '3': 10,
+      '4': 1,
+      '5': 11,
+      '6': '.htk.v1.ExchangeStarted',
+      '9': 0,
+      '10': 'started'
+    },
+    {
+      '1': 'headers',
+      '3': 11,
+      '4': 1,
+      '5': 11,
+      '6': '.htk.v1.ExchangeHeaders',
+      '9': 0,
+      '10': 'headers'
+    },
+    {
+      '1': 'body',
+      '3': 12,
+      '4': 1,
+      '5': 11,
+      '6': '.htk.v1.BodyAvailable',
+      '9': 0,
+      '10': 'body'
+    },
+    {
+      '1': 'completed',
+      '3': 13,
+      '4': 1,
+      '5': 11,
+      '6': '.htk.v1.ExchangeCompleted',
+      '9': 0,
+      '10': 'completed'
+    },
+    {
+      '1': 'failed',
+      '3': 14,
+      '4': 1,
+      '5': 11,
+      '6': '.htk.v1.ExchangeFailed',
+      '9': 0,
+      '10': 'failed'
+    },
+    {
+      '1': 'stats',
+      '3': 15,
+      '4': 1,
+      '5': 11,
+      '6': '.htk.v1.CaptureStats',
+      '9': 0,
+      '10': 'stats'
+    },
+  ],
+  '8': [
+    {'1': 'event'},
+  ],
+};
+
+/// Descriptor for `CaptureEvent`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List captureEventDescriptor = $convert.base64Decode(
+    'CgxDYXB0dXJlRXZlbnQSHQoKc2Vzc2lvbl9pZBgBIAEoCVIJc2Vzc2lvbklkEhoKCHNlcXVlbm'
+    'NlGAIgASgEUghzZXF1ZW5jZRIzCgdzdGFydGVkGAogASgLMhcuaHRrLnYxLkV4Y2hhbmdlU3Rh'
+    'cnRlZEgAUgdzdGFydGVkEjMKB2hlYWRlcnMYCyABKAsyFy5odGsudjEuRXhjaGFuZ2VIZWFkZX'
+    'JzSABSB2hlYWRlcnMSKwoEYm9keRgMIAEoCzIVLmh0ay52MS5Cb2R5QXZhaWxhYmxlSABSBGJv'
+    'ZHkSOQoJY29tcGxldGVkGA0gASgLMhkuaHRrLnYxLkV4Y2hhbmdlQ29tcGxldGVkSABSCWNvbX'
+    'BsZXRlZBIwCgZmYWlsZWQYDiABKAsyFi5odGsudjEuRXhjaGFuZ2VGYWlsZWRIAFIGZmFpbGVk'
+    'EiwKBXN0YXRzGA8gASgLMhQuaHRrLnYxLkNhcHR1cmVTdGF0c0gAUgVzdGF0c0IHCgVldmVudA'
+    '==');
+
+@$core.Deprecated('Use exchangeStartedDescriptor instead')
+const ExchangeStarted$json = {
+  '1': 'ExchangeStarted',
+  '2': [
+    {'1': 'exchange_id', '3': 1, '4': 1, '5': 9, '10': 'exchangeId'},
+    {
+      '1': 'started_at_unix_ms',
+      '3': 2,
+      '4': 1,
+      '5': 3,
+      '10': 'startedAtUnixMs'
+    },
+    {'1': 'method', '3': 3, '4': 1, '5': 9, '10': 'method'},
+    {'1': 'url', '3': 4, '4': 1, '5': 9, '10': 'url'},
+    {'1': 'http_version', '3': 5, '4': 1, '5': 9, '10': 'httpVersion'},
+    {'1': 'tls', '3': 6, '4': 1, '5': 8, '10': 'tls'},
+    {'1': 'client_address', '3': 7, '4': 1, '5': 9, '10': 'clientAddress'},
+    {
+      '1': 'parent_exchange_id',
+      '3': 8,
+      '4': 1,
+      '5': 9,
+      '10': 'parentExchangeId'
+    },
+  ],
+};
+
+/// Descriptor for `ExchangeStarted`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List exchangeStartedDescriptor = $convert.base64Decode(
+    'Cg9FeGNoYW5nZVN0YXJ0ZWQSHwoLZXhjaGFuZ2VfaWQYASABKAlSCmV4Y2hhbmdlSWQSKwoSc3'
+    'RhcnRlZF9hdF91bml4X21zGAIgASgDUg9zdGFydGVkQXRVbml4TXMSFgoGbWV0aG9kGAMgASgJ'
+    'UgZtZXRob2QSEAoDdXJsGAQgASgJUgN1cmwSIQoMaHR0cF92ZXJzaW9uGAUgASgJUgtodHRwVm'
+    'Vyc2lvbhIQCgN0bHMYBiABKAhSA3RscxIlCg5jbGllbnRfYWRkcmVzcxgHIAEoCVINY2xpZW50'
+    'QWRkcmVzcxIsChJwYXJlbnRfZXhjaGFuZ2VfaWQYCCABKAlSEHBhcmVudEV4Y2hhbmdlSWQ=');
+
+@$core.Deprecated('Use exchangeHeadersDescriptor instead')
+const ExchangeHeaders$json = {
+  '1': 'ExchangeHeaders',
+  '2': [
+    {
+      '1': 'request_headers',
+      '3': 1,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.Header',
+      '10': 'requestHeaders'
+    },
+    {
+      '1': 'response_headers',
+      '3': 2,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.Header',
+      '10': 'responseHeaders'
+    },
+    {'1': 'status_code', '3': 3, '4': 1, '5': 13, '10': 'statusCode'},
+    {'1': 'exchange_id', '3': 4, '4': 1, '5': 9, '10': 'exchangeId'},
+  ],
+};
+
+/// Descriptor for `ExchangeHeaders`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List exchangeHeadersDescriptor = $convert.base64Decode(
+    'Cg9FeGNoYW5nZUhlYWRlcnMSNwoPcmVxdWVzdF9oZWFkZXJzGAEgAygLMg4uaHRrLnYxLkhlYW'
+    'RlclIOcmVxdWVzdEhlYWRlcnMSOQoQcmVzcG9uc2VfaGVhZGVycxgCIAMoCzIOLmh0ay52MS5I'
+    'ZWFkZXJSD3Jlc3BvbnNlSGVhZGVycxIfCgtzdGF0dXNfY29kZRgDIAEoDVIKc3RhdHVzQ29kZR'
+    'IfCgtleGNoYW5nZV9pZBgEIAEoCVIKZXhjaGFuZ2VJZA==');
+
+@$core.Deprecated('Use headerDescriptor instead')
+const Header$json = {
+  '1': 'Header',
+  '2': [
+    {'1': 'name', '3': 1, '4': 1, '5': 9, '10': 'name'},
+    {'1': 'value', '3': 2, '4': 1, '5': 9, '10': 'value'},
+    {'1': 'sensitive', '3': 3, '4': 1, '5': 8, '10': 'sensitive'},
+  ],
+};
+
+/// Descriptor for `Header`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List headerDescriptor = $convert.base64Decode(
+    'CgZIZWFkZXISEgoEbmFtZRgBIAEoCVIEbmFtZRIUCgV2YWx1ZRgCIAEoCVIFdmFsdWUSHAoJc2'
+    'Vuc2l0aXZlGAMgASgIUglzZW5zaXRpdmU=');
+
+@$core.Deprecated('Use bodyAvailableDescriptor instead')
+const BodyAvailable$json = {
+  '1': 'BodyAvailable',
+  '2': [
+    {'1': 'exchange_id', '3': 1, '4': 1, '5': 9, '10': 'exchangeId'},
+    {
+      '1': 'kind',
+      '3': 2,
+      '4': 1,
+      '5': 14,
+      '6': '.htk.v1.BodyKind',
+      '10': 'kind'
+    },
+    {
+      '1': 'blob',
+      '3': 3,
+      '4': 1,
+      '5': 11,
+      '6': '.htk.v1.BlobRef',
+      '10': 'blob'
+    },
+    {'1': 'encoded_bytes', '3': 4, '4': 1, '5': 3, '10': 'encodedBytes'},
+    {'1': 'decoded_bytes', '3': 5, '4': 1, '5': 3, '10': 'decodedBytes'},
+    {'1': 'content_type', '3': 6, '4': 1, '5': 9, '10': 'contentType'},
+    {'1': 'content_encoding', '3': 7, '4': 1, '5': 9, '10': 'contentEncoding'},
+    {'1': 'truncated', '3': 8, '4': 1, '5': 8, '10': 'truncated'},
+  ],
+};
+
+/// Descriptor for `BodyAvailable`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List bodyAvailableDescriptor = $convert.base64Decode(
+    'Cg1Cb2R5QXZhaWxhYmxlEh8KC2V4Y2hhbmdlX2lkGAEgASgJUgpleGNoYW5nZUlkEiQKBGtpbm'
+    'QYAiABKA4yEC5odGsudjEuQm9keUtpbmRSBGtpbmQSIwoEYmxvYhgDIAEoCzIPLmh0ay52MS5C'
+    'bG9iUmVmUgRibG9iEiMKDWVuY29kZWRfYnl0ZXMYBCABKANSDGVuY29kZWRCeXRlcxIjCg1kZW'
+    'NvZGVkX2J5dGVzGAUgASgDUgxkZWNvZGVkQnl0ZXMSIQoMY29udGVudF90eXBlGAYgASgJUgtj'
+    'b250ZW50VHlwZRIpChBjb250ZW50X2VuY29kaW5nGAcgASgJUg9jb250ZW50RW5jb2RpbmcSHA'
+    'oJdHJ1bmNhdGVkGAggASgIUgl0cnVuY2F0ZWQ=');
+
+@$core.Deprecated('Use exchangeCompletedDescriptor instead')
+const ExchangeCompleted$json = {
+  '1': 'ExchangeCompleted',
+  '2': [
+    {'1': 'exchange_id', '3': 1, '4': 1, '5': 9, '10': 'exchangeId'},
+    {'1': 'ended_at_unix_ms', '3': 2, '4': 1, '5': 3, '10': 'endedAtUnixMs'},
+    {'1': 'status_code', '3': 3, '4': 1, '5': 13, '10': 'statusCode'},
+    {
+      '1': 'response_body_bytes',
+      '3': 4,
+      '4': 1,
+      '5': 4,
+      '10': 'responseBodyBytes'
+    },
+    {
+      '1': 'timing',
+      '3': 5,
+      '4': 1,
+      '5': 11,
+      '6': '.htk.v1.Timing',
+      '10': 'timing'
+    },
+    {
+      '1': 'request_body',
+      '3': 6,
+      '4': 1,
+      '5': 11,
+      '6': '.htk.v1.BlobRef',
+      '10': 'requestBody'
+    },
+    {
+      '1': 'response_body',
+      '3': 7,
+      '4': 1,
+      '5': 11,
+      '6': '.htk.v1.BlobRef',
+      '10': 'responseBody'
+    },
+  ],
+};
+
+/// Descriptor for `ExchangeCompleted`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List exchangeCompletedDescriptor = $convert.base64Decode(
+    'ChFFeGNoYW5nZUNvbXBsZXRlZBIfCgtleGNoYW5nZV9pZBgBIAEoCVIKZXhjaGFuZ2VJZBInCh'
+    'BlbmRlZF9hdF91bml4X21zGAIgASgDUg1lbmRlZEF0VW5peE1zEh8KC3N0YXR1c19jb2RlGAMg'
+    'ASgNUgpzdGF0dXNDb2RlEi4KE3Jlc3BvbnNlX2JvZHlfYnl0ZXMYBCABKARSEXJlc3BvbnNlQm'
+    '9keUJ5dGVzEiYKBnRpbWluZxgFIAEoCzIOLmh0ay52MS5UaW1pbmdSBnRpbWluZxIyCgxyZXF1'
+    'ZXN0X2JvZHkYBiABKAsyDy5odGsudjEuQmxvYlJlZlILcmVxdWVzdEJvZHkSNAoNcmVzcG9uc2'
+    'VfYm9keRgHIAEoCzIPLmh0ay52MS5CbG9iUmVmUgxyZXNwb25zZUJvZHk=');
+
+@$core.Deprecated('Use timingDescriptor instead')
+const Timing$json = {
+  '1': 'Timing',
+  '2': [
+    {'1': 'dns_ms', '3': 1, '4': 1, '5': 13, '10': 'dnsMs'},
+    {'1': 'connect_ms', '3': 2, '4': 1, '5': 13, '10': 'connectMs'},
+    {'1': 'tls_ms', '3': 3, '4': 1, '5': 13, '10': 'tlsMs'},
+    {'1': 'ttfb_ms', '3': 4, '4': 1, '5': 13, '10': 'ttfbMs'},
+    {'1': 'download_ms', '3': 5, '4': 1, '5': 13, '10': 'downloadMs'},
+  ],
+};
+
+/// Descriptor for `Timing`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List timingDescriptor = $convert.base64Decode(
+    'CgZUaW1pbmcSFQoGZG5zX21zGAEgASgNUgVkbnNNcxIdCgpjb25uZWN0X21zGAIgASgNUgljb2'
+    '5uZWN0TXMSFQoGdGxzX21zGAMgASgNUgV0bHNNcxIXCgd0dGZiX21zGAQgASgNUgZ0dGZiTXMS'
+    'HwoLZG93bmxvYWRfbXMYBSABKA1SCmRvd25sb2FkTXM=');
+
+@$core.Deprecated('Use exchangeFailedDescriptor instead')
+const ExchangeFailed$json = {
+  '1': 'ExchangeFailed',
+  '2': [
+    {'1': 'exchange_id', '3': 1, '4': 1, '5': 9, '10': 'exchangeId'},
+    {'1': 'code', '3': 2, '4': 1, '5': 9, '10': 'code'},
+    {'1': 'message', '3': 3, '4': 1, '5': 9, '10': 'message'},
+  ],
+};
+
+/// Descriptor for `ExchangeFailed`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List exchangeFailedDescriptor = $convert.base64Decode(
+    'Cg5FeGNoYW5nZUZhaWxlZBIfCgtleGNoYW5nZV9pZBgBIAEoCVIKZXhjaGFuZ2VJZBISCgRjb2'
+    'RlGAIgASgJUgRjb2RlEhgKB21lc3NhZ2UYAyABKAlSB21lc3NhZ2U=');
+
+@$core.Deprecated('Use captureStatsDescriptor instead')
+const CaptureStats$json = {
+  '1': 'CaptureStats',
+  '2': [
+    {'1': 'total_requests', '3': 1, '4': 1, '5': 4, '10': 'totalRequests'},
+    {'1': 'total_bytes', '3': 2, '4': 1, '5': 4, '10': 'totalBytes'},
+    {
+      '1': 'active_connections',
+      '3': 3,
+      '4': 1,
+      '5': 13,
+      '10': 'activeConnections'
+    },
+    {'1': 'dropped_events', '3': 4, '4': 1, '5': 13, '10': 'droppedEvents'},
+  ],
+};
+
+/// Descriptor for `CaptureStats`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List captureStatsDescriptor = $convert.base64Decode(
+    'CgxDYXB0dXJlU3RhdHMSJQoOdG90YWxfcmVxdWVzdHMYASABKARSDXRvdGFsUmVxdWVzdHMSHw'
+    'oLdG90YWxfYnl0ZXMYAiABKARSCnRvdGFsQnl0ZXMSLQoSYWN0aXZlX2Nvbm5lY3Rpb25zGAMg'
+    'ASgNUhFhY3RpdmVDb25uZWN0aW9ucxIlCg5kcm9wcGVkX2V2ZW50cxgEIAEoDVINZHJvcHBlZE'
+    'V2ZW50cw==');
+
+@$core.Deprecated('Use blobRefDescriptor instead')
+const BlobRef$json = {
+  '1': 'BlobRef',
+  '2': [
+    {'1': 'blob_id', '3': 1, '4': 1, '5': 9, '10': 'blobId'},
+    {'1': 'size', '3': 2, '4': 1, '5': 4, '10': 'size'},
+    {'1': 'compression', '3': 3, '4': 1, '5': 9, '10': 'compression'},
+  ],
+};
+
+/// Descriptor for `BlobRef`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List blobRefDescriptor = $convert.base64Decode(
+    'CgdCbG9iUmVmEhcKB2Jsb2JfaWQYASABKAlSBmJsb2JJZBISCgRzaXplGAIgASgEUgRzaXplEi'
+    'AKC2NvbXByZXNzaW9uGAMgASgJUgtjb21wcmVzc2lvbg==');
+
+@$core.Deprecated('Use blobChunkDescriptor instead')
+const BlobChunk$json = {
+  '1': 'BlobChunk',
+  '2': [
+    {'1': 'blob_id', '3': 1, '4': 1, '5': 9, '10': 'blobId'},
+    {'1': 'offset', '3': 2, '4': 1, '5': 4, '10': 'offset'},
+    {'1': 'data', '3': 3, '4': 1, '5': 12, '10': 'data'},
+    {'1': 'last', '3': 4, '4': 1, '5': 8, '10': 'last'},
+  ],
+};
+
+/// Descriptor for `BlobChunk`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List blobChunkDescriptor = $convert.base64Decode(
+    'CglCbG9iQ2h1bmsSFwoHYmxvYl9pZBgBIAEoCVIGYmxvYklkEhYKBm9mZnNldBgCIAEoBFIGb2'
+    'Zmc2V0EhIKBGRhdGEYAyABKAxSBGRhdGESEgoEbGFzdBgEIAEoCFIEbGFzdA==');
+
+@$core.Deprecated('Use startSessionRequestDescriptor instead')
+const StartSessionRequest$json = {
+  '1': 'StartSessionRequest',
+  '2': [
+    {'1': 'name', '3': 1, '4': 1, '5': 9, '10': 'name'},
+    {
+      '1': 'retention',
+      '3': 2,
+      '4': 1,
+      '5': 11,
+      '6': '.htk.v1.RetentionPolicy',
+      '10': 'retention'
+    },
+  ],
+};
+
+/// Descriptor for `StartSessionRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List startSessionRequestDescriptor = $convert.base64Decode(
+    'ChNTdGFydFNlc3Npb25SZXF1ZXN0EhIKBG5hbWUYASABKAlSBG5hbWUSNQoJcmV0ZW50aW9uGA'
+    'IgASgLMhcuaHRrLnYxLlJldGVudGlvblBvbGljeVIJcmV0ZW50aW9u');
+
+@$core.Deprecated('Use stopSessionRequestDescriptor instead')
+const StopSessionRequest$json = {
+  '1': 'StopSessionRequest',
+  '2': [
+    {'1': 'session_id', '3': 1, '4': 1, '5': 9, '10': 'sessionId'},
+  ],
+};
+
+/// Descriptor for `StopSessionRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List stopSessionRequestDescriptor =
+    $convert.base64Decode(
+        'ChJTdG9wU2Vzc2lvblJlcXVlc3QSHQoKc2Vzc2lvbl9pZBgBIAEoCVIJc2Vzc2lvbklk');
+
+@$core.Deprecated('Use listSessionsRequestDescriptor instead')
+const ListSessionsRequest$json = {
+  '1': 'ListSessionsRequest',
+  '2': [
+    {'1': 'limit', '3': 1, '4': 1, '5': 13, '10': 'limit'},
+  ],
+};
+
+/// Descriptor for `ListSessionsRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List listSessionsRequestDescriptor =
+    $convert.base64Decode(
+        'ChNMaXN0U2Vzc2lvbnNSZXF1ZXN0EhQKBWxpbWl0GAEgASgNUgVsaW1pdA==');
+
+@$core.Deprecated('Use listSessionsResponseDescriptor instead')
+const ListSessionsResponse$json = {
+  '1': 'ListSessionsResponse',
+  '2': [
+    {
+      '1': 'sessions',
+      '3': 1,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.Session',
+      '10': 'sessions'
+    },
+  ],
+};
+
+/// Descriptor for `ListSessionsResponse`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List listSessionsResponseDescriptor = $convert.base64Decode(
+    'ChRMaXN0U2Vzc2lvbnNSZXNwb25zZRIrCghzZXNzaW9ucxgBIAMoCzIPLmh0ay52MS5TZXNzaW'
+    '9uUghzZXNzaW9ucw==');
+
+@$core.Deprecated('Use streamEventsRequestDescriptor instead')
+const StreamEventsRequest$json = {
+  '1': 'StreamEventsRequest',
+  '2': [
+    {'1': 'session_id', '3': 1, '4': 1, '5': 9, '10': 'sessionId'},
+    {'1': 'from_sequence', '3': 2, '4': 1, '5': 4, '10': 'fromSequence'},
+    {
+      '1': 'filter',
+      '3': 3,
+      '4': 1,
+      '5': 11,
+      '6': '.htk.v1.Filter',
+      '10': 'filter'
+    },
+  ],
+};
+
+/// Descriptor for `StreamEventsRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List streamEventsRequestDescriptor = $convert.base64Decode(
+    'ChNTdHJlYW1FdmVudHNSZXF1ZXN0Eh0KCnNlc3Npb25faWQYASABKAlSCXNlc3Npb25JZBIjCg'
+    '1mcm9tX3NlcXVlbmNlGAIgASgEUgxmcm9tU2VxdWVuY2USJgoGZmlsdGVyGAMgASgLMg4uaHRr'
+    'LnYxLkZpbHRlclIGZmlsdGVy');
+
+@$core.Deprecated('Use getBlobRangeRequestDescriptor instead')
+const GetBlobRangeRequest$json = {
+  '1': 'GetBlobRangeRequest',
+  '2': [
+    {'1': 'blob_id', '3': 1, '4': 1, '5': 9, '10': 'blobId'},
+    {'1': 'offset', '3': 2, '4': 1, '5': 4, '10': 'offset'},
+    {'1': 'length', '3': 3, '4': 1, '5': 4, '10': 'length'},
+  ],
+};
+
+/// Descriptor for `GetBlobRangeRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List getBlobRangeRequestDescriptor = $convert.base64Decode(
+    'ChNHZXRCbG9iUmFuZ2VSZXF1ZXN0EhcKB2Jsb2JfaWQYASABKAlSBmJsb2JJZBIWCgZvZmZzZX'
+    'QYAiABKARSBm9mZnNldBIWCgZsZW5ndGgYAyABKARSBmxlbmd0aA==');
+
+@$core.Deprecated('Use updateFilterRequestDescriptor instead')
+const UpdateFilterRequest$json = {
+  '1': 'UpdateFilterRequest',
+  '2': [
+    {'1': 'session_id', '3': 1, '4': 1, '5': 9, '10': 'sessionId'},
+    {
+      '1': 'filter',
+      '3': 2,
+      '4': 1,
+      '5': 11,
+      '6': '.htk.v1.Filter',
+      '10': 'filter'
+    },
+  ],
+};
+
+/// Descriptor for `UpdateFilterRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List updateFilterRequestDescriptor = $convert.base64Decode(
+    'ChNVcGRhdGVGaWx0ZXJSZXF1ZXN0Eh0KCnNlc3Npb25faWQYASABKAlSCXNlc3Npb25JZBImCg'
+    'ZmaWx0ZXIYAiABKAsyDi5odGsudjEuRmlsdGVyUgZmaWx0ZXI=');
+
+@$core.Deprecated('Use filterDescriptor instead')
+const Filter$json = {
+  '1': 'Filter',
+  '2': [
+    {'1': 'include_hosts', '3': 1, '4': 3, '5': 9, '10': 'includeHosts'},
+    {'1': 'exclude_hosts', '3': 2, '4': 3, '5': 9, '10': 'excludeHosts'},
+    {'1': 'methods', '3': 3, '4': 3, '5': 9, '10': 'methods'},
+    {'1': 'status_classes', '3': 4, '4': 3, '5': 13, '10': 'statusClasses'},
+    {'1': 'text', '3': 5, '4': 1, '5': 9, '10': 'text'},
+  ],
+};
+
+/// Descriptor for `Filter`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List filterDescriptor = $convert.base64Decode(
+    'CgZGaWx0ZXISIwoNaW5jbHVkZV9ob3N0cxgBIAMoCVIMaW5jbHVkZUhvc3RzEiMKDWV4Y2x1ZG'
+    'VfaG9zdHMYAiADKAlSDGV4Y2x1ZGVIb3N0cxIYCgdtZXRob2RzGAMgAygJUgdtZXRob2RzEiUK'
+    'DnN0YXR1c19jbGFzc2VzGAQgAygNUg1zdGF0dXNDbGFzc2VzEhIKBHRleHQYBSABKAlSBHRleH'
+    'Q=');
+
+@$core.Deprecated('Use retentionPolicyDescriptor instead')
+const RetentionPolicy$json = {
+  '1': 'RetentionPolicy',
+  '2': [
+    {'1': 'max_bytes', '3': 1, '4': 1, '5': 4, '10': 'maxBytes'},
+    {'1': 'max_age_seconds', '3': 2, '4': 1, '5': 4, '10': 'maxAgeSeconds'},
+    {'1': 'max_body_bytes', '3': 3, '4': 1, '5': 4, '10': 'maxBodyBytes'},
+  ],
+};
+
+/// Descriptor for `RetentionPolicy`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List retentionPolicyDescriptor = $convert.base64Decode(
+    'Cg9SZXRlbnRpb25Qb2xpY3kSGwoJbWF4X2J5dGVzGAEgASgEUghtYXhCeXRlcxImCg9tYXhfYW'
+    'dlX3NlY29uZHMYAiABKARSDW1heEFnZVNlY29uZHMSJAoObWF4X2JvZHlfYnl0ZXMYAyABKARS'
+    'DG1heEJvZHlCeXRlcw==');
+
+@$core.Deprecated('Use replayExchangeRequestDescriptor instead')
+const ReplayExchangeRequest$json = {
+  '1': 'ReplayExchangeRequest',
+  '2': [
+    {'1': 'exchange_id', '3': 1, '4': 1, '5': 9, '10': 'exchangeId'},
+    {
+      '1': 'override_headers',
+      '3': 2,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.Header',
+      '10': 'overrideHeaders'
+    },
+    {
+      '1': 'override_body',
+      '3': 3,
+      '4': 1,
+      '5': 11,
+      '6': '.htk.v1.BlobRef',
+      '10': 'overrideBody'
+    },
+    {
+      '1': 'override_body_bytes',
+      '3': 4,
+      '4': 1,
+      '5': 12,
+      '9': 0,
+      '10': 'overrideBodyBytes',
+      '17': true
+    },
+  ],
+  '8': [
+    {'1': '_override_body_bytes'},
+  ],
+};
+
+/// Descriptor for `ReplayExchangeRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List replayExchangeRequestDescriptor = $convert.base64Decode(
+    'ChVSZXBsYXlFeGNoYW5nZVJlcXVlc3QSHwoLZXhjaGFuZ2VfaWQYASABKAlSCmV4Y2hhbmdlSW'
+    'QSOQoQb3ZlcnJpZGVfaGVhZGVycxgCIAMoCzIOLmh0ay52MS5IZWFkZXJSD292ZXJyaWRlSGVh'
+    'ZGVycxI0Cg1vdmVycmlkZV9ib2R5GAMgASgLMg8uaHRrLnYxLkJsb2JSZWZSDG92ZXJyaWRlQm'
+    '9keRIzChNvdmVycmlkZV9ib2R5X2J5dGVzGAQgASgMSABSEW92ZXJyaWRlQm9keUJ5dGVziAEB'
+    'QhYKFF9vdmVycmlkZV9ib2R5X2J5dGVz');
+
+@$core.Deprecated('Use replayResultDescriptor instead')
+const ReplayResult$json = {
+  '1': 'ReplayResult',
+  '2': [
+    {
+      '1': 'started',
+      '3': 1,
+      '4': 1,
+      '5': 11,
+      '6': '.htk.v1.ExchangeStarted',
+      '10': 'started'
+    },
+    {
+      '1': 'completed',
+      '3': 2,
+      '4': 1,
+      '5': 11,
+      '6': '.htk.v1.ExchangeCompleted',
+      '10': 'completed'
+    },
+  ],
+};
+
+/// Descriptor for `ReplayResult`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List replayResultDescriptor = $convert.base64Decode(
+    'CgxSZXBsYXlSZXN1bHQSMQoHc3RhcnRlZBgBIAEoCzIXLmh0ay52MS5FeGNoYW5nZVN0YXJ0ZW'
+    'RSB3N0YXJ0ZWQSNwoJY29tcGxldGVkGAIgASgLMhkuaHRrLnYxLkV4Y2hhbmdlQ29tcGxldGVk'
+    'Ugljb21wbGV0ZWQ=');
+
+@$core.Deprecated('Use exportSessionRequestDescriptor instead')
+const ExportSessionRequest$json = {
+  '1': 'ExportSessionRequest',
+  '2': [
+    {'1': 'session_id', '3': 1, '4': 1, '5': 9, '10': 'sessionId'},
+    {
+      '1': 'format',
+      '3': 2,
+      '4': 1,
+      '5': 14,
+      '6': '.htk.v1.ExportFormat',
+      '10': 'format'
+    },
+  ],
+};
+
+/// Descriptor for `ExportSessionRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List exportSessionRequestDescriptor = $convert.base64Decode(
+    'ChRFeHBvcnRTZXNzaW9uUmVxdWVzdBIdCgpzZXNzaW9uX2lkGAEgASgJUglzZXNzaW9uSWQSLA'
+    'oGZm9ybWF0GAIgASgOMhQuaHRrLnYxLkV4cG9ydEZvcm1hdFIGZm9ybWF0');
+
+@$core.Deprecated('Use exportSessionResponseDescriptor instead')
+const ExportSessionResponse$json = {
+  '1': 'ExportSessionResponse',
+  '2': [
+    {'1': 'blob_id', '3': 1, '4': 1, '5': 9, '10': 'blobId'},
+    {'1': 'size', '3': 2, '4': 1, '5': 4, '10': 'size'},
+  ],
+};
+
+/// Descriptor for `ExportSessionResponse`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List exportSessionResponseDescriptor = $convert.base64Decode(
+    'ChVFeHBvcnRTZXNzaW9uUmVzcG9uc2USFwoHYmxvYl9pZBgBIAEoCVIGYmxvYklkEhIKBHNpem'
+    'UYAiABKARSBHNpemU=');
+
+@$core.Deprecated('Use beginPairingRequestDescriptor instead')
+const BeginPairingRequest$json = {
+  '1': 'BeginPairingRequest',
+  '2': [
+    {'1': 'device_name', '3': 1, '4': 1, '5': 9, '10': 'deviceName'},
+    {'1': 'device_kind', '3': 2, '4': 1, '5': 9, '10': 'deviceKind'},
+  ],
+};
+
+/// Descriptor for `BeginPairingRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List beginPairingRequestDescriptor = $convert.base64Decode(
+    'ChNCZWdpblBhaXJpbmdSZXF1ZXN0Eh8KC2RldmljZV9uYW1lGAEgASgJUgpkZXZpY2VOYW1lEh'
+    '8KC2RldmljZV9raW5kGAIgASgJUgpkZXZpY2VLaW5k');
+
+@$core.Deprecated('Use pairingOfferDescriptor instead')
+const PairingOffer$json = {
+  '1': 'PairingOffer',
+  '2': [
+    {'1': 'pairing_id', '3': 1, '4': 1, '5': 9, '10': 'pairingId'},
+    {'1': 'code', '3': 2, '4': 1, '5': 9, '10': 'code'},
+    {
+      '1': 'expires_at_unix_ms',
+      '3': 3,
+      '4': 1,
+      '5': 3,
+      '10': 'expiresAtUnixMs'
+    },
+  ],
+};
+
+/// Descriptor for `PairingOffer`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List pairingOfferDescriptor = $convert.base64Decode(
+    'CgxQYWlyaW5nT2ZmZXISHQoKcGFpcmluZ19pZBgBIAEoCVIJcGFpcmluZ0lkEhIKBGNvZGUYAi'
+    'ABKAlSBGNvZGUSKwoSZXhwaXJlc19hdF91bml4X21zGAMgASgDUg9leHBpcmVzQXRVbml4TXM=');
+
+@$core.Deprecated('Use claimPairingRequestDescriptor instead')
+const ClaimPairingRequest$json = {
+  '1': 'ClaimPairingRequest',
+  '2': [
+    {'1': 'pairing_id', '3': 1, '4': 1, '5': 9, '10': 'pairingId'},
+    {'1': 'code', '3': 2, '4': 1, '5': 9, '10': 'code'},
+    {'1': 'device_public_key', '3': 3, '4': 1, '5': 9, '10': 'devicePublicKey'},
+  ],
+};
+
+/// Descriptor for `ClaimPairingRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List claimPairingRequestDescriptor = $convert.base64Decode(
+    'ChNDbGFpbVBhaXJpbmdSZXF1ZXN0Eh0KCnBhaXJpbmdfaWQYASABKAlSCXBhaXJpbmdJZBISCg'
+    'Rjb2RlGAIgASgJUgRjb2RlEioKEWRldmljZV9wdWJsaWNfa2V5GAMgASgJUg9kZXZpY2VQdWJs'
+    'aWNLZXk=');
+
+@$core.Deprecated('Use pairingResultDescriptor instead')
+const PairingResult$json = {
+  '1': 'PairingResult',
+  '2': [
+    {'1': 'device_id', '3': 1, '4': 1, '5': 9, '10': 'deviceId'},
+    {'1': 'access_token', '3': 2, '4': 1, '5': 9, '10': 'accessToken'},
+    {'1': 'host', '3': 3, '4': 1, '5': 9, '10': 'host'},
+    {'1': 'port', '3': 4, '4': 1, '5': 13, '10': 'port'},
+    {
+      '1': 'host_certificate_fingerprint',
+      '3': 5,
+      '4': 1,
+      '5': 12,
+      '10': 'hostCertificateFingerprint'
+    },
+  ],
+};
+
+/// Descriptor for `PairingResult`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List pairingResultDescriptor = $convert.base64Decode(
+    'Cg1QYWlyaW5nUmVzdWx0EhsKCWRldmljZV9pZBgBIAEoCVIIZGV2aWNlSWQSIQoMYWNjZXNzX3'
+    'Rva2VuGAIgASgJUgthY2Nlc3NUb2tlbhISCgRob3N0GAMgASgJUgRob3N0EhIKBHBvcnQYBCAB'
+    'KA1SBHBvcnQSQAocaG9zdF9jZXJ0aWZpY2F0ZV9maW5nZXJwcmludBgFIAEoDFIaaG9zdENlcn'
+    'RpZmljYXRlRmluZ2VycHJpbnQ=');
+
+@$core.Deprecated('Use revokeDeviceRequestDescriptor instead')
+const RevokeDeviceRequest$json = {
+  '1': 'RevokeDeviceRequest',
+  '2': [
+    {'1': 'device_id', '3': 1, '4': 1, '5': 9, '10': 'deviceId'},
+  ],
+};
+
+/// Descriptor for `RevokeDeviceRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List revokeDeviceRequestDescriptor =
+    $convert.base64Decode(
+        'ChNSZXZva2VEZXZpY2VSZXF1ZXN0EhsKCWRldmljZV9pZBgBIAEoCVIIZGV2aWNlSWQ=');
+
+@$core.Deprecated('Use emptyDescriptor instead')
+const Empty$json = {
+  '1': 'Empty',
+};
+
+/// Descriptor for `Empty`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List emptyDescriptor =
+    $convert.base64Decode('CgVFbXB0eQ==');

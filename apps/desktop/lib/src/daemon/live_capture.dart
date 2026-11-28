@@ -1,0 +1,254 @@
+/// Live capture model backed by the daemon event stream.
+///
+/// Maps `CaptureEvent`s onto the UI's `CapturedExchange` rows and fetches
+/// response bodies lazily from the daemon's blob store.
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+
+import '../../data/capture_sample.dart';
+import '../proto/htk.pb.dart';
+import 'htk_client.dart';
+
+class _LiveExchange {
+  _LiveExchange({
+    required this.id,
+    required this.method,
+    required this.url,
+    required this.time,
+    required this.tls,
+  });
+
+  final String id;
+  final String method;
+  final String url;
+  final String time;
+  final bool tls;
+
+  int status = 0;
+  int durationMs = 0;
+  int responseBytes = 0;
+  Map<String, String> requestHeaders = const {};
+  Map<String, String> responseHeaders = const {};
+  String? responseBlobId;
+  String? body;
+  bool bodyLoading = false;
+  String? bodyError;
+}
+
+class LiveCaptureSource extends ChangeNotifier {
+  LiveCaptureSource(this.client);
+
+  final CaptureClient client;
+
+  final List<String> _order = [];
+  final Map<String, _LiveExchange> _exchanges = {};
+  final Map<String, int> _index = {};
+  final List<CapturedExchange> _rows = [];
+
+  StreamSubscription<CaptureEvent>? _subscription;
+  String? sessionId;
+  String? error;
+  int droppedEvents = 0;
+  bool connected = false;
+  int selected = -1;
+
+  static Future<LiveCaptureSource> connect({String? host, int? port}) async {
+    final environment = Platform.environment;
+    host ??= environment['HTK_DAEMON_HOST'] ?? HtkClient.defaultHost;
+    port ??= int.tryParse(environment['HTK_DAEMON_PORT'] ?? '') ??
+        HtkClient.defaultPort;
+    final client = await HtkClient.connect(host: host, port: port);
+    final source = LiveCaptureSource(client);
+    await source.start();
+    return source;
+  }
+
+  Future<void> start() async {
+    try {
+      final session = await client.startSession(name: 'desktop');
+      sessionId = session.id;
+      connected = true;
+      _subscription = client.events(sessionId: session.id).listen(
+            _onEvent,
+            onError: (Object exception) {
+              error = '$exception';
+              connected = false;
+              notifyListeners();
+            },
+            onDone: () {
+              connected = false;
+              notifyListeners();
+            },
+          );
+      notifyListeners();
+    } catch (exception) {
+      error = '$exception';
+      connected = false;
+      notifyListeners();
+    }
+  }
+
+  List<CapturedExchange> get rows => List.unmodifiable(_rows);
+
+  CapturedExchange? get selectedExchange =>
+      selected >= 0 && selected < _rows.length ? _rows[selected] : null;
+
+  _LiveExchange? get _selectedLive =>
+      selected >= 0 && selected < _order.length
+          ? _exchanges[_order[selected]]
+          : null;
+
+  bool get selectedHasBlob => _selectedLive?.responseBlobId != null;
+  String? get selectedBody => _selectedLive?.body;
+  bool get selectedBodyLoading => _selectedLive?.bodyLoading ?? false;
+  String? get selectedBodyError => _selectedLive?.bodyError;
+
+  Future<void> select(int index) async {
+    selected = index;
+    notifyListeners();
+    if (index < 0 || index >= _order.length) return;
+    final exchange = _exchanges[_order[index]]!;
+    if (exchange.responseBlobId == null || exchange.body != null) return;
+
+    exchange.bodyLoading = true;
+    notifyListeners();
+    try {
+      final bytes = await client.blob(exchange.responseBlobId!);
+      exchange.body = _renderBody(bytes);
+    } catch (exception) {
+      exchange.bodyError = '$exception';
+    } finally {
+      exchange.bodyLoading = false;
+      _refreshRow(exchange);
+      notifyListeners();
+    }
+  }
+
+  void _onEvent(CaptureEvent event) {
+    switch (event.whichEvent()) {
+      case CaptureEvent_Event.started:
+        final started = event.started;
+        final exchange = _LiveExchange(
+          id: started.exchangeId,
+          method: started.method,
+          url: started.url,
+          time: _formatTime(started.startedAtUnixMs.toInt()),
+          tls: started.tls,
+        );
+        _index[exchange.id] = _rows.length;
+        _exchanges[exchange.id] = exchange;
+        _order.add(exchange.id);
+        _rows.add(_rowFor(exchange));
+        notifyListeners();
+      case CaptureEvent_Event.headers:
+        final headers = event.headers;
+        final exchange = _exchanges[headers.exchangeId];
+        if (exchange == null) return;
+        exchange.requestHeaders = _toMap(headers.requestHeaders);
+        exchange.responseHeaders = _toMap(headers.responseHeaders);
+        exchange.status = headers.statusCode;
+        _refreshRow(exchange);
+        notifyListeners();
+      case CaptureEvent_Event.completed:
+        final completed = event.completed;
+        final exchange = _exchanges[completed.exchangeId];
+        if (exchange == null) return;
+        exchange.status = completed.statusCode;
+        exchange.durationMs = completed.hasTiming()
+            ? completed.timing.ttfbMs
+            : exchange.durationMs;
+        exchange.responseBytes = completed.responseBodyBytes.toInt();
+        final blobId =
+            completed.hasResponseBody() ? completed.responseBody.blobId : null;
+        exchange.responseBlobId =
+            (blobId == null || blobId.isEmpty) ? null : blobId;
+        _refreshRow(exchange);
+        if (selected >= 0 &&
+            selected < _order.length &&
+            _order[selected] == exchange.id) {
+          unawaited(select(selected));
+        }
+        notifyListeners();
+      case CaptureEvent_Event.stats:
+        droppedEvents += event.stats.droppedEvents;
+        notifyListeners();
+      default:
+        break;
+    }
+  }
+
+  void _refreshRow(_LiveExchange exchange) {
+    final index = _index[exchange.id];
+    if (index == null) return;
+    _rows[index] = _rowFor(exchange);
+  }
+
+  CapturedExchange _rowFor(_LiveExchange exchange) {
+    final uri = Uri.tryParse(exchange.url);
+    final path = uri == null
+        ? exchange.url
+        : (uri.hasQuery ? '${uri.path}?${uri.query}' : uri.path);
+    return CapturedExchange(
+      time: exchange.time,
+      method: exchange.method,
+      status: exchange.status,
+      host: uri?.host ?? '',
+      path: path,
+      size: exchange.responseBytes > 0 ? _bytes(exchange.responseBytes) : '—',
+      durationMs: exchange.durationMs,
+      requestHeaders: exchange.requestHeaders,
+      responseHeaders: exchange.responseHeaders,
+      responseBody: exchange.body ?? '',
+    );
+  }
+
+  static Map<String, String> _toMap(List<Header> headers) {
+    final map = <String, String>{};
+    for (final header in headers) {
+      map[header.name] = header.value;
+    }
+    return map;
+  }
+
+  static String _formatTime(int unixMs) {
+    final date = DateTime.fromMillisecondsSinceEpoch(unixMs).toLocal();
+    String two(int value) => value.toString().padLeft(2, '0');
+    return '${two(date.hour)}:${two(date.minute)}:${two(date.second)}.'
+        '${date.millisecond.toString().padLeft(3, '0')}';
+  }
+
+  static String _bytes(int count) {
+    if (count < 1024) return '$count B';
+    if (count < 1024 * 1024) return '${(count / 1024).toStringAsFixed(1)} kB';
+    return '${(count / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  static String _renderBody(Uint8List bytes) {
+    final text = const Utf8Decoder(allowMalformed: true).convert(bytes);
+    if (text.contains('\uFFFD')) {
+      return '<binary ${bytes.length} bytes>';
+    }
+    try {
+      final decoded = jsonDecode(text);
+      return const JsonEncoder.withIndent('  ').convert(decoded);
+    } catch (_) {
+      return text;
+    }
+  }
+
+  bool _disposed = false;
+
+  @override
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _subscription?.cancel();
+    unawaited(client.close());
+    super.dispose();
+  }
+}

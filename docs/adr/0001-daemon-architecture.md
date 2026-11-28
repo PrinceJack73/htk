@@ -17,7 +17,8 @@ The reference product does neither cleanly: it is an Electron shell plus a *sepa
 
 - **desktop:** `htk-daemon` — headless, gRPC over UDS (TCP on Windows), bearer-token auth, CLI + MCP entrypoints.
   UDS is implemented at `~/.htk/htk.sock` (0600); replacing the bearer token with peer credentials on Unix is
-  tracked in `docs/phase-1`.
+  tracked in `docs/phase-1`. The Flutter desktop client currently connects over TCP loopback because
+  `grpc-dart` has no Unix-socket transport (`--grpc`), tracked in `docs/phase-2`.
 - **Android:** inside the `VpnService` foreground process, called over JNI.
 - **iOS:** inside the `NEPacketTunnelProvider` extension, called over a C ABI.
 

@@ -83,8 +83,21 @@ fetched by the id printed by `tail`:
 cargo run -p htk-cli -- get-blob --id <sha256> --out /tmp/body.bin
 ```
 
-Session control, replay and HAR export are the next Phase 1 slices
-([`docs/phase-1`](docs/phase-1/README.md)).
+Session control, replay and HAR export are implemented ([`docs/phase-1`](docs/phase-1/README.md)).
+
+## Live desktop UI (Phase 2 spike)
+
+The Flutter app can read live traffic from the daemon:
+
+```sh
+# terminal 1 — grpc-dart has no Unix-socket transport, so expose TCP
+cd core && cargo run -p htk-cli -- daemon --grpc 127.0.0.1:8090
+
+# terminal 2
+cd apps/desktop && flutter run -d macos -t lib/live_main.dart
+```
+
+`lib/main.dart` remains the static design spike. See [`docs/phase-2`](docs/phase-2/README.md).
 
 ## Documents
 

@@ -61,6 +61,8 @@ message ExchangeHeaders {
   repeated Header request_headers = 1;
   repeated Header response_headers = 2;
   uint32 status_code = 3;
+  // Correlates the headers with their ExchangeStarted. Additive.
+  string exchange_id = 4;
 }
 
 message Header {

@@ -232,6 +232,7 @@ fn headers_event(exchange: &Exchange, session: &str, sequence: &AtomicU64) -> Ca
             request_headers: convert(&exchange.request_headers),
             response_headers: convert(&exchange.response_headers),
             status_code: exchange.status as u32,
+            exchange_id: exchange.id.clone(),
         })),
     }
 }
