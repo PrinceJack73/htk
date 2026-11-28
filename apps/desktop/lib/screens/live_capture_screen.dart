@@ -15,6 +15,7 @@ import '../design/icons.dart';
 import '../design/primitives.dart';
 import '../design/tokens.dart';
 import '../src/daemon/live_capture.dart';
+import '../src/editor/monaco_pane.dart';
 import '../src/platform/macos_system.dart';
 import '../src/proto/htk.pb.dart';
 import 'capture_row.dart';
@@ -562,13 +563,34 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       );
     }
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(HtkSpace.x3),
-      child: Text(
-        body,
-        style: HtkType.dataStyle.copyWith(color: c.textPrimary, height: 1.45),
-      ),
+    if (body.startsWith('<binary')) {
+      return SingleChildScrollView(
+        padding: const EdgeInsets.all(HtkSpace.x3),
+        child: Text(
+          body,
+          style: HtkType.dataStyle.copyWith(color: c.textPrimary, height: 1.45),
+        ),
+      );
+    }
+
+    final language = _languageFor(exchange, body);
+    return MonacoPane(
+      key: ValueKey('monaco-$language'),
+      text: body,
+      language: language,
     );
+  }
+
+  static String _languageFor(CapturedExchange exchange, String body) {
+    final type = (exchange.responseHeaders['content-type'] ?? '').toLowerCase();
+    if (type.contains('json')) return 'json';
+    if (type.contains('html')) return 'html';
+    if (type.contains('xml')) return 'xml';
+    if (type.contains('javascript')) return 'javascript';
+    if (type.contains('css')) return 'css';
+    final trimmed = body.trimLeft();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) return 'json';
+    return 'plaintext';
   }
 }
 

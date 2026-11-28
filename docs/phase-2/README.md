@@ -11,6 +11,7 @@ the capture UI still needs to be built out.
 | Live model (`lib/src/daemon/live_capture.dart`) | maps events onto rows, lazy body fetch, dropped-event counter |
 | Live screen (`lib/screens/live_capture_screen.dart`) | virtualised list, header/body/overview inspector, connection states |
 | Entry point (`lib/main.dart`) | plain `flutter run -d macos` starts the live UI; `-t lib/live_main.dart` is an alias |
+| Body editor | Monaco in a WKWebView pane, product theme, language detection; binary bodies stay text |
 | Session picker | command-bar session chip opens a list with state and counts; selecting loads the stored exchanges and follows live updates only for the active session |
 | Pause/resume + auto-follow | toolbar toggle; pause keeps the session and subscription, resume continues it; follow scrolls to new rows |
 | System integration panel | **System** button: enable/disable the macOS system proxy for the primary service and trust/remove the CA, with status detection |

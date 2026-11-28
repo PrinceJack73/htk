@@ -89,6 +89,16 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S5 — Monaco editor seam: **PASS**
+
+- Monaco 0.52 runs in a macOS WKWebView (`webview_flutter` 4.14.1, official plugin) with the product theme.
+- Probe (`flutter run -d macos -t lib/monaco_probe.dart`) loads a **2 MB JSON** document: ready in **407 ms**,
+  `getValue()` round-trip in **12 ms** over the JS bridge.
+- The live inspector's Body tab uses Monaco with language detection (json/html/xml/js/css/plaintext); binary
+  bodies fall back to a plain read-only view.
+- Caveats: Monaco is loaded from a CDN for the spike (production must bundle it for offline use); edits are not
+  yet wired to replay; WebView panes cannot be exercised in `flutter test` (verified by the probe app).
+
 ## S1q — Keep-alive + upstream pool: **PASS**
 
 - Responses are framed explicitly (Content-Length, chunked, close-delimited) instead of relayed to EOF, so both
