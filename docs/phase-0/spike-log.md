@@ -312,6 +312,24 @@ Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are
   **Frames** tab (refresh).
 - Verified end to end: tunnel test captured a client `ping` and a server `hello`, both directions, in the store.
 
+## S1t — WebSocket frame payloads: **PASS**
+
+- Frame payloads are now captured for inspection: each frame retains up to **1 MiB** and the exchange has one
+  **32 MiB** payload budget shared by both directions (`MAX_FRAME_PAYLOAD`, `MAX_EXCHANGE_PAYLOAD` in
+  `ws.rs`). The relay path is untouched: bytes still reach the peer immediately and only an observer copy is
+  buffered.
+- Frames over the per-frame cap keep the first 1 MiB; once the exchange budget is spent later frames keep
+  metadata and the 256 B preview but store no payload. Both cases set `payload_truncated` and the full frame
+  `length` remains recorded. Zero-length and control frames have no payload blob and are not flagged.
+- Payloads go through the existing content-addressed blob store (`put_blob`, zstd + SHA-256 dedupe). New
+  `ws_frames` columns `payload_blob`, `payload_truncated` and `payload_size` are migrated in place; `ws_frames()`
+  still returns metadata only and callers fetch bytes via `GetBlobRange`.
+- Blob GC (both `prune` and `DeleteSession`) now counts `ws_frames.payload_blob` references, so frame payloads are
+  removed with their frames or session while shared blobs referenced elsewhere survive.
+- `GetWebSocketFrames` populates `payload_blob_id`, `payload_truncated` and `payload_size`. Verified end to end:
+  the h1 tunnel test reads back the exact `ping`/`hello` payloads in both directions and the RFC 8441 test reads
+  back the greeting and echoed frame; parser and store unit tests cover truncation, budget, migration and GC.
+
 ## S1r — Replay from the UI: **PASS**
 
 - `ReplayExchange` remains the engine; the daemon now records each replay as a fresh exchange (`rp_…`) into

@@ -8,7 +8,7 @@
 
 use std::{
     net::SocketAddr,
-    sync::{atomic::AtomicU64, Arc as StdArc},
+    sync::Arc as StdArc,
     time::{Duration, Instant},
 };
 
@@ -24,7 +24,11 @@ use tokio::{
 use tracing::{debug, warn};
 
 use super::*;
-use crate::{h2_upstream, upstream::UpstreamKey, ws::FrameParser};
+use crate::{
+    h2_upstream,
+    upstream::UpstreamKey,
+    ws::{CapturedFrame, FrameObserver},
+};
 
 /// Hop-by-hop headers that cannot appear in an HTTP/2 response.
 const RESPONSE_SKIP: &[&str] = &[
@@ -771,21 +775,23 @@ async fn tunnel_websocket(
     initial_server_bytes: Vec<u8>,
 ) -> Result<()> {
     let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
-    let sequence = StdArc::new(AtomicU64::new(0));
+    // One sequence and one payload allowance per exchange, shared by both
+    // directions.
+    let observer = FrameObserver::new();
 
     let to_upstream = client_to_upstream(
         &mut client_body,
         &mut upstream_write,
         exchange_id,
         config,
-        StdArc::clone(&sequence),
+        &observer,
     );
     let to_client = upstream_to_client(
         &mut upstream_read,
         send,
         exchange_id,
         config,
-        sequence,
+        &observer,
         initial_server_bytes,
     );
 
@@ -802,13 +808,13 @@ async fn client_to_upstream<W>(
     upstream: &mut W,
     exchange_id: &str,
     config: &ProxyConfig,
-    sequence: StdArc<AtomicU64>,
+    observer: &FrameObserver,
 ) -> Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    let mut parser = FrameParser::new(true, sequence);
-    let mut pending: Vec<WsFrameRow> = Vec::new();
+    let mut parser = observer.parser(true);
+    let mut pending: Vec<CapturedFrame> = Vec::new();
     loop {
         match timeout(Duration::from_millis(500), body.data()).await {
             Err(_) => flush_frames(config, exchange_id, &mut pending),
@@ -836,14 +842,14 @@ async fn upstream_to_client<R>(
     send: &mut SendStream<Bytes>,
     exchange_id: &str,
     config: &ProxyConfig,
-    sequence: StdArc<AtomicU64>,
+    observer: &FrameObserver,
     initial: Vec<u8>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
 {
-    let mut parser = FrameParser::new(false, sequence);
-    let mut pending: Vec<WsFrameRow> = Vec::new();
+    let mut parser = observer.parser(false);
+    let mut pending: Vec<CapturedFrame> = Vec::new();
     let mut buffer = vec![0u8; 16 * 1024];
     if !initial.is_empty() {
         send_chunk(send, Bytes::from(initial.clone())).await?;
@@ -866,7 +872,7 @@ where
     Ok(())
 }
 
-fn flush_frames(config: &ProxyConfig, exchange_id: &str, frames: &mut Vec<WsFrameRow>) {
+fn flush_frames(config: &ProxyConfig, exchange_id: &str, frames: &mut Vec<CapturedFrame>) {
     if !frames.is_empty() {
         config.capture.record_frames(exchange_id, frames);
         frames.clear();

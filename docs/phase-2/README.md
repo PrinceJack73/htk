@@ -123,7 +123,8 @@ always re-check inside the built `.app`.
 - Breakpoints pause requests only (no response breakpoints); a paused request waits 120 s, then continues
   unchanged. Response body overrides are UTF-8 text and skip bodies larger than 10 MiB.
 - WebSocket rules apply delay/header/redirect actions to the h1 handshake; mocks are ignored for WebSockets.
-- WebSocket frames are metadata + a 256 B preview, not full payloads; the Frames tab shows what has been
+- WebSocket frames are captured with bounded payload blobs (1 MiB/frame, 32 MiB/exchange), but the Frames tab
+  still shows metadata + a 256 B preview; there is no frame payload viewer yet. The list shows what has been
   flushed (~2/s) and is manually refreshed.
 - Captured duplicate header names are already collapsed by the model (last wins); added names are matched
   case-insensitively by the daemon.

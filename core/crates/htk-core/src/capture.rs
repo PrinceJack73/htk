@@ -27,6 +27,7 @@ use serde::Serialize;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::store::{BlobRef, SessionRow, Store, WsFrameRow};
+use crate::ws::CapturedFrame;
 
 /// Events buffered between the request path and the writer task.
 const QUEUE_CAPACITY: usize = 8192;
@@ -382,13 +383,36 @@ impl CaptureBus {
         Ok(renamed)
     }
 
-    /// Exchanges recorded in a session, oldest first (store order).
-    /// Persist WebSocket frame metadata for a captured upgrade.
-    pub fn record_frames(&self, exchange_id: &str, frames: &[WsFrameRow]) {
+    /// Persist WebSocket frames for a captured upgrade. Payloads go through
+    /// the content-addressed blob store first (deduplicated and compressed
+    /// there); rows carry only the blob id, stored size and truncation flag.
+    pub fn record_frames(&self, exchange_id: &str, frames: &[CapturedFrame]) {
         let Some(store) = &self.store else {
             return;
         };
-        if let Err(error) = store.insert_ws_frames(exchange_id, frames) {
+        let rows: Vec<WsFrameRow> = frames
+            .iter()
+            .map(|frame| {
+                let mut row = frame.row.clone();
+                if frame.payload.is_empty() {
+                    return row;
+                }
+                match store.put_blob(&frame.payload) {
+                    Ok(blob) => {
+                        row.payload_blob = Some(blob.id);
+                        row.payload_size = blob.size;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "store websocket frame payload failed");
+                        // Keep metadata and preview; the payload is unavailable.
+                        row.payload_truncated = true;
+                        row.payload_size = 0;
+                    }
+                }
+                row
+            })
+            .collect();
+        if let Err(error) = store.insert_ws_frames(exchange_id, &rows) {
             tracing::warn!(%error, "store websocket frames failed");
         }
     }

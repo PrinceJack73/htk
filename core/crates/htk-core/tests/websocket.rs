@@ -83,6 +83,27 @@ async fn websocket_upgrade_tunnels_frames_and_captures_them() {
             assert_eq!(client_frame.opcode, 1);
             assert_eq!(client_frame.preview, b"ping");
             assert_eq!(server_frame.preview, b"hello");
+            assert_eq!(client_frame.payload_size, 4);
+            assert!(!client_frame.payload_truncated);
+            assert_eq!(server_frame.payload_size, 5);
+            assert!(!server_frame.payload_truncated);
+
+            let client_blob = client_frame
+                .payload_blob
+                .as_deref()
+                .expect("client payload blob");
+            let server_blob = server_frame
+                .payload_blob
+                .as_deref()
+                .expect("server payload blob");
+            assert_eq!(
+                store.get_blob(client_blob).expect("client blob"),
+                Some(b"ping".to_vec())
+            );
+            assert_eq!(
+                store.get_blob(server_blob).expect("server blob"),
+                Some(b"hello".to_vec())
+            );
             return;
         }
         if Instant::now() >= deadline {

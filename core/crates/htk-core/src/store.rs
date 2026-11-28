@@ -40,6 +40,15 @@ pub struct WsFrameRow {
     pub timestamp_ms: i64,
     pub preview: Vec<u8>,
     pub truncated: bool,
+    /// Content-addressed blob holding the frame payload, when one was stored.
+    #[serde(default)]
+    pub payload_blob: Option<String>,
+    /// The payload blob is a prefix of the frame, or was skipped by the budget.
+    #[serde(default)]
+    pub payload_truncated: bool,
+    /// Uncompressed payload bytes actually stored (0 when there is no blob).
+    #[serde(default)]
+    pub payload_size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +140,9 @@ impl Store {
                 timestamp_ms INTEGER NOT NULL,
                 preview BLOB NOT NULL,
                 truncated INTEGER NOT NULL,
+                payload_blob TEXT,
+                payload_truncated INTEGER NOT NULL DEFAULT 0,
+                payload_size INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (exchange_id, sequence)
             );
 
@@ -199,6 +211,30 @@ impl Store {
         if !has_request_trailers {
             db.execute_batch(
                 "ALTER TABLE exchanges ADD COLUMN request_trailers TEXT NOT NULL DEFAULT '[]'",
+            )?;
+        }
+
+        // WebSocket frame payloads: stores capture full payload blobs. Older
+        // stores keep their metadata rows and gain empty payload columns.
+        let ws_columns: Vec<String> = {
+            let mut statement = db.prepare("PRAGMA table_info(ws_frames)")?;
+            let names: Vec<String> = statement
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            names
+        };
+        if !ws_columns.iter().any(|name| name == "payload_blob") {
+            db.execute_batch("ALTER TABLE ws_frames ADD COLUMN payload_blob TEXT")?;
+        }
+        if !ws_columns.iter().any(|name| name == "payload_truncated") {
+            db.execute_batch(
+                "ALTER TABLE ws_frames ADD COLUMN payload_truncated INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        if !ws_columns.iter().any(|name| name == "payload_size") {
+            db.execute_batch(
+                "ALTER TABLE ws_frames ADD COLUMN payload_size INTEGER NOT NULL DEFAULT 0",
             )?;
         }
 
@@ -301,9 +337,9 @@ impl Store {
     }
 
     /// Delete a session and everything it owns: exchanges, WebSocket frames,
-    /// and every blob no remaining exchange references. Content-addressed
-    /// bodies shared with other sessions survive. Returns `None` for an unknown
-    /// id.
+    /// and every blob no remaining exchange or frame references.
+    /// Content-addressed bodies shared with other sessions survive. Returns
+    /// `None` for an unknown id.
     ///
     /// Unlike [`Store::prune`], this has no grace period: the caller asked for
     /// the data to go away now, and bodies orphaned by the delete are exactly
@@ -352,7 +388,9 @@ impl Store {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
-    /// Append WebSocket frame metadata for an exchange (previews only).
+    /// Append WebSocket frame metadata and payload blob references for an
+    /// exchange. Payload bytes are written through [`Store::put_blob`] before
+    /// this call; rows only carry the blob id and size.
     pub fn insert_ws_frames(&self, exchange_id: &str, frames: &[WsFrameRow]) -> Result<()> {
         if frames.is_empty() {
             return Ok(());
@@ -362,8 +400,9 @@ impl Store {
         {
             let mut statement = transaction.prepare(
                 "INSERT OR REPLACE INTO ws_frames
-                 (exchange_id, sequence, client_to_server, opcode, length, timestamp_ms, preview, truncated)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                 (exchange_id, sequence, client_to_server, opcode, length, timestamp_ms,
+                  preview, truncated, payload_blob, payload_truncated, payload_size)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             )?;
             for frame in frames {
                 statement.execute(params![
@@ -375,6 +414,9 @@ impl Store {
                     frame.timestamp_ms,
                     frame.preview,
                     frame.truncated as i64,
+                    frame.payload_blob,
+                    frame.payload_truncated as i64,
+                    frame.payload_size as i64,
                 ])?;
             }
         }
@@ -382,10 +424,13 @@ impl Store {
         Ok(())
     }
 
+    /// Frame metadata for an exchange, oldest sequence first. Never reads the
+    /// payload blobs: callers fetch those with [`Store::get_blob`].
     pub fn ws_frames(&self, exchange_id: &str, limit: usize) -> Result<Vec<WsFrameRow>> {
         let connection = self.db.lock().expect("store mutex");
         let mut statement = connection.prepare(
-            "SELECT sequence, client_to_server, opcode, length, timestamp_ms, preview, truncated
+            "SELECT sequence, client_to_server, opcode, length, timestamp_ms, preview,
+                    truncated, payload_blob, payload_truncated, payload_size
              FROM ws_frames WHERE exchange_id = ?1 ORDER BY sequence ASC LIMIT ?2",
         )?;
         let rows = statement.query_map(params![exchange_id, limit as i64], |row| {
@@ -397,6 +442,9 @@ impl Store {
                 timestamp_ms: row.get(4)?,
                 preview: row.get(5)?,
                 truncated: row.get::<_, i64>(6)? != 0,
+                payload_blob: row.get(7)?,
+                payload_truncated: row.get::<_, i64>(8)? != 0,
+                payload_size: row.get::<_, i64>(9)? as u64,
             })
         })?;
         Ok(rows.filter_map(Result::ok).collect())
@@ -730,10 +778,11 @@ impl Store {
     }
 }
 
-/// Delete blob metadata rows no exchange references any more. `cutoff`
-/// restricts the pass to blobs created before that RFC 3339 timestamp (the
-/// prune grace period); `None` collects every orphan. Returns the ids removed
-/// from the database so the caller can unlink their files after commit.
+/// Delete blob metadata rows no exchange or WebSocket frame references any
+/// more. `cutoff` restricts the pass to blobs created before that RFC 3339
+/// timestamp (the prune grace period); `None` collects every orphan. Returns
+/// the ids removed from the database so the caller can unlink their files after
+/// commit.
 fn gc_blobs(connection: &Connection, cutoff: Option<&str>) -> Result<Vec<String>> {
     let mut statement = connection.prepare(
         "SELECT id FROM blobs
@@ -741,7 +790,9 @@ fn gc_blobs(connection: &Connection, cutoff: Option<&str>) -> Result<Vec<String>
            AND id NOT IN (
              SELECT request_blob FROM exchanges WHERE request_blob IS NOT NULL
              UNION
-             SELECT response_blob FROM exchanges WHERE response_blob IS NOT NULL)",
+             SELECT response_blob FROM exchanges WHERE response_blob IS NOT NULL
+             UNION
+             SELECT payload_blob FROM ws_frames WHERE payload_blob IS NOT NULL)",
     )?;
     let rows = statement.query_map(params![cutoff], |row| row.get::<_, String>(0))?;
     let orphans: Vec<String> = rows.filter_map(Result::ok).collect();
@@ -928,13 +979,31 @@ mod tests {
     use super::*;
     use crate::capture::Exchange;
 
-    fn temp_store(name: &str) -> Store {
-        let dir = std::env::temp_dir().join(format!(
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
             "htk-store-{}-{name}-{}",
             std::process::id(),
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        ));
-        Store::open(&dir).expect("store")
+        ))
+    }
+
+    fn temp_store(name: &str) -> Store {
+        Store::open(&temp_dir(name)).expect("store")
+    }
+
+    fn frame_row(sequence: u64, payload: Option<&BlobRef>, payload_truncated: bool) -> WsFrameRow {
+        WsFrameRow {
+            sequence,
+            client_to_server: sequence.is_multiple_of(2),
+            opcode: 1,
+            length: payload.map_or(4, |blob| blob.size),
+            timestamp_ms: sequence as i64,
+            preview: b"ping".to_vec(),
+            truncated: false,
+            payload_blob: payload.map(|blob| blob.id.clone()),
+            payload_truncated,
+            payload_size: payload.map_or(0, |blob| blob.size),
+        }
     }
 
     fn exchange(id: &str) -> Exchange {
@@ -1288,6 +1357,9 @@ mod tests {
             timestamp_ms: 1,
             preview: b"ping".to_vec(),
             truncated: false,
+            payload_blob: None,
+            payload_truncated: false,
+            payload_size: 0,
         }];
         store
             .insert_ws_frames("ex_gone_a", &frames)
@@ -1338,6 +1410,9 @@ mod tests {
                 timestamp_ms: 1,
                 preview: b"ping".to_vec(),
                 truncated: false,
+                payload_blob: None,
+                payload_truncated: false,
+                payload_size: 0,
             },
             WsFrameRow {
                 sequence: 1,
@@ -1347,6 +1422,9 @@ mod tests {
                 timestamp_ms: 2,
                 preview: b"hello".to_vec(),
                 truncated: false,
+                payload_blob: None,
+                payload_truncated: false,
+                payload_size: 0,
             },
         ];
         store
@@ -1357,6 +1435,173 @@ mod tests {
         assert_eq!(loaded[0].preview, b"ping");
         assert!(loaded[0].client_to_server);
         assert!(!loaded[1].client_to_server);
+        assert!(loaded[0].payload_blob.is_none());
+        assert_eq!(loaded[0].payload_size, 0);
+        assert!(!loaded[0].payload_truncated);
+    }
+
+    #[test]
+    fn stores_websocket_frame_payload_blobs() {
+        let store = temp_store("ws-frame-payloads");
+        let payload = b"hello frame payload".to_vec();
+        let blob = store.put_blob(&payload).expect("payload blob");
+        let frames = [frame_row(0, Some(&blob), false)];
+        store
+            .insert_ws_frames("ex_ws_payload", &frames)
+            .expect("insert frames");
+
+        let loaded = store.ws_frames("ex_ws_payload", 10).expect("read frames");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].payload_blob.as_deref(), Some(blob.id.as_str()));
+        assert_eq!(loaded[0].payload_size, payload.len() as u64);
+        assert!(!loaded[0].payload_truncated);
+        assert_eq!(
+            store.get_blob(&blob.id).expect("get blob"),
+            Some(payload.clone())
+        );
+        assert_eq!(
+            store.get_blob_range(&blob.id, 6, 5).expect("blob range"),
+            Some(b"frame".to_vec())
+        );
+
+        // A truncated payload stores the retained prefix only.
+        let prefix = store.put_blob(b"partial").expect("prefix blob");
+        let truncated = frame_row(1, Some(&prefix), true);
+        store
+            .insert_ws_frames("ex_ws_truncated", &[truncated])
+            .expect("insert truncated");
+        let loaded = store.ws_frames("ex_ws_truncated", 10).expect("frames");
+        assert!(loaded[0].payload_truncated);
+        assert_eq!(loaded[0].payload_size, 7);
+    }
+
+    #[test]
+    fn migrates_ws_frame_payload_columns() {
+        let dir = temp_dir("ws-frame-migration");
+        std::fs::create_dir_all(&dir).expect("store dir");
+        {
+            let connection = rusqlite::Connection::open(dir.join("htk.db")).expect("legacy db");
+            connection
+                .execute_batch(
+                    "CREATE TABLE ws_frames (
+                        exchange_id TEXT NOT NULL,
+                        sequence INTEGER NOT NULL,
+                        client_to_server INTEGER NOT NULL,
+                        opcode INTEGER NOT NULL,
+                        length INTEGER NOT NULL,
+                        timestamp_ms INTEGER NOT NULL,
+                        preview BLOB NOT NULL,
+                        truncated INTEGER NOT NULL,
+                        PRIMARY KEY (exchange_id, sequence)
+                    );
+                    INSERT INTO ws_frames VALUES ('ex_legacy', 0, 1, 1, 4, 1, X'70696e67', 0);",
+                )
+                .expect("legacy schema");
+        }
+
+        let store = Store::open(&dir).expect("migrated store");
+        let frames = store.ws_frames("ex_legacy", 10).expect("legacy frames");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].preview, b"ping");
+        assert!(frames[0].payload_blob.is_none());
+        assert!(!frames[0].payload_truncated);
+        assert_eq!(frames[0].payload_size, 0);
+
+        // New payload rows work after the in-place migration.
+        let blob = store.put_blob(b"pong").expect("blob");
+        store
+            .insert_ws_frames("ex_legacy", &[frame_row(1, Some(&blob), false)])
+            .expect("insert after migration");
+        let frames = store.ws_frames("ex_legacy", 10).expect("frames");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1].payload_blob.as_deref(), Some(blob.id.as_str()));
+    }
+
+    #[test]
+    fn prune_keeps_referenced_frame_payloads_and_drops_orphans() {
+        let store = temp_store("prune-frame-payloads");
+        let referenced = store.put_blob(b"frame payload").expect("referenced");
+        let orphan = store.put_blob(b"orphan frame").expect("orphan");
+        store.insert(&exchange("ex_ws_prune")).expect("exchange");
+        store
+            .insert_ws_frames("ex_ws_prune", &[frame_row(0, Some(&referenced), false)])
+            .expect("frames");
+
+        {
+            let connection = store.db.lock().expect("store mutex");
+            connection
+                .execute(
+                    "UPDATE blobs SET created_at = '2000-01-01T00:00:00+00:00'",
+                    [],
+                )
+                .expect("age blobs");
+        }
+
+        let report = store.prune(0, 0).expect("prune");
+        assert_eq!(report.blobs_removed, 1);
+        assert!(store.get_blob(&orphan.id).expect("orphan").is_none());
+        assert_eq!(
+            store
+                .get_blob(&referenced.id)
+                .expect("referenced")
+                .expect("present"),
+            b"frame payload"
+        );
+        assert_eq!(
+            store.ws_frames("ex_ws_prune", 10).expect("frames")[0]
+                .payload_blob
+                .as_deref(),
+            Some(referenced.id.as_str())
+        );
+    }
+
+    #[test]
+    fn deleting_a_session_removes_frame_payloads_and_keeps_shared_ones() {
+        let store = temp_store("delete-frame-payloads");
+        let doomed = store.create_session("doomed-ws").expect("doomed");
+        let kept = store.create_session("kept-ws").expect("kept");
+        let shared = store.put_blob(b"shared frame payload").expect("shared");
+        let orphan = store.put_blob(b"doomed frame payload").expect("orphan");
+
+        let mut gone = exchange("ex_gone_ws");
+        gone.session_id = Some(doomed.id.clone());
+        let mut survivor = exchange("ex_kept_ws");
+        survivor.session_id = Some(kept.id.clone());
+        store.insert_batch(&[gone, survivor]).expect("insert batch");
+        store
+            .insert_ws_frames(
+                "ex_gone_ws",
+                &[
+                    frame_row(0, Some(&shared), false),
+                    frame_row(1, Some(&orphan), false),
+                ],
+            )
+            .expect("doomed frames");
+        store
+            .insert_ws_frames("ex_kept_ws", &[frame_row(2, Some(&shared), false)])
+            .expect("kept frames");
+
+        let report = store
+            .delete_session(&doomed.id)
+            .expect("delete")
+            .expect("existed");
+        assert_eq!(report.frames_removed, 2);
+        assert_eq!(report.blobs_removed, 1);
+        assert!(store.get_blob(&orphan.id).expect("orphan").is_none());
+        assert_eq!(
+            store
+                .get_blob(&shared.id)
+                .expect("shared")
+                .expect("present"),
+            b"shared frame payload"
+        );
+        assert!(store.ws_frames("ex_gone_ws", 10).expect("gone").is_empty());
+        assert_eq!(
+            store.ws_frames("ex_kept_ws", 10).expect("kept")[0]
+                .payload_blob
+                .as_deref(),
+            Some(shared.id.as_str())
+        );
     }
 
     #[test]

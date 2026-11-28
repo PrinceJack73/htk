@@ -385,6 +385,24 @@ async fn h2_client_extended_connect_carries_websocket_frames() {
             if frames.len() >= 2 {
                 assert_eq!(frames[0].preview, b"hello ws");
                 assert_eq!(frames[1].preview, b"ping");
+                let greeting_blob = frames[0]
+                    .payload_blob
+                    .as_deref()
+                    .expect("greeting payload blob");
+                let ping_blob = frames[1]
+                    .payload_blob
+                    .as_deref()
+                    .expect("ping payload blob");
+                assert!(!greeting_blob.is_empty());
+                assert!(!ping_blob.is_empty());
+                assert_eq!(
+                    store.get_blob(greeting_blob).expect("greeting blob"),
+                    Some(b"hello ws".to_vec())
+                );
+                assert_eq!(
+                    store.get_blob(ping_blob).expect("ping blob"),
+                    Some(b"ping".to_vec())
+                );
                 return;
             }
         }

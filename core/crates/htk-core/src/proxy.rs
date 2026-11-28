@@ -7,7 +7,6 @@ use std::{
     collections::VecDeque,
     io::Read,
     net::SocketAddr,
-    sync::atomic::AtomicU64,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -28,9 +27,8 @@ use crate::{
     capture::{CaptureBus, Exchange},
     h2_upstream,
     store::BlobRef,
-    store::WsFrameRow,
     upstream::{FramedReader, Upstream, UpstreamKey, UpstreamPool},
-    ws::FrameParser,
+    ws::{CapturedFrame, FrameObserver},
 };
 
 pub struct ProxyConfig {
@@ -1664,7 +1662,9 @@ where
 {
     let (client_read, client_write) = tokio::io::split(client);
     let (upstream_read, upstream_write) = tokio::io::split(upstream);
-    let sequence = Arc::new(AtomicU64::new(0));
+    // One sequence and one payload allowance per exchange, shared by both
+    // directions.
+    let observer = FrameObserver::new();
 
     let to_upstream = pump_websocket(
         client_read,
@@ -1673,7 +1673,7 @@ where
         exchange_id,
         config,
         Vec::new(),
-        Arc::clone(&sequence),
+        &observer,
     );
     let to_client = pump_websocket(
         upstream_read,
@@ -1682,7 +1682,7 @@ where
         exchange_id,
         config,
         initial_server_bytes,
-        Arc::clone(&sequence),
+        &observer,
     );
 
     let (sent, received) = tokio::join!(to_upstream, to_client);
@@ -1696,14 +1696,14 @@ async fn pump_websocket<R, W>(
     exchange_id: &str,
     config: &ProxyConfig,
     initial: Vec<u8>,
-    sequence: Arc<AtomicU64>,
+    observer: &FrameObserver,
 ) -> Result<u64>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut parser = FrameParser::new(client_to_server, sequence);
-    let mut pending: Vec<WsFrameRow> = Vec::new();
+    let mut parser = observer.parser(client_to_server);
+    let mut pending: Vec<CapturedFrame> = Vec::new();
     let mut buffer = vec![0u8; 16 * 1024];
     let mut total = 0u64;
 
@@ -1713,7 +1713,7 @@ where
         parser.push(&initial, &mut pending);
     }
 
-    let flush = |frames: &mut Vec<WsFrameRow>| {
+    let flush = |frames: &mut Vec<CapturedFrame>| {
         if !frames.is_empty() {
             config.capture.record_frames(exchange_id, frames);
             frames.clear();
