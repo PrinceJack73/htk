@@ -82,6 +82,15 @@ class CaptureServiceClient extends $grpc.Client {
     return $createUnaryCall(_$getSessionExchanges, request, options: options);
   }
 
+  /// Full-text search over captured exchanges (method, URL, host, status and
+  /// headers), newest first.
+  $grpc.ResponseFuture<$0.SearchExchangesResponse> searchExchanges(
+    $0.SearchExchangesRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$searchExchanges, request, options: options);
+  }
+
   $grpc.ResponseFuture<$0.WebSocketFramesResponse> getWebSocketFrames(
     $0.WebSocketFramesRequest request, {
     $grpc.CallOptions? options,
@@ -162,6 +171,11 @@ class CaptureServiceClient extends $grpc.Client {
       '/htk.v1.CaptureService/GetSessionExchanges',
       ($0.SessionExchangesRequest value) => value.writeToBuffer(),
       $0.SessionExchangesResponse.fromBuffer);
+  static final _$searchExchanges =
+      $grpc.ClientMethod<$0.SearchExchangesRequest, $0.SearchExchangesResponse>(
+          '/htk.v1.CaptureService/SearchExchanges',
+          ($0.SearchExchangesRequest value) => value.writeToBuffer(),
+          $0.SearchExchangesResponse.fromBuffer);
   static final _$getWebSocketFrames =
       $grpc.ClientMethod<$0.WebSocketFramesRequest, $0.WebSocketFramesResponse>(
           '/htk.v1.CaptureService/GetWebSocketFrames',
@@ -256,6 +270,15 @@ abstract class CaptureServiceBase extends $grpc.Service {
         ($core.List<$core.int> value) =>
             $0.SessionExchangesRequest.fromBuffer(value),
         ($0.SessionExchangesResponse value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.SearchExchangesRequest,
+            $0.SearchExchangesResponse>(
+        'SearchExchanges',
+        searchExchanges_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.SearchExchangesRequest.fromBuffer(value),
+        ($0.SearchExchangesResponse value) => value.writeToBuffer()));
     $addMethod($grpc.ServiceMethod<$0.WebSocketFramesRequest,
             $0.WebSocketFramesResponse>(
         'GetWebSocketFrames',
@@ -365,6 +388,15 @@ abstract class CaptureServiceBase extends $grpc.Service {
 
   $async.Future<$0.SessionExchangesResponse> getSessionExchanges(
       $grpc.ServiceCall call, $0.SessionExchangesRequest request);
+
+  $async.Future<$0.SearchExchangesResponse> searchExchanges_Pre(
+      $grpc.ServiceCall $call,
+      $async.Future<$0.SearchExchangesRequest> $request) async {
+    return searchExchanges($call, await $request);
+  }
+
+  $async.Future<$0.SearchExchangesResponse> searchExchanges(
+      $grpc.ServiceCall call, $0.SearchExchangesRequest request);
 
   $async.Future<$0.WebSocketFramesResponse> getWebSocketFrames_Pre(
       $grpc.ServiceCall $call,

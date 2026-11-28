@@ -568,6 +568,43 @@ final $typed_data.Uint8List sessionExchangesResponseDescriptor =
         'ChhTZXNzaW9uRXhjaGFuZ2VzUmVzcG9uc2USNAoJZXhjaGFuZ2VzGAEgAygLMhYuaHRrLnYxLl'
         'N0b3JlZEV4Y2hhbmdlUglleGNoYW5nZXM=');
 
+@$core.Deprecated('Use searchExchangesRequestDescriptor instead')
+const SearchExchangesRequest$json = {
+  '1': 'SearchExchangesRequest',
+  '2': [
+    {'1': 'query', '3': 1, '4': 1, '5': 9, '10': 'query'},
+    {'1': 'session_id', '3': 2, '4': 1, '5': 9, '10': 'sessionId'},
+    {'1': 'limit', '3': 3, '4': 1, '5': 13, '10': 'limit'},
+  ],
+};
+
+/// Descriptor for `SearchExchangesRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List searchExchangesRequestDescriptor =
+    $convert.base64Decode(
+        'ChZTZWFyY2hFeGNoYW5nZXNSZXF1ZXN0EhQKBXF1ZXJ5GAEgASgJUgVxdWVyeRIdCgpzZXNzaW'
+        '9uX2lkGAIgASgJUglzZXNzaW9uSWQSFAoFbGltaXQYAyABKA1SBWxpbWl0');
+
+@$core.Deprecated('Use searchExchangesResponseDescriptor instead')
+const SearchExchangesResponse$json = {
+  '1': 'SearchExchangesResponse',
+  '2': [
+    {
+      '1': 'exchanges',
+      '3': 1,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.StoredExchange',
+      '10': 'exchanges'
+    },
+  ],
+};
+
+/// Descriptor for `SearchExchangesResponse`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List searchExchangesResponseDescriptor =
+    $convert.base64Decode(
+        'ChdTZWFyY2hFeGNoYW5nZXNSZXNwb25zZRI0CglleGNoYW5nZXMYASADKAsyFi5odGsudjEuU3'
+        'RvcmVkRXhjaGFuZ2VSCWV4Y2hhbmdlcw==');
+
 @$core.Deprecated('Use webSocketFramesRequestDescriptor instead')
 const WebSocketFramesRequest$json = {
   '1': 'WebSocketFramesRequest',

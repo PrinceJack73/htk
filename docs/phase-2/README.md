@@ -16,6 +16,8 @@ the capture UI still needs to be built out.
 | Editable request headers | the Headers tab edits values, adds/removes rows, resets one header or all; edits are per-row UI state and only travel with the next replay (removals are sent as `remove_headers`; response headers stay read-only) |
 | Body override | Monaco edits are sent with Replay; an unchanged editor sends no body override |
 | WebSocket Frames tab | direction/opcode/size/preview for a 101 exchange, with Refresh (frames flush ~2/s while open) |
+| Search | command-bar search over stored captures (method, URL, host, status, headers) backed by SQLite FTS5; results are a snapshot with a Clear bar that reloads the session |
+| Retention | newest 50 finished sessions and 20k exchanges per session by default (`--max-sessions`, `--max-session-exchanges`), applied at daemon startup and when a session stops; unreferenced bodies are removed after 24 h |
 | Session picker | command-bar session chip opens a list with state and counts; selecting loads the stored exchanges and follows live updates only for the active session |
 | Pause/resume + auto-follow | toolbar toggle; pause keeps the session and subscription, resume continues it; follow scrolls to new rows |
 | System integration panel | **System** button: enable/disable the macOS system proxy for the primary service and trust/remove the CA, with status detection |
@@ -117,6 +119,8 @@ always re-check inside the built `.app`.
   (no rename/delete, no live updates).
 - No connection retry: a daemon restart requires reopening the view.
 - The inspector's Overview is read-only; request-header edits are not persisted to the capture.
+- Search returns up to 500 matches and ignores live events until cleared; retention has no in-app controls
+  yet (daemon flags only) and never trims the active session while it records.
 
 ## Next
 

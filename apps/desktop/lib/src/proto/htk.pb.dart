@@ -1929,6 +1929,144 @@ class SessionExchangesResponse extends $pb.GeneratedMessage {
   $pb.PbList<StoredExchange> get exchanges => $_getList(0);
 }
 
+class SearchExchangesRequest extends $pb.GeneratedMessage {
+  factory SearchExchangesRequest({
+    $core.String? query,
+    $core.String? sessionId,
+    $core.int? limit,
+  }) {
+    final result = SearchExchangesRequest._();
+    if (query != null) result.query = query;
+    if (sessionId != null) result.sessionId = sessionId;
+    if (limit != null) result.limit = limit;
+    return result;
+  }
+
+  SearchExchangesRequest._();
+
+  factory SearchExchangesRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SearchExchangesRequest()..mergeFromBuffer(data, registry);
+  factory SearchExchangesRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SearchExchangesRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SearchExchangesRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: SearchExchangesRequest.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'query')
+    ..aOS(2, _omitFieldNames ? '' : 'sessionId')
+    ..aI(3, _omitFieldNames ? '' : 'limit', fieldType: $pb.PbFieldType.OU3)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SearchExchangesRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SearchExchangesRequest copyWith(
+          void Function(SearchExchangesRequest) updates) =>
+      super.copyWith((message) => updates(message as SearchExchangesRequest))
+          as SearchExchangesRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated(
+      'Use SearchExchangesRequest() / SearchExchangesRequest.new instead')
+  static SearchExchangesRequest create() => SearchExchangesRequest._();
+  static $pb.GeneratedMessage $_createMessage() => SearchExchangesRequest._();
+  @$core.override
+  SearchExchangesRequest createEmptyInstance() => SearchExchangesRequest._();
+  @$core.pragma('dart2js:noInline')
+  static SearchExchangesRequest getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<SearchExchangesRequest>(
+          SearchExchangesRequest.$_createMessage);
+  static SearchExchangesRequest? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get query => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set query($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasQuery() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearQuery() => $_clearField(1);
+
+  /// Restrict to one session; empty searches every stored session.
+  @$pb.TagNumber(2)
+  $core.String get sessionId => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set sessionId($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasSessionId() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearSessionId() => $_clearField(2);
+
+  @$pb.TagNumber(3)
+  $core.int get limit => $_getIZ(2);
+  @$pb.TagNumber(3)
+  set limit($core.int value) => $_setUnsignedInt32(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasLimit() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearLimit() => $_clearField(3);
+}
+
+class SearchExchangesResponse extends $pb.GeneratedMessage {
+  factory SearchExchangesResponse({
+    $core.Iterable<StoredExchange>? exchanges,
+  }) {
+    final result = SearchExchangesResponse._();
+    if (exchanges != null) result.exchanges.addAll(exchanges);
+    return result;
+  }
+
+  SearchExchangesResponse._();
+
+  factory SearchExchangesResponse.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SearchExchangesResponse()..mergeFromBuffer(data, registry);
+  factory SearchExchangesResponse.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SearchExchangesResponse()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SearchExchangesResponse',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: SearchExchangesResponse.$_createMessage)
+    ..pPM<StoredExchange>(1, _omitFieldNames ? '' : 'exchanges',
+        subBuilder: StoredExchange.$_createMessage)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SearchExchangesResponse clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SearchExchangesResponse copyWith(
+          void Function(SearchExchangesResponse) updates) =>
+      super.copyWith((message) => updates(message as SearchExchangesResponse))
+          as SearchExchangesResponse;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated(
+      'Use SearchExchangesResponse() / SearchExchangesResponse.new instead')
+  static SearchExchangesResponse create() => SearchExchangesResponse._();
+  static $pb.GeneratedMessage $_createMessage() => SearchExchangesResponse._();
+  @$core.override
+  SearchExchangesResponse createEmptyInstance() => SearchExchangesResponse._();
+  @$core.pragma('dart2js:noInline')
+  static SearchExchangesResponse getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<SearchExchangesResponse>(
+          SearchExchangesResponse.$_createMessage);
+  static SearchExchangesResponse? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $pb.PbList<StoredExchange> get exchanges => $_getList(0);
+}
+
 class WebSocketFramesRequest extends $pb.GeneratedMessage {
   factory WebSocketFramesRequest({
     $core.String? exchangeId,

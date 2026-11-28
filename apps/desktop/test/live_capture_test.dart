@@ -21,6 +21,8 @@ class _FakeClient implements CaptureClient {
   List<(String, String)> lastReplayHeaders = const [];
   List<String> lastReplayRemoveHeaders = const [];
   List<StoredExchange> storedExchanges = const [];
+  List<StoredExchange> searchResults = const [];
+  String? lastSearchQuery;
   List<WebSocketFrame> wsFramesResult = const [];
 
   @override
@@ -72,6 +74,16 @@ class _FakeClient implements CaptureClient {
     String sessionId, {
     int limit = 500,
   }) async => storedExchanges;
+
+  @override
+  Future<List<StoredExchange>> searchExchanges(
+    String query, {
+    String sessionId = '',
+    int limit = 200,
+  }) async {
+    lastSearchQuery = query;
+    return searchResults;
+  }
 
   @override
   Future<List<WebSocketFrame>> wsFrames(
@@ -376,6 +388,103 @@ void main() {
 
     expect(client.lastReplayId, 'ex_1');
     expect(find.textContaining('Replay → 200'), findsOneWidget);
+  });
+
+  test('clear search reloads stored rows', () async {
+    StoredExchange stored(String id, String url) => StoredExchange(
+      id: id,
+      startedAtUnixMs: Int64(1764342000000),
+      method: 'GET',
+      url: url,
+      status: 200,
+      durationMs: Int64(12),
+      responseBodyBytes: Int64(5),
+      requestHeaders: [Header(name: 'accept', value: '*/*')],
+      responseHeaders: [Header(name: 'content-type', value: 'text/plain')],
+    );
+    final api = stored('ex_api', 'https://api.example.com/items');
+    final other = stored('ex_other', 'https://other.test/health');
+    final client = _FakeClient()
+      ..storedExchanges = [api, other]
+      ..searchResults = [api];
+    final source = LiveCaptureSource(client);
+    await source.start();
+    await source.search('example');
+    expect(source.rows, hasLength(1));
+    expect(source.searching, isTrue);
+    await source.clearSearch();
+    expect(source.searching, isFalse);
+    expect(source.rows, hasLength(2));
+    source.dispose();
+  });
+
+  testWidgets('searches stored exchanges and clears back to the session', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    StoredExchange stored(String id, String url) => StoredExchange(
+      id: id,
+      startedAtUnixMs: Int64(1764342000000),
+      method: 'GET',
+      url: url,
+      status: 200,
+      durationMs: Int64(12),
+      responseBodyBytes: Int64(5),
+      requestHeaders: [Header(name: 'accept', value: '*/*')],
+      responseHeaders: [Header(name: 'content-type', value: 'text/plain')],
+    );
+
+    final api = stored('ex_api', 'https://api.example.com/items');
+    final other = stored('ex_other', 'https://other.test/health');
+    final client = _FakeClient()
+      ..storedExchanges = [api, other]
+      ..searchResults = [api];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(
+      HtkThemeScope(
+        brightness: Brightness.dark,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(1440, 900)),
+            child: LiveCaptureScreen(
+              connect: () async => source,
+              system: _FakeSystem(),
+              monacoEnabled: false,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.textContaining('other.test'), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('capture-search')),
+      'example',
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    await tester.pump();
+
+    expect(client.lastSearchQuery, 'example');
+    expect(find.textContaining('api.example.com'), findsOneWidget);
+    expect(find.textContaining('other.test'), findsNothing);
+    expect(find.text('1 match'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('capture-search-clear')));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('other.test'), findsOneWidget);
+    expect(find.text('2 requests'), findsWidgets);
   });
 
   testWidgets('shows WebSocket frames', (tester) async {

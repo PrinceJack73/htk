@@ -22,10 +22,10 @@ use htk_proto::v1::{
     BlobChunk, CaptureEvent, CaptureStats, DaemonStatus, Empty, ExchangeCompleted, ExchangeHeaders,
     ExchangeStarted, ExportFormat, ExportSessionRequest, ExportSessionResponse, Filter,
     GetBlobRangeRequest, Header as ProtoHeader, ListSessionsRequest, ListSessionsResponse,
-    ReplayExchangeRequest, ReplayResult, Session, SessionControlRequest, SessionExchangesRequest,
-    SessionExchangesResponse, SessionState, StartSessionRequest, StopSessionRequest,
-    StoredExchange, StreamEventsRequest, Timing, UpdateFilterRequest, WebSocketFrame,
-    WebSocketFramesRequest, WebSocketFramesResponse,
+    ReplayExchangeRequest, ReplayResult, SearchExchangesRequest, SearchExchangesResponse, Session,
+    SessionControlRequest, SessionExchangesRequest, SessionExchangesResponse, SessionState,
+    StartSessionRequest, StopSessionRequest, StoredExchange, StreamEventsRequest, Timing,
+    UpdateFilterRequest, WebSocketFrame, WebSocketFramesRequest, WebSocketFramesResponse,
 };
 use tokio::net::TcpStream;
 use tokio_stream::{Stream, StreamExt};
@@ -49,6 +49,10 @@ pub struct DaemonConfig {
     pub capture: PathBuf,
     pub store_dir: PathBuf,
     pub token_file: PathBuf,
+    /// Finished sessions to keep; `0` keeps every session.
+    pub max_sessions: usize,
+    /// Exchanges to keep per session; `0` keeps every exchange.
+    pub max_session_exchanges: usize,
 }
 
 /// Replays are best-effort debugging calls; 30 s covers a slow origin without
@@ -59,6 +63,22 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
     let token = load_or_create_token(&config.token_file)?;
     let capture = CaptureBus::open_with_store(&config.capture, &config.store_dir)?;
     let store = Arc::new(Store::open(&config.store_dir)?);
+
+    // Retention runs at startup and when a session stops, never during live
+    // capture, so rows the UI is showing are not pulled from under it.
+    match store.prune(config.max_sessions, config.max_session_exchanges) {
+        Ok(report) => {
+            if report.sessions_removed + report.exchanges_removed + report.blobs_removed > 0 {
+                tracing::info!(
+                    sessions = report.sessions_removed,
+                    exchanges = report.exchanges_removed,
+                    blobs = report.blobs_removed,
+                    "retention pruned stored captures"
+                );
+            }
+        }
+        Err(error) => tracing::warn!(%error, "retention pass failed"),
+    }
 
     let ca = Arc::new(htk_core::Ca::load_or_create(&config.ca_dir)?);
     let proxy_config = ProxyConfig {
@@ -98,6 +118,10 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
     let daemon = Daemon {
         capture,
         store,
+        retention: Retention {
+            max_sessions: config.max_sessions,
+            max_session_exchanges: config.max_session_exchanges,
+        },
         token: Arc::new(token),
         sequence: Arc::new(AtomicU64::new(0)),
         status: DaemonStatus {
@@ -156,9 +180,16 @@ async fn wait_for_listener(addr: SocketAddr) -> Result<()> {
     bail!("proxy did not start on {addr}")
 }
 
+#[derive(Clone, Copy)]
+struct Retention {
+    max_sessions: usize,
+    max_session_exchanges: usize,
+}
+
 struct Daemon {
     capture: CaptureBus,
     store: Arc<Store>,
+    retention: Retention,
     token: Arc<String>,
     sequence: Arc<AtomicU64>,
     status: DaemonStatus,
@@ -398,11 +429,19 @@ impl CaptureService for Daemon {
         {
             return Err(Status::not_found("that session is not the active one"));
         }
-        match self
+        let stopped = self
             .capture
             .stop_session()
-            .map_err(|error| Status::internal(error.to_string()))?
-        {
+            .map_err(|error| Status::internal(error.to_string()))?;
+        if stopped.is_some() {
+            if let Err(error) = self.store.prune(
+                self.retention.max_sessions,
+                self.retention.max_session_exchanges,
+            ) {
+                tracing::warn!(%error, "retention pass failed");
+            }
+        }
+        match stopped {
             Some(session) => Ok(Response::new(to_proto_session(&session, false))),
             None => Err(Status::not_found("no session is recording")),
         }
@@ -546,6 +585,27 @@ impl CaptureService for Daemon {
         }
 
         Ok(Response::new(SessionExchangesResponse {
+            exchanges: exchanges.iter().map(to_stored_exchange).collect(),
+        }))
+    }
+
+    async fn search_exchanges(
+        &self,
+        request: Request<SearchExchangesRequest>,
+    ) -> Result<Response<SearchExchangesResponse>, Status> {
+        authorize(&request, &self.token)?;
+        let request = request.into_inner();
+        if request.query.trim().is_empty() {
+            return Err(Status::invalid_argument("query is required"));
+        }
+        let limit = request.limit.clamp(1, 500) as usize;
+        let session = (!request.session_id.is_empty()).then_some(request.session_id.as_str());
+        let exchanges = self
+            .store
+            .search(&request.query, session, limit)
+            .map_err(|error| Status::internal(error.to_string()))?;
+
+        Ok(Response::new(SearchExchangesResponse {
             exchanges: exchanges.iter().map(to_stored_exchange).collect(),
         }))
     }
@@ -996,6 +1056,39 @@ pub async fn export(
     }
     std::fs::write(out, &bytes).with_context(|| format!("write {}", out.display()))?;
     Ok(response)
+}
+
+/// `htk search` — full-text search over stored captures.
+pub async fn search(
+    transport: Transport,
+    token_file: &Path,
+    query: String,
+    session_id: Option<String>,
+    limit: u32,
+) -> Result<()> {
+    let token = load_or_create_token(token_file)?;
+    let mut client = connect(&transport).await?;
+
+    let mut request = Request::new(SearchExchangesRequest {
+        query,
+        session_id: session_id.unwrap_or_default(),
+        limit,
+    });
+    request.metadata_mut().insert(
+        "authorization",
+        tonic::metadata::MetadataValue::try_from(format!("Bearer {token}"))
+            .context("token metadata")?,
+    );
+    let response = client.search_exchanges(request).await?.into_inner();
+
+    for exchange in &response.exchanges {
+        println!(
+            "{} {:>3} {} {}",
+            exchange.started_at_unix_ms, exchange.status, exchange.method, exchange.url
+        );
+    }
+    println!("{} matches", response.exchanges.len());
+    Ok(())
 }
 
 /// `htk tail` — stream capture events for the daemon.

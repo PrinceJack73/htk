@@ -75,6 +75,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool? _trusted;
   int _lastRowCount = 0;
   final ScrollController _scroll = ScrollController();
+  final TextEditingController _searchController = TextEditingController();
+  Timer? _searchDebounce;
   _InspectorTab _tab = _InspectorTab.body;
 
   @override
@@ -200,12 +202,32 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
 
   @override
   void dispose() {
+    _searchDebounce?.cancel();
+    _searchController.dispose();
     _lifecycle.dispose();
     _headerDraft?.dispose();
     _source?.removeListener(_onSourceChanged);
     _source?.dispose();
     _scroll.dispose();
     super.dispose();
+  }
+
+  void _onSearchChanged(String value) {
+    _searchDebounce?.cancel();
+    _searchDebounce = Timer(const Duration(milliseconds: 250), () {
+      unawaited(_source?.search(value) ?? Future<void>.value());
+    });
+  }
+
+  void _submitSearch(String value) {
+    _searchDebounce?.cancel();
+    unawaited(_source?.search(value) ?? Future<void>.value());
+  }
+
+  Future<void> _clearSearch() async {
+    _searchDebounce?.cancel();
+    _searchController.clear();
+    await _source?.clearSearch();
   }
 
   Future<void> _selectRow(int index) async {
@@ -470,6 +492,11 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                 onToggleFollow: () => setState(() => _follow = !_follow),
                 onOpenSetup: _openSetup,
                 onOpenSessions: _openSessions,
+                searchController: _searchController,
+                searching: _source?.searching ?? false,
+                onSearchChanged: _onSearchChanged,
+                onSearchSubmitted: _submitSearch,
+                onClearSearch: _clearSearch,
               ),
               const Hairline(),
               if (_orphanProxy) ...[
@@ -500,6 +527,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
               child: _SessionsOverlay(
                 source: _source,
                 onSelect: (id) {
+                  _searchDebounce?.cancel();
+                  _searchController.clear();
                   unawaited(_source?.selectSession(id));
                   setState(() => _sessionsOpen = false);
                 },
@@ -561,14 +590,35 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     }
 
     final rows = source.rows;
+    final searchNotice = source.searching || source.searchError != null;
     return Column(
       children: [
         const CaptureColumnHeader(),
+        if (searchNotice) ...[
+          _SearchBanner(
+            query: source.searchQuery,
+            error: source.searchError,
+            matches: rows.length,
+            onClear: _clearSearch,
+          ),
+          const Hairline(),
+        ],
         Expanded(
           child: rows.isEmpty
-              ? const _EmptyState(
-                  title: 'Waiting for traffic',
-                  detail: 'Send a request through the proxy to see it here.',
+              ? _EmptyState(
+                  title: source.searching
+                      ? 'No matches'
+                      : 'Waiting for traffic',
+                  detail: source.searching
+                      ? 'Nothing stored matches that query yet.'
+                      : 'Send a request through the proxy to see it here.',
+                  action: source.searching
+                      ? HtkButton(
+                          label: 'Clear search',
+                          kind: HtkButtonKind.outline,
+                          onPressed: _clearSearch,
+                        )
+                      : null,
                 )
               : ListView.builder(
                   controller: _scroll,
@@ -1369,6 +1419,11 @@ class _CommandBar extends StatelessWidget {
     this.onToggleFollow,
     this.onOpenSetup,
     this.onOpenSessions,
+    this.searchController,
+    this.searching = false,
+    this.onSearchChanged,
+    this.onSearchSubmitted,
+    this.onClearSearch,
   });
 
   final LiveCaptureSource? source;
@@ -1376,6 +1431,11 @@ class _CommandBar extends StatelessWidget {
   final VoidCallback? onToggleFollow;
   final VoidCallback? onOpenSetup;
   final VoidCallback? onOpenSessions;
+  final TextEditingController? searchController;
+  final bool searching;
+  final ValueChanged<String>? onSearchChanged;
+  final ValueChanged<String>? onSearchSubmitted;
+  final VoidCallback? onClearSearch;
 
   @override
   Widget build(BuildContext context) {
@@ -1421,6 +1481,59 @@ class _CommandBar extends StatelessWidget {
             ),
           ],
           const Spacer(),
+          if (searchController != null)
+            Container(
+              width: 250,
+              height: 26,
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              decoration: BoxDecoration(
+                color: c.canvas,
+                border: Border.all(
+                  color: searching
+                      ? c.signal.withValues(alpha: 0.55)
+                      : c.hairline,
+                ),
+                borderRadius: const BorderRadius.all(HtkRadius.control),
+              ),
+              child: Row(
+                children: [
+                  HtkGlyph(
+                    HtkIcon.search,
+                    size: 12,
+                    color: searching ? c.signal : c.textTertiary,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: HtkTextField(
+                      key: const ValueKey('capture-search'),
+                      controller: searchController!,
+                      placeholder: 'Search URL, headers, status…',
+                      style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                      padding: EdgeInsets.zero,
+                      minHeight: 22,
+                      onChanged: onSearchChanged,
+                      onSubmitted: onSearchSubmitted,
+                      onCancel: onClearSearch,
+                    ),
+                  ),
+                  if (searching)
+                    GestureDetector(
+                      key: const ValueKey('capture-search-clear'),
+                      behavior: HitTestBehavior.opaque,
+                      onTap: onClearSearch,
+                      child: Padding(
+                        padding: const EdgeInsets.all(4),
+                        child: HtkGlyph(
+                          HtkIcon.close,
+                          size: 11,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          const SizedBox(width: HtkSpace.x2),
           HtkButton(
             label: 'System',
             icon: HtkIcon.settings,
@@ -1446,8 +1559,61 @@ class _CommandBar extends StatelessWidget {
           ),
           const SizedBox(width: HtkSpace.x2),
           Text(
-            '${source?.rows.length ?? 0} requests',
+            '${source?.rows.length ?? 0} '
+            '${searching ? 'matches' : 'requests'}',
             style: HtkType.numeric.copyWith(color: c.textSecondary),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SearchBanner extends StatelessWidget {
+  const _SearchBanner({
+    required this.query,
+    required this.error,
+    required this.matches,
+    required this.onClear,
+  });
+
+  final String? query;
+  final String? error;
+  final int matches;
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Container(
+      height: 30,
+      padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+      color: c.surface,
+      child: Row(
+        children: [
+          HtkGlyph(HtkIcon.search, size: 12, color: c.textTertiary),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              error ?? 'Search “${query ?? ''}”',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: HtkType.numeric.copyWith(
+                color: error != null ? c.danger : c.textSecondary,
+              ),
+            ),
+          ),
+          if (error == null) ...[
+            Text(
+              '$matches ${matches == 1 ? 'match' : 'matches'}',
+              style: HtkType.numeric.copyWith(color: c.textTertiary),
+            ),
+            const SizedBox(width: HtkSpace.x2),
+          ],
+          HtkButton(
+            label: 'Clear',
+            kind: HtkButtonKind.quiet,
+            onPressed: onClear,
           ),
         ],
       ),

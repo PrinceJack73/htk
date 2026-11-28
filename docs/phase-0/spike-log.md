@@ -89,6 +89,21 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1u — Capture search + retention: **PASS**
+
+- `exchanges` gained an FTS5 external-content index plus insert/delete/update triggers, so normal capture
+  writes keep it in sync; stores created before the index are rebuilt once on open. FTS5 is best-effort:
+  without it, search falls back to parameterised `LIKE` scans instead of failing to open.
+- Query building quotes every whitespace token and ANDs prefix matches, which makes `api.example.com`,
+  header values and status codes searchable without leaking FTS syntax.
+- `SearchExchanges` + `htk search` return newest-first stored exchanges; the desktop command bar debounces
+  into the same RPC and shows a snapshot with a Clear bar (live events are ignored while searching).
+- Retention prunes at startup and when a session stops: newest N finished sessions, N exchanges per
+  session (including the session-less bucket), recount counters, delete orphaned WebSocket frames, and
+  remove unreferenced bodies older than a day. Exchanges are never trimmed while a session records.
+- Verified end to end: two proxied requests (one with `X-Trace: abc123`) were found by URL, header value and
+  status; restarting with `--max-session-exchanges 1` logged a prune and left one match.
+
 ## S1t — Editable request headers before replay: **PASS**
 
 - The Headers tab renders request headers as editable key/value rows built on a new `HtkTextField`

@@ -61,6 +61,13 @@ class LiveCaptureSource extends ChangeNotifier {
   bool recording = false;
   int selected = -1;
 
+  /// Non-null while the row list shows search results instead of live rows.
+  String? searchQuery;
+  String? searchError;
+  bool _reloadingStored = false;
+
+  bool get searching => searchQuery != null;
+
   Session? get currentSession {
     for (final session in sessions) {
       if (session.id == sessionId) return session;
@@ -108,6 +115,8 @@ class LiveCaptureSource extends ChangeNotifier {
 
     sessionId = id;
     selected = -1;
+    searchQuery = null;
+    searchError = null;
     _order.clear();
     _exchanges.clear();
     _index.clear();
@@ -119,7 +128,9 @@ class LiveCaptureSource extends ChangeNotifier {
     }
 
     if (subscribe && id == activeSessionId) {
-      _subscription = client.events(sessionId: id).listen(
+      _subscription = client
+          .events(sessionId: id)
+          .listen(
             _onEvent,
             onError: (Object exception) {
               error = '$exception';
@@ -136,18 +147,19 @@ class LiveCaptureSource extends ChangeNotifier {
   }
 
   void _applyStored(StoredExchange stored) {
-    final exchange = _LiveExchange(
-      id: stored.id,
-      method: stored.method,
-      url: stored.url,
-      time: _formatTime(stored.startedAtUnixMs.toInt()),
-      tls: stored.tls,
-    )
-      ..status = stored.status
-      ..durationMs = stored.durationMs.toInt()
-      ..responseBytes = stored.responseBodyBytes.toInt()
-      ..requestHeaders = _toMap(stored.requestHeaders)
-      ..responseHeaders = _toMap(stored.responseHeaders);
+    final exchange =
+        _LiveExchange(
+            id: stored.id,
+            method: stored.method,
+            url: stored.url,
+            time: _formatTime(stored.startedAtUnixMs.toInt()),
+            tls: stored.tls,
+          )
+          ..status = stored.status
+          ..durationMs = stored.durationMs.toInt()
+          ..responseBytes = stored.responseBodyBytes.toInt()
+          ..requestHeaders = _toMap(stored.requestHeaders)
+          ..responseHeaders = _toMap(stored.responseHeaders);
     if (stored.hasResponseBody() && stored.responseBody.blobId.isNotEmpty) {
       exchange.responseBlobId = stored.responseBody.blobId;
     }
@@ -160,7 +172,8 @@ class LiveCaptureSource extends ChangeNotifier {
   static Future<LiveCaptureSource> connect({String? host, int? port}) async {
     final environment = Platform.environment;
     host ??= environment['HTK_DAEMON_HOST'] ?? HtkClient.defaultHost;
-    port ??= int.tryParse(environment['HTK_DAEMON_PORT'] ?? '') ??
+    port ??=
+        int.tryParse(environment['HTK_DAEMON_PORT'] ?? '') ??
         HtkClient.defaultPort;
     final client = await HtkClient.connect(host: host, port: port);
     final source = LiveCaptureSource(client);
@@ -193,6 +206,79 @@ class LiveCaptureSource extends ChangeNotifier {
         }
       }
     }
+  }
+
+  /// Show daemon-side search results for [rawQuery] instead of live rows.
+  /// Paused/cleared through [clearSearch]; live events are ignored meanwhile.
+  Future<void> search(String rawQuery) async {
+    final query = rawQuery.trim();
+    final id = sessionId;
+    if (query.isEmpty) {
+      await clearSearch();
+      return;
+    }
+    if (id == null || !connected) return;
+
+    try {
+      final results = await client.searchExchanges(
+        query,
+        sessionId: id,
+        limit: 500,
+      );
+      if (id != sessionId) return;
+      _order.clear();
+      _exchanges.clear();
+      _index.clear();
+      _rows.clear();
+      // The daemon returns newest first; the list shows oldest first.
+      for (final exchange in results.reversed) {
+        _applyStored(exchange);
+      }
+      searchQuery = query;
+      searchError = null;
+      selected = -1;
+      notifyListeners();
+    } catch (exception) {
+      searchError = '$exception';
+      notifyListeners();
+    }
+  }
+
+  /// Leave search mode and rebuild the row list from the active session.
+  /// The live subscription is kept: only the rows are replaced.
+  Future<void> clearSearch() async {
+    if (searchQuery == null && searchError == null) return;
+    final id = sessionId;
+    searchQuery = null;
+    searchError = null;
+    selected = -1;
+    if (id == null) {
+      _resetRows();
+      notifyListeners();
+      return;
+    }
+
+    _reloadingStored = true;
+    try {
+      final stored = await client.sessionExchanges(id);
+      if (id != sessionId) return;
+      _resetRows();
+      for (final exchange in stored) {
+        _applyStored(exchange);
+      }
+    } catch (exception) {
+      searchError = '$exception';
+    } finally {
+      _reloadingStored = false;
+    }
+    notifyListeners();
+  }
+
+  void _resetRows() {
+    _order.clear();
+    _exchanges.clear();
+    _index.clear();
+    _rows.clear();
   }
 
   /// WebSocket frames recorded for an exchange (captured up to ~500 ms ago).
@@ -254,10 +340,9 @@ class LiveCaptureSource extends ChangeNotifier {
   CapturedExchange? get selectedExchange =>
       selected >= 0 && selected < _rows.length ? _rows[selected] : null;
 
-  _LiveExchange? get _selectedLive =>
-      selected >= 0 && selected < _order.length
-          ? _exchanges[_order[selected]]
-          : null;
+  _LiveExchange? get _selectedLive => selected >= 0 && selected < _order.length
+      ? _exchanges[_order[selected]]
+      : null;
 
   bool get selectedHasBlob => _selectedLive?.responseBlobId != null;
   String? get selectedBody => _selectedLive?.body;
@@ -286,6 +371,10 @@ class LiveCaptureSource extends ChangeNotifier {
   }
 
   void _onEvent(CaptureEvent event) {
+    // Search results are a snapshot; do not mix live rows into them, and
+    // ignore events while the row list is being replaced from the store.
+    if (_reloadingStored || searching) return;
+
     switch (event.whichEvent()) {
       case CaptureEvent_Event.started:
         final started = event.started;
@@ -319,10 +408,12 @@ class LiveCaptureSource extends ChangeNotifier {
             ? completed.timing.ttfbMs
             : exchange.durationMs;
         exchange.responseBytes = completed.responseBodyBytes.toInt();
-        final blobId =
-            completed.hasResponseBody() ? completed.responseBody.blobId : null;
-        exchange.responseBlobId =
-            (blobId == null || blobId.isEmpty) ? null : blobId;
+        final blobId = completed.hasResponseBody()
+            ? completed.responseBody.blobId
+            : null;
+        exchange.responseBlobId = (blobId == null || blobId.isEmpty)
+            ? null
+            : blobId;
         _refreshRow(exchange);
         if (selected >= 0 &&
             selected < _order.length &&

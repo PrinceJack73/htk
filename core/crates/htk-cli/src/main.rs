@@ -88,6 +88,13 @@ enum Command {
         /// Bearer-token file, created with 0600 if absent.
         #[arg(long, default_value = "~/.htk/daemon-token")]
         token_file: String,
+        /// Finished sessions to keep (0 = unlimited). Older sessions and their
+        /// bodies are pruned at startup and when a session stops.
+        #[arg(long, default_value_t = 50)]
+        max_sessions: usize,
+        /// Exchanges to keep per session (0 = unlimited).
+        #[arg(long, default_value_t = 20_000)]
+        max_session_exchanges: usize,
     },
 
     /// Stream capture events from a running daemon.
@@ -220,6 +227,25 @@ enum Command {
         body: Option<PathBuf>,
     },
 
+    /// Search stored captures (method, URL, host, status and headers).
+    Search {
+        #[arg(long, default_value = "~/.htk/htk.sock")]
+        socket: String,
+        #[arg(long)]
+        grpc: Option<SocketAddr>,
+        #[arg(long, default_value = "~/.htk/daemon-token")]
+        token_file: String,
+        /// Text to search for; whitespace-separated tokens are AND-ed and
+        /// match by prefix.
+        #[arg(required = true)]
+        query: Vec<String>,
+        /// Restrict results to one session.
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+
     /// Export a recorded session as a HAR file.
     Export {
         #[arg(long, default_value = "~/.htk/htk.sock")]
@@ -334,6 +360,8 @@ async fn main() -> Result<()> {
             capture,
             store_dir,
             token_file,
+            max_sessions,
+            max_session_exchanges,
         } => {
             let transport = transport(grpc, socket.clone());
             daemon::run(daemon::DaemonConfig {
@@ -343,6 +371,8 @@ async fn main() -> Result<()> {
                 capture: expand(capture),
                 store_dir: expand(store_dir),
                 token_file: expand(token_file),
+                max_sessions,
+                max_session_exchanges,
             })
             .await
         }
@@ -365,6 +395,24 @@ async fn main() -> Result<()> {
                 text,
             };
             daemon::tail(transport, &expand(token_file), filter).await
+        }
+        Command::Search {
+            socket,
+            grpc,
+            token_file,
+            query,
+            session,
+            limit,
+        } => {
+            let transport = transport(grpc, socket);
+            daemon::search(
+                transport,
+                &expand(token_file),
+                query.join(" "),
+                session,
+                limit,
+            )
+            .await
         }
         Command::Start {
             socket,

@@ -156,6 +156,9 @@ service CaptureService {
   rpc ResumeSession(SessionControlRequest) returns (Session);
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
   rpc GetSessionExchanges(SessionExchangesRequest) returns (SessionExchangesResponse);
+  // Full-text search over captured exchanges (method, URL, host, status and
+  // headers), newest first.
+  rpc SearchExchanges(SearchExchangesRequest) returns (SearchExchangesResponse);
   rpc GetWebSocketFrames(WebSocketFramesRequest) returns (WebSocketFramesResponse);
   rpc StreamEvents(StreamEventsRequest) returns (stream CaptureEvent);
   rpc GetBlobRange(GetBlobRangeRequest) returns (BlobChunk);
@@ -191,6 +194,17 @@ message SessionExchangesRequest {
 }
 
 message SessionExchangesResponse {
+  repeated StoredExchange exchanges = 1;
+}
+
+message SearchExchangesRequest {
+  string query = 1;
+  // Restrict to one session; empty searches every stored session.
+  string session_id = 2;
+  uint32 limit = 3;
+}
+
+message SearchExchangesResponse {
   repeated StoredExchange exchanges = 1;
 }
 

@@ -19,6 +19,8 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | Session-scoped event streaming | `StreamEvents` rejects unknown sessions and filters by `exchange.session_id` |
 | Persistent CA (key + cert reused across restarts, key 0600) | identical `ca.pem` hash across two daemon runs; HTTPS still verifies after restart |
 | HTTP keep-alive: client connection reuse, upstream pool (30 s idle, 8/host), Content-Length/chunked/EOF framing | `tests/keepalive.rs` (1 client + 1 origin connection for 2 requests); HTTPS e2e with 2 requests |
+| Search (`SearchExchanges` / `htk search`) | FTS5 index over method/URL/host/status/headers, rebuilt on open; whitespace tokens are AND-ed prefix matches; `LIKE` fallback when SQLite lacks FTS5 |
+| Retention | `--max-sessions` / `--max-session-exchanges` prune oldest finished sessions and per-session exchanges at startup/session stop, recount session totals, delete orphaned frames and aged unreferenced blobs |
 | WebSocket pass-through: `Upgrade` preserved, `101` relayed, bidirectional tunnel, handshake captured | `tests/websocket.rs` (local echo origin) |
 | WebSocket frame metadata: direction, opcode, length, 256 B preview, shared sequence; flushed ~2/s and on close | `tests/websocket.rs` asserts both directions are stored; parser unit tests |
 | Content-Encoding decoding before storage (gzip, deflate, br, zstd, stacked, 4 MiB cap) | gzip 412 B wire body stored as 577 B `<!doctype html>`; unit tests round-trip and fall back on corrupt/unknown |

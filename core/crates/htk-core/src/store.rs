@@ -55,6 +55,17 @@ pub struct SessionRow {
 pub struct Store {
     db: Mutex<Connection>,
     blobs: PathBuf,
+    /// Whether the FTS5 search index is available; otherwise `search` scans
+    /// with LIKE.
+    fts: bool,
+}
+
+/// What a retention pass removed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PruneReport {
+    pub sessions_removed: usize,
+    pub exchanges_removed: usize,
+    pub blobs_removed: usize,
 }
 
 impl Store {
@@ -136,9 +147,87 @@ impl Store {
             db.execute_batch("ALTER TABLE exchanges ADD COLUMN session_id TEXT")?;
         }
 
+        // REPLACE on an existing exchange must fire the search index's delete
+        // trigger, which needs recursive triggers.
+        db.pragma_update(None, "recursive_triggers", "ON")?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )?;
+
+        // Search index over the metadata users actually search. FTS5 is
+        // best-effort: a SQLite build without it degrades to LIKE scans
+        // instead of failing to open the store.
+        let fts = match db.execute_batch(
+            r#"
+            CREATE VIRTUAL TABLE IF NOT EXISTS exchange_search USING fts5(
+                method, url, host, status, request_headers, response_headers,
+                content='exchanges', content_rowid='rowid'
+            );
+            CREATE TRIGGER IF NOT EXISTS exchanges_search_insert
+            AFTER INSERT ON exchanges BEGIN
+                INSERT INTO exchange_search(
+                    rowid, method, url, host, status, request_headers, response_headers
+                ) VALUES (
+                    new.rowid, new.method, new.url, new.host, new.status,
+                    new.request_headers, new.response_headers
+                );
+            END;
+            CREATE TRIGGER IF NOT EXISTS exchanges_search_delete
+            AFTER DELETE ON exchanges BEGIN
+                INSERT INTO exchange_search(
+                    exchange_search, rowid, method, url, host, status,
+                    request_headers, response_headers
+                ) VALUES (
+                    'delete', old.rowid, old.method, old.url, old.host, old.status,
+                    old.request_headers, old.response_headers
+                );
+            END;
+            CREATE TRIGGER IF NOT EXISTS exchanges_search_update
+            AFTER UPDATE ON exchanges BEGIN
+                INSERT INTO exchange_search(
+                    exchange_search, rowid, method, url, host, status,
+                    request_headers, response_headers
+                ) VALUES (
+                    'delete', old.rowid, old.method, old.url, old.host, old.status,
+                    old.request_headers, old.response_headers
+                );
+                INSERT INTO exchange_search(
+                    rowid, method, url, host, status, request_headers, response_headers
+                ) VALUES (
+                    new.rowid, new.method, new.url, new.host, new.status,
+                    new.request_headers, new.response_headers
+                );
+            END;
+            "#,
+        ) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "FTS5 unavailable; search falls back to LIKE");
+                false
+            }
+        };
+
+        if fts {
+            let built: Option<String> = db
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'fts_version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if built.as_deref() != Some("1") {
+                // Backfill stores created before the index existed.
+                db.execute_batch(
+                    "INSERT INTO exchange_search(exchange_search) VALUES('rebuild');
+                     INSERT OR REPLACE INTO meta(key, value) VALUES ('fts_version', '1');",
+                )?;
+            }
+        }
+
         Ok(Self {
             db: Mutex::new(db),
             blobs,
+            fts,
         })
     }
 
@@ -424,6 +513,148 @@ impl Store {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
+    /// Full-text search over method, URL, host, status and headers, newest
+    /// first. `session_id` of `None` searches every stored session.
+    pub fn search(
+        &self,
+        query: &str,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Exchange>> {
+        let query = query.trim();
+        if query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let connection = self.db.lock().expect("store mutex");
+        let session = session_id.unwrap_or("");
+
+        if self.fts {
+            if let Some(match_query) = fts_match_query(query) {
+                let mut statement = connection.prepare(&format!(
+                    "SELECT {EXCHANGE_COLUMNS_ALIASED}
+                     FROM exchange_search f JOIN exchanges e ON e.rowid = f.rowid
+                     WHERE exchange_search MATCH ?1
+                       AND (?2 = '' OR e.session_id = ?2)
+                     ORDER BY e.started_at DESC LIMIT ?3"
+                ))?;
+                let rows = statement
+                    .query_map(params![match_query, session, limit as i64], row_to_exchange)?;
+                return Ok(rows.filter_map(Result::ok).collect());
+            }
+        }
+
+        let pattern = format!("%{query}%");
+        let mut statement = connection.prepare(&format!(
+            "SELECT {EXCHANGE_COLUMNS_ALIASED} FROM exchanges e
+             WHERE (e.method LIKE ?1 OR e.url LIKE ?1 OR e.host LIKE ?1
+                    OR CAST(e.status AS TEXT) LIKE ?1
+                    OR e.request_headers LIKE ?1 OR e.response_headers LIKE ?1)
+               AND (?2 = '' OR e.session_id = ?2)
+             ORDER BY e.started_at DESC LIMIT ?3"
+        ))?;
+        let rows = statement.query_map(params![pattern, session, limit as i64], row_to_exchange)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Apply retention: keep at most `max_sessions` finished sessions and
+    /// `max_exchanges_per_session` exchanges in every session, then drop
+    /// bodies nothing references any more (with a day of grace so a fresh HAR
+    /// export stays readable). Zero means "unlimited".
+    pub fn prune(
+        &self,
+        max_sessions: usize,
+        max_exchanges_per_session: usize,
+    ) -> Result<PruneReport> {
+        let mut report = PruneReport::default();
+        let mut connection = self.db.lock().expect("store mutex");
+        let transaction = connection.transaction()?;
+
+        if max_sessions > 0 {
+            let doomed: Vec<String> = {
+                let mut statement = transaction.prepare(
+                    "SELECT id FROM sessions WHERE ended_at IS NOT NULL
+                     ORDER BY started_at DESC LIMIT -1 OFFSET ?1",
+                )?;
+                let rows = statement
+                    .query_map(params![max_sessions as i64], |row| row.get::<_, String>(0))?;
+                rows.filter_map(Result::ok).collect()
+            };
+            for id in doomed {
+                report.exchanges_removed += transaction
+                    .execute("DELETE FROM exchanges WHERE session_id = ?1", params![id])?;
+                transaction.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+                report.sessions_removed += 1;
+            }
+        }
+
+        if max_exchanges_per_session > 0 {
+            let sessions: Vec<String> = {
+                let mut statement = transaction.prepare("SELECT id FROM sessions")?;
+                let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+                rows.filter_map(Result::ok).collect()
+            };
+            for id in sessions {
+                report.exchanges_removed += transaction.execute(
+                    "DELETE FROM exchanges WHERE id IN (
+                        SELECT id FROM exchanges WHERE session_id = ?1
+                        ORDER BY started_at DESC LIMIT -1 OFFSET ?2)",
+                    params![id, max_exchanges_per_session as i64],
+                )?;
+            }
+            // Captures made before any session was started have no session
+            // reference; bound that bucket too.
+            report.exchanges_removed += transaction.execute(
+                "DELETE FROM exchanges WHERE session_id IS NULL AND id IN (
+                    SELECT id FROM exchanges WHERE session_id IS NULL
+                    ORDER BY started_at DESC LIMIT -1 OFFSET ?1)",
+                params![max_exchanges_per_session as i64],
+            )?;
+        }
+
+        if report.exchanges_removed > 0 {
+            transaction.execute(
+                "DELETE FROM ws_frames WHERE exchange_id NOT IN (SELECT id FROM exchanges)",
+                [],
+            )?;
+            transaction.execute(
+                "UPDATE sessions SET
+                    request_count = (
+                        SELECT COUNT(*) FROM exchanges e WHERE e.session_id = sessions.id),
+                    bytes_captured = (
+                        SELECT COALESCE(SUM(e.request_body_bytes + e.response_body_bytes), 0)
+                        FROM exchanges e WHERE e.session_id = sessions.id)",
+                [],
+            )?;
+        }
+
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+        let orphans: Vec<String> = {
+            let mut statement = transaction.prepare(
+                "SELECT id FROM blobs WHERE created_at < ?1 AND id NOT IN (
+                    SELECT request_blob FROM exchanges WHERE request_blob IS NOT NULL
+                    UNION
+                    SELECT response_blob FROM exchanges WHERE response_blob IS NOT NULL)",
+            )?;
+            let rows = statement.query_map(params![cutoff], |row| row.get::<_, String>(0))?;
+            rows.filter_map(Result::ok).collect()
+        };
+        for id in &orphans {
+            transaction.execute("DELETE FROM blobs WHERE id = ?1", params![id])?;
+        }
+        report.blobs_removed = orphans.len();
+
+        transaction.commit()?;
+        drop(connection);
+
+        for id in &orphans {
+            if id.len() >= 2 {
+                let _ = fs::remove_file(self.blobs.join(&id[..2]).join(id));
+            }
+        }
+        Ok(report)
+    }
+
     /// One exchange by id, or `None` when it was never captured.
     pub fn exchange(&self, id: &str) -> Result<Option<Exchange>> {
         let connection = self.db.lock().expect("store mutex");
@@ -451,6 +682,32 @@ impl Store {
 const EXCHANGE_COLUMNS: &str = "id, started_at, duration_ms, tls, method, url, status,
         request_body_bytes, response_body_bytes, client,
         request_headers, response_headers, request_blob, response_blob, session_id";
+
+/// Same columns, qualified for joins against the search index.
+const EXCHANGE_COLUMNS_ALIASED: &str = "e.id, e.started_at, e.duration_ms, e.tls, e.method,
+        e.url, e.status, e.request_body_bytes, e.response_body_bytes, e.client,
+        e.request_headers, e.response_headers, e.request_blob, e.response_blob,
+        e.session_id";
+
+/// Turn free text into an FTS5 query: every whitespace token becomes a quoted
+/// prefix phrase, AND-ed together. Punctuation-only tokens are dropped; `None`
+/// means there is nothing searchable (the caller falls back to LIKE).
+fn fts_match_query(raw: &str) -> Option<String> {
+    let mut terms = Vec::new();
+    for token in raw.split_whitespace() {
+        let cleaned = token.replace('"', " ");
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() || !cleaned.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        terms.push(format!("\"{cleaned}\"*"));
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" AND "))
+    }
+}
 
 fn row_to_exchange(row: &rusqlite::Row<'_>) -> rusqlite::Result<Exchange> {
     Ok(Exchange {
@@ -644,6 +901,163 @@ mod tests {
 
         let rows = store.recent(1).expect("recent");
         assert_eq!(rows[0].session_id.as_deref(), Some(session.id.as_str()));
+    }
+
+    #[test]
+    fn searches_exchanges_by_url_header_and_status() {
+        let store = temp_store("search");
+        let first_session = store.create_session("first").expect("session");
+        let second_session = store.create_session("second").expect("session");
+
+        let mut first = exchange("ex_a");
+        first.url = "https://api.example.com/items?q=1".to_string();
+        first.session_id = Some(first_session.id.clone());
+        first.request_headers = vec![("X-Trace".to_string(), "abc123".to_string())];
+        store.insert(&first).expect("insert first");
+
+        let mut second = exchange("ex_b");
+        second.url = "https://other.test/health".to_string();
+        second.status = 503;
+        second.session_id = Some(second_session.id.clone());
+        store.insert(&second).expect("insert second");
+
+        let ids = |hits: &[Exchange]| hits.iter().map(|hit| hit.id.clone()).collect::<Vec<_>>();
+
+        assert_eq!(
+            ids(&store.search("example.com", None, 10).expect("url")),
+            ["ex_a"]
+        );
+        assert_eq!(
+            ids(&store.search("abc123", None, 10).expect("header")),
+            ["ex_a"]
+        );
+        assert_eq!(
+            ids(&store.search("503", None, 10).expect("status")),
+            ["ex_b"]
+        );
+        assert_eq!(
+            ids(&store.search("GET other", None, 10).expect("method+host")),
+            ["ex_b"]
+        );
+        assert!(store
+            .search("example.com", Some(&second_session.id), 10)
+            .expect("session filter")
+            .is_empty());
+        assert!(store
+            .search("no-such-token", None, 10)
+            .expect("miss")
+            .is_empty());
+    }
+
+    #[test]
+    fn replacing_an_exchange_refreshes_the_search_index() {
+        let store = temp_store("search-replace");
+        let mut first = exchange("ex_dup");
+        first.url = "https://first.test/a".to_string();
+        store.insert(&first).expect("insert");
+
+        let mut replacement = exchange("ex_dup");
+        replacement.url = "https://second.test/b".to_string();
+        store.insert(&replacement).expect("replace");
+
+        assert!(store.search("first", None, 10).expect("old").is_empty());
+        assert_eq!(
+            store.search("second", None, 10).expect("new").len(),
+            1,
+            "one index row after REPLACE"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_recent_sessions_and_exchanges() {
+        let store = temp_store("prune");
+        let oldest = store.create_session("oldest").expect("old session");
+        let older = store.create_session("older").expect("older session");
+        let newest = store.create_session("new").expect("new session");
+
+        for index in 0..3 {
+            let mut ex = exchange(&format!("ex_old_{index}"));
+            ex.session_id = Some(oldest.id.clone());
+            ex.started_at = format!("2026-01-01T00:00:0{index}.000+00:00");
+            store.insert(&ex).expect("insert old");
+        }
+        store.end_session(&oldest.id).expect("end oldest");
+        store.end_session(&older.id).expect("end older");
+
+        for index in 0..4 {
+            let mut ex = exchange(&format!("ex_new_{index}"));
+            ex.session_id = Some(newest.id.clone());
+            ex.started_at = format!("2026-01-02T00:00:0{index}.000+00:00");
+            store.insert(&ex).expect("insert new");
+        }
+
+        // Session-less captures (daemon recording before any session starts)
+        // are bounded by the same per-session cap.
+        for index in 0..3 {
+            let mut ex = exchange(&format!("ex_loose_{index}"));
+            ex.started_at = format!("2026-01-03T00:00:0{index}.000+00:00");
+            store.insert(&ex).expect("insert loose");
+        }
+
+        let report = store.prune(1, 2).expect("prune");
+        // One finished session is kept (the newest); the older one is gone.
+        assert_eq!(report.sessions_removed, 1);
+        assert!(store.session(&oldest.id).expect("lookup").is_none());
+        assert!(store
+            .session_exchanges(&oldest.id)
+            .expect("old exchanges")
+            .is_empty());
+        assert!(store.session(&older.id).expect("lookup").is_some());
+
+        let kept: Vec<String> = store
+            .session_exchanges(&newest.id)
+            .expect("new exchanges")
+            .into_iter()
+            .map(|exchange| exchange.id)
+            .collect();
+        assert_eq!(kept, ["ex_new_2", "ex_new_3"]);
+
+        let session = store.session(&newest.id).expect("lookup").expect("kept");
+        assert_eq!(session.request_count, 2);
+        assert_eq!(session.bytes_captured, 22);
+
+        let loose: Vec<String> = store
+            .recent(10)
+            .expect("recent")
+            .into_iter()
+            .filter(|exchange| exchange.session_id.is_none())
+            .map(|exchange| exchange.id)
+            .collect();
+        assert_eq!(loose, ["ex_loose_2", "ex_loose_1"]);
+    }
+
+    #[test]
+    fn prune_drops_only_unreferenced_aged_blobs() {
+        let store = temp_store("prune-blobs");
+        let orphan = store.put_blob(b"orphan").expect("orphan blob");
+        let kept = store.put_blob(b"kept").expect("kept blob");
+
+        let mut ex = exchange("ex_blob");
+        ex.response_body = Some(kept.clone());
+        store.insert(&ex).expect("insert");
+
+        {
+            let connection = store.db.lock().expect("store mutex");
+            connection
+                .execute(
+                    "UPDATE blobs SET created_at = '2000-01-01T00:00:00+00:00'",
+                    [],
+                )
+                .expect("age blobs");
+        }
+
+        let report = store.prune(0, 0).expect("prune");
+        assert_eq!(report.blobs_removed, 1);
+        assert!(store.get_blob(&orphan.id).expect("orphan").is_none());
+        assert_eq!(
+            store.get_blob(&kept.id).expect("kept").expect("present"),
+            b"kept"
+        );
     }
 
     #[test]

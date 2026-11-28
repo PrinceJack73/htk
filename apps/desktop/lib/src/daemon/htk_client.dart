@@ -37,6 +37,11 @@ abstract class CaptureClient {
   });
   Future<List<Session>> listSessions({int limit});
   Future<List<StoredExchange>> sessionExchanges(String sessionId, {int limit});
+  Future<List<StoredExchange>> searchExchanges(
+    String query, {
+    String sessionId,
+    int limit,
+  });
   Future<List<WebSocketFrame>> wsFrames(String exchangeId, {int limit});
   Future<Session> startSession({String name});
   Future<Session> pauseSession();
@@ -48,7 +53,7 @@ abstract class CaptureClient {
 
 class HtkClient implements CaptureClient {
   HtkClient._(this._channel, this._token)
-      : _stub = CaptureServiceClient(_channel);
+    : _stub = CaptureServiceClient(_channel);
 
   final ClientChannel _channel;
   final CaptureServiceClient _stub;
@@ -78,7 +83,8 @@ class HtkClient implements CaptureClient {
 
   static Future<String> _readToken(String? tokenPath) async {
     final home = Platform.environment['HOME'];
-    final path = tokenPath ??
+    final path =
+        tokenPath ??
         Platform.environment['HTK_TOKEN_FILE'] ??
         (home == null
             ? null
@@ -103,8 +109,7 @@ class HtkClient implements CaptureClient {
   }
 
   @override
-  Future<DaemonStatus> status() =>
-      _stub.getStatus(Empty(), options: _options);
+  Future<DaemonStatus> status() => _stub.getStatus(Empty(), options: _options);
 
   /// Idempotent while a session is recording.
   @override
@@ -126,8 +131,7 @@ class HtkClient implements CaptureClient {
       ReplayExchangeRequest(
         exchangeId: exchangeId,
         overrideHeaders: [
-          for (final (name, value) in headers)
-            Header(name: name, value: value),
+          for (final (name, value) in headers) Header(name: name, value: value),
         ],
         removeHeaders: removeHeaders,
         overrideBodyBytes: body,
@@ -158,6 +162,19 @@ class HtkClient implements CaptureClient {
   }
 
   @override
+  Future<List<StoredExchange>> searchExchanges(
+    String query, {
+    String sessionId = '',
+    int limit = 200,
+  }) async {
+    final response = await _stub.searchExchanges(
+      SearchExchangesRequest(query: query, sessionId: sessionId, limit: limit),
+      options: _options,
+    );
+    return response.exchanges;
+  }
+
+  @override
   Future<List<WebSocketFrame>> wsFrames(
     String exchangeId, {
     int limit = 1000,
@@ -171,18 +188,12 @@ class HtkClient implements CaptureClient {
 
   @override
   Future<Session> pauseSession() {
-    return _stub.pauseSession(
-      SessionControlRequest(),
-      options: _options,
-    );
+    return _stub.pauseSession(SessionControlRequest(), options: _options);
   }
 
   @override
   Future<Session> resumeSession() {
-    return _stub.resumeSession(
-      SessionControlRequest(),
-      options: _options,
-    );
+    return _stub.resumeSession(SessionControlRequest(), options: _options);
   }
 
   @override
@@ -195,7 +206,11 @@ class HtkClient implements CaptureClient {
 
   /// Fetch a stored body. `length == 0` means "to the end".
   @override
-  Future<Uint8List> blob(String blobId, {int offset = 0, int length = 0}) async {
+  Future<Uint8List> blob(
+    String blobId, {
+    int offset = 0,
+    int length = 0,
+  }) async {
     final chunk = await _stub.getBlobRange(
       GetBlobRangeRequest(
         blobId: blobId,
