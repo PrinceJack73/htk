@@ -35,6 +35,23 @@ class _FakeClient implements CaptureClient {
   bool? lastResolveContinue;
   List<(String, String)> lastResolveHeaders = const [];
   Uint8List? lastResolveBody;
+  String? lastRenamedId;
+  String? lastRenamedName;
+  String? lastDeletedId;
+  String? lastExportedId;
+  Uint8List exportBytes = Uint8List.fromList(
+    utf8.encode('{"log":{"version":"1.2","entries":[]}}'),
+  );
+  List<Session> sessions = [
+    Session(
+      id: 'sess_test',
+      name: 'test',
+      state: SessionState.SESSION_STATE_RECORDING,
+      startedAtUnixMs: Int64(1764342130000),
+      requestCount: Int64(1),
+      bytesCaptured: Int64(16),
+    ),
+  ];
 
   @override
   Future<Session> startSession({String name = 'desktop'}) async =>
@@ -69,16 +86,7 @@ class _FakeClient implements CaptureClient {
   }
 
   @override
-  Future<List<Session>> listSessions({int limit = 20}) async => [
-    Session(
-      id: 'sess_test',
-      name: 'test',
-      state: SessionState.SESSION_STATE_RECORDING,
-      startedAtUnixMs: Int64(1764342130000),
-      requestCount: Int64(1),
-      bytesCaptured: Int64(16),
-    ),
-  ];
+  Future<List<Session>> listSessions({int limit = 20}) async => sessions;
 
   @override
   Future<List<StoredExchange>> sessionExchanges(
@@ -141,6 +149,34 @@ class _FakeClient implements CaptureClient {
   }
 
   @override
+  Future<Session> renameSession(String sessionId, String name) async {
+    lastRenamedId = sessionId;
+    lastRenamedName = name;
+    final index = sessions.indexWhere((session) => session.id == sessionId);
+    if (index < 0) throw StateError('unknown session');
+    sessions = [
+      for (final session in sessions)
+        session.id == sessionId ? (session.clone()..name = name) : session,
+    ];
+    return sessions[index];
+  }
+
+  @override
+  Future<void> deleteSession(String sessionId) async {
+    lastDeletedId = sessionId;
+    sessions = sessions.where((session) => session.id != sessionId).toList();
+  }
+
+  @override
+  Future<ExportSessionResponse> exportSession(String sessionId) async {
+    lastExportedId = sessionId;
+    return ExportSessionResponse(
+      blobId: 'har_blob',
+      size: Int64(exportBytes.length),
+    );
+  }
+
+  @override
   Stream<CaptureEvent> events({Filter? filter, String sessionId = ''}) =>
       controller.stream;
 
@@ -151,6 +187,7 @@ class _FakeClient implements CaptureClient {
     int length = 0,
   }) async {
     requestedBlob = blobId;
+    if (blobId == 'har_blob') return exportBytes;
     return Uint8List.fromList(utf8.encode('{"ok":true,"id":1}'));
   }
 
@@ -294,6 +331,16 @@ List<StoredExchange> _filterRows() => [
   _filterExchange('ex_health', 'GET', 'https://other.test/health', 404),
 ];
 
+Session _historicalSession() => Session(
+  id: 'sess_old',
+  name: 'old work',
+  state: SessionState.SESSION_STATE_CLOSED,
+  startedAtUnixMs: Int64(1764250000000),
+  endedAtUnixMs: Int64(1764250100000),
+  requestCount: Int64(3),
+  bytesCaptured: Int64(42),
+);
+
 List<StoredExchange> _storedRows(int count) => [
   for (var i = 0; i < count; i++)
     StoredExchange(
@@ -388,6 +435,127 @@ void main() {
     expect(source.rows, hasLength(1));
 
     source.dispose();
+  });
+
+  test(
+    'renames sessions and deleting the selected one returns to active',
+    () async {
+      final client = _FakeClient();
+      client.sessions = [...client.sessions, _historicalSession()];
+      final source = LiveCaptureSource(client);
+      await source.start();
+      expect(source.activeSessionId, 'sess_test');
+
+      await source.selectSession('sess_old');
+      expect(source.sessionId, 'sess_old');
+      expect(source.canControl, isFalse);
+
+      await source.renameSession('sess_old', '  renamed work  ');
+      expect(client.lastRenamedId, 'sess_old');
+      expect(client.lastRenamedName, 'renamed work');
+      expect(
+        source.sessions.firstWhere((s) => s.id == 'sess_old').name,
+        'renamed work',
+      );
+
+      await source.deleteSession('sess_old');
+      expect(client.lastDeletedId, 'sess_old');
+      expect(source.sessions.map((s) => s.id), ['sess_test']);
+      expect(source.sessionId, 'sess_test');
+      expect(source.canControl, isTrue);
+
+      source.dispose();
+    },
+  );
+
+  test('exports a HAR into the injected directory', () async {
+    final dir = Directory.systemTemp.createTempSync('htk-har-test-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client, exportDirectory: dir.path);
+    await source.start();
+
+    final path = await source.exportHar('sess_test', name: 'My API: test/run');
+    expect(client.lastExportedId, 'sess_test');
+    expect(path, '${dir.path}${Platform.pathSeparator}htk-my-api-test-run.har');
+    expect(File(path).readAsStringSync(), utf8.decode(client.exportBytes));
+
+    source.dispose();
+  });
+
+  testWidgets('renames, exports and deletes a historical session', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final dir = Directory.systemTemp.createTempSync('htk-har-widget-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final client = _FakeClient();
+    client.sessions = [...client.sessions, _historicalSession()];
+    final source = LiveCaptureSource(client, exportDirectory: dir.path);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.text('test'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('sess_old'), findsOneWidget);
+
+    // The active session offers no rename/delete actions.
+    expect(
+      find.byKey(const ValueKey('session-delete-sess_test')),
+      findsNothing,
+    );
+
+    await tester.tap(find.byKey(const ValueKey('session-rename-sess_old')));
+    await tester.pump();
+    await tester.enterText(
+      find.byKey(const ValueKey('session-rename-field-sess_old')),
+      'renamed work',
+    );
+    await tester.tap(
+      find.byKey(const ValueKey('session-rename-save-sess_old')),
+    );
+    await tester.pumpAndSettle();
+    expect(client.lastRenamedName, 'renamed work');
+    expect(find.text('renamed work'), findsOneWidget);
+    expect(find.text('old work'), findsNothing);
+
+    final expected = '${dir.path}${Platform.pathSeparator}htk-renamed-work.har';
+    // File I/O needs the real event loop; pumpAndSettle alone stays in the
+    // widget-test fake-async zone.
+    await tester.runAsync(() async {
+      await tester.tap(find.byKey(const ValueKey('session-export-sess_old')));
+      for (var i = 0; i < 100 && !File(expected).existsSync(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      // Let the write future's continuation (and its setState) run before the
+      // fake-async zone takes over again.
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    });
+    await tester.pumpAndSettle();
+    expect(client.lastExportedId, 'sess_old');
+    expect(File(expected).existsSync(), isTrue);
+    expect(find.textContaining('Saved $expected'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('session-delete-sess_old')));
+    await tester.pump();
+    expect(find.textContaining('Delete “renamed work”?'), findsOneWidget);
+    await tester.tap(
+      find.byKey(const ValueKey('session-delete-confirm-sess_old')),
+    );
+    await tester.pumpAndSettle();
+
+    expect(client.lastDeletedId, 'sess_old');
+    expect(find.text('renamed work'), findsNothing);
+    expect(find.text('sess_old'), findsNothing);
+    expect(source.sessionId, 'sess_test');
   });
 
   testWidgets('live screen renders rows and inspector', (tester) async {

@@ -3802,6 +3802,135 @@ class ExportSessionResponse extends $pb.GeneratedMessage {
   void clearSize() => $_clearField(2);
 }
 
+class RenameSessionRequest extends $pb.GeneratedMessage {
+  factory RenameSessionRequest({
+    $core.String? sessionId,
+    $core.String? name,
+  }) {
+    final result = RenameSessionRequest._();
+    if (sessionId != null) result.sessionId = sessionId;
+    if (name != null) result.name = name;
+    return result;
+  }
+
+  RenameSessionRequest._();
+
+  factory RenameSessionRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      RenameSessionRequest()..mergeFromBuffer(data, registry);
+  factory RenameSessionRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      RenameSessionRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'RenameSessionRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: RenameSessionRequest.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'sessionId')
+    ..aOS(2, _omitFieldNames ? '' : 'name')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  RenameSessionRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  RenameSessionRequest copyWith(void Function(RenameSessionRequest) updates) =>
+      super.copyWith((message) => updates(message as RenameSessionRequest))
+          as RenameSessionRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated(
+      'Use RenameSessionRequest() / RenameSessionRequest.new instead')
+  static RenameSessionRequest create() => RenameSessionRequest._();
+  static $pb.GeneratedMessage $_createMessage() => RenameSessionRequest._();
+  @$core.override
+  RenameSessionRequest createEmptyInstance() => RenameSessionRequest._();
+  @$core.pragma('dart2js:noInline')
+  static RenameSessionRequest getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<RenameSessionRequest>(
+          RenameSessionRequest.$_createMessage);
+  static RenameSessionRequest? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get sessionId => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set sessionId($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasSessionId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearSessionId() => $_clearField(1);
+
+  /// Trimmed, non-empty display name.
+  @$pb.TagNumber(2)
+  $core.String get name => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set name($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasName() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearName() => $_clearField(2);
+}
+
+class DeleteSessionRequest extends $pb.GeneratedMessage {
+  factory DeleteSessionRequest({
+    $core.String? sessionId,
+  }) {
+    final result = DeleteSessionRequest._();
+    if (sessionId != null) result.sessionId = sessionId;
+    return result;
+  }
+
+  DeleteSessionRequest._();
+
+  factory DeleteSessionRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      DeleteSessionRequest()..mergeFromBuffer(data, registry);
+  factory DeleteSessionRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      DeleteSessionRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'DeleteSessionRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: DeleteSessionRequest.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'sessionId')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  DeleteSessionRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  DeleteSessionRequest copyWith(void Function(DeleteSessionRequest) updates) =>
+      super.copyWith((message) => updates(message as DeleteSessionRequest))
+          as DeleteSessionRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated(
+      'Use DeleteSessionRequest() / DeleteSessionRequest.new instead')
+  static DeleteSessionRequest create() => DeleteSessionRequest._();
+  static $pb.GeneratedMessage $_createMessage() => DeleteSessionRequest._();
+  @$core.override
+  DeleteSessionRequest createEmptyInstance() => DeleteSessionRequest._();
+  @$core.pragma('dart2js:noInline')
+  static DeleteSessionRequest getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<DeleteSessionRequest>(
+          DeleteSessionRequest.$_createMessage);
+  static DeleteSessionRequest? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get sessionId => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set sessionId($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasSessionId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearSessionId() => $_clearField(1);
+}
+
 class BeginPairingRequest extends $pb.GeneratedMessage {
   factory BeginPairingRequest({
     $core.String? deviceName,

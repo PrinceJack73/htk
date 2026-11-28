@@ -165,6 +165,23 @@ class CaptureServiceClient extends $grpc.Client {
     return $createUnaryCall(_$exportSession, request, options: options);
   }
 
+  /// Rename any stored session, including the active one.
+  $grpc.ResponseFuture<$0.Session> renameSession(
+    $0.RenameSessionRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$renameSession, request, options: options);
+  }
+
+  /// Delete a historical session, its exchanges, frames and unreferenced
+  /// bodies. The active session is rejected with FAILED_PRECONDITION.
+  $grpc.ResponseFuture<$0.Empty> deleteSession(
+    $0.DeleteSessionRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$deleteSession, request, options: options);
+  }
+
   // method descriptors
 
   static final _$getStatus = $grpc.ClientMethod<$0.Empty, $0.DaemonStatus>(
@@ -256,6 +273,16 @@ class CaptureServiceClient extends $grpc.Client {
           '/htk.v1.CaptureService/ExportSession',
           ($0.ExportSessionRequest value) => value.writeToBuffer(),
           $0.ExportSessionResponse.fromBuffer);
+  static final _$renameSession =
+      $grpc.ClientMethod<$0.RenameSessionRequest, $0.Session>(
+          '/htk.v1.CaptureService/RenameSession',
+          ($0.RenameSessionRequest value) => value.writeToBuffer(),
+          $0.Session.fromBuffer);
+  static final _$deleteSession =
+      $grpc.ClientMethod<$0.DeleteSessionRequest, $0.Empty>(
+          '/htk.v1.CaptureService/DeleteSession',
+          ($0.DeleteSessionRequest value) => value.writeToBuffer(),
+          $0.Empty.fromBuffer);
 }
 
 @$pb.GrpcServiceName('htk.v1.CaptureService')
@@ -408,6 +435,22 @@ abstract class CaptureServiceBase extends $grpc.Service {
             ($core.List<$core.int> value) =>
                 $0.ExportSessionRequest.fromBuffer(value),
             ($0.ExportSessionResponse value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.RenameSessionRequest, $0.Session>(
+        'RenameSession',
+        renameSession_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.RenameSessionRequest.fromBuffer(value),
+        ($0.Session value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.DeleteSessionRequest, $0.Empty>(
+        'DeleteSession',
+        deleteSession_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.DeleteSessionRequest.fromBuffer(value),
+        ($0.Empty value) => value.writeToBuffer()));
   }
 
   $async.Future<$0.DaemonStatus> getStatus_Pre(
@@ -558,6 +601,22 @@ abstract class CaptureServiceBase extends $grpc.Service {
 
   $async.Future<$0.ExportSessionResponse> exportSession(
       $grpc.ServiceCall call, $0.ExportSessionRequest request);
+
+  $async.Future<$0.Session> renameSession_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.RenameSessionRequest> $request) async {
+    return renameSession($call, await $request);
+  }
+
+  $async.Future<$0.Session> renameSession(
+      $grpc.ServiceCall call, $0.RenameSessionRequest request);
+
+  $async.Future<$0.Empty> deleteSession_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.DeleteSessionRequest> $request) async {
+    return deleteSession($call, await $request);
+  }
+
+  $async.Future<$0.Empty> deleteSession(
+      $grpc.ServiceCall call, $0.DeleteSessionRequest request);
 }
 
 @$pb.GrpcServiceName('htk.v1.PairingService')

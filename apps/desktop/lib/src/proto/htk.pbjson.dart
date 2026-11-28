@@ -1135,6 +1135,32 @@ final $typed_data.Uint8List exportSessionResponseDescriptor = $convert.base64Dec
     'ChVFeHBvcnRTZXNzaW9uUmVzcG9uc2USFwoHYmxvYl9pZBgBIAEoCVIGYmxvYklkEhIKBHNpem'
     'UYAiABKARSBHNpemU=');
 
+@$core.Deprecated('Use renameSessionRequestDescriptor instead')
+const RenameSessionRequest$json = {
+  '1': 'RenameSessionRequest',
+  '2': [
+    {'1': 'session_id', '3': 1, '4': 1, '5': 9, '10': 'sessionId'},
+    {'1': 'name', '3': 2, '4': 1, '5': 9, '10': 'name'},
+  ],
+};
+
+/// Descriptor for `RenameSessionRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List renameSessionRequestDescriptor = $convert.base64Decode(
+    'ChRSZW5hbWVTZXNzaW9uUmVxdWVzdBIdCgpzZXNzaW9uX2lkGAEgASgJUglzZXNzaW9uSWQSEg'
+    'oEbmFtZRgCIAEoCVIEbmFtZQ==');
+
+@$core.Deprecated('Use deleteSessionRequestDescriptor instead')
+const DeleteSessionRequest$json = {
+  '1': 'DeleteSessionRequest',
+  '2': [
+    {'1': 'session_id', '3': 1, '4': 1, '5': 9, '10': 'sessionId'},
+  ],
+};
+
+/// Descriptor for `DeleteSessionRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List deleteSessionRequestDescriptor = $convert.base64Decode(
+    'ChREZWxldGVTZXNzaW9uUmVxdWVzdBIdCgpzZXNzaW9uX2lkGAEgASgJUglzZXNzaW9uSWQ=');
+
 @$core.Deprecated('Use beginPairingRequestDescriptor instead')
 const BeginPairingRequest$json = {
   '1': 'BeginPairingRequest',

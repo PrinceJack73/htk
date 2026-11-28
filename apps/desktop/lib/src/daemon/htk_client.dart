@@ -55,6 +55,9 @@ abstract class CaptureClient {
   Future<Session> startSession({String name});
   Future<Session> pauseSession();
   Future<Session> resumeSession();
+  Future<Session> renameSession(String sessionId, String name);
+  Future<void> deleteSession(String sessionId);
+  Future<ExportSessionResponse> exportSession(String sessionId);
   Stream<CaptureEvent> events({Filter? filter, String sessionId});
   Future<Uint8List> blob(String blobId, {int offset, int length});
   Future<void> close();
@@ -249,6 +252,34 @@ class HtkClient implements CaptureClient {
   @override
   Future<Session> resumeSession() {
     return _stub.resumeSession(SessionControlRequest(), options: _options);
+  }
+
+  @override
+  Future<Session> renameSession(String sessionId, String name) {
+    return _stub.renameSession(
+      RenameSessionRequest(sessionId: sessionId, name: name),
+      options: _options,
+    );
+  }
+
+  @override
+  Future<void> deleteSession(String sessionId) async {
+    await _stub.deleteSession(
+      DeleteSessionRequest(sessionId: sessionId),
+      options: _options,
+    );
+  }
+
+  /// Build a HAR server-side; the result is a stored blob plus its size.
+  @override
+  Future<ExportSessionResponse> exportSession(String sessionId) {
+    return _stub.exportSession(
+      ExportSessionRequest(
+        sessionId: sessionId,
+        format: ExportFormat.EXPORT_FORMAT_HAR,
+      ),
+      options: _options,
+    );
   }
 
   @override

@@ -44,9 +44,13 @@ class _LiveExchange {
 }
 
 class LiveCaptureSource extends ChangeNotifier {
-  LiveCaptureSource(this.client);
+  LiveCaptureSource(this.client, {this.exportDirectory});
 
   final CaptureClient client;
+
+  /// Where HAR exports are written. Defaults to `$HOME/Downloads` (created if
+  /// missing), falling back to `$HOME`; tests inject a temp directory.
+  final String? exportDirectory;
 
   final List<String> _order = [];
   final Map<String, _LiveExchange> _exchanges = {};
@@ -346,6 +350,93 @@ class LiveCaptureSource extends ChangeNotifier {
       error = '$exception';
       notifyListeners();
     }
+  }
+
+  /// Rename a session (the active one included) and refresh the picker.
+  Future<void> renameSession(String id, String name) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError.value(name, 'name', 'Session name must not be empty');
+    }
+    await client.renameSession(id, trimmed);
+    await refreshSessions();
+  }
+
+  /// Delete a historical session and drop it from the picker. When the deleted
+  /// session was selected, return to the active session (or an empty view when
+  /// no session is recording).
+  Future<void> deleteSession(String id) async {
+    if (id == activeSessionId) {
+      throw StateError('The active session cannot be deleted');
+    }
+    await client.deleteSession(id);
+    final wasSelected = sessionId == id;
+    await refreshSessions();
+    if (!wasSelected) {
+      notifyListeners();
+      return;
+    }
+
+    final fallback = activeSessionId;
+    if (fallback != null && fallback != id) {
+      await selectSession(fallback);
+      return;
+    }
+    await _subscription?.cancel();
+    _subscription = null;
+    sessionId = null;
+    selected = -1;
+    _searchRequest++;
+    searchQuery = null;
+    searchError = null;
+    _resetRows();
+    notifyListeners();
+  }
+
+  /// Export a session as HAR: ask the daemon for the blob, fetch it, and write
+  /// `htk-<safe-session-name>.har` into the export directory. Returns the
+  /// absolute path.
+  Future<String> exportHar(String id, {String name = ''}) async {
+    final response = await client.exportSession(id);
+    final bytes = await client.blob(response.blobId);
+    final label = name.trim().isEmpty ? id : name;
+    final path = _exportPath(label);
+    final file = File(path);
+    await file.parent.create(recursive: true);
+    await file.writeAsBytes(bytes, flush: true);
+    return path;
+  }
+
+  String _exportPath(String label) {
+    final directory = exportDirectory ?? _defaultExportDirectory();
+    return '$directory${Platform.pathSeparator}'
+        'htk-${safeHarName(label)}.har';
+  }
+
+  static String _defaultExportDirectory() {
+    final home = Platform.environment['HOME'];
+    if (home == null || home.isEmpty) return Directory.current.path;
+    final separator = Platform.pathSeparator;
+    final downloads = '$home${separator}Downloads';
+    try {
+      Directory(downloads).createSync(recursive: true);
+      return downloads;
+    } catch (_) {
+      return home;
+    }
+  }
+
+  /// Filesystem-safe stem for a HAR export file name.
+  static String safeHarName(String label) {
+    var safe = label
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9._-]+'), '-')
+        .replaceAll(RegExp('-{2,}'), '-')
+        .replaceAll(RegExp(r'^[-.]+'), '')
+        .replaceAll(RegExp(r'[-.]+$'), '');
+    if (safe.length > 80) safe = safe.substring(0, 80);
+    return safe.isEmpty ? 'session' : safe;
   }
 
   List<CapturedExchange> get rows => List.unmodifiable(_rows);

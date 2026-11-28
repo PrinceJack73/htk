@@ -68,6 +68,14 @@ pub struct PruneReport {
     pub blobs_removed: usize,
 }
 
+/// What an explicit session delete removed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteSessionReport {
+    pub exchanges_removed: usize,
+    pub frames_removed: usize,
+    pub blobs_removed: usize,
+}
+
 impl Store {
     /// Open (or create) a store rooted at `dir`. Metadata lives in
     /// `dir/htk.db`, bodies in `dir/blobs/ab/<sha256>`.
@@ -269,6 +277,69 @@ impl Store {
                 row_to_session,
             )
             .optional()?)
+    }
+
+    /// Rename a stored session (the active one included). Returns the updated
+    /// row, or `None` when the id is unknown.
+    pub fn rename_session(&self, id: &str, name: &str) -> Result<Option<SessionRow>> {
+        let connection = self.db.lock().expect("store mutex");
+        let updated = connection.execute(
+            "UPDATE sessions SET name = ?2 WHERE id = ?1",
+            params![id, name],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        Ok(connection
+            .query_row(
+                "SELECT id, name, started_at, ended_at, request_count, bytes_captured
+                 FROM sessions WHERE id = ?1",
+                params![id],
+                row_to_session,
+            )
+            .optional()?)
+    }
+
+    /// Delete a session and everything it owns: exchanges, WebSocket frames,
+    /// and every blob no remaining exchange references. Content-addressed
+    /// bodies shared with other sessions survive. Returns `None` for an unknown
+    /// id.
+    ///
+    /// Unlike [`Store::prune`], this has no grace period: the caller asked for
+    /// the data to go away now, and bodies orphaned by the delete are exactly
+    /// what should disappear. An exported HAR already fetched by a client is
+    /// unaffected.
+    pub fn delete_session(&self, id: &str) -> Result<Option<DeleteSessionReport>> {
+        let mut report = DeleteSessionReport::default();
+        let mut connection = self.db.lock().expect("store mutex");
+        let transaction = connection.transaction()?;
+
+        let exists = transaction
+            .query_row("SELECT 1 FROM sessions WHERE id = ?1", params![id], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()?
+            .is_some();
+        if !exists {
+            return Ok(None);
+        }
+
+        report.frames_removed = transaction.execute(
+            "DELETE FROM ws_frames WHERE exchange_id IN (
+                SELECT id FROM exchanges WHERE session_id = ?1)",
+            params![id],
+        )?;
+        report.exchanges_removed =
+            transaction.execute("DELETE FROM exchanges WHERE session_id = ?1", params![id])?;
+        transaction.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+        let orphans = gc_blobs(&transaction, None)?;
+        report.blobs_removed = orphans.len();
+
+        transaction.commit()?;
+        drop(connection);
+
+        remove_blob_files(&self.blobs, &orphans);
+        Ok(Some(report))
     }
 
     pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionRow>> {
@@ -625,29 +696,13 @@ impl Store {
         }
 
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
-        let orphans: Vec<String> = {
-            let mut statement = transaction.prepare(
-                "SELECT id FROM blobs WHERE created_at < ?1 AND id NOT IN (
-                    SELECT request_blob FROM exchanges WHERE request_blob IS NOT NULL
-                    UNION
-                    SELECT response_blob FROM exchanges WHERE response_blob IS NOT NULL)",
-            )?;
-            let rows = statement.query_map(params![cutoff], |row| row.get::<_, String>(0))?;
-            rows.filter_map(Result::ok).collect()
-        };
-        for id in &orphans {
-            transaction.execute("DELETE FROM blobs WHERE id = ?1", params![id])?;
-        }
+        let orphans = gc_blobs(&transaction, Some(&cutoff))?;
         report.blobs_removed = orphans.len();
 
         transaction.commit()?;
         drop(connection);
 
-        for id in &orphans {
-            if id.len() >= 2 {
-                let _ = fs::remove_file(self.blobs.join(&id[..2]).join(id));
-            }
-        }
+        remove_blob_files(&self.blobs, &orphans);
         Ok(report)
     }
 
@@ -672,6 +727,36 @@ impl Store {
         ))?;
         let rows = statement.query_map(params![session_id], row_to_exchange)?;
         Ok(rows.filter_map(Result::ok).collect())
+    }
+}
+
+/// Delete blob metadata rows no exchange references any more. `cutoff`
+/// restricts the pass to blobs created before that RFC 3339 timestamp (the
+/// prune grace period); `None` collects every orphan. Returns the ids removed
+/// from the database so the caller can unlink their files after commit.
+fn gc_blobs(connection: &Connection, cutoff: Option<&str>) -> Result<Vec<String>> {
+    let mut statement = connection.prepare(
+        "SELECT id FROM blobs
+         WHERE (?1 IS NULL OR created_at < ?1)
+           AND id NOT IN (
+             SELECT request_blob FROM exchanges WHERE request_blob IS NOT NULL
+             UNION
+             SELECT response_blob FROM exchanges WHERE response_blob IS NOT NULL)",
+    )?;
+    let rows = statement.query_map(params![cutoff], |row| row.get::<_, String>(0))?;
+    let orphans: Vec<String> = rows.filter_map(Result::ok).collect();
+    for id in &orphans {
+        connection.execute("DELETE FROM blobs WHERE id = ?1", params![id])?;
+    }
+    Ok(orphans)
+}
+
+/// Unlink blob files after their metadata rows were committed.
+fn remove_blob_files(blobs: &Path, ids: &[String]) {
+    for id in ids {
+        if id.len() >= 2 {
+            let _ = fs::remove_file(blobs.join(&id[..2]).join(id));
+        }
     }
 }
 
@@ -1152,6 +1237,93 @@ mod tests {
             store.get_blob(&kept.id).expect("kept").expect("present"),
             b"kept"
         );
+    }
+
+    #[test]
+    fn renames_sessions() {
+        let store = temp_store("rename");
+        let session = store.create_session("before").expect("session");
+
+        let renamed = store
+            .rename_session(&session.id, "after")
+            .expect("rename")
+            .expect("exists");
+        assert_eq!(renamed.name, "after");
+        assert_eq!(
+            store.session(&session.id).expect("get").expect("row").name,
+            "after"
+        );
+        assert!(store
+            .rename_session("sess_missing", "x")
+            .expect("miss")
+            .is_none());
+    }
+
+    #[test]
+    fn deleting_a_session_cascades_exchanges_frames_and_orphan_blobs() {
+        let store = temp_store("delete-session");
+        let doomed = store.create_session("doomed").expect("doomed");
+        let kept = store.create_session("kept").expect("kept");
+        let shared = store.put_blob(b"shared body").expect("shared");
+        let orphan = store.put_blob(b"doomed only").expect("orphan");
+
+        let mut gone_a = exchange("ex_gone_a");
+        gone_a.session_id = Some(doomed.id.clone());
+        gone_a.response_body = Some(shared.clone());
+        let mut gone_b = exchange("ex_gone_b");
+        gone_b.session_id = Some(doomed.id.clone());
+        gone_b.response_body = Some(orphan.clone());
+        let mut survivor = exchange("ex_survivor");
+        survivor.session_id = Some(kept.id.clone());
+        survivor.request_body = Some(shared.clone());
+        store
+            .insert_batch(&[gone_a, gone_b, survivor])
+            .expect("batch");
+
+        let frames = [WsFrameRow {
+            sequence: 0,
+            client_to_server: true,
+            opcode: 1,
+            length: 4,
+            timestamp_ms: 1,
+            preview: b"ping".to_vec(),
+            truncated: false,
+        }];
+        store
+            .insert_ws_frames("ex_gone_a", &frames)
+            .expect("doomed frames");
+        store
+            .insert_ws_frames("ex_survivor", &frames)
+            .expect("kept frames");
+
+        let report = store
+            .delete_session(&doomed.id)
+            .expect("delete")
+            .expect("existed");
+        assert_eq!(report.exchanges_removed, 2);
+        assert_eq!(report.frames_removed, 1);
+        assert_eq!(report.blobs_removed, 1);
+        assert!(store.session(&doomed.id).expect("get").is_none());
+        assert!(store
+            .session_exchanges(&doomed.id)
+            .expect("exchanges")
+            .is_empty());
+        assert!(store.ws_frames("ex_gone_a", 10).expect("frames").is_empty());
+        assert!(store.get_blob(&orphan.id).expect("orphan").is_none());
+        assert_eq!(
+            store.get_blob(&shared.id).expect("shared").expect("kept"),
+            b"shared body"
+        );
+        assert_eq!(
+            store
+                .ws_frames("ex_survivor", 10)
+                .expect("kept frames")
+                .len(),
+            1
+        );
+        let kept = store.session(&kept.id).expect("get").expect("kept");
+        assert_eq!(kept.request_count, 1);
+        assert!(store.delete_session(&doomed.id).expect("again").is_none());
     }
 
     #[test]

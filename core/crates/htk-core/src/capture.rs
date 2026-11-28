@@ -364,6 +364,24 @@ impl CaptureBus {
         }
     }
 
+    /// Rename a session in the store and keep the live active-session copy in
+    /// sync so pause/resume/stop report the new name immediately.
+    pub fn rename_session(&self, id: &str, name: &str) -> anyhow::Result<Option<SessionRow>> {
+        let Some(store) = &self.store else {
+            bail!("session control requires a store");
+        };
+        let renamed = store.rename_session(id, name)?;
+        if renamed.is_some() {
+            let mut active = self.active.lock().expect("active lock");
+            if let Some(session) = active.as_mut() {
+                if session.id == id {
+                    session.name = name.to_string();
+                }
+            }
+        }
+        Ok(renamed)
+    }
+
     /// Exchanges recorded in a session, oldest first (store order).
     /// Persist WebSocket frame metadata for a captured upgrade.
     pub fn record_frames(&self, exchange_id: &str, frames: &[WsFrameRow]) {

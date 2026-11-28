@@ -7,7 +7,7 @@ the capture UI still needs to be built out.
 
 | Piece | State |
 |---|---|
-| Dart gRPC client (`lib/src/daemon/htk_client.dart`) | connect + bearer token, `StartSession`, `StreamEvents`, `GetBlobRange` |
+| Dart gRPC client (`lib/src/daemon/htk_client.dart`) | connect + bearer token, `StartSession`, `StreamEvents`, `GetBlobRange`, `RenameSession`, `DeleteSession`, `ExportSession` |
 | Live model (`lib/src/daemon/live_capture.dart`) | maps events onto rows, lazy body fetch, dropped-event counter |
 | Live screen (`lib/screens/live_capture_screen.dart`) | virtualised list, header/body/overview inspector, connection states |
 | Entry point (`lib/main.dart`) | plain `flutter run -d macos` starts the live UI; `-t lib/live_main.dart` is an alias |
@@ -20,7 +20,7 @@ the capture UI still needs to be built out.
 | Filter bar | a client-side strip under the column header filters the rows currently shown (live or search results) by method (Any/GET/POST/PUT/PATCH/DELETE/Other), status class (2xx–5xx) and case-insensitive host text; shows visible/total, a Clear action, and a filter-specific empty state |
 | Saved views | the filter bar's **Views** panel saves/applies/deletes named method/status/host sets in `~/.htk/views.json` (directories created on demand; missing or malformed files fall back to none); the store path is injectable for tests |
 | Retention | newest 50 finished sessions and 20k exchanges per session by default (`--max-sessions`, `--max-session-exchanges`), applied at daemon startup and when a session stops; unreferenced bodies are removed after 24 h |
-| Session picker | command-bar session chip opens a list with state and counts; selecting loads the stored exchanges and follows live updates only for the active session |
+| Session picker | command-bar session chip opens a list with state and counts; selecting loads the stored exchanges and follows live updates only for the active session. Historical sessions get inline **Rename** (trimmed, non-empty; the active session is renamed too), **Export HAR** (`ExportSession` + blob fetch, written to `~/Downloads/htk-<safe-name>.har`, creating Downloads if missing and falling back to `$HOME`) and **Delete** with a confirmation step (the active session has no actions); deleting the selected historical session returns to the active one |
 | Pause/resume + auto-follow | toolbar toggle; pause keeps the session and subscription, resume continues it; Follow is scroll-aware (turns off when you scroll away from the bottom and back on when you return) and scrolls to new rows |
 | Keyboard navigation | Cmd/Ctrl+F focuses search, Escape clears it, Up/Down step the row selection (clamped) and keep the row visible; arrows are ignored while a text field has focus |
 | Trailers | the Headers tab shows read-only `Request trailers` / `Response trailers` tables when present (gRPC status, checksums); the command-bar search covers them |

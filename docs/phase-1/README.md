@@ -37,6 +37,7 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | Bounded, batched capture writer; JSONL + SQLite off the request path | `capture.rs` / `store.rs` tests; `docs/phase-1/batching.md` |
 | Replay (`ReplayExchange` / `htk replay`) | direct-to-origin HTTP/1.1; header overrides (replace/append) and removals, body override; replays are recorded as new exchanges with the headers actually sent |
 | HAR 1.2 export (`ExportSession` / `htk export`) | text inlined, binary base64; 3 unit tests + daemon e2e |
+| Session rename + delete (`RenameSession` / `DeleteSession`, `htk sessions rename/delete`) | rename trims the name, rejects blank input and also updates the active session's live copy; delete rejects the active/recording session with `FAILED_PRECONDITION`, then removes its exchanges, WebSocket frames and every blob no remaining exchange references (shared content-addressed bodies survive). Blob GC is shared with `prune`, which keeps its 1-day grace; explicit deletes collect orphans immediately | store tests (cascade, shared blob survival, orphan removal), daemon RPC tests (active delete rejected, rename trims/syncs), desktop widget tests |
 
 ## Next
 
