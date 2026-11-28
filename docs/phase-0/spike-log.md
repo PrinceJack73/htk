@@ -104,6 +104,29 @@ Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are
   adds/removes headers; response headers are edited/removed on the wire; an h2 client receives a mock; a
   hand edit of `rules.json` changes the mock status after reload.
 
+## S1ac — Rules follow-ups (cumulative, response rewrite, WebSockets, breakpoints): **PASS**
+
+- **Cumulative matching.** `RuleStore::matching_rules` returns every enabled match in file order and both
+  client paths apply them in sequence: request header set/remove accumulate, delays sum and clamp at 10 s,
+  the last redirect wins, and the first mock stops later rules. Response header actions from every applied
+  rule run in order. The editor copy now says "All matches apply in order; first mock wins".
+- **Response rewriting.** `response_status` (validated 100..=599) and `response_body` (UTF-8 text) rewrite
+  an upstream response on both client paths and for both upstream protocols. The body is buffered up to
+  10 MiB (h2 responses read all DATA before HEADERS), `Content-Encoding`/`Transfer-Encoding`/`Content-Length`
+  are replaced, a correct `Content-Length` is set, and the replacement is captured. Larger bodies skip the
+  override with a warning and relay normally.
+- **WebSockets.** RFC 8441 extended-CONNECT handshakes apply delay, request header set/remove and the last
+  redirect (rejecting non-http(s)), and response header actions edit the origin's 101 before capture.
+  Mocks do not apply to WebSockets in v1.
+- **Breakpoints.** `pause_request` registers the request in a shared `PauseStore` (method, URL, headers,
+  bounded body, rule name) and waits up to 120 s. `ListPaused`/`ResolvePaused` expose CONTINUE (with optional
+  header/body replacement) and ABORT (403, captured as `protocol=aborted`); a timeout continues unchanged.
+  The desktop rail's pause button opens the breakpoint panel.
+- Verified: cumulative headers reach the origin and post-mock rules do not run; 404 status-only and 201
+  body+status overrides through h1; h2 client override against h1/h2 origins; a 10 MiB+1 body skips the
+  override; a valid `wss` redirect/header rewrite on the extended CONNECT; continue/abort/timeout through
+  the proxy plus a daemon RPC round-trip.
+
 ## S1aa — Request trailers and trailer-aware search: **PASS**
 
 - Request trailers are no longer discarded: h1 chunked bodies parse them, h2 request streams read

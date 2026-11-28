@@ -2238,6 +2238,344 @@ class RulesDocument extends $pb.GeneratedMessage {
   void clearJson() => $_clearField(1);
 }
 
+class PausedRequest extends $pb.GeneratedMessage {
+  factory PausedRequest({
+    $core.String? id,
+    $core.String? method,
+    $core.String? url,
+    $core.Iterable<Header>? headers,
+    $core.List<$core.int>? body,
+    $fixnum.Int64? bodyBytes,
+    $core.bool? bodyTruncated,
+    $core.String? ruleName,
+    $fixnum.Int64? pausedAtUnixMs,
+  }) {
+    final result = PausedRequest._();
+    if (id != null) result.id = id;
+    if (method != null) result.method = method;
+    if (url != null) result.url = url;
+    if (headers != null) result.headers.addAll(headers);
+    if (body != null) result.body = body;
+    if (bodyBytes != null) result.bodyBytes = bodyBytes;
+    if (bodyTruncated != null) result.bodyTruncated = bodyTruncated;
+    if (ruleName != null) result.ruleName = ruleName;
+    if (pausedAtUnixMs != null) result.pausedAtUnixMs = pausedAtUnixMs;
+    return result;
+  }
+
+  PausedRequest._();
+
+  factory PausedRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      PausedRequest()..mergeFromBuffer(data, registry);
+  factory PausedRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      PausedRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'PausedRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: PausedRequest.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'id')
+    ..aOS(2, _omitFieldNames ? '' : 'method')
+    ..aOS(3, _omitFieldNames ? '' : 'url')
+    ..pPM<Header>(4, _omitFieldNames ? '' : 'headers',
+        subBuilder: Header.$_createMessage)
+    ..a<$core.List<$core.int>>(
+        5, _omitFieldNames ? '' : 'body', $pb.PbFieldType.OY)
+    ..a<$fixnum.Int64>(
+        6, _omitFieldNames ? '' : 'bodyBytes', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..aOB(7, _omitFieldNames ? '' : 'bodyTruncated')
+    ..aOS(8, _omitFieldNames ? '' : 'ruleName')
+    ..aInt64(9, _omitFieldNames ? '' : 'pausedAtUnixMs')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  PausedRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  PausedRequest copyWith(void Function(PausedRequest) updates) =>
+      super.copyWith((message) => updates(message as PausedRequest))
+          as PausedRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use PausedRequest() / PausedRequest.new instead')
+  static PausedRequest create() => PausedRequest._();
+  static $pb.GeneratedMessage $_createMessage() => PausedRequest._();
+  @$core.override
+  PausedRequest createEmptyInstance() => PausedRequest._();
+  @$core.pragma('dart2js:noInline')
+  static PausedRequest getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<PausedRequest>(
+          PausedRequest.$_createMessage);
+  static PausedRequest? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get id => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set id($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearId() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.String get method => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set method($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasMethod() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearMethod() => $_clearField(2);
+
+  @$pb.TagNumber(3)
+  $core.String get url => $_getSZ(2);
+  @$pb.TagNumber(3)
+  set url($core.String value) => $_setString(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasUrl() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearUrl() => $_clearField(3);
+
+  @$pb.TagNumber(4)
+  $pb.PbList<Header> get headers => $_getList(3);
+
+  /// Body preview, bounded by the daemon's max body size.
+  @$pb.TagNumber(5)
+  $core.List<$core.int> get body => $_getN(4);
+  @$pb.TagNumber(5)
+  set body($core.List<$core.int> value) => $_setBytes(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasBody() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearBody() => $_clearField(5);
+
+  @$pb.TagNumber(6)
+  $fixnum.Int64 get bodyBytes => $_getI64(5);
+  @$pb.TagNumber(6)
+  set bodyBytes($fixnum.Int64 value) => $_setInt64(5, value);
+  @$pb.TagNumber(6)
+  $core.bool hasBodyBytes() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearBodyBytes() => $_clearField(6);
+
+  @$pb.TagNumber(7)
+  $core.bool get bodyTruncated => $_getBF(6);
+  @$pb.TagNumber(7)
+  set bodyTruncated($core.bool value) => $_setBool(6, value);
+  @$pb.TagNumber(7)
+  $core.bool hasBodyTruncated() => $_has(6);
+  @$pb.TagNumber(7)
+  void clearBodyTruncated() => $_clearField(7);
+
+  @$pb.TagNumber(8)
+  $core.String get ruleName => $_getSZ(7);
+  @$pb.TagNumber(8)
+  set ruleName($core.String value) => $_setString(7, value);
+  @$pb.TagNumber(8)
+  $core.bool hasRuleName() => $_has(7);
+  @$pb.TagNumber(8)
+  void clearRuleName() => $_clearField(8);
+
+  @$pb.TagNumber(9)
+  $fixnum.Int64 get pausedAtUnixMs => $_getI64(8);
+  @$pb.TagNumber(9)
+  set pausedAtUnixMs($fixnum.Int64 value) => $_setInt64(8, value);
+  @$pb.TagNumber(9)
+  $core.bool hasPausedAtUnixMs() => $_has(8);
+  @$pb.TagNumber(9)
+  void clearPausedAtUnixMs() => $_clearField(9);
+}
+
+class ListPausedRequest extends $pb.GeneratedMessage {
+  factory ListPausedRequest() => ListPausedRequest._();
+
+  ListPausedRequest._();
+
+  factory ListPausedRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ListPausedRequest()..mergeFromBuffer(data, registry);
+  factory ListPausedRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ListPausedRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'ListPausedRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: ListPausedRequest.$_createMessage)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ListPausedRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ListPausedRequest copyWith(void Function(ListPausedRequest) updates) =>
+      super.copyWith((message) => updates(message as ListPausedRequest))
+          as ListPausedRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use ListPausedRequest() / ListPausedRequest.new instead')
+  static ListPausedRequest create() => ListPausedRequest._();
+  static $pb.GeneratedMessage $_createMessage() => ListPausedRequest._();
+  @$core.override
+  ListPausedRequest createEmptyInstance() => ListPausedRequest._();
+  @$core.pragma('dart2js:noInline')
+  static ListPausedRequest getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<ListPausedRequest>(
+          ListPausedRequest.$_createMessage);
+  static ListPausedRequest? _defaultInstance;
+}
+
+class ListPausedResponse extends $pb.GeneratedMessage {
+  factory ListPausedResponse({
+    $core.Iterable<PausedRequest>? requests,
+  }) {
+    final result = ListPausedResponse._();
+    if (requests != null) result.requests.addAll(requests);
+    return result;
+  }
+
+  ListPausedResponse._();
+
+  factory ListPausedResponse.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ListPausedResponse()..mergeFromBuffer(data, registry);
+  factory ListPausedResponse.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ListPausedResponse()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'ListPausedResponse',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: ListPausedResponse.$_createMessage)
+    ..pPM<PausedRequest>(1, _omitFieldNames ? '' : 'requests',
+        subBuilder: PausedRequest.$_createMessage)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ListPausedResponse clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ListPausedResponse copyWith(void Function(ListPausedResponse) updates) =>
+      super.copyWith((message) => updates(message as ListPausedResponse))
+          as ListPausedResponse;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use ListPausedResponse() / ListPausedResponse.new instead')
+  static ListPausedResponse create() => ListPausedResponse._();
+  static $pb.GeneratedMessage $_createMessage() => ListPausedResponse._();
+  @$core.override
+  ListPausedResponse createEmptyInstance() => ListPausedResponse._();
+  @$core.pragma('dart2js:noInline')
+  static ListPausedResponse getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<ListPausedResponse>(
+          ListPausedResponse.$_createMessage);
+  static ListPausedResponse? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $pb.PbList<PausedRequest> get requests => $_getList(0);
+}
+
+class ResolvePausedRequest extends $pb.GeneratedMessage {
+  factory ResolvePausedRequest({
+    $core.String? id,
+    PauseAction? action,
+    $core.Iterable<Header>? overrideHeaders,
+    $core.List<$core.int>? overrideBody,
+  }) {
+    final result = ResolvePausedRequest._();
+    if (id != null) result.id = id;
+    if (action != null) result.action = action;
+    if (overrideHeaders != null) result.overrideHeaders.addAll(overrideHeaders);
+    if (overrideBody != null) result.overrideBody = overrideBody;
+    return result;
+  }
+
+  ResolvePausedRequest._();
+
+  factory ResolvePausedRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ResolvePausedRequest()..mergeFromBuffer(data, registry);
+  factory ResolvePausedRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ResolvePausedRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'ResolvePausedRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: ResolvePausedRequest.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'id')
+    ..aE<PauseAction>(2, _omitFieldNames ? '' : 'action',
+        enumValues: PauseAction.values)
+    ..pPM<Header>(3, _omitFieldNames ? '' : 'overrideHeaders',
+        subBuilder: Header.$_createMessage)
+    ..a<$core.List<$core.int>>(
+        4, _omitFieldNames ? '' : 'overrideBody', $pb.PbFieldType.OY)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ResolvePausedRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ResolvePausedRequest copyWith(void Function(ResolvePausedRequest) updates) =>
+      super.copyWith((message) => updates(message as ResolvePausedRequest))
+          as ResolvePausedRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated(
+      'Use ResolvePausedRequest() / ResolvePausedRequest.new instead')
+  static ResolvePausedRequest create() => ResolvePausedRequest._();
+  static $pb.GeneratedMessage $_createMessage() => ResolvePausedRequest._();
+  @$core.override
+  ResolvePausedRequest createEmptyInstance() => ResolvePausedRequest._();
+  @$core.pragma('dart2js:noInline')
+  static ResolvePausedRequest getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<ResolvePausedRequest>(
+          ResolvePausedRequest.$_createMessage);
+  static ResolvePausedRequest? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get id => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set id($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearId() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  PauseAction get action => $_getN(1);
+  @$pb.TagNumber(2)
+  set action(PauseAction value) => $_setField(2, value);
+  @$pb.TagNumber(2)
+  $core.bool hasAction() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearAction() => $_clearField(2);
+
+  /// Replace the request headers when non-empty; leave the originals otherwise.
+  @$pb.TagNumber(3)
+  $pb.PbList<Header> get overrideHeaders => $_getList(2);
+
+  /// Replace the request body when present.
+  @$pb.TagNumber(4)
+  $core.List<$core.int> get overrideBody => $_getN(3);
+  @$pb.TagNumber(4)
+  set overrideBody($core.List<$core.int> value) => $_setBytes(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasOverrideBody() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearOverrideBody() => $_clearField(4);
+}
+
 class WebSocketFramesRequest extends $pb.GeneratedMessage {
   factory WebSocketFramesRequest({
     $core.String? exchangeId,

@@ -21,8 +21,9 @@ use htk_proto::v1::{
     capture_service_server::{CaptureService, CaptureServiceServer},
     BlobChunk, CaptureEvent, CaptureStats, DaemonStatus, Empty, ExchangeCompleted, ExchangeHeaders,
     ExchangeStarted, ExportFormat, ExportSessionRequest, ExportSessionResponse, Filter,
-    GetBlobRangeRequest, GetRulesRequest, Header as ProtoHeader, ListSessionsRequest,
-    ListSessionsResponse, ReplayExchangeRequest, ReplayResult, RulesDocument,
+    GetBlobRangeRequest, GetRulesRequest, Header as ProtoHeader, ListPausedRequest,
+    ListPausedResponse, ListSessionsRequest, ListSessionsResponse, PauseAction, PausedRequest,
+    ReplayExchangeRequest, ReplayResult, ResolvePausedRequest, RulesDocument,
     SearchExchangesRequest, SearchExchangesResponse, Session, SessionControlRequest,
     SessionExchangesRequest, SessionExchangesResponse, SessionState, SetRulesRequest,
     StartSessionRequest, StopSessionRequest, StoredExchange, StreamEventsRequest, Timing,
@@ -98,6 +99,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         )?))
     };
     let rules = Arc::new(htk_core::RuleStore::open(&config.rules)?);
+    let pause = Arc::new(htk_core::PauseStore::default());
     let proxy_config = ProxyConfig {
         listen: config.proxy,
         ca,
@@ -107,6 +109,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         pool: std::sync::Arc::new(htk_core::UpstreamPool::default()),
         upstream_tls,
         rules: Some(Arc::clone(&rules)),
+        pause: Some(Arc::clone(&pause)),
     };
     tokio::spawn(async move {
         if let Err(error) = htk_core::run(proxy_config).await {
@@ -138,6 +141,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         capture,
         store,
         rules,
+        pause,
         retention: Retention {
             max_sessions: config.max_sessions,
             max_session_exchanges: config.max_session_exchanges,
@@ -210,6 +214,7 @@ struct Daemon {
     capture: CaptureBus,
     store: Arc<Store>,
     rules: Arc<htk_core::RuleStore>,
+    pause: Arc<htk_core::PauseStore>,
     retention: Retention,
     token: Arc<String>,
     sequence: Arc<AtomicU64>,
@@ -635,6 +640,73 @@ impl CaptureService for Daemon {
             .replace_json(&request.into_inner().json)
             .map_err(|error| Status::invalid_argument(format!("invalid rules: {error:#}")))?;
         Ok(Response::new(RulesDocument { json: document }))
+    }
+
+    async fn list_paused(
+        &self,
+        request: Request<ListPausedRequest>,
+    ) -> Result<Response<ListPausedResponse>, Status> {
+        authorize(&request, &self.token)?;
+        let requests = self
+            .pause
+            .list()
+            .into_iter()
+            .map(|paused| PausedRequest {
+                id: paused.id,
+                method: paused.method,
+                url: paused.url,
+                headers: to_proto_headers(&paused.headers),
+                body: paused.body,
+                body_bytes: paused.body_len as u64,
+                body_truncated: paused.body_truncated,
+                rule_name: paused.rule_name,
+                paused_at_unix_ms: paused.paused_at_unix_ms,
+            })
+            .collect();
+        Ok(Response::new(ListPausedResponse { requests }))
+    }
+
+    async fn resolve_paused(
+        &self,
+        request: Request<ResolvePausedRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        authorize(&request, &self.token)?;
+        let request = request.into_inner();
+        if request.id.is_empty() {
+            return Err(Status::invalid_argument("id is required"));
+        }
+        let action = PauseAction::try_from(request.action).unwrap_or(PauseAction::Unspecified);
+        let decision = match action {
+            PauseAction::Continue => htk_core::PauseDecision {
+                continue_request: true,
+                headers: (!request.override_headers.is_empty()).then(|| {
+                    request
+                        .override_headers
+                        .iter()
+                        .map(|header| (header.name.clone(), header.value.clone()))
+                        .collect()
+                }),
+                body: request.override_body.clone(),
+            },
+            PauseAction::Abort => htk_core::PauseDecision {
+                continue_request: false,
+                ..Default::default()
+            },
+            PauseAction::Unspecified => {
+                return Err(Status::invalid_argument("action must be CONTINUE or ABORT"))
+            }
+        };
+        self.pause
+            .resolve(&request.id, decision)
+            .map_err(|error| match error {
+                htk_core::PauseError::Unknown => {
+                    Status::not_found("no paused request with that id")
+                }
+                htk_core::PauseError::AlreadyResolved => {
+                    Status::failed_precondition("request was already resolved")
+                }
+            })?;
+        Ok(Response::new(Empty {}))
     }
 
     async fn search_exchanges(
@@ -1411,5 +1483,90 @@ mod tests {
             &Filter::default(),
             &exchange("GET", "http://x.test/", 200)
         ));
+    }
+
+    #[tokio::test]
+    async fn paused_requests_round_trip_over_rpcs() {
+        let dir = std::env::temp_dir().join(format!(
+            "htk-daemon-pause-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let capture = CaptureBus::open_with_store(&dir.join("capture.jsonl"), &dir.join("store"))
+            .expect("capture");
+        let store = Arc::new(Store::open(&dir.join("store")).expect("store"));
+        let rules = Arc::new(htk_core::RuleStore::open(&dir.join("rules.json")).expect("rules"));
+        let pause = Arc::new(htk_core::PauseStore::default());
+        let token = Arc::new("test-token".to_string());
+        let daemon = Daemon {
+            capture,
+            store,
+            rules,
+            pause: Arc::clone(&pause),
+            retention: Retention {
+                max_sessions: 0,
+                max_session_exchanges: 0,
+            },
+            token: Arc::clone(&token),
+            sequence: Arc::new(AtomicU64::new(0)),
+            status: DaemonStatus::default(),
+        };
+
+        let waiting = Arc::clone(&pause);
+        let task = tokio::spawn(async move {
+            waiting
+                .pause(htk_core::PausedRequest {
+                    id: "ex_pause".to_string(),
+                    method: "POST".to_string(),
+                    url: "https://api.test/items".to_string(),
+                    headers: vec![("x-original".to_string(), "1".to_string())],
+                    body: b"original".to_vec(),
+                    body_len: 8,
+                    body_truncated: false,
+                    rule_name: "pause".to_string(),
+                    paused_at_unix_ms: 1,
+                })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let listed = daemon
+            .list_paused(authorized(ListPausedRequest {}, &token).expect("authorized"))
+            .await
+            .expect("list")
+            .into_inner();
+        assert_eq!(listed.requests.len(), 1);
+        assert_eq!(listed.requests[0].method, "POST");
+        assert_eq!(listed.requests[0].body, b"original");
+
+        daemon
+            .resolve_paused(
+                authorized(
+                    ResolvePausedRequest {
+                        id: "ex_pause".to_string(),
+                        action: PauseAction::Continue as i32,
+                        override_headers: vec![ProtoHeader {
+                            name: "x-edited".to_string(),
+                            value: "1".to_string(),
+                            sensitive: false,
+                        }],
+                        override_body: Some(b"edited".to_vec()),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("resolve");
+
+        match task.await.expect("task") {
+            htk_core::PauseOutcome::Continue(decision) => {
+                assert_eq!(decision.body.as_deref(), Some(&b"edited"[..]));
+                assert_eq!(decision.headers.expect("headers")[0].0, "x-edited");
+            }
+            other => panic!("unexpected outcome {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

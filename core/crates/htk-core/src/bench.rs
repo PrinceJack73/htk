@@ -210,6 +210,7 @@ async fn start_proxy() -> Result<SocketAddr> {
             pool: std::sync::Arc::new(crate::upstream::UpstreamPool::default()),
             upstream_tls: None,
             rules: None,
+            pause: None,
         })
         .await;
     });

@@ -50,6 +50,21 @@ final $typed_data.Uint8List bodyKindDescriptor = $convert.base64Decode(
     'VTVBABEhYKEkJPRFlfS0lORF9SRVNQT05TRRACEh0KGUJPRFlfS0lORF9XRUJTT0NLRVRfRlJB'
     'TUUQAxIXChNCT0RZX0tJTkRfU1NFX0VWRU5UEAQ=');
 
+@$core.Deprecated('Use pauseActionDescriptor instead')
+const PauseAction$json = {
+  '1': 'PauseAction',
+  '2': [
+    {'1': 'PAUSE_ACTION_UNSPECIFIED', '2': 0},
+    {'1': 'PAUSE_ACTION_CONTINUE', '2': 1},
+    {'1': 'PAUSE_ACTION_ABORT', '2': 2},
+  ],
+};
+
+/// Descriptor for `PauseAction`. Decode as a `google.protobuf.EnumDescriptorProto`.
+final $typed_data.Uint8List pauseActionDescriptor = $convert.base64Decode(
+    'CgtQYXVzZUFjdGlvbhIcChhQQVVTRV9BQ1RJT05fVU5TUEVDSUZJRUQQABIZChVQQVVTRV9BQ1'
+    'RJT05fQ09OVElOVUUQARIWChJQQVVTRV9BQ1RJT05fQUJPUlQQAg==');
+
 @$core.Deprecated('Use exportFormatDescriptor instead')
 const ExportFormat$json = {
   '1': 'ExportFormat',
@@ -655,6 +670,110 @@ const RulesDocument$json = {
 /// Descriptor for `RulesDocument`. Decode as a `google.protobuf.DescriptorProto`.
 final $typed_data.Uint8List rulesDocumentDescriptor =
     $convert.base64Decode('Cg1SdWxlc0RvY3VtZW50EhIKBGpzb24YASABKAlSBGpzb24=');
+
+@$core.Deprecated('Use pausedRequestDescriptor instead')
+const PausedRequest$json = {
+  '1': 'PausedRequest',
+  '2': [
+    {'1': 'id', '3': 1, '4': 1, '5': 9, '10': 'id'},
+    {'1': 'method', '3': 2, '4': 1, '5': 9, '10': 'method'},
+    {'1': 'url', '3': 3, '4': 1, '5': 9, '10': 'url'},
+    {
+      '1': 'headers',
+      '3': 4,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.Header',
+      '10': 'headers'
+    },
+    {'1': 'body', '3': 5, '4': 1, '5': 12, '10': 'body'},
+    {'1': 'body_bytes', '3': 6, '4': 1, '5': 4, '10': 'bodyBytes'},
+    {'1': 'body_truncated', '3': 7, '4': 1, '5': 8, '10': 'bodyTruncated'},
+    {'1': 'rule_name', '3': 8, '4': 1, '5': 9, '10': 'ruleName'},
+    {'1': 'paused_at_unix_ms', '3': 9, '4': 1, '5': 3, '10': 'pausedAtUnixMs'},
+  ],
+};
+
+/// Descriptor for `PausedRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List pausedRequestDescriptor = $convert.base64Decode(
+    'Cg1QYXVzZWRSZXF1ZXN0Eg4KAmlkGAEgASgJUgJpZBIWCgZtZXRob2QYAiABKAlSBm1ldGhvZB'
+    'IQCgN1cmwYAyABKAlSA3VybBIoCgdoZWFkZXJzGAQgAygLMg4uaHRrLnYxLkhlYWRlclIHaGVh'
+    'ZGVycxISCgRib2R5GAUgASgMUgRib2R5Eh0KCmJvZHlfYnl0ZXMYBiABKARSCWJvZHlCeXRlcx'
+    'IlCg5ib2R5X3RydW5jYXRlZBgHIAEoCFINYm9keVRydW5jYXRlZBIbCglydWxlX25hbWUYCCAB'
+    'KAlSCHJ1bGVOYW1lEikKEXBhdXNlZF9hdF91bml4X21zGAkgASgDUg5wYXVzZWRBdFVuaXhNcw'
+    '==');
+
+@$core.Deprecated('Use listPausedRequestDescriptor instead')
+const ListPausedRequest$json = {
+  '1': 'ListPausedRequest',
+};
+
+/// Descriptor for `ListPausedRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List listPausedRequestDescriptor =
+    $convert.base64Decode('ChFMaXN0UGF1c2VkUmVxdWVzdA==');
+
+@$core.Deprecated('Use listPausedResponseDescriptor instead')
+const ListPausedResponse$json = {
+  '1': 'ListPausedResponse',
+  '2': [
+    {
+      '1': 'requests',
+      '3': 1,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.PausedRequest',
+      '10': 'requests'
+    },
+  ],
+};
+
+/// Descriptor for `ListPausedResponse`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List listPausedResponseDescriptor = $convert.base64Decode(
+    'ChJMaXN0UGF1c2VkUmVzcG9uc2USMQoIcmVxdWVzdHMYASADKAsyFS5odGsudjEuUGF1c2VkUm'
+    'VxdWVzdFIIcmVxdWVzdHM=');
+
+@$core.Deprecated('Use resolvePausedRequestDescriptor instead')
+const ResolvePausedRequest$json = {
+  '1': 'ResolvePausedRequest',
+  '2': [
+    {'1': 'id', '3': 1, '4': 1, '5': 9, '10': 'id'},
+    {
+      '1': 'action',
+      '3': 2,
+      '4': 1,
+      '5': 14,
+      '6': '.htk.v1.PauseAction',
+      '10': 'action'
+    },
+    {
+      '1': 'override_headers',
+      '3': 3,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.Header',
+      '10': 'overrideHeaders'
+    },
+    {
+      '1': 'override_body',
+      '3': 4,
+      '4': 1,
+      '5': 12,
+      '9': 0,
+      '10': 'overrideBody',
+      '17': true
+    },
+  ],
+  '8': [
+    {'1': '_override_body'},
+  ],
+};
+
+/// Descriptor for `ResolvePausedRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List resolvePausedRequestDescriptor = $convert.base64Decode(
+    'ChRSZXNvbHZlUGF1c2VkUmVxdWVzdBIOCgJpZBgBIAEoCVICaWQSKwoGYWN0aW9uGAIgASgOMh'
+    'MuaHRrLnYxLlBhdXNlQWN0aW9uUgZhY3Rpb24SOQoQb3ZlcnJpZGVfaGVhZGVycxgDIAMoCzIO'
+    'Lmh0ay52MS5IZWFkZXJSD292ZXJyaWRlSGVhZGVycxIoCg1vdmVycmlkZV9ib2R5GAQgASgMSA'
+    'BSDG92ZXJyaWRlQm9keYgBAUIQCg5fb3ZlcnJpZGVfYm9keQ==');
 
 @$core.Deprecated('Use webSocketFramesRequestDescriptor instead')
 const WebSocketFramesRequest$json = {

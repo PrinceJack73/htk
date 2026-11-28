@@ -390,6 +390,7 @@ async fn start_proxy(dir: &std::path::Path, rules: Arc<RuleStore>) -> SocketAddr
             pool: Arc::new(UpstreamPool::default()),
             upstream_tls: None,
             rules: Some(rules),
+            pause: None,
         })
         .await;
     });

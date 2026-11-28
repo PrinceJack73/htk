@@ -43,6 +43,7 @@ class _RulesOverlayState extends State<RulesOverlay> {
   int _selected = -1;
   bool _enabled = true;
   bool _hasMock = false;
+  bool _pauseRequest = false;
   bool _loading = true;
   bool _saving = false;
   String? _error;
@@ -133,6 +134,7 @@ class _RulesOverlayState extends State<RulesOverlay> {
     setState(() {
       _enabled = rule.enabled;
       _hasMock = rule.mock != null;
+      _pauseRequest = rule.pauseRequest;
     });
   }
 
@@ -161,6 +163,7 @@ class _RulesOverlayState extends State<RulesOverlay> {
       removeResponseHeaders: parseNameBlock(_removeResponse.text),
       responseStatus: int.tryParse(_responseStatus.text.trim()),
       responseBody: _responseBody.text,
+      pauseRequest: _pauseRequest,
     );
   }
 
@@ -493,6 +496,26 @@ class _RulesOverlayState extends State<RulesOverlay> {
           ),
           const SizedBox(height: HtkSpace.x2),
           _field('Redirect to URL', _redirect, key: 'rules-redirect'),
+          const SizedBox(height: HtkSpace.x2),
+          Row(
+            children: [
+              _toggle(
+                'Pause request (breakpoint)',
+                _pauseRequest,
+                (value) => setState(() => _pauseRequest = value),
+              ),
+              const SizedBox(width: HtkSpace.x2),
+              Expanded(
+                child: Text(
+                  'Holds the request until the breakpoint panel continues or aborts it.',
+                  maxLines: 2,
+                  style: HtkType.numeric.copyWith(
+                    color: HtkTheme.of(context).c.textTertiary,
+                  ),
+                ),
+              ),
+            ],
+          ),
           const SizedBox(height: HtkSpace.x3),
           Row(
             children: [

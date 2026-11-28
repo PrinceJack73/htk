@@ -651,6 +651,7 @@ async fn start_proxy(
             pool: Arc::new(UpstreamPool::default()),
             upstream_tls: Some(upstream_tls),
             rules,
+            pause: None,
         })
         .await;
     });

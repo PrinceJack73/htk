@@ -141,7 +141,7 @@ async fn handle_stream(
             .release_capacity(chunk.len())
             .context("release h2 request capacity")?;
     }
-    let request_trailers: Vec<(String, String)> = incoming
+    let mut request_trailers: Vec<(String, String)> = incoming
         .trailers()
         .await
         .context("read h2 request trailers")?
@@ -157,13 +157,6 @@ async fn handle_stream(
                 .collect()
         })
         .unwrap_or_default();
-
-    let request_body =
-        if body.is_empty() || config.max_body_bytes == 0 || body.len() > config.max_body_bytes {
-            None
-        } else {
-            config.capture.put_body(&body)
-        };
 
     let matched = config
         .rules
@@ -188,6 +181,75 @@ async fn handle_stream(
         "ex_{}",
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
     );
+
+    if let (Some(rule_name), Some(pause)) = (&actions.pause, config.pause.as_ref()) {
+        if actions.mock.is_none() {
+            let limit = config.max_body_bytes;
+            let preview_len = if limit == 0 { 0 } else { body.len().min(limit) };
+            let outcome = pause
+                .pause(crate::pause::PausedRequest {
+                    id: exchange_id.clone(),
+                    method: method.clone(),
+                    url: url.clone(),
+                    headers: headers.clone(),
+                    body: body[..preview_len].to_vec(),
+                    body_len: body.len(),
+                    body_truncated: preview_len < body.len(),
+                    rule_name: rule_name.clone(),
+                    paused_at_unix_ms: chrono::Utc::now().timestamp_millis(),
+                })
+                .await;
+            match outcome {
+                crate::pause::PauseOutcome::Continue(decision) => {
+                    if let Some(new_headers) = decision.headers {
+                        headers = new_headers;
+                    }
+                    if let Some(new_body) = decision.body {
+                        body = new_body;
+                        request_trailers.clear();
+                    }
+                }
+                crate::pause::PauseOutcome::Abort(_) => {
+                    let meta = ExchangeMeta {
+                        id: exchange_id,
+                        started_at,
+                        started,
+                        method: method.clone(),
+                        url,
+                        tls,
+                        peer,
+                        headers,
+                        request_body: None,
+                        request_body_len: body.len(),
+                        request_trailers,
+                    };
+                    record_exchange(
+                        &meta,
+                        RecordedResponse {
+                            status: 403,
+                            headers: &[],
+                            body_bytes: 0,
+                            body: None,
+                            trailers: &[],
+                            protocol: "aborted",
+                        },
+                        config,
+                    );
+                    reject(&mut respond, 403);
+                    return Ok(());
+                }
+                crate::pause::PauseOutcome::Timeout => {}
+            }
+        }
+    }
+
+    let request_body =
+        if body.is_empty() || config.max_body_bytes == 0 || body.len() > config.max_body_bytes {
+            None
+        } else {
+            config.capture.put_body(&body)
+        };
+
     let meta = ExchangeMeta {
         id: exchange_id,
         started_at,

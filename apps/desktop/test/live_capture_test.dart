@@ -7,6 +7,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/live_capture_screen.dart';
+import 'package:htk_desktop/screens/paused_overlay.dart';
 import 'package:htk_desktop/screens/rules_overlay.dart';
 import 'package:htk_desktop/src/daemon/htk_client.dart';
 import 'package:htk_desktop/src/daemon/live_capture.dart';
@@ -27,6 +28,11 @@ class _FakeClient implements CaptureClient {
   List<WebSocketFrame> wsFramesResult = const [];
   String rulesJson = '{"rules": []}';
   String? lastRulesJson;
+  List<PausedRequest> pausedRequests = const [];
+  String? lastResolvedPauseId;
+  bool? lastResolveContinue;
+  List<(String, String)> lastResolveHeaders = const [];
+  Uint8List? lastResolveBody;
 
   @override
   Future<Session> startSession({String name = 'desktop'}) async =>
@@ -96,6 +102,22 @@ class _FakeClient implements CaptureClient {
     lastRulesJson = json;
     rulesJson = json;
     return json;
+  }
+
+  @override
+  Future<List<PausedRequest>> listPaused() async => pausedRequests;
+
+  @override
+  Future<void> resolvePaused(
+    String id, {
+    required bool continueRequest,
+    List<(String, String)> headers = const [],
+    Uint8List? body,
+  }) async {
+    lastResolvedPauseId = id;
+    lastResolveContinue = continueRequest;
+    lastResolveHeaders = headers;
+    lastResolveBody = body;
   }
 
   @override
@@ -954,6 +976,60 @@ void main() {
     expect(saved, contains('418'));
     expect(saved, contains('teapot'));
     expect(find.textContaining('Saved'), findsOneWidget);
+  });
+
+  testWidgets('paused overlay continues a request with edits', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..pausedRequests = [
+        PausedRequest(
+          id: 'ex_pause',
+          method: 'POST',
+          url: 'https://api.test/items',
+          headers: [Header(name: 'x-original', value: '1')],
+          body: Uint8List.fromList(utf8.encode('original')),
+          bodyBytes: Int64(8),
+          ruleName: 'pause',
+        ),
+      ];
+    await tester.pumpWidget(
+      HtkThemeScope(
+        brightness: Brightness.dark,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(1440, 900)),
+            child: Stack(
+              children: [PausedOverlay(client: client, onClose: () {})],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('Paused requests'), findsOneWidget);
+    expect(find.textContaining('https://api.test/items'), findsWidgets);
+    expect(find.textContaining('pause'), findsWidgets);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('pause-headers')),
+      'x-edited: 2',
+    );
+    await tester.enterText(find.byKey(const ValueKey('pause-body')), 'edited');
+    await tester.tap(find.text('Continue'));
+    await tester.pump();
+    await tester.pump();
+
+    expect(client.lastResolvedPauseId, 'ex_pause');
+    expect(client.lastResolveContinue, isTrue);
+    expect(client.lastResolveHeaders, [('x-edited', '2')]);
+    expect(utf8.decode(client.lastResolveBody ?? const []), 'edited');
   });
 
   testWidgets('warns and recovers when the proxy outlives the daemon', (

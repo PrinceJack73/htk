@@ -24,6 +24,7 @@ import '../src/proto/htk.pb.dart';
 import '../src/ui/capture_actions.dart';
 import 'capture_row.dart';
 import 'rules_overlay.dart';
+import 'paused_overlay.dart';
 
 enum _InspectorTab { overview, headers, body, frames }
 
@@ -59,6 +60,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool _orphanProxy = false;
   bool _sessionsOpen = false;
   bool _rulesOpen = false;
+  bool _pausedOpen = false;
   bool _replayBusy = false;
   String? _replayStatus;
   List<WebSocketFrame> _frames = const [];
@@ -653,6 +655,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                     children: [
                       _Rail(
                         onOpenRules: () => setState(() => _rulesOpen = true),
+                        onOpenPaused: () => setState(() => _pausedOpen = true),
                       ),
                       const Hairline(axis: Axis.vertical),
                       Expanded(flex: 61, child: _buildList()),
@@ -682,6 +685,11 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
               RulesOverlay(
                 client: _source!.client,
                 onClose: () => setState(() => _rulesOpen = false),
+              ),
+            if (_pausedOpen && _source != null)
+              PausedOverlay(
+                client: _source!.client,
+                onClose: () => setState(() => _pausedOpen = false),
               ),
             if (_setupOpen)
               Positioned.fill(
@@ -1822,9 +1830,10 @@ class _SearchBanner extends StatelessWidget {
 }
 
 class _Rail extends StatelessWidget {
-  const _Rail({this.onOpenRules});
+  const _Rail({this.onOpenRules, this.onOpenPaused});
 
   final VoidCallback? onOpenRules;
+  final VoidCallback? onOpenPaused;
 
   @override
   Widget build(BuildContext context) {
@@ -1837,6 +1846,7 @@ class _Rail extends StatelessWidget {
         children: [
           const RailButton(icon: HtkIcon.globe, selected: true),
           RailButton(icon: HtkIcon.rules, onTap: onOpenRules),
+          RailButton(icon: HtkIcon.pause, onTap: onOpenPaused),
           const RailButton(icon: HtkIcon.certificate),
           const Spacer(),
           const RailButton(icon: HtkIcon.device),

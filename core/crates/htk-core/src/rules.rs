@@ -78,6 +78,9 @@ pub struct Rule {
     /// Replace the upstream body with UTF-8 text.
     #[serde(default)]
     pub response_body: Option<String>,
+    /// Pause the request until a client decides (breakpoint).
+    #[serde(default)]
+    pub pause_request: bool,
 }
 
 impl Rule {
@@ -183,6 +186,8 @@ pub struct RuleActions {
     pub response_status: Option<u16>,
     /// Last matching rule that sets a response body.
     pub response_body: Option<String>,
+    /// Name of the first rule that pauses this request (mocks win over pauses).
+    pub pause: Option<String>,
     /// How many leading rules' response actions apply. A mock stops the rest.
     pub applied: usize,
 }
@@ -215,9 +220,13 @@ pub fn apply_request_rules(
     headers: &mut Vec<(String, String)>,
 ) -> Result<RuleActions> {
     let mut actions = RuleActions::default();
+    let mut pause_rule: Option<String> = None;
     for (index, rule) in rules.iter().enumerate() {
         actions.delay = (actions.delay + rule.delay()).min(MAX_RULE_DELAY);
         rule.apply_request_actions(host, port, tls, path, headers)?;
+        if rule.pause_request && pause_rule.is_none() {
+            pause_rule = Some(rule.name.clone());
+        }
         if rule.response_status.is_some() {
             actions.response_status = rule.response_status;
         }
@@ -245,6 +254,7 @@ pub fn apply_request_rules(
             return Ok(actions);
         }
     }
+    actions.pause = pause_rule;
     actions.applied = rules.len();
     Ok(actions)
 }
@@ -715,6 +725,58 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn pause_is_reported_unless_a_mock_wins() {
+        let rules = vec![
+            Rule {
+                name: "pause".into(),
+                pause_request: true,
+                ..Default::default()
+            },
+            Rule {
+                name: "second pause".into(),
+                pause_request: true,
+                ..Default::default()
+            },
+        ];
+        let actions = apply_request_rules(
+            &rules,
+            &mut "host".to_string(),
+            &mut 80,
+            &mut false,
+            &mut "/".to_string(),
+            &mut Vec::new(),
+        )
+        .expect("apply");
+        assert_eq!(actions.pause.as_deref(), Some("pause"));
+
+        let with_mock = vec![
+            Rule {
+                name: "pause".into(),
+                pause_request: true,
+                ..Default::default()
+            },
+            Rule {
+                name: "mock".into(),
+                mock: Some(MockResponse {
+                    status: 200,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+        let actions = apply_request_rules(
+            &with_mock,
+            &mut "host".to_string(),
+            &mut 80,
+            &mut false,
+            &mut "/".to_string(),
+            &mut Vec::new(),
+        )
+        .expect("apply");
+        assert!(actions.pause.is_none(), "a mock answers before any pause");
     }
 
     #[test]

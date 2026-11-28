@@ -47,6 +47,8 @@ pub struct ProxyConfig {
     pub upstream_tls: Option<Arc<rustls::ClientConfig>>,
     /// Interception rules; `None` leaves traffic untouched.
     pub rules: Option<Arc<crate::rules::RuleStore>>,
+    /// Request breakpoints; `None` disables `pause_request` rules.
+    pub pause: Option<Arc<crate::pause::PauseStore>>,
 }
 
 impl ProxyConfig {
@@ -237,7 +239,7 @@ where
         .and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(0);
 
-    let (body, request_trailers) = if chunked {
+    let (mut body, mut request_trailers) = if chunked {
         read_chunked_body(client, VecDeque::from(leftover)).await?
     } else {
         let mut body = leftover;
@@ -252,13 +254,7 @@ where
         }
         (body, Vec::new())
     };
-    let had_body = chunked || content_length > 0;
-    let request_body =
-        if body.is_empty() || config.max_body_bytes == 0 || body.len() > config.max_body_bytes {
-            None
-        } else {
-            config.capture.put_body(&body)
-        };
+    let mut had_body = chunked || content_length > 0;
 
     // Interception rules: every match may delay, rewrite headers/target, or
     // answer locally. The first mock short-circuits the rest.
@@ -280,9 +276,70 @@ where
     }
 
     let url = format_url(&host, port, tls, &path);
+
+    // A breakpoint pauses the request before it reaches the upstream. Timeouts
+    // continue unchanged; only the client's decision can edit or abort it.
+    if let (Some(rule_name), Some(pause)) = (&actions.pause, config.pause.as_ref()) {
+        if actions.mock.is_none() {
+            let limit = config.max_body_bytes;
+            let preview_len = if limit == 0 { 0 } else { body.len().min(limit) };
+            let outcome = pause
+                .pause(crate::pause::PausedRequest {
+                    id: exchange_id.clone(),
+                    method: method.clone(),
+                    url: url.clone(),
+                    headers: headers.clone(),
+                    body: body[..preview_len].to_vec(),
+                    body_len: body.len(),
+                    body_truncated: preview_len < body.len(),
+                    rule_name: rule_name.clone(),
+                    paused_at_unix_ms: chrono::Utc::now().timestamp_millis(),
+                })
+                .await;
+            match outcome {
+                crate::pause::PauseOutcome::Continue(decision) => {
+                    if let Some(new_headers) = decision.headers {
+                        headers = new_headers;
+                    }
+                    if let Some(new_body) = decision.body {
+                        body = new_body;
+                        // The replacement no longer matches the trailer block
+                        // that was framed for the original chunked body.
+                        request_trailers.clear();
+                    }
+                    had_body = !body.is_empty();
+                }
+                crate::pause::PauseOutcome::Abort(_) => {
+                    let meta = ExchangeMeta {
+                        id: exchange_id,
+                        started_at,
+                        started,
+                        method,
+                        url,
+                        tls,
+                        peer,
+                        headers,
+                        request_body: None,
+                        request_body_len: body.len(),
+                        request_trailers,
+                    };
+                    return respond_abort_h1(client, &meta, client_keep_alive, config).await;
+                }
+                crate::pause::PauseOutcome::Timeout => {}
+            }
+        }
+    }
+
     let is_upgrade = header(&headers, "upgrade").is_some()
         && header(&headers, "connection")
             .is_some_and(|value| value.to_ascii_lowercase().contains("upgrade"));
+
+    let request_body =
+        if body.is_empty() || config.max_body_bytes == 0 || body.len() > config.max_body_bytes {
+            None
+        } else {
+            config.capture.put_body(&body)
+        };
 
     let meta = ExchangeMeta {
         id: exchange_id,
@@ -730,6 +787,59 @@ where
             body: response_body,
             trailers: &[],
             protocol: "mock",
+        },
+        config,
+    );
+    Ok(client_keep_alive)
+}
+
+/// Answer a paused request that the client aborted. The exchange is recorded
+/// as `protocol=aborted` so it appears in the capture with status 403.
+async fn respond_abort_h1<S>(
+    client: &mut S,
+    meta: &ExchangeMeta,
+    client_keep_alive: bool,
+    config: &ProxyConfig,
+) -> Result<bool>
+where
+    S: AsyncWrite + Unpin,
+{
+    let body = b"Request aborted by breakpoint\n";
+    let headers = vec![
+        (
+            "content-type".to_string(),
+            "text/plain; charset=utf-8".to_string(),
+        ),
+        ("content-length".to_string(), body.len().to_string()),
+    ];
+    let head = format!(
+        "HTTP/1.1 403 Forbidden\r\ncontent-type: text/plain; charset=utf-8\r\n\
+         content-length: {}\r\nconnection: {}\r\n\r\n",
+        body.len(),
+        if client_keep_alive {
+            "keep-alive"
+        } else {
+            "close"
+        }
+    );
+    client.write_all(head.as_bytes()).await?;
+    client.write_all(body).await?;
+    client.flush().await?;
+
+    let response_body = if config.max_body_bytes == 0 || body.len() > config.max_body_bytes {
+        None
+    } else {
+        config.capture.put_body(body)
+    };
+    record_exchange(
+        meta,
+        RecordedResponse {
+            status: 403,
+            headers: &headers,
+            body_bytes: body.len(),
+            body: response_body,
+            trailers: &[],
+            protocol: "aborted",
         },
         config,
     );

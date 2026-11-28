@@ -22,7 +22,8 @@ the capture UI still needs to be built out.
 | Pause/resume + auto-follow | toolbar toggle; pause keeps the session and subscription, resume continues it; Follow is scroll-aware (turns off when you scroll away from the bottom and back on when you return) and scrolls to new rows |
 | Keyboard navigation | Cmd/Ctrl+F focuses search, Escape clears it, Up/Down step the row selection (clamped) and keep the row visible; arrows are ignored while a text field has focus |
 | Trailers | the Headers tab shows read-only `Request trailers` / `Response trailers` tables when present (gRPC status, checksums); the command-bar search covers them |
-| Rules screen | the rail's rules button opens an editor: match (host/method/path/delay), request actions (set/remove headers, redirect), mock responses (status/body), and response header actions. Save persists via `SetRules` and applies to the next request |
+| Rules screen | the rail's rules button opens an editor: match (host/method/path/delay), request actions (set/remove headers, redirect, pause breakpoint), mock responses (status/body), and response actions (header set/remove, status and UTF-8 body replacement). Save persists via `SetRules` and applies to the next request |
+| Breakpoints | the rail's pause button opens a panel listing paused requests (`ListPaused`) with editable headers/body and Continue/Abort (`ResolvePaused`); the daemon continues a request unchanged after 120 s |
 | Upstream protocol | the inspector shows an `H2` badge for HTTP/2 origin exchanges and an Overview `Protocol` row (`h2` / `http/1.1`); the value travels with live events and stored rows |
 | Copy actions | Overview copies the absolute URL or a `curl -X … -H …` command; header values with quotes/newlines are skipped and hop-by-hop headers are omitted |
 | Session picker details | relative start time (`2m ago` … date) and a `current` marker; paused-and-empty shows a Resume empty state |
@@ -116,7 +117,9 @@ always re-check inside the built `.app`.
 ## Gaps
 
 - Only two screens: live list and inspector. Onboarding, cert wizard and replay/export UI are not wired.
-- Rules v1 applies the first match only; response body replacement and per-rule breakpoints are not implemented.
+- Breakpoints pause requests only (no response breakpoints); a paused request waits 120 s, then continues
+  unchanged. Response body overrides are UTF-8 text and skip bodies larger than 10 MiB.
+- WebSocket rules apply delay/header/redirect actions to the h1 handshake; mocks are ignored for WebSockets.
 - WebSocket frames are metadata + a 256 B preview, not full payloads; the Frames tab shows what has been
   flushed (~2/s) and is manually refreshed.
 - Captured duplicate header names are already collapsed by the model (last wins); added names are matched
