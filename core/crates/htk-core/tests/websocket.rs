@@ -128,6 +128,7 @@ async fn start_proxy() -> (SocketAddr, std::path::PathBuf) {
             capture,
             timeout: Duration::from_secs(10),
             max_body_bytes: 0,
+            pool: std::sync::Arc::new(htk_core::UpstreamPool::default()),
         })
         .await;
     });

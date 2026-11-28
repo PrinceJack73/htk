@@ -6,7 +6,7 @@
 
 use std::{
     collections::VecDeque,
-    io::{ErrorKind, Read},
+    io::Read,
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -25,6 +25,7 @@ use crate::{
     ca::{client_config, Ca},
     capture::{CaptureBus, Exchange},
     store::BlobRef,
+    upstream::{FramedReader, Upstream, UpstreamKey, UpstreamPool},
 };
 
 pub struct ProxyConfig {
@@ -34,6 +35,8 @@ pub struct ProxyConfig {
     pub timeout: Duration,
     /// Bodies larger than this are relayed but not stored (0 disables storage).
     pub max_body_bytes: usize,
+    /// Idle upstream connections, reused across exchanges.
+    pub pool: Arc<UpstreamPool>,
 }
 
 pub async fn run(config: ProxyConfig) -> Result<()> {
@@ -60,6 +63,24 @@ pub async fn run(config: ProxyConfig) -> Result<()> {
     }
 }
 
+/// How long an idle client connection may wait for its next request.
+const IDLE_KEEPALIVE: Duration = Duration::from_secs(60);
+
+mod incoming {
+    use super::*;
+
+    pub struct Request {
+        pub method: String,
+        pub head: String,
+        pub leftover: Vec<u8>,
+        pub path: String,
+        pub host: String,
+        pub port: u16,
+        pub tls: bool,
+        pub peer: SocketAddr,
+    }
+}
+
 async fn handle(mut stream: TcpStream, peer: SocketAddr, config: &ProxyConfig) -> Result<()> {
     let _ = stream.set_nodelay(true);
     let (head, leftover) = read_head(&mut stream).await?;
@@ -77,63 +98,72 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, config: &ProxyConfig) -
             .accept(stream)
             .await
             .context("TLS handshake with client failed")?;
-
         let (inner_head, inner_leftover) = read_head(&mut tls).await?;
-        let (inner_method, inner_target, _) = parse_request_line(&inner_head)?;
-        let (path, host, port) = if inner_target.starts_with('/') {
-            (inner_target, host, 443u16)
-        } else {
-            let parsed = parse_absolute(&inner_target)?;
-            (parsed.path, parsed.host, parsed.port)
-        };
-
-        proxy_once(
+        serve_connection(
             &mut tls,
-            incoming::Request {
-                method: inner_method,
-                head: inner_head,
-                leftover: inner_leftover,
-                path,
-                host,
-                port,
-                tls: true,
-                peer,
-            },
+            inner_head,
+            inner_leftover,
+            peer,
             config,
+            Some(host),
         )
         .await
     } else {
-        let parsed = parse_absolute(&target)?;
-        proxy_once(
-            &mut stream,
+        serve_connection(&mut stream, head, leftover, peer, config, None).await
+    }
+}
+
+/// One client connection; HTTP keep-alive means several requests may arrive.
+async fn serve_connection<S>(
+    client: &mut S,
+    mut head: String,
+    mut leftover: Vec<u8>,
+    peer: SocketAddr,
+    config: &ProxyConfig,
+    tunnel_host: Option<String>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    loop {
+        let (method, target, _version) = parse_request_line(&head)?;
+        let (path, host, port, tls) = match &tunnel_host {
+            Some(default_host) if target.starts_with('/') => {
+                (target.clone(), default_host.clone(), 443, true)
+            }
+            _ => {
+                let parsed = parse_absolute(&target)?;
+                (parsed.path, parsed.host, parsed.port, parsed.tls)
+            }
+        };
+
+        let keep_alive = proxy_once(
+            client,
             incoming::Request {
                 method,
                 head,
                 leftover,
-                path: parsed.path,
-                host: parsed.host,
-                port: parsed.port,
-                tls: parsed.tls,
+                path,
+                host,
+                port,
+                tls,
                 peer,
             },
             config,
         )
-        .await
-    }
-}
+        .await?;
 
-mod incoming {
-    use super::*;
+        if !keep_alive {
+            return Ok(());
+        }
 
-    pub struct Request {
-        pub method: String,
-        pub head: String,
-        pub leftover: Vec<u8>,
-        pub path: String,
-        pub host: String,
-        pub port: u16,
-        pub tls: bool,
-        pub peer: SocketAddr,
+        match tokio::time::timeout(IDLE_KEEPALIVE, read_head(client)).await {
+            Ok(Ok((next_head, next_leftover))) => {
+                head = next_head;
+                leftover = next_leftover;
+            }
+            _ => return Ok(()),
+        }
     }
 }
 
@@ -141,7 +171,7 @@ async fn proxy_once<S>(
     client: &mut S,
     request: incoming::Request,
     config: &ProxyConfig,
-) -> Result<()>
+) -> Result<bool>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -162,6 +192,17 @@ where
         .to_string();
     let started = Instant::now();
     let url = format_url(&host, port, tls, &path);
+
+    let version = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(2))
+        .unwrap_or("HTTP/1.1");
+    let connection_header = header(&headers, "connection")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let client_keep_alive = !connection_header.contains("close")
+        && (version.eq_ignore_ascii_case("HTTP/1.1") || connection_header.contains("keep-alive"));
 
     let chunked = header(&headers, "transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
@@ -207,6 +248,138 @@ where
         is_upgrade,
     );
 
+    let key = UpstreamKey {
+        tls,
+        host: host.clone(),
+        port,
+    };
+
+    // One retry: a pooled connection may have been closed by the origin while
+    // it sat idle. Only retry when nothing was sent yet or the request is a
+    // bodyless GET/HEAD.
+    let mut attempt = 0u8;
+    let (mut upstream, response_head, response_leftover) = loop {
+        let pooled = config.pool.take(&key);
+        let from_pool = pooled.is_some();
+        let mut upstream = match pooled {
+            Some(upstream) => upstream,
+            None => {
+                match tokio::time::timeout(config.timeout, connect_stream(&host, port, tls)).await {
+                    Ok(Ok(upstream)) => upstream,
+                    Ok(Err(err)) => {
+                        return fail_upstream(client, err).await;
+                    }
+                    Err(_) => {
+                        let _ = write_error(client, 504, "HTK2 upstream timeout").await;
+                        bail!("upstream timeout");
+                    }
+                }
+            }
+        };
+
+        match write_request(
+            &mut upstream,
+            upstream_request.as_bytes(),
+            &body,
+            config.timeout,
+        )
+        .await
+        {
+            Ok(()) => match tokio::time::timeout(config.timeout, read_head(&mut upstream)).await {
+                Ok(Ok((head, leftover))) => break (upstream, head, leftover),
+                Ok(Err(err)) => {
+                    if from_pool && attempt == 0 && body.is_empty() {
+                        attempt += 1;
+                        continue;
+                    }
+                    return fail_upstream(client, err).await;
+                }
+                Err(_) => {
+                    let _ = write_error(client, 504, "HTK2 upstream timeout").await;
+                    bail!("upstream timeout");
+                }
+            },
+            Err(err) => {
+                if from_pool && attempt == 0 {
+                    attempt += 1;
+                    continue;
+                }
+                return fail_upstream(client, err).await;
+            }
+        }
+    };
+
+    let (status, response_headers) = parse_status_line(&response_head)?;
+    let upstream_close = header(&response_headers, "connection")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("close"));
+
+    if is_upgrade && status == 101 {
+        client.write_all(response_head.as_bytes()).await?;
+        client.write_all(b"\r\n\r\n").await?;
+        if !response_leftover.is_empty() {
+            client.write_all(&response_leftover).await?;
+        }
+        client.flush().await?;
+
+        let meta = ExchangeMeta {
+            started_at,
+            started,
+            method,
+            url,
+            tls,
+            peer,
+            headers,
+            request_body,
+            request_body_len: body.len(),
+        };
+        record_exchange(&meta, status, &response_headers, 0, None, config);
+        info!(url = %meta.url, "websocket upgraded");
+        let (sent, received) = tokio::io::copy_bidirectional(client, &mut upstream)
+            .await
+            .context("websocket tunnel")?;
+        info!(url = %meta.url, sent, received, "websocket closed");
+        return Ok(false);
+    }
+
+    let framing = response_framing(&method, status, &response_headers);
+    let keep_alive = client_keep_alive && framing != Framing::UntilClose && !upstream_close;
+
+    let response_head = rewrite_connection_header(&response_head, keep_alive);
+    client.write_all(response_head.as_bytes()).await?;
+    // `rewrite_connection_header` ends with a CRLF, so one more closes the head.
+    client.write_all(b"\r\n").await?;
+
+    let relay = relay_body(
+        client,
+        &mut upstream,
+        response_leftover,
+        framing,
+        config.max_body_bytes,
+    );
+
+    let (body_bytes, captured) = match tokio::time::timeout(config.timeout, relay).await {
+        Ok(Ok(value)) => value,
+        Ok(Err(err)) => {
+            warn!(url = %url, error = %err, "response relay failed");
+            return Err(err);
+        }
+        Err(_) => bail!("upstream timeout while relaying body"),
+    };
+
+    if framing != Framing::UntilClose && !upstream_close && !is_upgrade {
+        config.pool.put(key, upstream);
+    }
+
+    let response_body = if captured.is_empty() {
+        None
+    } else {
+        let decoded = decode_content_encoding(
+            captured,
+            header(&response_headers, "content-encoding").as_deref(),
+        );
+        config.capture.put_body(&decoded)
+    };
+
     let meta = ExchangeMeta {
         started_at,
         started,
@@ -217,54 +390,192 @@ where
         headers,
         request_body,
         request_body_len: body.len(),
-        is_upgrade,
     };
+    record_exchange(
+        &meta,
+        status,
+        &response_headers,
+        body_bytes,
+        response_body,
+        config,
+    );
 
-    if tls {
-        let tcp = match tokio::time::timeout(config.timeout, connect_upstream(&host, port)).await {
-            Ok(Ok(tcp)) => tcp,
-            Ok(Err(err)) => {
-                let _ = write_error(client, 502, &format!("HTK2 upstream error: {err}")).await;
-                return Err(err);
-            }
-            Err(_) => {
-                let _ = write_error(client, 504, "HTK2 upstream timeout").await;
-                bail!("upstream timeout");
-            }
-        };
-        let _ = tcp.set_nodelay(true);
-        let connector = TlsConnector::from(Arc::new(client_config()?));
-        let name = ServerName::try_from(host.clone())
-            .map_err(|_| anyhow!("invalid TLS server name {host}"))?;
-        let upstream =
-            match tokio::time::timeout(config.timeout, connector.connect(name, tcp)).await {
-                Ok(Ok(upstream)) => upstream,
-                Ok(Err(err)) => {
-                    let message = format!("TLS connect to {host}: {err}");
-                    let _ = write_error(client, 502, &message).await;
-                    return Err(err.into());
-                }
-                Err(_) => {
-                    let _ = write_error(client, 504, "HTK2 upstream timeout").await;
-                    bail!("upstream timeout");
-                }
-            };
-        run_exchange(upstream, client, &upstream_request, &body, meta, config).await
-    } else {
-        let tcp = match tokio::time::timeout(config.timeout, connect_upstream(&host, port)).await {
-            Ok(Ok(tcp)) => tcp,
-            Ok(Err(err)) => {
-                let _ = write_error(client, 502, &format!("HTK2 upstream error: {err}")).await;
-                return Err(err);
-            }
-            Err(_) => {
-                let _ = write_error(client, 504, "HTK2 upstream timeout").await;
-                bail!("upstream timeout");
-            }
-        };
-        let _ = tcp.set_nodelay(true);
-        run_exchange(tcp, client, &upstream_request, &body, meta, config).await
+    Ok(keep_alive)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    Empty,
+    Length(usize),
+    Chunked,
+    UntilClose,
+}
+
+fn response_framing(method: &str, status: u16, headers: &[(String, String)]) -> Framing {
+    if method.eq_ignore_ascii_case("HEAD")
+        || status == 204
+        || status == 304
+        || (100..200).contains(&status)
+    {
+        return Framing::Empty;
     }
+    if header(headers, "transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+    {
+        return Framing::Chunked;
+    }
+    if let Some(length) =
+        header(headers, "content-length").and_then(|value| value.trim().parse::<usize>().ok())
+    {
+        return Framing::Length(length);
+    }
+    Framing::UntilClose
+}
+
+fn rewrite_connection_header(head: &str, keep_alive: bool) -> String {
+    let mut out = String::with_capacity(head.len() + 32);
+    for (index, line) in head.lines().enumerate() {
+        if index > 0
+            && line
+                .split_once(':')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("connection"))
+        {
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out.push_str(if keep_alive {
+        "Connection: keep-alive\r\n"
+    } else {
+        "Connection: close\r\n"
+    });
+    out
+}
+
+async fn relay_body<S, U>(
+    client: &mut S,
+    upstream: &mut U,
+    leftover: Vec<u8>,
+    framing: Framing,
+    capture_limit: usize,
+) -> Result<(usize, Vec<u8>)>
+where
+    S: AsyncWrite + Unpin,
+    U: AsyncRead + Unpin,
+{
+    let mut reader = FramedReader::new(upstream, leftover);
+    let chunked = framing == Framing::Chunked;
+    let mut capture = CaptureAccumulator::new(capture_limit, chunked);
+    let mut body_bytes = 0usize;
+
+    match framing {
+        Framing::Empty => {}
+        Framing::Length(length) => {
+            let mut remaining = length;
+            while remaining > 0 {
+                let chunk = reader.read_upto(remaining.min(16 * 1024)).await?;
+                if chunk.is_empty() {
+                    break;
+                }
+                client.write_all(&chunk).await?;
+                body_bytes += chunk.len();
+                remaining -= chunk.len();
+                capture.push(&chunk);
+            }
+        }
+        Framing::Chunked => loop {
+            let line = reader.read_line().await?;
+            client.write_all(&line).await?;
+            body_bytes += line.len();
+            capture.push(&line);
+
+            let size_text = String::from_utf8_lossy(&line)
+                .trim()
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let size = usize::from_str_radix(&size_text, 16).unwrap_or(0);
+            if size == 0 {
+                loop {
+                    let trailer = reader.read_line().await?;
+                    client.write_all(&trailer).await?;
+                    body_bytes += trailer.len();
+                    capture.push(&trailer);
+                    if trailer == b"\r\n" {
+                        break;
+                    }
+                }
+                break;
+            }
+
+            let data = reader.read_exact_vec(size + 2).await?;
+            client.write_all(&data).await?;
+            body_bytes += data.len();
+            capture.push(&data);
+        },
+        Framing::UntilClose => loop {
+            let chunk = reader.read_upto(16 * 1024).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            client.write_all(&chunk).await?;
+            body_bytes += chunk.len();
+            capture.push(&chunk);
+        },
+    }
+
+    client.flush().await?;
+    Ok((body_bytes, capture.finish()))
+}
+
+async fn write_request<U>(
+    upstream: &mut U,
+    request: &[u8],
+    body: &[u8],
+    timeout: Duration,
+) -> Result<()>
+where
+    U: AsyncWrite + Unpin,
+{
+    tokio::time::timeout(timeout, async {
+        upstream.write_all(request).await?;
+        if !body.is_empty() {
+            upstream.write_all(body).await?;
+        }
+        upstream.flush().await?;
+        Ok::<_, std::io::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow!("upstream write timed out"))??;
+    Ok(())
+}
+
+async fn connect_stream(host: &str, port: u16, tls: bool) -> Result<Upstream> {
+    let tcp = connect_upstream(host, port).await?;
+    let _ = tcp.set_nodelay(true);
+    if tls {
+        let connector = TlsConnector::from(Arc::new(client_config()?));
+        let name = ServerName::try_from(host.to_string())
+            .map_err(|_| anyhow!("invalid TLS server name {host}"))?;
+        let upstream = connector
+            .connect(name, tcp)
+            .await
+            .with_context(|| format!("TLS connect to {host}"))?;
+        Ok(Upstream::Tls(Box::new(upstream)))
+    } else {
+        Ok(Upstream::Plain(tcp))
+    }
+}
+
+async fn fail_upstream<S, T>(client: &mut S, error: anyhow::Error) -> Result<T>
+where
+    S: AsyncWrite + Unpin,
+{
+    let _ = write_error(client, 502, &format!("HTK2 upstream error: {error}")).await;
+    Err(error)
 }
 
 /// Accumulates the response payload for storage. Chunked framing is removed;
@@ -430,120 +741,6 @@ struct ExchangeMeta {
     headers: Vec<(String, String)>,
     request_body: Option<BlobRef>,
     request_body_len: usize,
-    is_upgrade: bool,
-}
-
-async fn run_exchange<U, S>(
-    mut upstream: U,
-    client: &mut S,
-    request: &str,
-    body: &[u8],
-    meta: ExchangeMeta,
-    config: &ProxyConfig,
-) -> Result<()>
-where
-    U: AsyncRead + AsyncWrite + Unpin,
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let handshake = async {
-        upstream.write_all(request.as_bytes()).await?;
-        if !body.is_empty() {
-            upstream.write_all(body).await?;
-        }
-        upstream.flush().await?;
-
-        let (head, leftover) = read_head(&mut upstream).await?;
-        let (status, headers) = parse_status_line(&head)?;
-
-        client.write_all(head.as_bytes()).await?;
-        client.write_all(b"\r\n\r\n").await?;
-        if !leftover.is_empty() {
-            client.write_all(&leftover).await?;
-        }
-        client.flush().await?;
-        Ok::<_, anyhow::Error>((status, headers, leftover))
-    };
-
-    let (status, response_headers, leftover) =
-        match tokio::time::timeout(config.timeout, handshake).await {
-            Ok(Ok(value)) => value,
-            Ok(Err(err)) => {
-                warn!(url = %meta.url, error = %err, "upstream failed");
-                let _ = write_error(client, 502, &format!("HTK2 upstream error: {err}")).await;
-                return Err(err);
-            }
-            Err(_) => {
-                let _ = write_error(client, 504, "HTK2 upstream timeout").await;
-                bail!("upstream timeout");
-            }
-        };
-
-    if meta.is_upgrade && status == 101 {
-        record_exchange(&meta, status, &response_headers, 0, None, config);
-        info!(url = %meta.url, "websocket upgraded");
-        let (sent, received) = tokio::io::copy_bidirectional(client, &mut upstream)
-            .await
-            .context("websocket tunnel")?;
-        info!(url = %meta.url, sent, received, "websocket closed");
-        return Ok(());
-    }
-
-    let chunked_response = response_headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("transfer-encoding")
-            && value.to_ascii_lowercase().contains("chunked")
-    });
-    let mut accumulator = CaptureAccumulator::new(config.max_body_bytes, chunked_response);
-    accumulator.push(&leftover);
-    let mut body_bytes = leftover.len();
-
-    let relay = async {
-        let mut buffer = vec![0u8; 16 * 1024];
-        loop {
-            let read = match upstream.read(&mut buffer).await {
-                Ok(read) => read,
-                Err(err) if err.kind() == ErrorKind::UnexpectedEof => 0,
-                Err(err) => return Err(err),
-            };
-            if read == 0 {
-                break;
-            }
-            client.write_all(&buffer[..read]).await?;
-            body_bytes += read;
-            accumulator.push(&buffer[..read]);
-        }
-        client.flush().await?;
-        Ok::<_, std::io::Error>(())
-    };
-
-    match tokio::time::timeout(config.timeout, relay).await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            warn!(url = %meta.url, error = %err, "response relay failed");
-            return Err(err.into());
-        }
-        Err(_) => bail!("upstream timeout"),
-    }
-
-    let captured = accumulator.finish();
-    let response_body = if captured.is_empty() {
-        None
-    } else {
-        let decoded = decode_content_encoding(
-            captured,
-            header(&response_headers, "content-encoding").as_deref(),
-        );
-        config.capture.put_body(&decoded)
-    };
-
-    record_exchange(
-        &meta,
-        status,
-        &response_headers,
-        body_bytes,
-        response_body,
-        config,
-    );
-    Ok(())
 }
 
 fn record_exchange(
@@ -645,7 +842,7 @@ fn build_upstream_request(
     out.push_str(if upgrade {
         "Connection: Upgrade\r\n\r\n"
     } else {
-        "Connection: close\r\n\r\n"
+        "Connection: keep-alive\r\n\r\n"
     });
     out
 }

@@ -18,6 +18,7 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | Session history: `GetSessionExchanges` returns stored exchanges (headers, sizes, body refs) | UI reloads a closed session; smoke test selects the session back |
 | Session-scoped event streaming | `StreamEvents` rejects unknown sessions and filters by `exchange.session_id` |
 | Persistent CA (key + cert reused across restarts, key 0600) | identical `ca.pem` hash across two daemon runs; HTTPS still verifies after restart |
+| HTTP keep-alive: client connection reuse, upstream pool (30 s idle, 8/host), Content-Length/chunked/EOF framing | `tests/keepalive.rs` (1 client + 1 origin connection for 2 requests); HTTPS e2e with 2 requests |
 | WebSocket pass-through: `Upgrade` preserved, `101` relayed, bidirectional tunnel, handshake captured | `tests/websocket.rs` (local echo origin) |
 | Content-Encoding decoding before storage (gzip, deflate, br, zstd, stacked, 4 MiB cap) | gzip 412 B wire body stored as 577 B `<!doctype html>`; unit tests round-trip and fall back on corrupt/unknown |
 | Bounded, batched capture writer; JSONL + SQLite off the request path | `capture.rs` / `store.rs` tests; `docs/phase-1/batching.md` |

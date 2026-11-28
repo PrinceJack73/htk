@@ -204,6 +204,7 @@ async fn start_proxy() -> SocketAddr {
             capture,
             timeout: Duration::from_secs(15),
             max_body_bytes: 0,
+            pool: std::sync::Arc::new(htk_core::UpstreamPool::default()),
         })
         .await;
     });
@@ -299,8 +300,9 @@ async fn request_via_proxy(
 ) -> anyhow::Result<ClientResponse> {
     let mut stream = TcpStream::connect(proxy).await?;
     let url = format!("http://{origin}{}", fixture.request.path);
+    // The harness reads to EOF, so it must not be offered keep-alive.
     let mut request = format!(
-        "{} {} HTTP/1.1\r\nHost: {origin}\r\n",
+        "{} {} HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n",
         fixture.request.method, url
     );
     for (name, value) in &fixture.request.headers {

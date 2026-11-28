@@ -292,6 +292,7 @@ async fn main() -> Result<()> {
                 capture: sink,
                 timeout: Duration::from_secs(timeout),
                 max_body_bytes: 1024 * 1024,
+                pool: std::sync::Arc::new(htk_core::UpstreamPool::default()),
             })
             .await
         }

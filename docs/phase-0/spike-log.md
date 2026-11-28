@@ -89,6 +89,18 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1q — Keep-alive + upstream pool: **PASS**
+
+- Responses are framed explicitly (Content-Length, chunked, close-delimited) instead of relayed to EOF, so both
+  sides can be reused. The proxy no longer forces `Connection: close` upstream.
+- Client connections loop for multiple requests (60 s idle timeout); upstream connections are pooled per
+  scheme/host/port (30 s idle, 8 per host) with one retry for stale sockets.
+- Verified: two requests over one client connection used **one** origin connection (`tests/keepalive.rs`);
+  `Connection: close` still terminates; HTTPS e2e sent two requests over one tunnel and captured both.
+- Bench (1 KB, loopback): throughput unchanged within host noise (22.9k/22.1k req/s at c16/c32), but the c32
+  **p99 dropped from 5.46 ms to 1.69 ms**. The bench client still opens one connection per request, so the
+  client-side reuse gain is not reflected there.
+
 ## S1p — Session history + picker: **PASS**
 
 - `GetSessionExchanges` (limit clamp 1–5000) reads a session's exchanges from SQLite, oldest first, with

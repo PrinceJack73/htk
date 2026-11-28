@@ -10,12 +10,14 @@ pub mod har;
 pub mod proxy;
 pub mod replay;
 pub mod store;
+pub mod upstream;
 
 pub use bench::{run as run_bench, BenchConfig, BenchReport, Stats};
 pub use ca::Ca;
 pub use capture::{CaptureBus, CaptureSink, Exchange};
 pub use proxy::{run, ProxyConfig};
 pub use store::{BlobRef, SessionRow, Store};
+pub use upstream::{Upstream, UpstreamKey, UpstreamPool};
 
 /// Install the process-wide rustls crypto provider exactly once.
 pub fn init_crypto() {

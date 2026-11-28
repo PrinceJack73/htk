@@ -1,5 +1,8 @@
 # S1c — Proxy benchmark baseline
 
+> Historical baseline. Keep-alive and upstream pooling landed later (S1q): the c32 p99 fell from 5.46 ms to
+> 1.69 ms; see `spike-log.md`.
+
 **Date:** 2026-11-28 · macOS 27.0.1 arm64 · release build (`cargo build --release`) · capture sink enabled (JSONL)
 
 ## Method
