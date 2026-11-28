@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use htk_core::{init_crypto, Ca, CaptureSink, ProxyConfig};
+use htk_core::{init_crypto, Ca, CaptureBus, ProxyConfig};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::{
@@ -195,7 +195,7 @@ async fn start_proxy() -> SocketAddr {
 
     let dir = std::env::temp_dir().join(format!("htk-conformance-{}-{addr}", std::process::id()));
     let ca = Arc::new(Ca::create(&dir.join("ca")).expect("CA"));
-    let capture = CaptureSink::open(&dir.join("capture.jsonl")).expect("capture sink");
+    let capture = CaptureBus::open(&dir.join("capture.jsonl")).expect("capture sink");
 
     tokio::spawn(async move {
         let _ = htk_core::run(ProxyConfig {

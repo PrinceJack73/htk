@@ -49,7 +49,8 @@ Phase 0 is a gate, not a formality. Nothing in `core/` or `apps/` is production 
 - [x] ADR-0005 TLS/cross-compile strategy
 - [x] ADR-0004 Flutter + custom design system
 - [x] ADR-0006 clean-room licensing
-- [x] `htk-proto` v1 draft written (freeze after S4 feedback)
+- [x] `htk-proto` v1 draft written and compiling (tonic/prost)
+- [x] Daemon RPC slice: proxy -> CaptureBus -> gRPC -> `htk tail` (TCP + bearer auth)
 - [x] Spike hardening: chunked bodies, tolerant TLS shutdown, header redaction
 - [x] HAR conformance suite: 25 fixtures, 100% pass ([`conformance.md`](conformance.md))
 - [ ] Error model and versioning rules

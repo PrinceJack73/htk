@@ -46,6 +46,23 @@ Tests (25-case HTTP conformance suite + unit tests):
 cd core && cargo test
 ```
 
+## Daemon (Phase 1 slice)
+
+```sh
+cd core
+cargo run -p htk-cli -- daemon --proxy 127.0.0.1:8081 --grpc 127.0.0.1:8090
+```
+
+In another terminal, stream live capture events:
+
+```sh
+cargo run -p htk-cli -- tail
+```
+
+`htk daemon` runs the proxy plus a gRPC control plane. The bearer token is generated at
+`~/.htk/daemon-token` (0600). TCP loopback + token today; UDS transport, blob store, replay and session
+control are the next Phase 1 steps.
+
 ## Documents
 
 - [`PLAN.md`](PLAN.md) — phased plan, gates, risks, staffing

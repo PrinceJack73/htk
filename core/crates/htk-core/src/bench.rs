@@ -19,7 +19,7 @@ use tokio::{
 
 use crate::{
     ca::Ca,
-    capture::CaptureSink,
+    capture::CaptureBus,
     proxy::{self, ProxyConfig},
 };
 
@@ -198,7 +198,7 @@ async fn start_proxy() -> Result<SocketAddr> {
 
     let dir = std::env::temp_dir().join(format!("htk-bench-{}-{addr}", std::process::id()));
     let ca = Arc::new(Ca::create(&dir.join("ca"))?);
-    let capture = CaptureSink::open(&dir.join("capture.jsonl"))?;
+    let capture = CaptureBus::open(&dir.join("capture.jsonl"))?;
 
     tokio::spawn(async move {
         let _ = proxy::run(ProxyConfig {

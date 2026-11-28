@@ -2,8 +2,10 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use htk_core::{init_crypto, run_bench, BenchConfig, Ca, CaptureSink, ProxyConfig};
+use htk_core::{init_crypto, run_bench, BenchConfig, Ca, CaptureBus, ProxyConfig};
 use tracing_subscriber::{fmt, EnvFilter};
+
+mod daemon;
 
 #[derive(Parser)]
 #[command(
@@ -55,6 +57,35 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+
+    /// Run the capture daemon (proxy + gRPC control plane).
+    Daemon {
+        /// gRPC listen address (control plane).
+        #[arg(long, default_value = "127.0.0.1:8090")]
+        grpc: SocketAddr,
+        /// Proxy listen address (traffic plane).
+        #[arg(long, default_value = "127.0.0.1:8081")]
+        proxy: SocketAddr,
+        /// Directory for the generated CA.
+        #[arg(long, default_value = "~/.htk/ca")]
+        ca_dir: String,
+        /// JSONL capture file.
+        #[arg(long, default_value = "~/.htk/capture.jsonl")]
+        capture: String,
+        /// Bearer-token file, created with 0600 if absent.
+        #[arg(long, default_value = "~/.htk/daemon-token")]
+        token_file: String,
+    },
+
+    /// Stream capture events from a running daemon.
+    Tail {
+        /// gRPC address of the daemon.
+        #[arg(long, default_value = "127.0.0.1:8090")]
+        grpc: SocketAddr,
+        /// Bearer-token file.
+        #[arg(long, default_value = "~/.htk/daemon-token")]
+        token_file: String,
+    },
 }
 
 #[tokio::main]
@@ -76,7 +107,7 @@ async fn main() -> Result<()> {
             let ca = Arc::new(
                 Ca::create(&ca_dir).with_context(|| format!("CA init in {}", ca_dir.display()))?,
             );
-            let sink = CaptureSink::open(&capture)?;
+            let sink = CaptureBus::open(&capture)?;
 
             println!("HTK2 proxy listening on http://{listen}");
             println!("CA certificate: {}", ca_dir.join("ca.pem").display());
@@ -97,6 +128,23 @@ async fn main() -> Result<()> {
             })
             .await
         }
+        Command::Daemon {
+            grpc,
+            proxy,
+            ca_dir,
+            capture,
+            token_file,
+        } => {
+            daemon::run(daemon::DaemonConfig {
+                grpc,
+                proxy,
+                ca_dir: expand(ca_dir),
+                capture: expand(capture),
+                token_file: expand(token_file),
+            })
+            .await
+        }
+        Command::Tail { grpc, token_file } => daemon::tail(grpc, &expand(token_file)).await,
         Command::Bench {
             requests,
             concurrency,

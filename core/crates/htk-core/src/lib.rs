@@ -10,7 +10,7 @@ pub mod proxy;
 
 pub use bench::{run as run_bench, BenchConfig, BenchReport, Stats};
 pub use ca::Ca;
-pub use capture::{CaptureSink, Exchange};
+pub use capture::{CaptureBus, CaptureSink, Exchange};
 pub use proxy::{run, ProxyConfig};
 
 /// Install the process-wide rustls crypto provider exactly once.

@@ -9,6 +9,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use tokio::sync::broadcast;
+
 use anyhow::{Context, Result};
 use serde::Serialize;
 
@@ -52,5 +54,33 @@ impl CaptureSink {
                 let _ = file.flush();
             }
         }
+    }
+}
+
+/// Fan-out for live consumers (daemon, tests) alongside the JSONL sink.
+#[derive(Clone)]
+pub struct CaptureBus {
+    sink: CaptureSink,
+    sender: broadcast::Sender<Exchange>,
+}
+
+impl CaptureBus {
+    pub fn open(path: &Path) -> Result<Self> {
+        Ok(Self::from_sink(CaptureSink::open(path)?))
+    }
+
+    pub fn from_sink(sink: CaptureSink) -> Self {
+        let (sender, _) = broadcast::channel(1024);
+        Self { sink, sender }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Exchange> {
+        self.sender.subscribe()
+    }
+
+    pub fn record(&self, exchange: &Exchange) {
+        self.sink.record(exchange);
+        // No subscribers is fine: capture still lands in the sink.
+        let _ = self.sender.send(exchange.clone());
     }
 }

@@ -23,13 +23,13 @@ use tracing::{debug, info, warn};
 
 use crate::{
     ca::{client_config, Ca},
-    capture::{CaptureSink, Exchange},
+    capture::{CaptureBus, Exchange},
 };
 
 pub struct ProxyConfig {
     pub listen: SocketAddr,
     pub ca: Arc<Ca>,
-    pub capture: CaptureSink,
+    pub capture: CaptureBus,
     pub timeout: Duration,
 }
 

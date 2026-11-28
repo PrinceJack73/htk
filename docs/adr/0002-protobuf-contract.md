@@ -1,6 +1,6 @@
 # ADR-0002 — Protobuf contract as the single interface
 
-**Status:** accepted · Phase 0
+**Status:** accepted · Phase 0 — validated with a gRPC slice (TCP loopback + bearer auth)
 
 ## Context
 

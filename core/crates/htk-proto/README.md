@@ -1,8 +1,8 @@
 # htk-proto
 
-Draft v1 of the client contract (ADR-0002). **Nothing consumes this yet** — it
-is frozen after spikes S1 and S4 so the desktop UI and the daemon are built
-against the same shape.
+Draft v1 of the client contract (ADR-0002), compiled to Rust types plus a tonic
+client and server (`build.rs`). Consumed today by `htk daemon` and `htk tail`;
+the desktop and mobile clients generate from the same file.
 
 Rules:
 

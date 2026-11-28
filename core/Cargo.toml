@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/htk-core", "crates/htk-cli"]
+members = ["crates/htk-core", "crates/htk-cli", "crates/htk-proto"]
 
 [workspace.package]
 version = "0.1.0"

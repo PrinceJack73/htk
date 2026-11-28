@@ -80,6 +80,29 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1f — Daemon RPC slice: **PASS**
+
+First vertical slice of Phase 1, proven end to end:
+
+- `htk-proto` now generates prost types plus tonic client/server from `proto/htk.proto`.
+- `htk daemon` hosts the proxy and a gRPC `CaptureService`; the proxy publishes every `Exchange` onto a
+  `CaptureBus` (broadcast) alongside the JSONL sink.
+- Auth: bearer token auto-generated at `~/.htk/daemon-token` (0600); a wrong token returns
+  `Unauthenticated`.
+- Verified transcript (`htk tail` while curl used the proxy):
+
+```
+attached to sess_local (tail)
+→ GET http://example.com/
+  4 request headers, 12 response headers, status 200
+← 200 GET http://example.com/ (269 ms, 589 B)
+→ GET https://example.com/
+  3 request headers, 12 response headers, status 200
+← 200 GET https://example.com/ (365 ms, 589 B)
+```
+
+- Still stubbed: `get_blob_range`, `replay`, `export`, real stop-session control, UDS transport.
+
 ## S1e — HAR conformance suite: **PASS**
 
 25 fixtures covering status codes, methods, body framing (content-length/chunked/EOF), 64 KB bodies, duplicate
