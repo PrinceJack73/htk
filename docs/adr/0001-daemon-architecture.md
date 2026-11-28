@@ -1,6 +1,6 @@
 # ADR-0001 — Rust core behind a headless daemon
 
-**Status:** accepted · Phase 0 · 2026-11-28
+**Status:** accepted · Phase 0 — UDS transport implemented (peer-credential auth pending) · 2026-11-28
 
 ## Context
 
@@ -16,6 +16,8 @@ The reference product does neither cleanly: it is an Electron shell plus a *sepa
 `htk-core` is a Rust library. It is hosted by three different processes:
 
 - **desktop:** `htk-daemon` — headless, gRPC over UDS (TCP on Windows), bearer-token auth, CLI + MCP entrypoints.
+  UDS is implemented at `~/.htk/htk.sock` (0600); replacing the bearer token with peer credentials on Unix is
+  tracked in `docs/phase-1`.
 - **Android:** inside the `VpnService` foreground process, called over JNI.
 - **iOS:** inside the `NEPacketTunnelProvider` extension, called over a C ABI.
 

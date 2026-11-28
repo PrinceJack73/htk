@@ -59,9 +59,16 @@ In another terminal, stream live capture events:
 cargo run -p htk-cli -- tail
 ```
 
-`htk daemon` runs the proxy plus a gRPC control plane. The bearer token is generated at
-`~/.htk/daemon-token` (0600). TCP loopback + token today; UDS transport, blob store, replay and session
-control are the next Phase 1 steps.
+`htk daemon` runs the proxy plus a gRPC control plane over a Unix domain socket (`~/.htk/htk.sock`, 0600)
+with a bearer token at `~/.htk/daemon-token`. `htk tail` filters are applied server-side:
+
+```sh
+cargo run -p htk-cli -- tail --host example.com --method GET --status 2
+```
+
+Use `--grpc 127.0.0.1:8090` on the daemon (and `--grpc` on `tail`) for TCP, which is required on Windows.
+The blob store, session control, replay and HAR export are the next Phase 1 slices
+([`docs/phase-1`](docs/phase-1/README.md)).
 
 ## Documents
 

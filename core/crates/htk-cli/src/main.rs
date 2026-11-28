@@ -60,9 +60,12 @@ enum Command {
 
     /// Run the capture daemon (proxy + gRPC control plane).
     Daemon {
-        /// gRPC listen address (control plane).
-        #[arg(long, default_value = "127.0.0.1:8090")]
-        grpc: SocketAddr,
+        /// Unix domain socket for the control plane (default on Unix).
+        #[arg(long, default_value = "~/.htk/htk.sock")]
+        socket: String,
+        /// Use TCP instead of a Unix socket (required on Windows).
+        #[arg(long)]
+        grpc: Option<SocketAddr>,
         /// Proxy listen address (traffic plane).
         #[arg(long, default_value = "127.0.0.1:8081")]
         proxy: SocketAddr,
@@ -79,12 +82,30 @@ enum Command {
 
     /// Stream capture events from a running daemon.
     Tail {
-        /// gRPC address of the daemon.
-        #[arg(long, default_value = "127.0.0.1:8090")]
-        grpc: SocketAddr,
+        /// Unix domain socket of the daemon.
+        #[arg(long, default_value = "~/.htk/htk.sock")]
+        socket: String,
+        /// Connect over TCP instead of a Unix socket.
+        #[arg(long)]
+        grpc: Option<SocketAddr>,
         /// Bearer-token file.
         #[arg(long, default_value = "~/.htk/daemon-token")]
         token_file: String,
+        /// Only show these hosts (repeatable, suffix match).
+        #[arg(long = "host")]
+        hosts: Vec<String>,
+        /// Hide these hosts (repeatable, suffix match).
+        #[arg(long = "exclude-host")]
+        exclude_hosts: Vec<String>,
+        /// Only show these methods (repeatable).
+        #[arg(long = "method")]
+        methods: Vec<String>,
+        /// Only show these status classes, e.g. --status 4 --status 5.
+        #[arg(long = "status")]
+        status_classes: Vec<u32>,
+        /// Substring match on URL, method, status or client.
+        #[arg(long, default_value = "")]
+        text: String,
     },
 }
 
@@ -129,14 +150,19 @@ async fn main() -> Result<()> {
             .await
         }
         Command::Daemon {
+            socket,
             grpc,
             proxy,
             ca_dir,
             capture,
             token_file,
         } => {
+            let transport = match grpc {
+                Some(addr) => daemon::Transport::Tcp(addr),
+                None => daemon::Transport::Uds(expand(socket)),
+            };
             daemon::run(daemon::DaemonConfig {
-                grpc,
+                transport,
                 proxy,
                 ca_dir: expand(ca_dir),
                 capture: expand(capture),
@@ -144,7 +170,29 @@ async fn main() -> Result<()> {
             })
             .await
         }
-        Command::Tail { grpc, token_file } => daemon::tail(grpc, &expand(token_file)).await,
+        Command::Tail {
+            socket,
+            grpc,
+            token_file,
+            hosts,
+            exclude_hosts,
+            methods,
+            status_classes,
+            text,
+        } => {
+            let transport = match grpc {
+                Some(addr) => daemon::Transport::Tcp(addr),
+                None => daemon::Transport::Uds(expand(socket)),
+            };
+            let filter = htk_proto::v1::Filter {
+                include_hosts: hosts,
+                exclude_hosts,
+                methods,
+                status_classes,
+                text,
+            };
+            daemon::tail(transport, &expand(token_file), filter).await
+        }
         Command::Bench {
             requests,
             concurrency,

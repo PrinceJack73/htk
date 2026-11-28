@@ -1,8 +1,5 @@
-//! Phase 1 daemon slice: gRPC over TCP with bearer auth, streaming capture
-//! events, plus a `htk tail` client that proves the contract.
-//!
-//! UDS transport and real session control land next; this is the vertical
-//! slice that makes the protobuf contract executable.
+//! Phase 1 daemon: gRPC over a Unix domain socket (TCP fallback) with bearer
+//! auth, server-side session/filter semantics, and a `htk tail` client.
 
 use std::{
     collections::HashMap,
@@ -29,12 +26,23 @@ use htk_proto::v1::{
 };
 use tokio::net::TcpStream;
 use tokio_stream::{Stream, StreamExt};
-use tonic::{transport::Server, Request, Response, Status};
+use tonic::{
+    transport::{server::Router, Server},
+    Request, Response, Status,
+};
 
 const SESSION_ID: &str = "sess_local";
 
+/// Where the control plane listens. UDS on Unix; TCP exists for Windows and
+/// for debugging with standard gRPC tools.
+#[derive(Debug, Clone)]
+pub enum Transport {
+    Uds(PathBuf),
+    Tcp(SocketAddr),
+}
+
 pub struct DaemonConfig {
-    pub grpc: SocketAddr,
+    pub transport: Transport,
     pub proxy: SocketAddr,
     pub ca_dir: PathBuf,
     pub capture: PathBuf,
@@ -62,17 +70,20 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
 
     println!("HTK2 daemon");
     println!("  proxy:    http://{}", config.proxy);
-    println!("  gRPC:     http://{}", config.grpc);
+    match &config.transport {
+        Transport::Uds(path) => println!("  control:  unix://{}", path.display()),
+        Transport::Tcp(addr) => println!("  control:  http://{addr}"),
+    }
     println!("  CA:       {}", config.ca_dir.join("ca.pem").display());
     println!("  capture:  {}", config.capture.display());
     println!("  token:    {}", config.token_file.display());
     println!();
     println!("Stream events with:");
-    println!(
-        "  htk tail --grpc {} --token-file {}",
-        config.grpc,
-        config.token_file.display()
-    );
+    let tail_hint = match &config.transport {
+        Transport::Uds(path) => format!("  htk tail --socket {}", path.display()),
+        Transport::Tcp(addr) => format!("  htk tail --grpc {addr}"),
+    };
+    println!("{tail_hint} --token-file {}", config.token_file.display());
 
     let daemon = Daemon {
         capture,
@@ -81,11 +92,42 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         sequence: Arc::new(AtomicU64::new(0)),
     };
 
-    Server::builder()
-        .add_service(CaptureServiceServer::new(daemon))
-        .serve(config.grpc)
-        .await
-        .context("serve gRPC")
+    serve(config.transport, daemon).await
+}
+
+async fn serve(transport: Transport, daemon: Daemon) -> Result<()> {
+    let router: Router = Server::builder().add_service(CaptureServiceServer::new(daemon));
+
+    match transport {
+        Transport::Tcp(addr) => router.serve(addr).await.context("serve gRPC over TCP"),
+        Transport::Uds(path) => {
+            #[cfg(unix)]
+            {
+                if path.exists() {
+                    let _ = std::fs::remove_file(&path);
+                }
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let listener = tokio::net::UnixListener::bind(&path)
+                    .with_context(|| format!("bind {}", path.display()))?;
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                }
+                let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+                router
+                    .serve_with_incoming(incoming)
+                    .await
+                    .context("serve gRPC over UDS")
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                bail!("Unix domain sockets are not supported on this platform; use --grpc")
+            }
+        }
+    }
 }
 
 async fn wait_for_listener(addr: SocketAddr) -> Result<()> {
@@ -243,6 +285,11 @@ impl CaptureService for Daemon {
         request: Request<StreamEventsRequest>,
     ) -> Result<Response<Self::StreamEventsStream>, Status> {
         authorize(&request, &self.token)?;
+        let request = request.into_inner();
+        if !request.session_id.is_empty() && request.session_id != self.session_id {
+            return Err(Status::not_found("unknown session"));
+        }
+        let filter = request.filter.unwrap_or_default();
         let mut receiver = self.capture.subscribe();
         let session = self.session_id.clone();
         let sequence = Arc::clone(&self.sequence);
@@ -251,6 +298,9 @@ impl CaptureService for Daemon {
             loop {
                 match receiver.recv().await {
                     Ok(exchange) => {
+                        if !matches_filter(&filter, &exchange) {
+                            continue;
+                        }
                         yield Ok(started_event(&exchange, &session, &sequence));
                         yield Ok(headers_event(&exchange, &session, &sequence));
                         yield Ok(completed_event(&exchange, &session, &sequence));
@@ -301,10 +351,102 @@ impl CaptureService for Daemon {
     }
 }
 
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    match authority.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() => host,
+        _ => authority,
+    }
+}
+
+fn host_matches(host: &str, pattern: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let pattern = pattern.to_ascii_lowercase();
+    host == pattern || host.ends_with(&format!(".{pattern}"))
+}
+
+/// Server-side filter: an event that does not match is never sent to the client.
+fn matches_filter(filter: &Filter, exchange: &Exchange) -> bool {
+    let host = host_of(&exchange.url);
+
+    if !filter.include_hosts.is_empty()
+        && !filter
+            .include_hosts
+            .iter()
+            .any(|pattern| host_matches(host, pattern))
+    {
+        return false;
+    }
+    if filter
+        .exclude_hosts
+        .iter()
+        .any(|pattern| host_matches(host, pattern))
+    {
+        return false;
+    }
+    if !filter.methods.is_empty()
+        && !filter
+            .methods
+            .iter()
+            .any(|method| method.eq_ignore_ascii_case(&exchange.method))
+    {
+        return false;
+    }
+    if !filter.status_classes.is_empty()
+        && !filter
+            .status_classes
+            .contains(&((exchange.status / 100) as u32))
+    {
+        return false;
+    }
+    if !filter.text.is_empty() {
+        let needle = filter.text.to_ascii_lowercase();
+        let haystack = format!(
+            "{} {} {} {}",
+            exchange.url, exchange.method, exchange.status, exchange.client
+        )
+        .to_ascii_lowercase();
+        if !haystack.contains(&needle) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn connect(transport: &Transport) -> Result<CaptureServiceClient<tonic::transport::Channel>> {
+    match transport {
+        Transport::Tcp(addr) => Ok(CaptureServiceClient::connect(format!("http://{addr}")).await?),
+        Transport::Uds(path) => {
+            #[cfg(unix)]
+            {
+                let path = path.clone();
+                let channel = tonic::transport::Endpoint::try_from("http://[::]:50051")?
+                    .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+                        let path = path.clone();
+                        async move {
+                            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(
+                                tokio::net::UnixStream::connect(path).await?,
+                            ))
+                        }
+                    }))
+                    .await?;
+                Ok(CaptureServiceClient::new(channel))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                bail!("Unix domain sockets are not supported on this platform; use --grpc")
+            }
+        }
+    }
+}
+
 /// `htk tail` — stream capture events for the daemon.
-pub async fn tail(grpc: SocketAddr, token_file: &Path) -> Result<()> {
+pub async fn tail(transport: Transport, token_file: &Path, filter: Filter) -> Result<()> {
     let token = load_or_create_token(token_file)?;
-    let mut client = CaptureServiceClient::connect(format!("http://{grpc}")).await?;
+    let mut client = connect(&transport).await?;
 
     let mut start = Request::new(StartSessionRequest {
         name: "tail".to_string(),
@@ -321,7 +463,7 @@ pub async fn tail(grpc: SocketAddr, token_file: &Path) -> Result<()> {
     let mut request = Request::new(StreamEventsRequest {
         session_id: session.id.clone(),
         from_sequence: 0,
-        filter: None,
+        filter: Some(filter),
     });
     request.metadata_mut().insert(
         "authorization",
@@ -397,4 +539,122 @@ fn load_or_create_token(path: &Path) -> Result<String> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exchange(method: &str, url: &str, status: u16) -> Exchange {
+        Exchange {
+            id: "ex_test".to_string(),
+            started_at: "2026-01-01T00:00:00.000+00:00".to_string(),
+            duration_ms: 5,
+            tls: url.starts_with("https"),
+            method: method.to_string(),
+            url: url.to_string(),
+            status,
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
+            request_body_bytes: 0,
+            response_body_bytes: 0,
+            client: "127.0.0.1:5000".to_string(),
+        }
+    }
+
+    #[test]
+    fn extracts_host_with_port_and_path() {
+        assert_eq!(host_of("http://example.com/a/b"), "example.com");
+        assert_eq!(
+            host_of("https://api.example.com:8443/x?y=1"),
+            "api.example.com"
+        );
+        assert_eq!(host_of("http://127.0.0.1:8080/"), "127.0.0.1");
+    }
+
+    #[test]
+    fn includes_hosts_with_suffix_match() {
+        let filter = Filter {
+            include_hosts: vec!["example.com".to_string()],
+            ..Default::default()
+        };
+        assert!(matches_filter(
+            &filter,
+            &exchange("GET", "https://example.com/", 200)
+        ));
+        assert!(matches_filter(
+            &filter,
+            &exchange("GET", "https://api.example.com/", 200)
+        ));
+        assert!(!matches_filter(
+            &filter,
+            &exchange("GET", "https://example.org/", 200)
+        ));
+    }
+
+    #[test]
+    fn excludes_hosts() {
+        let filter = Filter {
+            exclude_hosts: vec!["example.com".to_string()],
+            ..Default::default()
+        };
+        assert!(!matches_filter(
+            &filter,
+            &exchange("GET", "https://example.com/", 200)
+        ));
+        assert!(matches_filter(
+            &filter,
+            &exchange("GET", "https://other.test/", 200)
+        ));
+    }
+
+    #[test]
+    fn filters_methods_status_and_text() {
+        let filter = Filter {
+            methods: vec!["POST".to_string()],
+            ..Default::default()
+        };
+        assert!(matches_filter(
+            &filter,
+            &exchange("post", "https://example.com/", 201)
+        ));
+        assert!(!matches_filter(
+            &filter,
+            &exchange("GET", "https://example.com/", 200)
+        ));
+
+        let status = Filter {
+            status_classes: vec![4, 5],
+            ..Default::default()
+        };
+        assert!(matches_filter(
+            &status,
+            &exchange("GET", "https://example.com/", 404)
+        ));
+        assert!(!matches_filter(
+            &status,
+            &exchange("GET", "https://example.com/", 200)
+        ));
+
+        let text = Filter {
+            text: "api".to_string(),
+            ..Default::default()
+        };
+        assert!(matches_filter(
+            &text,
+            &exchange("GET", "https://api.example.com/", 200)
+        ));
+        assert!(!matches_filter(
+            &text,
+            &exchange("GET", "https://example.com/", 200)
+        ));
+    }
+
+    #[test]
+    fn empty_filter_matches_everything() {
+        assert!(matches_filter(
+            &Filter::default(),
+            &exchange("GET", "http://x.test/", 200)
+        ));
+    }
 }

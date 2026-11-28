@@ -89,6 +89,16 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1g — UDS transport + server-side filters: **PASS**
+
+- Control plane now defaults to `~/.htk/htk.sock` (0600) via `serve_with_incoming`/`connect_with_connector`;
+  `--grpc` keeps TCP for Windows.
+- Session id validated (`unknown session` → `NotFound`); filters (include/exclude host, methods, status
+  classes, text) are applied before events leave the daemon.
+- Verified: `htk tail --host example.com --method GET` while three requests were captured (two example.com,
+  one example.org) printed only the two example.com exchanges; the JSONL still held all three.
+- Unit tests cover host extraction, suffix matching, excludes, method/status/text filters.
+
 ## S1f — Daemon RPC slice: **PASS**
 
 First vertical slice of Phase 1, proven end to end:
