@@ -141,7 +141,7 @@ async fn handle_stream(
             .release_capacity(chunk.len())
             .context("release h2 request capacity")?;
     }
-    let request_trailers: Vec<(String, String)> = incoming
+    let mut request_trailers: Vec<(String, String)> = incoming
         .trailers()
         .await
         .context("read h2 request trailers")?
@@ -158,24 +158,22 @@ async fn handle_stream(
         })
         .unwrap_or_default();
 
-    let request_body =
-        if body.is_empty() || config.max_body_bytes == 0 || body.len() > config.max_body_bytes {
-            None
-        } else {
-            config.capture.put_body(&body)
-        };
-
-    let rule = config
+    let matched = config
         .rules
         .as_ref()
-        .and_then(|store| store.match_request(&method, &host, &path));
-    let mut mock = None;
+        .map(|store| store.matching_rules(&method, &host, &path))
+        .unwrap_or_default();
     let mut tls = true;
-    if let Some(rule) = &rule {
-        if !rule.delay().is_zero() {
-            tokio::time::sleep(rule.delay()).await;
-        }
-        mock = rule.apply_request(&mut host, &mut port, &mut tls, &mut path, &mut headers)?;
+    let actions = crate::rules::apply_request_rules(
+        &matched,
+        &mut host,
+        &mut port,
+        &mut tls,
+        &mut path,
+        &mut headers,
+    )?;
+    if !actions.delay.is_zero() {
+        tokio::time::sleep(actions.delay).await;
     }
 
     let url = format_url(&host, port, tls, &path);
@@ -183,6 +181,75 @@ async fn handle_stream(
         "ex_{}",
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
     );
+
+    if let (Some(rule_name), Some(pause)) = (&actions.pause, config.pause.as_ref()) {
+        if actions.mock.is_none() {
+            let limit = config.max_body_bytes;
+            let preview_len = if limit == 0 { 0 } else { body.len().min(limit) };
+            let outcome = pause
+                .pause(crate::pause::PausedRequest {
+                    id: exchange_id.clone(),
+                    method: method.clone(),
+                    url: url.clone(),
+                    headers: headers.clone(),
+                    body: body[..preview_len].to_vec(),
+                    body_len: body.len(),
+                    body_truncated: preview_len < body.len(),
+                    rule_name: rule_name.clone(),
+                    paused_at_unix_ms: chrono::Utc::now().timestamp_millis(),
+                })
+                .await;
+            match outcome {
+                crate::pause::PauseOutcome::Continue(decision) => {
+                    if let Some(new_headers) = decision.headers {
+                        headers = new_headers;
+                    }
+                    if let Some(new_body) = decision.body {
+                        body = new_body;
+                        request_trailers.clear();
+                    }
+                }
+                crate::pause::PauseOutcome::Abort(_) => {
+                    let meta = ExchangeMeta {
+                        id: exchange_id,
+                        started_at,
+                        started,
+                        method: method.clone(),
+                        url,
+                        tls,
+                        peer,
+                        headers,
+                        request_body: None,
+                        request_body_len: body.len(),
+                        request_trailers,
+                    };
+                    record_exchange(
+                        &meta,
+                        RecordedResponse {
+                            status: 403,
+                            headers: &[],
+                            body_bytes: 0,
+                            body: None,
+                            trailers: &[],
+                            protocol: "aborted",
+                        },
+                        config,
+                    );
+                    reject(&mut respond, 403);
+                    return Ok(());
+                }
+                crate::pause::PauseOutcome::Timeout => {}
+            }
+        }
+    }
+
+    let request_body =
+        if body.is_empty() || config.max_body_bytes == 0 || body.len() > config.max_body_bytes {
+            None
+        } else {
+            config.capture.put_body(&body)
+        };
+
     let meta = ExchangeMeta {
         id: exchange_id,
         started_at,
@@ -197,7 +264,7 @@ async fn handle_stream(
         request_trailers,
     };
 
-    if let Some(mock) = mock {
+    if let Some(mock) = actions.mock.clone() {
         respond_mock_h2(&mut respond, mock, &meta, config).await?;
         return Ok(());
     }
@@ -230,42 +297,129 @@ async fn handle_stream(
     };
 
     let mut fetched = fetched;
-    if let Some(rule) = &rule {
-        rule.apply_response_headers(&mut fetched.headers);
-    }
+    actions.apply_response_headers(&matched, &mut fetched.headers);
     let empty = response_framing(&method, fetched.status, &fetched.headers) == Framing::Empty;
     let protocol = fetched.protocol;
-    let status = fetched.status;
-    let response_headers = fetched.headers;
+    let mut status = fetched.status;
+    let mut response_headers = fetched.headers;
     let mut body = fetched.body;
-    let mut send = respond.send_response(h2_response(status, &response_headers), empty)?;
+    let mut replaced_body = false;
 
-    let mut captured = Vec::new();
-    let mut overflow = false;
-    let mut body_bytes = 0usize;
-    let mut trailers = Vec::new();
-    if !empty {
-        loop {
+    let framing = response_framing(&method, status, &response_headers);
+    let override_active = actions.has_response_override()
+        && !empty
+        && !matches!(framing, Framing::Length(length) if length > MAX_OVERRIDE_BODY);
+    if actions.has_response_override() && !empty && !override_active {
+        warn!(url = %meta.url, "response too large for a rule override; relaying normally");
+    }
+
+    let (body_bytes, captured, trailers) = if override_active {
+        // Read every DATA frame before sending HEADERS: an h2 response cannot
+        // revise Content-Length after the head is out.
+        let mut buffered = Vec::new();
+        while buffered.len() <= MAX_OVERRIDE_BODY {
             let chunk = tokio::time::timeout(config.timeout, body.next_chunk())
                 .await
                 .map_err(|_| anyhow!("upstream body timed out"))??;
             let Some(chunk) = chunk else {
                 break;
             };
-            body_bytes += chunk.len();
-            if config.max_body_bytes > 0 && !overflow {
-                if captured.len() + chunk.len() <= config.max_body_bytes {
-                    captured.extend_from_slice(&chunk);
-                } else {
-                    overflow = true;
-                    captured.clear();
-                }
-            }
-            send_chunk(&mut send, Bytes::from(chunk)).await?;
+            buffered.extend_from_slice(&chunk);
         }
-        trailers = body.take_trailers().await?;
-        send_trailers(&mut send, &trailers)?;
-    }
+
+        if buffered.len() > MAX_OVERRIDE_BODY {
+            warn!(url = %meta.url, "response body exceeds the override cap; streaming it untouched");
+            let mut send = respond.send_response(h2_response(status, &response_headers), false)?;
+            let mut captured = buffered.clone();
+            captured.truncate(config.max_body_bytes);
+            let mut body_bytes = buffered.len();
+            send_chunk(&mut send, Bytes::from(buffered)).await?;
+            loop {
+                let chunk = tokio::time::timeout(config.timeout, body.next_chunk())
+                    .await
+                    .map_err(|_| anyhow!("upstream body timed out"))??;
+                let Some(chunk) = chunk else {
+                    break;
+                };
+                body_bytes += chunk.len();
+                send_chunk(&mut send, Bytes::from(chunk)).await?;
+            }
+            let trailers = body.take_trailers().await?;
+            send_trailers(&mut send, &trailers)?;
+            (body_bytes, captured, trailers)
+        } else {
+            replaced_body = actions.response_body.is_some();
+            let mut new_body = match &actions.response_body {
+                Some(text) => text.as_bytes().to_vec(),
+                None => buffered,
+            };
+            if let Some(new_status) = actions.response_status {
+                status = new_status;
+            }
+            let no_body_status = status == 204 || status == 304 || (100..200).contains(&status);
+            let head_only = method.eq_ignore_ascii_case("HEAD");
+            response_headers.retain(|(name, _)| {
+                let lower = name.to_ascii_lowercase();
+                lower != "content-length"
+                    && lower != "transfer-encoding"
+                    && (!replaced_body || lower != "content-encoding")
+            });
+            if no_body_status {
+                new_body.clear();
+            } else {
+                response_headers.push(("content-length".to_string(), new_body.len().to_string()));
+            }
+            let end = new_body.is_empty();
+            let mut send = respond.send_response(h2_response(status, &response_headers), end)?;
+            if !end {
+                send_chunk(&mut send, Bytes::from(new_body.clone())).await?;
+                send.send_data(Bytes::new(), true)?;
+            }
+            // A Content-Length response cannot carry trailers; capture them only.
+            let trailers = body.take_trailers().await?;
+            let body_bytes = new_body.len();
+            let captured = if head_only || no_body_status {
+                Vec::new()
+            } else {
+                new_body
+            };
+            (body_bytes, captured, trailers)
+        }
+    } else {
+        if empty {
+            if let Some(new_status) = actions.response_status {
+                status = new_status;
+            }
+        }
+        let mut send = respond.send_response(h2_response(status, &response_headers), empty)?;
+        let mut captured = Vec::new();
+        let mut overflow = false;
+        let mut body_bytes = 0usize;
+        let mut trailers = Vec::new();
+        if !empty {
+            loop {
+                let chunk = tokio::time::timeout(config.timeout, body.next_chunk())
+                    .await
+                    .map_err(|_| anyhow!("upstream body timed out"))??;
+                let Some(chunk) = chunk else {
+                    break;
+                };
+                body_bytes += chunk.len();
+                if config.max_body_bytes > 0 && !overflow {
+                    if captured.len() + chunk.len() <= config.max_body_bytes {
+                        captured.extend_from_slice(&chunk);
+                    } else {
+                        overflow = true;
+                        captured.clear();
+                    }
+                }
+                send_chunk(&mut send, Bytes::from(chunk)).await?;
+            }
+            trailers = body.take_trailers().await?;
+            send_trailers(&mut send, &trailers)?;
+        }
+        (body_bytes, captured, trailers)
+    };
 
     if let Some(upstream) = body.into_reusable() {
         config.pool.put(
@@ -281,10 +435,14 @@ async fn handle_stream(
     let response_body = if captured.is_empty() {
         None
     } else {
-        let decoded = decode_content_encoding(
-            captured,
-            header(&response_headers, "content-encoding").as_deref(),
-        );
+        let decoded = if replaced_body {
+            captured
+        } else {
+            decode_content_encoding(
+                captured,
+                header(&response_headers, "content-encoding").as_deref(),
+            )
+        };
         config.capture.put_body(&decoded)
     };
     record_exchange(
@@ -305,6 +463,11 @@ async fn handle_stream(
 /// RFC 8441: a CONNECT stream with `:protocol=websocket`. The upstream is
 /// always HTTP/1.1 (the existing WebSocket implementation), and DATA frames
 /// carry the raw WebSocket bytes in both directions.
+///
+/// Rules apply to the h1 handshake: delay, request header set/remove and the
+/// last redirect retarget the upstream `wss` connection, and response header
+/// actions edit the origin's 101 before capture. Mocks are ignored for
+/// WebSockets in v1 (there is no framed response body to replace).
 async fn handle_websocket(
     request: http::Request<RecvStream>,
     mut respond: SendResponse<Bytes>,
@@ -316,17 +479,17 @@ async fn handle_websocket(
         .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
         .to_string();
     let started = Instant::now();
-    let path = request
+    let mut path = request
         .uri()
         .path_and_query()
         .map(|value| value.as_str().to_string())
         .filter(|path| path.starts_with('/'))
         .unwrap_or_else(|| "/".to_string());
-    let (host, port) = match request.uri().authority() {
+    let (mut host, mut port) = match request.uri().authority() {
         Some(authority) => split_host_port(authority.as_str(), 443),
         None => (tunnel_host.to_string(), 443),
     };
-    let headers: Vec<(String, String)> = request
+    let mut headers: Vec<(String, String)> = request
         .headers()
         .iter()
         .map(|(name, value)| {
@@ -336,14 +499,37 @@ async fn handle_websocket(
             )
         })
         .collect();
-    let url = format_url(&host, port, true, &path);
+    let mut tls = true;
+
+    // The extended CONNECT method is CONNECT, but rules match it as a GET
+    // upgrade; apply every match because a mock never short-circuits here.
+    let matched = config
+        .rules
+        .as_ref()
+        .map(|store| store.matching_rules("GET", &host, &path))
+        .unwrap_or_default();
+    let mut delay = Duration::ZERO;
+    for rule in &matched {
+        delay = (delay + rule.delay()).min(crate::rules::MAX_RULE_DELAY);
+        if let Err(error) =
+            rule.apply_request_actions(&mut host, &mut port, &mut tls, &mut path, &mut headers)
+        {
+            reject(&mut respond, 502);
+            return Err(error);
+        }
+    }
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+
+    let url = format_url(&host, port, tls, &path);
     let exchange_id = format!(
         "ex_{}",
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
     );
 
     let origin_tls = config.origin_tls()?;
-    let upstream = match connect_negotiated(&host, port, true, false, &origin_tls).await {
+    let upstream = match connect_negotiated(&host, port, tls, false, &origin_tls).await {
         Ok(Negotiated::H1(upstream)) => upstream,
         Ok(Negotiated::H2(_)) => {
             reject(&mut respond, 502);
@@ -355,7 +541,7 @@ async fn handle_websocket(
         }
     };
     let mut upstream = upstream;
-    let handshake = websocket_handshake(&path, &host, port, &headers);
+    let handshake = websocket_handshake(&path, &host, port, tls, &headers);
     if let Err(error) = write_request(
         &mut upstream,
         handshake.as_bytes(),
@@ -379,7 +565,10 @@ async fn handle_websocket(
             return Err(anyhow!("websocket origin timed out"));
         }
     };
-    let (status, response_headers) = parse_status_line(&head)?;
+    let (status, mut response_headers) = parse_status_line(&head)?;
+    for rule in &matched {
+        rule.apply_response_headers(&mut response_headers);
+    }
 
     let meta = ExchangeMeta {
         id: exchange_id,
@@ -387,7 +576,7 @@ async fn handle_websocket(
         started,
         method: "GET".to_string(),
         url,
-        tls: true,
+        tls,
         peer,
         headers,
         request_body: None,
@@ -462,8 +651,15 @@ async fn handle_websocket(
     Ok(())
 }
 
-fn websocket_handshake(path: &str, host: &str, port: u16, headers: &[(String, String)]) -> String {
-    let authority = if port == 443 {
+fn websocket_handshake(
+    path: &str,
+    host: &str,
+    port: u16,
+    tls: bool,
+    headers: &[(String, String)],
+) -> String {
+    let default_port = if tls { 443 } else { 80 };
+    let authority = if port == default_port {
         host.to_string()
     } else {
         format!("{host}:{port}")

@@ -67,6 +67,28 @@ class BodyKind extends $pb.ProtobufEnum {
   const BodyKind._(super.value, super.name);
 }
 
+class PauseAction extends $pb.ProtobufEnum {
+  static const PauseAction PAUSE_ACTION_UNSPECIFIED =
+      PauseAction._(0, _omitEnumNames ? '' : 'PAUSE_ACTION_UNSPECIFIED');
+  static const PauseAction PAUSE_ACTION_CONTINUE =
+      PauseAction._(1, _omitEnumNames ? '' : 'PAUSE_ACTION_CONTINUE');
+  static const PauseAction PAUSE_ACTION_ABORT =
+      PauseAction._(2, _omitEnumNames ? '' : 'PAUSE_ACTION_ABORT');
+
+  static const $core.List<PauseAction> values = <PauseAction>[
+    PAUSE_ACTION_UNSPECIFIED,
+    PAUSE_ACTION_CONTINUE,
+    PAUSE_ACTION_ABORT,
+  ];
+
+  static final $core.List<PauseAction?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 2);
+  static PauseAction? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const PauseAction._(super.value, super.name);
+}
+
 class ExportFormat extends $pb.ProtobufEnum {
   static const ExportFormat EXPORT_FORMAT_UNSPECIFIED =
       ExportFormat._(0, _omitEnumNames ? '' : 'EXPORT_FORMAT_UNSPECIFIED');

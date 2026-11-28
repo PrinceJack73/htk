@@ -14,6 +14,9 @@ void main() {
         removeRequestHeaders: const ['cookie'],
         setResponseHeaders: const [RuleHeader('X-Rule', 'yes')],
         removeResponseHeaders: const ['content-type'],
+        responseStatus: 201,
+        responseBody: 'rewritten',
+        pauseRequest: true,
         mock: RuleMock(status: 403, body: 'no'),
       ),
     ];
@@ -29,6 +32,9 @@ void main() {
     expect(parsed.removeRequestHeaders, ['cookie']);
     expect(parsed.setResponseHeaders.single.value, 'yes');
     expect(parsed.removeResponseHeaders, ['content-type']);
+    expect(parsed.responseStatus, 201);
+    expect(parsed.responseBody, 'rewritten');
+    expect(parsed.pauseRequest, isTrue);
     expect(parsed.mock?.status, 403);
     expect(parsed.mock?.body, 'no');
   });

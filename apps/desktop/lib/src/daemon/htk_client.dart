@@ -45,6 +45,13 @@ abstract class CaptureClient {
   Future<List<WebSocketFrame>> wsFrames(String exchangeId, {int limit});
   Future<String> getRules();
   Future<String> setRules(String json);
+  Future<List<PausedRequest>> listPaused();
+  Future<void> resolvePaused(
+    String id, {
+    required bool continueRequest,
+    List<(String, String)> headers,
+    Uint8List? body,
+  });
   Future<Session> startSession({String name});
   Future<Session> pauseSession();
   Future<Session> resumeSession();
@@ -189,6 +196,37 @@ class HtkClient implements CaptureClient {
       options: _options,
     );
     return document.json;
+  }
+
+  @override
+  Future<List<PausedRequest>> listPaused() async {
+    final response = await _stub.listPaused(
+      ListPausedRequest(),
+      options: _options,
+    );
+    return response.requests;
+  }
+
+  @override
+  Future<void> resolvePaused(
+    String id, {
+    required bool continueRequest,
+    List<(String, String)> headers = const [],
+    Uint8List? body,
+  }) async {
+    await _stub.resolvePaused(
+      ResolvePausedRequest(
+        id: id,
+        action: continueRequest
+            ? PauseAction.PAUSE_ACTION_CONTINUE
+            : PauseAction.PAUSE_ACTION_ABORT,
+        overrideHeaders: [
+          for (final (name, value) in headers) Header(name: name, value: value),
+        ],
+        overrideBody: body,
+      ),
+      options: _options,
+    );
   }
 
   @override

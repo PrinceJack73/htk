@@ -131,6 +131,7 @@ async fn start_proxy() -> SocketAddr {
             pool: Arc::new(UpstreamPool::default()),
             upstream_tls: None,
             rules: None,
+            pause: None,
         })
         .await;
     });

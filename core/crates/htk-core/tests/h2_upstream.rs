@@ -245,6 +245,7 @@ async fn start_proxy(dir: &Path, upstream_tls: Arc<rustls::ClientConfig>) -> Soc
             pool: Arc::new(UpstreamPool::default()),
             upstream_tls: Some(upstream_tls),
             rules: None,
+            pause: None,
         })
         .await;
     });

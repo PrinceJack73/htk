@@ -353,6 +353,7 @@ async fn main() -> Result<()> {
                 pool: std::sync::Arc::new(htk_core::UpstreamPool::default()),
                 upstream_tls: None,
                 rules: None,
+                pause: None,
             })
             .await
         }

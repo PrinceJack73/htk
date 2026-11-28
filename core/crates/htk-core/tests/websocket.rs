@@ -178,6 +178,7 @@ async fn start_proxy() -> (SocketAddr, std::path::PathBuf) {
             pool: Arc::new(UpstreamPool::default()),
             upstream_tls: None,
             rules: None,
+            pause: None,
         })
         .await;
     });

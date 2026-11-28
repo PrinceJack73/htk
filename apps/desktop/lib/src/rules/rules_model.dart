@@ -63,6 +63,9 @@ class CaptureRule {
     this.mock,
     this.setResponseHeaders = const [],
     this.removeResponseHeaders = const [],
+    this.responseStatus,
+    this.responseBody = '',
+    this.pauseRequest = false,
   });
 
   String id;
@@ -78,6 +81,9 @@ class CaptureRule {
   RuleMock? mock;
   List<RuleHeader> setResponseHeaders;
   List<String> removeResponseHeaders;
+  int? responseStatus;
+  String responseBody;
+  bool pauseRequest;
 
   Map<String, dynamic> toJson() => {
     if (id.isNotEmpty) 'id': id,
@@ -101,6 +107,9 @@ class CaptureRule {
       ],
     if (removeResponseHeaders.isNotEmpty)
       'remove_response_headers': removeResponseHeaders,
+    if (responseStatus != null) 'response_status': responseStatus,
+    if (responseBody.isNotEmpty) 'response_body': responseBody,
+    if (pauseRequest) 'pause_request': true,
   };
 
   static CaptureRule fromJson(Map<String, dynamic> json) => CaptureRule(
@@ -119,6 +128,9 @@ class CaptureRule {
         : RuleMock.fromJson(Map<String, dynamic>.from(json['mock'] as Map)),
     setResponseHeaders: headersFromJson(json['set_response_headers']),
     removeResponseHeaders: namesFromJson(json['remove_response_headers']),
+    responseStatus: (json['response_status'] as num?)?.toInt(),
+    responseBody: json['response_body'] as String? ?? '',
+    pauseRequest: json['pause_request'] as bool? ?? false,
   );
 
   CaptureRule copy() => CaptureRule.fromJson(toJson());

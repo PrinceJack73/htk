@@ -106,6 +106,21 @@ class CaptureServiceClient extends $grpc.Client {
     return $createUnaryCall(_$setRules, request, options: options);
   }
 
+  /// Request breakpoints: list paused requests and resolve them.
+  $grpc.ResponseFuture<$0.ListPausedResponse> listPaused(
+    $0.ListPausedRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$listPaused, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.Empty> resolvePaused(
+    $0.ResolvePausedRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$resolvePaused, request, options: options);
+  }
+
   $grpc.ResponseFuture<$0.WebSocketFramesResponse> getWebSocketFrames(
     $0.WebSocketFramesRequest request, {
     $grpc.CallOptions? options,
@@ -201,6 +216,16 @@ class CaptureServiceClient extends $grpc.Client {
           '/htk.v1.CaptureService/SetRules',
           ($0.SetRulesRequest value) => value.writeToBuffer(),
           $0.RulesDocument.fromBuffer);
+  static final _$listPaused =
+      $grpc.ClientMethod<$0.ListPausedRequest, $0.ListPausedResponse>(
+          '/htk.v1.CaptureService/ListPaused',
+          ($0.ListPausedRequest value) => value.writeToBuffer(),
+          $0.ListPausedResponse.fromBuffer);
+  static final _$resolvePaused =
+      $grpc.ClientMethod<$0.ResolvePausedRequest, $0.Empty>(
+          '/htk.v1.CaptureService/ResolvePaused',
+          ($0.ResolvePausedRequest value) => value.writeToBuffer(),
+          $0.Empty.fromBuffer);
   static final _$getWebSocketFrames =
       $grpc.ClientMethod<$0.WebSocketFramesRequest, $0.WebSocketFramesResponse>(
           '/htk.v1.CaptureService/GetWebSocketFrames',
@@ -318,6 +343,21 @@ abstract class CaptureServiceBase extends $grpc.Service {
         false,
         ($core.List<$core.int> value) => $0.SetRulesRequest.fromBuffer(value),
         ($0.RulesDocument value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.ListPausedRequest, $0.ListPausedResponse>(
+        'ListPaused',
+        listPaused_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) => $0.ListPausedRequest.fromBuffer(value),
+        ($0.ListPausedResponse value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.ResolvePausedRequest, $0.Empty>(
+        'ResolvePaused',
+        resolvePaused_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.ResolvePausedRequest.fromBuffer(value),
+        ($0.Empty value) => value.writeToBuffer()));
     $addMethod($grpc.ServiceMethod<$0.WebSocketFramesRequest,
             $0.WebSocketFramesResponse>(
         'GetWebSocketFrames',
@@ -452,6 +492,22 @@ abstract class CaptureServiceBase extends $grpc.Service {
 
   $async.Future<$0.RulesDocument> setRules(
       $grpc.ServiceCall call, $0.SetRulesRequest request);
+
+  $async.Future<$0.ListPausedResponse> listPaused_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.ListPausedRequest> $request) async {
+    return listPaused($call, await $request);
+  }
+
+  $async.Future<$0.ListPausedResponse> listPaused(
+      $grpc.ServiceCall call, $0.ListPausedRequest request);
+
+  $async.Future<$0.Empty> resolvePaused_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.ResolvePausedRequest> $request) async {
+    return resolvePaused($call, await $request);
+  }
+
+  $async.Future<$0.Empty> resolvePaused(
+      $grpc.ServiceCall call, $0.ResolvePausedRequest request);
 
   $async.Future<$0.WebSocketFramesResponse> getWebSocketFrames_Pre(
       $grpc.ServiceCall $call,

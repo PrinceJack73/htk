@@ -36,11 +36,14 @@ class _RulesOverlayState extends State<RulesOverlay> {
   final _mockBody = TextEditingController();
   final _setResponse = TextEditingController();
   final _removeResponse = TextEditingController();
+  final _responseStatus = TextEditingController();
+  final _responseBody = TextEditingController();
 
   List<CaptureRule> _rules = [];
   int _selected = -1;
   bool _enabled = true;
   bool _hasMock = false;
+  bool _pauseRequest = false;
   bool _loading = true;
   bool _saving = false;
   String? _error;
@@ -75,6 +78,8 @@ class _RulesOverlayState extends State<RulesOverlay> {
     _mockBody,
     _setResponse,
     _removeResponse,
+    _responseStatus,
+    _responseBody,
   ];
 
   Future<void> _load() async {
@@ -122,9 +127,14 @@ class _RulesOverlayState extends State<RulesOverlay> {
     _mockBody.text = rule.mock?.body ?? '';
     _setResponse.text = headerBlock(rule.setResponseHeaders);
     _removeResponse.text = nameBlock(rule.removeResponseHeaders);
+    _responseStatus.text = rule.responseStatus == null
+        ? ''
+        : '${rule.responseStatus}';
+    _responseBody.text = rule.responseBody;
     setState(() {
       _enabled = rule.enabled;
       _hasMock = rule.mock != null;
+      _pauseRequest = rule.pauseRequest;
     });
   }
 
@@ -151,6 +161,9 @@ class _RulesOverlayState extends State<RulesOverlay> {
           : null,
       setResponseHeaders: parseHeaderBlock(_setResponse.text),
       removeResponseHeaders: parseNameBlock(_removeResponse.text),
+      responseStatus: int.tryParse(_responseStatus.text.trim()),
+      responseBody: _responseBody.text,
+      pauseRequest: _pauseRequest,
     );
   }
 
@@ -270,7 +283,7 @@ class _RulesOverlayState extends State<RulesOverlay> {
           const SizedBox(width: HtkSpace.x2),
           Expanded(
             child: Text(
-              'First enabled match wins · applied live',
+              'All matches apply in order; first mock wins',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: HtkType.numeric.copyWith(color: c.textTertiary),
@@ -483,6 +496,26 @@ class _RulesOverlayState extends State<RulesOverlay> {
           ),
           const SizedBox(height: HtkSpace.x2),
           _field('Redirect to URL', _redirect, key: 'rules-redirect'),
+          const SizedBox(height: HtkSpace.x2),
+          Row(
+            children: [
+              _toggle(
+                'Pause request (breakpoint)',
+                _pauseRequest,
+                (value) => setState(() => _pauseRequest = value),
+              ),
+              const SizedBox(width: HtkSpace.x2),
+              Expanded(
+                child: Text(
+                  'Holds the request until the breakpoint panel continues or aborts it.',
+                  maxLines: 2,
+                  style: HtkType.numeric.copyWith(
+                    color: HtkTheme.of(context).c.textTertiary,
+                  ),
+                ),
+              ),
+            ],
+          ),
           const SizedBox(height: HtkSpace.x3),
           Row(
             children: [
@@ -525,6 +558,28 @@ class _RulesOverlayState extends State<RulesOverlay> {
             _removeResponse,
             key: 'rules-remove-response',
             lines: 2,
+          ),
+          const SizedBox(height: HtkSpace.x2),
+          Row(
+            children: [
+              SizedBox(
+                width: 90,
+                child: _field(
+                  'Status',
+                  _responseStatus,
+                  key: 'rules-response-status',
+                ),
+              ),
+              const SizedBox(width: HtkSpace.x2),
+              Expanded(
+                child: _field(
+                  'Replacement body (UTF-8 text, optional)',
+                  _responseBody,
+                  key: 'rules-response-body',
+                  lines: 3,
+                ),
+              ),
+            ],
           ),
           const SizedBox(height: HtkSpace.x5),
         ],
