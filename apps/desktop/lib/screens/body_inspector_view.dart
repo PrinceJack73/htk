@@ -1,0 +1,1678 @@
+/// Content-aware body viewer.
+///
+/// A standalone inspector pane: Pretty / Raw / Hex modes with JSON tree,
+/// image preview, multipart, form and gRPC renderers. Design-system primitives
+/// only — no Material widgets, no snackbars and no new packages.
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+
+import '../design/icons.dart';
+import '../design/primitives.dart';
+import '../design/tokens.dart';
+import '../src/body/body_content.dart';
+
+/// Caps that keep a multi-megabyte body from freezing the UI. Copy and Save
+/// always operate on the complete body.
+const int _hexRenderLimit = 256 * 1024;
+const int _jsonTreeLimit = 256 * 1024;
+const int _rawRenderLimit = 1024 * 1024;
+const int _partPreviewLimit = 8 * 1024;
+const int _grpcPreviewLimit = 16 * 1024;
+const int _maxParts = 50;
+const int _maxGrpcMessages = 50;
+const int _maxJsonChildren = 200;
+const int _maxJsonDepth = 64;
+const int _maxScalarChars = 400;
+
+enum _BodyMode { pretty, raw, hex }
+
+class BodyInspectorView extends StatefulWidget {
+  const BodyInspectorView({
+    super.key,
+    required this.bytes,
+    required this.contentType,
+    this.saveDirectory,
+    this.allowSave = true,
+  });
+
+  final Uint8List bytes;
+  final String? contentType;
+  final String? saveDirectory;
+  final bool allowSave;
+
+  @override
+  State<BodyInspectorView> createState() => _BodyInspectorViewState();
+}
+
+class _BodyInspectorViewState extends State<BodyInspectorView> {
+  static const Duration _confirmation = Duration(milliseconds: 1500);
+
+  _BodyMode _mode = _BodyMode.pretty;
+  Timer? _copiedTimer;
+  bool _copied = false;
+  String? _savePath;
+  String? _saveError;
+  int _generation = 0;
+
+  BodyKind get _kind => detectBodyKind(widget.contentType, widget.bytes);
+
+  String get _rawText => utf8.decode(widget.bytes, allowMalformed: true);
+
+  @override
+  void didUpdateWidget(BodyInspectorView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.bytes != widget.bytes ||
+        oldWidget.contentType != widget.contentType) {
+      _generation++;
+      _copiedTimer?.cancel();
+      _copied = false;
+      _savePath = null;
+      _saveError = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _copiedTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Container(
+      color: c.canvas,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _buildHeader(c),
+          const Hairline(),
+          Expanded(
+            child: KeyedSubtree(
+              key: ValueKey('body-content-$_generation'),
+              child: _buildContent(c),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHeader(HtkPalette c) {
+    final kind = _kind;
+    return Container(
+      color: c.surface,
+      padding: const EdgeInsets.fromLTRB(
+        HtkSpace.x3,
+        HtkSpace.x2,
+        HtkSpace.x3,
+        HtkSpace.x2,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              _KindTag(kind: kind, color: _kindColor(kind, c)),
+              const SizedBox(width: HtkSpace.x2),
+              Expanded(
+                child: Text(
+                  widget.contentType?.trim().isNotEmpty == true
+                      ? widget.contentType!.trim()
+                      : 'no content type',
+                  key: const ValueKey('body-content-type'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: HtkType.dataStyle.copyWith(color: c.textSecondary),
+                ),
+              ),
+              const SizedBox(width: HtkSpace.x2),
+              Text(
+                describeBytes(widget.bytes.length),
+                key: const ValueKey('body-size'),
+                style: HtkType.numeric.copyWith(color: c.textTertiary),
+              ),
+            ],
+          ),
+          const SizedBox(height: HtkSpace.x2),
+          Row(
+            children: [
+              _ModeTabs(
+                mode: _mode,
+                onChanged: (mode) => setState(() => _mode = mode),
+              ),
+              const Spacer(),
+              if (_copied) ...[
+                _InlineTag(
+                  key: const ValueKey('body-copied'),
+                  label: 'Copied',
+                  color: c.signal,
+                ),
+                const SizedBox(width: HtkSpace.x2),
+              ],
+              HtkButton(
+                key: const ValueKey('body-copy'),
+                label: 'Copy',
+                icon: HtkIcon.copy,
+                kind: HtkButtonKind.quiet,
+                onPressed: () => unawaited(_copy()),
+              ),
+              if (widget.allowSave) ...[
+                const SizedBox(width: HtkSpace.x2),
+                HtkButton(
+                  key: const ValueKey('body-save'),
+                  label: 'Save',
+                  kind: HtkButtonKind.quiet,
+                  onPressed: _save,
+                ),
+              ],
+            ],
+          ),
+          if (_savePath != null) ...[
+            const SizedBox(height: HtkSpace.x1),
+            Text(
+              'Saved to $_savePath',
+              key: const ValueKey('body-save-path'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: HtkType.dataStyle.copyWith(color: c.signal),
+            ),
+          ],
+          if (_saveError != null) ...[
+            const SizedBox(height: HtkSpace.x1),
+            Text(
+              _saveError!,
+              key: const ValueKey('body-save-error'),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: HtkType.dataStyle.copyWith(color: c.danger),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildContent(HtkPalette c) {
+    switch (_mode) {
+      case _BodyMode.raw:
+        return _buildRaw(c);
+      case _BodyMode.hex:
+        return _buildHex(c);
+      case _BodyMode.pretty:
+        return _buildPretty(c);
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Modes
+  // ------------------------------------------------------------------
+
+  Widget _buildRaw(HtkPalette c) {
+    if (widget.bytes.isEmpty) return _EmptyBody(c);
+    final text = _rawText;
+    final clipped = widget.bytes.length > _rawRenderLimit
+        ? utf8.decode(
+            Uint8List.sublistView(widget.bytes, 0, _rawRenderLimit),
+            allowMalformed: true,
+          )
+        : text;
+    return _BodyScroll(
+      children: [
+        if (widget.bytes.length > _rawRenderLimit)
+          _TruncationNote(
+            'Showing the first ${describeBytes(_rawRenderLimit)} of '
+            '${describeBytes(widget.bytes.length)}. Copy and Save use the '
+            'full body.',
+          ),
+        _SelectableBodyText(
+          clipped,
+          key: const ValueKey('body-raw-text'),
+          style: HtkType.dataStyle.copyWith(color: c.textPrimary, height: 1.45),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildHex(HtkPalette c) {
+    if (widget.bytes.isEmpty) return _EmptyBody(c);
+    final dump = hexDump(widget.bytes, maxBytes: _hexRenderLimit);
+    final truncated = widget.bytes.length > _hexRenderLimit;
+    return _BodyScroll(
+      children: [
+        if (truncated)
+          _TruncationNote(
+            'Hex view limited to ${describeBytes(_hexRenderLimit)} of '
+            '${describeBytes(widget.bytes.length)}. Copy and Save use the '
+            'full body.',
+          ),
+        _SelectableBodyText(
+          dump,
+          key: const ValueKey('body-hex-text'),
+          style: HtkType.dataStyle.copyWith(
+            color: c.textPrimary,
+            height: 1.45,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPretty(HtkPalette c) {
+    switch (_kind) {
+      case BodyKind.json:
+        return _buildJson(c);
+      case BodyKind.image:
+        return _buildImage(c);
+      case BodyKind.multipart:
+        return _buildMultipart(c);
+      case BodyKind.form:
+        return _buildForm(c);
+      case BodyKind.grpc:
+        return _buildGrpc(c);
+      case BodyKind.html:
+      case BodyKind.xml:
+      case BodyKind.text:
+        return _buildText(c);
+      case BodyKind.binary:
+        return _buildBinary(c);
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Pretty renderers
+  // ------------------------------------------------------------------
+
+  Widget _buildJson(HtkPalette c) {
+    if (widget.bytes.isEmpty) return _EmptyBody(c);
+    if (widget.bytes.length > _jsonTreeLimit) {
+      final preview = utf8.decode(
+        Uint8List.sublistView(widget.bytes, 0, _jsonTreeLimit),
+        allowMalformed: true,
+      );
+      return _BodyScroll(
+        children: [
+          _TruncationNote(
+            'JSON tree limited to ${describeBytes(_jsonTreeLimit)} of '
+            '${describeBytes(widget.bytes.length)}. Showing plain text; Copy '
+            'and Save use the full body.',
+          ),
+          _PreviewText(preview, c: c),
+        ],
+      );
+    }
+    final text = _rawText;
+    if (!isJson(text)) {
+      return _BodyScroll(
+        children: [
+          _TruncationNote('Not valid JSON. Showing the raw text instead.'),
+          _PreviewText(text, c: c),
+        ],
+      );
+    }
+    final value = decodeJson(text);
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      child: _JsonNode(
+        value: value,
+        path: 'root',
+        depth: 0,
+        initiallyExpanded: true,
+      ),
+    );
+  }
+
+  Widget _buildText(HtkPalette c) {
+    if (widget.bytes.isEmpty) return _EmptyBody(c);
+    final text = _rawText;
+    final clipped = widget.bytes.length > _rawRenderLimit
+        ? utf8.decode(
+            Uint8List.sublistView(widget.bytes, 0, _rawRenderLimit),
+            allowMalformed: true,
+          )
+        : text;
+    return _BodyScroll(
+      children: [
+        if (widget.bytes.length > _rawRenderLimit)
+          _TruncationNote(
+            'Showing the first ${describeBytes(_rawRenderLimit)} of '
+            '${describeBytes(widget.bytes.length)}. Copy and Save use the '
+            'full body.',
+          ),
+        _SelectableBodyText(
+          clipped,
+          key: const ValueKey('body-pretty-text'),
+          style: HtkType.dataStyle.copyWith(color: c.textPrimary, height: 1.5),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildBinary(HtkPalette c) {
+    if (widget.bytes.isEmpty) return _EmptyBody(c);
+    return _BodyScroll(
+      children: [
+        Text(
+          'Binary body · ${describeBytes(widget.bytes.length)}',
+          style: HtkType.bodyMedium.copyWith(color: c.textSecondary),
+        ),
+        const SizedBox(height: HtkSpace.x2),
+        _HexPreview(widget.bytes, c: c),
+      ],
+    );
+  }
+
+  Widget _buildForm(HtkPalette c) {
+    if (widget.bytes.isEmpty) return _EmptyBody(c);
+    final text = _rawText;
+    final pairs = _parseForm(text);
+    if (pairs.isEmpty) {
+      return _BodyScroll(
+        children: [
+          Text(
+            'Empty form body',
+            style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+          ),
+        ],
+      );
+    }
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      child: Container(
+        decoration: BoxDecoration(
+          color: c.surface,
+          borderRadius: const BorderRadius.all(HtkRadius.panel),
+          border: Border.all(color: c.hairline),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _TableHeaderRow(c: c, first: 'Key', second: 'Value'),
+            for (var i = 0; i < pairs.length; i++) ...[
+              if (i > 0) const Hairline(),
+              _FormRow(
+                key: ValueKey('form-row-$i'),
+                name: pairs[i].$1,
+                value: pairs[i].$2,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMultipart(HtkPalette c) {
+    final contentType = widget.contentType ?? '';
+    final parts = parseMultipart(contentType, widget.bytes);
+    if (parts.isEmpty) {
+      return _BodyScroll(
+        children: [
+          _TruncationNote(
+            'No multipart parts found. Check the boundary in the content type.',
+          ),
+          _HexPreview(widget.bytes, c: c),
+        ],
+      );
+    }
+    final shown = parts.length > _maxParts ? _maxParts : parts.length;
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (var i = 0; i < shown; i++) ...[
+            if (i > 0) const SizedBox(height: HtkSpace.x3),
+            _MultipartPartCard(
+              key: ValueKey('multipart-part-$i'),
+              index: i,
+              part: parts[i],
+            ),
+          ],
+          if (parts.length > shown) ...[
+            const SizedBox(height: HtkSpace.x2),
+            _TruncationNote(
+              'Showing $shown of ${parts.length} parts. Copy and Save use the '
+              'full body.',
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildGrpc(HtkPalette c) {
+    final messages = parseGrpcFrames(widget.bytes);
+    if (messages.isEmpty) {
+      return _BodyScroll(
+        children: [
+          Text(
+            widget.bytes.isEmpty
+                ? 'Empty gRPC body'
+                : 'No complete gRPC messages in '
+                      '${describeBytes(widget.bytes.length)}.',
+            style: HtkType.bodyMedium.copyWith(color: c.textSecondary),
+          ),
+          if (widget.bytes.isNotEmpty) ...[
+            const SizedBox(height: HtkSpace.x2),
+            _HexPreview(widget.bytes, c: c),
+          ],
+        ],
+      );
+    }
+    final shown = messages.length > _maxGrpcMessages
+        ? _maxGrpcMessages
+        : messages.length;
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (var i = 0; i < shown; i++) ...[
+            if (i > 0) const SizedBox(height: HtkSpace.x3),
+            _GrpcMessageCard(
+              key: ValueKey('grpc-message-$i'),
+              index: i,
+              message: messages[i],
+            ),
+          ],
+          if (messages.length > shown) ...[
+            const SizedBox(height: HtkSpace.x2),
+            _TruncationNote(
+              'Showing $shown of ${messages.length} messages. Copy and Save use '
+              'the full body.',
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildImage(HtkPalette c) {
+    if (widget.bytes.isEmpty) return _EmptyBody(c);
+    final dimensions = _imageDimensions(widget.bytes);
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              if (dimensions != null) ...[
+                Text(
+                  '${dimensions.width} × ${dimensions.height} px',
+                  key: const ValueKey('body-image-dimensions'),
+                  style: HtkType.numeric.copyWith(color: c.textSecondary),
+                ),
+                const SizedBox(width: HtkSpace.x2),
+              ],
+              Text(
+                describeBytes(widget.bytes.length),
+                style: HtkType.numeric.copyWith(color: c.textTertiary),
+              ),
+            ],
+          ),
+          const SizedBox(height: HtkSpace.x2),
+          Container(
+            padding: const EdgeInsets.all(HtkSpace.x2),
+            decoration: BoxDecoration(
+              color: c.canvas,
+              borderRadius: const BorderRadius.all(HtkRadius.panel),
+              border: Border.all(color: c.hairline),
+            ),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final maxWidth = constraints.maxWidth.isFinite
+                    ? constraints.maxWidth
+                    : 800.0;
+                return ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: maxWidth,
+                    maxHeight: 320,
+                  ),
+                  child: Image.memory(
+                    widget.bytes,
+                    key: const ValueKey('body-image'),
+                    fit: BoxFit.contain,
+                    gaplessPlayback: true,
+                    errorBuilder: (context, error, stackTrace) => Text(
+                      'Preview unavailable for this image format.',
+                      key: const ValueKey('body-image-error'),
+                      style: HtkType.body.copyWith(color: c.textTertiary),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // Actions
+  // ------------------------------------------------------------------
+
+  String get _copyText {
+    switch (_mode) {
+      case _BodyMode.raw:
+        return _rawText;
+      case _BodyMode.hex:
+        return hexDump(widget.bytes, maxBytes: widget.bytes.length);
+      case _BodyMode.pretty:
+        switch (_kind) {
+          case BodyKind.json:
+            final pretty = prettyPrintJson(_rawText);
+            return pretty ?? _rawText;
+          case BodyKind.text:
+          case BodyKind.html:
+          case BodyKind.xml:
+          case BodyKind.form:
+            return _rawText;
+          case BodyKind.image:
+          case BodyKind.multipart:
+          case BodyKind.grpc:
+          case BodyKind.binary:
+            return hexDump(widget.bytes, maxBytes: widget.bytes.length);
+        }
+    }
+  }
+
+  Future<void> _copy() async {
+    await Clipboard.setData(ClipboardData(text: _copyText));
+    if (!mounted) return;
+    _copiedTimer?.cancel();
+    setState(() => _copied = true);
+    _copiedTimer = Timer(_confirmation, () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  void _save() {
+    try {
+      final directory = _saveTarget();
+      Directory(directory).createSync(recursive: true);
+      final extension = _extensionFor(_kind, widget.contentType);
+      final name = 'body-${DateTime.now().millisecondsSinceEpoch}.$extension';
+      final file = File('$directory/$name');
+      file.writeAsBytesSync(widget.bytes, flush: true);
+      setState(() {
+        _savePath = file.path;
+        _saveError = null;
+      });
+    } catch (error) {
+      setState(() {
+        _savePath = null;
+        _saveError = 'Could not save body: $error';
+      });
+    }
+  }
+
+  String _saveTarget() {
+    final configured = widget.saveDirectory;
+    if (configured != null && configured.isNotEmpty) return configured;
+
+    final environment = Platform.environment;
+    final home = environment['HOME'] ?? environment['USERPROFILE'];
+    if (home == null || home.isEmpty) return Directory.systemTemp.path;
+    final downloads = '$home/Downloads';
+    try {
+      Directory(downloads).createSync(recursive: true);
+      return downloads;
+    } catch (_) {
+      // Sandboxed or read-only home: save next to the user instead.
+      return home;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Header pieces
+// ---------------------------------------------------------------------------
+
+class _KindTag extends StatelessWidget {
+  const _KindTag({required this.kind, required this.color});
+
+  final BodyKind kind;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.10),
+        borderRadius: const BorderRadius.all(HtkRadius.pill),
+        border: Border.all(color: color.withValues(alpha: 0.25)),
+      ),
+      child: Text(
+        kind.name.toUpperCase(),
+        key: const ValueKey('body-kind'),
+        style: HtkType.pill.copyWith(color: color),
+      ),
+    );
+  }
+}
+
+class _ModeTabs extends StatelessWidget {
+  const _ModeTabs({required this.mode, required this.onChanged});
+
+  final _BodyMode mode;
+  final ValueChanged<_BodyMode> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Container(
+      padding: const EdgeInsets.all(2),
+      decoration: BoxDecoration(
+        color: c.raised,
+        borderRadius: const BorderRadius.all(HtkRadius.control),
+        border: Border.all(color: c.hairline),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final option in _BodyMode.values)
+            _ModeTab(
+              mode: option,
+              selected: option == mode,
+              onTap: () => onChanged(option),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ModeTab extends StatefulWidget {
+  const _ModeTab({
+    required this.mode,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final _BodyMode mode;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  State<_ModeTab> createState() => _ModeTabState();
+}
+
+class _ModeTabState extends State<_ModeTab> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final color = widget.selected
+        ? c.signal
+        : _hovered
+        ? c.textSecondary
+        : c.textTertiary;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        key: ValueKey('body-mode-${widget.mode.name}'),
+        onTap: widget.onTap,
+        child: Container(
+          height: 22,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          decoration: BoxDecoration(
+            color: widget.selected ? c.surface : const Color(0x00000000),
+            borderRadius: const BorderRadius.all(Radius.circular(4)),
+          ),
+          child: Center(
+            child: Text(
+              _modeLabel(widget.mode),
+              style: HtkType.pill.copyWith(color: color),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+String _modeLabel(_BodyMode mode) => switch (mode) {
+  _BodyMode.pretty => 'Pretty',
+  _BodyMode.raw => 'Raw',
+  _BodyMode.hex => 'Hex',
+};
+
+Color _kindColor(BodyKind kind, HtkPalette c) => switch (kind) {
+  BodyKind.json => c.signal,
+  BodyKind.text => c.textSecondary,
+  BodyKind.html || BodyKind.xml => c.info,
+  BodyKind.image => c.put,
+  BodyKind.form => c.post,
+  BodyKind.multipart || BodyKind.grpc => c.patch,
+  BodyKind.binary => c.warn,
+};
+
+// ---------------------------------------------------------------------------
+// Shared small widgets
+// ---------------------------------------------------------------------------
+
+class _InlineTag extends StatelessWidget {
+  const _InlineTag({super.key, required this.label, required this.color});
+
+  final String label;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.10),
+        borderRadius: const BorderRadius.all(HtkRadius.pill),
+        border: Border.all(color: color.withValues(alpha: 0.25)),
+      ),
+      child: Text(label, style: HtkType.pill.copyWith(color: color)),
+    );
+  }
+}
+
+class _EmptyBody extends StatelessWidget {
+  const _EmptyBody(this.c);
+
+  final HtkPalette c;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Text(
+        'Empty body',
+        key: const ValueKey('body-empty'),
+        style: HtkType.body.copyWith(color: c.textTertiary),
+      ),
+    );
+  }
+}
+
+class _TruncationNote extends StatelessWidget {
+  const _TruncationNote(this.message);
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: HtkSpace.x2),
+      child: Text(
+        message,
+        key: const ValueKey('body-truncated'),
+        style: HtkType.dataStyle.copyWith(color: c.warn, height: 1.4),
+      ),
+    );
+  }
+}
+
+class _BodyScroll extends StatelessWidget {
+  const _BodyScroll({required this.children});
+
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: children,
+      ),
+    );
+  }
+}
+
+class _PreviewText extends StatelessWidget {
+  const _PreviewText(this.text, {required this.c});
+
+  final String text;
+  final HtkPalette c;
+
+  @override
+  Widget build(BuildContext context) {
+    final clipped = text.length > 6000
+        ? '${text.substring(0, 6000)}\n… preview truncated'
+        : text;
+    return _SelectableBodyText(
+      clipped,
+      style: HtkType.dataStyle.copyWith(color: c.textPrimary, height: 1.45),
+    );
+  }
+}
+
+class _HexPreview extends StatelessWidget {
+  const _HexPreview(this.bytes, {required this.c});
+
+  final Uint8List bytes;
+  final HtkPalette c;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(HtkSpace.x2),
+      decoration: BoxDecoration(
+        color: c.surface,
+        borderRadius: const BorderRadius.all(HtkRadius.panel),
+        border: Border.all(color: c.hairline),
+      ),
+      child: _SelectableBodyText(
+        hexDump(bytes, maxBytes: 512),
+        style: HtkType.dataStyle.copyWith(color: c.textSecondary, height: 1.4),
+      ),
+    );
+  }
+}
+
+/// Read-only selectable text built directly on [EditableText].
+///
+/// `SelectableText` lives in Material, which the design system deliberately
+/// avoids. This uses the same primitives as [HtkTextField] and therefore needs
+/// no Material theme or selection overlay.
+class _SelectableBodyText extends StatefulWidget {
+  const _SelectableBodyText(this.text, {super.key, required this.style});
+
+  final String text;
+  final TextStyle style;
+
+  @override
+  State<_SelectableBodyText> createState() => _SelectableBodyTextState();
+}
+
+class _SelectableBodyTextState extends State<_SelectableBodyText> {
+  late final TextEditingController _controller;
+  final FocusNode _focus = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.text);
+  }
+
+  @override
+  void didUpdateWidget(_SelectableBodyText oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text && _controller.text != widget.text) {
+      _controller.text = widget.text;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return EditableText(
+      controller: _controller,
+      focusNode: _focus,
+      readOnly: true,
+      style: widget.style,
+      cursorColor: c.signal,
+      backgroundCursorColor: c.textTertiary,
+      selectionColor: c.signal.withValues(alpha: 0.25),
+      maxLines: null,
+      keyboardType: TextInputType.multiline,
+      textInputAction: TextInputAction.newline,
+      enableInteractiveSelection: true,
+      onTapOutside: (_) => _focus.unfocus(),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// JSON tree
+// ---------------------------------------------------------------------------
+
+class _JsonNode extends StatefulWidget {
+  const _JsonNode({
+    required this.value,
+    required this.path,
+    required this.depth,
+    this.label,
+    this.initiallyExpanded = false,
+  });
+
+  final Object? value;
+  final String path;
+  final int depth;
+  final String? label;
+  final bool initiallyExpanded;
+
+  @override
+  State<_JsonNode> createState() => _JsonNodeState();
+}
+
+class _JsonNodeState extends State<_JsonNode> {
+  late bool _expanded;
+
+  @override
+  void initState() {
+    super.initState();
+    _expanded = widget.initiallyExpanded;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final value = widget.value;
+    final isMap = value is Map;
+    final isList = value is List;
+    final entries = isMap
+        ? value.entries.toList(growable: false)
+        : isList
+        ? List.generate(value.length, (index) => index)
+        : const <Object>[];
+    final canExpand =
+        (isMap || isList) && entries.isNotEmpty && widget.depth < _maxJsonDepth;
+
+    final row = MouseRegion(
+      cursor: canExpand ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      child: GestureDetector(
+        key: canExpand ? ValueKey('json-toggle-${widget.path}') : null,
+        behavior: HitTestBehavior.opaque,
+        onTap: canExpand ? () => setState(() => _expanded = !_expanded) : null,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: 14,
+                child: Text(
+                  canExpand ? (_expanded ? '▾' : '▸') : ' ',
+                  style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+                ),
+              ),
+              if (widget.label != null) ...[
+                Text(
+                  jsonEncode(widget.label),
+                  style: HtkType.dataStyle.copyWith(
+                    color: c.info,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                Text(
+                  ': ',
+                  style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+                ),
+              ],
+              if (isMap || isList)
+                Expanded(
+                  child: Text(
+                    _collectionSummary(value, entries.length, _expanded),
+                    style: HtkType.dataStyle.copyWith(
+                      color: c.textSecondary,
+                      height: 1.4,
+                    ),
+                  ),
+                )
+              else
+                Expanded(
+                  child: Text.rich(
+                    TextSpan(
+                      children: [
+                        TextSpan(
+                          text: _scalarValue(value),
+                          style: HtkType.dataStyle.copyWith(
+                            color: c.textPrimary,
+                            height: 1.4,
+                          ),
+                        ),
+                        TextSpan(
+                          text: '  ${_typeName(value)}',
+                          style: HtkType.dataStyle.copyWith(
+                            color: c.textTertiary,
+                            height: 1.4,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    if (!canExpand || !_expanded) return row;
+
+    final children = <Widget>[];
+    final shown = entries.length > _maxJsonChildren
+        ? _maxJsonChildren
+        : entries.length;
+    for (var i = 0; i < shown; i++) {
+      final entry = entries[i];
+      if (isMap) {
+        final mapEntry = entry as MapEntry;
+        children.add(
+          _JsonNode(
+            value: mapEntry.value,
+            path: '${widget.path}/${mapEntry.key}',
+            depth: widget.depth + 1,
+            label: '${mapEntry.key}',
+          ),
+        );
+      } else {
+        children.add(
+          _JsonNode(
+            value: (value as List)[entry as int],
+            path: '${widget.path}/$entry',
+            depth: widget.depth + 1,
+            label: '$entry',
+          ),
+        );
+      }
+    }
+    if (entries.length > shown) {
+      children.add(
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Text(
+            '… ${entries.length - shown} more',
+            style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+          ),
+        ),
+      );
+    }
+    children.add(
+      Text(
+        isMap ? '}' : ']',
+        style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+      ),
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        row,
+        Padding(
+          padding: const EdgeInsets.only(left: 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: children,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+String _collectionSummary(Object? value, int length, bool expanded) {
+  if (value is Map) {
+    final summary = 'object · $length ${length == 1 ? 'key' : 'keys'}';
+    return expanded ? '{$summary' : '{$summary}';
+  }
+  final summary = 'array · $length ${length == 1 ? 'item' : 'items'}';
+  return expanded ? '[$summary' : '[$summary]';
+}
+
+String _scalarValue(Object? value) {
+  if (value == null) return 'null';
+  if (value is String) {
+    final clipped = value.length > _maxScalarChars
+        ? '${value.substring(0, _maxScalarChars)}…'
+        : value;
+    return jsonEncode(clipped);
+  }
+  if (value is bool) return value ? 'true' : 'false';
+  if (value is num) return '$value';
+  return '$value';
+}
+
+String _typeName(Object? value) {
+  if (value == null) return 'null';
+  if (value is String) return 'string';
+  if (value is bool) return 'boolean';
+  if (value is num) return 'number';
+  if (value is List) return 'array';
+  if (value is Map) return 'object';
+  return value.runtimeType.toString();
+}
+
+// ---------------------------------------------------------------------------
+// Form
+// ---------------------------------------------------------------------------
+
+class _TableHeaderRow extends StatelessWidget {
+  const _TableHeaderRow({
+    required this.c,
+    required this.first,
+    required this.second,
+  });
+
+  final HtkPalette c;
+  final String first;
+  final String second;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: HtkSpace.x3,
+        vertical: HtkSpace.x2,
+      ),
+      child: Row(
+        children: [
+          SizedBox(width: 180, child: HtkLabel(first, color: c.textTertiary)),
+          HtkLabel(second, color: c.textTertiary),
+        ],
+      ),
+    );
+  }
+}
+
+class _FormRow extends StatelessWidget {
+  const _FormRow({super.key, required this.name, required this.value});
+
+  final String name;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: HtkSpace.x3,
+        vertical: HtkSpace.x2,
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 180,
+            child: Text(
+              name,
+              style: HtkType.dataStyle.copyWith(
+                color: c.textSecondary,
+                height: 1.4,
+              ),
+            ),
+          ),
+          Expanded(
+            child: Text(
+              value,
+              style: HtkType.dataStyle.copyWith(
+                color: c.textPrimary,
+                height: 1.4,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+List<(String, String)> _parseForm(String body) {
+  final pairs = <(String, String)>[];
+  for (final pair in body.split('&')) {
+    if (pair.isEmpty) continue;
+    final equals = pair.indexOf('=');
+    final key = equals < 0 ? pair : pair.substring(0, equals);
+    final value = equals < 0 ? '' : pair.substring(equals + 1);
+    pairs.add((_decodeForm(key), _decodeForm(value)));
+  }
+  return pairs;
+}
+
+String _decodeForm(String value) {
+  try {
+    return Uri.decodeQueryComponent(value);
+  } catch (_) {
+    return value;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Multipart
+// ---------------------------------------------------------------------------
+
+class _MultipartPartCard extends StatelessWidget {
+  const _MultipartPartCard({
+    super.key,
+    required this.index,
+    required this.part,
+  });
+
+  final int index;
+  final MultipartPart part;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final preview = isProbablyText(part.body) ? _textPreview(part.body) : null;
+    return Container(
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      decoration: BoxDecoration(
+        color: c.surface,
+        borderRadius: const BorderRadius.all(HtkRadius.panel),
+        border: Border.all(color: c.hairline),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Text(
+                part.name.isEmpty ? '(unnamed)' : part.name,
+                style: HtkType.bodyMedium.copyWith(color: c.textPrimary),
+              ),
+              if (part.filename != null) ...[
+                const SizedBox(width: HtkSpace.x2),
+                Flexible(
+                  child: Text(
+                    part.filename!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: HtkType.dataStyle.copyWith(color: c.info),
+                  ),
+                ),
+              ],
+              const SizedBox(width: HtkSpace.x2),
+              if (part.contentType != null)
+                Flexible(
+                  child: Text(
+                    part.contentType!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+                  ),
+                ),
+              const SizedBox(width: HtkSpace.x2),
+              Text(
+                describeBytes(part.body.length),
+                style: HtkType.numeric.copyWith(color: c.textTertiary),
+              ),
+            ],
+          ),
+          if (part.headers.isNotEmpty) ...[
+            const SizedBox(height: HtkSpace.x2),
+            for (final entry in part.headers.entries)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 1),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(
+                      width: 150,
+                      child: Text(
+                        entry.key,
+                        style: HtkType.dataStyle.copyWith(
+                          color: c.textTertiary,
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: Text(
+                        entry.value,
+                        style: HtkType.dataStyle.copyWith(
+                          color: c.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+          const SizedBox(height: HtkSpace.x2),
+          if (preview != null)
+            Container(
+              padding: const EdgeInsets.all(HtkSpace.x2),
+              decoration: BoxDecoration(
+                color: c.canvas,
+                borderRadius: const BorderRadius.all(HtkRadius.control),
+              ),
+              child: Text(
+                preview,
+                style: HtkType.dataStyle.copyWith(
+                  color: c.textPrimary,
+                  height: 1.4,
+                ),
+              ),
+            )
+          else
+            Container(
+              padding: const EdgeInsets.all(HtkSpace.x2),
+              decoration: BoxDecoration(
+                color: c.canvas,
+                borderRadius: const BorderRadius.all(HtkRadius.control),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    'binary · ${describeBytes(part.body.length)}',
+                    style: HtkType.dataStyle.copyWith(color: c.warn),
+                  ),
+                  const SizedBox(height: HtkSpace.x1),
+                  Text(
+                    hexDump(part.body, maxBytes: 256),
+                    style: HtkType.dataStyle.copyWith(
+                      color: c.textSecondary,
+                      height: 1.4,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+String _textPreview(Uint8List bytes) {
+  if (bytes.isEmpty) return '(empty part)';
+  final text = utf8.decode(
+    bytes.length > _partPreviewLimit
+        ? Uint8List.sublistView(bytes, 0, _partPreviewLimit)
+        : bytes,
+    allowMalformed: true,
+  );
+  return bytes.length > _partPreviewLimit
+      ? '$text\n… preview limited to ${describeBytes(_partPreviewLimit)}'
+      : text;
+}
+
+// ---------------------------------------------------------------------------
+// gRPC
+// ---------------------------------------------------------------------------
+
+class _GrpcMessageCard extends StatelessWidget {
+  const _GrpcMessageCard({
+    super.key,
+    required this.index,
+    required this.message,
+  });
+
+  final int index;
+  final GrpcMessage message;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final body = message.payload;
+    final looksText = isProbablyText(body);
+    final text = looksText
+        ? utf8.decode(
+            body.length > _grpcPreviewLimit
+                ? Uint8List.sublistView(body, 0, _grpcPreviewLimit)
+                : body,
+            allowMalformed: true,
+          )
+        : null;
+    final isJsonPayload = text != null && isJson(text);
+    final pretty = isJsonPayload ? prettyPrintJson(text) : null;
+    final preview = pretty ?? text;
+    return Container(
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      decoration: BoxDecoration(
+        color: c.surface,
+        borderRadius: const BorderRadius.all(HtkRadius.panel),
+        border: Border.all(color: c.hairline),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Text(
+                'Message $index',
+                style: HtkType.bodyMedium.copyWith(color: c.textPrimary),
+              ),
+              const SizedBox(width: HtkSpace.x2),
+              _InlineTag(
+                label: message.compressed ? 'compressed' : 'uncompressed',
+                color: message.compressed ? c.warn : c.textTertiary,
+              ),
+              const SizedBox(width: HtkSpace.x2),
+              Text(
+                describeBytes(body.length),
+                style: HtkType.numeric.copyWith(color: c.textTertiary),
+              ),
+              const Spacer(),
+              HtkLabel(
+                isJsonPayload
+                    ? 'json'
+                    : text != null
+                    ? 'utf-8'
+                    : 'hex',
+                color: c.textTertiary,
+              ),
+            ],
+          ),
+          const SizedBox(height: HtkSpace.x2),
+          Container(
+            padding: const EdgeInsets.all(HtkSpace.x2),
+            decoration: BoxDecoration(
+              color: c.canvas,
+              borderRadius: const BorderRadius.all(HtkRadius.control),
+            ),
+            child: Text(
+              preview ?? hexDump(body, maxBytes: _grpcPreviewLimit),
+              style: HtkType.dataStyle.copyWith(
+                color: c.textPrimary,
+                height: 1.4,
+              ),
+            ),
+          ),
+          if (body.length > _grpcPreviewLimit && text != null) ...[
+            const SizedBox(height: HtkSpace.x1),
+            Text(
+              'Preview limited to ${describeBytes(_grpcPreviewLimit)}.',
+              style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Image dimension sniffing (synchronous, no image decode required)
+// ---------------------------------------------------------------------------
+
+({int width, int height})? _imageDimensions(Uint8List bytes) {
+  try {
+    if (bytes.length >= 24 &&
+        bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47) {
+      final width = _u32be(bytes, 16);
+      final height = _u32be(bytes, 20);
+      if (width > 0 && height > 0) return (width: width, height: height);
+    }
+    if (bytes.length >= 10 && _ascii(bytes, 0, 3) == 'GIF') {
+      final width = _u16le(bytes, 6);
+      final height = _u16le(bytes, 8);
+      if (width > 0 && height > 0) return (width: width, height: height);
+    }
+    if (bytes.length >= 26 && _ascii(bytes, 0, 2) == 'BM') {
+      final width = _u32le(bytes, 18);
+      final height = _u32le(bytes, 22).abs();
+      if (width > 0 && height > 0) return (width: width, height: height);
+    }
+    if (bytes.length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8) {
+      final jpeg = _jpegDimensions(bytes);
+      if (jpeg != null) return jpeg;
+    }
+    if (bytes.length >= 30 &&
+        _ascii(bytes, 0, 4) == 'RIFF' &&
+        _ascii(bytes, 8, 4) == 'WEBP') {
+      final chunk = _ascii(bytes, 12, 4);
+      if (chunk == 'VP8X') {
+        final width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+        final height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+        return (width: width, height: height);
+      }
+      if (chunk == 'VP8L' && bytes[20] == 0x2F && bytes.length >= 25) {
+        final bits =
+            bytes[21] |
+            (bytes[22] << 8) |
+            (bytes[23] << 16) |
+            (bytes[24] << 24);
+        final width = (bits & 0x3FFF) + 1;
+        final height = ((bits >> 14) & 0x3FFF) + 1;
+        return (width: width, height: height);
+      }
+      if (chunk == 'VP8 ') {
+        final width = _u16le(bytes, 26) & 0x3FFF;
+        final height = _u16le(bytes, 28) & 0x3FFF;
+        if (width > 0 && height > 0) return (width: width, height: height);
+      }
+    }
+    final text = utf8.decode(bytes, allowMalformed: true);
+    if (text.trimLeft().startsWith('<svg')) {
+      final width = RegExp(
+        r'''\bwidth\s*=\s*["']\s*([0-9.]+)''',
+        caseSensitive: false,
+      ).firstMatch(text);
+      final height = RegExp(
+        r'''\bheight\s*=\s*["']\s*([0-9.]+)''',
+        caseSensitive: false,
+      ).firstMatch(text);
+      if (width != null && height != null) {
+        final w = double.tryParse(width.group(1)!);
+        final h = double.tryParse(height.group(1)!);
+        if (w != null && h != null && w > 0 && h > 0) {
+          return (width: w.round(), height: h.round());
+        }
+      }
+      final viewBox = RegExp(
+        r'''\bviewBox\s*=\s*["']\s*[0-9.+-]+\s+[0-9.+-]+\s+([0-9.]+)\s+([0-9.]+)''',
+        caseSensitive: false,
+      ).firstMatch(text);
+      if (viewBox != null) {
+        final w = double.tryParse(viewBox.group(1)!);
+        final h = double.tryParse(viewBox.group(2)!);
+        if (w != null && h != null && w > 0 && h > 0) {
+          return (width: w.round(), height: h.round());
+        }
+      }
+    }
+  } catch (_) {
+    // Unknown or malformed image: dimensions are optional metadata.
+  }
+  return null;
+}
+
+({int width, int height})? _jpegDimensions(Uint8List bytes) {
+  var index = 2;
+  while (index + 9 < bytes.length) {
+    if (bytes[index] != 0xFF) {
+      index++;
+      continue;
+    }
+    var marker = bytes[index + 1];
+    while (marker == 0xFF) {
+      index++;
+      if (index + 1 >= bytes.length) return null;
+      marker = bytes[index + 1];
+    }
+    if (marker == 0xD8 || marker == 0xD9) {
+      index += 2;
+      continue;
+    }
+    if (index + 4 > bytes.length) return null;
+    final segmentLength = _u16be(bytes, index + 2);
+    if (segmentLength < 2) return null;
+    if ((marker >= 0xC0 && marker <= 0xC3) ||
+        (marker >= 0xC5 && marker <= 0xC7) ||
+        (marker >= 0xC9 && marker <= 0xCB) ||
+        (marker >= 0xCD && marker <= 0xCF)) {
+      if (index + 9 > bytes.length) return null;
+      final height = _u16be(bytes, index + 5);
+      final width = _u16be(bytes, index + 7);
+      if (width > 0 && height > 0) return (width: width, height: height);
+      return null;
+    }
+    index += 2 + segmentLength;
+  }
+  return null;
+}
+
+int _u16be(Uint8List bytes, int offset) =>
+    (bytes[offset] << 8) | bytes[offset + 1];
+
+int _u32be(Uint8List bytes, int offset) =>
+    (bytes[offset] << 24) |
+    (bytes[offset + 1] << 16) |
+    (bytes[offset + 2] << 8) |
+    bytes[offset + 3];
+
+int _u16le(Uint8List bytes, int offset) =>
+    bytes[offset] | (bytes[offset + 1] << 8);
+
+int _u32le(Uint8List bytes, int offset) =>
+    bytes[offset] |
+    (bytes[offset + 1] << 8) |
+    (bytes[offset + 2] << 16) |
+    (bytes[offset + 3] << 24);
+
+String _ascii(Uint8List bytes, int offset, int length) =>
+    String.fromCharCodes(bytes, offset, offset + length);
+
+// ---------------------------------------------------------------------------
+// Save naming
+// ---------------------------------------------------------------------------
+
+String _extensionFor(BodyKind kind, String? contentType) {
+  switch (kind) {
+    case BodyKind.json:
+      return 'json';
+    case BodyKind.text:
+    case BodyKind.form:
+      return 'txt';
+    case BodyKind.html:
+      return 'html';
+    case BodyKind.xml:
+      return 'xml';
+    case BodyKind.image:
+      return _imageExtension(contentType);
+    case BodyKind.multipart:
+    case BodyKind.grpc:
+    case BodyKind.binary:
+      return 'bin';
+  }
+}
+
+String _imageExtension(String? contentType) {
+  final raw = contentType ?? '';
+  final semicolon = raw.indexOf(';');
+  final essence = (semicolon < 0 ? raw : raw.substring(0, semicolon))
+      .trim()
+      .toLowerCase();
+  final slash = essence.indexOf('/');
+  var subtype = slash < 0 ? essence : essence.substring(slash + 1);
+  subtype = subtype.split('+').first;
+  if (subtype == 'jpeg') return 'jpg';
+  if (subtype == 'svg' || (contentType ?? '').toLowerCase().contains('svg')) {
+    return 'svg';
+  }
+  if (subtype == 'x-icon' || subtype == 'vnd.microsoft.icon') return 'ico';
+  final cleaned = subtype.replaceAll(RegExp(r'[^a-z0-9]'), '');
+  return cleaned.isEmpty ? 'img' : cleaned;
+}
