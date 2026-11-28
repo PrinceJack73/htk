@@ -260,18 +260,23 @@ where
             config.capture.put_body(&body)
         };
 
-    // Interception rules: the first match may delay, rewrite headers/target,
-    // or answer locally.
-    let rule = config
+    // Interception rules: every match may delay, rewrite headers/target, or
+    // answer locally. The first mock short-circuits the rest.
+    let matched = config
         .rules
         .as_ref()
-        .and_then(|store| store.match_request(&method, &host, &path));
-    let mut mock = None;
-    if let Some(rule) = &rule {
-        if !rule.delay().is_zero() {
-            tokio::time::sleep(rule.delay()).await;
-        }
-        mock = rule.apply_request(&mut host, &mut port, &mut tls, &mut path, &mut headers)?;
+        .map(|store| store.matching_rules(&method, &host, &path))
+        .unwrap_or_default();
+    let actions = crate::rules::apply_request_rules(
+        &matched,
+        &mut host,
+        &mut port,
+        &mut tls,
+        &mut path,
+        &mut headers,
+    )?;
+    if !actions.delay.is_zero() {
+        tokio::time::sleep(actions.delay).await;
     }
 
     let url = format_url(&host, port, tls, &path);
@@ -293,7 +298,7 @@ where
         request_trailers,
     };
 
-    if let Some(mock) = mock {
+    if let Some(mock) = actions.mock.clone() {
         return respond_mock_h1(client, mock, client_keep_alive, &meta, config).await;
     }
 
@@ -342,7 +347,8 @@ where
                         pending,
                         client_keep_alive,
                         &meta,
-                        rule.as_ref(),
+                        &matched,
+                        &actions,
                         config,
                     )
                     .await;
@@ -406,7 +412,8 @@ where
                             pending,
                             client_keep_alive,
                             &meta,
-                            rule.as_ref(),
+                            &matched,
+                            &actions,
                             config,
                         )
                         .await;
@@ -456,9 +463,7 @@ where
     };
 
     let (status, mut response_headers) = parse_status_line(&response_head)?;
-    if let Some(rule) = &rule {
-        rule.apply_response_headers(&mut response_headers);
-    }
+    actions.apply_response_headers(&matched, &mut response_headers);
     let upstream_close = header(&response_headers, "connection")
         .is_some_and(|value| value.to_ascii_lowercase().contains("close"));
 
@@ -494,7 +499,7 @@ where
     let framing = response_framing(&meta.method, status, &response_headers);
     let keep_alive = client_keep_alive && framing != Framing::UntilClose && !upstream_close;
 
-    let response_head = if rule.is_some() {
+    let response_head = if !matched.is_empty() {
         // Rebuild so rule header edits reach the wire, not just the capture.
         build_response_head(status, &response_headers, keep_alive)
     } else {
@@ -717,7 +722,8 @@ async fn proxy_h2_response<S>(
     pending: h2_upstream::PendingResponse,
     client_keep_alive: bool,
     meta: &ExchangeMeta,
-    rule: Option<&crate::rules::Rule>,
+    matched: &[crate::rules::Rule],
+    actions: &crate::rules::RuleActions,
     config: &ProxyConfig,
 ) -> Result<bool>
 where
@@ -728,9 +734,7 @@ where
         headers: mut response_headers,
         body,
     } = pending;
-    if let Some(rule) = rule {
-        rule.apply_response_headers(&mut response_headers);
-    }
+    actions.apply_response_headers(matched, &mut response_headers);
 
     let framing = match response_framing(&meta.method, status, &response_headers) {
         Framing::Empty => Framing::Empty,

@@ -165,17 +165,22 @@ async fn handle_stream(
             config.capture.put_body(&body)
         };
 
-    let rule = config
+    let matched = config
         .rules
         .as_ref()
-        .and_then(|store| store.match_request(&method, &host, &path));
-    let mut mock = None;
+        .map(|store| store.matching_rules(&method, &host, &path))
+        .unwrap_or_default();
     let mut tls = true;
-    if let Some(rule) = &rule {
-        if !rule.delay().is_zero() {
-            tokio::time::sleep(rule.delay()).await;
-        }
-        mock = rule.apply_request(&mut host, &mut port, &mut tls, &mut path, &mut headers)?;
+    let actions = crate::rules::apply_request_rules(
+        &matched,
+        &mut host,
+        &mut port,
+        &mut tls,
+        &mut path,
+        &mut headers,
+    )?;
+    if !actions.delay.is_zero() {
+        tokio::time::sleep(actions.delay).await;
     }
 
     let url = format_url(&host, port, tls, &path);
@@ -197,7 +202,7 @@ async fn handle_stream(
         request_trailers,
     };
 
-    if let Some(mock) = mock {
+    if let Some(mock) = actions.mock.clone() {
         respond_mock_h2(&mut respond, mock, &meta, config).await?;
         return Ok(());
     }
@@ -230,9 +235,7 @@ async fn handle_stream(
     };
 
     let mut fetched = fetched;
-    if let Some(rule) = &rule {
-        rule.apply_response_headers(&mut fetched.headers);
-    }
+    actions.apply_response_headers(&matched, &mut fetched.headers);
     let empty = response_framing(&method, fetched.status, &fetched.headers) == Framing::Empty;
     let protocol = fetched.protocol;
     let status = fetched.status;

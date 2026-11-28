@@ -2,9 +2,9 @@
 //! upstream round trip.
 //!
 //! Rules are intentionally data-driven and live in `~/.htk/rules.json`, so they
-//! can be edited by the daemon RPCs or by hand. The first enabled matching rule
-//! applies; its header edits are cumulative, a redirect retargets the upstream,
-//! and a mock short-circuits it entirely.
+//! can be edited by the daemon RPCs or by hand. Every enabled matching rule
+//! applies in file order: request header edits accumulate, the last redirect
+//! wins, delays sum (capped), and the first mock short-circuits the rest.
 
 use std::{
     fs,
@@ -91,16 +91,15 @@ impl Rule {
                 .is_none_or(|needle| path.contains(needle))
     }
 
-    /// Apply request-side actions in place and return a mock if the request
-    /// should not reach the origin.
-    pub fn apply_request(
+    /// Apply only the request-side actions in place (headers and redirect).
+    pub fn apply_request_actions(
         &self,
         host: &mut String,
         port: &mut u16,
         tls: &mut bool,
         path: &mut String,
         headers: &mut Vec<(String, String)>,
-    ) -> Result<Option<MockResponse>> {
+    ) -> Result<()> {
         for header in &self.set_request_headers {
             if valid_header(&header.name, &header.value) {
                 set_header(headers, &header.name, &header.value);
@@ -116,6 +115,20 @@ impl Rule {
             *port = new_port;
             *path = new_path;
         }
+        Ok(())
+    }
+
+    /// Apply request-side actions in place and return a mock if the request
+    /// should not reach the origin.
+    pub fn apply_request(
+        &self,
+        host: &mut String,
+        port: &mut u16,
+        tls: &mut bool,
+        path: &mut String,
+        headers: &mut Vec<(String, String)>,
+    ) -> Result<Option<MockResponse>> {
+        self.apply_request_actions(host, port, tls, path, headers)?;
         let mut mock = self.mock.clone();
         if let Some(mock) = &mut mock {
             // Response header actions also shape a mock response.
@@ -147,6 +160,72 @@ impl Rule {
     pub fn delay(&self) -> Duration {
         Duration::from_millis(self.delay_ms)
     }
+}
+
+/// Total delay from matching rules is clamped so a typo cannot stall traffic
+/// for minutes.
+pub const MAX_RULE_DELAY: Duration = Duration::from_secs(10);
+
+/// Cumulative outcome of every enabled rule that matched one request.
+#[derive(Clone, Debug, Default)]
+pub struct RuleActions {
+    /// Summed delay, clamped to [`MAX_RULE_DELAY`].
+    pub delay: Duration,
+    /// The first matching mock. Later rules do not apply once it is set.
+    pub mock: Option<MockResponse>,
+    /// How many leading rules' response actions apply. A mock stops the rest.
+    pub applied: usize,
+}
+
+impl RuleActions {
+    /// Apply response header set/remove actions from every rule that applied,
+    /// in file order.
+    pub fn apply_response_headers(&self, rules: &[Rule], headers: &mut Vec<(String, String)>) {
+        for rule in rules.iter().take(self.applied) {
+            rule.apply_response_headers(headers);
+        }
+    }
+}
+
+/// Apply matching request actions cumulatively, in file order.
+///
+/// Request header edits and redirects accumulate (the last redirect wins), the
+/// delay is summed and clamped, and the first mock short-circuits later rules.
+pub fn apply_request_rules(
+    rules: &[Rule],
+    host: &mut String,
+    port: &mut u16,
+    tls: &mut bool,
+    path: &mut String,
+    headers: &mut Vec<(String, String)>,
+) -> Result<RuleActions> {
+    let mut actions = RuleActions::default();
+    for (index, rule) in rules.iter().enumerate() {
+        actions.delay = (actions.delay + rule.delay()).min(MAX_RULE_DELAY);
+        rule.apply_request_actions(host, port, tls, path, headers)?;
+        if let Some(mock) = &rule.mock {
+            let mut response_headers: Vec<(String, String)> = mock
+                .headers
+                .iter()
+                .map(|header| (header.name.clone(), header.value.clone()))
+                .collect();
+            for prior in &rules[..=index] {
+                prior.apply_response_headers(&mut response_headers);
+            }
+            actions.mock = Some(MockResponse {
+                status: mock.status,
+                headers: response_headers
+                    .into_iter()
+                    .map(|(name, value)| HeaderRule { name, value })
+                    .collect(),
+                body: mock.body.clone(),
+            });
+            actions.applied = index + 1;
+            return Ok(actions);
+        }
+    }
+    actions.applied = rules.len();
+    Ok(actions)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -195,14 +274,20 @@ impl RuleStore {
     }
 
     /// Rules for this request, after reloading the file if it changed.
-    pub fn match_request(&self, method: &str, host: &str, path: &str) -> Option<Rule> {
+    pub fn matching_rules(&self, method: &str, host: &str, path: &str) -> Vec<Rule> {
         let mut state = self.state.lock().expect("rules mutex");
         refresh(&self.path, &mut state);
         state
             .rules
             .iter()
-            .find(|rule| rule.matches(method, host, path))
+            .filter(|rule| rule.matches(method, host, path))
             .cloned()
+            .collect()
+    }
+
+    /// The first matching rule; kept for callers that only need one.
+    pub fn match_request(&self, method: &str, host: &str, path: &str) -> Option<Rule> {
+        self.matching_rules(method, host, path).into_iter().next()
     }
 
     pub fn snapshot(&self) -> Vec<Rule> {
@@ -476,6 +561,159 @@ mod tests {
                 value: "1".to_string()
             }]
         );
+    }
+
+    #[test]
+    fn cumulative_rules_apply_in_file_order() {
+        let rules = vec![
+            Rule {
+                name: "first".into(),
+                set_request_headers: vec![header("x-order", "1")],
+                remove_request_headers: vec!["x-drop".into()],
+                delay_ms: 6000,
+                ..Default::default()
+            },
+            Rule {
+                name: "second".into(),
+                set_request_headers: vec![header("x-order", "2")],
+                redirect: Some("http://first.test/a".into()),
+                set_response_headers: vec![header("x-rule", "second")],
+                delay_ms: 6000,
+                ..Default::default()
+            },
+            Rule {
+                name: "third".into(),
+                redirect: Some("http://second.test/b?q=1".into()),
+                set_response_headers: vec![header("x-rule", "third")],
+                remove_response_headers: vec!["x-old".into()],
+                ..Default::default()
+            },
+        ];
+
+        let mut headers = vec![
+            ("x-drop".to_string(), "1".to_string()),
+            ("x-old".to_string(), "1".to_string()),
+        ];
+        let (mut host, mut port, mut tls, mut path) =
+            ("api.test".to_string(), 80, false, "/old".to_string());
+        let actions = apply_request_rules(
+            &rules,
+            &mut host,
+            &mut port,
+            &mut tls,
+            &mut path,
+            &mut headers,
+        )
+        .expect("apply");
+
+        // Last redirect wins; delays sum and clamp at 10 s.
+        assert_eq!(host, "second.test");
+        assert_eq!(path, "/b?q=1");
+        assert_eq!(actions.delay, MAX_RULE_DELAY);
+        // Later header sets override earlier ones.
+        assert_eq!(
+            headers,
+            [
+                ("x-old".to_string(), "1".to_string()),
+                ("x-order".to_string(), "2".to_string())
+            ]
+        );
+
+        let mut response_headers = vec![("x-old".to_string(), "1".to_string())];
+        actions.apply_response_headers(&rules, &mut response_headers);
+        assert_eq!(
+            response_headers,
+            [("x-rule".to_string(), "third".to_string())]
+        );
+    }
+
+    #[test]
+    fn first_mock_short_circuits_later_rules() {
+        let rules = vec![
+            Rule {
+                name: "before".into(),
+                set_request_headers: vec![header("x-before", "1")],
+                set_response_headers: vec![header("x-response", "before")],
+                ..Default::default()
+            },
+            Rule {
+                name: "mock".into(),
+                set_request_headers: vec![header("x-mock-request", "1")],
+                mock: Some(MockResponse {
+                    status: 201,
+                    headers: vec![header("x-mock", "1")],
+                    body: "mocked".into(),
+                }),
+                set_response_headers: vec![header("x-response", "mock")],
+                ..Default::default()
+            },
+            Rule {
+                name: "after".into(),
+                set_request_headers: vec![header("x-after", "1")],
+                set_response_headers: vec![header("x-after-response", "1")],
+                ..Default::default()
+            },
+        ];
+
+        let mut headers = Vec::new();
+        let actions = apply_request_rules(
+            &rules,
+            &mut "host".to_string(),
+            &mut 80,
+            &mut false,
+            &mut "/".to_string(),
+            &mut headers,
+        )
+        .expect("apply");
+
+        assert_eq!(actions.applied, 2, "rules after the mock do not apply");
+        assert_eq!(
+            headers,
+            [
+                ("x-before".to_string(), "1".to_string()),
+                ("x-mock-request".to_string(), "1".to_string())
+            ]
+        );
+        let mock = actions.mock.expect("mock");
+        assert_eq!(mock.status, 201);
+        assert_eq!(
+            mock.headers,
+            [
+                HeaderRule {
+                    name: "x-mock".into(),
+                    value: "1".into()
+                },
+                HeaderRule {
+                    name: "x-response".into(),
+                    value: "mock".into()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn store_matching_rules_returns_enabled_matches_in_order() {
+        let path = temp_path("matches");
+        let store = RuleStore::open(&path).expect("open");
+        store
+            .replace_json(
+                r#"{"rules":[
+                    {"name":"one","host":"*.test","set_request_headers":[{"name":"x-order","value":"1"}]},
+                    {"name":"off","host":"*.test","enabled":false},
+                    {"name":"two","host":"api.test","set_request_headers":[{"name":"x-order","value":"2"}]},
+                    {"name":"other","host":"other.test"}
+                ]}"#,
+            )
+            .expect("save");
+        let matched = store.matching_rules("GET", "api.test", "/x");
+        assert_eq!(
+            matched
+                .iter()
+                .map(|rule| rule.name.as_str())
+                .collect::<Vec<_>>(),
+            ["one", "two"]
+        );
+        let _ = fs::remove_file(path);
     }
 
     #[test]

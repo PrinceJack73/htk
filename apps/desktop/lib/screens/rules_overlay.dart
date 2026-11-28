@@ -270,7 +270,7 @@ class _RulesOverlayState extends State<RulesOverlay> {
           const SizedBox(width: HtkSpace.x2),
           Expanded(
             child: Text(
-              'First enabled match wins · applied live',
+              'All matches apply in order; first mock wins',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: HtkType.numeric.copyWith(color: c.textTertiary),

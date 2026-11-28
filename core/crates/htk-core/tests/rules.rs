@@ -123,6 +123,100 @@ async fn rules_mock_redirect_and_rewrite_headers() {
     assert!(!headers.iter().any(|(name, _)| name == "cookie"));
 }
 
+#[tokio::test]
+async fn cumulative_rules_apply_headers_in_order() {
+    init_crypto();
+    let dir = temp_dir("rules-cumulative");
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = origin.local_addr().expect("origin addr");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = origin.accept().await {
+            let recorded = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let head = read_head(&mut socket).await;
+                recorded.lock().expect("seen").push(head.clone());
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\
+                          Connection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = socket.flush().await;
+            });
+        }
+    });
+
+    let rules = RuleStore::open(&dir.join("rules.json")).expect("rules");
+    rules
+        .replace_json(
+            &serde_json::json!({
+                "rules": [
+                    {
+                        "name": "one",
+                        "host": "api.test",
+                        "set_request_headers": [{"name": "x-order", "value": "1"}]
+                    },
+                    {
+                        "name": "two",
+                        "host": "api.test",
+                        "set_request_headers": [
+                            {"name": "x-order", "value": "2"},
+                            {"name": "x-second", "value": "yes"}
+                        ],
+                        "remove_request_headers": ["x-drop"],
+                        "redirect": format!("http://127.0.0.1:{}/rewritten", origin_addr.port())
+                    },
+                    {
+                        "name": "mock",
+                        "host": "mock.test",
+                        "mock": {"status": 418, "headers": [{"name": "x-mock", "value": "1"}], "body": "teapot"}
+                    },
+                    {
+                        "name": "after-mock",
+                        "host": "mock.test",
+                        "set_response_headers": [{"name": "x-after", "value": "1"}]
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("save rules");
+    let proxy_addr = start_proxy(&dir, Arc::new(rules)).await;
+
+    let response = request(
+        proxy_addr,
+        "GET http://api.test/anything HTTP/1.1\r\nHost: api.test\r\n\
+         X-Drop: yes\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let seen = seen.lock().expect("seen");
+    let head = seen.first().expect("origin saw the request");
+    let lower = head.to_ascii_lowercase();
+    assert!(head.starts_with("GET /rewritten HTTP/1.1"), "{head}");
+    assert!(lower.contains("x-order: 2"), "{head}");
+    assert!(lower.contains("x-second: yes"), "{head}");
+    assert!(!lower.contains("x-drop"), "{head}");
+    drop(seen);
+
+    // A mock stops later rules: the response action after it must not apply.
+    let response = request(
+        proxy_addr,
+        "GET http://mock.test/anything HTTP/1.1\r\nHost: mock.test\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 418"), "{response}");
+    assert!(response.to_ascii_lowercase().contains("x-mock: 1"));
+    assert!(
+        !response.to_ascii_lowercase().contains("x-after"),
+        "rules after the mock must not apply:\n{response}"
+    );
+}
+
 async fn start_proxy(dir: &std::path::Path, rules: Arc<RuleStore>) -> SocketAddr {
     let probe = TcpListener::bind("127.0.0.1:0").await.expect("reserve");
     let addr = probe.local_addr().expect("addr");
