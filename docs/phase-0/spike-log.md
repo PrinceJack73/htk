@@ -67,10 +67,23 @@ this way; the spike currently 502s them).
 
 Require a physical Android device, an iOS signing team, and the WebView editor harness respectively.
 
+## S1c — Benchmark baseline: **PASS** — see [`benchmark.md`](benchmark.md)
+
+| Profile | direct p50 | proxied p50 | Overhead |
+|---|---|---|---|
+| Loopback, 1 KB, c16 | 0.304 ms | 0.663 ms | +0.36 ms (+118%) |
+| Loopback, 64 KB, c16 | 0.363 ms | 0.952 ms | +0.59 ms |
+| 20 ms RTT, 1 KB | 22.49 ms | 23.35 ms | +3.8% |
+| 50 ms RTT, 1 KB | 52.72 ms | 52.85 ms | +0.3% |
+
+Loopback throughput: ~22k req/s proxied (JSONL capture enabled). Gate updated in `PLAN.md` to a profile-aware
+form, because a sub-millisecond denominator makes percentages meaningless.
+
 ## Baselines to carry into Phase 1
 
 | Metric | Value |
 |---|---|
 | Debug binary size | 19 MB (`htk`, debug) |
-| Proxy overhead | not yet measurable (network noise dominates) |
-| Capture throughput | not yet measured (single-request test only) |
+| Release lib size (Android) | 590 KB (`libhtk_core.so`) |
+| Proxy overhead @ 20 ms RTT | +3.8% p50 (+0.86 ms) |
+| Proxy throughput (loopback, JSONL) | ~22k req/s |

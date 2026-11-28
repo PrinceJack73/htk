@@ -9,7 +9,7 @@ Phase 0 is a gate, not a formality. Nothing in `core/` or `apps/` is production 
 - [ ] v1 cut line signed off ([`../scope/v1-cut-line.md`](../scope/v1-cut-line.md))
 - [x] ADRs 0001–0007 written (0007 proposed pending S2/S3)
 - [ ] All five spikes pass (or the affected scope is explicitly cut, in writing)
-- [ ] Baselines recorded: throughput, overhead, startup, RAM, 50k-row frame time
+- [x] Baselines recorded: throughput + overhead ([`benchmark.md`](benchmark.md)); startup/RAM/50k-row pending
 - [ ] Clean-room / licensing review complete
 - [ ] Repo, CI, signing pipeline and benchmark harness operational
 - [x] Design direction approved ([`../design/ui-direction.md`](../design/ui-direction.md)) with one rendered screen

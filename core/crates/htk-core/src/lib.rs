@@ -3,10 +3,12 @@
 //! Everything here is spike code. Module boundaries are intended to survive
 //! into Phase 1; implementations are not.
 
+pub mod bench;
 pub mod ca;
 pub mod capture;
 pub mod proxy;
 
+pub use bench::{run as run_bench, BenchConfig, BenchReport, Stats};
 pub use ca::Ca;
 pub use capture::{CaptureSink, Exchange};
 pub use proxy::{run, ProxyConfig};

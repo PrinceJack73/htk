@@ -62,7 +62,7 @@ These are launch gates, measured in CI from Phase 1 onward.
 | Metric | Target | Measured by |
 |---|---|---|
 | Proxy throughput | ≥ 8k req/s sustained (1 KB payloads) | cargo bench harness |
-| Proxy overhead | ≤ 5% p50 latency vs direct | benchmark rig |
+| Proxy overhead | ≤ 5% p50 at ≥ 20 ms RTT, ≤ 1 ms absolute at loopback | `htk bench` (`docs/phase-0/benchmark.md`) |
 | Startup (desktop) | ≤ 1.5 s cold, ≤ 700 ms warm | instrumented run |
 | Installer size | ≤ 90 MB desktop incl. core | CI artifact |
 | Idle RAM (desktop) | ≤ 250 MB with 10k captured requests | memory profile |

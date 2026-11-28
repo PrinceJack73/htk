@@ -2,7 +2,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use htk_core::{init_crypto, Ca, CaptureSink, ProxyConfig};
+use htk_core::{init_crypto, run_bench, BenchConfig, Ca, CaptureSink, ProxyConfig};
 use tracing_subscriber::{fmt, EnvFilter};
 
 #[derive(Parser)]
@@ -32,6 +32,28 @@ enum Command {
         /// Upstream timeout in seconds.
         #[arg(long, default_value_t = 120)]
         timeout: u64,
+    },
+
+    /// Benchmark the proxy against a local origin.
+    Bench {
+        /// Total measured requests per path.
+        #[arg(long, default_value_t = 1000)]
+        requests: usize,
+        /// Concurrent workers.
+        #[arg(long, default_value_t = 16)]
+        concurrency: usize,
+        /// Response body size in bytes.
+        #[arg(long, default_value_t = 1024)]
+        payload_bytes: usize,
+        /// Warm-up requests per path (not measured).
+        #[arg(long, default_value_t = 100)]
+        warmup: usize,
+        /// Artificial origin latency in ms, to model network RTT.
+        #[arg(long, default_value_t = 0)]
+        origin_delay_ms: u64,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -74,6 +96,80 @@ async fn main() -> Result<()> {
                 timeout: Duration::from_secs(timeout),
             })
             .await
+        }
+        Command::Bench {
+            requests,
+            concurrency,
+            payload_bytes,
+            warmup,
+            origin_delay_ms,
+            json,
+        } => {
+            let report = run_bench(BenchConfig {
+                requests,
+                concurrency,
+                payload_bytes,
+                warmup,
+                origin_delay_ms,
+            })
+            .await?;
+
+            if json {
+                println!(
+                    "{{\"requests\":{},\"concurrency\":{},\"payload_bytes\":{},\"direct\":{{\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3},\"mean_ms\":{:.3},\"throughput_rps\":{:.1},\"errors\":{}}},\"proxied\":{{\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3},\"mean_ms\":{:.3},\"throughput_rps\":{:.1},\"errors\":{}}},\"overhead_p50_pct\":{:.1},\"overhead_p95_pct\":{:.1}}}",
+                    report.config.requests,
+                    report.config.concurrency,
+                    report.config.payload_bytes,
+                    report.direct.p50_ms,
+                    report.direct.p95_ms,
+                    report.direct.p99_ms,
+                    report.direct.mean_ms,
+                    report.direct.throughput_rps,
+                    report.direct.errors,
+                    report.proxied.p50_ms,
+                    report.proxied.p95_ms,
+                    report.proxied.p99_ms,
+                    report.proxied.mean_ms,
+                    report.proxied.throughput_rps,
+                    report.proxied.errors,
+                    report.overhead_p50_pct(),
+                    report.overhead_p95_pct(),
+                );
+            } else {
+                println!(
+                    "HTK2 bench — {} requests/path, concurrency {}, payload {} B, warmup {}, origin delay {} ms",
+                    report.config.requests,
+                    report.config.concurrency,
+                    report.config.payload_bytes,
+                    report.config.warmup,
+                    report.config.origin_delay_ms
+                );
+                println!();
+                println!(
+                    "{:<9}{:>10}{:>10}{:>10}{:>10}{:>12}{:>8}",
+                    "path", "p50 ms", "p95 ms", "p99 ms", "mean ms", "req/s", "errors"
+                );
+                for (name, stats) in [("direct", report.direct), ("proxied", report.proxied)] {
+                    println!(
+                        "{:<9}{:>10.3}{:>10.3}{:>10.3}{:>10.3}{:>12.0}{:>8}",
+                        name,
+                        stats.p50_ms,
+                        stats.p95_ms,
+                        stats.p99_ms,
+                        stats.mean_ms,
+                        stats.throughput_rps,
+                        stats.errors
+                    );
+                }
+                println!();
+                println!(
+                    "overhead: p50 {:+.1}% ({:+.3} ms), p95 {:+.1}%",
+                    report.overhead_p50_pct(),
+                    report.proxied.p50_ms - report.direct.p50_ms,
+                    report.overhead_p95_pct()
+                );
+            }
+            Ok(())
         }
     }
 }
