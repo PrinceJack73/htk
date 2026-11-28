@@ -408,7 +408,7 @@ fn decode_chunked(raw: &[u8]) -> anyhow::Result<Vec<u8>> {
 
 async fn wait_for_capture(proxy: SocketAddr, url: &str) -> anyhow::Result<Value> {
     let path = capture_path(proxy);
-    for _ in 0..100 {
+    for _ in 0..250 {
         if let Ok(text) = fs::read_to_string(&path) {
             for line in text.lines() {
                 if let Ok(value) = serde_json::from_str::<Value>(line) {

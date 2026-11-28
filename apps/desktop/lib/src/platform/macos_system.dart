@@ -105,6 +105,14 @@ abstract class SystemIntegration {
   Future<void> setCaTrust({required String caPath, required bool trusted});
 }
 
+/// The user's login keychain, which is where user-domain trust lives.
+String loginKeychainPath() {
+  final home = Platform.environment['HOME'] ?? '';
+  final modern = '$home/Library/Keychains/login.keychain-db';
+  if (File(modern).existsSync()) return modern;
+  return '$home/Library/Keychains/login.keychain';
+}
+
 class MacosSystem implements SystemIntegration {
   MacosSystem({ProcessRunner? runner}) : _run = runner ?? _runProcess;
 
@@ -157,15 +165,38 @@ class MacosSystem implements SystemIntegration {
     await _runAdmin(commands.join(' && '));
   }
 
+  /// Trusts the CA for the current user.
+  ///
+  /// The admin domain (`-d`) cannot ask for interaction when `security` is
+  /// launched as root by `do shell script`, which fails with
+  /// "authorization was denied since no user interaction was possible".
+  /// User-domain trust needs no admin prompt and is what the Security
+  /// framework honours for Safari/Chrome and most apps.
   @override
   Future<void> setCaTrust({required String caPath, required bool trusted}) async {
     if (!File(caPath).existsSync()) {
       throw SystemIntegrationException('CA certificate not found at $caPath');
     }
-    final command = trusted
-        ? "security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ${_quote(caPath)}"
-        : "security remove-trusted-cert -d ${_quote(caPath)}";
-    await _runAdmin(command);
+
+    final result = trusted
+        ? await _run('security', [
+            'add-trusted-cert',
+            '-r',
+            'trustRoot',
+            '-k',
+            loginKeychainPath(),
+            caPath,
+          ])
+        : await _run('security', ['remove-trusted-cert', caPath]);
+
+    if (result.exitCode != 0) {
+      final detail = (result.stderr as String).trim();
+      throw SystemIntegrationException(
+        detail.isNotEmpty
+            ? detail
+            : 'security exited ${result.exitCode} while updating trust',
+      );
+    }
   }
 
   Future<void> _runAdmin(String command) async {

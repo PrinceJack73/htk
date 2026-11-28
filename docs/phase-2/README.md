@@ -50,12 +50,24 @@ The **System** panel performs the two steps that make real browser traffic show 
 - **System proxy** — reads `networksetup -getwebproxy/-getsecurewebproxy`, writes via
   `networksetup -setwebproxy/-setsecurewebproxy <service> <host> <port>`. The service is resolved from the
   default route interface (`route -n get default` → `networksetup -listnetworkserviceorder`).
-- **HTTPS certificate** — trusts `~/.htk/ca/ca.pem` with
-  `security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain`, removes it with
+- **HTTPS certificate** — trusts `~/.htk/ca/ca.pem` in the **user** domain with
+  `security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db`, removes it with
   `security remove-trusted-cert`. Status is checked with `security verify-cert` (no admin needed).
 
-Writes run through `osascript … with administrator privileges`, so macOS shows its normal authorisation
-prompt. Reads are unprivileged. This is Apple-documented OS usage; no reference implementation was consulted.
+The admin domain (`-d`, System keychain) is deliberately **not** used: when `security` runs as root from
+`do shell script`, macOS refuses with *"The authorization was denied since no user interaction was
+possible."* User-domain trust needs no admin prompt and is honoured by Safari/Chrome and most apps.
+
+Only the proxy change runs through `osascript … with administrator privileges`. Both reads and the
+certificate write are unprivileged. This is Apple-documented OS usage; no reference implementation was
+consulted.
+
+Manual certificate commands (if the panel ever fails):
+
+```sh
+security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db ~/.htk/ca/ca.pem
+security remove-trusted-cert ~/.htk/ca/ca.pem
+```
 
 Recovery if the daemon stops while the system proxy is on:
 

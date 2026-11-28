@@ -838,7 +838,7 @@ class _SetupOverlay extends StatelessWidget {
                   children: [
                     Expanded(
                       child: Text(
-                        'Changes use an administrator prompt and only affect this Mac.',
+                        'Proxy changes ask for administrator; certificate trust applies to your user.',
                         style: HtkType.body.copyWith(color: c.textTertiary),
                       ),
                     ),
