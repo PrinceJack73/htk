@@ -24,6 +24,19 @@ The companions must eventually capture traffic on-device. Both platforms restric
 - **v2 (Phase 5):** **Option B on Android**; **Option C on iOS**, with Rust handling TLS termination and streaming metadata out of the extension rather than indexing locally.
 - `smoltcp`-based tunnel on Android is deferred unless `setHttpProxy` coverage proves insufficient for target apps.
 
+## Spike S2 findings (Android, 2026-11-28)
+
+- `setHttpProxy` + a proxy-only `VpnService` (no IPv4 routes) does deliver app HTTPS to an upstream proxy;
+  Chrome traffic was captured with the global proxy disabled.
+- **Certificate trust is the real constraint on Android 14+.** The runtime store is
+  `/apex/com.android.conscrypt/cacerts`, not `/system/etc/security/cacerts`; a shell-namespace tmpfs
+  overlay did not reach app processes. User-CA install + app opt-in is the viable product path, with
+  documented limits for apps that pin or ignore user CAs.
+- A proxy-only VPN without a tun reader relies on an underlying network; cellular-only or captive-portal
+  cases need route handling or a tun reader in Phase 5.
+- The core still ran on the host. Moving it into the VpnService process (Rust `cdylib` + JNI) is build work,
+  not protocol risk.
+
 ## Open questions (spike outputs must answer)
 
 - S2: does `setHttpProxy` capture the target apps' HTTPS reliably, including apps that ignore proxy settings?

@@ -40,13 +40,30 @@ Capture recorded both exchanges with method, URL, status, headers, byte counts, 
 7. **No header redaction yet.** `Authorization`/`Cookie` are captured verbatim — must be redacted at ingest before any UI or export.
 8. **64 KiB header cap** is enforced; larger heads fail closed.
 
+## S1b — Mobile cross-compile: **PASS**
+
+| Target | Artifact | Size |
+|---|---|---|
+| `aarch64-linux-android` | `libhtk_core.so` | 590 KB |
+| `aarch64-apple-ios` | `libhtk_core.a` | 26 MB unstripped |
+
+`core/scripts/cross-compile.sh`; NDK 28.2, `rustls`+`ring`, no OpenSSL. Confirms ADR-0005.
+
 ## S4 — Flutter capture list: **PARTIAL**
 
 - Design spike renders at 1440×900 from real widgets with real fonts (`apps/desktop/test/goldens/capture_spike.png`), reviewed against `docs/design/ui-direction.md`.
 - No Material widgets are used: the app root is `WidgetsApp`, icons are custom-painted, all controls are product primitives.
 - **Not yet measured:** 50k-row scroll frame times and RSS. Needs a macOS run with DevTools, not a widget test. Gate remains open.
 
-## S2 / S3 / S5 — not started
+## S2 — Android interception: **PASS (with caveats)** — see [`s2-android-report.md`](s2-android-report.md)
+
+Chrome HTTPS captured through a proxy-only `VpnService` with the global proxy disabled. Android 14+ CA
+trust (Conscrypt APEX) is the open product problem, not interception.
+
+New Phase 1 item: tolerate missing TLS `close_notify` after a complete response (Google endpoints abort
+this way; the spike currently 502s them).
+
+## S3 / S5 — not started
 
 Require a physical Android device, an iOS signing team, and the WebView editor harness respectively.
 

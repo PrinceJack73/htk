@@ -14,3 +14,7 @@ apps/desktop/macos/Flutter/ephemeral/
 
 # rust
 **/*.rs.bk
+
+# android spike build
+android/spike-vpn/build/
+android/spike-vpn/res/raw/

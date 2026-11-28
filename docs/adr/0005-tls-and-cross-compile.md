@@ -1,6 +1,6 @@
 # ADR-0005 — rustls-only TLS, boring behind a flag
 
-**Status:** accepted · Phase 0
+**Status:** accepted · Phase 0 — **validated 2026-11-28**
 
 ## Context
 
@@ -16,6 +16,18 @@ Cross-compiling OpenSSL for six targets (plus NDK quirks and iOS bitcode rules) 
 - **Fingerprint impersonation** (JA3/JA4) is a separate, feature-gated module using **`boring`**, desktop-only in v1, and never enabled on mobile by default.
 - **`quinn`** (rustls-based) for HTTP/3, deferred to v1.1.
 - Cipher/version policy is explicit and tested: TLS 1.2 + 1.3, ALPN `h2`/`http/1.1`, no renegotiation.
+
+## Validation (Phase 0)
+
+`core/scripts/cross-compile.sh` builds the surface unchanged for both targets on a stock macOS host:
+
+| Target | Artifact | Size (release) |
+|---|---|---|
+| `aarch64-linux-android` | `libhtk_core.so` | 590 KB |
+| `aarch64-apple-ios` | `libhtk_core.a` | 26 MB (unstripped) |
+
+No OpenSSL, no NDK patches, no iOS-specific code paths. This retires the largest schedule risk in
+Plan B's mobile phase.
 
 ## Consequences
 

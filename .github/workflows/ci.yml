@@ -46,18 +46,18 @@ jobs:
       # once the baseline is pinned to a runner image.
       - run: flutter test --exclude-tags golden
 
-  # Phase 0 only: proves the mobile targets stay buildable (ADR-0005).
+  # ADR-0005: the core must stay buildable for every mobile target.
   cross-compile:
     name: Cross-compile (mobile)
     runs-on: macos-15
-    if: false # enabled in Phase 1 once the protobuf/codegen step lands
-    defaults:
-      run:
-        working-directory: core
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,aarch64-apple-ios
-      - run: cargo build --target aarch64-linux-android -p htk-core
-      - run: cargo build --target aarch64-apple-ios -p htk-core
+      - uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28
+          add-to-path: false
+      - run: ./scripts/cross-compile.sh
+        working-directory: core
