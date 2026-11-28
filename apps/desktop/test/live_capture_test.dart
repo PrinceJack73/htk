@@ -1888,7 +1888,18 @@ void main() {
       'teapot',
     );
 
-    await tester.tap(find.text('Pause response (breakpoint) off'));
+    final pauseResponse = find.text('Pause response (breakpoint) off');
+    await tester.ensureVisible(pauseResponse);
+    await tester.pumpAndSettle();
+    await tester.tap(pauseResponse);
+    await tester.pump();
+
+    final responseBase64 = find.byKey(
+      const ValueKey('rules-response-body-base64-toggle'),
+    );
+    await tester.ensureVisible(responseBase64);
+    await tester.pumpAndSettle();
+    await tester.tap(responseBase64);
     await tester.pump();
     await tester.enterText(
       find.byKey(const ValueKey('rules-response-body-base64')),
