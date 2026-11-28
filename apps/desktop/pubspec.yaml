@@ -24,6 +24,109 @@ dev_dependencies:
 flutter:
   uses-material-design: false
 
+  assets:
+    # Monaco editor 0.52.2, vendored for offline use (see tool/fetch_monaco.sh).
+    # Flutter does not expand asset directories recursively, so every
+    # directory in the Monaco distribution is listed explicitly.
+    - assets/monaco/index.html
+    - assets/monaco/LICENSE
+    - assets/monaco/ThirdPartyNotices.txt
+    - assets/monaco/vs/
+    - assets/monaco/vs/base/
+    - assets/monaco/vs/base/browser/
+    - assets/monaco/vs/base/browser/ui/
+    - assets/monaco/vs/base/browser/ui/codicons/
+    - assets/monaco/vs/base/browser/ui/codicons/codicon/
+    - assets/monaco/vs/base/worker/
+    - assets/monaco/vs/basic-languages/
+    - assets/monaco/vs/basic-languages/abap/
+    - assets/monaco/vs/basic-languages/apex/
+    - assets/monaco/vs/basic-languages/azcli/
+    - assets/monaco/vs/basic-languages/bat/
+    - assets/monaco/vs/basic-languages/bicep/
+    - assets/monaco/vs/basic-languages/cameligo/
+    - assets/monaco/vs/basic-languages/clojure/
+    - assets/monaco/vs/basic-languages/coffee/
+    - assets/monaco/vs/basic-languages/cpp/
+    - assets/monaco/vs/basic-languages/csharp/
+    - assets/monaco/vs/basic-languages/csp/
+    - assets/monaco/vs/basic-languages/css/
+    - assets/monaco/vs/basic-languages/cypher/
+    - assets/monaco/vs/basic-languages/dart/
+    - assets/monaco/vs/basic-languages/dockerfile/
+    - assets/monaco/vs/basic-languages/ecl/
+    - assets/monaco/vs/basic-languages/elixir/
+    - assets/monaco/vs/basic-languages/flow9/
+    - assets/monaco/vs/basic-languages/freemarker2/
+    - assets/monaco/vs/basic-languages/fsharp/
+    - assets/monaco/vs/basic-languages/go/
+    - assets/monaco/vs/basic-languages/graphql/
+    - assets/monaco/vs/basic-languages/handlebars/
+    - assets/monaco/vs/basic-languages/hcl/
+    - assets/monaco/vs/basic-languages/html/
+    - assets/monaco/vs/basic-languages/ini/
+    - assets/monaco/vs/basic-languages/java/
+    - assets/monaco/vs/basic-languages/javascript/
+    - assets/monaco/vs/basic-languages/julia/
+    - assets/monaco/vs/basic-languages/kotlin/
+    - assets/monaco/vs/basic-languages/less/
+    - assets/monaco/vs/basic-languages/lexon/
+    - assets/monaco/vs/basic-languages/liquid/
+    - assets/monaco/vs/basic-languages/lua/
+    - assets/monaco/vs/basic-languages/m3/
+    - assets/monaco/vs/basic-languages/markdown/
+    - assets/monaco/vs/basic-languages/mdx/
+    - assets/monaco/vs/basic-languages/mips/
+    - assets/monaco/vs/basic-languages/msdax/
+    - assets/monaco/vs/basic-languages/mysql/
+    - assets/monaco/vs/basic-languages/objective-c/
+    - assets/monaco/vs/basic-languages/pascal/
+    - assets/monaco/vs/basic-languages/pascaligo/
+    - assets/monaco/vs/basic-languages/perl/
+    - assets/monaco/vs/basic-languages/pgsql/
+    - assets/monaco/vs/basic-languages/php/
+    - assets/monaco/vs/basic-languages/pla/
+    - assets/monaco/vs/basic-languages/postiats/
+    - assets/monaco/vs/basic-languages/powerquery/
+    - assets/monaco/vs/basic-languages/powershell/
+    - assets/monaco/vs/basic-languages/protobuf/
+    - assets/monaco/vs/basic-languages/pug/
+    - assets/monaco/vs/basic-languages/python/
+    - assets/monaco/vs/basic-languages/qsharp/
+    - assets/monaco/vs/basic-languages/r/
+    - assets/monaco/vs/basic-languages/razor/
+    - assets/monaco/vs/basic-languages/redis/
+    - assets/monaco/vs/basic-languages/redshift/
+    - assets/monaco/vs/basic-languages/restructuredtext/
+    - assets/monaco/vs/basic-languages/ruby/
+    - assets/monaco/vs/basic-languages/rust/
+    - assets/monaco/vs/basic-languages/sb/
+    - assets/monaco/vs/basic-languages/scala/
+    - assets/monaco/vs/basic-languages/scheme/
+    - assets/monaco/vs/basic-languages/scss/
+    - assets/monaco/vs/basic-languages/shell/
+    - assets/monaco/vs/basic-languages/solidity/
+    - assets/monaco/vs/basic-languages/sophia/
+    - assets/monaco/vs/basic-languages/sparql/
+    - assets/monaco/vs/basic-languages/sql/
+    - assets/monaco/vs/basic-languages/st/
+    - assets/monaco/vs/basic-languages/swift/
+    - assets/monaco/vs/basic-languages/systemverilog/
+    - assets/monaco/vs/basic-languages/tcl/
+    - assets/monaco/vs/basic-languages/twig/
+    - assets/monaco/vs/basic-languages/typescript/
+    - assets/monaco/vs/basic-languages/typespec/
+    - assets/monaco/vs/basic-languages/vb/
+    - assets/monaco/vs/basic-languages/wgsl/
+    - assets/monaco/vs/basic-languages/xml/
+    - assets/monaco/vs/basic-languages/yaml/
+    - assets/monaco/vs/editor/
+    - assets/monaco/vs/language/
+    - assets/monaco/vs/language/css/
+    - assets/monaco/vs/language/html/
+    - assets/monaco/vs/language/json/
+    - assets/monaco/vs/language/typescript/
+
   fonts:
     - family: Inter
       fonts:

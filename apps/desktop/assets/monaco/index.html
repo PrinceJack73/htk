@@ -1,0 +1,115 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="dark">
+<title>Monaco</title>
+<style>
+  html, body, #editor { margin: 0; height: 100%; width: 100%; background: #0A0B0D; }
+  .monaco-editor, .monaco-editor-background { background-color: #0A0B0D !important; }
+  #error {
+    display: none;
+    box-sizing: border-box;
+    padding: 12px;
+    color: #F5B65C;
+    font: 12px/1.5 Menlo, monospace;
+    white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+<div id="editor"></div>
+<div id="error"></div>
+<script src="vs/loader.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  // Monaco is bundled next to this file (assets/monaco/vs). The AMD loader
+  // resolves relative module ids against the document URL, so no CDN and no
+  // absolute paths are needed: everything works from a file:// document.
+  var monacoLoaded = false;
+  var pendingConfig = null;
+  var editor = null;
+
+  function post(message) {
+    if (window.HtkMonaco) window.HtkMonaco.postMessage(message);
+  }
+
+  function showError(message) {
+    var el = document.getElementById('error');
+    el.textContent = message;
+    el.style.display = 'block';
+    console.error(message);
+  }
+
+  function createEditor(config) {
+    monaco.editor.defineTheme('htk', {
+      base: 'vs-dark',
+      inherit: true,
+      rules: [
+        { token: 'string.key.json', foreground: '6EA8FE' },
+        { token: 'string.value.json', foreground: 'C8F751' },
+        { token: 'number', foreground: 'F5B65C' }
+      ],
+      colors: { 'editor.background': '#0A0B0D', 'editorLineNumber.foreground': '#3A3F47' }
+    });
+    editor = monaco.editor.create(document.getElementById('editor'), {
+      value: '',
+      language: config.language || 'plaintext',
+      theme: 'htk',
+      readOnly: !!config.readOnly,
+      automaticLayout: true,
+      minimap: { enabled: false },
+      fontSize: 12.5,
+      fontFamily: 'JetBrainsMono, Menlo, monospace',
+      lineNumbers: 'on',
+      scrollBeyondLastLine: false,
+      wordWrap: 'off'
+    });
+
+    var timer = null;
+    editor.onDidChangeModelContent(function () {
+      clearTimeout(timer);
+      timer = setTimeout(function () { post('change'); }, 350);
+    });
+
+    window.setValue = function (text) {
+      var position = editor.getPosition();
+      editor.setValue(text);
+      if (position) editor.setPosition(position);
+    };
+    window.getValue = function () { return editor.getValue(); };
+
+    post('ready');
+  }
+
+  function maybeCreate() {
+    if (!monacoLoaded || !pendingConfig || editor) return;
+    createEditor(pendingConfig);
+    pendingConfig = null;
+  }
+
+  // Called by the Flutter side once the page has finished loading.
+  window.startEditor = function (config) {
+    pendingConfig = config || {};
+    maybeCreate();
+  };
+
+  window.addEventListener('error', function (event) {
+    if (!editor && event && event.message) showError(event.message);
+  });
+
+  try {
+    require.config({ paths: { vs: 'vs' } });
+    require(['vs/editor/editor.main'], function () {
+      monacoLoaded = true;
+      maybeCreate();
+    });
+  } catch (e) {
+    showError('Failed to load Monaco: ' + (e && e.message ? e.message : e));
+  }
+})();
+</script>
+</body>
+</html>

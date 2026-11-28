@@ -1,15 +1,19 @@
 /// Monaco editor hosted in a WKWebView (S5 seam).
 ///
-/// Monaco is loaded from a CDN for the spike; production must bundle it (the
-/// editor should work offline). The Flutter side keeps the text and only asks
-/// the editor for it on demand, so a 2 MB body is not shipped over the bridge
-/// on every keystroke.
+/// Monaco is bundled with the app (see `assets/monaco/`) and loaded from the
+/// Flutter asset bundle, so the editor works with no network access. The
+/// Flutter side keeps the text and only asks the editor for it on demand, so a
+/// 2 MB body is not shipped over the bridge on every keystroke.
 library;
 
 import 'dart:convert';
 
 import 'package:flutter/widgets.dart';
 import 'package:webview_flutter/webview_flutter.dart';
+
+/// Page wrapper for the bundled Monaco distribution. Declared as a directory
+/// asset in pubspec.yaml; `vs/` is resolved relative to it.
+const _monacoAsset = 'assets/monaco/index.html';
 
 class MonacoController {
   _MonacoPaneState? _state;
@@ -70,7 +74,30 @@ class _MonacoPaneState extends State<MonacoPane> {
           }
         },
       )
-      ..loadHtmlString(_html(language: widget.language, readOnly: widget.readOnly));
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          // The page defines `window.startEditor`, which creates the editor
+          // once both Monaco and the language/read-only config are available.
+          onPageFinished: (_) => _startEditor(),
+          onWebResourceError: (error) {
+            debugPrint(
+              'Monaco failed to load (${error.errorType}): '
+              '${error.description}',
+            );
+          },
+        ),
+      )
+      ..loadFlutterAsset(_monacoAsset);
+  }
+
+  Future<void> _startEditor() async {
+    final config = jsonEncode({
+      'language': widget.language,
+      'readOnly': widget.readOnly,
+    });
+    await _web.runJavaScript(
+      'window.startEditor && window.startEditor($config);',
+    );
   }
 
   @override
@@ -110,64 +137,4 @@ class _MonacoPaneState extends State<MonacoPane> {
   Widget build(BuildContext context) {
     return WebViewWidget(controller: _web);
   }
-}
-
-String _html({required String language, required bool readOnly}) {
-  final readOnlyJs = readOnly ? 'true' : 'false';
-  return '''
-<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<style>
-  html, body, #editor { margin: 0; height: 100%; width: 100%; background: #0A0B0D; }
-  .monaco-editor, .monaco-editor-background { background-color: #0A0B0D !important; }
-</style>
-</head>
-<body>
-<div id="editor"></div>
-<script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js"></script>
-<script>
-  require.config({ paths: { vs: 'https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs' } });
-  require(['vs/editor/editor.main'], function () {
-    monaco.editor.defineTheme('htk', {
-      base: 'vs-dark',
-      inherit: true,
-      rules: [
-        { token: 'string.key.json', foreground: '6EA8FE' },
-        { token: 'string.value.json', foreground: 'C8F751' },
-        { token: 'number', foreground: 'F5B65C' }
-      ],
-      colors: { 'editor.background': '#0A0B0D', 'editorLineNumber.foreground': '#3A3F47' }
-    });
-    const editor = monaco.editor.create(document.getElementById('editor'), {
-      value: '',
-      language: ${jsonEncode(language)},
-      theme: 'htk',
-      readOnly: $readOnlyJs,
-      automaticLayout: true,
-      minimap: { enabled: false },
-      fontSize: 12.5,
-      fontFamily: 'JetBrainsMono, Menlo, monospace',
-      lineNumbers: 'on',
-      scrollBeyondLastLine: false,
-      wordWrap: 'off'
-    });
-    let timer = null;
-    editor.onDidChangeModelContent(function () {
-      clearTimeout(timer);
-      timer = setTimeout(function () { HtkMonaco.postMessage('change'); }, 350);
-    });
-    window.setValue = function (text) {
-      const position = editor.getPosition();
-      editor.setValue(text);
-      if (position) editor.setPosition(position);
-    };
-    window.getValue = function () { return editor.getValue(); };
-    HtkMonaco.postMessage('ready');
-  });
-</script>
-</body>
-</html>
-''';
 }

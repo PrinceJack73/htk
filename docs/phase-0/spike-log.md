@@ -106,8 +106,10 @@ Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are
   `getValue()` round-trip in **12 ms** over the JS bridge.
 - The live inspector's Body tab uses Monaco with language detection (json/html/xml/js/css/plaintext); binary
   bodies fall back to a plain read-only view.
-- Caveats: Monaco is loaded from a CDN for the spike (production must bundle it for offline use); edits are not
-  yet wired to replay; WebView panes cannot be exercised in `flutter test` (verified by the probe app).
+- Monaco 0.52.2 is now **vendored** in `assets/monaco/` (no CDN, no network at runtime): probe loads 2 MB in
+  **449 ms** (release 382 ms) with a 12 ms round-trip. Adds ~13 MB of assets; workers fall back to the main
+  thread because `file://` pages have a null origin.
+- Edits are wired to replay (S1r); WebView panes cannot be exercised in `flutter test` (verified by the probe).
 
 ## S1q — Keep-alive + upstream pool: **PASS**
 
