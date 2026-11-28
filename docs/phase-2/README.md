@@ -41,6 +41,17 @@ transport; tracked below, not done.
 That path is: Dart `HttpClient` → proxy → core → SQLite/blob → gRPC stream → model → `GetBlobRange`.
 Unit + widget coverage lives in `test/live_capture_test.dart`.
 
+## macOS sandbox
+
+The generated Flutter runner is sandboxed with only `network.server`; that blocked both
+`network.client` and reads of `~/.htk/daemon-token`, so the app silently showed OFFLINE while the daemon
+was healthy. Both entitlements files now set `com.apple.security.app-sandbox` to `false` and keep
+`network.client`/`network.server`. A local proxy necessarily needs outbound networking and access to
+`~/.htk`; revisit before distribution.
+
+Note: `tool/live_smoke.sh` runs as an unsandboxed Dart process, so it cannot catch sandbox regressions —
+always re-check inside the built `.app`.
+
 ## Gaps
 
 - Only two screens: live list and inspector. Onboarding, cert wizard, rules, replay/export UI are not wired.

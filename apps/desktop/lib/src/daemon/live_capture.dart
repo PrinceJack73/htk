@@ -68,30 +68,45 @@ class LiveCaptureSource extends ChangeNotifier {
     return source;
   }
 
+  /// Attach to the daemon, retrying briefly so starting the app before the
+  /// daemon is ready does not leave a dead view.
   Future<void> start() async {
-    try {
-      final session = await client.startSession(name: 'desktop');
-      sessionId = session.id;
-      connected = true;
-      _subscription = client.events(sessionId: session.id).listen(
-            _onEvent,
-            onError: (Object exception) {
-              error = '$exception';
-              connected = false;
-              notifyListeners();
-            },
-            onDone: () {
-              connected = false;
-              notifyListeners();
-            },
-          );
-      notifyListeners();
-    } catch (exception) {
-      error = '$exception';
-      connected = false;
-      notifyListeners();
+    await _subscription?.cancel();
+    _subscription = null;
+    error = null;
+
+    for (var attempt = 0; attempt < 5; attempt++) {
+      try {
+        final session = await client.startSession(name: 'desktop');
+        sessionId = session.id;
+        connected = true;
+        _subscription = client.events(sessionId: session.id).listen(
+              _onEvent,
+              onError: (Object exception) {
+                error = '$exception';
+                connected = false;
+                notifyListeners();
+              },
+              onDone: () {
+                connected = false;
+                notifyListeners();
+              },
+            );
+        notifyListeners();
+        return;
+      } catch (exception) {
+        error = '$exception';
+        connected = false;
+        notifyListeners();
+        if (attempt < 4) {
+          await Future<void>.delayed(const Duration(milliseconds: 800));
+        }
+      }
     }
   }
+
+  /// User-initiated retry from the error panel.
+  Future<void> reconnect() => start();
 
   List<CapturedExchange> get rows => List.unmodifiable(_rows);
 

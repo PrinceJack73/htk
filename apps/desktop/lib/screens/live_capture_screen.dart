@@ -63,6 +63,14 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     if (mounted) setState(() {});
   }
 
+  Future<void> _retry() async {
+    setState(() {
+      _connecting = true;
+      _error = null;
+    });
+    await _connect();
+  }
+
   @override
   void dispose() {
     _source?.removeListener(_onSourceChanged);
@@ -109,7 +117,26 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     if (source == null) {
       return _EmptyState(
         title: 'No daemon connection',
-        detail: _error ?? 'Start the daemon, then reopen this view.',
+        detail: _error ?? 'Start the daemon, then retry.',
+        action: HtkButton(
+          label: 'Retry',
+          icon: HtkIcon.replay,
+          kind: HtkButtonKind.outline,
+          onPressed: _retry,
+        ),
+      );
+    }
+
+    if (!source.connected) {
+      return _EmptyState(
+        title: 'Daemon unreachable',
+        detail: source.error ?? 'Start the daemon, then retry.',
+        action: HtkButton(
+          label: 'Retry',
+          icon: HtkIcon.replay,
+          kind: HtkButtonKind.outline,
+          onPressed: () => source.reconnect(),
+        ),
       );
     }
 
@@ -494,10 +521,11 @@ class _KeyValueList extends StatelessWidget {
 }
 
 class _EmptyState extends StatelessWidget {
-  const _EmptyState({required this.title, required this.detail});
+  const _EmptyState({required this.title, required this.detail, this.action});
 
   final String title;
   final String detail;
+  final Widget? action;
 
   @override
   Widget build(BuildContext context) {
@@ -520,6 +548,10 @@ class _EmptyState extends StatelessWidget {
                 style: HtkType.dataStyle.copyWith(color: c.textTertiary),
                 textAlign: TextAlign.center,
               ),
+            ],
+            if (action != null) ...[
+              const SizedBox(height: HtkSpace.x3),
+              action!,
             ],
           ],
         ),
