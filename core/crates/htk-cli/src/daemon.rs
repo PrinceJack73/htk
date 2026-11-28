@@ -14,15 +14,16 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use htk_core::{CaptureBus, Exchange, ProxyConfig};
+use htk_core::{CaptureBus, Exchange, ProxyConfig, SessionRow};
 use htk_proto::v1::{
     capture_event,
     capture_service_client::CaptureServiceClient,
     capture_service_server::{CaptureService, CaptureServiceServer},
     BlobChunk, CaptureEvent, CaptureStats, ExchangeCompleted, ExchangeHeaders, ExchangeStarted,
     ExportSessionRequest, ExportSessionResponse, Filter, GetBlobRangeRequest,
-    Header as ProtoHeader, ReplayExchangeRequest, Session, SessionState, StartSessionRequest,
-    StopSessionRequest, StreamEventsRequest, Timing, UpdateFilterRequest,
+    Header as ProtoHeader, ListSessionsRequest, ListSessionsResponse, ReplayExchangeRequest,
+    Session, SessionState, StartSessionRequest, StopSessionRequest, StreamEventsRequest, Timing,
+    UpdateFilterRequest,
 };
 use tokio::net::TcpStream;
 use tokio_stream::{Stream, StreamExt};
@@ -30,8 +31,6 @@ use tonic::{
     transport::{server::Router, Server},
     Request, Response, Status,
 };
-
-const SESSION_ID: &str = "sess_local";
 
 /// Where the control plane listens. UDS on Unix; TCP exists for Windows and
 /// for debugging with standard gRPC tools.
@@ -91,7 +90,6 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
     let daemon = Daemon {
         capture,
         token: Arc::new(token),
-        session_id: SESSION_ID.to_string(),
         sequence: Arc::new(AtomicU64::new(0)),
     };
 
@@ -146,7 +144,6 @@ async fn wait_for_listener(addr: SocketAddr) -> Result<()> {
 struct Daemon {
     capture: CaptureBus,
     token: Arc<String>,
-    session_id: String,
     sequence: Arc<AtomicU64>,
 }
 
@@ -163,8 +160,28 @@ fn authorize<T>(request: &Request<T>, token: &str) -> Result<(), Status> {
     Ok(())
 }
 
-fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+fn to_proto_session(session: &SessionRow) -> Session {
+    Session {
+        id: session.id.clone(),
+        name: session.name.clone(),
+        started_at_unix_ms: chrono::DateTime::parse_from_rfc3339(&session.started_at)
+            .map(|value| value.timestamp_millis())
+            .unwrap_or(0),
+        ended_at_unix_ms: session
+            .ended_at
+            .as_ref()
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .map(|value| value.timestamp_millis())
+            .unwrap_or(0),
+        state: if session.ended_at.is_some() {
+            SessionState::Closed as i32
+        } else {
+            SessionState::Recording as i32
+        },
+        request_count: session.request_count,
+        bytes_captured: session.bytes_captured,
+        capture_file: String::new(),
+    }
 }
 
 fn started_at_ms(exchange: &Exchange) -> i64 {
@@ -263,16 +280,16 @@ impl CaptureService for Daemon {
     ) -> Result<Response<Session>, Status> {
         authorize(&request, &self.token)?;
         let name = request.into_inner().name;
-        Ok(Response::new(Session {
-            id: self.session_id.clone(),
-            name,
-            started_at_unix_ms: now_ms(),
-            ended_at_unix_ms: 0,
-            state: SessionState::Recording as i32,
-            request_count: 0,
-            bytes_captured: 0,
-            capture_file: String::new(),
-        }))
+        let name = if name.is_empty() {
+            "session".to_string()
+        } else {
+            name
+        };
+        let session = self
+            .capture
+            .start_session(&name)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(to_proto_session(&session)))
     }
 
     async fn stop_session(
@@ -280,17 +297,23 @@ impl CaptureService for Daemon {
         request: Request<StopSessionRequest>,
     ) -> Result<Response<Session>, Status> {
         authorize(&request, &self.token)?;
-        let id = request.into_inner().session_id;
-        Ok(Response::new(Session {
-            id,
-            name: String::new(),
-            started_at_unix_ms: 0,
-            ended_at_unix_ms: now_ms(),
-            state: SessionState::Closed as i32,
-            request_count: 0,
-            bytes_captured: 0,
-            capture_file: String::new(),
-        }))
+        let requested = request.into_inner().session_id;
+        let active = self.capture.active_session();
+        if !requested.is_empty()
+            && active
+                .as_ref()
+                .is_some_and(|session| session.id != requested)
+        {
+            return Err(Status::not_found("that session is not the active one"));
+        }
+        match self
+            .capture
+            .stop_session()
+            .map_err(|error| Status::internal(error.to_string()))?
+        {
+            Some(session) => Ok(Response::new(to_proto_session(&session))),
+            None => Err(Status::not_found("no session is recording")),
+        }
     }
 
     async fn stream_events(
@@ -299,27 +322,38 @@ impl CaptureService for Daemon {
     ) -> Result<Response<Self::StreamEventsStream>, Status> {
         authorize(&request, &self.token)?;
         let request = request.into_inner();
-        if !request.session_id.is_empty() && request.session_id != self.session_id {
-            return Err(Status::not_found("unknown session"));
-        }
+
+        let session = if request.session_id.is_empty() {
+            self.capture.active_session().ok_or_else(|| {
+                Status::failed_precondition("no session is recording; start one first")
+            })?
+        } else {
+            self.capture
+                .session(&request.session_id)
+                .map_err(|error| Status::internal(error.to_string()))?
+                .ok_or_else(|| Status::not_found("unknown session"))?
+        };
+        let session_id = session.id;
         let filter = request.filter.unwrap_or_default();
         let mut receiver = self.capture.subscribe();
-        let session = self.session_id.clone();
         let sequence = Arc::clone(&self.sequence);
 
         let stream = async_stream::stream! {
             loop {
                 match receiver.recv().await {
                     Ok(exchange) => {
+                        if exchange.session_id.as_deref() != Some(session_id.as_str()) {
+                            continue;
+                        }
                         if !matches_filter(&filter, &exchange) {
                             continue;
                         }
-                        yield Ok(started_event(&exchange, &session, &sequence));
-                        yield Ok(headers_event(&exchange, &session, &sequence));
-                        yield Ok(completed_event(&exchange, &session, &sequence));
+                        yield Ok(started_event(&exchange, &session_id, &sequence));
+                        yield Ok(headers_event(&exchange, &session_id, &sequence));
+                        yield Ok(completed_event(&exchange, &session_id, &sequence));
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        yield Ok(stats_event(skipped, &session, &sequence));
+                        yield Ok(stats_event(skipped, &session_id, &sequence));
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -374,6 +408,22 @@ impl CaptureService for Daemon {
             data: bytes,
             last,
         }))
+    }
+
+    async fn list_sessions(
+        &self,
+        request: Request<ListSessionsRequest>,
+    ) -> Result<Response<ListSessionsResponse>, Status> {
+        authorize(&request, &self.token)?;
+        let limit = request.into_inner().limit.clamp(1, 500) as usize;
+        let sessions = self
+            .capture
+            .list_sessions(limit)
+            .map_err(|error| Status::internal(error.to_string()))?
+            .iter()
+            .map(to_proto_session)
+            .collect();
+        Ok(Response::new(ListSessionsResponse { sessions }))
     }
 
     async fn update_filter(
@@ -491,6 +541,62 @@ async fn connect(transport: &Transport) -> Result<CaptureServiceClient<tonic::tr
             }
         }
     }
+}
+
+#[allow(clippy::result_large_err)]
+fn authorized<T>(message: T, token: &str) -> Result<Request<T>> {
+    let mut request = Request::new(message);
+    request.metadata_mut().insert(
+        "authorization",
+        tonic::metadata::MetadataValue::try_from(format!("Bearer {token}"))
+            .context("token metadata")?,
+    );
+    Ok(request)
+}
+
+/// `htk start` — begin a session (idempotent while one is recording).
+pub async fn start_capture(transport: Transport, token_file: &Path, name: &str) -> Result<Session> {
+    let token = load_or_create_token(token_file)?;
+    let mut client = connect(&transport).await?;
+    let response = client
+        .start_session(authorized(
+            StartSessionRequest {
+                name: name.to_string(),
+                retention: None,
+            },
+            &token,
+        )?)
+        .await?;
+    Ok(response.into_inner())
+}
+
+/// `htk stop` — end the recording session.
+pub async fn stop_capture(transport: Transport, token_file: &Path) -> Result<Session> {
+    let token = load_or_create_token(token_file)?;
+    let mut client = connect(&transport).await?;
+    let response = client
+        .stop_session(authorized(
+            StopSessionRequest {
+                session_id: String::new(),
+            },
+            &token,
+        )?)
+        .await?;
+    Ok(response.into_inner())
+}
+
+/// `htk sessions` — list recorded sessions.
+pub async fn list_sessions(
+    transport: Transport,
+    token_file: &Path,
+    limit: u32,
+) -> Result<Vec<Session>> {
+    let token = load_or_create_token(token_file)?;
+    let mut client = connect(&transport).await?;
+    let response = client
+        .list_sessions(authorized(ListSessionsRequest { limit }, &token)?)
+        .await?;
+    Ok(response.into_inner().sessions)
 }
 
 /// `htk get-blob` — fetch a stored body by id.
@@ -641,6 +747,7 @@ mod tests {
             request_body_bytes: 0,
             response_body_bytes: 0,
             client: "127.0.0.1:5000".to_string(),
+            session_id: None,
             request_body: None,
             response_body: None,
         }

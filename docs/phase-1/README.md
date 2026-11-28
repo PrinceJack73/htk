@@ -14,12 +14,13 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | SQLite metadata store (WAL) + content-addressed zstd blob store | `Store` unit tests; `~/.htk/store/{htk.db,blobs}` |
 | Bounded body capture (≤ 1 MiB), de-chunked before storage | 589 B chunked response stored as a 577 B blob, starting `<!doctype` |
 | `GetBlobRange` + `htk get-blob` | full body and byte ranges fetched over UDS |
+| Session control: start/stop, capture pause, per-session counts | `htk start/stop/sessions`; requests while stopped are relayed but not recorded |
+| Session-scoped event streaming | `StreamEvents` rejects unknown sessions and filters by `exchange.session_id` |
 
 ## Next
 
 | Slice | Notes |
 |---|---|
-| Session control | start/stop actually toggles capture; sessions become real rows |
 | Replay | `ReplayExchange` with header/body overrides |
 | HAR export | `ExportSession` + round-trip fixtures |
 | Peer-credential auth on UDS | replaces the bearer token on Unix; token stays for TCP |

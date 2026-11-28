@@ -141,6 +141,7 @@ message BlobChunk {
 service CaptureService {
   rpc StartSession(StartSessionRequest) returns (Session);
   rpc StopSession(StopSessionRequest) returns (Session);
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
   rpc StreamEvents(StreamEventsRequest) returns (stream CaptureEvent);
   rpc GetBlobRange(GetBlobRangeRequest) returns (BlobChunk);
   rpc UpdateFilter(UpdateFilterRequest) returns (Filter);
@@ -155,6 +156,14 @@ message StartSessionRequest {
 
 message StopSessionRequest {
   string session_id = 1;
+}
+
+message ListSessionsRequest {
+  uint32 limit = 1;
+}
+
+message ListSessionsResponse {
+  repeated Session sessions = 1;
 }
 
 message StreamEventsRequest {

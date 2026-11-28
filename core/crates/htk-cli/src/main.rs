@@ -111,6 +111,41 @@ enum Command {
         text: String,
     },
 
+    /// Start a recording session.
+    Start {
+        #[arg(long, default_value = "~/.htk/htk.sock")]
+        socket: String,
+        #[arg(long)]
+        grpc: Option<SocketAddr>,
+        #[arg(long, default_value = "~/.htk/daemon-token")]
+        token_file: String,
+        /// Session name.
+        #[arg(long, default_value = "")]
+        name: String,
+    },
+
+    /// Stop the active recording session.
+    Stop {
+        #[arg(long, default_value = "~/.htk/htk.sock")]
+        socket: String,
+        #[arg(long)]
+        grpc: Option<SocketAddr>,
+        #[arg(long, default_value = "~/.htk/daemon-token")]
+        token_file: String,
+    },
+
+    /// List recording sessions.
+    Sessions {
+        #[arg(long, default_value = "~/.htk/htk.sock")]
+        socket: String,
+        #[arg(long)]
+        grpc: Option<SocketAddr>,
+        #[arg(long, default_value = "~/.htk/daemon-token")]
+        token_file: String,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+
     /// Fetch a stored body by blob id.
     GetBlob {
         /// Unix domain socket of the daemon.
@@ -187,10 +222,7 @@ async fn main() -> Result<()> {
             store_dir,
             token_file,
         } => {
-            let transport = match grpc {
-                Some(addr) => daemon::Transport::Tcp(addr),
-                None => daemon::Transport::Uds(expand(socket)),
-            };
+            let transport = transport(grpc, socket.clone());
             daemon::run(daemon::DaemonConfig {
                 transport,
                 proxy,
@@ -211,10 +243,7 @@ async fn main() -> Result<()> {
             status_classes,
             text,
         } => {
-            let transport = match grpc {
-                Some(addr) => daemon::Transport::Tcp(addr),
-                None => daemon::Transport::Uds(expand(socket)),
-            };
+            let transport = transport(grpc, socket.clone());
             let filter = htk_proto::v1::Filter {
                 include_hosts: hosts,
                 exclude_hosts,
@@ -223,6 +252,73 @@ async fn main() -> Result<()> {
                 text,
             };
             daemon::tail(transport, &expand(token_file), filter).await
+        }
+        Command::Start {
+            socket,
+            grpc,
+            token_file,
+            name,
+        } => {
+            let transport = transport(grpc, socket);
+            let session = daemon::start_capture(transport, &expand(token_file), &name).await?;
+            println!(
+                "started {} ({}) — {} requests, {} bytes",
+                session.id,
+                if session.name.is_empty() {
+                    "session"
+                } else {
+                    &session.name
+                },
+                session.request_count,
+                session.bytes_captured
+            );
+            Ok(())
+        }
+        Command::Stop {
+            socket,
+            grpc,
+            token_file,
+        } => {
+            let transport = transport(grpc, socket);
+            let session = daemon::stop_capture(transport, &expand(token_file)).await?;
+            println!(
+                "stopped {} — {} requests, {} bytes",
+                session.id, session.request_count, session.bytes_captured
+            );
+            Ok(())
+        }
+        Command::Sessions {
+            socket,
+            grpc,
+            token_file,
+            limit,
+        } => {
+            let transport = transport(grpc, socket);
+            let sessions = daemon::list_sessions(transport, &expand(token_file), limit).await?;
+            if sessions.is_empty() {
+                println!("no sessions");
+            } else {
+                println!(
+                    "{:<22}{:<12}{:>10}{:>14}  name",
+                    "id", "state", "requests", "bytes"
+                );
+                for session in sessions {
+                    let state = if session.ended_at_unix_ms == 0 {
+                        "recording"
+                    } else {
+                        "closed"
+                    };
+                    println!(
+                        "{:<22}{:<12}{:>10}{:>14}  {}",
+                        session.id,
+                        state,
+                        session.request_count,
+                        session.bytes_captured,
+                        session.name
+                    );
+                }
+            }
+            Ok(())
         }
         Command::GetBlob {
             socket,
@@ -233,10 +329,7 @@ async fn main() -> Result<()> {
             length,
             out,
         } => {
-            let transport = match grpc {
-                Some(addr) => daemon::Transport::Tcp(addr),
-                None => daemon::Transport::Uds(expand(socket)),
-            };
+            let transport = transport(grpc, socket.clone());
             let bytes =
                 daemon::get_blob(transport, &expand(token_file), &id, offset, length).await?;
             match out {
@@ -331,6 +424,13 @@ async fn main() -> Result<()> {
 fn init_tracing() {
     let filter = EnvFilter::try_from_env("HTK_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = fmt().with_env_filter(filter).with_target(false).try_init();
+}
+
+fn transport(grpc: Option<SocketAddr>, socket: String) -> daemon::Transport {
+    match grpc {
+        Some(addr) => daemon::Transport::Tcp(addr),
+        None => daemon::Transport::Uds(expand(socket)),
+    }
 }
 
 fn expand(path: String) -> PathBuf {

@@ -68,7 +68,15 @@ cargo run -p htk-cli -- tail --host example.com --method GET --status 2
 
 Use `--grpc 127.0.0.1:8090` on the daemon (and `--grpc` on `tail`) for TCP, which is required on Windows.
 
-Captured bodies are stored in `~/.htk/store` (SQLite + content-addressed blobs, ≤ 1 MiB each) and can be
+Recording is explicit:
+
+```sh
+cargo run -p htk-cli -- start --name demo    # begin a session
+cargo run -p htk-cli -- stop                 # pause capture
+cargo run -p htk-cli -- sessions             # per-session request/byte counts
+```
+
+Traffic is still proxied while stopped; it is simply not recorded. Captured bodies are stored in `~/.htk/store` (SQLite + content-addressed blobs, ≤ 1 MiB each) and can be
 fetched by the id printed by `tail`:
 
 ```sh

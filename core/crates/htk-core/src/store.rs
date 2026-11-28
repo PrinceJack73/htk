@@ -28,6 +28,16 @@ pub struct BlobRef {
     pub compression: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRow {
+    pub id: String,
+    pub name: String,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub request_count: u64,
+    pub bytes_captured: u64,
+}
+
 pub struct Store {
     db: Mutex<Connection>,
     blobs: PathBuf,
@@ -75,13 +85,96 @@ impl Store {
                 compression TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                request_count INTEGER NOT NULL DEFAULT 0,
+                bytes_captured INTEGER NOT NULL DEFAULT 0
+            );
             "#,
         )?;
+
+        // Phase 1 migration: exchanges gained a session reference.
+        let has_session = {
+            let mut statement = db.prepare("PRAGMA table_info(exchanges)")?;
+            let names: Vec<String> = statement
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            names.iter().any(|name| name == "session_id")
+        };
+        if !has_session {
+            db.execute_batch("ALTER TABLE exchanges ADD COLUMN session_id TEXT")?;
+        }
 
         Ok(Self {
             db: Mutex::new(db),
             blobs,
         })
+    }
+
+    pub fn create_session(&self, name: &str) -> Result<SessionRow> {
+        let id = format!(
+            "sess_{}",
+            &hex::encode(Sha256::digest(
+                format!(
+                    "{}-{}",
+                    chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+                    name
+                )
+                .as_bytes()
+            ))[..16]
+        );
+        let started_at = chrono::Utc::now().to_rfc3339();
+        let connection = self.db.lock().expect("store mutex");
+        connection.execute(
+            "INSERT INTO sessions (id, name, started_at, ended_at, request_count, bytes_captured)
+             VALUES (?1, ?2, ?3, NULL, 0, 0)",
+            params![id, name, started_at],
+        )?;
+
+        Ok(SessionRow {
+            id,
+            name: name.to_string(),
+            started_at,
+            ended_at: None,
+            request_count: 0,
+            bytes_captured: 0,
+        })
+    }
+
+    pub fn end_session(&self, id: &str) -> Result<()> {
+        let connection = self.db.lock().expect("store mutex");
+        connection.execute(
+            "UPDATE sessions SET ended_at = ?2 WHERE id = ?1 AND ended_at IS NULL",
+            params![id, chrono::Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn session(&self, id: &str) -> Result<Option<SessionRow>> {
+        let connection = self.db.lock().expect("store mutex");
+        Ok(connection
+            .query_row(
+                "SELECT id, name, started_at, ended_at, request_count, bytes_captured
+                 FROM sessions WHERE id = ?1",
+                params![id],
+                row_to_session,
+            )
+            .optional()?)
+    }
+
+    pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionRow>> {
+        let connection = self.db.lock().expect("store mutex");
+        let mut statement = connection.prepare(
+            "SELECT id, name, started_at, ended_at, request_count, bytes_captured
+             FROM sessions ORDER BY started_at DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit as i64], row_to_session)?;
+        Ok(rows.filter_map(Result::ok).collect())
     }
 
     pub fn insert(&self, exchange: &Exchange) -> Result<()> {
@@ -93,8 +186,8 @@ impl Store {
             "INSERT OR REPLACE INTO exchanges (
                 id, started_at, duration_ms, tls, method, url, host, status,
                 request_body_bytes, response_body_bytes, client,
-                request_headers, response_headers, request_blob, response_blob
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                request_headers, response_headers, request_blob, response_blob, session_id
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
             params![
                 exchange.id,
                 exchange.started_at,
@@ -111,8 +204,22 @@ impl Store {
                 response_headers,
                 exchange.request_body.as_ref().map(|blob| blob.id.clone()),
                 exchange.response_body.as_ref().map(|blob| blob.id.clone()),
+                exchange.session_id,
             ],
         )?;
+
+        if let Some(session_id) = &exchange.session_id {
+            connection.execute(
+                "UPDATE sessions
+                 SET request_count = request_count + 1,
+                     bytes_captured = bytes_captured + ?2
+                 WHERE id = ?1",
+                params![
+                    session_id,
+                    (exchange.request_body_bytes + exchange.response_body_bytes) as i64
+                ],
+            )?;
+        }
         Ok(())
     }
 
@@ -210,7 +317,7 @@ impl Store {
         let mut statement = connection.prepare(
             "SELECT id, started_at, duration_ms, tls, method, url, status,
                     request_body_bytes, response_body_bytes, client,
-                    request_headers, response_headers, request_blob, response_blob
+                    request_headers, response_headers, request_blob, response_blob, session_id
              FROM exchanges ORDER BY started_at DESC LIMIT ?1",
         )?;
         let rows = statement.query_map(params![limit as i64], |row| {
@@ -239,10 +346,22 @@ impl Store {
                     size: 0,
                     compression: String::new(),
                 }),
+                session_id: row.get(14)?,
             })
         })?;
         Ok(rows.filter_map(Result::ok).collect())
     }
+}
+
+fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
+    Ok(SessionRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        started_at: row.get(2)?,
+        ended_at: row.get(3)?,
+        request_count: row.get::<_, i64>(4)? as u64,
+        bytes_captured: row.get::<_, i64>(5)? as u64,
+    })
 }
 
 fn host_of(url: &str) -> String {
@@ -283,6 +402,7 @@ mod tests {
             request_body_bytes: 0,
             response_body_bytes: 11,
             client: "127.0.0.1:1".to_string(),
+            session_id: None,
             request_body: None,
             response_body: None,
         }
@@ -334,6 +454,42 @@ mod tests {
     fn missing_blob_is_none() {
         let store = temp_store("missing");
         assert_eq!(store.get_blob("does-not-exist").expect("get"), None);
+    }
+
+    #[test]
+    fn sessions_track_exchange_counts() {
+        let store = temp_store("sessions");
+        let session = store.create_session("demo").expect("session");
+        assert_eq!(session.request_count, 0);
+
+        let mut ex = exchange("ex_session");
+        ex.session_id = Some(session.id.clone());
+        store.insert(&ex).expect("insert");
+
+        let loaded = store.session(&session.id).expect("get").expect("exists");
+        assert_eq!(loaded.request_count, 1);
+        assert!(loaded.bytes_captured > 0);
+        assert!(loaded.ended_at.is_none());
+
+        store.end_session(&session.id).expect("end");
+        let closed = store.session(&session.id).expect("get").expect("exists");
+        assert!(closed.ended_at.is_some());
+
+        let all = store.list_sessions(10).expect("list");
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].name, "demo");
+    }
+
+    #[test]
+    fn exchanges_keep_their_session_reference() {
+        let store = temp_store("session-ref");
+        let session = store.create_session("ref").expect("session");
+        let mut ex = exchange("ex_ref");
+        ex.session_id = Some(session.id.clone());
+        store.insert(&ex).expect("insert");
+
+        let rows = store.recent(1).expect("recent");
+        assert_eq!(rows[0].session_id.as_deref(), Some(session.id.as_str()));
     }
 
     #[test]

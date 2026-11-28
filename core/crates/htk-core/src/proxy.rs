@@ -264,6 +264,7 @@ where
         request_body_bytes: body.len(),
         response_body_bytes,
         client: peer.to_string(),
+        session_id: None,
         request_body,
         response_body: if captured_response.is_empty() {
             None

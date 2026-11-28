@@ -89,6 +89,17 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1i — Session control: **PASS**
+
+- `sessions` table + `exchanges.session_id` (migration); `Store` creates, ends and lists sessions and keeps
+  per-session request/byte counters.
+- `CaptureBus` gates recording: while stopped, exchanges are relayed but never written to JSONL, SQLite or
+  the event stream; bodies are not stored either.
+- `StartSession` is idempotent while recording; `StopSession` ends it; `ListSessions` + `htk sessions` list them.
+- `StreamEvents` resolves the active session (or a requested one) and filters events by `exchange.session_id`.
+- Verified: start `demo` → 1 request/589 B captured; `stop`; a request while stopped returned 200 but added
+  nothing; start `second` → its own request captured and counted; `sessions` shows one recording, one closed.
+
 ## S1h — Storage slice: **PASS**
 
 - `Store`: SQLite (WAL) for exchange metadata, content-addressed blobs (`sha256`, zstd when smaller),
