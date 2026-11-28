@@ -66,6 +66,9 @@ class LiveCaptureSource extends ChangeNotifier {
   String? searchError;
   bool _reloadingStored = false;
 
+  /// Guards against an older, slower search response replacing a newer one.
+  int _searchRequest = 0;
+
   bool get searching => searchQuery != null;
 
   Session? get currentSession {
@@ -115,6 +118,7 @@ class LiveCaptureSource extends ChangeNotifier {
 
     sessionId = id;
     selected = -1;
+    _searchRequest++;
     searchQuery = null;
     searchError = null;
     _order.clear();
@@ -219,13 +223,15 @@ class LiveCaptureSource extends ChangeNotifier {
     }
     if (id == null || !connected) return;
 
+    final request = ++_searchRequest;
     try {
       final results = await client.searchExchanges(
         query,
         sessionId: id,
         limit: 500,
       );
-      if (id != sessionId) return;
+      // A newer query (or session switch/clear) won the race.
+      if (request != _searchRequest || id != sessionId) return;
       _order.clear();
       _exchanges.clear();
       _index.clear();
@@ -239,6 +245,7 @@ class LiveCaptureSource extends ChangeNotifier {
       selected = -1;
       notifyListeners();
     } catch (exception) {
+      if (request != _searchRequest) return;
       searchError = '$exception';
       notifyListeners();
     }
@@ -249,6 +256,7 @@ class LiveCaptureSource extends ChangeNotifier {
   Future<void> clearSearch() async {
     if (searchQuery == null && searchError == null) return;
     final id = sessionId;
+    _searchRequest++;
     searchQuery = null;
     searchError = null;
     selected = -1;
