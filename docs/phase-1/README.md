@@ -34,7 +34,7 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | Slice | Notes |
 |---|---|
 | Peer-credential auth on UDS | replaces the bearer token on Unix; token stays for TCP |
-| Replay follow-ups | HTTPS path implemented but only HTTP covered by the local e2e (verify against public origins); redirect policy and HTTP/2 |
+| Replay follow-ups | HTTPS verified manually against a public origin (h2-capable, forced to HTTP/1.1); redirect policy still open |
 | HAR follow-ups | `Content-Encoding` (gzip/br) decoding; `serverIPAddress`/`connection` from connect events |
 | Blob writes | `put_body` is still synchronous on the request path |
 
