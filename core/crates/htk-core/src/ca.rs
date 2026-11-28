@@ -28,36 +28,39 @@ pub struct Ca {
 }
 
 impl Ca {
-    /// Create a new CA and write `ca.pem` into `dir` so clients can trust it.
-    pub fn create(dir: &Path) -> Result<Self> {
+    /// Load the CA from `dir`, creating it on first run.
+    ///
+    /// The private key is the stable identity: `ca.pem` is only written when
+    /// it does not exist, so a trust install survives daemon restarts even
+    /// though the signing certificate object is rebuilt from the same key.
+    pub fn load_or_create(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir).context("create CA directory")?;
 
-        let mut params = CertificateParams::new(Vec::<String>::new())?;
-        params
-            .distinguished_name
-            .push(DnType::OrganizationName, "HTK2");
-        params
-            .distinguished_name
-            .push(DnType::CommonName, "HTK2 Local Debug CA");
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        params.key_usages = vec![
-            KeyUsagePurpose::KeyCertSign,
-            KeyUsagePurpose::CrlSign,
-            KeyUsagePurpose::DigitalSignature,
-        ];
-        params.not_before = rcgen::date_time_ymd(2024, 1, 1);
-        params.not_after = rcgen::date_time_ymd(2034, 1, 1);
+        let key_path = dir.join("ca-key.pem");
+        let cert_path = dir.join("ca.pem");
 
-        let key = KeyPair::generate()?;
-        let cert = params.self_signed(&key)?;
-        let cert_pem = cert.pem();
+        let key = if key_path.exists() {
+            let pem = std::fs::read_to_string(&key_path).context("read ca-key.pem")?;
+            KeyPair::from_pem(&pem).context("parse ca-key.pem")?
+        } else {
+            let key = KeyPair::generate()?;
+            write_secret(&key_path, &key.serialize_pem())?;
+            key
+        };
 
-        std::fs::write(dir.join("ca.pem"), &cert_pem).context("write ca.pem")?;
-        std::fs::write(dir.join("ca-key.pem"), key.serialize_pem()).context("write ca-key.pem")?;
+        // Reused only to sign leaves; the on-disk PEM is the trust anchor.
+        let issuer = ca_params()?.self_signed(&key)?;
+        let cert_pem = if cert_path.exists() {
+            std::fs::read_to_string(&cert_path).context("read ca.pem")?
+        } else {
+            let pem = issuer.pem();
+            std::fs::write(&cert_path, &pem).context("write ca.pem")?;
+            pem
+        };
 
         Ok(Self {
             cert_pem,
-            issuer: cert,
+            issuer,
             issuer_key: key,
             leaves: Mutex::new(HashMap::new()),
         })
@@ -118,6 +121,40 @@ impl Ca {
     }
 }
 
+fn ca_params() -> Result<CertificateParams> {
+    let mut params = CertificateParams::new(Vec::<String>::new())?;
+    params
+        .distinguished_name
+        .push(DnType::OrganizationName, "HTK2");
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "HTK2 Local Debug CA");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    // Deterministic subject, serial and validity keep the anchor recognisable
+    // across restarts (ECDSA signatures themselves are randomised).
+    params.serial_number = Some(rcgen::SerialNumber::from_slice(&[
+        0x48, 0x54, 0x4b, 0x32, 0x43, 0x41,
+    ]));
+    params.not_before = rcgen::date_time_ymd(2024, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2034, 1, 1);
+    Ok(params)
+}
+
+fn write_secret(path: &Path, contents: &str) -> Result<()> {
+    std::fs::write(path, contents).with_context(|| format!("write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 struct CaResolver {
     ca: Arc<Ca>,
 }
@@ -144,4 +181,60 @@ pub fn client_config() -> Result<rustls::ClientConfig> {
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "htk-ca-{}-{}-{}",
+            std::process::id(),
+            name,
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn reuses_the_same_key_and_certificate_across_opens() {
+        let dir = temp_dir("stable");
+        let first = Ca::load_or_create(&dir).expect("first");
+        let cert = first.ca_pem().to_string();
+        let key = std::fs::read_to_string(dir.join("ca-key.pem")).expect("key");
+        drop(first);
+
+        let second = Ca::load_or_create(&dir).expect("second");
+        assert_eq!(cert, second.ca_pem());
+        assert_eq!(
+            key,
+            std::fs::read_to_string(dir.join("ca-key.pem")).expect("key")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_key_is_not_world_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("perms");
+        Ca::load_or_create(&dir).expect("ca");
+        let mode = std::fs::metadata(dir.join("ca-key.pem"))
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "key mode was {:o}", mode);
+    }
+
+    #[test]
+    fn accepts_a_pre_existing_ca_pem() {
+        let dir = temp_dir("existing");
+        Ca::load_or_create(&dir).expect("first");
+        let mut pem = std::fs::read_to_string(dir.join("ca.pem")).expect("pem");
+        pem.push('\n');
+        std::fs::write(dir.join("ca.pem"), &pem).expect("write");
+        let ca = Ca::load_or_create(&dir).expect("second");
+        assert!(ca.ca_pem().ends_with('\n'));
+    }
 }

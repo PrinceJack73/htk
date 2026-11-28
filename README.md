@@ -34,6 +34,9 @@ Captured exchanges are appended to `capture.jsonl` (one JSON object per request)
 Sensitive headers (`authorization`, `cookie`, `set-cookie`, API keys) are redacted by default;
 set `HTK_CAPTURE_SECRETS=1` to capture them verbatim for local debugging.
 
+The CA key and certificate persist in `~/.htk/ca`, so a trust install survives daemon restarts. Emit a fresh
+CA only by deleting that directory.
+
 Or run the whole check end to end (requires network):
 
 ```sh

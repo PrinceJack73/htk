@@ -224,7 +224,8 @@ async fn main() -> Result<()> {
             let capture = expand(capture);
 
             let ca = Arc::new(
-                Ca::create(&ca_dir).with_context(|| format!("CA init in {}", ca_dir.display()))?,
+                Ca::load_or_create(&ca_dir)
+                    .with_context(|| format!("CA init in {}", ca_dir.display()))?,
             );
             let sink = CaptureBus::open(&capture)?;
 

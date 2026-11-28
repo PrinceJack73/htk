@@ -16,6 +16,7 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | `GetBlobRange` + `htk get-blob` | full body and byte ranges fetched over UDS |
 | Session control: start/stop, capture pause, per-session counts | `htk start/stop/sessions`; requests while stopped are relayed but not recorded |
 | Session-scoped event streaming | `StreamEvents` rejects unknown sessions and filters by `exchange.session_id` |
+| Persistent CA (key + cert reused across restarts, key 0600) | identical `ca.pem` hash across two daemon runs; HTTPS still verifies after restart |
 | Bounded, batched capture writer; JSONL + SQLite off the request path | `capture.rs` / `store.rs` tests; `docs/phase-1/batching.md` |
 | Replay (`ReplayExchange` / `htk replay`) | direct-to-origin HTTP/1.1, header/body overrides; unit test + daemon e2e |
 | HAR 1.2 export (`ExportSession` / `htk export`) | text inlined, binary base64; 3 unit tests + daemon e2e |

@@ -58,7 +58,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
     let capture = CaptureBus::open_with_store(&config.capture, &config.store_dir)?;
     let store = Arc::new(Store::open(&config.store_dir)?);
 
-    let ca = Arc::new(htk_core::Ca::create(&config.ca_dir)?);
+    let ca = Arc::new(htk_core::Ca::load_or_create(&config.ca_dir)?);
     let proxy_config = ProxyConfig {
         listen: config.proxy,
         ca,

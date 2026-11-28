@@ -89,6 +89,13 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1l — Persistent CA: **PASS**
+
+- `Ca::load_or_create` reuses `<ca-dir>/ca-key.pem` (0600) and leaves `ca.pem` untouched when it exists.
+- Two consecutive daemon starts produced an identical `ca.pem` hash; HTTPS through the proxy still verified
+  with that file after the restart.
+- Unit tests cover key/cert stability, key permissions and a pre-existing `ca.pem`.
+
 ## S1j — Replay + HAR export: **PASS**
 
 - `ReplayExchange` now returns `ReplayResult { started, completed }`; replay rebuilds the stored request

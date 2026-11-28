@@ -12,6 +12,8 @@ Cross-compiling OpenSSL for six targets (plus NDK quirks and iOS bitcode rules) 
 
 - **`rustls`** for all TLS: MITM termination and origin connections. No OpenSSL, no `native-tls`, anywhere in the dependency tree (CI enforces via `cargo deny`).
 - **`rcgen`** for the CA and per-host leaf certificates; ECDSA P-256 keys, 397-day leaf validity, cached per-host and rotated on demand.
+- The CA **key is persisted** in `<ca-dir>/ca-key.pem` (0600) and `ca.pem` is only written on first run, so a
+  trust install survives restarts; deleting the directory is the explicit "new CA" action.
 - **`webpki-roots`** for origin trust by default, with an opt-in "use system trust store" mode on desktop.
 - **Fingerprint impersonation** (JA3/JA4) is a separate, feature-gated module using **`boring`**, desktop-only in v1, and never enabled on mobile by default.
 - **`quinn`** (rustls-based) for HTTP/3, deferred to v1.1.

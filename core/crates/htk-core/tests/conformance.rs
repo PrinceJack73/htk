@@ -194,7 +194,7 @@ async fn start_proxy() -> SocketAddr {
     drop(probe);
 
     let dir = std::env::temp_dir().join(format!("htk-conformance-{}-{addr}", std::process::id()));
-    let ca = Arc::new(Ca::create(&dir.join("ca")).expect("CA"));
+    let ca = Arc::new(Ca::load_or_create(&dir.join("ca")).expect("CA"));
     let capture = CaptureBus::open(&dir.join("capture.jsonl")).expect("capture sink");
 
     tokio::spawn(async move {
