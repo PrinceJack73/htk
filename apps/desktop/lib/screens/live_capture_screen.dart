@@ -25,6 +25,7 @@ import '../src/proto/htk.pb.dart';
 import '../src/ui/capture_actions.dart';
 import '../src/ui/capture_filter.dart';
 import '../src/ui/saved_views.dart';
+import 'body_inspector_view.dart';
 import 'capture_filter_bar.dart';
 import 'capture_row.dart';
 import 'daemon_connect_panel.dart';
@@ -34,6 +35,13 @@ import 'paused_overlay.dart';
 
 enum _InspectorTab { overview, headers, body, frames }
 
+/// Which captured body the Body tab shows.
+enum _BodySide { request, response }
+
+/// How a text response body is presented: the content-aware viewer or the
+/// editable Monaco/plain-text pane.
+enum _BodyMode { view, edit }
+
 class LiveCaptureScreen extends StatefulWidget {
   const LiveCaptureScreen({
     super.key,
@@ -41,6 +49,7 @@ class LiveCaptureScreen extends StatefulWidget {
     this.system,
     this.startDaemon,
     this.monacoEnabled = true,
+    this.bodyController,
     this.viewsPath,
   });
 
@@ -55,6 +64,9 @@ class LiveCaptureScreen extends StatefulWidget {
 
   /// Tests disable the WebView-hosted editor (no platform channel).
   final bool monacoEnabled;
+
+  /// Overridable for tests; the screen owns a controller otherwise.
+  final MonacoController? bodyController;
 
   /// Overrides `~/.htk/views.json`; tests point this at a temp directory.
   final String? viewsPath;
@@ -82,7 +94,16 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   List<WebSocketFrame> _frames = const [];
   bool _framesLoading = false;
   String? _framesError;
-  final MonacoController _bodyController = MonacoController();
+  late final MonacoController _bodyController =
+      widget.bodyController ?? MonacoController();
+
+  /// Body-tab state. Scoped to one selected exchange: side and mode return to
+  /// Response/View, and the request-body fetch marker and edit marker reset.
+  _BodySide _bodySide = _BodySide.response;
+  _BodyMode _bodyMode = _BodyMode.view;
+  String? _bodyExchangeId;
+  String? _bodyEditFor;
+  String? _requestBodyLoadFor;
 
   /// Request-header edits for the selected exchange only. Replaced (and
   /// discarded) when another row is selected or the session changes.
@@ -146,6 +167,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       setState(() {
         _source = source;
         _connecting = false;
+        _bodyExchangeId = source.selectedId;
       });
       _lastRowCount = source.rows.length;
       unawaited(_refreshSystem());
@@ -227,6 +249,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   }
 
   void _onSourceChanged() {
+    _syncBodyExchange();
     if (_source?.connected == false) {
       unawaited(_checkOrphanProxy());
     }
@@ -592,6 +615,43 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     }
   }
 
+  /// Keep the Body tab scoped to the selected exchange. The source notifies
+  /// before/while rows change, so comparing ids here catches taps, live
+  /// selection changes and session switches without rebuilding during build.
+  void _syncBodyExchange() {
+    final id = _source?.selectedId;
+    if (id == _bodyExchangeId) return;
+    _bodyExchangeId = id;
+    _bodySide = _BodySide.response;
+    _bodyMode = _BodyMode.view;
+    _bodyEditFor = null;
+    _requestBodyLoadFor = null;
+  }
+
+  void _selectBodySide(LiveCaptureSource source, _BodySide side) {
+    if (_bodySide == side) return;
+    setState(() => _bodySide = side);
+    if (side == _BodySide.request) _ensureRequestBody(source);
+  }
+
+  /// Fetch the request body once per selected exchange. Retry passes
+  /// [force] so an earlier failed fetch can run again.
+  void _ensureRequestBody(LiveCaptureSource source, {bool force = false}) {
+    final id = source.selectedId;
+    if (id == null) return;
+    if (!force && _requestBodyLoadFor == id) return;
+    _requestBodyLoadFor = id;
+    unawaited(source.loadRequestBody());
+  }
+
+  void _selectBodyMode(LiveCaptureSource source, _BodyMode mode) {
+    if (_bodyMode == mode) return;
+    setState(() {
+      _bodyMode = mode;
+      if (mode == _BodyMode.edit) _bodyEditFor = source.selectedId;
+    });
+  }
+
   Future<void> _loadFrames() async {
     final source = _source;
     final id = source?.selectedId;
@@ -679,7 +739,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           : _headerOverride(id, exchange);
 
       Uint8List? override;
-      if (widget.monacoEnabled) {
+      // The response editor is only consulted when the user actually opened
+      // Edit for this exchange. Merely viewing a body (the default) sends no
+      // override, so a stale or unloaded editor can never rewrite a replay.
+      if (_bodyEditFor == id) {
         final edited = await _bodyController.getValue();
         final original = source.selectedBody ?? '';
         // An editor that is still loading returns ''; never replay an empty
@@ -1373,48 +1436,169 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   }
 
   Widget _buildBody(LiveCaptureSource source, CapturedExchange exchange) {
-    final c = HtkTheme.of(context).c;
-    final body = source.selectedBody;
-
-    final Widget content;
-    if (source.selectedBodyLoading) {
-      content = const _EmptyState(title: 'Loading body', detail: '');
-    } else if (source.selectedBodyError != null) {
-      content = _EmptyState(
-        title: 'Could not load body',
-        detail: source.selectedBodyError!,
-      );
-    } else if (body == null) {
-      content = _EmptyState(
-        title: source.selectedHasBlob ? 'Body not loaded' : 'No body captured',
-        detail: source.selectedHasBlob
-            ? 'Select the row to fetch it.'
-            : 'Bodies over 1 MiB are not stored.',
-      );
-    } else if (body.startsWith('<binary') || !widget.monacoEnabled) {
-      content = SingleChildScrollView(
-        padding: const EdgeInsets.all(HtkSpace.x3),
-        child: Text(
-          body,
-          style: HtkType.dataStyle.copyWith(color: c.textPrimary, height: 1.45),
-        ),
-      );
-    } else {
-      content = MonacoPane(
-        key: ValueKey('monaco-${_languageFor(exchange, body)}'),
-        text: body,
-        language: _languageFor(exchange, body),
-        controller: _bodyController,
-      );
-    }
-
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _buildReplayBar(),
         const Hairline(),
-        Expanded(child: content),
+        _buildBodyControls(source),
+        const Hairline(),
+        Expanded(
+          child: _bodySide == _BodySide.request
+              ? _buildRequestBody(source, exchange)
+              : _buildResponseBody(source, exchange),
+        ),
       ],
+    );
+  }
+
+  Widget _buildBodyControls(LiveCaptureSource source) {
+    final c = HtkTheme.of(context).c;
+    return Container(
+      color: c.surface,
+      padding: const EdgeInsets.symmetric(
+        horizontal: HtkSpace.x3,
+        vertical: HtkSpace.x2,
+      ),
+      child: Row(
+        children: [
+          _BodySegmentTab(
+            key: const ValueKey('body-side-request'),
+            label: 'Request',
+            selected: _bodySide == _BodySide.request,
+            onTap: () => _selectBodySide(source, _BodySide.request),
+          ),
+          const SizedBox(width: HtkSpace.x1),
+          _BodySegmentTab(
+            key: const ValueKey('body-side-response'),
+            label: 'Response',
+            selected: _bodySide == _BodySide.response,
+            onTap: () => _selectBodySide(source, _BodySide.response),
+          ),
+          const Spacer(),
+          if (_bodySide == _BodySide.response) ...[
+            _BodySegmentTab(
+              key: const ValueKey('body-mode-view'),
+              label: 'View',
+              selected: _bodyMode == _BodyMode.view,
+              onTap: () => _selectBodyMode(source, _BodyMode.view),
+            ),
+            const SizedBox(width: HtkSpace.x1),
+            _BodySegmentTab(
+              key: const ValueKey('body-mode-edit'),
+              label: 'Edit',
+              selected: _bodyMode == _BodyMode.edit,
+              onTap: () => _selectBodyMode(source, _BodyMode.edit),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRequestBody(
+    LiveCaptureSource source,
+    CapturedExchange exchange,
+  ) {
+    if (source.selectedRequestBodyLoading) {
+      return const _EmptyState(
+        title: 'Loading request body',
+        detail: 'Fetching the captured bytes.',
+      );
+    }
+    if (source.selectedRequestBodyError != null) {
+      return _EmptyState(
+        title: 'Could not load request body',
+        detail: source.selectedRequestBodyError!,
+        action: HtkButton(
+          key: const ValueKey('request-body-retry'),
+          label: 'Retry',
+          kind: HtkButtonKind.outline,
+          onPressed: () => _ensureRequestBody(source, force: true),
+        ),
+      );
+    }
+    final bytes = source.selectedRequestBodyBytes;
+    if (bytes != null) {
+      // Read-only: the request body is captured, not editable.
+      return BodyInspectorView(
+        key: ValueKey('request-body-${source.selectedId}'),
+        bytes: bytes,
+        contentType: exchange.requestHeaders['content-type'],
+      );
+    }
+    if (!source.selectedHasRequestBody) {
+      return const _EmptyState(
+        title: 'No request body captured',
+        detail:
+            'Requests without a body, or bodies over 1 MiB, are not stored.',
+      );
+    }
+    return _EmptyState(
+      title: 'Request body not loaded',
+      detail: 'The captured bytes have not been fetched yet.',
+      action: HtkButton(
+        key: const ValueKey('request-body-load'),
+        label: 'Load body',
+        kind: HtkButtonKind.outline,
+        onPressed: () => _ensureRequestBody(source, force: true),
+      ),
+    );
+  }
+
+  Widget _buildResponseBody(
+    LiveCaptureSource source,
+    CapturedExchange exchange,
+  ) {
+    final c = HtkTheme.of(context).c;
+    if (source.selectedBodyLoading) {
+      return const _EmptyState(title: 'Loading body', detail: '');
+    }
+    if (source.selectedBodyError != null) {
+      return _EmptyState(
+        title: 'Could not load body',
+        detail: source.selectedBodyError!,
+      );
+    }
+
+    final bytes = source.selectedBodyBytes;
+    final body =
+        source.selectedBody ??
+        (bytes == null ? null : utf8.decode(bytes, allowMalformed: true));
+    if (body == null) {
+      return _EmptyState(
+        title: source.selectedHasBlob ? 'Body not loaded' : 'No body captured',
+        detail: source.selectedHasBlob
+            ? 'Select the row to fetch it.'
+            : 'Bodies over 1 MiB are not stored.',
+      );
+    }
+
+    if (_bodyMode == _BodyMode.view) {
+      return BodyInspectorView(
+        key: ValueKey('response-body-${source.selectedId}'),
+        bytes: bytes ?? Uint8List.fromList(utf8.encode(body)),
+        contentType: exchange.responseHeaders['content-type'],
+      );
+    }
+
+    // Edit keeps today's behaviour: Monaco for text when available, plain
+    // text for binaries and for tests without the WebView host.
+    if (body.startsWith('<binary') || !widget.monacoEnabled) {
+      return SingleChildScrollView(
+        padding: const EdgeInsets.all(HtkSpace.x3),
+        child: Text(
+          body,
+          key: const ValueKey('body-edit-text'),
+          style: HtkType.dataStyle.copyWith(color: c.textPrimary, height: 1.45),
+        ),
+      );
+    }
+    return MonacoPane(
+      key: ValueKey('monaco-${_languageFor(exchange, body)}'),
+      text: body,
+      language: _languageFor(exchange, body),
+      controller: _bodyController,
     );
   }
 
@@ -2272,6 +2456,61 @@ class _EmptyState extends StatelessWidget {
               action!,
             ],
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// A small pill in the Body tab's Request/Response and View/Edit switches.
+class _BodySegmentTab extends StatefulWidget {
+  const _BodySegmentTab({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  State<_BodySegmentTab> createState() => _BodySegmentTabState();
+}
+
+class _BodySegmentTabState extends State<_BodySegmentTab> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final accent = widget.selected
+        ? c.signal
+        : _hovered
+        ? c.textSecondary
+        : c.textTertiary;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onTap: widget.onTap,
+        child: Container(
+          height: 24,
+          padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
+          decoration: BoxDecoration(
+            color: widget.selected
+                ? c.signal.withValues(alpha: 0.12)
+                : const Color(0x00000000),
+            borderRadius: const BorderRadius.all(HtkRadius.control),
+          ),
+          child: Center(
+            child: Text(
+              widget.label,
+              style: HtkType.pill.copyWith(color: accent),
+            ),
+          ),
         ),
       ),
     );

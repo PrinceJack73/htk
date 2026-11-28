@@ -13,12 +13,16 @@ import 'package:htk_desktop/screens/paused_overlay.dart';
 import 'package:htk_desktop/screens/rules_overlay.dart';
 import 'package:htk_desktop/src/daemon/htk_client.dart';
 import 'package:htk_desktop/src/daemon/live_capture.dart';
+import 'package:htk_desktop/src/editor/monaco_pane.dart';
 import 'package:htk_desktop/src/platform/macos_system.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart';
 
 class _FakeClient implements CaptureClient {
   final controller = StreamController<CaptureEvent>.broadcast();
   String? requestedBlob;
+  final List<String> requestedBlobs = [];
+  final Map<String, Uint8List> blobs = {};
+  final Map<String, Object> blobErrors = {};
   bool paused = false;
   String? lastReplayId;
   Uint8List? lastReplayBody;
@@ -190,6 +194,11 @@ class _FakeClient implements CaptureClient {
     int length = 0,
   }) async {
     requestedBlob = blobId;
+    requestedBlobs.add(blobId);
+    final error = blobErrors[blobId];
+    if (error != null) throw error;
+    final stored = blobs[blobId];
+    if (stored != null) return stored;
     if (blobId == 'har_blob') return exportBytes;
     return Uint8List.fromList(utf8.encode('{"ok":true,"id":1}'));
   }
@@ -251,17 +260,26 @@ CaptureEvent _started(
   ),
 );
 
-CaptureEvent _headers(String id, int status) => CaptureEvent(
+CaptureEvent _headers(
+  String id,
+  int status, {
+  List<Header>? requestHeaders,
+  List<Header>? responseHeaders,
+}) => CaptureEvent(
   sessionId: 'sess_test',
   sequence: Int64(2),
   headers: ExchangeHeaders(
     exchangeId: id,
     statusCode: status,
-    requestHeaders: [
-      Header(name: 'accept', value: '*/*'),
-      Header(name: 'x-trace', value: 'abc'),
-    ],
-    responseHeaders: [Header(name: 'content-type', value: 'application/json')],
+    requestHeaders:
+        requestHeaders ??
+        [
+          Header(name: 'accept', value: '*/*'),
+          Header(name: 'x-trace', value: 'abc'),
+        ],
+    responseHeaders:
+        responseHeaders ??
+        [Header(name: 'content-type', value: 'application/json')],
   ),
 );
 
@@ -272,6 +290,7 @@ CaptureEvent _completed(
   String blobId, {
   List<Header> trailers = const [],
   List<Header> requestTrailers = const [],
+  String? requestBlobId,
 }) => CaptureEvent(
   sessionId: 'sess_test',
   sequence: Int64(3),
@@ -281,6 +300,9 @@ CaptureEvent _completed(
     responseBodyBytes: Int64(bytes),
     timing: Timing(ttfbMs: 42),
     responseBody: BlobRef(blobId: blobId, size: Int64(bytes)),
+    requestBody: requestBlobId == null
+        ? null
+        : BlobRef(blobId: requestBlobId, size: Int64(1)),
     requestTrailers: requestTrailers,
     trailers: trailers,
   ),
@@ -328,6 +350,7 @@ Widget _liveScreen(
   LiveCaptureSource source, {
   _FakeSystem? system,
   String? viewsPath,
+  MonacoController? bodyController,
 }) => HtkThemeScope(
   brightness: Brightness.dark,
   child: Directionality(
@@ -338,11 +361,46 @@ Widget _liveScreen(
         connect: () async => source,
         system: system ?? _FakeSystem(),
         monacoEnabled: false,
+        bodyController: bodyController,
         viewsPath: viewsPath,
       ),
     ),
   ),
 );
+
+/// Editable Monaco controller stand-in: the WebView is unavailable in widget
+/// tests, but replay still reads the same controller interface.
+class _FakeMonacoController extends MonacoController {
+  _FakeMonacoController([this.value = '']);
+
+  String value;
+
+  @override
+  Future<String> getValue() async => value;
+
+  @override
+  Future<void> setValue(String text) async => value = text;
+}
+
+Future<void> _pumpLive(
+  WidgetTester tester,
+  LiveCaptureSource source, {
+  MonacoController? bodyController,
+}) async {
+  tester.view.physicalSize = const Size(1440, 900);
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  await tester.pumpWidget(_liveScreen(source, bodyController: bodyController));
+  await tester.pump();
+  await tester.pump();
+}
+
+Future<void> _openRow(WidgetTester tester) async {
+  await tester.tap(find.textContaining('api.example.com').last);
+  await tester.pump();
+  await tester.pump();
+}
 
 StoredExchange _filterExchange(
   String id,
@@ -785,6 +843,324 @@ void main() {
 
     expect(client.lastReplayId, 'ex_1');
     expect(find.textContaining('Replay → 200'), findsOneWidget);
+  });
+
+  testWidgets('fetches and renders a live request body once', (tester) async {
+    final client = _FakeClient()
+      ..blobs['req_1'] = Uint8List.fromList(utf8.encode('hello request'));
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started('ex_req', 'POST', 'https://api.example.com/echo'),
+    );
+    client.controller.add(
+      _headers(
+        'ex_req',
+        200,
+        requestHeaders: [
+          Header(name: 'content-type', value: 'text/plain'),
+          Header(name: 'accept', value: '*/*'),
+        ],
+      ),
+    );
+    client.controller.add(
+      _completed('ex_req', 200, 16, 'blob_1', requestBlobId: 'req_1'),
+    );
+
+    await _pumpLive(tester, source);
+    await _openRow(tester);
+
+    // Response is the default side and uses the content-aware viewer.
+    expect(find.text('JSON'), findsOneWidget);
+    expect(find.byKey(const ValueKey('json-toggle-root')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('body-side-request')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(client.requestedBlobs, contains('req_1'));
+    expect(find.text('TEXT'), findsOneWidget);
+    expect(find.text('hello request'), findsOneWidget);
+    expect(find.text('text/plain'), findsOneWidget);
+    expect(find.byKey(const ValueKey('json-toggle-root')), findsNothing);
+
+    // Switching away and back reuses the fetched bytes: one RPC per exchange.
+    await tester.tap(find.byKey(const ValueKey('body-side-response')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('body-side-request')));
+    await tester.pump();
+    expect(client.requestedBlobs.where((blob) => blob == 'req_1').length, 1);
+  });
+
+  testWidgets('renders a JSON request body as a tree', (tester) async {
+    final client = _FakeClient()
+      ..blobs['req_json'] = Uint8List.fromList(
+        utf8.encode('{"cart":{"items":2},"ok":true}'),
+      );
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started('ex_json', 'POST', 'https://api.example.com/cart'),
+    );
+    client.controller.add(
+      _headers(
+        'ex_json',
+        200,
+        requestHeaders: [
+          Header(name: 'content-type', value: 'application/json'),
+        ],
+      ),
+    );
+    client.controller.add(
+      _completed('ex_json', 200, 16, 'blob_1', requestBlobId: 'req_json'),
+    );
+
+    await _pumpLive(tester, source);
+    await _openRow(tester);
+    await tester.tap(find.byKey(const ValueKey('body-side-request')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('JSON'), findsOneWidget);
+    expect(find.byKey(const ValueKey('json-toggle-root')), findsOneWidget);
+    expect(find.byKey(const ValueKey('json-toggle-root/cart')), findsOneWidget);
+  });
+
+  testWidgets('fetches a stored request body on the Request side', (
+    tester,
+  ) async {
+    final client = _FakeClient()
+      ..blobs['req_stored'] = Uint8List.fromList(
+        utf8.encode('stored request payload'),
+      )
+      ..storedExchanges = [
+        StoredExchange(
+          id: 'ex_stored',
+          startedAtUnixMs: Int64(1764342000000),
+          method: 'POST',
+          url: 'https://api.example.com/stored',
+          status: 200,
+          durationMs: Int64(12),
+          responseBodyBytes: Int64(0),
+          requestBodyBytes: Int64(21),
+          requestBody: BlobRef(blobId: 'req_stored', size: Int64(21)),
+          requestHeaders: [Header(name: 'content-type', value: 'text/plain')],
+          responseHeaders: [Header(name: 'content-type', value: 'text/plain')],
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(tester, source);
+    await _openRow(tester);
+    await tester.tap(find.byKey(const ValueKey('body-side-request')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(client.requestedBlobs, ['req_stored']);
+    expect(find.text('stored request payload'), findsOneWidget);
+  });
+
+  testWidgets('shows a no-body state for requests without a captured body', (
+    tester,
+  ) async {
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started('ex_none', 'GET', 'https://api.example.com/none'),
+    );
+    client.controller.add(_headers('ex_none', 200));
+    client.controller.add(_completed('ex_none', 200, 16, 'blob_1'));
+
+    await _pumpLive(tester, source);
+    await _openRow(tester);
+    await tester.tap(find.byKey(const ValueKey('body-side-request')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('No request body captured'), findsOneWidget);
+    expect(
+      client.requestedBlobs.where((blob) => blob.startsWith('req')).length,
+      0,
+    );
+  });
+
+  testWidgets('request body errors offer Retry', (tester) async {
+    final client = _FakeClient()
+      ..blobErrors['req_err'] = StateError('blob store unavailable')
+      ..blobs['req_err'] = Uint8List.fromList(utf8.encode('recovered request'));
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started('ex_err', 'POST', 'https://api.example.com/err'),
+    );
+    client.controller.add(
+      _headers(
+        'ex_err',
+        200,
+        requestHeaders: [Header(name: 'content-type', value: 'text/plain')],
+      ),
+    );
+    client.controller.add(
+      _completed('ex_err', 200, 16, 'blob_1', requestBlobId: 'req_err'),
+    );
+
+    await _pumpLive(tester, source);
+    await _openRow(tester);
+    await tester.tap(find.byKey(const ValueKey('body-side-request')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('Could not load request body'), findsOneWidget);
+    expect(find.byKey(const ValueKey('request-body-retry')), findsOneWidget);
+
+    client.blobErrors.remove('req_err');
+    await tester.tap(find.byKey(const ValueKey('request-body-retry')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('recovered request'), findsOneWidget);
+    expect(client.requestedBlobs.where((blob) => blob == 'req_err').length, 2);
+  });
+
+  testWidgets('response sides between the viewer and the editor', (
+    tester,
+  ) async {
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started('ex_view', 'GET', 'https://api.example.com/view'),
+    );
+    client.controller.add(_headers('ex_view', 200));
+    client.controller.add(_completed('ex_view', 200, 16, 'blob_1'));
+
+    await _pumpLive(tester, source);
+    await _openRow(tester);
+
+    // View is the default: JSON tree, not the old plain-text editor.
+    expect(find.text('JSON'), findsOneWidget);
+    expect(find.byKey(const ValueKey('json-toggle-root')), findsOneWidget);
+    expect(find.byKey(const ValueKey('body-edit-text')), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('body-mode-edit')));
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('body-edit-text')), findsOneWidget);
+    expect(find.textContaining('"id": 1'), findsOneWidget);
+    expect(find.byKey(const ValueKey('json-toggle-root')), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('body-mode-view')));
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('json-toggle-root')), findsOneWidget);
+    expect(find.byKey(const ValueKey('body-edit-text')), findsNothing);
+  });
+
+  testWidgets('viewing a body then replaying sends no body override', (
+    tester,
+  ) async {
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started('ex_1', 'GET', 'https://api.example.com/items'),
+    );
+    client.controller.add(_headers('ex_1', 200));
+    client.controller.add(_completed('ex_1', 200, 16, 'blob_1'));
+
+    await _pumpLive(tester, source);
+    await _openRow(tester);
+
+    expect(find.byKey(const ValueKey('json-toggle-root')), findsOneWidget);
+    await tester.tap(find.text('Replay'));
+    await tester.pump();
+    await tester.pump();
+
+    expect(client.lastReplayId, 'ex_1');
+    expect(client.lastReplayBody, isNull);
+  });
+
+  testWidgets('replaying after editing in Edit sends the edited body', (
+    tester,
+  ) async {
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started('ex_1', 'GET', 'https://api.example.com/items'),
+    );
+    client.controller.add(_headers('ex_1', 200));
+    client.controller.add(_completed('ex_1', 200, 16, 'blob_1'));
+
+    final controller = _FakeMonacoController('{"edited":true}');
+    await _pumpLive(tester, source, bodyController: controller);
+    await _openRow(tester);
+
+    await tester.tap(find.byKey(const ValueKey('body-mode-edit')));
+    await tester.pump();
+    await tester.tap(find.text('Replay'));
+    await tester.pump();
+    await tester.pump();
+
+    expect(client.lastReplayId, 'ex_1');
+    expect(client.lastReplayBody, isNotNull);
+    expect(utf8.decode(client.lastReplayBody!), '{"edited":true}');
+  });
+
+  testWidgets('selecting another exchange resets side and mode', (
+    tester,
+  ) async {
+    final client = _FakeClient()
+      ..blobs['req_a'] = Uint8List.fromList(utf8.encode('request A'));
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started('ex_a', 'POST', 'https://a.example.com/one'),
+    );
+    client.controller.add(
+      _headers(
+        'ex_a',
+        200,
+        requestHeaders: [Header(name: 'content-type', value: 'text/plain')],
+      ),
+    );
+    client.controller.add(
+      _completed('ex_a', 200, 16, 'blob_1', requestBlobId: 'req_a'),
+    );
+    client.controller.add(_started('ex_b', 'GET', 'https://b.example.com/two'));
+    client.controller.add(_headers('ex_b', 200));
+    client.controller.add(_completed('ex_b', 200, 16, 'blob_2'));
+
+    await _pumpLive(tester, source);
+    await tester.tap(find.textContaining('b.example.com').last);
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.textContaining('a.example.com').last);
+    await tester.pump();
+    await tester.pump();
+
+    // Request side, then Edit mode, on exchange A.
+    await tester.tap(find.byKey(const ValueKey('body-side-request')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('request A'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('body-side-response')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('body-mode-edit')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('body-edit-text')), findsOneWidget);
+
+    await tester.tap(find.textContaining('b.example.com').last);
+    await tester.pump();
+    await tester.pump();
+
+    // Back to Response/View: B's JSON viewer, no A request text or editor.
+    expect(find.byKey(const ValueKey('body-mode-view')), findsOneWidget);
+    expect(find.byKey(const ValueKey('json-toggle-root')), findsOneWidget);
+    expect(find.text('request A'), findsNothing);
+    expect(find.byKey(const ValueKey('body-edit-text')), findsNothing);
   });
 
   test('clear search reloads stored rows', () async {

@@ -14,9 +14,10 @@ the capture UI still needs to be built out.
 | Body editor | Monaco **bundled offline** (no CDN), WKWebView pane, product theme, language detection; binary bodies stay text |
 | Body bytes | the selected exchange exposes the raw response bytes (`selectedBodyBytes`) alongside the rendered text; request bytes load lazily via `loadRequestBody()` (`selectedHasRequestBody`, `selectedRequestBodyBytes`, loading/error state) and are dropped when the selection changes |
 | Body renderer (standalone) | `lib/screens/body_inspector_view.dart` — content-aware **Pretty / Raw / Hex** viewer: JSON tree with expand/collapse, image preview, multipart/form/gRPC decoders, 256 KiB hex/JSON caps, inline copy confirmation and timestamped save (Downloads by default); parsers live in `lib/src/body/body_content.dart` |
+| Body tab | Request/Response switch (default Response): Request lazily fetches the captured body on first view and renders it read-only in the content-aware viewer, with loading, no-body, not-loaded and error+Retry states; Response defaults to the **View** renderer and offers **Edit** with Monaco (or the plain-text fallback for binaries and tests). Side and mode return to Response/View when the selected exchange changes |
 | Replay from the inspector | button sends the stored request; replays are recorded into the active session and appear as rows |
 | Editable request headers | the Headers tab edits values, adds/removes rows, resets one header or all; edits are per-row UI state and only travel with the next replay (removals are sent as `remove_headers`; response headers stay read-only) |
-| Body override | Monaco edits are sent with Replay; an unchanged editor sends no body override |
+| Body override | Monaco edits are sent with Replay only after Edit was opened for that exchange; viewing a body, or an unchanged editor, sends no override |
 | WebSocket Frames tab | virtualised list for a 101 exchange with sequence / direction / opcode / payload size / preview columns and Refresh (frames flush ~2/s); direction (All, Client→Server, Server→Client) and kind (All, Text, Binary, Control) filters plus a case-insensitive search over the **preview**, a visible/total count, a filter-specific empty state with Clear, and row selection that survives Refresh and clears on exchange change. Selecting a frame opens the payload detail below |
 | WebSocket frame detail | `FrameDetailPane` (`lib/screens/frame_detail_pane.dart`): header facts, lazy payload blob loading with retry, Text/JSON/Hex views (JSON only for objects/arrays), inline Copy/Save (`ws-frame-<sequence>.txt\|json\|bin`, Downloads by default), 256 KiB hex/JSON caps, and preview-only notes for uncaptured or truncated frames |
 | Search | command-bar search over stored captures (method, URL, host, status, headers) backed by SQLite FTS5; results are a snapshot with a Clear bar that reloads the session |
@@ -65,7 +66,7 @@ transport; tracked below, not done.
 That path is: Dart `HttpClient` → proxy → core → SQLite/blob → gRPC stream → model → `GetBlobRange`.
 Unit + widget coverage lives in `test/live_capture_test.dart`; the Frames tab has dedicated widget tests
 for direction/kind/preview filtering, the no-matches state, selection across Refresh, and selection reset
-on exchange change (suite: 70 passed, 1 skipped).
+on exchange change (suite: 132 passed, 1 skipped).
 
 ## System integration (macOS)
 
@@ -138,7 +139,6 @@ always re-check inside the built `.app`.
   renamed, deleted or exported HAR from the picker (the active session cannot be deleted).
 - A daemon restart still needs Retry (or the first-run panel); there is no background reconnect loop.
 - The inspector's Overview is read-only; request-header edits are not persisted to the capture.
-- The standalone body renderer is not wired into the inspector yet; the Body tab still uses Monaco or plain text.
 - Search returns up to 500 matches and ignores live events until cleared; retention has no in-app controls
   yet (daemon flags only) and never trims the active session while it records.
 - Filters are client-side over the rows already loaded (live window or the search result batch); they do
