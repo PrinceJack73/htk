@@ -24,6 +24,7 @@ use tracing::{debug, info, warn};
 use crate::{
     ca::{client_config, Ca},
     capture::{CaptureBus, Exchange},
+    store::BlobRef,
 };
 
 pub struct ProxyConfig {
@@ -191,6 +192,10 @@ where
             config.capture.put_body(&body)
         };
 
+    let is_upgrade = header(&headers, "upgrade").is_some()
+        && header(&headers, "connection")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("upgrade"));
+
     let upstream_request = build_upstream_request(
         &method,
         &path,
@@ -199,85 +204,67 @@ where
         port,
         tls,
         if had_body { Some(body.len()) } else { None },
+        is_upgrade,
     );
 
-    let outcome = tokio::time::timeout(config.timeout, async {
-        let tcp = connect_upstream(&host, port).await?;
-        let _ = tcp.set_nodelay(true);
-
-        if tls {
-            let connector = TlsConnector::from(Arc::new(client_config()?));
-            let name = ServerName::try_from(host.clone())
-                .map_err(|_| anyhow!("invalid TLS server name {host}"))?;
-            let mut upstream = connector
-                .connect(name, tcp)
-                .await
-                .with_context(|| format!("TLS connect to {host}"))?;
-            exchange(
-                &mut upstream,
-                upstream_request.as_bytes(),
-                &body,
-                client,
-                config.max_body_bytes,
-            )
-            .await
-        } else {
-            let mut upstream = tcp;
-            exchange(
-                &mut upstream,
-                upstream_request.as_bytes(),
-                &body,
-                client,
-                config.max_body_bytes,
-            )
-            .await
-        }
-    })
-    .await;
-
-    let (status, response_headers, response_body_bytes, captured_response) = match outcome {
-        Ok(Ok(result)) => result,
-        Ok(Err(err)) => {
-            warn!(%url, error = %err, "upstream failed");
-            let _ = write_error(client, 502, &format!("HTK2 upstream error: {err}")).await;
-            return Err(err);
-        }
-        Err(_) => {
-            let _ = write_error(client, 504, "HTK2 upstream timeout").await;
-            bail!("upstream timeout");
-        }
-    };
-
-    let duration_ms = started.elapsed().as_millis() as u64;
-    info!(%method, %url, status, duration_ms, "captured");
-
-    config.capture.record(&Exchange {
-        id: format!("ex_{duration_ms:x}_{}", started.elapsed().as_nanos()),
+    let meta = ExchangeMeta {
         started_at,
-        duration_ms,
-        tls,
+        started,
         method,
         url,
-        status,
-        request_headers: redact(&headers),
-        response_headers: redact(&response_headers),
-        request_body_bytes: body.len(),
-        response_body_bytes,
-        client: peer.to_string(),
-        session_id: None,
+        tls,
+        peer,
+        headers,
         request_body,
-        response_body: if captured_response.is_empty() {
-            None
-        } else {
-            let decoded = decode_content_encoding(
-                captured_response,
-                header(&response_headers, "content-encoding").as_deref(),
-            );
-            config.capture.put_body(&decoded)
-        },
-    });
+        request_body_len: body.len(),
+        is_upgrade,
+    };
 
-    Ok(())
+    if tls {
+        let tcp = match tokio::time::timeout(config.timeout, connect_upstream(&host, port)).await {
+            Ok(Ok(tcp)) => tcp,
+            Ok(Err(err)) => {
+                let _ = write_error(client, 502, &format!("HTK2 upstream error: {err}")).await;
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = write_error(client, 504, "HTK2 upstream timeout").await;
+                bail!("upstream timeout");
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        let connector = TlsConnector::from(Arc::new(client_config()?));
+        let name = ServerName::try_from(host.clone())
+            .map_err(|_| anyhow!("invalid TLS server name {host}"))?;
+        let upstream =
+            match tokio::time::timeout(config.timeout, connector.connect(name, tcp)).await {
+                Ok(Ok(upstream)) => upstream,
+                Ok(Err(err)) => {
+                    let message = format!("TLS connect to {host}: {err}");
+                    let _ = write_error(client, 502, &message).await;
+                    return Err(err.into());
+                }
+                Err(_) => {
+                    let _ = write_error(client, 504, "HTK2 upstream timeout").await;
+                    bail!("upstream timeout");
+                }
+            };
+        run_exchange(upstream, client, &upstream_request, &body, meta, config).await
+    } else {
+        let tcp = match tokio::time::timeout(config.timeout, connect_upstream(&host, port)).await {
+            Ok(Ok(tcp)) => tcp,
+            Ok(Err(err)) => {
+                let _ = write_error(client, 502, &format!("HTK2 upstream error: {err}")).await;
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = write_error(client, 504, "HTK2 upstream timeout").await;
+                bail!("upstream timeout");
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        run_exchange(tcp, client, &upstream_request, &body, meta, config).await
+    }
 }
 
 /// Accumulates the response payload for storage. Chunked framing is removed;
@@ -433,60 +420,165 @@ fn read_limited<R: Read>(mut reader: R) -> Option<Vec<u8>> {
     }
 }
 
-async fn exchange<U, S>(
-    upstream: &mut U,
-    request: &[u8],
-    body: &[u8],
+struct ExchangeMeta {
+    started_at: String,
+    started: Instant,
+    method: String,
+    url: String,
+    tls: bool,
+    peer: SocketAddr,
+    headers: Vec<(String, String)>,
+    request_body: Option<BlobRef>,
+    request_body_len: usize,
+    is_upgrade: bool,
+}
+
+async fn run_exchange<U, S>(
+    mut upstream: U,
     client: &mut S,
-    capture_limit: usize,
-) -> Result<(u16, Vec<(String, String)>, usize, Vec<u8>)>
+    request: &str,
+    body: &[u8],
+    meta: ExchangeMeta,
+    config: &ProxyConfig,
+) -> Result<()>
 where
     U: AsyncRead + AsyncWrite + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    upstream.write_all(request).await?;
-    if !body.is_empty() {
-        upstream.write_all(body).await?;
+    let handshake = async {
+        upstream.write_all(request.as_bytes()).await?;
+        if !body.is_empty() {
+            upstream.write_all(body).await?;
+        }
+        upstream.flush().await?;
+
+        let (head, leftover) = read_head(&mut upstream).await?;
+        let (status, headers) = parse_status_line(&head)?;
+
+        client.write_all(head.as_bytes()).await?;
+        client.write_all(b"\r\n\r\n").await?;
+        if !leftover.is_empty() {
+            client.write_all(&leftover).await?;
+        }
+        client.flush().await?;
+        Ok::<_, anyhow::Error>((status, headers, leftover))
+    };
+
+    let (status, response_headers, leftover) =
+        match tokio::time::timeout(config.timeout, handshake).await {
+            Ok(Ok(value)) => value,
+            Ok(Err(err)) => {
+                warn!(url = %meta.url, error = %err, "upstream failed");
+                let _ = write_error(client, 502, &format!("HTK2 upstream error: {err}")).await;
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = write_error(client, 504, "HTK2 upstream timeout").await;
+                bail!("upstream timeout");
+            }
+        };
+
+    if meta.is_upgrade && status == 101 {
+        record_exchange(&meta, status, &response_headers, 0, None, config);
+        info!(url = %meta.url, "websocket upgraded");
+        let (sent, received) = tokio::io::copy_bidirectional(client, &mut upstream)
+            .await
+            .context("websocket tunnel")?;
+        info!(url = %meta.url, sent, received, "websocket closed");
+        return Ok(());
     }
-    upstream.flush().await?;
 
-    let (head, leftover) = read_head(upstream).await?;
-    let (status, headers) = parse_status_line(&head)?;
-
-    client.write_all(head.as_bytes()).await?;
-    client.write_all(b"\r\n\r\n").await?;
-    let mut body_bytes = 0usize;
-    let chunked_response = headers.iter().any(|(name, value)| {
+    let chunked_response = response_headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("transfer-encoding")
             && value.to_ascii_lowercase().contains("chunked")
     });
-    let mut capture = CaptureAccumulator::new(capture_limit, chunked_response);
+    let mut accumulator = CaptureAccumulator::new(config.max_body_bytes, chunked_response);
+    accumulator.push(&leftover);
+    let mut body_bytes = leftover.len();
 
-    if !leftover.is_empty() {
-        client.write_all(&leftover).await?;
-        body_bytes += leftover.len();
-        capture.push(&leftover);
-    }
-
-    let mut buf = vec![0u8; 16 * 1024];
-    loop {
-        let n = match upstream.read(&mut buf).await {
-            Ok(n) => n,
-            // Many origins (notably Google) close TLS without close_notify.
-            // After a complete response that is a truncation, not a failure.
-            Err(err) if err.kind() == ErrorKind::UnexpectedEof => 0,
-            Err(err) => return Err(err.into()),
-        };
-        if n == 0 {
-            break;
+    let relay = async {
+        let mut buffer = vec![0u8; 16 * 1024];
+        loop {
+            let read = match upstream.read(&mut buffer).await {
+                Ok(read) => read,
+                Err(err) if err.kind() == ErrorKind::UnexpectedEof => 0,
+                Err(err) => return Err(err),
+            };
+            if read == 0 {
+                break;
+            }
+            client.write_all(&buffer[..read]).await?;
+            body_bytes += read;
+            accumulator.push(&buffer[..read]);
         }
-        client.write_all(&buf[..n]).await?;
-        body_bytes += n;
-        capture.push(&buf[..n]);
-    }
-    client.flush().await?;
+        client.flush().await?;
+        Ok::<_, std::io::Error>(())
+    };
 
-    Ok((status, headers, body_bytes, capture.finish()))
+    match tokio::time::timeout(config.timeout, relay).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            warn!(url = %meta.url, error = %err, "response relay failed");
+            return Err(err.into());
+        }
+        Err(_) => bail!("upstream timeout"),
+    }
+
+    let captured = accumulator.finish();
+    let response_body = if captured.is_empty() {
+        None
+    } else {
+        let decoded = decode_content_encoding(
+            captured,
+            header(&response_headers, "content-encoding").as_deref(),
+        );
+        config.capture.put_body(&decoded)
+    };
+
+    record_exchange(
+        &meta,
+        status,
+        &response_headers,
+        body_bytes,
+        response_body,
+        config,
+    );
+    Ok(())
+}
+
+fn record_exchange(
+    meta: &ExchangeMeta,
+    status: u16,
+    response_headers: &[(String, String)],
+    response_body_bytes: usize,
+    response_body: Option<BlobRef>,
+    config: &ProxyConfig,
+) {
+    let duration_ms = meta.started.elapsed().as_millis() as u64;
+    info!(
+        method = %meta.method,
+        url = %meta.url,
+        status,
+        duration_ms,
+        "captured"
+    );
+    config.capture.record(&Exchange {
+        id: format!("ex_{duration_ms:x}_{}", meta.started.elapsed().as_nanos()),
+        started_at: meta.started_at.clone(),
+        duration_ms,
+        tls: meta.tls,
+        method: meta.method.clone(),
+        url: meta.url.clone(),
+        status,
+        request_headers: redact(&meta.headers),
+        response_headers: redact(response_headers),
+        request_body_bytes: meta.request_body_len,
+        response_body_bytes,
+        client: meta.peer.to_string(),
+        session_id: None,
+        request_body: meta.request_body.clone(),
+        response_body,
+    });
 }
 
 async fn write_error<S>(client: &mut S, status: u16, message: &str) -> Result<()>
@@ -504,6 +596,7 @@ where
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_upstream_request(
     method: &str,
     path: &str,
@@ -512,6 +605,7 @@ fn build_upstream_request(
     port: u16,
     tls: bool,
     body_length: Option<usize>,
+    upgrade: bool,
 ) -> String {
     let mut out = format!("{method} {path} HTTP/1.1\r\n");
     let mut has_host = false;
@@ -523,10 +617,10 @@ fn build_upstream_request(
                 | "connection"
                 | "keep-alive"
                 | "te"
-                | "upgrade"
                 | "transfer-encoding"
                 | "content-length"
-        ) {
+        ) || (!upgrade && lower == "upgrade")
+        {
             continue;
         }
         if lower == "host" {
@@ -548,7 +642,11 @@ fn build_upstream_request(
     if let Some(length) = body_length {
         out.push_str(&format!("Content-Length: {length}\r\n"));
     }
-    out.push_str("Connection: close\r\n\r\n");
+    out.push_str(if upgrade {
+        "Connection: Upgrade\r\n\r\n"
+    } else {
+        "Connection: close\r\n\r\n"
+    });
     out
 }
 

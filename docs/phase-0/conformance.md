@@ -63,7 +63,8 @@ Do not put `Content-Length` or `Transfer-Encoding` in `origin.headers`; the harn
 
 - HTTPS interception (see `scripts/spike-s1.sh` for the end-to-end TLS check; a fixture-level TLS harness lands
   in Phase 1 with session reuse).
-- HTTP/2, gRPC, WebSocket upgrade.
+- HTTP/2, gRPC.
+- WebSocket frames (the upgrade + tunnel are covered by `tests/websocket.rs`).
 - `Expect: 100-continue` (known gap).
 - Chunked trailers (consumed, not forwarded).
 - Content-Encoding decoding is covered by unit tests and an e2e check rather than a fixture, because the

@@ -63,6 +63,7 @@ class HtkPalette {
 
   /// Server status classes: 2xx signal, 3xx info, 4xx warn, 5xx danger.
   Color forStatus(int status) {
+    if (status >= 100 && status < 200) return info;
     if (status >= 500) return danger;
     if (status >= 400) return warn;
     if (status >= 300) return info;

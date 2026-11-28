@@ -17,6 +17,7 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | Session control: start/stop/pause/resume, per-session counts | `htk start/stop/pause/resume/sessions`; paused requests are relayed but not recorded, and resume keeps the same session |
 | Session-scoped event streaming | `StreamEvents` rejects unknown sessions and filters by `exchange.session_id` |
 | Persistent CA (key + cert reused across restarts, key 0600) | identical `ca.pem` hash across two daemon runs; HTTPS still verifies after restart |
+| WebSocket pass-through: `Upgrade` preserved, `101` relayed, bidirectional tunnel, handshake captured | `tests/websocket.rs` (local echo origin) |
 | Content-Encoding decoding before storage (gzip, deflate, br, zstd, stacked, 4 MiB cap) | gzip 412 B wire body stored as 577 B `<!doctype html>`; unit tests round-trip and fall back on corrupt/unknown |
 | Bounded, batched capture writer; JSONL + SQLite off the request path | `capture.rs` / `store.rs` tests; `docs/phase-1/batching.md` |
 | Replay (`ReplayExchange` / `htk replay`) | direct-to-origin HTTP/1.1, header/body overrides; unit test + daemon e2e |

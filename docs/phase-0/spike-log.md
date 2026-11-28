@@ -89,6 +89,18 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1o — WebSocket pass-through: **PASS**
+
+- Upgrade requests keep `Upgrade: websocket` and send `Connection: Upgrade`; the proxy no longer forces
+  `Connection: close` on them.
+- On `101 Switching Protocols` the response head is relayed and both directions are spliced with
+  `copy_bidirectional`; the handshake is recorded as a captured exchange (status 101) immediately, so it shows
+  in the UI even while the socket stays open.
+- Verified against a local echo origin: handshake → 101 with `Upgrade`, `ping` echoed through the tunnel, and
+  a `101 /socket` capture record appears.
+- Stage 1 only: frames are not parsed and byte totals are logged, not stored; a WS badge is shown in the
+  inspector.
+
 ## S1n — Compressed bodies: **PASS**
 
 - Captured bodies are decoded from `Content-Encoding` before storage (`gzip`, `deflate`, `br`, `zstd`,

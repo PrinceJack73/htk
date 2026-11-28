@@ -325,6 +325,28 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                 Row(
                   children: [
                     MethodPill(exchange.method),
+                    if (exchange.responseHeaders['upgrade']?.toLowerCase() ==
+                        'websocket') ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.info.withValues(alpha: 0.10),
+                          borderRadius:
+                              const BorderRadius.all(HtkRadius.pill),
+                          border: Border.all(
+                            color: c.info.withValues(alpha: 0.25),
+                          ),
+                        ),
+                        child: Text(
+                          'WS',
+                          style: HtkType.pill.copyWith(color: c.info),
+                        ),
+                      ),
+                    ],
                     const SizedBox(width: HtkSpace.x2),
                     Expanded(
                       child: Text(

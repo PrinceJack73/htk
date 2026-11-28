@@ -93,6 +93,7 @@ always re-check inside the built `.app`.
 ## Gaps
 
 - Only two screens: live list and inspector. Onboarding, cert wizard, rules, replay/export UI are not wired.
+- WebSocket handshakes appear (status 101, `WS` badge); frames and byte totals are not captured yet.
 - Follow is a toolbar toggle, not scroll-aware (scrolling up does not disable it).
 - No connection retry: a daemon restart requires reopening the view.
 - Header/body viewer is plain text (Monaco seam is S5).
