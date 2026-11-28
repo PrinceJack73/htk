@@ -17,6 +17,8 @@ the capture UI still needs to be built out.
 | Body override | Monaco edits are sent with Replay; an unchanged editor sends no body override |
 | WebSocket Frames tab | direction/opcode/size/preview for a 101 exchange, with Refresh (frames flush ~2/s while open) |
 | Search | command-bar search over stored captures (method, URL, host, status, headers) backed by SQLite FTS5; results are a snapshot with a Clear bar that reloads the session |
+| Filter bar | a client-side strip under the column header filters the rows currently shown (live or search results) by method (Any/GET/POST/PUT/PATCH/DELETE/Other), status class (2xx–5xx) and case-insensitive host text; shows visible/total, a Clear action, and a filter-specific empty state |
+| Saved views | the filter bar's **Views** panel saves/applies/deletes named method/status/host sets in `~/.htk/views.json` (directories created on demand; missing or malformed files fall back to none); the store path is injectable for tests |
 | Retention | newest 50 finished sessions and 20k exchanges per session by default (`--max-sessions`, `--max-session-exchanges`), applied at daemon startup and when a session stops; unreferenced bodies are removed after 24 h |
 | Session picker | command-bar session chip opens a list with state and counts; selecting loads the stored exchanges and follows live updates only for the active session |
 | Pause/resume + auto-follow | toolbar toggle; pause keeps the session and subscription, resume continues it; Follow is scroll-aware (turns off when you scroll away from the bottom and back on when you return) and scrolls to new rows |
@@ -132,6 +134,9 @@ always re-check inside the built `.app`.
 - The inspector's Overview is read-only; request-header edits are not persisted to the capture.
 - Search returns up to 500 matches and ignores live events until cleared; retention has no in-app controls
   yet (daemon flags only) and never trims the active session while it records.
+- Filters are client-side over the rows already loaded (live window or the search result batch); they do
+  not query the whole store, and saved views do not include the text-search query. Saved views are a local
+  UI preference, not exported or synced.
 
 ## Next
 

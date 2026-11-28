@@ -23,6 +23,9 @@ import '../src/editor/monaco_pane.dart';
 import '../src/platform/macos_system.dart';
 import '../src/proto/htk.pb.dart';
 import '../src/ui/capture_actions.dart';
+import '../src/ui/capture_filter.dart';
+import '../src/ui/saved_views.dart';
+import 'capture_filter_bar.dart';
 import 'capture_row.dart';
 import 'daemon_connect_panel.dart';
 import 'rules_overlay.dart';
@@ -37,6 +40,7 @@ class LiveCaptureScreen extends StatefulWidget {
     this.system,
     this.startDaemon,
     this.monacoEnabled = true,
+    this.viewsPath,
   });
 
   /// Overridable for tests and for pointing at a different daemon.
@@ -50,6 +54,9 @@ class LiveCaptureScreen extends StatefulWidget {
 
   /// Tests disable the WebView-hosted editor (no platform channel).
   final bool monacoEnabled;
+
+  /// Overrides `~/.htk/views.json`; tests point this at a temp directory.
+  final String? viewsPath;
 
   @override
   State<LiveCaptureScreen> createState() => _LiveCaptureScreenState();
@@ -90,6 +97,22 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   final ScrollController _scroll = ScrollController();
   final TextEditingController _searchController = TextEditingController();
 
+  /// Client-side filter over whatever rows the source currently holds.
+  CaptureFilter _filter = const CaptureFilter();
+  final TextEditingController _hostFilterController = TextEditingController();
+  final FocusNode _hostFilterFocus = FocusNode(
+    debugLabel: 'capture-host-filter',
+  );
+
+  /// Named filter sets loaded from [_viewsStore].
+  late final SavedViewsStore _viewsStore = SavedViewsStore(
+    path: widget.viewsPath,
+  );
+  List<SavedView> _views = const [];
+  String? _viewsError;
+  bool _viewsOpen = false;
+  final TextEditingController _viewNameController = TextEditingController();
+
   /// Scope for the whole screen: the primary focus falls back here after a
   /// text field is left, so arrows and Cmd/Ctrl+F keep working.
   final FocusScopeNode _screenScope = FocusScopeNode(
@@ -107,6 +130,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     super.initState();
     _scroll.addListener(_onScrollChanged);
     _lifecycle = AppLifecycleListener(onExitRequested: _handleExitRequested);
+    unawaited(_loadViews());
     _connect();
   }
 
@@ -205,7 +229,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     if (_source?.connected == false) {
       unawaited(_checkOrphanProxy());
     }
-    final count = _source?.rows.length ?? 0;
+    final count = _filter.isActive
+        ? _filteredRows.length
+        : (_source?.rows.length ?? 0);
     final grew = count > _lastRowCount;
     _lastRowCount = count;
     if (mounted) setState(() {});
@@ -215,6 +241,120 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         _scroll.jumpTo(_scroll.position.maxScrollExtent);
       });
     }
+    // A row can stop matching while it is selected (a status arriving for an
+    // in-flight exchange, for example). Clear the selection once the frame
+    // that hid it has been built.
+    if (!_filter.isActive) return;
+    final visible = _filteredRows;
+    final selected = _source?.selected ?? -1;
+    if (selected >= 0 && !visible.any((entry) => entry.index == selected)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final source = _source;
+        if (source == null || source.selected < 0) return;
+        if (!_filteredRows.any((entry) => entry.index == source.selected)) {
+          unawaited(source.select(-1));
+        }
+      });
+    }
+  }
+
+  List<IndexedCapture> get _filteredRows =>
+      _filter.applyIndexed(_source?.rows ?? const []);
+
+  Future<void> _loadViews() async {
+    final views = await _viewsStore.load();
+    if (!mounted) return;
+    setState(() => _views = views);
+  }
+
+  /// Replace the client-side filter and keep the daemon selection honest.
+  void _setFilter(CaptureFilter next) {
+    if (next == _filter) return;
+    setState(() => _filter = next);
+    if (!next.isActive) {
+      _lastRowCount = _source?.rows.length ?? 0;
+      if (_follow && _scroll.hasClients) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _scroll.hasClients) {
+            _scroll.jumpTo(_scroll.position.maxScrollExtent);
+          }
+        });
+      }
+      return;
+    }
+    final visible = _filteredRows;
+    _lastRowCount = visible.length;
+    final selected = _source?.selected ?? -1;
+    if (selected >= 0 && !visible.any((entry) => entry.index == selected)) {
+      unawaited(_source?.select(-1) ?? Future<void>.value());
+    }
+    if (_follow && _scroll.hasClients) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _scroll.hasClients) {
+          _scroll.jumpTo(_scroll.position.maxScrollExtent);
+        }
+      });
+    }
+  }
+
+  void _clearFilters() {
+    _hostFilterController.clear();
+    _setFilter(const CaptureFilter());
+  }
+
+  void _openViews() {
+    setState(() {
+      _viewsOpen = true;
+      _viewsError = null;
+    });
+  }
+
+  void _closeViews() {
+    if (!_viewsOpen) return;
+    setState(() => _viewsOpen = false);
+  }
+
+  Future<void> _saveView(String rawName) async {
+    final name = rawName.trim();
+    if (name.isEmpty) return;
+    final next = [
+      for (final view in _views)
+        if (view.name != name) view,
+      SavedView(name: name, filter: _filter),
+    ];
+    setState(() {
+      _views = next;
+      _viewsError = null;
+      _viewNameController.clear();
+    });
+    final saved = await _viewsStore.save(next);
+    if (!mounted) return;
+    if (!saved) {
+      setState(() => _viewsError = 'Could not write ${_viewsStore.path}');
+    }
+  }
+
+  Future<void> _deleteView(SavedView view) async {
+    final next = [
+      for (final candidate in _views)
+        if (candidate.name != view.name) candidate,
+    ];
+    setState(() {
+      _views = next;
+      _viewsError = null;
+    });
+    final saved = await _viewsStore.save(next);
+    if (!mounted) return;
+    if (!saved) {
+      setState(() => _viewsError = 'Could not write ${_viewsStore.path}');
+    }
+  }
+
+  void _applyView(SavedView view) {
+    _hostFilterController.text = view.filter.host;
+    setState(() => _viewsOpen = false);
+    _setFilter(view.filter);
   }
 
   Future<void> _retry() async {
@@ -246,6 +386,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   void dispose() {
     _searchDebounce?.cancel();
     _searchController.dispose();
+    _hostFilterController.dispose();
+    _hostFilterFocus.dispose();
+    _viewNameController.dispose();
     _lifecycle.dispose();
     _headerDraft?.dispose();
     _source?.removeListener(_onSourceChanged);
@@ -316,8 +459,16 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         (keyboard.isMetaPressed || keyboard.isControlPressed) &&
         !keyboard.isAltPressed &&
         !keyboard.isShiftPressed) {
-      if (_sessionsOpen || _setupOpen) return KeyEventResult.ignored;
+      if (_sessionsOpen || _setupOpen || _viewsOpen) {
+        return KeyEventResult.ignored;
+      }
       _focusSearch();
+      return KeyEventResult.handled;
+    }
+
+    // Escape closes the saved-views panel before search owns it.
+    if (key == LogicalKeyboardKey.escape && _viewsOpen) {
+      _closeViews();
       return KeyEventResult.handled;
     }
 
@@ -330,16 +481,31 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     if (key == LogicalKeyboardKey.arrowDown ||
         key == LogicalKeyboardKey.arrowUp) {
       if (_editableHasFocus()) return KeyEventResult.ignored;
-      if (_sessionsOpen || _setupOpen) return KeyEventResult.ignored;
+      if (_sessionsOpen || _setupOpen || _viewsOpen) {
+        return KeyEventResult.ignored;
+      }
       final rows = _source?.rows ?? const [];
       if (rows.isEmpty) return KeyEventResult.handled;
-      _moveSelection(
-        steppedSelection(
-          current: _source?.selected ?? -1,
-          delta: key == LogicalKeyboardKey.arrowDown ? 1 : -1,
-          count: rows.length,
-        ),
+      final delta = key == LogicalKeyboardKey.arrowDown ? 1 : -1;
+      if (!_filter.isActive) {
+        _moveSelection(
+          steppedSelection(
+            current: _source?.selected ?? -1,
+            delta: delta,
+            count: rows.length,
+          ),
+        );
+        return KeyEventResult.handled;
+      }
+      final visible = _filteredRows;
+      if (visible.isEmpty) return KeyEventResult.handled;
+      final current = visible.indexWhere(
+        (entry) => entry.index == (_source?.selected ?? -1),
       );
+      final next = current < 0
+          ? (delta > 0 ? 0 : visible.length - 1)
+          : (current + delta).clamp(0, visible.length - 1);
+      _moveSelection(visible[next].index);
       return KeyEventResult.handled;
     }
 
@@ -352,17 +518,22 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _revealRow(index);
   }
 
-  /// Scroll the list just enough to keep [index] visible.
-  void _revealRow(int index) {
+  /// Scroll the list just enough to keep the row at [sourceIndex] visible.
+  void _revealRow(int sourceIndex) {
+    final position = _filter.isActive
+        ? _filteredRows.indexWhere((entry) => entry.index == sourceIndex)
+        : sourceIndex;
+    if (position < 0) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scroll.hasClients) return;
-      final top = index * HtkSize.row;
+      final top = position * HtkSize.row;
       final bottom = top + HtkSize.row;
-      final position = _scroll.position;
-      if (top < position.pixels) {
+      final scrollPosition = _scroll.position;
+      if (top < scrollPosition.pixels) {
         _scroll.jumpTo(top);
-      } else if (bottom > position.pixels + position.viewportDimension) {
-        _scroll.jumpTo(bottom - position.viewportDimension);
+      } else if (bottom >
+          scrollPosition.pixels + scrollPosition.viewportDimension) {
+        _scroll.jumpTo(bottom - scrollPosition.viewportDimension);
       }
     });
   }
@@ -372,7 +543,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   /// it is never overwritten until the next actual scroll.
   void _onScrollChanged() {
     if (!_scroll.hasClients) return;
-    if (_sessionsOpen || _setupOpen) return;
+    if (_sessionsOpen || _setupOpen || _viewsOpen) return;
     final atBottom = _scroll.position.extentAfter <= _followThreshold;
     if (atBottom == _follow) return;
     setState(() => _follow = atBottom);
@@ -732,6 +903,19 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                   onClose: () => setState(() => _setupOpen = false),
                 ),
               ),
+            if (_viewsOpen)
+              Positioned.fill(
+                child: CaptureViewsPanel(
+                  views: _views,
+                  filter: _filter,
+                  nameController: _viewNameController,
+                  error: _viewsError,
+                  onSave: (name) => unawaited(_saveView(name)),
+                  onApply: _applyView,
+                  onDelete: (view) => unawaited(_deleteView(view)),
+                  onClose: _closeViews,
+                ),
+              ),
           ],
         ),
       ),
@@ -780,6 +964,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     }
 
     final rows = source.rows;
+    final filtered = _filter.isActive ? _filter.applyIndexed(rows) : null;
+    final visibleCount = filtered?.length ?? rows.length;
     final searchNotice = source.searching || source.searchError != null;
     // Only the active session can be paused; a historical session is simply
     // empty, not paused.
@@ -787,11 +973,22 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     return Column(
       children: [
         const CaptureColumnHeader(),
+        CaptureFilterBar(
+          filter: _filter,
+          visible: visibleCount,
+          total: rows.length,
+          hostController: _hostFilterController,
+          hostFocus: _hostFilterFocus,
+          onChanged: _setFilter,
+          onClear: _clearFilters,
+          onOpenViews: _openViews,
+        ),
+        const Hairline(),
         if (searchNotice) ...[
           _SearchBanner(
             query: source.searchQuery,
             error: source.searchError,
-            matches: rows.length,
+            matches: visibleCount,
             onClear: _clearSearch,
           ),
           const Hairline(),
@@ -825,25 +1022,46 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                         )
                       : null,
                 )
+              : filtered != null && filtered.isEmpty
+              ? _EmptyState(
+                  title: 'No requests match the filters',
+                  detail:
+                      'Adjust the method, status or host filter, or clear '
+                      'them to see all captured traffic.',
+                  action: HtkButton(
+                    key: const ValueKey('filter-empty-clear'),
+                    label: 'Clear filters',
+                    kind: HtkButtonKind.outline,
+                    onPressed: _clearFilters,
+                  ),
+                )
               : ListView.builder(
                   key: const ValueKey('capture-list'),
                   controller: _scroll,
                   padding: EdgeInsets.zero,
                   itemExtent: HtkSize.row,
-                  itemCount: rows.length,
-                  itemBuilder: (context, index) => GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () {
-                      // Keep the screen scope primary so arrows keep working
-                      // after clicking a row.
-                      _searchFocus.unfocus();
-                      unawaited(_selectRow(index));
-                    },
-                    child: CaptureRow(
-                      exchange: rows[index],
-                      selected: source.selected == index,
-                    ),
-                  ),
+                  itemCount: visibleCount,
+                  itemBuilder: (context, index) {
+                    final sourceIndex = filtered == null
+                        ? index
+                        : filtered[index].index;
+                    final exchange = filtered == null
+                        ? rows[index]
+                        : filtered[index].exchange;
+                    return GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {
+                        // Keep the screen scope primary so arrows keep working
+                        // after clicking a row.
+                        _searchFocus.unfocus();
+                        unawaited(_selectRow(sourceIndex));
+                      },
+                      child: CaptureRow(
+                        exchange: exchange,
+                        selected: source.selected == sourceIndex,
+                      ),
+                    );
+                  },
                 ),
         ),
       ],

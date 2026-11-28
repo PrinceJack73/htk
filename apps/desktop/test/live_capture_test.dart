@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/services.dart';
@@ -250,21 +251,48 @@ Future<void> _pumpQueue() async {
   await Future<void>.delayed(Duration.zero);
 }
 
-Widget _liveScreen(LiveCaptureSource source, {_FakeSystem? system}) =>
-    HtkThemeScope(
-      brightness: Brightness.dark,
-      child: Directionality(
-        textDirection: TextDirection.ltr,
-        child: MediaQuery(
-          data: const MediaQueryData(size: Size(1440, 900)),
-          child: LiveCaptureScreen(
-            connect: () async => source,
-            system: system ?? _FakeSystem(),
-            monacoEnabled: false,
-          ),
-        ),
+Widget _liveScreen(
+  LiveCaptureSource source, {
+  _FakeSystem? system,
+  String? viewsPath,
+}) => HtkThemeScope(
+  brightness: Brightness.dark,
+  child: Directionality(
+    textDirection: TextDirection.ltr,
+    child: MediaQuery(
+      data: const MediaQueryData(size: Size(1440, 900)),
+      child: LiveCaptureScreen(
+        connect: () async => source,
+        system: system ?? _FakeSystem(),
+        monacoEnabled: false,
+        viewsPath: viewsPath,
       ),
-    );
+    ),
+  ),
+);
+
+StoredExchange _filterExchange(
+  String id,
+  String method,
+  String url,
+  int status,
+) => StoredExchange(
+  id: id,
+  startedAtUnixMs: Int64(1764342000000),
+  method: method,
+  url: url,
+  status: status,
+  durationMs: Int64(12),
+  responseBodyBytes: Int64(5),
+  requestHeaders: [Header(name: 'accept', value: '*/*')],
+  responseHeaders: [Header(name: 'content-type', value: 'text/plain')],
+);
+
+List<StoredExchange> _filterRows() => [
+  _filterExchange('ex_items', 'GET', 'https://api.example.com/items', 200),
+  _filterExchange('ex_orders', 'POST', 'https://api.example.com/orders', 500),
+  _filterExchange('ex_health', 'GET', 'https://other.test/health', 404),
+];
 
 List<StoredExchange> _storedRows(int count) => [
   for (var i = 0; i < count; i++)
@@ -1421,5 +1449,240 @@ void main() {
 
     expect(find.text('Waiting for traffic'), findsOneWidget);
     expect(find.text('paused'), findsNothing);
+  });
+
+  testWidgets('filters rows by method, status and host, and Clear restores', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()..storedExchanges = _filterRows();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.textContaining('/items'), findsOneWidget);
+    expect(find.textContaining('/orders'), findsOneWidget);
+    expect(find.textContaining('/health'), findsOneWidget);
+    expect(find.text('3 / 3'), findsOneWidget);
+
+    // Method hides the other rows and shows the visible/total count.
+    await tester.tap(find.byKey(const ValueKey('filter-method-post')));
+    await tester.pump();
+    expect(find.textContaining('/orders'), findsOneWidget);
+    expect(find.textContaining('/items'), findsNothing);
+    expect(find.textContaining('/health'), findsNothing);
+    expect(find.text('1 / 3'), findsOneWidget);
+    expect(find.byKey(const ValueKey('capture-filter-clear')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('capture-filter-clear')));
+    await tester.pump();
+    expect(find.textContaining('/items'), findsOneWidget);
+    expect(find.text('3 / 3'), findsOneWidget);
+
+    // Status class hides everything except the 500.
+    await tester.tap(find.byKey(const ValueKey('filter-status-serverError')));
+    await tester.pump();
+    expect(find.textContaining('/orders'), findsOneWidget);
+    expect(find.textContaining('/items'), findsNothing);
+    expect(find.text('1 / 3'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('capture-filter-clear')));
+    await tester.pump();
+
+    // Host is a case-insensitive contains match.
+    await tester.enterText(
+      find.byKey(const ValueKey('capture-host-filter')),
+      'OTHER',
+    );
+    await tester.pump();
+    expect(find.textContaining('/health'), findsOneWidget);
+    expect(find.textContaining('/items'), findsNothing);
+    expect(find.text('1 / 3'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('capture-filter-clear')));
+    await tester.pump();
+    expect(find.text('OTHER'), findsNothing);
+    expect(find.textContaining('/items'), findsOneWidget);
+    expect(find.text('3 / 3'), findsOneWidget);
+
+    // Filters that hide everything get their own state and Clear action.
+    await tester.tap(find.byKey(const ValueKey('filter-status-redirect')));
+    await tester.pump();
+    expect(find.text('No requests match the filters'), findsOneWidget);
+    expect(find.byKey(const ValueKey('capture-list')), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('filter-empty-clear')));
+    await tester.pump();
+    expect(find.textContaining('/items'), findsOneWidget);
+    expect(find.textContaining('/orders'), findsOneWidget);
+    expect(find.text('3 / 3'), findsOneWidget);
+  });
+
+  testWidgets('selection is kept when visible and cleared when filtered out', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()..storedExchanges = _filterRows();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.textContaining('/items'));
+    await tester.pump();
+    await tester.pump();
+    expect(source.selected, 0);
+
+    // A filter that excludes the selection clears it.
+    await tester.tap(find.byKey(const ValueKey('filter-method-post')));
+    await tester.pump();
+    expect(source.selected, -1);
+    expect(find.text('No request selected'), findsOneWidget);
+
+    // Selecting a visible row and applying a filter it still matches keeps it.
+    await tester.tap(find.textContaining('/orders'));
+    await tester.pump();
+    await tester.pump();
+    expect(source.selected, 1);
+
+    await tester.tap(find.byKey(const ValueKey('filter-status-serverError')));
+    await tester.pump();
+    expect(source.selected, 1);
+    expect(find.textContaining('/orders'), findsWidgets);
+
+    // Switching to a filter that hides it clears the selection again.
+    await tester.tap(find.byKey(const ValueKey('filter-method-get')));
+    await tester.pump();
+    expect(source.selected, -1);
+    expect(find.text('No request selected'), findsOneWidget);
+
+    // Clearing does not silently resurrect the old selection.
+    await tester.tap(find.byKey(const ValueKey('capture-filter-clear')));
+    await tester.pump();
+    expect(source.selected, -1);
+    expect(find.textContaining('/items'), findsOneWidget);
+  });
+
+  testWidgets('Up/Down step through the filtered rows only', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()..storedExchanges = _filterRows();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('filter-method-get')));
+    await tester.pump();
+    expect(source.selected, -1);
+
+    // Indices 0 and 2 are GET; the POST at index 1 is skipped.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(source.selected, 0);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(source.selected, 2);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(source.selected, 2, reason: 'clamped at the last visible row');
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pump();
+    expect(source.selected, 0);
+  });
+
+  testWidgets('saved views save, apply and delete through a temp store', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final directory = Directory.systemTemp.createTempSync('htk-views-widget');
+    addTearDown(() {
+      if (directory.existsSync()) directory.deleteSync(recursive: true);
+    });
+    final path = '${directory.path}/.htk/views.json';
+
+    final client = _FakeClient()..storedExchanges = _filterRows();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source, viewsPath: path));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('filter-method-post')));
+    await tester.pump();
+    await tester.enterText(
+      find.byKey(const ValueKey('capture-host-filter')),
+      'api.example.com',
+    );
+    await tester.pump();
+    expect(find.text('1 / 3'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('capture-views')));
+    await tester.pump();
+    expect(find.text('SAVED VIEWS'), findsOneWidget);
+    expect(find.text('No saved views yet'), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('capture-view-name')),
+      'API orders',
+    );
+    await tester.tap(find.byKey(const ValueKey('capture-view-save')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('API orders'), findsOneWidget);
+    expect(File(path).existsSync(), isTrue);
+    expect(File(path).readAsStringSync(), contains('API orders'));
+    expect(File(path).readAsStringSync(), contains('api.example.com'));
+
+    await tester.tap(find.byKey(const ValueKey('capture-views-close')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('capture-filter-clear')));
+    await tester.pump();
+    expect(find.text('3 / 3'), findsOneWidget);
+
+    // Re-opening and applying restores the saved host/method filter.
+    await tester.tap(find.byKey(const ValueKey('capture-views')));
+    await tester.pump();
+    await tester.tap(
+      find.byKey(const ValueKey('capture-view-apply-API orders')),
+    );
+    await tester.pump();
+    expect(find.text('1 / 3'), findsOneWidget);
+    expect(find.textContaining('/orders'), findsOneWidget);
+    expect(find.textContaining('/items'), findsNothing);
+
+    // Delete persists the empty list.
+    await tester.tap(find.byKey(const ValueKey('capture-views')));
+    await tester.pump();
+    await tester.tap(
+      find.byKey(const ValueKey('capture-view-delete-API orders')),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('No saved views yet'), findsOneWidget);
+    expect(File(path).readAsStringSync(), isNot(contains('API orders')));
   });
 }

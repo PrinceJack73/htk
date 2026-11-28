@@ -116,6 +116,25 @@ Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are
   adds/removes headers; response headers are edited/removed on the wire; an h2 client receives a mock; a
   hand edit of `rules.json` changes the mock status after reload.
 
+## S1ad — Capture filter bar + saved views: **PASS**
+
+- The list gained a client-side filter bar between the column header and the rows: method
+  (Any/GET/POST/PUT/PATCH/DELETE/Other), status class (Any/2xx/3xx/4xx/5xx) and case-insensitive host
+  contains. It filters whatever rows the screen currently holds, so it composes with daemon search; it shows
+  visible/total, a Clear action, and a dedicated “No requests match the filters” empty state with Clear.
+- Selection is remapped whenever a filter changes: the selected source row stays selected while visible and
+  is cleared otherwise. Up/Down navigation, reveal-on-step and follow all operate on the filtered list. A
+  selection that stops matching after a live status update is cleared on the next frame as well.
+- Saved views: the filter bar's **Views** panel saves the current filter under a name, applies a saved view
+  and deletes one. The store is `~/.htk/views.json` (parent directories created on demand); missing,
+  unreadable or malformed files fall back to an empty list, and the path is injectable for tests.
+- UI-only: no proto, daemon or core changes; no new packages.
+- Verified: `test/capture_filter_test.dart` covers every method/status dimension, combinations,
+  case-insensitive and trimmed host matching, source-index preservation, JSON tolerance and temp-path
+  save/load; widget tests cover method/status/host filtering, Clear, the filtered empty state, selection
+  keep/clear, filtered keyboard navigation, and a save/apply/delete round-trip through a temp store.
+  `flutter analyze` clean; `flutter test` 62 passed, 1 skipped.
+
 ## S1ac — Rules follow-ups (cumulative, response rewrite, WebSockets, breakpoints): **PASS**
 
 - **Cumulative matching.** `RuleStore::matching_rules` returns every enabled match in file order and both
