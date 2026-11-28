@@ -89,6 +89,16 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1x — Upstream protocol in captures: **PASS**
+
+- `Exchange` gained a serde-defaulted `protocol` (`h2` / `http/1.1`); SQLite adds a migrated `protocol`
+  column, `StoredExchange` gained `http_version = 14`, and live `ExchangeStarted` events report it.
+- The inspector marks h2 exchanges with an `H2` badge and lists `Protocol` in Overview; stored/session rows
+  carry the value too, so historical and search-result rows badge correctly.
+- HAR export now reports `HTTP/2.0` for h2 exchanges instead of always `HTTP/1.1`.
+- Verified end to end: a Cloudflare exchange stored `h2`, a replay of it stored `http/1.1`, and the search
+  index/store round-trips the value.
+
 ## S1w — Desktop interaction polish: **PASS**
 
 - Cmd/Ctrl+F focuses the capture search, Escape clears it, and Up/Down step the selected row

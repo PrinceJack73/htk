@@ -12,6 +12,7 @@ class CapturedExchange {
     required this.host,
     required this.path,
     this.scheme = '',
+    this.protocol = 'http/1.1',
     required this.size,
     required this.durationMs,
     required this.requestHeaders,
@@ -27,6 +28,9 @@ class CapturedExchange {
 
   /// `http` or `https` when the daemon knows it; empty for sample rows.
   final String scheme;
+
+  /// Upstream protocol: `h2` or `http/1.1`.
+  final String protocol;
   final String size;
   final int durationMs;
   final Map<String, String> requestHeaders;

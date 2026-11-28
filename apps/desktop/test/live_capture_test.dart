@@ -156,7 +156,12 @@ class _FakeSystem implements SystemIntegration {
   }
 }
 
-CaptureEvent _started(String id, String method, String url) => CaptureEvent(
+CaptureEvent _started(
+  String id,
+  String method,
+  String url, {
+  String httpVersion = 'HTTP/1.1',
+}) => CaptureEvent(
   sessionId: 'sess_test',
   sequence: Int64(1),
   started: ExchangeStarted(
@@ -164,6 +169,7 @@ CaptureEvent _started(String id, String method, String url) => CaptureEvent(
     startedAtUnixMs: Int64(1764342130000),
     method: method,
     url: url,
+    httpVersion: httpVersion,
     tls: url.startsWith('https'),
   ),
 );
@@ -284,6 +290,7 @@ void main() {
           method: 'GET',
           url: 'https://stored.example/a',
           status: 200,
+          httpVersion: 'h2',
           durationMs: Int64(12),
           responseBodyBytes: Int64(5),
           requestHeaders: [Header(name: 'accept', value: '*/*')],
@@ -300,6 +307,7 @@ void main() {
     expect(source.rows, hasLength(1));
     expect(source.rows.single.host, 'stored.example');
     expect(source.rows.single.status, 200);
+    expect(source.rows.single.protocol, 'h2');
 
     await source.selectSession('sess_test');
     expect(source.rows, hasLength(1));
@@ -372,6 +380,41 @@ void main() {
     expect(find.text('sess_test'), findsOneWidget);
     expect(find.text('1 req'), findsOneWidget);
     expect(find.text('current'), findsOneWidget);
+  });
+
+  testWidgets('marks an HTTP/2 upstream exchange', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started(
+        'ex_h2',
+        'GET',
+        'https://api.example.com/items',
+        httpVersion: 'h2',
+      ),
+    );
+    client.controller.add(_headers('ex_h2', 200));
+    client.controller.add(_completed('ex_h2', 200, 16, 'blob_1'));
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.textContaining('api.example.com').last);
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('H2'), findsOneWidget);
+
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+    expect(find.text('h2'), findsOneWidget);
   });
 
   testWidgets('replays the selected exchange', (tester) async {

@@ -91,6 +91,7 @@ impl Store {
                 url TEXT NOT NULL,
                 host TEXT NOT NULL,
                 status INTEGER NOT NULL,
+                protocol TEXT NOT NULL DEFAULT 'http/1.1',
                 request_body_bytes INTEGER NOT NULL,
                 response_body_bytes INTEGER NOT NULL,
                 client TEXT NOT NULL,
@@ -145,6 +146,21 @@ impl Store {
         };
         if !has_session {
             db.execute_batch("ALTER TABLE exchanges ADD COLUMN session_id TEXT")?;
+        }
+
+        // Phase 3 migration: exchanges remember their upstream protocol.
+        let has_protocol = {
+            let mut statement = db.prepare("PRAGMA table_info(exchanges)")?;
+            let names: Vec<String> = statement
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            names.iter().any(|name| name == "protocol")
+        };
+        if !has_protocol {
+            db.execute_batch(
+                "ALTER TABLE exchanges ADD COLUMN protocol TEXT NOT NULL DEFAULT 'http/1.1'",
+            )?;
         }
 
         // REPLACE on an existing exchange must fire the search index's delete
@@ -361,10 +377,10 @@ impl Store {
         {
             let mut insert = transaction.prepare_cached(
                 "INSERT OR REPLACE INTO exchanges (
-                    id, started_at, duration_ms, tls, method, url, host, status,
+                    id, started_at, duration_ms, tls, method, url, host, status, protocol,
                     request_body_bytes, response_body_bytes, client,
                     request_headers, response_headers, request_blob, response_blob, session_id
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
             )?;
 
             for exchange in exchanges {
@@ -380,6 +396,7 @@ impl Store {
                     exchange.url,
                     host,
                     exchange.status as i64,
+                    exchange.protocol,
                     exchange.request_body_bytes as i64,
                     exchange.response_body_bytes as i64,
                     exchange.client,
@@ -681,13 +698,14 @@ impl Store {
 
 const EXCHANGE_COLUMNS: &str = "id, started_at, duration_ms, tls, method, url, status,
         request_body_bytes, response_body_bytes, client,
-        request_headers, response_headers, request_blob, response_blob, session_id";
+        request_headers, response_headers, request_blob, response_blob, session_id,
+        protocol";
 
 /// Same columns, qualified for joins against the search index.
 const EXCHANGE_COLUMNS_ALIASED: &str = "e.id, e.started_at, e.duration_ms, e.tls, e.method,
         e.url, e.status, e.request_body_bytes, e.response_body_bytes, e.client,
         e.request_headers, e.response_headers, e.request_blob, e.response_blob,
-        e.session_id";
+        e.session_id, e.protocol";
 
 /// Turn free text into an FTS5 query: every whitespace token becomes a quoted
 /// prefix phrase, AND-ed together. Punctuation-only tokens are dropped; `None`
@@ -718,6 +736,7 @@ fn row_to_exchange(row: &rusqlite::Row<'_>) -> rusqlite::Result<Exchange> {
         method: row.get(4)?,
         url: row.get(5)?,
         status: row.get::<_, i64>(6)? as u16,
+        protocol: row.get(15)?,
         request_body_bytes: row.get::<_, i64>(7)? as usize,
         response_body_bytes: row.get::<_, i64>(8)? as usize,
         client: row.get(9)?,
@@ -781,6 +800,7 @@ mod tests {
             method: "GET".to_string(),
             url: "https://example.com/a?b=1".to_string(),
             status: 200,
+            protocol: "http/1.1".to_string(),
             request_headers: vec![("Accept".to_string(), "*/*".to_string())],
             response_headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
             request_body_bytes: 0,
@@ -795,12 +815,15 @@ mod tests {
     #[test]
     fn stores_and_reads_exchanges() {
         let store = temp_store("exchanges");
-        store.insert(&exchange("ex_1")).expect("insert");
+        let mut first = exchange("ex_1");
+        first.protocol = "h2".to_string();
+        store.insert(&first).expect("insert");
         let rows = store.recent(10).expect("recent");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "ex_1");
         assert_eq!(rows[0].url, "https://example.com/a?b=1");
         assert_eq!(rows[0].request_headers.len(), 1);
+        assert_eq!(rows[0].protocol, "h2");
     }
 
     #[test]

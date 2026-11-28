@@ -2341,6 +2341,7 @@ class StoredExchange extends $pb.GeneratedMessage {
     $core.Iterable<Header>? responseHeaders,
     BlobRef? requestBody,
     BlobRef? responseBody,
+    $core.String? httpVersion,
   }) {
     final result = StoredExchange._();
     if (id != null) result.id = id;
@@ -2356,6 +2357,7 @@ class StoredExchange extends $pb.GeneratedMessage {
     if (responseHeaders != null) result.responseHeaders.addAll(responseHeaders);
     if (requestBody != null) result.requestBody = requestBody;
     if (responseBody != null) result.responseBody = responseBody;
+    if (httpVersion != null) result.httpVersion = httpVersion;
     return result;
   }
 
@@ -2395,6 +2397,7 @@ class StoredExchange extends $pb.GeneratedMessage {
         subBuilder: BlobRef.$_createMessage)
     ..aOM<BlobRef>(13, _omitFieldNames ? '' : 'responseBody',
         subBuilder: BlobRef.$_createMessage)
+    ..aOS(14, _omitFieldNames ? '' : 'httpVersion')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -2527,6 +2530,16 @@ class StoredExchange extends $pb.GeneratedMessage {
   void clearResponseBody() => $_clearField(13);
   @$pb.TagNumber(13)
   BlobRef ensureResponseBody() => $_ensure(12);
+
+  /// Upstream protocol that carried the exchange: `h2` or `http/1.1`.
+  @$pb.TagNumber(14)
+  $core.String get httpVersion => $_getSZ(13);
+  @$pb.TagNumber(14)
+  set httpVersion($core.String value) => $_setString(13, value);
+  @$pb.TagNumber(14)
+  $core.bool hasHttpVersion() => $_has(13);
+  @$pb.TagNumber(14)
+  void clearHttpVersion() => $_clearField(14);
 }
 
 class StreamEventsRequest extends $pb.GeneratedMessage {

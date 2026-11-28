@@ -1126,6 +1126,7 @@ fn record_exchange(
         method: meta.method.clone(),
         url: meta.url.clone(),
         status,
+        protocol: protocol.to_string(),
         request_headers: redact(&meta.headers),
         response_headers: redact(response_headers),
         request_body_bytes: meta.request_body_len,

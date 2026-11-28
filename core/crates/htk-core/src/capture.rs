@@ -46,6 +46,9 @@ pub struct Exchange {
     pub method: String,
     pub url: String,
     pub status: u16,
+    /// Upstream protocol that carried this exchange: `h2` or `http/1.1`.
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
     pub request_headers: Vec<(String, String)>,
     pub response_headers: Vec<(String, String)>,
     pub request_body_bytes: usize,
@@ -57,6 +60,12 @@ pub struct Exchange {
     pub request_body: Option<BlobRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_body: Option<BlobRef>,
+}
+
+// Referenced by serde's generated Deserialize impl for old JSONL rows.
+#[allow(dead_code)]
+fn default_protocol() -> String {
+    "http/1.1".to_string()
 }
 
 #[derive(Clone)]
@@ -570,6 +579,7 @@ mod tests {
             method: "GET".to_string(),
             url: "http://example.com/".to_string(),
             status: 200,
+            protocol: "http/1.1".to_string(),
             request_headers: Vec::new(),
             response_headers: Vec::new(),
             request_body_bytes: 0,

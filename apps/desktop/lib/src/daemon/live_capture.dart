@@ -29,6 +29,7 @@ class _LiveExchange {
   final String time;
   final bool tls;
 
+  String protocol = 'http/1.1';
   int status = 0;
   int durationMs = 0;
   int responseBytes = 0;
@@ -160,6 +161,9 @@ class LiveCaptureSource extends ChangeNotifier {
             tls: stored.tls,
           )
           ..status = stored.status
+          ..protocol = stored.httpVersion.isEmpty
+              ? 'http/1.1'
+              : stored.httpVersion
           ..durationMs = stored.durationMs.toInt()
           ..responseBytes = stored.responseBodyBytes.toInt()
           ..requestHeaders = _toMap(stored.requestHeaders)
@@ -386,13 +390,17 @@ class LiveCaptureSource extends ChangeNotifier {
     switch (event.whichEvent()) {
       case CaptureEvent_Event.started:
         final started = event.started;
-        final exchange = _LiveExchange(
-          id: started.exchangeId,
-          method: started.method,
-          url: started.url,
-          time: _formatTime(started.startedAtUnixMs.toInt()),
-          tls: started.tls,
-        );
+        final exchange =
+            _LiveExchange(
+                id: started.exchangeId,
+                method: started.method,
+                url: started.url,
+                time: _formatTime(started.startedAtUnixMs.toInt()),
+                tls: started.tls,
+              )
+              ..protocol = started.httpVersion.isEmpty
+                  ? 'http/1.1'
+                  : started.httpVersion;
         _index[exchange.id] = _rows.length;
         _exchanges[exchange.id] = exchange;
         _order.add(exchange.id);
@@ -455,6 +463,7 @@ class LiveCaptureSource extends ChangeNotifier {
       host: uri?.host ?? '',
       path: path,
       scheme: uri?.scheme ?? '',
+      protocol: exchange.protocol,
       size: exchange.responseBytes > 0 ? _bytes(exchange.responseBytes) : '—',
       durationMs: exchange.durationMs,
       requestHeaders: exchange.requestHeaders,

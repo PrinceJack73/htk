@@ -374,6 +374,11 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     await _source?.select(index);
   }
 
+  static bool _isHttp2(CapturedExchange exchange) {
+    final protocol = exchange.protocol.toLowerCase();
+    return protocol == 'h2' || protocol.startsWith('http/2');
+  }
+
   static bool _isWebSocket(CapturedExchange exchange) =>
       exchange.status == 101 ||
       exchange.responseHeaders['upgrade']?.toLowerCase() == 'websocket';
@@ -824,6 +829,26 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                 Row(
                   children: [
                     MethodPill(exchange.method),
+                    if (_isHttp2(exchange)) ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.signal.withValues(alpha: 0.10),
+                          borderRadius: const BorderRadius.all(HtkRadius.pill),
+                          border: Border.all(
+                            color: c.signal.withValues(alpha: 0.25),
+                          ),
+                        ),
+                        child: Text(
+                          'H2',
+                          style: HtkType.pill.copyWith(color: c.signal),
+                        ),
+                      ),
+                    ],
                     if (exchange.responseHeaders['upgrade']?.toLowerCase() ==
                         'websocket') ...[
                       const SizedBox(width: 6),
@@ -1987,6 +2012,7 @@ class _OverviewTabState extends State<_OverviewTab> {
               // Shown with the same inferred scheme Copy URL uses.
               ('URL', _url),
               ('Status', '${exchange.status}'),
+              ('Protocol', exchange.protocol),
               ('Duration', '${exchange.durationMs} ms'),
               ('Size', exchange.size),
             ],

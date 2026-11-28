@@ -242,6 +242,8 @@ message StoredExchange {
   repeated Header response_headers = 11;
   BlobRef request_body = 12;
   BlobRef response_body = 13;
+  // Upstream protocol that carried the exchange: `h2` or `http/1.1`.
+  string http_version = 14;
 }
 
 message StreamEventsRequest {

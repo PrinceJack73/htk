@@ -21,6 +21,7 @@ the capture UI still needs to be built out.
 | Session picker | command-bar session chip opens a list with state and counts; selecting loads the stored exchanges and follows live updates only for the active session |
 | Pause/resume + auto-follow | toolbar toggle; pause keeps the session and subscription, resume continues it; Follow is scroll-aware (turns off when you scroll away from the bottom and back on when you return) and scrolls to new rows |
 | Keyboard navigation | Cmd/Ctrl+F focuses search, Escape clears it, Up/Down step the row selection (clamped) and keep the row visible; arrows are ignored while a text field has focus |
+| Upstream protocol | the inspector shows an `H2` badge for HTTP/2 origin exchanges and an Overview `Protocol` row (`h2` / `http/1.1`); the value travels with live events and stored rows |
 | Copy actions | Overview copies the absolute URL or a `curl -X … -H …` command; header values with quotes/newlines are skipped and hop-by-hop headers are omitted |
 | Session picker details | relative start time (`2m ago` … date) and a `current` marker; paused-and-empty shows a Resume empty state |
 | System integration panel | **System** button: enable/disable the macOS system proxy for the primary service and trust/remove the CA, with status detection |

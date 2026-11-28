@@ -726,6 +726,7 @@ const StoredExchange$json = {
       '6': '.htk.v1.BlobRef',
       '10': 'responseBody'
     },
+    {'1': 'http_version', '3': 14, '4': 1, '5': 9, '10': 'httpVersion'},
   ],
 };
 
@@ -740,7 +741,7 @@ final $typed_data.Uint8List storedExchangeDescriptor = $convert.base64Decode(
     'cXVlc3RIZWFkZXJzEjkKEHJlc3BvbnNlX2hlYWRlcnMYCyADKAsyDi5odGsudjEuSGVhZGVyUg'
     '9yZXNwb25zZUhlYWRlcnMSMgoMcmVxdWVzdF9ib2R5GAwgASgLMg8uaHRrLnYxLkJsb2JSZWZS'
     'C3JlcXVlc3RCb2R5EjQKDXJlc3BvbnNlX2JvZHkYDSABKAsyDy5odGsudjEuQmxvYlJlZlIMcm'
-    'VzcG9uc2VCb2R5');
+    'VzcG9uc2VCb2R5EiEKDGh0dHBfdmVyc2lvbhgOIAEoCVILaHR0cFZlcnNpb24=');
 
 @$core.Deprecated('Use streamEventsRequestDescriptor instead')
 const StreamEventsRequest$json = {

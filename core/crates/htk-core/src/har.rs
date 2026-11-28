@@ -197,7 +197,7 @@ fn entry(exchange: &Exchange, page_id: &str, store: &Store) -> Result<Entry> {
         request: Request {
             method: exchange.method.clone(),
             url: exchange.url.clone(),
-            http_version: "HTTP/1.1".to_string(),
+            http_version: har_http_version(&exchange.protocol),
             headers: name_values(&exchange.request_headers),
             query_string: query_string(&exchange.url),
             cookies: cookies(
@@ -214,7 +214,7 @@ fn entry(exchange: &Exchange, page_id: &str, store: &Store) -> Result<Entry> {
         response: Response {
             status: exchange.status,
             status_text: reason_phrase(exchange.status).to_string(),
-            http_version: "HTTP/1.1".to_string(),
+            http_version: har_http_version(&exchange.protocol),
             headers: name_values(&exchange.response_headers),
             content: Content {
                 size: response_body.len() as u64,
@@ -369,6 +369,15 @@ fn server_ip(url: &str) -> Option<String> {
         .map(|ip| ip.to_string())
 }
 
+/// HAR names HTTP/2 as `HTTP/2.0`; everything else we speak is HTTP/1.1.
+fn har_http_version(protocol: &str) -> String {
+    if protocol == "h2" {
+        "HTTP/2.0".to_string()
+    } else {
+        "HTTP/1.1".to_string()
+    }
+}
+
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         100 => "Continue",
@@ -436,6 +445,7 @@ mod tests {
             method: "GET".to_string(),
             url: url.to_string(),
             status: 200,
+            protocol: "http/1.1".to_string(),
             request_headers: vec![
                 ("Accept".to_string(), "*/*".to_string()),
                 ("Cookie".to_string(), "a=1; b=2".to_string()),

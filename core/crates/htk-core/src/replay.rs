@@ -385,6 +385,7 @@ mod tests {
             method: "POST".to_string(),
             url: url.to_string(),
             status: 200,
+            protocol: "http/1.1".to_string(),
             request_headers: vec![
                 ("Host".to_string(), "stale.example".to_string()),
                 ("Connection".to_string(), "keep-alive".to_string()),
