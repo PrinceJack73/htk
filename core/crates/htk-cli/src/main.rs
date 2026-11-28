@@ -134,6 +134,26 @@ enum Command {
         token_file: String,
     },
 
+    /// Pause recording without closing the session.
+    Pause {
+        #[arg(long, default_value = "~/.htk/htk.sock")]
+        socket: String,
+        #[arg(long)]
+        grpc: Option<SocketAddr>,
+        #[arg(long, default_value = "~/.htk/daemon-token")]
+        token_file: String,
+    },
+
+    /// Resume the paused session.
+    Resume {
+        #[arg(long, default_value = "~/.htk/htk.sock")]
+        socket: String,
+        #[arg(long)]
+        grpc: Option<SocketAddr>,
+        #[arg(long, default_value = "~/.htk/daemon-token")]
+        token_file: String,
+    },
+
     /// List recording sessions.
     Sessions {
         #[arg(long, default_value = "~/.htk/htk.sock")]
@@ -319,6 +339,32 @@ async fn main() -> Result<()> {
             let session = daemon::stop_capture(transport, &expand(token_file)).await?;
             println!(
                 "stopped {} — {} requests, {} bytes",
+                session.id, session.request_count, session.bytes_captured
+            );
+            Ok(())
+        }
+        Command::Pause {
+            socket,
+            grpc,
+            token_file,
+        } => {
+            let transport = transport(grpc, socket);
+            let session = daemon::pause_capture(transport, &expand(token_file)).await?;
+            println!(
+                "paused {} — {} requests, {} bytes",
+                session.id, session.request_count, session.bytes_captured
+            );
+            Ok(())
+        }
+        Command::Resume {
+            socket,
+            grpc,
+            token_file,
+        } => {
+            let transport = transport(grpc, socket);
+            let session = daemon::resume_capture(transport, &expand(token_file)).await?;
+            println!(
+                "resumed {} — {} requests, {} bytes",
                 session.id, session.request_count, session.bytes_captured
             );
             Ok(())

@@ -470,6 +470,18 @@ final $typed_data.Uint8List stopSessionRequestDescriptor =
     $convert.base64Decode(
         'ChJTdG9wU2Vzc2lvblJlcXVlc3QSHQoKc2Vzc2lvbl9pZBgBIAEoCVIJc2Vzc2lvbklk');
 
+@$core.Deprecated('Use sessionControlRequestDescriptor instead')
+const SessionControlRequest$json = {
+  '1': 'SessionControlRequest',
+  '2': [
+    {'1': 'session_id', '3': 1, '4': 1, '5': 9, '10': 'sessionId'},
+  ],
+};
+
+/// Descriptor for `SessionControlRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List sessionControlRequestDescriptor = $convert.base64Decode(
+    'ChVTZXNzaW9uQ29udHJvbFJlcXVlc3QSHQoKc2Vzc2lvbl9pZBgBIAEoCVIJc2Vzc2lvbklk');
+
 @$core.Deprecated('Use listSessionsRequestDescriptor instead')
 const ListSessionsRequest$json = {
   '1': 'ListSessionsRequest',

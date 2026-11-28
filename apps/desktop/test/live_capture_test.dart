@@ -14,10 +14,23 @@ import 'package:htk_desktop/src/proto/htk.pb.dart';
 class _FakeClient implements CaptureClient {
   final controller = StreamController<CaptureEvent>.broadcast();
   String? requestedBlob;
+  bool paused = false;
 
   @override
   Future<Session> startSession({String name = 'desktop'}) async =>
       Session(id: 'sess_test', name: name);
+
+  @override
+  Future<Session> pauseSession() async {
+    paused = true;
+    return Session(id: 'sess_test');
+  }
+
+  @override
+  Future<Session> resumeSession() async {
+    paused = false;
+    return Session(id: 'sess_test');
+  }
 
   @override
   Stream<CaptureEvent> events({Filter? filter, String sessionId = ''}) =>
@@ -106,6 +119,13 @@ void main() {
     expect(source.selectedBody, contains('"ok": true'));
     expect(source.selectedExchange?.responseBody, contains('"id": 1'));
 
+    await source.pause();
+    expect(source.recording, isFalse);
+    expect(client.paused, isTrue);
+    await source.resume();
+    expect(source.recording, isTrue);
+    expect(client.paused, isFalse);
+
     source.dispose();
   });
 
@@ -133,7 +153,12 @@ void main() {
     expect(find.text('LIVE'), findsOneWidget);
     expect(find.text('1 requests'), findsWidgets);
     expect(find.textContaining('api.example.com'), findsWidgets);
+    expect(find.text('Follow'), findsOneWidget);
 
+    expect(find.text('Pause'), findsOneWidget);
+    await tester.tap(find.text('Pause'));
+    await tester.pump();
+    expect(find.text('Resume'), findsOneWidget);
     expect(find.text('GET'), findsWidgets);
   });
 }

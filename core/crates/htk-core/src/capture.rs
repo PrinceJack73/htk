@@ -314,6 +314,30 @@ impl CaptureBus {
         }
     }
 
+    /// Stop recording without closing the session; events resume in place.
+    pub fn pause_session(&self) -> anyhow::Result<Option<SessionRow>> {
+        if self.store.is_none() {
+            bail!("session control requires a store");
+        }
+        let active = self.active_session();
+        if active.is_some() {
+            self.recording.store(false, Ordering::Relaxed);
+        }
+        Ok(active)
+    }
+
+    /// Continue a paused session.
+    pub fn resume_session(&self) -> anyhow::Result<Option<SessionRow>> {
+        if self.store.is_none() {
+            bail!("session control requires a store");
+        }
+        let active = self.active_session();
+        if active.is_some() {
+            self.recording.store(true, Ordering::Relaxed);
+        }
+        Ok(active)
+    }
+
     pub fn active_session(&self) -> Option<SessionRow> {
         self.active.lock().expect("active lock").clone()
     }

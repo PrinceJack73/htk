@@ -14,7 +14,7 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | SQLite metadata store (WAL) + content-addressed zstd blob store | `Store` unit tests; `~/.htk/store/{htk.db,blobs}` |
 | Bounded body capture (≤ 1 MiB), de-chunked before storage | 589 B chunked response stored as a 577 B blob, starting `<!doctype` |
 | `GetBlobRange` + `htk get-blob` | full body and byte ranges fetched over UDS |
-| Session control: start/stop, capture pause, per-session counts | `htk start/stop/sessions`; requests while stopped are relayed but not recorded |
+| Session control: start/stop/pause/resume, per-session counts | `htk start/stop/pause/resume/sessions`; paused requests are relayed but not recorded, and resume keeps the same session |
 | Session-scoped event streaming | `StreamEvents` rejects unknown sessions and filters by `exchange.session_id` |
 | Persistent CA (key + cert reused across restarts, key 0600) | identical `ca.pem` hash across two daemon runs; HTTPS still verifies after restart |
 | Bounded, batched capture writer; JSONL + SQLite off the request path | `capture.rs` / `store.rs` tests; `docs/phase-1/batching.md` |

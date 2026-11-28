@@ -55,6 +55,7 @@ class LiveCaptureSource extends ChangeNotifier {
   String? error;
   int droppedEvents = 0;
   bool connected = false;
+  bool recording = false;
   int selected = -1;
 
   static Future<LiveCaptureSource> connect({String? host, int? port}) async {
@@ -80,6 +81,7 @@ class LiveCaptureSource extends ChangeNotifier {
         final session = await client.startSession(name: 'desktop');
         sessionId = session.id;
         connected = true;
+        recording = true;
         _subscription = client.events(sessionId: session.id).listen(
               _onEvent,
               onError: (Object exception) {
@@ -107,6 +109,32 @@ class LiveCaptureSource extends ChangeNotifier {
 
   /// User-initiated retry from the error panel.
   Future<void> reconnect() => start();
+
+  /// Stop recording but keep the session and the subscription.
+  Future<void> pause() async {
+    if (!connected || !recording) return;
+    try {
+      await client.pauseSession();
+      recording = false;
+      notifyListeners();
+    } catch (exception) {
+      error = '$exception';
+      notifyListeners();
+    }
+  }
+
+  /// Continue the paused session.
+  Future<void> resume() async {
+    if (!connected || recording) return;
+    try {
+      await client.resumeSession();
+      recording = true;
+      notifyListeners();
+    } catch (exception) {
+      error = '$exception';
+      notifyListeners();
+    }
+  }
 
   List<CapturedExchange> get rows => List.unmodifiable(_rows);
 

@@ -46,6 +46,21 @@ class CaptureServiceClient extends $grpc.Client {
     return $createUnaryCall(_$stopSession, request, options: options);
   }
 
+  /// Pause keeps the session open (state PAUSED); resume continues it.
+  $grpc.ResponseFuture<$0.Session> pauseSession(
+    $0.SessionControlRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$pauseSession, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.Session> resumeSession(
+    $0.SessionControlRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$resumeSession, request, options: options);
+  }
+
   $grpc.ResponseFuture<$0.ListSessionsResponse> listSessions(
     $0.ListSessionsRequest request, {
     $grpc.CallOptions? options,
@@ -102,6 +117,16 @@ class CaptureServiceClient extends $grpc.Client {
           '/htk.v1.CaptureService/StopSession',
           ($0.StopSessionRequest value) => value.writeToBuffer(),
           $0.Session.fromBuffer);
+  static final _$pauseSession =
+      $grpc.ClientMethod<$0.SessionControlRequest, $0.Session>(
+          '/htk.v1.CaptureService/PauseSession',
+          ($0.SessionControlRequest value) => value.writeToBuffer(),
+          $0.Session.fromBuffer);
+  static final _$resumeSession =
+      $grpc.ClientMethod<$0.SessionControlRequest, $0.Session>(
+          '/htk.v1.CaptureService/ResumeSession',
+          ($0.SessionControlRequest value) => value.writeToBuffer(),
+          $0.Session.fromBuffer);
   static final _$listSessions =
       $grpc.ClientMethod<$0.ListSessionsRequest, $0.ListSessionsResponse>(
           '/htk.v1.CaptureService/ListSessions',
@@ -154,6 +179,22 @@ abstract class CaptureServiceBase extends $grpc.Service {
         false,
         ($core.List<$core.int> value) =>
             $0.StopSessionRequest.fromBuffer(value),
+        ($0.Session value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.SessionControlRequest, $0.Session>(
+        'PauseSession',
+        pauseSession_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.SessionControlRequest.fromBuffer(value),
+        ($0.Session value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.SessionControlRequest, $0.Session>(
+        'ResumeSession',
+        resumeSession_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.SessionControlRequest.fromBuffer(value),
         ($0.Session value) => value.writeToBuffer()));
     $addMethod(
         $grpc.ServiceMethod<$0.ListSessionsRequest, $0.ListSessionsResponse>(
@@ -222,6 +263,22 @@ abstract class CaptureServiceBase extends $grpc.Service {
 
   $async.Future<$0.Session> stopSession(
       $grpc.ServiceCall call, $0.StopSessionRequest request);
+
+  $async.Future<$0.Session> pauseSession_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.SessionControlRequest> $request) async {
+    return pauseSession($call, await $request);
+  }
+
+  $async.Future<$0.Session> pauseSession(
+      $grpc.ServiceCall call, $0.SessionControlRequest request);
+
+  $async.Future<$0.Session> resumeSession_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.SessionControlRequest> $request) async {
+    return resumeSession($call, await $request);
+  }
+
+  $async.Future<$0.Session> resumeSession(
+      $grpc.ServiceCall call, $0.SessionControlRequest request);
 
   $async.Future<$0.ListSessionsResponse> listSessions_Pre(
       $grpc.ServiceCall $call,

@@ -143,6 +143,9 @@ message BlobChunk {
 service CaptureService {
   rpc StartSession(StartSessionRequest) returns (Session);
   rpc StopSession(StopSessionRequest) returns (Session);
+  // Pause keeps the session open (state PAUSED); resume continues it.
+  rpc PauseSession(SessionControlRequest) returns (Session);
+  rpc ResumeSession(SessionControlRequest) returns (Session);
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
   rpc StreamEvents(StreamEventsRequest) returns (stream CaptureEvent);
   rpc GetBlobRange(GetBlobRangeRequest) returns (BlobChunk);
@@ -157,6 +160,10 @@ message StartSessionRequest {
 }
 
 message StopSessionRequest {
+  string session_id = 1;
+}
+
+message SessionControlRequest {
   string session_id = 1;
 }
 

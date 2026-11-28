@@ -30,6 +30,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   LiveCaptureSource? _source;
   String? _error;
   bool _connecting = true;
+  bool _follow = true;
+  int _lastRowCount = 0;
+  final ScrollController _scroll = ScrollController();
   _InspectorTab _tab = _InspectorTab.body;
 
   @override
@@ -50,6 +53,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         _source = source;
         _connecting = false;
       });
+      _lastRowCount = source.rows.length;
     } catch (exception) {
       if (!mounted) return;
       setState(() {
@@ -60,7 +64,16 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   }
 
   void _onSourceChanged() {
+    final count = _source?.rows.length ?? 0;
+    final grew = count > _lastRowCount;
+    _lastRowCount = count;
     if (mounted) setState(() {});
+    if (grew && _follow && _scroll.hasClients) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_scroll.hasClients) return;
+        _scroll.jumpTo(_scroll.position.maxScrollExtent);
+      });
+    }
   }
 
   Future<void> _retry() async {
@@ -75,6 +88,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   void dispose() {
     _source?.removeListener(_onSourceChanged);
     _source?.dispose();
+    _scroll.dispose();
     super.dispose();
   }
 
@@ -85,7 +99,11 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       color: c.canvas,
       child: Column(
         children: [
-          _CommandBar(source: _source),
+          _CommandBar(
+            source: _source,
+            follow: _follow,
+            onToggleFollow: () => setState(() => _follow = !_follow),
+          ),
           const Hairline(),
           Expanded(
             child: Row(
@@ -151,6 +169,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                   detail: 'Send a request through the proxy to see it here.',
                 )
               : ListView.builder(
+                  controller: _scroll,
                   padding: EdgeInsets.zero,
                   itemExtent: HtkSize.row,
                   itemCount: rows.length,
@@ -320,9 +339,15 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
 }
 
 class _CommandBar extends StatelessWidget {
-  const _CommandBar({this.source});
+  const _CommandBar({
+    this.source,
+    this.follow = true,
+    this.onToggleFollow,
+  });
 
   final LiveCaptureSource? source;
+  final bool follow;
+  final VoidCallback? onToggleFollow;
 
   @override
   Widget build(BuildContext context) {
@@ -360,6 +385,25 @@ class _CommandBar extends StatelessWidget {
             ),
           ],
           const Spacer(),
+          if (source != null && source!.connected)
+            HtkButton(
+              label: source!.recording ? 'Pause' : 'Resume',
+              icon: source!.recording ? HtkIcon.pause : HtkIcon.play,
+              kind: source!.recording
+                  ? HtkButtonKind.outline
+                  : HtkButtonKind.signal,
+              onPressed: source!.recording ? source!.pause : source!.resume,
+            ),
+          const SizedBox(width: HtkSpace.x2),
+          HtkButton(
+            label: 'Follow',
+            kind: HtkButtonKind.quiet,
+            onPressed: onToggleFollow,
+            trailing: StatusDot(
+              color: follow ? c.signal : c.textTertiary,
+            ),
+          ),
+          const SizedBox(width: HtkSpace.x2),
           Text(
             '${source?.rows.length ?? 0} requests',
             style: HtkType.numeric.copyWith(color: c.textSecondary),
@@ -421,7 +465,9 @@ class _StatusBar extends StatelessWidget {
           SizedBox(height: 10, child: Hairline(axis: Axis.vertical)),
           const SizedBox(width: HtkSpace.x3),
           Text(
-            source?.error == null ? 'session active' : 'disconnected',
+            source == null
+                ? 'disconnected'
+                : (source.recording ? 'recording' : 'paused'),
             style: HtkType.numeric.copyWith(color: c.textTertiary),
           ),
           const Spacer(),

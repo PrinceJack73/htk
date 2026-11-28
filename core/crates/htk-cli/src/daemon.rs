@@ -22,8 +22,8 @@ use htk_proto::v1::{
     BlobChunk, CaptureEvent, CaptureStats, ExchangeCompleted, ExchangeHeaders, ExchangeStarted,
     ExportFormat, ExportSessionRequest, ExportSessionResponse, Filter, GetBlobRangeRequest,
     Header as ProtoHeader, ListSessionsRequest, ListSessionsResponse, ReplayExchangeRequest,
-    ReplayResult, Session, SessionState, StartSessionRequest, StopSessionRequest,
-    StreamEventsRequest, Timing, UpdateFilterRequest,
+    ReplayResult, Session, SessionControlRequest, SessionState, StartSessionRequest,
+    StopSessionRequest, StreamEventsRequest, Timing, UpdateFilterRequest,
 };
 use tokio::net::TcpStream;
 use tokio_stream::{Stream, StreamExt};
@@ -167,7 +167,7 @@ fn authorize<T>(request: &Request<T>, token: &str) -> Result<(), Status> {
     Ok(())
 }
 
-fn to_proto_session(session: &SessionRow) -> Session {
+fn to_proto_session(session: &SessionRow, recording: bool) -> Session {
     Session {
         id: session.id.clone(),
         name: session.name.clone(),
@@ -182,8 +182,10 @@ fn to_proto_session(session: &SessionRow) -> Session {
             .unwrap_or(0),
         state: if session.ended_at.is_some() {
             SessionState::Closed as i32
-        } else {
+        } else if recording {
             SessionState::Recording as i32
+        } else {
+            SessionState::Paused as i32
         },
         request_count: session.request_count,
         bytes_captured: session.bytes_captured,
@@ -297,7 +299,55 @@ impl CaptureService for Daemon {
             .capture
             .start_session(&name)
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
-        Ok(Response::new(to_proto_session(&session)))
+        Ok(Response::new(to_proto_session(&session, true)))
+    }
+
+    async fn pause_session(
+        &self,
+        request: Request<SessionControlRequest>,
+    ) -> Result<Response<Session>, Status> {
+        authorize(&request, &self.token)?;
+        let requested = request.into_inner().session_id;
+        let active = self.capture.active_session();
+        if !requested.is_empty()
+            && active
+                .as_ref()
+                .is_some_and(|session| session.id != requested)
+        {
+            return Err(Status::not_found("that session is not the active one"));
+        }
+        match self
+            .capture
+            .pause_session()
+            .map_err(|error| Status::internal(error.to_string()))?
+        {
+            Some(session) => Ok(Response::new(to_proto_session(&session, false))),
+            None => Err(Status::not_found("no active session to pause")),
+        }
+    }
+
+    async fn resume_session(
+        &self,
+        request: Request<SessionControlRequest>,
+    ) -> Result<Response<Session>, Status> {
+        authorize(&request, &self.token)?;
+        let requested = request.into_inner().session_id;
+        let active = self.capture.active_session();
+        if !requested.is_empty()
+            && active
+                .as_ref()
+                .is_some_and(|session| session.id != requested)
+        {
+            return Err(Status::not_found("that session is not the active one"));
+        }
+        match self
+            .capture
+            .resume_session()
+            .map_err(|error| Status::internal(error.to_string()))?
+        {
+            Some(session) => Ok(Response::new(to_proto_session(&session, true))),
+            None => Err(Status::not_found("no paused session to resume")),
+        }
     }
 
     async fn stop_session(
@@ -319,7 +369,7 @@ impl CaptureService for Daemon {
             .stop_session()
             .map_err(|error| Status::internal(error.to_string()))?
         {
-            Some(session) => Ok(Response::new(to_proto_session(&session))),
+            Some(session) => Ok(Response::new(to_proto_session(&session, false))),
             None => Err(Status::not_found("no session is recording")),
         }
     }
@@ -429,7 +479,7 @@ impl CaptureService for Daemon {
             .list_sessions(limit)
             .map_err(|error| Status::internal(error.to_string()))?
             .iter()
-            .map(to_proto_session)
+            .map(|session| to_proto_session(session, self.capture.is_recording()))
             .collect();
         Ok(Response::new(ListSessionsResponse { sessions }))
     }
@@ -688,6 +738,36 @@ pub async fn stop_capture(transport: Transport, token_file: &Path) -> Result<Ses
     let response = client
         .stop_session(authorized(
             StopSessionRequest {
+                session_id: String::new(),
+            },
+            &token,
+        )?)
+        .await?;
+    Ok(response.into_inner())
+}
+
+/// `htk pause` — stop recording without closing the session.
+pub async fn pause_capture(transport: Transport, token_file: &Path) -> Result<Session> {
+    let token = load_or_create_token(token_file)?;
+    let mut client = connect(&transport).await?;
+    let response = client
+        .pause_session(authorized(
+            SessionControlRequest {
+                session_id: String::new(),
+            },
+            &token,
+        )?)
+        .await?;
+    Ok(response.into_inner())
+}
+
+/// `htk resume` — continue the paused session.
+pub async fn resume_capture(transport: Transport, token_file: &Path) -> Result<Session> {
+    let token = load_or_create_token(token_file)?;
+    let mut client = connect(&transport).await?;
+    let response = client
+        .resume_session(authorized(
+            SessionControlRequest {
                 session_id: String::new(),
             },
             &token,

@@ -75,7 +75,9 @@ Recording is explicit:
 
 ```sh
 cargo run -p htk-cli -- start --name demo    # begin a session
-cargo run -p htk-cli -- stop                 # pause capture
+cargo run -p htk-cli -- pause                # stop recording, keep the session
+cargo run -p htk-cli -- resume               # continue it
+cargo run -p htk-cli -- stop                 # close it
 cargo run -p htk-cli -- sessions             # per-session request/byte counts
 ```
 

@@ -89,6 +89,15 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1m — Pause/resume: **PASS**
+
+- `PauseSession`/`ResumeSession` toggle recording without closing the session; `SessionState::Paused` is
+  reported and the active subscription keeps working.
+- `htk pause` / `htk resume` mirror it in the CLI.
+- Verified end to end in the Dart smoke test: capture → pause → request relays but adds no row → resume →
+  next request is captured in the same session.
+- UI: toolbar Pause/Resume plus an auto-follow toggle.
+
 ## S1l — Persistent CA: **PASS**
 
 - `Ca::load_or_create` reuses `<ca-dir>/ca-key.pem` (0600) and leaves `ca.pem` untouched when it exists.

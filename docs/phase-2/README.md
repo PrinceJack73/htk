@@ -11,6 +11,7 @@ the capture UI still needs to be built out.
 | Live model (`lib/src/daemon/live_capture.dart`) | maps events onto rows, lazy body fetch, dropped-event counter |
 | Live screen (`lib/screens/live_capture_screen.dart`) | virtualised list, header/body/overview inspector, connection states |
 | Entry point (`lib/live_main.dart`) | `flutter run -d macos -t lib/live_main.dart` |
+| Pause/resume + auto-follow | toolbar toggle; pause keeps the session and subscription, resume continues it; follow scrolls to new rows |
 
 The Phase 0 design spike (`lib/main.dart`) and its golden are untouched; the live screen reuses
 its design tokens, primitives and `CaptureRow`.
@@ -55,7 +56,7 @@ always re-check inside the built `.app`.
 ## Gaps
 
 - Only two screens: live list and inspector. Onboarding, cert wizard, rules, replay/export UI are not wired.
-- The list does not auto-scroll or follow new requests; no pause/resume control in the UI.
+- Follow is a toolbar toggle, not scroll-aware (scrolling up does not disable it).
 - No connection retry: a daemon restart requires reopening the view.
 - Header/body viewer is plain text (Monaco seam is S5).
 - Sessions are not selectable; the app attaches to the active one.

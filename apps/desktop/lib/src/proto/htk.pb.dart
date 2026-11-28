@@ -1540,6 +1540,65 @@ class StopSessionRequest extends $pb.GeneratedMessage {
   void clearSessionId() => $_clearField(1);
 }
 
+class SessionControlRequest extends $pb.GeneratedMessage {
+  factory SessionControlRequest({
+    $core.String? sessionId,
+  }) {
+    final result = SessionControlRequest._();
+    if (sessionId != null) result.sessionId = sessionId;
+    return result;
+  }
+
+  SessionControlRequest._();
+
+  factory SessionControlRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SessionControlRequest()..mergeFromBuffer(data, registry);
+  factory SessionControlRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SessionControlRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SessionControlRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: SessionControlRequest.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'sessionId')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SessionControlRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SessionControlRequest copyWith(
+          void Function(SessionControlRequest) updates) =>
+      super.copyWith((message) => updates(message as SessionControlRequest))
+          as SessionControlRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated(
+      'Use SessionControlRequest() / SessionControlRequest.new instead')
+  static SessionControlRequest create() => SessionControlRequest._();
+  static $pb.GeneratedMessage $_createMessage() => SessionControlRequest._();
+  @$core.override
+  SessionControlRequest createEmptyInstance() => SessionControlRequest._();
+  @$core.pragma('dart2js:noInline')
+  static SessionControlRequest getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<SessionControlRequest>(
+          SessionControlRequest.$_createMessage);
+  static SessionControlRequest? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get sessionId => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set sessionId($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasSessionId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearSessionId() => $_clearField(1);
+}
+
 class ListSessionsRequest extends $pb.GeneratedMessage {
   factory ListSessionsRequest({
     $core.int? limit,

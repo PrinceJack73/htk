@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
-# Phase 2 smoke: real daemon -> gRPC -> Dart client -> model -> body.
+# Phase 2 smoke: real daemon -> gRPC -> Dart client -> model -> body, plus
+# pause/resume semantics.
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 DESKTOP="$ROOT/apps/desktop"
 WORK="$(mktemp -d)"
-ORIGIN_PORT=19090
-DAEMON_PORT=8090
-PROXY_PORT=8081
+
+# Pick free ports so a developer daemon/app (or a stale test server) cannot
+# collide with the smoke run.
+free_port() {
+  python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+}
+ORIGIN_PORT="$(free_port)"
+DAEMON_PORT="$(free_port)"
+PROXY_PORT="$(free_port)"
 
 cleanup() {
   kill "${DAEMON:-}" "${ORIGIN:-}" 2>/dev/null || true
@@ -36,7 +43,6 @@ HTK_LOG=error "$ROOT/core/target/debug/htk" daemon \
 DAEMON=$!
 
 for _ in $(seq 1 100); do
-  [ -S "$WORK/htk.sock" ] || true
   if nc -z 127.0.0.1 "$DAEMON_PORT" 2>/dev/null; then break; fi
   sleep 0.1
 done
