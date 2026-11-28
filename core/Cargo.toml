@@ -23,3 +23,5 @@ clap = { version = "4", features = ["derive"] }
 chrono = "0.4"
 h2 = "0.4"
 http = "1"
+regex = "1"
+sha1 = "0.10"

@@ -173,6 +173,75 @@ async fn https_origin_on_h2_is_relayed_to_an_http11_client() {
 }
 
 #[tokio::test]
+async fn request_body_rewrite_reaches_an_h2_origin() {
+    init_crypto();
+    let dir = temp_dir("h2-upstream-request-body");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("CA"));
+    let acceptor = origin_ca.acceptor_with_alpn(&[b"h2"]).expect("h2 acceptor");
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = origin.local_addr().expect("origin addr");
+    let seen: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let recorded = Arc::clone(&seen);
+    tokio::spawn(async move {
+        let (socket, _) = origin.accept().await.expect("accept origin");
+        let tls = acceptor.accept(socket).await.expect("origin TLS");
+        let mut connection = h2::server::handshake(tls).await.expect("origin h2");
+        while let Some(result) = connection.accept().await {
+            let (request, mut respond) = result.expect("request");
+            let recorded = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let mut body = Vec::new();
+                let mut stream = request.into_body();
+                while let Some(chunk) = stream.data().await {
+                    let chunk = chunk.expect("body chunk");
+                    body.extend_from_slice(&chunk);
+                    let _ = stream.flow_control().release_capacity(chunk.len());
+                }
+                *recorded.lock().expect("seen") = Some(body);
+                let response = http::Response::builder()
+                    .status(200)
+                    .header("content-length", 2)
+                    .body(())
+                    .expect("response");
+                let mut send = respond
+                    .send_response(response, false)
+                    .expect("send response head");
+                send.send_data(bytes::Bytes::from_static(b"ok"), true)
+                    .expect("send response body");
+            });
+        }
+    });
+
+    let rules = htk_core::RuleStore::open(&dir.join("rules.json")).expect("rules");
+    rules
+        .replace_json(
+            r#"{"rules":[{"name":"upload","path_contains":"/upload",
+                "request_body":"h2 body"}]}"#,
+        )
+        .expect("save rules");
+    let proxy_addr = start_proxy(&dir, trust_origin(&origin_ca), Some(Arc::new(rules)), None).await;
+    let response = http_request(
+        proxy_addr,
+        format!(
+            "POST https://localhost:{}/upload HTTP/1.1\r\n\
+             Host: localhost\r\nContent-Length: 8\r\n\
+             Connection: close\r\n\r\noriginal",
+            origin_addr.port()
+        ),
+    )
+    .await;
+
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "response:\n{response}"
+    );
+    assert!(response.ends_with("ok"), "response:\n{response}");
+    let body = seen.lock().expect("seen").clone().expect("h2 request");
+    assert_eq!(body, b"h2 body");
+}
+
+#[tokio::test]
 async fn https_origin_declining_h2_falls_back_to_http11() {
     init_crypto();
     let dir = temp_dir("h1-fallback");

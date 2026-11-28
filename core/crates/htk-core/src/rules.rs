@@ -4,7 +4,8 @@
 //! Rules are intentionally data-driven and live in `~/.htk/rules.json`, so they
 //! can be edited by the daemon RPCs or by hand. Every enabled matching rule
 //! applies in file order: request header edits accumulate, the last redirect
-//! wins, delays sum (capped), and the first mock short-circuits the rest.
+//! wins, delays sum (capped), and the first mock (HTTP or WebSocket)
+//! short-circuits the rest.
 
 use std::{
     fs,
@@ -14,6 +15,7 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +44,58 @@ fn default_enabled() -> bool {
     true
 }
 
+fn default_close_after() -> bool {
+    true
+}
+
+/// One server-to-client frame sent by a WebSocket mock. Exactly one payload
+/// field is expected; `binary_base64` wins when both are present.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MockWsFrame {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub binary_base64: Option<String>,
+}
+
+/// Answer a WebSocket upgrade locally with a scripted server side.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MockWebSocket {
+    /// Value for `Sec-WebSocket-Protocol`, echoed on the handshake.
+    #[serde(default)]
+    pub subprotocol: Option<String>,
+    /// Frames sent server-to-client immediately after the handshake.
+    #[serde(default)]
+    pub frames: Vec<MockWsFrame>,
+    /// Send a normal close (1000) after the frames and half-close.
+    #[serde(default = "default_close_after")]
+    pub close_after: bool,
+}
+
+impl Default for MockWebSocket {
+    fn default() -> Self {
+        Self {
+            subprotocol: None,
+            frames: Vec::new(),
+            close_after: default_close_after(),
+        }
+    }
+}
+
+impl MockWsFrame {
+    /// Wire opcode and payload for this frame. Returns `None` when no payload
+    /// field is set (rejected during validation).
+    pub fn encode(&self) -> Result<Option<(u8, Vec<u8>)>> {
+        if let Some(encoded) = &self.binary_base64 {
+            return Ok(Some((0x2, decode_base64(encoded)?)));
+        }
+        Ok(self
+            .text
+            .as_ref()
+            .map(|text| (0x1, text.as_bytes().to_vec())))
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Rule {
     #[serde(default)]
@@ -53,10 +107,21 @@ pub struct Rule {
     /// Exact host, `*.suffix`, or `*`.
     #[serde(default)]
     pub host: Option<String>,
+    /// Rust-regex matched against the host (no scheme, no port).
+    #[serde(default)]
+    pub host_regex: Option<String>,
     #[serde(default)]
     pub method: Option<String>,
     #[serde(default)]
     pub path_contains: Option<String>,
+    /// Rust-regex matched against the origin-form path, including the query.
+    #[serde(default)]
+    pub path_regex: Option<String>,
+    /// Compiled matchers, refreshed by [`Rule::compile_matchers`].
+    #[serde(skip)]
+    host_regex_matcher: Option<Regex>,
+    #[serde(skip)]
+    path_regex_matcher: Option<Regex>,
     #[serde(default)]
     pub delay_ms: u64,
     #[serde(default)]
@@ -68,10 +133,21 @@ pub struct Rule {
     pub redirect: Option<String>,
     #[serde(default)]
     pub mock: Option<MockResponse>,
+    /// Answer a WebSocket upgrade locally instead of contacting the origin.
+    /// An HTTP `mock` on the same rule wins when both are set.
+    #[serde(default)]
+    pub mock_websocket: Option<MockWebSocket>,
     #[serde(default)]
     pub set_response_headers: Vec<HeaderRule>,
     #[serde(default)]
     pub remove_response_headers: Vec<String>,
+    /// Replace the request body with UTF-8 text.
+    #[serde(default)]
+    pub request_body: Option<String>,
+    /// Replace the request body with arbitrary bytes, base64-encoded. Takes
+    /// precedence over `request_body` within one rule.
+    #[serde(default)]
+    pub request_body_base64: Option<String>,
     /// Replace the upstream status code (100..=599).
     #[serde(default)]
     pub response_status: Option<u16>,
@@ -91,12 +167,30 @@ pub struct Rule {
 }
 
 impl Rule {
+    /// Compile both regex matchers, returning the first invalid pattern.
+    pub fn compile_matchers(&mut self) -> Result<()> {
+        self.host_regex_matcher = match &self.host_regex {
+            Some(pattern) => Some(
+                Regex::new(pattern).with_context(|| format!("invalid host_regex {pattern:?}"))?,
+            ),
+            None => None,
+        };
+        self.path_regex_matcher = match &self.path_regex {
+            Some(pattern) => Some(
+                Regex::new(pattern).with_context(|| format!("invalid path_regex {pattern:?}"))?,
+            ),
+            None => None,
+        };
+        Ok(())
+    }
+
     pub fn matches(&self, method: &str, host: &str, path: &str) -> bool {
         self.enabled
             && self
                 .host
                 .as_deref()
                 .is_none_or(|pattern| host_matches(host, pattern))
+            && regex_matches(&self.host_regex_matcher, &self.host_regex, host)
             && self
                 .method
                 .as_deref()
@@ -105,6 +199,7 @@ impl Rule {
                 .path_contains
                 .as_deref()
                 .is_none_or(|needle| path.contains(needle))
+            && regex_matches(&self.path_regex_matcher, &self.path_regex, path)
     }
 
     /// Apply only the request-side actions in place (headers and redirect).
@@ -194,6 +289,11 @@ pub struct RuleActions {
     /// Last matching rule that replaces the response body, already decoded
     /// (`response_body_base64` wins over `response_body` within one rule).
     pub response_body_bytes: Option<Vec<u8>>,
+    /// Last matching rule that replaces the request body, already decoded
+    /// (`request_body_base64` wins over `request_body` within one rule).
+    pub request_body_bytes: Option<Vec<u8>>,
+    /// The first matching WebSocket mock, when the request is an upgrade.
+    pub mock_websocket: Option<MockWebSocket>,
     /// An applied rule sets a response `content-type` header explicitly.
     pub response_content_type_override: bool,
     /// Name of the first rule that pauses this request (mocks win over pauses).
@@ -231,6 +331,22 @@ pub fn apply_request_rules(
     path: &mut String,
     headers: &mut Vec<(String, String)>,
 ) -> Result<RuleActions> {
+    apply_request_rules_for(rules, false, host, port, tls, path, headers)
+}
+
+/// [`apply_request_rules`], aware of whether the request is a WebSocket
+/// upgrade. `mock_websocket` only short-circuits upgrade requests; on ordinary
+/// HTTP requests the rule behaves as if it had no WebSocket mock.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_request_rules_for(
+    rules: &[Rule],
+    websocket: bool,
+    host: &mut String,
+    port: &mut u16,
+    tls: &mut bool,
+    path: &mut String,
+    headers: &mut Vec<(String, String)>,
+) -> Result<RuleActions> {
     let mut actions = RuleActions::default();
     let mut pause_rule: Option<String> = None;
     let mut pause_response_rule: Option<String> = None;
@@ -250,6 +366,11 @@ pub fn apply_request_rules(
             actions.response_body_bytes = Some(decode_base64(encoded)?);
         } else if let Some(text) = &rule.response_body {
             actions.response_body_bytes = Some(text.as_bytes().to_vec());
+        }
+        if let Some(encoded) = &rule.request_body_base64 {
+            actions.request_body_bytes = Some(decode_base64(encoded)?);
+        } else if let Some(text) = &rule.request_body {
+            actions.request_body_bytes = Some(text.as_bytes().to_vec());
         }
         if rule
             .set_response_headers
@@ -277,6 +398,15 @@ pub fn apply_request_rules(
             });
             actions.applied = index + 1;
             return Ok(actions);
+        }
+        // An HTTP mock on the same rule won above; a WebSocket mock answers
+        // only upgrade requests.
+        if websocket {
+            if let Some(mock) = &rule.mock_websocket {
+                actions.mock_websocket = Some(mock.clone());
+                actions.applied = index + 1;
+                return Ok(actions);
+            }
         }
     }
     actions.pause = pause_rule;
@@ -408,13 +538,22 @@ fn refresh(path: &Path, state: &mut State) {
         return;
     };
     match serde_json::from_str::<RuleSet>(&text) {
-        Ok(mut set) => match normalize_and_validate(&mut set.rules) {
-            Ok(()) => {
-                state.rules = set.rules;
-                state.modified = modified;
+        Ok(set) => {
+            // Reload is resilient: a single invalid rule (bad regex, base64,
+            // redirect) is warned about and skipped instead of discarding the
+            // whole file the user just edited.
+            let mut accepted = Vec::with_capacity(set.rules.len());
+            for mut rule in set.rules {
+                match normalize_and_validate(std::slice::from_mut(&mut rule)) {
+                    Ok(()) => accepted.push(rule),
+                    Err(error) => {
+                        tracing::warn!(%error, name = %rule.name, "skipping invalid rule")
+                    }
+                }
             }
-            Err(error) => tracing::warn!(%error, "ignoring invalid rules file"),
-        },
+            state.rules = accepted;
+            state.modified = modified;
+        }
         Err(error) => tracing::warn!(%error, "ignoring unparsable rules file"),
     }
 }
@@ -429,6 +568,7 @@ fn normalize_and_validate(rules: &mut [Rule]) -> Result<()> {
         if rule.name.trim().is_empty() {
             rule.name = "Untitled rule".to_string();
         }
+        rule.compile_matchers()?;
         if let Some(mock) = &rule.mock {
             if !(100..=599).contains(&mock.status) {
                 bail!("mock status {} is outside 100..=599", mock.status);
@@ -436,6 +576,22 @@ fn normalize_and_validate(rules: &mut [Rule]) -> Result<()> {
             for header in &mock.headers {
                 if !valid_header(&header.name, &header.value) {
                     bail!("invalid mock header {:?}", header.name);
+                }
+            }
+        }
+        if let Some(mock) = &rule.mock_websocket {
+            if let Some(subprotocol) = &mock.subprotocol {
+                if subprotocol.contains(['\r', '\n']) {
+                    bail!("invalid mock_websocket subprotocol {subprotocol:?}");
+                }
+            }
+            for frame in &mock.frames {
+                if frame.text.is_none() && frame.binary_base64.is_none() {
+                    bail!("mock_websocket frame needs `text` or `binary_base64`");
+                }
+                if let Some(encoded) = &frame.binary_base64 {
+                    decode_base64(encoded)
+                        .context("mock_websocket binary_base64 is not valid base64")?;
                 }
             }
         }
@@ -449,6 +605,9 @@ fn normalize_and_validate(rules: &mut [Rule]) -> Result<()> {
         }
         if let Some(encoded) = &rule.response_body_base64 {
             decode_base64(encoded).context("response_body_base64 is not valid base64")?;
+        }
+        if let Some(encoded) = &rule.request_body_base64 {
+            decode_base64(encoded).context("request_body_base64 is not valid base64")?;
         }
         for header in rule
             .set_request_headers
@@ -493,6 +652,41 @@ fn decode_base64(value: &str) -> Result<Vec<u8>> {
 fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
     headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
     headers.push((name.to_string(), value.to_string()));
+}
+
+/// Apply a rule's request-body replacement: swap the bytes, drop the framing
+/// headers that described the old body, and forget trailers that no longer
+/// belong to it. The caller re-frames the body for its upstream.
+pub fn apply_request_body_rewrite(
+    headers: &mut Vec<(String, String)>,
+    body: &mut Vec<u8>,
+    trailers: &mut Vec<(String, String)>,
+    replacement: &[u8],
+) {
+    *body = replacement.to_vec();
+    trailers.clear();
+    headers.retain(|(name, _)| {
+        let lower = name.to_ascii_lowercase();
+        !matches!(
+            lower.as_str(),
+            "content-length" | "transfer-encoding" | "content-encoding" | "trailer"
+        )
+    });
+    if !body.is_empty() {
+        headers.push(("content-length".to_string(), body.len().to_string()));
+    }
+}
+
+fn regex_matches(cached: &Option<Regex>, pattern: &Option<String>, value: &str) -> bool {
+    match pattern {
+        None => true,
+        Some(pattern) => match cached {
+            Some(regex) => regex.is_match(value),
+            // Rules built in memory (not through the store) have no cached
+            // matcher; compile on demand and fail closed when invalid.
+            None => Regex::new(pattern).is_ok_and(|regex| regex.is_match(value)),
+        },
+    }
 }
 
 fn host_matches(host: &str, pattern: &str) -> bool {
@@ -985,6 +1179,36 @@ mod tests {
     }
 
     #[test]
+    fn reload_skips_invalid_rules_and_keeps_valid_ones() {
+        let path = temp_path("reload-invalid");
+        let store = RuleStore::open(&path).expect("open");
+        store
+            .replace_json(r#"{"rules":[{"name":"good","host":"good.test"}]}"#)
+            .expect("save");
+
+        std::thread::sleep(RELOAD_INTERVAL + Duration::from_millis(20));
+        fs::write(
+            &path,
+            r#"{"rules":[
+                {"name":"good","host":"good.test"},
+                {"name":"bad","host_regex":"("},
+                {"name":"also-good","path_regex":"^/ok$"}
+            ]}"#,
+        )
+        .expect("write");
+        let rules = store.snapshot();
+        assert_eq!(
+            rules
+                .iter()
+                .map(|rule| rule.name.as_str())
+                .collect::<Vec<_>>(),
+            ["good", "also-good"],
+            "invalid regex must be skipped on reload, not drop the file"
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn rejects_invalid_mocks_and_redirects() {
         let path = temp_path("invalid");
         let store = RuleStore::open(&path).expect("open");
@@ -1007,5 +1231,233 @@ mod tests {
             .replace_json(r#"{"rules":[{"response_body_base64":"AAEC"}]}"#)
             .is_ok());
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn regex_criteria_are_additive() {
+        let rule = Rule {
+            host_regex: Some(r"^api\d+\.test$".to_string()),
+            path_regex: Some(r"^/items/\d+\?q=1$".to_string()),
+            method: Some("GET".to_string()),
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(rule.matches("GET", "api12.test", "/items/42?q=1"));
+        assert!(!rule.matches("GET", "api.test", "/items/42?q=1"));
+        assert!(!rule.matches("GET", "api12.test", "/items/x?q=1"));
+        assert!(!rule.matches("POST", "api12.test", "/items/42?q=1"));
+
+        // Combined with the existing exact/wildcard and substring criteria.
+        let combined = Rule {
+            host: Some("*.test".to_string()),
+            host_regex: Some("^api".to_string()),
+            path_contains: Some("/items".to_string()),
+            path_regex: Some(r"\?q=\d$".to_string()),
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(combined.matches("GET", "api.example.test", "/items?q=2"));
+        assert!(!combined.matches("GET", "www.example.test", "/items?q=2"));
+        assert!(!combined.matches("GET", "api.example.test", "/other?q=2"));
+        assert!(!combined.matches("GET", "api.example.test", "/items?page=2"));
+    }
+
+    #[test]
+    fn store_rejects_invalid_regexes() {
+        let path = temp_path("regex-invalid");
+        let store = RuleStore::open(&path).expect("open");
+        assert!(store
+            .replace_json(r#"{"rules":[{"host_regex":"("}]}"#)
+            .is_err());
+        assert!(store
+            .replace_json(r#"{"rules":[{"path_regex":"[a-"}]}"#)
+            .is_err());
+        assert!(store
+            .replace_json(r#"{"rules":[{"host_regex":"^api\\.","path_regex":"^/v\\d+/"}]}"#)
+            .is_ok());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn request_body_rewrite_is_last_wins_with_base64_precedence() {
+        let rules = vec![
+            Rule {
+                request_body: Some("first".into()),
+                ..Default::default()
+            },
+            Rule {
+                request_body: Some("ignored".into()),
+                request_body_base64: Some("AAEC/w==".into()),
+                ..Default::default()
+            },
+        ];
+        let actions = apply_request_rules_for(
+            &rules,
+            false,
+            &mut "host".to_string(),
+            &mut 80,
+            &mut false,
+            &mut "/".to_string(),
+            &mut Vec::new(),
+        )
+        .expect("apply");
+        assert_eq!(
+            actions.request_body_bytes.as_deref(),
+            Some(&[0, 1, 2, 255][..])
+        );
+    }
+
+    #[test]
+    fn request_body_rewrite_updates_length_and_drops_trailers() {
+        let mut headers = vec![
+            ("Content-Length".to_string(), "4".to_string()),
+            ("Content-Encoding".to_string(), "gzip".to_string()),
+            ("x-keep".to_string(), "1".to_string()),
+        ];
+        let mut body = b"old!".to_vec();
+        let mut trailers = vec![("grpc-status".to_string(), "0".to_string())];
+        apply_request_body_rewrite(&mut headers, &mut body, &mut trailers, b"new body");
+        assert_eq!(body, b"new body");
+        assert!(trailers.is_empty());
+        assert_eq!(
+            headers,
+            [
+                ("x-keep".to_string(), "1".to_string()),
+                ("content-length".to_string(), "8".to_string())
+            ]
+        );
+
+        apply_request_body_rewrite(&mut headers, &mut body, &mut trailers, b"");
+        assert!(body.is_empty());
+        assert_eq!(
+            headers,
+            [("x-keep".to_string(), "1".to_string())],
+            "an empty replacement leaves no content-length"
+        );
+    }
+
+    #[test]
+    fn websocket_mock_defaults_and_validation() {
+        let set: RuleSet = serde_json::from_str(
+            r#"{"rules":[{
+                "mock_websocket": {
+                    "subprotocol": "chat",
+                    "frames": [{"text": "hello"}, {"binary_base64": "AAEC"}]
+                }
+            }]}"#,
+        )
+        .expect("parse");
+        let mock = set.rules[0].mock_websocket.as_ref().expect("mock");
+        assert_eq!(mock.subprotocol.as_deref(), Some("chat"));
+        assert!(mock.close_after, "close_after defaults to true");
+        assert!(
+            MockWebSocket::default().close_after,
+            "programmatic defaults match the JSON default"
+        );
+        assert_eq!(
+            mock.frames[0].encode().unwrap(),
+            Some((0x1, b"hello".to_vec()))
+        );
+        assert_eq!(mock.frames[1].encode().unwrap(), Some((0x2, vec![0, 1, 2])));
+
+        let path = temp_path("ws-invalid");
+        let store = RuleStore::open(&path).expect("open");
+        assert!(store
+            .replace_json(r#"{"rules":[{"mock_websocket":{"frames":[{"binary_base64":"!"}]}}]}"#)
+            .is_err());
+        assert!(store
+            .replace_json(r#"{"rules":[{"mock_websocket":{"frames":[{}]}}]}"#)
+            .is_err());
+        assert!(store
+            .replace_json(r#"{"rules":[{"mock_websocket":{"subprotocol":"a\nb","frames":[]}}]}"#)
+            .is_err());
+        assert!(store
+            .replace_json(r#"{"rules":[{"mock_websocket":{"frames":[],"close_after":false}}]}"#)
+            .is_ok());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn websocket_mock_only_answers_upgrades_and_http_mock_wins() {
+        let ws_rule = Rule {
+            name: "ws".into(),
+            mock_websocket: Some(MockWebSocket {
+                frames: vec![MockWsFrame {
+                    text: Some("hi".into()),
+                    binary_base64: None,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let actions = apply_request_rules_for(
+            std::slice::from_ref(&ws_rule),
+            true,
+            &mut "host".to_string(),
+            &mut 80,
+            &mut false,
+            &mut "/".to_string(),
+            &mut Vec::new(),
+        )
+        .expect("apply");
+        assert!(actions.mock_websocket.is_some());
+        assert_eq!(actions.applied, 1);
+
+        // A plain HTTP request ignores the WebSocket mock.
+        let actions = apply_request_rules(
+            std::slice::from_ref(&ws_rule),
+            &mut "host".to_string(),
+            &mut 80,
+            &mut false,
+            &mut "/".to_string(),
+            &mut Vec::new(),
+        )
+        .expect("apply");
+        assert!(actions.mock_websocket.is_none());
+        assert_eq!(actions.applied, 1);
+
+        // Both mocks on one rule: the HTTP mock wins.
+        let both = Rule {
+            mock: Some(MockResponse {
+                status: 200,
+                ..Default::default()
+            }),
+            mock_websocket: ws_rule.mock_websocket.clone(),
+            ..Default::default()
+        };
+        let actions = apply_request_rules_for(
+            std::slice::from_ref(&both),
+            true,
+            &mut "host".to_string(),
+            &mut 80,
+            &mut false,
+            &mut "/".to_string(),
+            &mut Vec::new(),
+        )
+        .expect("apply");
+        assert!(actions.mock.is_some());
+        assert!(actions.mock_websocket.is_none());
+
+        // The first mock rule wins in file order.
+        let http_after = Rule {
+            mock: Some(MockResponse {
+                status: 418,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let actions = apply_request_rules_for(
+            &[ws_rule, http_after],
+            true,
+            &mut "host".to_string(),
+            &mut 80,
+            &mut false,
+            &mut "/".to_string(),
+            &mut Vec::new(),
+        )
+        .expect("apply");
+        assert!(actions.mock_websocket.is_some());
+        assert!(actions.mock.is_none());
+        assert_eq!(actions.applied, 1);
     }
 }

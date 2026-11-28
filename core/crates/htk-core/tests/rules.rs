@@ -465,6 +465,277 @@ async fn base64_body_rewrites_binary_and_retags_multipart() {
     assert!(response.ends_with(&[0x00, 0x01, 0x02, 0xff]), "{lower}");
 }
 
+#[tokio::test]
+async fn regex_rules_match_host_and_path() {
+    init_crypto();
+    let dir = temp_dir("rules-regex");
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = origin.local_addr().expect("origin addr");
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = origin.accept().await {
+            let recorded = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let head = read_head(&mut socket).await;
+                recorded.lock().expect("seen").push(head);
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\
+                          Connection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = socket.flush().await;
+            });
+        }
+    });
+
+    let rules = RuleStore::open(&dir.join("rules.json")).expect("rules");
+    rules
+        .replace_json(
+            &serde_json::json!({
+                "rules": [{
+                    "name": "regex",
+                    "host_regex": r"^127\.0\.0\.1$",
+                    "path_regex": r"^/api/\d+\?v=2$",
+                    "method": "POST",
+                    "set_request_headers": [{"name": "x-regex", "value": "hit"}]
+                }]
+            })
+            .to_string(),
+        )
+        .expect("save rules");
+    let proxy_addr = start_proxy(&dir, Arc::new(rules)).await;
+    let base = format!("http://127.0.0.1:{}", origin_addr.port());
+
+    let response = request(
+        proxy_addr,
+        &format!(
+            "POST {base}/api/42?v=2 HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    // Query string, non-numeric path, wrong method and wrong host all miss.
+    for (method, path) in [
+        ("POST", "/api/x?v=2"),
+        ("POST", "/api/42?v=3"),
+        ("GET", "/api/42?v=2"),
+    ] {
+        let response = request(
+            proxy_addr,
+            &format!(
+                "{method} {base}{path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+
+    let seen = seen.lock().expect("seen");
+    assert_eq!(seen.len(), 4);
+    assert!(seen[0].to_ascii_lowercase().contains("x-regex: hit"));
+    for head in &seen[1..] {
+        assert!(
+            !head.to_ascii_lowercase().contains("x-regex"),
+            "regex rule must not match:\n{head}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn request_body_rewrite_reaches_h1_origin_and_is_captured() {
+    init_crypto();
+    let dir = temp_dir("rules-request-body");
+    let (origin_addr, seen) = start_body_origin().await;
+
+    let rules = RuleStore::open(&dir.join("rules.json")).expect("rules");
+    rules
+        .replace_json(
+            &serde_json::json!({
+                "rules": [
+                    {"name": "text", "path_contains": "/rewrite", "request_body": "replaced body"},
+                    {"name": "binary", "path_contains": "/binary",
+                     "request_body": "ignored", "request_body_base64": "AAEC/w=="},
+                    {"name": "trailers", "path_contains": "/trailers", "request_body": "x"}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("save rules");
+    let proxy_addr = start_proxy(&dir, Arc::new(rules)).await;
+    let base = format!("http://127.0.0.1:{}", origin_addr.port());
+
+    let response = request(
+        proxy_addr,
+        &format!(
+            "POST {base}/rewrite HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Content-Type: text/plain\r\nContent-Length: 8\r\n\
+             Connection: close\r\n\r\noriginal"
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let response = request_raw(
+        proxy_addr,
+        format!(
+            "POST {base}/binary HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Content-Type: application/octet-stream\r\nContent-Length: 8\r\n\
+             Connection: close\r\n\r\noriginal"
+        ),
+    )
+    .await;
+    assert!(
+        String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+
+    // A chunked body with a trailer is re-framed as a plain content length.
+    let response = request(
+        proxy_addr,
+        &format!(
+            "POST {base}/trailers HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Transfer-Encoding: chunked\r\nTrailer: grpc-status\r\n\
+             Connection: close\r\n\r\n8\r\noriginal\r\n0\r\ngrpc-status: 0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    {
+        let seen = seen.lock().expect("seen");
+        assert_eq!(seen.len(), 3);
+        let (head, body) = &seen[0];
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("content-length: 13"), "{head}");
+        assert_eq!(body, b"replaced body");
+
+        let (head, body) = &seen[1];
+        assert!(
+            head.to_ascii_lowercase().contains("content-length: 4"),
+            "{head}"
+        );
+        assert_eq!(body, &[0, 0x01, 0x02, 0xff]);
+
+        let (head, body) = &seen[2];
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("content-length: 1"), "{head}");
+        assert!(
+            !lower.contains("transfer-encoding"),
+            "replacement must not stay chunked:\n{head}"
+        );
+        assert!(!lower.contains("grpc-status"), "trailer leaked:\n{head}");
+        assert_eq!(body, b"x");
+    }
+
+    // Capture reflects the body that was actually sent.
+    let store = htk_core::Store::open(&dir.join("store")).expect("store");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let recent = store.recent(10).expect("recent");
+        let rewrite = recent
+            .iter()
+            .find(|exchange| exchange.url.ends_with("/rewrite"));
+        let binary = recent
+            .iter()
+            .find(|exchange| exchange.url.ends_with("/binary"));
+        if let (Some(rewrite), Some(binary)) = (rewrite, binary) {
+            let body = store
+                .get_blob(&rewrite.request_body.as_ref().expect("text body").id)
+                .expect("blob")
+                .expect("blob exists");
+            assert_eq!(body, b"replaced body");
+            assert_eq!(rewrite.request_body_bytes, 13);
+            let body = store
+                .get_blob(&binary.request_body.as_ref().expect("binary body").id)
+                .expect("blob")
+                .expect("blob exists");
+            assert_eq!(body, vec![0, 0x01, 0x02, 0xff]);
+            assert_eq!(binary.request_body_bytes, 4);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "capture not written");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Read heads and bodies from accepted requests, tolerating both framing
+/// styles, and answer `200 ok`.
+async fn start_body_origin() -> (SocketAddr, Arc<Mutex<Vec<(String, Vec<u8>)>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let addr = listener.local_addr().expect("origin addr");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let recorded = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let head = read_head(&mut socket).await;
+                let lower = head.to_ascii_lowercase();
+                let mut body = Vec::new();
+                if lower.contains("transfer-encoding: chunked") {
+                    loop {
+                        let line = read_line(&mut socket).await;
+                        let size = usize::from_str_radix(line.trim(), 16).unwrap_or(0);
+                        if size == 0 {
+                            // Drain trailers up to the blank line.
+                            loop {
+                                if read_line(&mut socket).await.trim().is_empty() {
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                        let mut chunk = vec![0u8; size + 2];
+                        socket.read_exact(&mut chunk).await.expect("chunk");
+                        chunk.truncate(size);
+                        body.extend_from_slice(&chunk);
+                    }
+                } else if let Some(length) = lower
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                {
+                    let length = length.trim().parse::<usize>().unwrap_or(0);
+                    body = vec![0u8; length];
+                    socket.read_exact(&mut body).await.expect("body");
+                }
+                recorded.lock().expect("seen").push((head, body));
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\
+                          Connection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = socket.flush().await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+async fn read_line<S>(stream: &mut S) -> String
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let read = stream.read(&mut byte).await.expect("read line");
+        assert!(read > 0, "EOF in line");
+        line.push(byte[0]);
+        if line.ends_with(b"\r\n") {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&line).into_owned()
+}
+
 async fn start_proxy(dir: &std::path::Path, rules: Arc<RuleStore>) -> SocketAddr {
     let probe = TcpListener::bind("127.0.0.1:0").await.expect("reserve");
     let addr = probe.local_addr().expect("addr");
