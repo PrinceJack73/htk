@@ -49,6 +49,13 @@ void main() {
       await source.select(0);
       expect(source.selectedBody, contains('hello replay'));
 
+      // History survives a switch: reload the session from the store.
+      await source.refreshSessions();
+      expect(source.sessions, isNotEmpty);
+      final sessionId = source.sessionId!;
+      await source.selectSession(sessionId);
+      expect(source.rows, isNotEmpty);
+
       // Pause: the proxy still relays, but nothing is recorded.
       final before = source.rows.length;
       await source.pause();

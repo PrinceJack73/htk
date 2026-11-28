@@ -75,6 +75,13 @@ class CaptureServiceClient extends $grpc.Client {
     return $createUnaryCall(_$listSessions, request, options: options);
   }
 
+  $grpc.ResponseFuture<$0.SessionExchangesResponse> getSessionExchanges(
+    $0.SessionExchangesRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$getSessionExchanges, request, options: options);
+  }
+
   $grpc.ResponseStream<$0.CaptureEvent> streamEvents(
     $0.StreamEventsRequest request, {
     $grpc.CallOptions? options,
@@ -143,6 +150,11 @@ class CaptureServiceClient extends $grpc.Client {
           '/htk.v1.CaptureService/ListSessions',
           ($0.ListSessionsRequest value) => value.writeToBuffer(),
           $0.ListSessionsResponse.fromBuffer);
+  static final _$getSessionExchanges = $grpc.ClientMethod<
+          $0.SessionExchangesRequest, $0.SessionExchangesResponse>(
+      '/htk.v1.CaptureService/GetSessionExchanges',
+      ($0.SessionExchangesRequest value) => value.writeToBuffer(),
+      $0.SessionExchangesResponse.fromBuffer);
   static final _$streamEvents =
       $grpc.ClientMethod<$0.StreamEventsRequest, $0.CaptureEvent>(
           '/htk.v1.CaptureService/StreamEvents',
@@ -223,6 +235,15 @@ abstract class CaptureServiceBase extends $grpc.Service {
             ($core.List<$core.int> value) =>
                 $0.ListSessionsRequest.fromBuffer(value),
             ($0.ListSessionsResponse value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.SessionExchangesRequest,
+            $0.SessionExchangesResponse>(
+        'GetSessionExchanges',
+        getSessionExchanges_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.SessionExchangesRequest.fromBuffer(value),
+        ($0.SessionExchangesResponse value) => value.writeToBuffer()));
     $addMethod($grpc.ServiceMethod<$0.StreamEventsRequest, $0.CaptureEvent>(
         'StreamEvents',
         streamEvents_Pre,
@@ -314,6 +335,15 @@ abstract class CaptureServiceBase extends $grpc.Service {
 
   $async.Future<$0.ListSessionsResponse> listSessions(
       $grpc.ServiceCall call, $0.ListSessionsRequest request);
+
+  $async.Future<$0.SessionExchangesResponse> getSessionExchanges_Pre(
+      $grpc.ServiceCall $call,
+      $async.Future<$0.SessionExchangesRequest> $request) async {
+    return getSessionExchanges($call, await $request);
+  }
+
+  $async.Future<$0.SessionExchangesResponse> getSessionExchanges(
+      $grpc.ServiceCall call, $0.SessionExchangesRequest request);
 
   $async.Stream<$0.CaptureEvent> streamEvents_Pre($grpc.ServiceCall $call,
       $async.Future<$0.StreamEventsRequest> $request) async* {

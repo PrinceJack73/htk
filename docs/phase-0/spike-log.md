@@ -89,6 +89,15 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1p — Session history + picker: **PASS**
+
+- `GetSessionExchanges` (limit clamp 1–5000) reads a session's exchanges from SQLite, oldest first, with
+  headers, sizes, timings and blob refs.
+- The live UI's session chip opens a picker: name, id, state (recording/paused/closed), request and byte counts.
+  Selecting a session loads its stored rows; live events continue only for the active session.
+- Verified in the real smoke test: refresh sessions → select the current session → stored rows reload; widget
+  tests cover the picker.
+
 ## S1o — WebSocket pass-through: **PASS**
 
 - Upgrade requests keep `Upgrade: websocket` and send `Connection: Upgrade`; the proxy no longer forces

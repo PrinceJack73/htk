@@ -22,8 +22,9 @@ use htk_proto::v1::{
     BlobChunk, CaptureEvent, CaptureStats, DaemonStatus, Empty, ExchangeCompleted, ExchangeHeaders,
     ExchangeStarted, ExportFormat, ExportSessionRequest, ExportSessionResponse, Filter,
     GetBlobRangeRequest, Header as ProtoHeader, ListSessionsRequest, ListSessionsResponse,
-    ReplayExchangeRequest, ReplayResult, Session, SessionControlRequest, SessionState,
-    StartSessionRequest, StopSessionRequest, StreamEventsRequest, Timing, UpdateFilterRequest,
+    ReplayExchangeRequest, ReplayResult, Session, SessionControlRequest, SessionExchangesRequest,
+    SessionExchangesResponse, SessionState, StartSessionRequest, StopSessionRequest,
+    StoredExchange, StreamEventsRequest, Timing, UpdateFilterRequest,
 };
 use tokio::net::TcpStream;
 use tokio_stream::{Stream, StreamExt};
@@ -224,25 +225,44 @@ fn started_event(exchange: &Exchange, session: &str, sequence: &AtomicU64) -> Ca
 }
 
 fn headers_event(exchange: &Exchange, session: &str, sequence: &AtomicU64) -> CaptureEvent {
-    let convert = |headers: &[(String, String)]| {
-        headers
-            .iter()
-            .map(|(name, value)| ProtoHeader {
-                name: name.clone(),
-                value: value.clone(),
-                sensitive: value.starts_with("<redacted:"),
-            })
-            .collect::<Vec<_>>()
-    };
     CaptureEvent {
         session_id: session.to_string(),
         sequence: sequence.fetch_add(1, Ordering::Relaxed),
         event: Some(capture_event::Event::Headers(ExchangeHeaders {
-            request_headers: convert(&exchange.request_headers),
-            response_headers: convert(&exchange.response_headers),
+            request_headers: to_proto_headers(&exchange.request_headers),
+            response_headers: to_proto_headers(&exchange.response_headers),
             status_code: exchange.status as u32,
             exchange_id: exchange.id.clone(),
         })),
+    }
+}
+
+fn to_proto_headers(headers: &[(String, String)]) -> Vec<ProtoHeader> {
+    headers
+        .iter()
+        .map(|(name, value)| ProtoHeader {
+            name: name.clone(),
+            value: value.clone(),
+            sensitive: value.starts_with("<redacted:"),
+        })
+        .collect()
+}
+
+fn to_stored_exchange(exchange: &Exchange) -> StoredExchange {
+    StoredExchange {
+        id: exchange.id.clone(),
+        started_at_unix_ms: started_at_ms(exchange),
+        method: exchange.method.clone(),
+        url: exchange.url.clone(),
+        status: exchange.status as u32,
+        duration_ms: exchange.duration_ms,
+        request_body_bytes: exchange.request_body_bytes as u64,
+        response_body_bytes: exchange.response_body_bytes as u64,
+        tls: exchange.tls,
+        request_headers: to_proto_headers(&exchange.request_headers),
+        response_headers: to_proto_headers(&exchange.response_headers),
+        request_body: exchange.request_body.as_ref().map(to_proto_blob),
+        response_body: exchange.response_body.as_ref().map(to_proto_blob),
     }
 }
 
@@ -494,6 +514,38 @@ impl CaptureService for Daemon {
             .map(|session| to_proto_session(session, self.capture.is_recording()))
             .collect();
         Ok(Response::new(ListSessionsResponse { sessions }))
+    }
+
+    async fn get_session_exchanges(
+        &self,
+        request: Request<SessionExchangesRequest>,
+    ) -> Result<Response<SessionExchangesResponse>, Status> {
+        authorize(&request, &self.token)?;
+        let request = request.into_inner();
+        if request.session_id.is_empty() {
+            return Err(Status::invalid_argument("session_id is required"));
+        }
+        if self
+            .capture
+            .session(&request.session_id)
+            .map_err(|error| Status::internal(error.to_string()))?
+            .is_none()
+        {
+            return Err(Status::not_found("unknown session"));
+        }
+
+        let limit = request.limit.clamp(1, 5000) as usize;
+        let mut exchanges = self
+            .capture
+            .session_exchanges(&request.session_id)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        if exchanges.len() > limit {
+            exchanges.drain(..exchanges.len() - limit);
+        }
+
+        Ok(Response::new(SessionExchangesResponse {
+            exchanges: exchanges.iter().map(to_stored_exchange).collect(),
+        }))
     }
 
     async fn update_filter(

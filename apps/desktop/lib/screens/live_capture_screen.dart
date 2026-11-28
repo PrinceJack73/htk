@@ -43,6 +43,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool _setupOpen = false;
   bool _setupBusy = false;
   bool _orphanProxy = false;
+  bool _sessionsOpen = false;
   String? _orphanService;
   bool _proxyEnabledByUs = false;
   late final AppLifecycleListener _lifecycle;
@@ -181,6 +182,11 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     super.dispose();
   }
 
+  Future<void> _openSessions() async {
+    await _source?.refreshSessions();
+    if (mounted) setState(() => _sessionsOpen = true);
+  }
+
   Future<void> _openSetup() async {
     setState(() {
       _setupOpen = true;
@@ -273,6 +279,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
             follow: _follow,
             onToggleFollow: () => setState(() => _follow = !_follow),
             onOpenSetup: _openSetup,
+            onOpenSessions: _openSessions,
           ),
           const Hairline(),
           if (_orphanProxy) ...[
@@ -298,6 +305,17 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
               _StatusBar(source: _source),
             ],
           ),
+          if (_sessionsOpen)
+            Positioned.fill(
+              child: _SessionsOverlay(
+                source: _source,
+                onSelect: (id) {
+                  unawaited(_source?.selectSession(id));
+                  setState(() => _sessionsOpen = false);
+                },
+                onClose: () => setState(() => _sessionsOpen = false),
+              ),
+            ),
           if (_setupOpen)
             Positioned.fill(
               child: _SetupOverlay(
@@ -560,12 +578,14 @@ class _CommandBar extends StatelessWidget {
     this.follow = true,
     this.onToggleFollow,
     this.onOpenSetup,
+    this.onOpenSessions,
   });
 
   final LiveCaptureSource? source;
   final bool follow;
   final VoidCallback? onToggleFollow;
   final VoidCallback? onOpenSetup;
+  final VoidCallback? onOpenSessions;
 
   @override
   Widget build(BuildContext context) {
@@ -597,9 +617,15 @@ class _CommandBar extends StatelessWidget {
           ),
           if (source?.sessionId != null) ...[
             const SizedBox(width: HtkSpace.x3),
-            Text(
-              source!.sessionId!,
-              style: HtkType.numeric.copyWith(color: c.textTertiary),
+            HtkButton(
+              label: source!.sessionLabel,
+              kind: HtkButtonKind.quiet,
+              onPressed: onOpenSessions,
+              trailing: HtkGlyph(
+                HtkIcon.chevronRight,
+                size: 12,
+                color: c.textTertiary,
+              ),
             ),
           ],
           const Spacer(),
@@ -610,7 +636,7 @@ class _CommandBar extends StatelessWidget {
             onPressed: onOpenSetup,
           ),
           const SizedBox(width: HtkSpace.x2),
-          if (source != null && source!.connected)
+          if (source != null && source!.canControl)
             HtkButton(
               label: source!.recording ? 'Pause' : 'Resume',
               icon: source!.recording ? HtkIcon.pause : HtkIcon.play,
@@ -688,9 +714,7 @@ class _StatusBar extends StatelessWidget {
           SizedBox(height: 10, child: Hairline(axis: Axis.vertical)),
           const SizedBox(width: HtkSpace.x3),
           Text(
-            source == null
-                ? 'disconnected'
-                : (source.recording ? 'recording' : 'paused'),
+            source?.stateLabel ?? 'disconnected',
             style: HtkType.numeric.copyWith(color: c.textTertiary),
           ),
           const Spacer(),
@@ -1046,6 +1070,183 @@ class _OrphanProxyBanner extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _SessionsOverlay extends StatelessWidget {
+  const _SessionsOverlay({
+    required this.source,
+    required this.onSelect,
+    required this.onClose,
+  });
+
+  final LiveCaptureSource? source;
+  final ValueChanged<String> onSelect;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final source = this.source;
+    final sessions = source?.sessions ?? const [];
+
+    return Stack(
+      children: [
+        Positioned.fill(
+          child: GestureDetector(
+            onTap: onClose,
+            child: const ColoredBox(color: Color(0x8C000000)),
+          ),
+        ),
+        Center(
+          child: Container(
+            width: 560,
+            constraints: const BoxConstraints(maxHeight: 520),
+            padding: const EdgeInsets.all(HtkSpace.x5),
+            decoration: BoxDecoration(
+              color: c.overlay,
+              borderRadius: const BorderRadius.all(HtkRadius.panel),
+              border: Border.all(color: c.hairline),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const HtkLabel('Sessions'),
+                    const Spacer(),
+                    RailButton(icon: HtkIcon.close, onTap: onClose),
+                  ],
+                ),
+                const SizedBox(height: HtkSpace.x3),
+                const Hairline(),
+                const SizedBox(height: HtkSpace.x2),
+                if (sessions.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.all(HtkSpace.x4),
+                    child: Text(
+                      'No sessions recorded yet.',
+                      style: HtkType.body.copyWith(color: c.textTertiary),
+                    ),
+                  )
+                else
+                  Flexible(
+                    child: ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: sessions.length,
+                      itemBuilder: (context, index) {
+                        final session = sessions[index];
+                        final selected = session.id == source?.sessionId;
+                        final active =
+                            session.id == source?.activeSessionId;
+                        final closed = session.endedAtUnixMs > 0;
+                        final paused =
+                            active && !closed && source?.recording == false;
+                        final color = closed
+                            ? c.textTertiary
+                            : paused
+                                ? c.warn
+                                : c.signal;
+                        final state = closed
+                            ? 'closed'
+                            : paused
+                                ? 'paused'
+                                : 'recording';
+                        return GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => onSelect(session.id),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: HtkSpace.x2,
+                              vertical: HtkSpace.x2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: selected
+                                  ? c.raised
+                                  : const Color(0x00000000),
+                              borderRadius: const BorderRadius.all(
+                                HtkRadius.control,
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                StatusDot(color: color),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        session.name.isEmpty
+                                            ? session.id
+                                            : session.name,
+                                        style: HtkType.bodyMedium.copyWith(
+                                          color: c.textPrimary,
+                                        ),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                      Text(
+                                        session.id,
+                                        style: HtkType.numeric.copyWith(
+                                          color: c.textTertiary,
+                                        ),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: HtkSpace.x2),
+                                Column(
+                                  crossAxisAlignment: CrossAxisAlignment.end,
+                                  children: [
+                                    Text(
+                                      '${session.requestCount.toInt()} req',
+                                      style: HtkType.numeric.copyWith(
+                                        color: c.textSecondary,
+                                      ),
+                                    ),
+                                    Text(
+                                      '${session.bytesCaptured.toInt()} B',
+                                      style: HtkType.numeric.copyWith(
+                                        color: c.textTertiary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(width: HtkSpace.x3),
+                                SizedBox(
+                                  width: 64,
+                                  child: Text(
+                                    state,
+                                    textAlign: TextAlign.right,
+                                    style: HtkType.numeric.copyWith(
+                                      color: color,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                const SizedBox(height: HtkSpace.x3),
+                Text(
+                  'Switching loads stored exchanges; live updates continue only '
+                  'for the active session.',
+                  style: HtkType.body.copyWith(color: c.textTertiary),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

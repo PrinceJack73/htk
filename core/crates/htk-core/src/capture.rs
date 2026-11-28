@@ -349,6 +349,14 @@ impl CaptureBus {
         }
     }
 
+    /// Exchanges recorded in a session, oldest first (store order).
+    pub fn session_exchanges(&self, session_id: &str) -> anyhow::Result<Vec<Exchange>> {
+        match &self.store {
+            Some(store) => store.session_exchanges(session_id),
+            None => Ok(Vec::new()),
+        }
+    }
+
     pub fn list_sessions(&self, limit: usize) -> anyhow::Result<Vec<SessionRow>> {
         match &self.store {
             Some(store) => store.list_sessions(limit),

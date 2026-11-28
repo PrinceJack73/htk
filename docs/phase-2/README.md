@@ -11,6 +11,7 @@ the capture UI still needs to be built out.
 | Live model (`lib/src/daemon/live_capture.dart`) | maps events onto rows, lazy body fetch, dropped-event counter |
 | Live screen (`lib/screens/live_capture_screen.dart`) | virtualised list, header/body/overview inspector, connection states |
 | Entry point (`lib/live_main.dart`) | `flutter run -d macos -t lib/live_main.dart` |
+| Session picker | command-bar session chip opens a list with state and counts; selecting loads the stored exchanges and follows live updates only for the active session |
 | Pause/resume + auto-follow | toolbar toggle; pause keeps the session and subscription, resume continues it; follow scrolls to new rows |
 | System integration panel | **System** button: enable/disable the macOS system proxy for the primary service and trust/remove the CA, with status detection |
 
@@ -103,6 +104,8 @@ always re-check inside the built `.app`.
 - Only two screens: live list and inspector. Onboarding, cert wizard, rules, replay/export UI are not wired.
 - WebSocket handshakes appear (status 101, `WS` badge); frames and byte totals are not captured yet.
 - Follow is a toolbar toggle, not scroll-aware (scrolling up does not disable it).
+- Session history loads up to 500 exchanges per session; no pagination yet. Historical sessions are read-only
+  (no rename/delete, no live updates).
 - No connection retry: a daemon restart requires reopening the view.
 - Header/body viewer is plain text (Monaco seam is S5).
 - Sessions are not selectable; the app attaches to the active one.

@@ -16,6 +16,7 @@ class _FakeClient implements CaptureClient {
   final controller = StreamController<CaptureEvent>.broadcast();
   String? requestedBlob;
   bool paused = false;
+  List<StoredExchange> storedExchanges = const [];
 
   @override
   Future<Session> startSession({String name = 'desktop'}) async =>
@@ -27,6 +28,25 @@ class _FakeClient implements CaptureClient {
         proxyPort: 8081,
         caPath: '/tmp/htk-ca.pem',
       );
+
+  @override
+  Future<List<Session>> listSessions({int limit = 20}) async => [
+        Session(
+          id: 'sess_test',
+          name: 'test',
+          state: SessionState.SESSION_STATE_RECORDING,
+          startedAtUnixMs: Int64(1764342130000),
+          requestCount: Int64(1),
+          bytesCaptured: Int64(16),
+        ),
+      ];
+
+  @override
+  Future<List<StoredExchange>> sessionExchanges(
+    String sessionId, {
+    int limit = 500,
+  }) async =>
+      storedExchanges;
 
   @override
   Future<Session> pauseSession() async {
@@ -173,7 +193,46 @@ void main() {
     source.dispose();
   });
 
+  test('loads stored exchanges and exposes the active session', () async {
+    final client = _FakeClient()
+      ..storedExchanges = [
+        StoredExchange(
+          id: 'ex_stored',
+          startedAtUnixMs: Int64(1764342000000),
+          method: 'GET',
+          url: 'https://stored.example/a',
+          status: 200,
+          durationMs: Int64(12),
+          responseBodyBytes: Int64(5),
+          requestHeaders: [Header(name: 'accept', value: '*/*')],
+          responseHeaders: [
+            Header(name: 'content-type', value: 'text/plain'),
+          ],
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    expect(source.sessions, hasLength(1));
+    expect(source.activeSessionId, 'sess_test');
+    expect(source.canControl, isTrue);
+    expect(source.stateLabel, 'recording');
+    expect(source.rows, hasLength(1));
+    expect(source.rows.single.host, 'stored.example');
+    expect(source.rows.single.status, 200);
+
+    await source.selectSession('sess_test');
+    expect(source.rows, hasLength(1));
+
+    source.dispose();
+  });
+
   testWidgets('live screen renders rows and inspector', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
     final client = _FakeClient();
     final source = LiveCaptureSource(client);
     await source.start();
@@ -219,11 +278,27 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(find.text('Remove trust'), findsOneWidget);
+
+    // Close the system panel (scrim) before opening the session picker.
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pump();
+
+    await tester.tap(find.text('test'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('SESSIONS'), findsOneWidget);
+    expect(find.text('sess_test'), findsOneWidget);
+    expect(find.text('1 req'), findsOneWidget);
   });
 
   testWidgets('warns and recovers when the proxy outlives the daemon', (
     tester,
   ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
     final system = _FakeSystem()..proxyEnabled = true;
 
     await tester.pumpWidget(

@@ -1803,6 +1803,336 @@ class ListSessionsResponse extends $pb.GeneratedMessage {
   $pb.PbList<Session> get sessions => $_getList(0);
 }
 
+class SessionExchangesRequest extends $pb.GeneratedMessage {
+  factory SessionExchangesRequest({
+    $core.String? sessionId,
+    $core.int? limit,
+  }) {
+    final result = SessionExchangesRequest._();
+    if (sessionId != null) result.sessionId = sessionId;
+    if (limit != null) result.limit = limit;
+    return result;
+  }
+
+  SessionExchangesRequest._();
+
+  factory SessionExchangesRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SessionExchangesRequest()..mergeFromBuffer(data, registry);
+  factory SessionExchangesRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SessionExchangesRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SessionExchangesRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: SessionExchangesRequest.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'sessionId')
+    ..aI(2, _omitFieldNames ? '' : 'limit', fieldType: $pb.PbFieldType.OU3)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SessionExchangesRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SessionExchangesRequest copyWith(
+          void Function(SessionExchangesRequest) updates) =>
+      super.copyWith((message) => updates(message as SessionExchangesRequest))
+          as SessionExchangesRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated(
+      'Use SessionExchangesRequest() / SessionExchangesRequest.new instead')
+  static SessionExchangesRequest create() => SessionExchangesRequest._();
+  static $pb.GeneratedMessage $_createMessage() => SessionExchangesRequest._();
+  @$core.override
+  SessionExchangesRequest createEmptyInstance() => SessionExchangesRequest._();
+  @$core.pragma('dart2js:noInline')
+  static SessionExchangesRequest getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<SessionExchangesRequest>(
+          SessionExchangesRequest.$_createMessage);
+  static SessionExchangesRequest? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get sessionId => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set sessionId($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasSessionId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearSessionId() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.int get limit => $_getIZ(1);
+  @$pb.TagNumber(2)
+  set limit($core.int value) => $_setUnsignedInt32(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasLimit() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearLimit() => $_clearField(2);
+}
+
+class SessionExchangesResponse extends $pb.GeneratedMessage {
+  factory SessionExchangesResponse({
+    $core.Iterable<StoredExchange>? exchanges,
+  }) {
+    final result = SessionExchangesResponse._();
+    if (exchanges != null) result.exchanges.addAll(exchanges);
+    return result;
+  }
+
+  SessionExchangesResponse._();
+
+  factory SessionExchangesResponse.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SessionExchangesResponse()..mergeFromBuffer(data, registry);
+  factory SessionExchangesResponse.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SessionExchangesResponse()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SessionExchangesResponse',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: SessionExchangesResponse.$_createMessage)
+    ..pPM<StoredExchange>(1, _omitFieldNames ? '' : 'exchanges',
+        subBuilder: StoredExchange.$_createMessage)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SessionExchangesResponse clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SessionExchangesResponse copyWith(
+          void Function(SessionExchangesResponse) updates) =>
+      super.copyWith((message) => updates(message as SessionExchangesResponse))
+          as SessionExchangesResponse;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated(
+      'Use SessionExchangesResponse() / SessionExchangesResponse.new instead')
+  static SessionExchangesResponse create() => SessionExchangesResponse._();
+  static $pb.GeneratedMessage $_createMessage() => SessionExchangesResponse._();
+  @$core.override
+  SessionExchangesResponse createEmptyInstance() =>
+      SessionExchangesResponse._();
+  @$core.pragma('dart2js:noInline')
+  static SessionExchangesResponse getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<SessionExchangesResponse>(
+          SessionExchangesResponse.$_createMessage);
+  static SessionExchangesResponse? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $pb.PbList<StoredExchange> get exchanges => $_getList(0);
+}
+
+/// A captured exchange read back from the store (no live-only fields).
+class StoredExchange extends $pb.GeneratedMessage {
+  factory StoredExchange({
+    $core.String? id,
+    $fixnum.Int64? startedAtUnixMs,
+    $core.String? method,
+    $core.String? url,
+    $core.int? status,
+    $fixnum.Int64? durationMs,
+    $fixnum.Int64? requestBodyBytes,
+    $fixnum.Int64? responseBodyBytes,
+    $core.bool? tls,
+    $core.Iterable<Header>? requestHeaders,
+    $core.Iterable<Header>? responseHeaders,
+    BlobRef? requestBody,
+    BlobRef? responseBody,
+  }) {
+    final result = StoredExchange._();
+    if (id != null) result.id = id;
+    if (startedAtUnixMs != null) result.startedAtUnixMs = startedAtUnixMs;
+    if (method != null) result.method = method;
+    if (url != null) result.url = url;
+    if (status != null) result.status = status;
+    if (durationMs != null) result.durationMs = durationMs;
+    if (requestBodyBytes != null) result.requestBodyBytes = requestBodyBytes;
+    if (responseBodyBytes != null) result.responseBodyBytes = responseBodyBytes;
+    if (tls != null) result.tls = tls;
+    if (requestHeaders != null) result.requestHeaders.addAll(requestHeaders);
+    if (responseHeaders != null) result.responseHeaders.addAll(responseHeaders);
+    if (requestBody != null) result.requestBody = requestBody;
+    if (responseBody != null) result.responseBody = responseBody;
+    return result;
+  }
+
+  StoredExchange._();
+
+  factory StoredExchange.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      StoredExchange()..mergeFromBuffer(data, registry);
+  factory StoredExchange.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      StoredExchange()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'StoredExchange',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: StoredExchange.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'id')
+    ..aInt64(2, _omitFieldNames ? '' : 'startedAtUnixMs')
+    ..aOS(3, _omitFieldNames ? '' : 'method')
+    ..aOS(4, _omitFieldNames ? '' : 'url')
+    ..aI(5, _omitFieldNames ? '' : 'status', fieldType: $pb.PbFieldType.OU3)
+    ..a<$fixnum.Int64>(
+        6, _omitFieldNames ? '' : 'durationMs', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..a<$fixnum.Int64>(
+        7, _omitFieldNames ? '' : 'requestBodyBytes', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..a<$fixnum.Int64>(
+        8, _omitFieldNames ? '' : 'responseBodyBytes', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..aOB(9, _omitFieldNames ? '' : 'tls')
+    ..pPM<Header>(10, _omitFieldNames ? '' : 'requestHeaders',
+        subBuilder: Header.$_createMessage)
+    ..pPM<Header>(11, _omitFieldNames ? '' : 'responseHeaders',
+        subBuilder: Header.$_createMessage)
+    ..aOM<BlobRef>(12, _omitFieldNames ? '' : 'requestBody',
+        subBuilder: BlobRef.$_createMessage)
+    ..aOM<BlobRef>(13, _omitFieldNames ? '' : 'responseBody',
+        subBuilder: BlobRef.$_createMessage)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  StoredExchange clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  StoredExchange copyWith(void Function(StoredExchange) updates) =>
+      super.copyWith((message) => updates(message as StoredExchange))
+          as StoredExchange;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use StoredExchange() / StoredExchange.new instead')
+  static StoredExchange create() => StoredExchange._();
+  static $pb.GeneratedMessage $_createMessage() => StoredExchange._();
+  @$core.override
+  StoredExchange createEmptyInstance() => StoredExchange._();
+  @$core.pragma('dart2js:noInline')
+  static StoredExchange getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<StoredExchange>(
+          StoredExchange.$_createMessage);
+  static StoredExchange? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get id => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set id($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearId() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $fixnum.Int64 get startedAtUnixMs => $_getI64(1);
+  @$pb.TagNumber(2)
+  set startedAtUnixMs($fixnum.Int64 value) => $_setInt64(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasStartedAtUnixMs() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearStartedAtUnixMs() => $_clearField(2);
+
+  @$pb.TagNumber(3)
+  $core.String get method => $_getSZ(2);
+  @$pb.TagNumber(3)
+  set method($core.String value) => $_setString(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasMethod() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearMethod() => $_clearField(3);
+
+  @$pb.TagNumber(4)
+  $core.String get url => $_getSZ(3);
+  @$pb.TagNumber(4)
+  set url($core.String value) => $_setString(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasUrl() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearUrl() => $_clearField(4);
+
+  @$pb.TagNumber(5)
+  $core.int get status => $_getIZ(4);
+  @$pb.TagNumber(5)
+  set status($core.int value) => $_setUnsignedInt32(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasStatus() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearStatus() => $_clearField(5);
+
+  @$pb.TagNumber(6)
+  $fixnum.Int64 get durationMs => $_getI64(5);
+  @$pb.TagNumber(6)
+  set durationMs($fixnum.Int64 value) => $_setInt64(5, value);
+  @$pb.TagNumber(6)
+  $core.bool hasDurationMs() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearDurationMs() => $_clearField(6);
+
+  @$pb.TagNumber(7)
+  $fixnum.Int64 get requestBodyBytes => $_getI64(6);
+  @$pb.TagNumber(7)
+  set requestBodyBytes($fixnum.Int64 value) => $_setInt64(6, value);
+  @$pb.TagNumber(7)
+  $core.bool hasRequestBodyBytes() => $_has(6);
+  @$pb.TagNumber(7)
+  void clearRequestBodyBytes() => $_clearField(7);
+
+  @$pb.TagNumber(8)
+  $fixnum.Int64 get responseBodyBytes => $_getI64(7);
+  @$pb.TagNumber(8)
+  set responseBodyBytes($fixnum.Int64 value) => $_setInt64(7, value);
+  @$pb.TagNumber(8)
+  $core.bool hasResponseBodyBytes() => $_has(7);
+  @$pb.TagNumber(8)
+  void clearResponseBodyBytes() => $_clearField(8);
+
+  @$pb.TagNumber(9)
+  $core.bool get tls => $_getBF(8);
+  @$pb.TagNumber(9)
+  set tls($core.bool value) => $_setBool(8, value);
+  @$pb.TagNumber(9)
+  $core.bool hasTls() => $_has(8);
+  @$pb.TagNumber(9)
+  void clearTls() => $_clearField(9);
+
+  @$pb.TagNumber(10)
+  $pb.PbList<Header> get requestHeaders => $_getList(9);
+
+  @$pb.TagNumber(11)
+  $pb.PbList<Header> get responseHeaders => $_getList(10);
+
+  @$pb.TagNumber(12)
+  BlobRef get requestBody => $_getN(11);
+  @$pb.TagNumber(12)
+  set requestBody(BlobRef value) => $_setField(12, value);
+  @$pb.TagNumber(12)
+  $core.bool hasRequestBody() => $_has(11);
+  @$pb.TagNumber(12)
+  void clearRequestBody() => $_clearField(12);
+  @$pb.TagNumber(12)
+  BlobRef ensureRequestBody() => $_ensure(11);
+
+  @$pb.TagNumber(13)
+  BlobRef get responseBody => $_getN(12);
+  @$pb.TagNumber(13)
+  set responseBody(BlobRef value) => $_setField(13, value);
+  @$pb.TagNumber(13)
+  $core.bool hasResponseBody() => $_has(12);
+  @$pb.TagNumber(13)
+  void clearResponseBody() => $_clearField(13);
+  @$pb.TagNumber(13)
+  BlobRef ensureResponseBody() => $_ensure(12);
+}
+
 class StreamEventsRequest extends $pb.GeneratedMessage {
   factory StreamEventsRequest({
     $core.String? sessionId,

@@ -52,12 +52,110 @@ class LiveCaptureSource extends ChangeNotifier {
 
   StreamSubscription<CaptureEvent>? _subscription;
   String? sessionId;
+  String? activeSessionId;
+  List<Session> sessions = const [];
   DaemonStatus? daemon;
   String? error;
   int droppedEvents = 0;
   bool connected = false;
   bool recording = false;
   int selected = -1;
+
+  Session? get currentSession {
+    for (final session in sessions) {
+      if (session.id == sessionId) return session;
+    }
+    return null;
+  }
+
+  bool get canControl =>
+      connected && sessionId != null && sessionId == activeSessionId;
+
+  String get sessionLabel {
+    final session = currentSession;
+    if (session == null) return '';
+    if (session.name.isNotEmpty) return session.name;
+    return session.id.length > 12 ? session.id.substring(0, 12) : session.id;
+  }
+
+  String get stateLabel {
+    final session = currentSession;
+    if (session == null) return 'disconnected';
+    if (session.endedAtUnixMs > 0) return 'closed';
+    if (session.id == activeSessionId) {
+      return recording ? 'recording' : 'paused';
+    }
+    return 'historical';
+  }
+
+  Future<void> refreshSessions() async {
+    sessions = await client.listSessions(limit: 30);
+    activeSessionId = null;
+    for (final session in sessions) {
+      if (session.endedAtUnixMs == 0) {
+        activeSessionId = session.id;
+        break;
+      }
+    }
+    notifyListeners();
+  }
+
+  Future<void> selectSession(String id) => _loadSession(id, subscribe: true);
+
+  Future<void> _loadSession(String id, {required bool subscribe}) async {
+    await _subscription?.cancel();
+    _subscription = null;
+
+    sessionId = id;
+    selected = -1;
+    _order.clear();
+    _exchanges.clear();
+    _index.clear();
+    _rows.clear();
+
+    final stored = await client.sessionExchanges(id);
+    for (final exchange in stored) {
+      _applyStored(exchange);
+    }
+
+    if (subscribe && id == activeSessionId) {
+      _subscription = client.events(sessionId: id).listen(
+            _onEvent,
+            onError: (Object exception) {
+              error = '$exception';
+              connected = false;
+              notifyListeners();
+            },
+            onDone: () {
+              connected = false;
+              notifyListeners();
+            },
+          );
+    }
+    notifyListeners();
+  }
+
+  void _applyStored(StoredExchange stored) {
+    final exchange = _LiveExchange(
+      id: stored.id,
+      method: stored.method,
+      url: stored.url,
+      time: _formatTime(stored.startedAtUnixMs.toInt()),
+      tls: stored.tls,
+    )
+      ..status = stored.status
+      ..durationMs = stored.durationMs.toInt()
+      ..responseBytes = stored.responseBodyBytes.toInt()
+      ..requestHeaders = _toMap(stored.requestHeaders)
+      ..responseHeaders = _toMap(stored.responseHeaders);
+    if (stored.hasResponseBody() && stored.responseBody.blobId.isNotEmpty) {
+      exchange.responseBlobId = stored.responseBody.blobId;
+    }
+    _index[exchange.id] = _rows.length;
+    _exchanges[exchange.id] = exchange;
+    _order.add(exchange.id);
+    _rows.add(_rowFor(exchange));
+  }
 
   static Future<LiveCaptureSource> connect({String? host, int? port}) async {
     final environment = Platform.environment;
@@ -81,22 +179,10 @@ class LiveCaptureSource extends ChangeNotifier {
       try {
         daemon = await client.status();
         final session = await client.startSession(name: 'desktop');
-        sessionId = session.id;
         connected = true;
         recording = true;
-        _subscription = client.events(sessionId: session.id).listen(
-              _onEvent,
-              onError: (Object exception) {
-                error = '$exception';
-                connected = false;
-                notifyListeners();
-              },
-              onDone: () {
-                connected = false;
-                notifyListeners();
-              },
-            );
-        notifyListeners();
+        await refreshSessions();
+        await _loadSession(session.id, subscribe: true);
         return;
       } catch (exception) {
         error = '$exception';
@@ -118,6 +204,7 @@ class LiveCaptureSource extends ChangeNotifier {
     try {
       await client.pauseSession();
       recording = false;
+      await refreshSessions();
       notifyListeners();
     } catch (exception) {
       error = '$exception';
@@ -131,6 +218,7 @@ class LiveCaptureSource extends ChangeNotifier {
     try {
       await client.resumeSession();
       recording = true;
+      await refreshSessions();
       notifyListeners();
     } catch (exception) {
       error = '$exception';

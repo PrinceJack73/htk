@@ -29,6 +29,8 @@ const _defaultTokenRelativePath = '.htk/daemon-token';
 /// The client surface the UI depends on; faked in tests.
 abstract class CaptureClient {
   Future<DaemonStatus> status();
+  Future<List<Session>> listSessions({int limit});
+  Future<List<StoredExchange>> sessionExchanges(String sessionId, {int limit});
   Future<Session> startSession({String name});
   Future<Session> pauseSession();
   Future<Session> resumeSession();
@@ -104,6 +106,27 @@ class HtkClient implements CaptureClient {
       StartSessionRequest(name: name),
       options: _options,
     );
+  }
+
+  @override
+  Future<List<Session>> listSessions({int limit = 20}) async {
+    final response = await _stub.listSessions(
+      ListSessionsRequest(limit: limit),
+      options: _options,
+    );
+    return response.sessions;
+  }
+
+  @override
+  Future<List<StoredExchange>> sessionExchanges(
+    String sessionId, {
+    int limit = 500,
+  }) async {
+    final response = await _stub.getSessionExchanges(
+      SessionExchangesRequest(sessionId: sessionId, limit: limit),
+      options: _options,
+    );
+    return response.exchanges;
   }
 
   @override
