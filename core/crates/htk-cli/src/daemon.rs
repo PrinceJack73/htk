@@ -612,6 +612,7 @@ impl CaptureService for Daemon {
                 .iter()
                 .map(|header| (header.name.clone(), header.value.clone()))
                 .collect(),
+            remove_headers: request.remove_headers.clone(),
             body: body_override,
         };
 
@@ -683,7 +684,7 @@ impl CaptureService for Daemon {
             method: outcome.exchange.method.clone(),
             url: outcome.exchange.url.clone(),
             status: outcome.response.status,
-            request_headers: outcome.exchange.request_headers.clone(),
+            request_headers: outcome.request_headers.clone(),
             response_headers: outcome.response.headers.clone(),
             request_body_bytes: outcome.request_body.len(),
             response_body_bytes: outcome.response.body.len(),
@@ -960,6 +961,7 @@ pub async fn replay(
             .collect(),
         override_body: None,
         override_body_bytes: body,
+        remove_headers: Vec::new(),
     };
 
     let response = client.replay_exchange(authorized(request, &token)?).await?;

@@ -203,11 +203,13 @@ class LiveCaptureSource extends ChangeNotifier {
   Future<ReplayResult> replay(
     String exchangeId, {
     List<(String, String)> headers = const [],
+    List<String> removeHeaders = const [],
     Uint8List? body,
   }) async {
     final result = await client.replayExchange(
       exchangeId,
       headers: headers,
+      removeHeaders: removeHeaders,
       body: body,
     );
     return result;

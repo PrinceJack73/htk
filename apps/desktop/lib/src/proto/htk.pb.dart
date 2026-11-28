@@ -2808,12 +2808,14 @@ class ReplayExchangeRequest extends $pb.GeneratedMessage {
     $core.Iterable<Header>? overrideHeaders,
     BlobRef? overrideBody,
     $core.List<$core.int>? overrideBodyBytes,
+    $core.Iterable<$core.String>? removeHeaders,
   }) {
     final result = ReplayExchangeRequest._();
     if (exchangeId != null) result.exchangeId = exchangeId;
     if (overrideHeaders != null) result.overrideHeaders.addAll(overrideHeaders);
     if (overrideBody != null) result.overrideBody = overrideBody;
     if (overrideBodyBytes != null) result.overrideBodyBytes = overrideBodyBytes;
+    if (removeHeaders != null) result.removeHeaders.addAll(removeHeaders);
     return result;
   }
 
@@ -2837,6 +2839,7 @@ class ReplayExchangeRequest extends $pb.GeneratedMessage {
         subBuilder: BlobRef.$_createMessage)
     ..a<$core.List<$core.int>>(
         4, _omitFieldNames ? '' : 'overrideBodyBytes', $pb.PbFieldType.OY)
+    ..pPS(5, _omitFieldNames ? '' : 'removeHeaders')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -2896,6 +2899,11 @@ class ReplayExchangeRequest extends $pb.GeneratedMessage {
   $core.bool hasOverrideBodyBytes() => $_has(3);
   @$pb.TagNumber(4)
   void clearOverrideBodyBytes() => $_clearField(4);
+
+  /// Captured request headers to drop before overrides are applied, matched
+  /// case-insensitively by name.
+  @$pb.TagNumber(5)
+  $pb.PbList<$core.String> get removeHeaders => $_getList(4);
 }
 
 /// Result of a replay. Draft v1 change: this replaces the previous

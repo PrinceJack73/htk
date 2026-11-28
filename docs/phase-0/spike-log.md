@@ -95,10 +95,12 @@ Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are
   primitive (`EditableText`, no Material decoration, no Overlay dependency).
 - Edit, add, remove, per-row reset and reset-all are per-selected-exchange UI state; the captured
   exchange is never mutated. Edits are discarded when another row is selected.
-- Replay sends the edited list as `override_headers` only when dirty; otherwise it sends an empty list so
-  the daemon keeps the stored headers. Widget tests cover both paths.
-- Caveat found: the daemon merges overrides (replace-or-append by name), so removals cannot reach the
-  wire without a proto change. Duplicate captured names were already collapsed to a map by the model.
+- Replay sends the edited list as `override_headers` plus removed captured names as `remove_headers` only
+  when dirty; otherwise both are empty so the daemon keeps the stored headers. Widget tests cover edit,
+  remove and reset-all paths.
+- Removing a header initially could not reach the wire (the daemon merged replace-or-append by name), so
+  the proto gained `remove_headers`; the daemon also records the headers actually sent, not the originals.
+  Duplicate captured names were already collapsed to a map by the model.
 
 ## S1s — WebSocket frame capture: **PASS**
 

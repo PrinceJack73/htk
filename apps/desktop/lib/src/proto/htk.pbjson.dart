@@ -829,6 +829,7 @@ const ReplayExchangeRequest$json = {
       '10': 'overrideBodyBytes',
       '17': true
     },
+    {'1': 'remove_headers', '3': 5, '4': 3, '5': 9, '10': 'removeHeaders'},
   ],
   '8': [
     {'1': '_override_body_bytes'},
@@ -841,7 +842,8 @@ final $typed_data.Uint8List replayExchangeRequestDescriptor = $convert.base64Dec
     'QSOQoQb3ZlcnJpZGVfaGVhZGVycxgCIAMoCzIOLmh0ay52MS5IZWFkZXJSD292ZXJyaWRlSGVh'
     'ZGVycxI0Cg1vdmVycmlkZV9ib2R5GAMgASgLMg8uaHRrLnYxLkJsb2JSZWZSDG92ZXJyaWRlQm'
     '9keRIzChNvdmVycmlkZV9ib2R5X2J5dGVzGAQgASgMSABSEW92ZXJyaWRlQm9keUJ5dGVziAEB'
-    'QhYKFF9vdmVycmlkZV9ib2R5X2J5dGVz');
+    'EiUKDnJlbW92ZV9oZWFkZXJzGAUgAygJUg1yZW1vdmVIZWFkZXJzQhYKFF9vdmVycmlkZV9ib2'
+    'R5X2J5dGVz');
 
 @$core.Deprecated('Use replayResultDescriptor instead')
 const ReplayResult$json = {

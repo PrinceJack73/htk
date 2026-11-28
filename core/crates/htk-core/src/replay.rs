@@ -40,6 +40,9 @@ const HOP_BY_HOP: &[&str] = &[
 pub struct ReplayOverrides {
     /// Replaces a header with the same (case-insensitive) name, else appends.
     pub headers: Vec<(String, String)>,
+    /// Drops stored headers with these (case-insensitive) names before
+    /// `headers` is applied.
+    pub remove_headers: Vec<String>,
     /// Replaces the stored request body when present.
     pub body: Option<Vec<u8>>,
 }
@@ -51,6 +54,9 @@ pub struct ReplayOutcome {
     pub exchange: Exchange,
     /// Request body that was actually sent.
     pub request_body: Vec<u8>,
+    /// Request headers that were actually sent (hop-by-hop removed,
+    /// overrides applied).
+    pub request_headers: Vec<(String, String)>,
     /// Status, headers and (de-chunked) body returned by the origin.
     pub response: ReplayResponse,
 }
@@ -86,10 +92,12 @@ pub async fn replay(
     };
 
     let spec = ReplaySpec::build(&exchange, overrides, request_body.clone())?;
+    let request_headers = spec.headers.clone();
     let response = spec.send(timeout).await?;
     Ok(Some(ReplayOutcome {
         exchange,
         request_body,
+        request_headers,
         response,
     }))
 }
@@ -110,6 +118,9 @@ impl ReplaySpec {
         let (tls, host, port, path) = split_url(&exchange.url)?;
 
         let mut headers = exchange.request_headers.clone();
+        for name in &overrides.remove_headers {
+            headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+        }
         for (name, value) in &overrides.headers {
             headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
             headers.push((name.clone(), value.clone()));
@@ -437,6 +448,7 @@ mod tests {
 
         let overrides = ReplayOverrides {
             headers: vec![("X-Seed".to_string(), "overridden".to_string())],
+            remove_headers: vec!["Accept".to_string()],
             body: Some(b"replay".to_vec()),
         };
         let outcome = replay(&store, "ex_replay", &overrides, Duration::from_secs(5))
@@ -455,6 +467,11 @@ mod tests {
         assert!(!lower.contains("stale.example"));
         assert!(lower.contains("x-seed: overridden"));
         assert_eq!(lower.matches("x-seed:").count(), 1);
+        assert!(!lower.contains("accept:"));
+        assert!(outcome
+            .request_headers
+            .iter()
+            .any(|(name, value)| name == "X-Seed" && value == "overridden"));
         assert!(lower.contains("content-length: 6"));
         assert!(lower.contains("connection: close"));
         assert_eq!(sent_body, "replay");

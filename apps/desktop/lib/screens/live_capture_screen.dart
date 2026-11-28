@@ -304,15 +304,17 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     return true;
   }
 
-  /// Header overrides for a replay: the full edited request-header list, or
-  /// an empty list when nothing changed so the daemon keeps the stored
-  /// headers untouched.
-  List<(String, String)> _headerOverride(
+  /// Header changes for a replay: the full edited request-header list plus
+  /// the captured names that were removed. Both are empty when nothing
+  /// changed, so the daemon keeps the stored headers untouched.
+  (List<(String, String)>, List<String>) _headerOverride(
     String exchangeId,
     CapturedExchange exchange,
   ) {
     final draft = _headerDraftFor(exchangeId, exchange);
-    return draft.isDirty ? draft.overrides : const [];
+    return draft.isDirty
+        ? (draft.overrides, draft.removals)
+        : (const [], const []);
   }
 
   Future<void> _replay() async {
@@ -327,8 +329,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
 
     try {
       final exchange = source.selectedExchange;
-      final headers = exchange == null
-          ? const <(String, String)>[]
+      final (headers, removeHeaders) = exchange == null
+          ? (const <(String, String)>[], const <String>[])
           : _headerOverride(id, exchange);
 
       Uint8List? override;
@@ -342,7 +344,12 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         }
       }
 
-      final result = await source.replay(id, headers: headers, body: override);
+      final result = await source.replay(
+        id,
+        headers: headers,
+        removeHeaders: removeHeaders,
+        body: override,
+      );
       if (!mounted) return;
       if (!result.hasCompleted()) {
         setState(() => _replayStatus = 'Replay sent');
@@ -1162,9 +1169,21 @@ class _HeaderDraft {
 
   bool get isDirty => editedCount > 0;
 
+  /// Captured header names whose row was removed.
+  List<String> get removals {
+    final kept = {
+      for (final row in rows)
+        if (!row.isNew) row.capturedName!,
+    };
+    return [
+      for (final name in captured.keys)
+        if (!kept.contains(name)) name,
+    ];
+  }
+
   /// The edited request headers, in display order. Empty-named new rows are
-  /// ignored. Note: the daemon merges these by name, so removals cannot be
-  /// expressed with the current proto and are not sent.
+  /// ignored; removed captured rows are not present (they travel separately
+  /// as [removals]).
   List<(String, String)> get overrides => [
     for (final row in rows)
       if (row.overrideName != null && row.overrideName!.isNotEmpty)

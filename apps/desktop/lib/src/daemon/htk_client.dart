@@ -32,6 +32,7 @@ abstract class CaptureClient {
   Future<ReplayResult> replayExchange(
     String exchangeId, {
     List<(String, String)> headers,
+    List<String> removeHeaders,
     Uint8List? body,
   });
   Future<List<Session>> listSessions({int limit});
@@ -118,6 +119,7 @@ class HtkClient implements CaptureClient {
   Future<ReplayResult> replayExchange(
     String exchangeId, {
     List<(String, String)> headers = const [],
+    List<String> removeHeaders = const [],
     Uint8List? body,
   }) {
     return _stub.replayExchange(
@@ -127,6 +129,7 @@ class HtkClient implements CaptureClient {
           for (final (name, value) in headers)
             Header(name: name, value: value),
         ],
+        removeHeaders: removeHeaders,
         overrideBodyBytes: body,
       ),
       options: _options,

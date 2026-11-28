@@ -19,6 +19,7 @@ class _FakeClient implements CaptureClient {
   String? lastReplayId;
   Uint8List? lastReplayBody;
   List<(String, String)> lastReplayHeaders = const [];
+  List<String> lastReplayRemoveHeaders = const [];
   List<StoredExchange> storedExchanges = const [];
   List<WebSocketFrame> wsFramesResult = const [];
 
@@ -37,11 +38,13 @@ class _FakeClient implements CaptureClient {
   Future<ReplayResult> replayExchange(
     String exchangeId, {
     List<(String, String)> headers = const [],
+    List<String> removeHeaders = const [],
     Uint8List? body,
   }) async {
     lastReplayId = exchangeId;
     lastReplayBody = body;
     lastReplayHeaders = headers;
+    lastReplayRemoveHeaders = removeHeaders;
     return ReplayResult(
       completed: ExchangeCompleted(
         exchangeId: exchangeId,
@@ -515,6 +518,67 @@ void main() {
     expect(client.lastReplayHeaders, contains(('x-trace', 'abc')));
     // The capture itself is never edited.
     expect(source.selectedExchange!.requestHeaders['accept'], '*/*');
+    expect(source.selectedExchange!.requestHeaders['x-trace'], 'abc');
+  });
+
+  testWidgets('removes a request header and replays the removal', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started('ex_1', 'GET', 'https://api.example.com/items'),
+    );
+    client.controller.add(_headers('ex_1', 200));
+    client.controller.add(_completed('ex_1', 200, 16, 'blob_1'));
+
+    await tester.pumpWidget(
+      HtkThemeScope(
+        brightness: Brightness.dark,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(1440, 900)),
+            child: LiveCaptureScreen(
+              connect: () async => source,
+              system: _FakeSystem(),
+              monacoEnabled: false,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.textContaining('api.example.com').last);
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.text('Headers'));
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('header-remove-x-trace')));
+    await tester.pump();
+
+    expect(find.text('1 edited'), findsOneWidget);
+    expect(find.text('abc'), findsNothing);
+
+    await tester.tap(find.text('Replay'));
+    await tester.pump();
+    await tester.pump();
+
+    expect(client.lastReplayId, 'ex_1');
+    expect(client.lastReplayRemoveHeaders, ['x-trace']);
+    // The remaining captured header is untouched.
+    expect(client.lastReplayHeaders, contains(('accept', '*/*')));
+    // The capture itself is never edited.
     expect(source.selectedExchange!.requestHeaders['x-trace'], 'abc');
   });
 
