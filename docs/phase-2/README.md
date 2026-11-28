@@ -12,6 +12,7 @@ the capture UI still needs to be built out.
 | Live screen (`lib/screens/live_capture_screen.dart`) | virtualised list, header/body/overview inspector, connection states |
 | Entry point (`lib/main.dart`) | plain `flutter run -d macos` starts the live UI; `-t lib/live_main.dart` is an alias |
 | Body editor | Monaco **bundled offline** (no CDN), WKWebView pane, product theme, language detection; binary bodies stay text |
+| Body renderer (standalone) | `lib/screens/body_inspector_view.dart` — content-aware **Pretty / Raw / Hex** viewer: JSON tree with expand/collapse, image preview, multipart/form/gRPC decoders, 256 KiB hex/JSON caps, inline copy confirmation and timestamped save (Downloads by default); parsers live in `lib/src/body/body_content.dart` |
 | Replay from the inspector | button sends the stored request; replays are recorded into the active session and appear as rows |
 | Editable request headers | the Headers tab edits values, adds/removes rows, resets one header or all; edits are per-row UI state and only travel with the next replay (removals are sent as `remove_headers`; response headers stay read-only) |
 | Body override | Monaco edits are sent with Replay; an unchanged editor sends no body override |
@@ -132,6 +133,7 @@ always re-check inside the built `.app`.
   (no rename/delete, no live updates).
 - A daemon restart still needs Retry (or the first-run panel); there is no background reconnect loop.
 - The inspector's Overview is read-only; request-header edits are not persisted to the capture.
+- The standalone body renderer is not wired into the inspector yet; the Body tab still uses Monaco or plain text.
 - Search returns up to 500 matches and ignores live events until cleared; retention has no in-app controls
   yet (daemon flags only) and never trims the active session while it records.
 - Filters are client-side over the rows already loaded (live window or the search result batch); they do
