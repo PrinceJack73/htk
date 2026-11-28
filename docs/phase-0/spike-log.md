@@ -89,6 +89,31 @@ Three defects found during S2 are fixed and tested:
 Unit tests cover chunk extensions, trailers, split reads and malformed sizes (`cargo test -p htk-core`, 5 tests).
 Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are consumed rather than forwarded.
 
+## S1j — Replay + HAR export: **PASS**
+
+- `ReplayExchange` now returns `ReplayResult { started, completed }`; replay rebuilds the stored request
+  (method, URL, headers minus hop-by-hop, body blob), sends it directly to the origin over HTTP/1.1 with a
+  30 s timeout, and reports the response.
+- `htk replay --id <exchange> [--header k:v] [--body file]`; header overrides replace rather than duplicate,
+  `Host`/`Content-Length` are recomputed.
+- `ExportSession` writes HAR 1.2 via `har.rs` (text inlined, binary base64), stores it as a blob and returns it;
+  `htk export --session <id> --out file.har`.
+- Verified on the merged build: capture → replay `200` with the original 13 B body; export → 2337 B HAR with
+  1 entry, correct request/response and `"hello replay\n"` inlined.
+- Known gaps: HTTPS replay compiles but the e2e used HTTP; no redirect following or HTTP/2; gzip/br bodies are
+  exported base64 rather than decoded.
+
+## S1k — Capture batching: **PASS**
+
+- Bounded queue (8192) + background writer: ≤ 256 events or 50 ms per batch, one JSONL write/flush and one
+  SQLite transaction per batch, file/SQLite work on `spawn_blocking`; full queue drops and counts instead of
+  blocking; `flush`/`flush_blocking` for shutdown and tests.
+- `record()` p99: **4216 µs → 22.5 µs** (JSONL) and **8355 µs → 14.3 µs** (SQLite, 32-thread harness).
+- End-to-end loopback p50/throughput unchanged within host noise (host was heavily loaded); the tail lived in
+  `record()`, which is now sub-microsecond. Written up in `docs/phase-1/batching.md`.
+- Follow-ups: `put_body` is still synchronous on the request path; no signal handler, so SIGINT can lose up to
+  one batch.
+
 ## S1i — Session control: **PASS**
 
 - `sessions` table + `exchanges.session_id` (migration); `Store` creates, ends and lists sessions and keeps
