@@ -66,7 +66,7 @@ These are launch gates, measured in CI from Phase 1 onward.
 | Startup (desktop) | ≤ 1.5 s cold, ≤ 700 ms warm | instrumented run |
 | Installer size | ≤ 90 MB desktop incl. core | CI artifact |
 | Idle RAM (desktop) | ≤ 250 MB with 10k captured requests | memory profile |
-| Capture list | 60 fps at 50k rows | Flutter perf test |
+| Capture list | 60 fps at 50k rows (measured 59.98 fps, p95 8.85 ms, M4 profile) | Flutter perf test |
 | Long capture | 1 GB / 24 h soak without leak | soak job |
 | Crash-free sessions | ≥ 99.5% beta | telemetry (opt-in) |
 | iOS extension memory | within Apple budget at all times | Instruments |

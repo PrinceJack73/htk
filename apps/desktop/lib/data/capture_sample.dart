@@ -2,6 +2,8 @@
 /// stream in Phase 1.
 library;
 
+import 'dart:math';
+
 class CapturedExchange {
   const CapturedExchange({
     required this.time,
@@ -221,3 +223,110 @@ const sampleCapture = <CapturedExchange>[
 ];
 
 final selectedExchange = sampleCapture.first;
+
+/// Deterministic synthetic capture used by the S4 list-performance fixture.
+///
+/// Produces [count] exchanges with descending timestamps, the same scalar
+/// shape the row layout reads, and no bodies/header maps. The capture list
+/// never touches those fields, so including 50k payload maps would measure
+/// heap retention rather than row layout. Use [sampleCapture] when realistic
+/// detail is needed.
+///
+/// The result is non-growable and seeded, so repeated runs are identical.
+List<CapturedExchange> generateCaptures(int count, {int seed = 0x48544B32}) {
+  if (count < 0) {
+    throw ArgumentError.value(count, 'count', 'must not be negative');
+  }
+
+  const hosts = <String>[
+    'api.linear.app',
+    'cdn.linear.app',
+    'api.github.com',
+    'api.notion.so',
+    'registry.npmjs.org',
+    'fonts.gstatic.com',
+    'api.stripe.com',
+    'app.httptoolkit.tech',
+    'api.vercel.com',
+    'localhost:3100',
+    'api.openai.com',
+    'images.unsplash.com',
+  ];
+  const paths = <String>[
+    '/graphql',
+    '/graphql?op=IssueList',
+    '/graphql?op=Viewer',
+    '/assets/app.7f3c9a.js',
+    '/repos/httptoolkit/httptoolkit/releases/latest',
+    '/v3/saveTransactions',
+    '/@types%2fnode',
+    '/v1/payment_intents',
+    '/api/sessions',
+    '/v9/projects/prj_htk2/domains/dev.htk.tools',
+    '/internal/health',
+    '/v1/chat/completions',
+    '/photo-1518770660439-4636190af475?w=1200',
+  ];
+  const methods = <String>['GET', 'GET', 'GET', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
+  const statuses = <int>[200, 200, 200, 201, 204, 301, 304, 400, 404, 429, 500, 502];
+  const sizes = <String>[
+    '0 B',
+    '96 B',
+    '512 B',
+    '1.1 kB',
+    '1.9 kB',
+    '2.8 kB',
+    '3.0 kB',
+    '4.2 kB',
+    '6.4 kB',
+    '18.7 kB',
+    '38.4 kB',
+    '412 kB',
+    '—',
+  ];
+
+  final random = Random(seed);
+  final baseMicros =
+      DateTime(2026, 11, 28, 14, 2, 11, 84).microsecondsSinceEpoch;
+  var cursorMicros = baseMicros;
+
+  return List<CapturedExchange>.generate(count, (index) {
+    // 1–91 ms earlier per row: unique, monotonically descending timestamps.
+    cursorMicros -= 1000 + random.nextInt(90000);
+    final method = methods[random.nextInt(methods.length)];
+    final status = statuses[random.nextInt(statuses.length)];
+    final duration = status >= 500
+        ? 400 + random.nextInt(600)
+        : 2 + random.nextInt(420);
+
+    return CapturedExchange(
+      time: _captureClock(cursorMicros),
+      method: method,
+      status: status,
+      host: hosts[random.nextInt(hosts.length)],
+      path: paths[random.nextInt(paths.length)],
+      size: status == 304 ? '—' : sizes[random.nextInt(sizes.length)],
+      durationMs: duration,
+      requestHeaders: const <String, String>{},
+      responseHeaders: const <String, String>{},
+      responseBody: '',
+    );
+  }, growable: false);
+}
+
+const _twoDigits = <String>[
+  '00', '01', '02', '03', '04', '05', '06', '07', '08', '09',
+  '10', '11', '12', '13', '14', '15', '16', '17', '18', '19',
+  '20', '21', '22', '23', '24', '25', '26', '27', '28', '29',
+  '30', '31', '32', '33', '34', '35', '36', '37', '38', '39',
+  '40', '41', '42', '43', '44', '45', '46', '47', '48', '49',
+  '50', '51', '52', '53', '54', '55', '56', '57', '58', '59',
+];
+
+/// `HH:mm:ss.mmm` without allocating a padded string per component twice.
+String _captureClock(int micros) {
+  final t = DateTime.fromMicrosecondsSinceEpoch(micros);
+  final ms = t.millisecond.toString().padLeft(3, '0');
+  return '${_twoDigits[t.hour]}:${_twoDigits[t.minute]}:'
+      '${_twoDigits[t.second]}.$ms';
+}

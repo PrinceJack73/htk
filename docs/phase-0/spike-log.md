@@ -49,11 +49,20 @@ Capture recorded both exchanges with method, URL, status, headers, byte counts, 
 
 `core/scripts/cross-compile.sh`; NDK 28.2, `rustls`+`ring`, no OpenSSL. Confirms ADR-0005.
 
-## S4 — Flutter capture list: **PARTIAL**
+## S4 — Flutter capture list: **PASS** — see [`s4-perf-report.md`](s4-perf-report.md)
 
-- Design spike renders at 1440×900 from real widgets with real fonts (`apps/desktop/test/goldens/capture_spike.png`), reviewed against `docs/design/ui-direction.md`.
-- No Material widgets are used: the app root is `WidgetsApp`, icons are custom-painted, all controls are product primitives.
-- **Not yet measured:** 50k-row scroll frame times and RSS. Needs a macOS run with DevTools, not a widget test. Gate remains open.
+Measured in profile/AOT on a Mac16,10 (M4), 1440×900, reproducing twice via `tool/perf_s4.sh`:
+
+| Metric | Result |
+|---|---|
+| FPS | 59.98 (601 frames / 10.02 s) |
+| p50 / p95 / worst | 5.81 / 8.78 / 10.89 ms |
+| Frames over 16.7 ms | 0 / 601 |
+| RSS growth after warm-up | +5.1 MiB (peak 194.3 MiB absolute) |
+| Rows virtualised | 50 built at the middle of 50,000 |
+
+Debug/JIT is borderline (p95 ≈ 15.8 ms) and is reported as a caveat, not the gate. Not yet covered: live inserts,
+sort/filter rebuilds, inspector interaction, 5K/120 Hz displays.
 
 ## S2 — Android interception: **PASS (with caveats)** — see [`s2-android-report.md`](s2-android-report.md)
 

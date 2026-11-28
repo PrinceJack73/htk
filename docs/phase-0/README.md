@@ -22,7 +22,7 @@ Phase 0 is a gate, not a formality. Nothing in `core/` or `apps/` is production 
 | S1 | Rust MITM: CA + HTTP/HTTPS interception | 3 days | `curl` HTTP and HTTPS captured end-to-end; CA generated, leaf certs per host; no panics | **PASS** — [`spike-log.md`](spike-log.md) |
 | S2 | Android `VpnService` + `setHttpProxy` into Rust core | 5 days | One real app's HTTPS traffic captured on a device | **PASS (caveats + hardened)** — [`s2-android-report.md`](s2-android-report.md) |
 | S3 | iOS `NEPacketTunnelProvider` + Rust (C ABI) | 5 days | One real app's HTTPS traffic captured; extension memory measured | not started |
-| S4 | Flutter capture list at 50k rows | 2 days | 60 fps sustained, < 200 MB RSS growth | **PARTIAL** — render done, perf gate open |
+| S4 | Flutter capture list at 50k rows | 2 days | 60 fps sustained, < 200 MB RSS growth | **PASS** — 59.98 fps, p95 8.85 ms, +5.1 MiB ([report](s4-perf-report.md)) |
 | S5 | Monaco-in-WebView editor seam | 2 days | Load, edit, save a 2 MB JSON body at 60 fps; keyboard shortcuts intact | not started |
 
 ### Kill criteria

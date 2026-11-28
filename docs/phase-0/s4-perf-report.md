@@ -122,6 +122,8 @@ Artifacts: `build/s4_perf.json` (machine-readable), `build/s4_perf.log`
 `~/Library/Containers/tools.htk.htkDesktop/Data/build/s4_perf.json`; the script
 copies it to `build/s4_perf.json`. `flutter test` (debug) does not forward the
 app's stdout, which is why extraction is file-first, stdout-marker-second.
+The script wraps the device run in a hard 600 s alarm (`S4_TIMEOUT` to
+override) so a hung integration test cannot block the gate.
 
 ## Measurement method
 

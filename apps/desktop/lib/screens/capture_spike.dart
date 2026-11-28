@@ -11,6 +11,7 @@ import '../data/capture_sample.dart';
 import '../design/icons.dart';
 import '../design/primitives.dart';
 import '../design/tokens.dart';
+import 'capture_row.dart';
 
 class CaptureSpikeScreen extends StatelessWidget {
   const CaptureSpikeScreen({super.key});
@@ -161,117 +162,19 @@ class _CaptureList extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final c = HtkTheme.of(context).c;
     return Column(
       children: [
-        Container(
-          height: 28,
-          padding: const EdgeInsets.only(left: HtkSpace.x3, right: HtkSpace.x3),
-          decoration: BoxDecoration(
-            color: c.surface,
-            border: Border(bottom: BorderSide(color: c.hairline)),
-          ),
-          child: Row(
-            children: const [
-              SizedBox(width: 94, child: HtkLabel('Time')),
-              SizedBox(width: 58, child: HtkLabel('Method')),
-              SizedBox(width: 54, child: HtkLabel('Status')),
-              Expanded(child: HtkLabel('Host / Path')),
-              SizedBox(width: 64, child: Align(alignment: Alignment.centerRight, child: HtkLabel('Size'))),
-              SizedBox(width: 70, child: Align(alignment: Alignment.centerRight, child: HtkLabel('Duration'))),
-            ],
-          ),
-        ),
+        const CaptureColumnHeader(),
         Expanded(
           child: ListView.builder(
             padding: EdgeInsets.zero,
+            itemExtent: HtkSize.row,
             itemCount: sampleCapture.length,
             itemBuilder: (context, index) =>
-                _CaptureRow(exchange: sampleCapture[index], selected: index == 0),
+                CaptureRow(exchange: sampleCapture[index], selected: index == 0),
           ),
         ),
       ],
-    );
-  }
-}
-
-class _CaptureRow extends StatelessWidget {
-  const _CaptureRow({required this.exchange, required this.selected});
-
-  final CapturedExchange exchange;
-  final bool selected;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = HtkTheme.of(context).c;
-    return Container(
-      height: HtkSize.row,
-      decoration: BoxDecoration(
-        color: selected ? c.raised : c.canvas,
-        border: Border(bottom: BorderSide(color: c.hairline.withValues(alpha: 0.55))),
-      ),
-      child: Row(
-        children: [
-          Container(width: 2, color: selected ? c.signal : const Color(0x00000000)),
-          const SizedBox(width: HtkSpace.x3 - 2),
-          SizedBox(
-            width: 94,
-            child: Text(
-              exchange.time,
-              maxLines: 1,
-              softWrap: false,
-              style: HtkType.numeric.copyWith(color: c.textTertiary),
-            ),
-          ),
-          SizedBox(width: 58, child: MethodPill(exchange.method)),
-          SizedBox(width: 54, child: StatusCode(exchange.status)),
-          Expanded(
-            child: Text.rich(
-              TextSpan(
-                children: [
-                  TextSpan(
-                    text: exchange.host,
-                    style: HtkType.dataStyle.copyWith(color: c.textSecondary),
-                  ),
-                  TextSpan(
-                    text: exchange.path,
-                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
-                  ),
-                ],
-              ),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-          SizedBox(
-            width: 64,
-            child: Align(
-              alignment: Alignment.centerRight,
-              child: Text(
-                exchange.size,
-                maxLines: 1,
-                softWrap: false,
-                style: HtkType.numeric.copyWith(color: c.textSecondary),
-              ),
-            ),
-          ),
-          SizedBox(
-            width: 70,
-            child: Align(
-              alignment: Alignment.centerRight,
-              child: Text(
-                '${exchange.durationMs} ms',
-                maxLines: 1,
-                softWrap: false,
-                style: HtkType.numeric.copyWith(
-                  color: exchange.durationMs > 400 ? c.warn : c.textSecondary,
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: HtkSpace.x3),
-        ],
-      ),
     );
   }
 }
