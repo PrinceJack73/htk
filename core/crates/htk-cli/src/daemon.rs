@@ -944,6 +944,7 @@ pub async fn replay(
     token_file: &Path,
     exchange_id: &str,
     headers: Vec<(String, String)>,
+    remove_headers: Vec<String>,
     body: Option<Vec<u8>>,
 ) -> Result<ReplayResult> {
     let token = load_or_create_token(token_file)?;
@@ -961,7 +962,7 @@ pub async fn replay(
             .collect(),
         override_body: None,
         override_body_bytes: body,
-        remove_headers: Vec::new(),
+        remove_headers,
     };
 
     let response = client.replay_exchange(authorized(request, &token)?).await?;

@@ -212,6 +212,9 @@ enum Command {
         /// Replace or add a request header (`name:value`, repeatable).
         #[arg(long = "header")]
         headers: Vec<String>,
+        /// Drop a captured request header by name (repeatable).
+        #[arg(long = "remove-header")]
+        remove_headers: Vec<String>,
         /// Replace the request body with this file's contents.
         #[arg(long)]
         body: Option<PathBuf>,
@@ -504,6 +507,7 @@ async fn main() -> Result<()> {
             token_file,
             id,
             headers,
+            remove_headers,
             body,
         } => {
             let transport = transport(grpc, socket);
@@ -515,7 +519,15 @@ async fn main() -> Result<()> {
                 ),
                 None => None,
             };
-            let result = daemon::replay(transport, &expand(token_file), &id, headers, body).await?;
+            let result = daemon::replay(
+                transport,
+                &expand(token_file),
+                &id,
+                headers,
+                remove_headers,
+                body,
+            )
+            .await?;
             let started = result.started.unwrap_or_default();
             let completed = result.completed.unwrap_or_default();
             let elapsed = completed

@@ -198,8 +198,8 @@ Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are
 - `ReplayExchange` now returns `ReplayResult { started, completed }`; replay rebuilds the stored request
   (method, URL, headers minus hop-by-hop, body blob), sends it directly to the origin over HTTP/1.1 with a
   30 s timeout, and reports the response.
-- `htk replay --id <exchange> [--header k:v] [--body file]`; header overrides replace rather than duplicate,
-  `Host`/`Content-Length` are recomputed.
+- `htk replay --id <exchange> [--header k:v] [--remove-header name] [--body file]`; header overrides replace
+  rather than duplicate, optional removals drop captured headers, `Host`/`Content-Length` are recomputed.
 - `ExportSession` writes HAR 1.2 via `har.rs` (text inlined, binary base64), stores it as a blob and returns it;
   `htk export --session <id> --out file.har`.
 - Verified on the merged build: capture → replay `200` with the original 13 B body; export → 2337 B HAR with
