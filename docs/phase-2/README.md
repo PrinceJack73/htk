@@ -47,7 +47,7 @@ below are follow-ups rather than missing core flows.
 | Rail navigation | the 48 px rail selects the main content: Capture (list + inspector), API, Rules, Paused, System, Devices and Settings, with a contrast button between Devices and Settings that switches dark/light. A rail click replaces the content pane, keeps the capture state (rows/selection/search/filters and scroll offset), shows the selected indicator, and never opens a scrim/modal. Keyboard: Tab reaches every rail button (Enter/Space activates, the section tooltip shows the `⌘1`…`⌘6`/`⌘8` chip), Cmd/Ctrl+1…8 switch sections, Cmd/Ctrl+F, Up/Down and the search/follow controls act only in Capture. The command-bar session picker remains an overlay because it is not a rail option |
 | Rules screen | the rail's rules button switches the content pane to the full-pane rules editor: match on exact/`*.suffix`/`*` host, `host_regex`, method, `path_contains`, `path_regex` and delay; request actions (header set/remove, redirect, UTF-8/**base64** body replacement with an explicit base64 toggle, pause breakpoint); mock responses (status/body); scripted **WebSocket mocks** (subprotocol, ordered text/base64 frames, close-after); and response actions (header set/remove, status, UTF-8/base64 body replacement, response pause). The list has position numbers and move up/down (saved array order is evaluation order), **Export** copies the full document to the clipboard, and **Import** validates a pasted document before replacing the list in memory. Save persists via `SetRules`; nothing is written until Save. A **Match tester** panel evaluates method/host/path with the daemon's semantics and lists matching rules in order with their actions (first mock stops later rules) |
 | Breakpoints | the rail's pause button switches to the full-pane Paused page listing paused requests **and responses** (`ListPaused`) with direction, status (responses), editable headers/body (base64 toggle for binary response bodies) and Continue/Abort (`ResolvePaused`). While connected the screen polls `ListPaused` every 1 s: the rail shows a count badge, a new breakpoint while Capture is selected switches to Paused, on any other section it only updates the badge, and leaving the page keeps it closed until another breakpoint arrives. Opening the page and resolving a breakpoint refresh immediately. A truncated request or response shows the configured `pause_body_limit_bytes` cap, and Continue without edits sends no body override (the proxy keeps the already-buffered body; capture storage still uses `max_body_bytes`). The daemon continues an exchange unchanged after the configured pause timeout (`--pause-timeout-secs`, default 120 s) |
-| Devices / Settings pages | the rail's device button shows a design-system empty state (“No devices connected yet”; no companion transport yet) and the settings button opens the editable settings page described above (daemon proxy, HTTP/3 endpoint, store/CA/views paths plus persisted daemon settings) |
+| Devices / Settings pages | the rail's device button shows a design-system empty state (“No devices connected yet”) until the companion UI lands; the daemon half is implemented — see **Devices and remote companion access** below. The settings button opens the editable settings page described above (daemon proxy, HTTP/3 endpoint, store/CA/views paths plus persisted daemon settings) |
 | Reconnect | when the event stream or an RPC drops, the source marks itself `reconnecting`, retries with exponential backoff (1 s → 2 s → 4 s … capped at 30 s), reattaches to the active session, and keeps the subscription single-instance; the command bar/status bar show **RECONNECTING** and the connection panel explains the retry. Manual **Retry** remains, and dispose cancels the pending timer |
 | Upstream protocol | the inspector shows an `H2` badge for HTTP/2 origin exchanges and an Overview `Protocol` row (`h2` / `http/1.1`); the value travels with live events and stored rows |
 | Copy actions | Overview copies the absolute URL or a `curl -X … -H …` command; header values with quotes/newlines are skipped and hop-by-hop headers are omitted |
@@ -342,7 +342,10 @@ code signature.
   keep accurate byte counters without a body ref.
 - System integration is macOS-only. The self-contained app shell (bundled daemon supervisor, menu bar/tray, login item, close-to-tray) is documented in [app-shell.md](app-shell.md). Packaging runs through `make package-macos` ([packaging.md](../packaging.md)); builds are ad-hoc signed by default and become signed/notarized only when the release env vars are supplied. The app and bundled daemon are universal, the window restores its frame, and there is no auto-update or Mac App Store path yet.
 - HTTP/3 is a **direct QUIC endpoint**, not a system-proxy path: request bodies stream with a `max_body_bytes` capture tee, breakpoints and response overrides work, and upstream h3 is discovered through HTTPS/SVCB DNS records first and Alt-Svc second (bracketed IPv6 authorities and SVCB IP hints are supported; `--h3-svcb off` and the `h3_svcb` setting disable DNS discovery). Bodyless GET/HEAD may use upstream 0-RTT with a cached ticket; rejection retries once at 1-RTT, and non-idempotent requests never opt in (`--h3-0rtt off` disables it). WebSockets work over RFC 9220 extended CONNECT (`CONNECT` + `:protocol=websocket`): the listener answers 200 and relays DATA with the normal frame capture, `mock_websocket` answers locally, and the origin is reached over h3 when a target is fresh or over h1 otherwise. A plain `CONNECT`, another `:protocol`, or `Upgrade: websocket` answers 501. Server push is **captured, not relayed**: the client advertises `MAX_PUSH_ID(16)` by default (`--h3-push on|off`, `h3_push`), validates PUSH_PROMISE, reads each pushed response bounded by `max_body_bytes`, and records it as a child exchange (`parent_exchange_id`, promised method/URL/headers, response status/headers/trailers/body, `protocol=h3`, `client=h3-push`). With push off no `MAX_PUSH_ID` is sent and an unadvertised/over-limit promise or push is ignored, so it cannot corrupt the main exchange. This relies on a vendored `h3` 0.0.8 fork (`core/vendor/h3/PATCHES.md`) that adds `Protocol::WEBSOCKET` and the client push API, and should be dropped when upstream adds both. The Settings page shows the endpoint (`DaemonStatus.h3_address`).
-- The mobile companion is a separate track, not part of desktop v1.
+- The mobile companion is a separate track, not part of desktop v1. The daemon
+  now offers the remote TLS pairing/token transport (see **Devices and remote
+  companion access**); the companion app, VPN/Network Extension and on-device
+  capture remain separate work.
 - API client (Phases 1–3) is **shipping in 0.6.0** against the committed `htk.proto` contract:
   collections/folders/requests, the builder with Params/Headers/Body/Auth/Tests/Settings, the
   response pane with Pretty/Raw/Hex, history, environments/globals with Keychain secrets, OAuth 2.0
@@ -374,6 +377,59 @@ its last frame from `UserDefaults`, clamps it on-screen after display changes,
 defaults to 1280×820 and enforces a 960×600 minimum. Details, ownership table
 and manual verification steps: [app-shell.md](app-shell.md).
 
+## Devices and remote companion access
+
+The daemon half of the mobile companion is implemented; the Flutter Devices
+page remains the design-system empty state until the companion client ships.
+Remote access is **off by default** and local control keeps its plaintext UDS /
+TCP transport and `~/.htk/daemon-token`.
+
+### Configuration
+
+| Surface | Value |
+|---|---|
+| CLI | `--remote on\|off`, `--remote-listen 0.0.0.0:8091` (default), `--remote-host <ip\|name>` (advertised to the phone; default primary LAN IPv4) |
+| `~/.htk/config.json` | `remote_access` (`on`/`off`, default `off`), `remote_listen` (default `0.0.0.0:8091`), `remote_host` (default empty = auto) |
+| Runtime | `SetRemoteAccess` starts/stops the listener immediately and persists the preference; bind errors are returned in `RemoteStatus.error` |
+| Files | `~/.htk/devices.json` (0600, atomic), `~/.htk/remote/{cert,key,ca,ca-key}.pem` (keys 0600) |
+
+### Pairing and tokens
+
+1. `BeginPairing` runs on the **local** control service. It fails with
+   `FAILED_PRECONDITION` unless the remote listener is running.
+2. The offer contains a `pair_…` id, a zero-padded six-digit code, a five-minute
+   expiry, the leaf certificate DER, its SHA-256 fingerprint, the advertised
+   host and the actual listening port. The companion should display the code as
+   a QR/manual form and pin the fingerprint before connecting.
+3. `ClaimPairing` is accepted **only on the TLS listener**. The code is compared
+   in constant time, the session is single-use, and five failed attempts destroy
+   it (`UNAUTHENTICATED`, then `RESOURCE_EXHAUSTED`). Expired sessions answer
+   `DEADLINE_EXCEEDED`; an unknown or already-claimed id answers `NOT_FOUND`.
+4. A successful claim issues a 32-byte base64url token and returns it **once**
+   with device id, host, port, fingerprint and certificate. `devices.json`
+   stores only the SHA-256 hash and an eight-character prefix for display.
+5. Every later remote RPC needs `authorization: Bearer <device token>`.
+   Missing/unknown/revoked tokens answer `UNAUTHENTICATED`; `last_seen_unix_ms`
+   is refreshed on authenticated calls. `RevokeDevice` takes effect immediately.
+
+### Remote RPC boundary
+
+Exposed over TLS: `GetStatus`, `ListSessions`, `GetSessionExchanges`,
+`StreamEvents`, `GetBlobRange`, `PauseSession`, `ResumeSession`, and
+`ClaimPairing`. Everything else — session start/stop/rename/delete, rules,
+settings, pauses resolution, WebSocket injection, replay, HAR import/export,
+API testing/history, device management and remote-access management — answers
+`UNIMPLEMENTED` (or `PERMISSION_DENIED` for pairing management) so the boundary
+is explicit.
+
+`GetRemoteStatus` reports actual state (`enabled`, listening address,
+fingerprint, certificate PEM, paired-device count, error), while
+`ListDevices`/`RevokeDevice`/`SetRemoteAccess` are local-only. Certificates are
+validated by pinning the leaf fingerprint, not the public web PKI; the private
+CA is persisted so tests (and future trust-on-first-use flows) can verify the
+chain. VPN, `VpnService`, Network Extension and on-device capture remain out of
+scope for v1 (ADR-0007).
+
 ## Next
 
 1. Expose explicit new-session / stop-session actions in the command bar; the current session is
@@ -382,4 +438,4 @@ and manual verification steps: [app-shell.md](app-shell.md).
    **Load older** pages.
 3. Replace TCP with a UDS-capable transport (or accept TCP as the desktop transport and update ADR-0001).
 4. Onboarding/certificate wizard to reach parity with the design document.
-5. Device companion transport for the Devices page.
+5. Device companion UI for the Devices page (daemon pairing/TLS transport is implemented; QR/code display, device list and revoke wiring remain).

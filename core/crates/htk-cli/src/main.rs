@@ -17,6 +17,7 @@ use htk_core::{
 use tracing_subscriber::{fmt, EnvFilter};
 
 mod daemon;
+mod remote;
 mod settings;
 mod system_proxy;
 
@@ -185,6 +186,18 @@ enum Command {
         /// Largest body buffered per exchange for rules and pauses (bytes).
         #[arg(long)]
         max_body_bytes: Option<usize>,
+        /// Serve the remote TLS gRPC listener for paired companion devices
+        /// (`on`/`off`, default `off`).
+        #[arg(long, value_enum)]
+        remote: Option<OnOff>,
+        /// Address the remote listener binds (`host:port`, default
+        /// `0.0.0.0:8091`).
+        #[arg(long)]
+        remote_listen: Option<String>,
+        /// Host name or IP advertised to companions (default: primary LAN
+        /// IPv4 address).
+        #[arg(long)]
+        remote_host: Option<String>,
     },
 
     /// Stream capture events from a running daemon.
@@ -649,6 +662,9 @@ async fn main() -> Result<()> {
             max_frame_payload_bytes,
             max_exchange_payload_bytes,
             max_body_bytes,
+            remote,
+            remote_listen,
+            remote_host,
         } => {
             let config_path = expand(config);
             let settings = settings::AppSettings::from_file(&config_path).unwrap_or_else(|error| {
@@ -695,6 +711,35 @@ async fn main() -> Result<()> {
                     .collect()
             };
 
+            let remote_access = match remote {
+                Some(value) => value.enabled(),
+                None => settings::parse_switch("remote_access", &settings.remote_access)?,
+            };
+            let remote_listen = remote_listen
+                .as_deref()
+                .unwrap_or(settings.remote_listen.as_str())
+                .parse::<SocketAddr>()
+                .with_context(|| {
+                    format!(
+                        "remote listen address {:?} is not host:port",
+                        remote_listen
+                            .as_deref()
+                            .unwrap_or(settings.remote_listen.as_str())
+                    )
+                })?;
+            let remote_host = remote_host
+                .map(|host| host.trim().to_string())
+                .filter(|host| !host.is_empty())
+                .or_else(|| {
+                    (!settings.remote_host.trim().is_empty())
+                        .then(|| settings.remote_host.trim().to_string())
+                });
+            if let Some(problem) =
+                settings::validate_remote_host(remote_host.as_deref().unwrap_or_default())
+            {
+                anyhow::bail!("--remote-host {problem}");
+            }
+
             let transport = transport(grpc, socket.clone());
             daemon::run(daemon::DaemonConfig {
                 transport,
@@ -716,6 +761,9 @@ async fn main() -> Result<()> {
                 pause_body_limit_bytes: settings.pause_body_limit_bytes,
                 max_body_bytes: max_body_bytes.unwrap_or(settings.max_body_bytes),
                 frame_limits,
+                remote_access,
+                remote_listen,
+                remote_host,
             })
             .await
         }
@@ -2148,6 +2196,52 @@ mod tests {
             _ => panic!("expected an import command"),
         }
         assert!(Cli::try_parse_from(["htk", "import"]).is_err());
+    }
+
+    #[test]
+    fn daemon_accepts_remote_companion_flags() {
+        let cli = Cli::try_parse_from([
+            "htk",
+            "daemon",
+            "--remote",
+            "on",
+            "--remote-listen",
+            "0.0.0.0:9091",
+            "--remote-host",
+            "192.168.1.20",
+        ])
+        .expect("parse");
+        match cli.command {
+            Command::Daemon {
+                remote,
+                remote_listen,
+                remote_host,
+                ..
+            } => {
+                assert_eq!(remote, Some(OnOff::On));
+                assert_eq!(remote_listen.as_deref(), Some("0.0.0.0:9091"));
+                assert_eq!(remote_host.as_deref(), Some("192.168.1.20"));
+            }
+            _ => panic!("expected a daemon command"),
+        }
+        let cli = Cli::try_parse_from(["htk", "daemon"]).expect("parse");
+        match cli.command {
+            Command::Daemon {
+                remote,
+                remote_listen,
+                remote_host,
+                ..
+            } => {
+                assert_eq!(remote, None, "remote access defaults to settings/off");
+                assert_eq!(remote_listen, None);
+                assert_eq!(remote_host, None);
+            }
+            _ => panic!("expected a daemon command"),
+        }
+        assert!(Cli::try_parse_from(["htk", "daemon", "--remote", "maybe"]).is_err());
+        assert!(settings::validate_remote_host("http://host").is_some());
+        assert!(settings::validate_remote_host("host.local").is_none());
+        assert!(settings::validate_remote_host("192.168.1.2").is_none());
     }
 
     #[test]
