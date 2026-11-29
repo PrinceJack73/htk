@@ -3,7 +3,26 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.9.0] — 2026-11-30
+
+### Mobile capture
+
+- Secure `ProxyTunnel` over the paired TLS connection: raw HTTP proxy bytes
+  (including `CONNECT`) from the phone are piped to the desktop MITM proxy;
+  authenticated per device, 32 tunnels/device, 5-minute idle timeout, no LAN
+  proxy exposed.
+- `GetCaCertificate` returns the CA PEM (never the key) for on-device trust.
+- Android companion capture: proxy-only `VpnService` (no tun/routes), a
+  phone-local HTTP proxy that relays each connection through the tunnel,
+  foreground notification, start/stop lifecycle, CA install prompt and status.
+  Android 10+; iOS remains remote-only (Network Extension later).
+- Pairing fixes from real-daemon QA: DER→PEM claim, actionable wrong-code
+  errors, wildcard-host rejection, prompt listener stop, deep links, leaf pin
+  verification.
+- Companion 0.2.0 adds the Capture tab, CA flow and Android VPN support.
+
 ## [0.8.0] — 2026-11-30
+
 
 ### Mobile companion (remote-only v1)
 
