@@ -87,11 +87,17 @@ class ApiVariableScope {
 /// Build the variable scope for one request from the four levels. Secrets are
 /// supplied already resolved (the controller reads them from the Keychain at
 /// send time); everything else comes from the in-memory documents.
+///
+/// [runVariables] sits between the environment and the request scope: data-file
+/// iteration values override environment/collection/globals, extracted values
+/// override iteration values for later requests, and request variables still
+/// win over both.
 ApiVariableScope apiBuildVariableScope({
   required ApiRequest request,
   ApiCollection? collection,
   ApiEnvironment? environment,
   ApiGlobals? globals,
+  Map<String, String> runVariables = const {},
   Map<String, String> resolvedSecrets = const {},
   Set<String> secretNames = const {},
 }) {
@@ -122,6 +128,11 @@ ApiVariableScope apiBuildVariableScope({
   if (globals != null) addVariables(globals.variables);
   if (collection != null) addKeyValues(collection.variables);
   if (environment != null) addVariables(environment.variables);
+  for (final entry in runVariables.entries) {
+    final key = entry.key.trim();
+    if (key.isEmpty) continue;
+    scope.values[key] = entry.value;
+  }
   addVariables(request.variables);
   return scope;
 }

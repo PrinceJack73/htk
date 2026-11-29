@@ -909,6 +909,139 @@ class ApiRequestSpec {
   }
 }
 
+/// Where a chained variable is read from after a response arrives.
+enum ApiExtractionSource {
+  json('JSON path'),
+  header('Header'),
+  status('Status');
+
+  const ApiExtractionSource(this.label);
+
+  /// Human label used by the Tests tab editor.
+  final String label;
+}
+
+/// One chained-variable rule: read [path] from a response and expose it as
+/// `{{name}}` to later requests in the same runner iteration.
+///
+/// The value is never written back into the collection document; it only
+/// lives in the run scope.
+class ApiExtraction {
+  ApiExtraction({
+    String? id,
+    this.name = '',
+    this.source = ApiExtractionSource.json,
+    this.path = '',
+  }) : id = id ?? apiNewId('ext');
+
+  final String id;
+  String name;
+  ApiExtractionSource source;
+
+  /// JSON path, header name, or unused for [ApiExtractionSource.status].
+  String path;
+
+  /// Variable names stay close to environment keys; spaces and `{{` would
+  /// make the generated value ambiguous.
+  static final RegExp namePattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_.-]*$');
+
+  /// RFC 9110 token characters, used for header-name extraction.
+  static final RegExp headerNamePattern = RegExp(
+    r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$",
+  );
+
+  String get trimmedName => name.trim();
+  String get trimmedPath => path.trim();
+
+  /// Null when this row is ready to run, otherwise an inline editor message.
+  String? get validationError {
+    final trimmed = trimmedName;
+    if (trimmed.isEmpty) return 'Name is required.';
+    if (!namePattern.hasMatch(trimmed)) {
+      return 'Use letters, digits, "_", "." or "-"; start with a letter or "_".';
+    }
+    if (source == ApiExtractionSource.status) return null;
+    if (trimmedPath.isEmpty) {
+      return source == ApiExtractionSource.header
+          ? 'Header name is required.'
+          : 'JSON path is required.';
+    }
+    if (source == ApiExtractionSource.json) {
+      return validateApiJsonPathSyntax(trimmedPath);
+    }
+    if (!headerNamePattern.hasMatch(trimmedPath)) {
+      return 'Header name contains invalid characters.';
+    }
+    return null;
+  }
+
+  ApiExtraction copy({
+    String? id,
+    String? name,
+    ApiExtractionSource? source,
+    String? path,
+  }) => ApiExtraction(
+    id: id ?? this.id,
+    name: name ?? this.name,
+    source: source ?? this.source,
+    path: path ?? this.path,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    'source': source.name,
+    'path': path,
+  };
+
+  factory ApiExtraction.fromJson(Object? raw, {List<String>? warnings}) {
+    final map = _map(raw);
+    final rawSource = _string(map['source']).trim().toLowerCase();
+    final source = switch (rawSource) {
+      '' ||
+      'json' ||
+      'jsonpath' ||
+      'json_path' ||
+      'path' => ApiExtractionSource.json,
+      'header' => ApiExtractionSource.header,
+      'status' => ApiExtractionSource.status,
+      _ => null,
+    };
+    if (source == null) {
+      warnings?.add('Unsupported extraction source "$rawSource"; using JSON.');
+    }
+    return ApiExtraction(
+      id: _nullableString(map['id']),
+      name: _string(map['name'] ?? map['key']),
+      source: source ?? ApiExtractionSource.json,
+      path: _string(map['path'] ?? map['target'] ?? map['json_path']),
+    );
+  }
+}
+
+/// Per-row inline errors, including duplicate variable names. Duplicates are
+/// reported on every row that shares the name.
+Map<int, String> apiExtractionErrors(List<ApiExtraction> rows) {
+  final errors = <int, String>{};
+  final counts = <String, int>{};
+  for (final row in rows) {
+    final name = row.trimmedName.toLowerCase();
+    if (name.isNotEmpty) counts[name] = (counts[name] ?? 0) + 1;
+  }
+  for (var index = 0; index < rows.length; index++) {
+    final row = rows[index];
+    final error = row.validationError;
+    if (error != null) {
+      errors[index] = error;
+      continue;
+    }
+    if ((counts[row.trimmedName.toLowerCase()] ?? 0) > 1) {
+      errors[index] = 'Duplicate variable name "${row.trimmedName}".';
+    }
+  }
+  return errors;
+}
+
 /// One request inside a collection (folder or root).
 class ApiRequest extends ApiItem {
   ApiRequest({
@@ -919,12 +1052,14 @@ class ApiRequest extends ApiItem {
     ApiAuth? auth,
     List<ApiVariable>? variables,
     List<ApiAssertion>? tests,
+    List<ApiExtraction>? extract,
   }) : id = id ?? apiNewId('req'),
        spec = spec ?? ApiRequestSpec(),
        params = params ?? [],
        auth = auth ?? ApiAuth(),
        variables = variables ?? [],
-       tests = tests ?? [];
+       tests = tests ?? [],
+       extract = extract ?? [];
 
   @override
   final String id;
@@ -943,6 +1078,9 @@ class ApiRequest extends ApiItem {
   /// Declarative assertions run after each send.
   List<ApiAssertion> tests;
 
+  /// Chained-variable rules evaluated after the assertions.
+  List<ApiExtraction> extract;
+
   ApiRequest copy() => ApiRequest(
     id: id,
     name: name,
@@ -951,6 +1089,7 @@ class ApiRequest extends ApiItem {
     auth: auth.copy(),
     variables: [for (final variable in variables) variable.copy()],
     tests: [for (final test in tests) test.copy()],
+    extract: [for (final row in extract) row.copy()],
   );
 
   @override
@@ -963,6 +1102,7 @@ class ApiRequest extends ApiItem {
     'auth': auth.toJson(),
     'variables': [for (final variable in variables) variable.toJson()],
     'tests': [for (final test in tests) test.toJson()],
+    'extract': [for (final row in extract) row.toJson()],
   };
 
   /// The exact JSON sent to `SendApiRequest`.
@@ -1070,6 +1210,11 @@ class ApiRequest extends ApiItem {
         for (final test in _list(map['tests']))
           if (_map(test).isNotEmpty)
             ApiAssertion.fromJson(test, warnings: warnings),
+      ],
+      extract: [
+        for (final row in _list(map['extract'] ?? map['extractVariables']))
+          if (_map(row).isNotEmpty)
+            ApiExtraction.fromJson(row, warnings: warnings),
       ],
     );
   }
