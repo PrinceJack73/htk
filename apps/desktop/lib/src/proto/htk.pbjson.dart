@@ -1556,3 +1556,171 @@ const Empty$json = {
 /// Descriptor for `Empty`. Decode as a `google.protobuf.DescriptorProto`.
 final $typed_data.Uint8List emptyDescriptor =
     $convert.base64Decode('CgVFbXB0eQ==');
+
+@$core.Deprecated('Use apiDocumentIdDescriptor instead')
+const ApiDocumentId$json = {
+  '1': 'ApiDocumentId',
+  '2': [
+    {'1': 'id', '3': 1, '4': 1, '5': 9, '10': 'id'},
+  ],
+};
+
+/// Descriptor for `ApiDocumentId`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List apiDocumentIdDescriptor =
+    $convert.base64Decode('Cg1BcGlEb2N1bWVudElkEg4KAmlkGAEgASgJUgJpZA==');
+
+@$core.Deprecated('Use apiCollectionDocumentDescriptor instead')
+const ApiCollectionDocument$json = {
+  '1': 'ApiCollectionDocument',
+  '2': [
+    {'1': 'id', '3': 1, '4': 1, '5': 9, '10': 'id'},
+    {'1': 'name', '3': 2, '4': 1, '5': 9, '10': 'name'},
+    {'1': 'document', '3': 3, '4': 1, '5': 9, '10': 'document'},
+    {
+      '1': 'updated_at_unix_ms',
+      '3': 4,
+      '4': 1,
+      '5': 3,
+      '10': 'updatedAtUnixMs'
+    },
+  ],
+};
+
+/// Descriptor for `ApiCollectionDocument`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List apiCollectionDocumentDescriptor = $convert.base64Decode(
+    'ChVBcGlDb2xsZWN0aW9uRG9jdW1lbnQSDgoCaWQYASABKAlSAmlkEhIKBG5hbWUYAiABKAlSBG'
+    '5hbWUSGgoIZG9jdW1lbnQYAyABKAlSCGRvY3VtZW50EisKEnVwZGF0ZWRfYXRfdW5peF9tcxgE'
+    'IAEoA1IPdXBkYXRlZEF0VW5peE1z');
+
+@$core.Deprecated('Use apiCollectionListDescriptor instead')
+const ApiCollectionList$json = {
+  '1': 'ApiCollectionList',
+  '2': [
+    {
+      '1': 'collections',
+      '3': 1,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.ApiCollectionDocument',
+      '10': 'collections'
+    },
+  ],
+};
+
+/// Descriptor for `ApiCollectionList`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List apiCollectionListDescriptor = $convert.base64Decode(
+    'ChFBcGlDb2xsZWN0aW9uTGlzdBI/Cgtjb2xsZWN0aW9ucxgBIAMoCzIdLmh0ay52MS5BcGlDb2'
+    'xsZWN0aW9uRG9jdW1lbnRSC2NvbGxlY3Rpb25z');
+
+@$core.Deprecated('Use apiSendRequestDescriptor instead')
+const ApiSendRequest$json = {
+  '1': 'ApiSendRequest',
+  '2': [
+    {'1': 'document', '3': 1, '4': 1, '5': 9, '10': 'document'},
+  ],
+};
+
+/// Descriptor for `ApiSendRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List apiSendRequestDescriptor = $convert.base64Decode(
+    'Cg5BcGlTZW5kUmVxdWVzdBIaCghkb2N1bWVudBgBIAEoCVIIZG9jdW1lbnQ=');
+
+@$core.Deprecated('Use apiSendResponseDescriptor instead')
+const ApiSendResponse$json = {
+  '1': 'ApiSendResponse',
+  '2': [
+    {'1': 'status', '3': 1, '4': 1, '5': 13, '10': 'status'},
+    {
+      '1': 'headers',
+      '3': 2,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.Header',
+      '10': 'headers'
+    },
+    {'1': 'body', '3': 3, '4': 1, '5': 12, '10': 'body'},
+    {
+      '1': 'trailers',
+      '3': 4,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.Header',
+      '10': 'trailers'
+    },
+    {'1': 'duration_ms', '3': 5, '4': 1, '5': 3, '10': 'durationMs'},
+    {'1': 'final_url', '3': 6, '4': 1, '5': 9, '10': 'finalUrl'},
+    {'1': 'redirect_count', '3': 7, '4': 1, '5': 13, '10': 'redirectCount'},
+    {'1': 'protocol', '3': 8, '4': 1, '5': 9, '10': 'protocol'},
+    {'1': 'error', '3': 9, '4': 1, '5': 9, '10': 'error'},
+  ],
+};
+
+/// Descriptor for `ApiSendResponse`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List apiSendResponseDescriptor = $convert.base64Decode(
+    'Cg9BcGlTZW5kUmVzcG9uc2USFgoGc3RhdHVzGAEgASgNUgZzdGF0dXMSKAoHaGVhZGVycxgCIA'
+    'MoCzIOLmh0ay52MS5IZWFkZXJSB2hlYWRlcnMSEgoEYm9keRgDIAEoDFIEYm9keRIqCgh0cmFp'
+    'bGVycxgEIAMoCzIOLmh0ay52MS5IZWFkZXJSCHRyYWlsZXJzEh8KC2R1cmF0aW9uX21zGAUgAS'
+    'gDUgpkdXJhdGlvbk1zEhsKCWZpbmFsX3VybBgGIAEoCVIIZmluYWxVcmwSJQoOcmVkaXJlY3Rf'
+    'Y291bnQYByABKA1SDXJlZGlyZWN0Q291bnQSGgoIcHJvdG9jb2wYCCABKAlSCHByb3RvY29sEh'
+    'QKBWVycm9yGAkgASgJUgVlcnJvcg==');
+
+@$core.Deprecated('Use apiHistoryRequestDescriptor instead')
+const ApiHistoryRequest$json = {
+  '1': 'ApiHistoryRequest',
+  '2': [
+    {'1': 'offset', '3': 1, '4': 1, '5': 13, '10': 'offset'},
+    {'1': 'limit', '3': 2, '4': 1, '5': 13, '10': 'limit'},
+  ],
+};
+
+/// Descriptor for `ApiHistoryRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List apiHistoryRequestDescriptor = $convert.base64Decode(
+    'ChFBcGlIaXN0b3J5UmVxdWVzdBIWCgZvZmZzZXQYASABKA1SBm9mZnNldBIUCgVsaW1pdBgCIA'
+    'EoDVIFbGltaXQ=');
+
+@$core.Deprecated('Use apiHistoryEntryDescriptor instead')
+const ApiHistoryEntry$json = {
+  '1': 'ApiHistoryEntry',
+  '2': [
+    {'1': 'id', '3': 1, '4': 1, '5': 9, '10': 'id'},
+    {'1': 'method', '3': 2, '4': 1, '5': 9, '10': 'method'},
+    {'1': 'url', '3': 3, '4': 1, '5': 9, '10': 'url'},
+    {'1': 'status', '3': 4, '4': 1, '5': 13, '10': 'status'},
+    {'1': 'duration_ms', '3': 5, '4': 1, '5': 3, '10': 'durationMs'},
+    {
+      '1': 'started_at_unix_ms',
+      '3': 6,
+      '4': 1,
+      '5': 3,
+      '10': 'startedAtUnixMs'
+    },
+    {'1': 'request_document', '3': 7, '4': 1, '5': 9, '10': 'requestDocument'},
+  ],
+};
+
+/// Descriptor for `ApiHistoryEntry`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List apiHistoryEntryDescriptor = $convert.base64Decode(
+    'Cg9BcGlIaXN0b3J5RW50cnkSDgoCaWQYASABKAlSAmlkEhYKBm1ldGhvZBgCIAEoCVIGbWV0aG'
+    '9kEhAKA3VybBgDIAEoCVIDdXJsEhYKBnN0YXR1cxgEIAEoDVIGc3RhdHVzEh8KC2R1cmF0aW9u'
+    'X21zGAUgASgDUgpkdXJhdGlvbk1zEisKEnN0YXJ0ZWRfYXRfdW5peF9tcxgGIAEoA1IPc3Rhcn'
+    'RlZEF0VW5peE1zEikKEHJlcXVlc3RfZG9jdW1lbnQYByABKAlSD3JlcXVlc3REb2N1bWVudA==');
+
+@$core.Deprecated('Use apiHistoryResponseDescriptor instead')
+const ApiHistoryResponse$json = {
+  '1': 'ApiHistoryResponse',
+  '2': [
+    {
+      '1': 'entries',
+      '3': 1,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.ApiHistoryEntry',
+      '10': 'entries'
+    },
+    {'1': 'total', '3': 2, '4': 1, '5': 13, '10': 'total'},
+  ],
+};
+
+/// Descriptor for `ApiHistoryResponse`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List apiHistoryResponseDescriptor = $convert.base64Decode(
+    'ChJBcGlIaXN0b3J5UmVzcG9uc2USMQoHZW50cmllcxgBIAMoCzIXLmh0ay52MS5BcGlIaXN0b3'
+    'J5RW50cnlSB2VudHJpZXMSFAoFdG90YWwYAiABKA1SBXRvdGFs');

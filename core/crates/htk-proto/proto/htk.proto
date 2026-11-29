@@ -199,6 +199,14 @@ service CaptureService {
   // Delete a historical session, its exchanges, frames and unreferenced
   // bodies. The active session is rejected with FAILED_PRECONDITION.
   rpc DeleteSession(DeleteSessionRequest) returns (Empty);
+  // API testing client (Phase 1). Additive. Documents are JSON owned by the
+  // desktop client; the daemon stores/validates and executes requests.
+  rpc SendApiRequest(ApiSendRequest) returns (ApiSendResponse);
+  rpc ListApiCollections(Empty) returns (ApiCollectionList);
+  rpc SaveApiCollection(ApiCollectionDocument) returns (ApiCollectionDocument);
+  rpc DeleteApiCollection(ApiDocumentId) returns (Empty);
+  rpc ListApiHistory(ApiHistoryRequest) returns (ApiHistoryResponse);
+  rpc ClearApiHistory(Empty) returns (Empty);
 }
 
 message StartSessionRequest {
@@ -624,3 +632,64 @@ message RevokeDeviceRequest {
 }
 
 message Empty {}
+
+
+// ---------------------------------------------------------------- API client
+
+message ApiDocumentId {
+  string id = 1;
+}
+
+// One saved collection. `document` is JSON owned by the desktop client; the
+// daemon treats it as opaque (validates that it parses) and assigns/retains
+// `id` and `updated_at_unix_ms`.
+message ApiCollectionDocument {
+  string id = 1;
+  string name = 2;
+  string document = 3;
+  int64 updated_at_unix_ms = 4;
+}
+
+message ApiCollectionList {
+  repeated ApiCollectionDocument collections = 1;
+}
+
+// `document` is a JSON RequestSpec (method, url, headers, body, settings).
+message ApiSendRequest {
+  string document = 1;
+}
+
+message ApiSendResponse {
+  uint32 status = 1;
+  repeated Header headers = 2;
+  bytes body = 3;
+  repeated Header trailers = 4;
+  int64 duration_ms = 5;
+  string final_url = 6;
+  uint32 redirect_count = 7;
+  string protocol = 8;
+  // Empty on success; transport/validation errors are returned with OK status
+  // so the client can show them inline (RPC errors remain for bad requests).
+  string error = 9;
+}
+
+message ApiHistoryRequest {
+  uint32 offset = 1;
+  uint32 limit = 2;
+}
+
+message ApiHistoryEntry {
+  string id = 1;
+  string method = 2;
+  string url = 3;
+  uint32 status = 4;
+  int64 duration_ms = 5;
+  int64 started_at_unix_ms = 6;
+  // JSON RequestSpec, allowing a history row to be reopened in the builder.
+  string request_document = 7;
+}
+
+message ApiHistoryResponse {
+  repeated ApiHistoryEntry entries = 1;
+  uint32 total = 2;
+}

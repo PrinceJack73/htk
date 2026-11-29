@@ -224,6 +224,50 @@ class CaptureServiceClient extends $grpc.Client {
     return $createUnaryCall(_$deleteSession, request, options: options);
   }
 
+  /// API testing client (Phase 1). Additive. Documents are JSON owned by the
+  /// desktop client; the daemon stores/validates and executes requests.
+  $grpc.ResponseFuture<$0.ApiSendResponse> sendApiRequest(
+    $0.ApiSendRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$sendApiRequest, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.ApiCollectionList> listApiCollections(
+    $0.Empty request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$listApiCollections, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.ApiCollectionDocument> saveApiCollection(
+    $0.ApiCollectionDocument request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$saveApiCollection, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.Empty> deleteApiCollection(
+    $0.ApiDocumentId request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$deleteApiCollection, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.ApiHistoryResponse> listApiHistory(
+    $0.ApiHistoryRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$listApiHistory, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.Empty> clearApiHistory(
+    $0.Empty request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$clearApiHistory, request, options: options);
+  }
+
   // method descriptors
 
   static final _$getStatus = $grpc.ClientMethod<$0.Empty, $0.DaemonStatus>(
@@ -350,6 +394,35 @@ class CaptureServiceClient extends $grpc.Client {
           '/htk.v1.CaptureService/DeleteSession',
           ($0.DeleteSessionRequest value) => value.writeToBuffer(),
           $0.Empty.fromBuffer);
+  static final _$sendApiRequest =
+      $grpc.ClientMethod<$0.ApiSendRequest, $0.ApiSendResponse>(
+          '/htk.v1.CaptureService/SendApiRequest',
+          ($0.ApiSendRequest value) => value.writeToBuffer(),
+          $0.ApiSendResponse.fromBuffer);
+  static final _$listApiCollections =
+      $grpc.ClientMethod<$0.Empty, $0.ApiCollectionList>(
+          '/htk.v1.CaptureService/ListApiCollections',
+          ($0.Empty value) => value.writeToBuffer(),
+          $0.ApiCollectionList.fromBuffer);
+  static final _$saveApiCollection =
+      $grpc.ClientMethod<$0.ApiCollectionDocument, $0.ApiCollectionDocument>(
+          '/htk.v1.CaptureService/SaveApiCollection',
+          ($0.ApiCollectionDocument value) => value.writeToBuffer(),
+          $0.ApiCollectionDocument.fromBuffer);
+  static final _$deleteApiCollection =
+      $grpc.ClientMethod<$0.ApiDocumentId, $0.Empty>(
+          '/htk.v1.CaptureService/DeleteApiCollection',
+          ($0.ApiDocumentId value) => value.writeToBuffer(),
+          $0.Empty.fromBuffer);
+  static final _$listApiHistory =
+      $grpc.ClientMethod<$0.ApiHistoryRequest, $0.ApiHistoryResponse>(
+          '/htk.v1.CaptureService/ListApiHistory',
+          ($0.ApiHistoryRequest value) => value.writeToBuffer(),
+          $0.ApiHistoryResponse.fromBuffer);
+  static final _$clearApiHistory = $grpc.ClientMethod<$0.Empty, $0.Empty>(
+      '/htk.v1.CaptureService/ClearApiHistory',
+      ($0.Empty value) => value.writeToBuffer(),
+      $0.Empty.fromBuffer);
 }
 
 @$pb.GrpcServiceName('htk.v1.CaptureService')
@@ -559,6 +632,50 @@ abstract class CaptureServiceBase extends $grpc.Service {
         ($core.List<$core.int> value) =>
             $0.DeleteSessionRequest.fromBuffer(value),
         ($0.Empty value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.ApiSendRequest, $0.ApiSendResponse>(
+        'SendApiRequest',
+        sendApiRequest_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) => $0.ApiSendRequest.fromBuffer(value),
+        ($0.ApiSendResponse value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.Empty, $0.ApiCollectionList>(
+        'ListApiCollections',
+        listApiCollections_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) => $0.Empty.fromBuffer(value),
+        ($0.ApiCollectionList value) => value.writeToBuffer()));
+    $addMethod(
+        $grpc.ServiceMethod<$0.ApiCollectionDocument, $0.ApiCollectionDocument>(
+            'SaveApiCollection',
+            saveApiCollection_Pre,
+            false,
+            false,
+            ($core.List<$core.int> value) =>
+                $0.ApiCollectionDocument.fromBuffer(value),
+            ($0.ApiCollectionDocument value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.ApiDocumentId, $0.Empty>(
+        'DeleteApiCollection',
+        deleteApiCollection_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) => $0.ApiDocumentId.fromBuffer(value),
+        ($0.Empty value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.ApiHistoryRequest, $0.ApiHistoryResponse>(
+        'ListApiHistory',
+        listApiHistory_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) => $0.ApiHistoryRequest.fromBuffer(value),
+        ($0.ApiHistoryResponse value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.Empty, $0.Empty>(
+        'ClearApiHistory',
+        clearApiHistory_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) => $0.Empty.fromBuffer(value),
+        ($0.Empty value) => value.writeToBuffer()));
   }
 
   $async.Future<$0.DaemonStatus> getStatus_Pre(
@@ -767,6 +884,56 @@ abstract class CaptureServiceBase extends $grpc.Service {
 
   $async.Future<$0.Empty> deleteSession(
       $grpc.ServiceCall call, $0.DeleteSessionRequest request);
+
+  $async.Future<$0.ApiSendResponse> sendApiRequest_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.ApiSendRequest> $request) async {
+    return sendApiRequest($call, await $request);
+  }
+
+  $async.Future<$0.ApiSendResponse> sendApiRequest(
+      $grpc.ServiceCall call, $0.ApiSendRequest request);
+
+  $async.Future<$0.ApiCollectionList> listApiCollections_Pre(
+      $grpc.ServiceCall $call, $async.Future<$0.Empty> $request) async {
+    return listApiCollections($call, await $request);
+  }
+
+  $async.Future<$0.ApiCollectionList> listApiCollections(
+      $grpc.ServiceCall call, $0.Empty request);
+
+  $async.Future<$0.ApiCollectionDocument> saveApiCollection_Pre(
+      $grpc.ServiceCall $call,
+      $async.Future<$0.ApiCollectionDocument> $request) async {
+    return saveApiCollection($call, await $request);
+  }
+
+  $async.Future<$0.ApiCollectionDocument> saveApiCollection(
+      $grpc.ServiceCall call, $0.ApiCollectionDocument request);
+
+  $async.Future<$0.Empty> deleteApiCollection_Pre(
+      $grpc.ServiceCall $call, $async.Future<$0.ApiDocumentId> $request) async {
+    return deleteApiCollection($call, await $request);
+  }
+
+  $async.Future<$0.Empty> deleteApiCollection(
+      $grpc.ServiceCall call, $0.ApiDocumentId request);
+
+  $async.Future<$0.ApiHistoryResponse> listApiHistory_Pre(
+      $grpc.ServiceCall $call,
+      $async.Future<$0.ApiHistoryRequest> $request) async {
+    return listApiHistory($call, await $request);
+  }
+
+  $async.Future<$0.ApiHistoryResponse> listApiHistory(
+      $grpc.ServiceCall call, $0.ApiHistoryRequest request);
+
+  $async.Future<$0.Empty> clearApiHistory_Pre(
+      $grpc.ServiceCall $call, $async.Future<$0.Empty> $request) async {
+    return clearApiHistory($call, await $request);
+  }
+
+  $async.Future<$0.Empty> clearApiHistory(
+      $grpc.ServiceCall call, $0.Empty request);
 }
 
 @$pb.GrpcServiceName('htk.v1.PairingService')
