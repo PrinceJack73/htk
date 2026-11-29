@@ -14,10 +14,27 @@ void main() {
     expect(settings.h3Listen, 'off');
     expect(settings.upstreamCas, ['/tmp/a.pem', '/tmp/b.pem']);
     expect(settings.maxBodyBytes, 4096);
+    expect(settings.h3Svcb, isTrue);
+    expect(settings.h3ZeroRtt, isTrue);
     expect(
       settings.maxSessionExchanges,
       AppSettings.defaults.maxSessionExchanges,
     );
+  });
+
+  test('parses and re-encodes the h3 discovery switches', () {
+    final off = AppSettings.parse('{"h3_svcb":"off","h3_0rtt":"off"}');
+    expect(off, isNotNull);
+    expect(off!.h3Svcb, isFalse);
+    expect(off.h3ZeroRtt, isFalse);
+
+    final document = jsonDecode(off.encode()) as Map;
+    expect(document['h3_svcb'], 'off');
+    expect(document['h3_0rtt'], 'off');
+
+    final on = AppSettings.parse('{"h3_svcb":true,"h3_0rtt":"on"}');
+    expect(on!.h3Svcb, isTrue);
+    expect(on.h3ZeroRtt, isTrue);
   });
 
   test('rejects malformed JSON instead of throwing', () {

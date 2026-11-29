@@ -16,6 +16,8 @@ class AppSettings {
     required this.pauseTimeoutSecs,
     this.pauseBodyLimitBytes = 10 * 1024 * 1024,
     required this.h3Listen,
+    this.h3Svcb = true,
+    this.h3ZeroRtt = true,
     required this.upstreamCas,
     required this.maxBodyBytes,
   });
@@ -27,6 +29,8 @@ class AppSettings {
   final int pauseTimeoutSecs;
   final int pauseBodyLimitBytes;
   final String h3Listen;
+  final bool h3Svcb;
+  final bool h3ZeroRtt;
   final List<String> upstreamCas;
   final int maxBodyBytes;
 
@@ -38,6 +42,8 @@ class AppSettings {
     pauseTimeoutSecs: 120,
     pauseBodyLimitBytes: 10 * 1024 * 1024,
     h3Listen: '127.0.0.1:8443',
+    h3Svcb: true,
+    h3ZeroRtt: true,
     upstreamCas: [],
     maxBodyBytes: 1048576,
   );
@@ -46,6 +52,16 @@ class AppSettings {
     if (value is int) return value;
     if (value is num) return value.toInt();
     if (value is String) return int.tryParse(value.trim()) ?? fallback;
+    return fallback;
+  }
+
+  static bool _switch(Object? value, bool fallback) {
+    if (value is bool) return value;
+    if (value is String) {
+      final text = value.trim().toLowerCase();
+      if (text == 'on' || text == 'true' || text == '1') return true;
+      if (text == 'off' || text == 'false' || text == '0') return false;
+    }
     return fallback;
   }
 
@@ -78,6 +94,8 @@ class AppSettings {
       h3Listen: json['h3_listen'] is String
           ? json['h3_listen'] as String
           : fallback.h3Listen,
+      h3Svcb: _switch(json['h3_svcb'], fallback.h3Svcb),
+      h3ZeroRtt: _switch(json['h3_0rtt'], fallback.h3ZeroRtt),
       upstreamCas: cas is List
           ? [
               for (final item in cas)
@@ -106,6 +124,8 @@ class AppSettings {
     'pause_timeout_secs': pauseTimeoutSecs,
     'pause_body_limit_bytes': pauseBodyLimitBytes,
     'h3_listen': h3Listen,
+    'h3_svcb': h3Svcb ? 'on' : 'off',
+    'h3_0rtt': h3ZeroRtt ? 'on' : 'off',
     'upstream_cas': upstreamCas,
     'max_body_bytes': maxBodyBytes,
   };
@@ -120,6 +140,8 @@ class AppSettings {
     int? pauseTimeoutSecs,
     int? pauseBodyLimitBytes,
     String? h3Listen,
+    bool? h3Svcb,
+    bool? h3ZeroRtt,
     List<String>? upstreamCas,
     int? maxBodyBytes,
   }) => AppSettings(
@@ -131,6 +153,8 @@ class AppSettings {
     pauseTimeoutSecs: pauseTimeoutSecs ?? this.pauseTimeoutSecs,
     pauseBodyLimitBytes: pauseBodyLimitBytes ?? this.pauseBodyLimitBytes,
     h3Listen: h3Listen ?? this.h3Listen,
+    h3Svcb: h3Svcb ?? this.h3Svcb,
+    h3ZeroRtt: h3ZeroRtt ?? this.h3ZeroRtt,
     upstreamCas: upstreamCas ?? this.upstreamCas,
     maxBodyBytes: maxBodyBytes ?? this.maxBodyBytes,
   );

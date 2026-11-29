@@ -4089,6 +4089,8 @@ class _SettingsPageState extends State<_SettingsPage> {
   final _h3Listen = TextEditingController();
   final _upstreamCas = TextEditingController();
   final _maxBodyBytes = TextEditingController();
+  bool _h3Svcb = true;
+  bool _h3ZeroRtt = true;
   bool _loading = false;
   bool _saving = false;
   String? _error;
@@ -4134,6 +4136,8 @@ class _SettingsPageState extends State<_SettingsPage> {
     _pauseTimeoutSecs.text = '${settings.pauseTimeoutSecs}';
     _pauseBodyLimitBytes.text = '${settings.pauseBodyLimitBytes}';
     _h3Listen.text = settings.h3Listen;
+    _h3Svcb = settings.h3Svcb;
+    _h3ZeroRtt = settings.h3ZeroRtt;
     _upstreamCas.text = settings.upstreamCas.join('\n');
     _maxBodyBytes.text = '${settings.maxBodyBytes}';
   }
@@ -4197,6 +4201,8 @@ class _SettingsPageState extends State<_SettingsPage> {
       pauseTimeoutSecs: pauseTimeoutSecs,
       pauseBodyLimitBytes: pauseBodyLimitBytes,
       h3Listen: _h3Listen.text.trim(),
+      h3Svcb: _h3Svcb,
+      h3ZeroRtt: _h3ZeroRtt,
       upstreamCas: [
         for (final line in _upstreamCas.text.split(RegExp(r'[\n,]')))
           if (line.trim().isNotEmpty) line.trim(),
@@ -4486,6 +4492,23 @@ class _SettingsPageState extends State<_SettingsPage> {
                         hint: 'host:port, or off',
                         controller: _h3Listen,
                         enabled: editable && !_saving,
+                      ),
+                      _SettingsToggle(
+                        key: const ValueKey('settings-h3-svcb'),
+                        label: 'SVCB discovery',
+                        hint: 'Prefer HTTPS/SVCB records advertising h3',
+                        value: _h3Svcb,
+                        enabled: editable && !_saving,
+                        onChanged: (value) => setState(() => _h3Svcb = value),
+                      ),
+                      _SettingsToggle(
+                        key: const ValueKey('settings-h3-0rtt'),
+                        label: 'HTTP/3 0-RTT',
+                        hint: 'Replay bodyless GET/HEAD during resumption',
+                        value: _h3ZeroRtt,
+                        enabled: editable && !_saving,
+                        onChanged: (value) =>
+                            setState(() => _h3ZeroRtt = value),
                       ),
                       _SettingsField(
                         key: const ValueKey('settings-upstream-cas'),
