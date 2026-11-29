@@ -85,6 +85,32 @@ pub struct DeleteSessionReport {
     pub blobs_removed: usize,
 }
 
+/// Text plus structured filters for [`Store::search_page`]. Empty values mean
+/// "any"; `status_class` is `None` for any and otherwise 1..=5.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SearchFilter {
+    pub query: String,
+    pub session_id: Option<String>,
+    pub method: Option<String>,
+    pub status_class: Option<u8>,
+    pub host_contains: Option<String>,
+    pub protocol: Option<String>,
+}
+
+/// One page of search results plus the total number of matches.
+#[derive(Debug, Default, Clone)]
+pub struct SearchPage {
+    pub exchanges: Vec<Exchange>,
+    pub total: u64,
+}
+
+/// One page of session history plus the total number of exchanges.
+#[derive(Debug, Default, Clone)]
+pub struct SessionPage {
+    pub exchanges: Vec<Exchange>,
+    pub total: u64,
+}
+
 impl Store {
     /// Open (or create) a store rooted at `dir`. Metadata lives in
     /// `dir/htk.db`, bodies in `dir/blobs/ab/<sha256>`.
@@ -745,41 +771,145 @@ impl Store {
         session_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<Exchange>> {
-        let query = query.trim();
-        if query.is_empty() || limit == 0 {
-            return Ok(Vec::new());
+        let filter = SearchFilter {
+            query: query.to_string(),
+            session_id: session_id.map(str::to_string),
+            ..Default::default()
+        };
+        Ok(self.search_page(&filter, 0, limit)?.exchanges)
+    }
+
+    /// Filtered, paginated search with a total match count. The text query and
+    /// every structured filter are applied in SQL; results are newest first.
+    /// An empty query searches every stored exchange when at least one filter
+    /// (or a session) narrows the set, and returns nothing otherwise.
+    pub fn search_page(
+        &self,
+        filter: &SearchFilter,
+        offset: usize,
+        limit: usize,
+    ) -> Result<SearchPage> {
+        let query = filter.query.trim();
+        let session = filter
+            .session_id
+            .as_deref()
+            .filter(|value| !value.is_empty());
+        let method = filter
+            .method
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let host = filter
+            .host_contains
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let protocol = filter
+            .protocol
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let status_class = filter.status_class.filter(|class| (1..=5).contains(class));
+
+        let structured = session.is_some()
+            || method.is_some()
+            || host.is_some()
+            || protocol.is_some()
+            || status_class.is_some();
+        if query.is_empty() && !structured {
+            return Ok(SearchPage::default());
         }
 
         let connection = self.db.lock().expect("store mutex");
-        let session = session_id.unwrap_or("");
+        let mut clauses: Vec<&str> = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        let from;
 
-        if self.fts {
-            if let Some(match_query) = fts_match_query(query) {
-                let mut statement = connection.prepare(&format!(
-                    "SELECT {EXCHANGE_COLUMNS_ALIASED}
-                     FROM exchange_search f JOIN exchanges e ON e.rowid = f.rowid
-                     WHERE exchange_search MATCH ?1
-                       AND (?2 = '' OR e.session_id = ?2)
-                     ORDER BY e.started_at DESC LIMIT ?3"
-                ))?;
-                let rows = statement
-                    .query_map(params![match_query, session, limit as i64], row_to_exchange)?;
-                return Ok(rows.filter_map(Result::ok).collect());
+        let fts_query = if !query.is_empty() && self.fts {
+            fts_match_query(query)
+        } else {
+            None
+        };
+        if let Some(match_query) = fts_query {
+            from = "exchange_search f JOIN exchanges e ON e.rowid = f.rowid";
+            clauses.push("exchange_search MATCH ?");
+            values.push(rusqlite::types::Value::Text(match_query));
+        } else {
+            from = "exchanges e";
+            if !query.is_empty() {
+                clauses.push(
+                    "(e.method LIKE ? OR e.url LIKE ? OR e.host LIKE ?
+                      OR CAST(e.status AS TEXT) LIKE ?
+                      OR e.request_headers LIKE ? OR e.response_headers LIKE ?
+                      OR e.request_trailers LIKE ? OR e.trailers LIKE ?)",
+                );
+                let pattern = rusqlite::types::Value::Text(format!("%{query}%"));
+                for _ in 0..8 {
+                    values.push(pattern.clone());
+                }
             }
         }
 
-        let pattern = format!("%{query}%");
+        if let Some(session) = session {
+            clauses.push("e.session_id = ?");
+            values.push(rusqlite::types::Value::Text(session.to_string()));
+        }
+        if let Some(method) = method {
+            clauses.push("e.method COLLATE NOCASE = ?");
+            values.push(rusqlite::types::Value::Text(method.to_string()));
+        }
+        if let Some(class) = status_class {
+            clauses.push("e.status >= ? AND e.status < ?");
+            values.push(rusqlite::types::Value::Integer(i64::from(class) * 100));
+            values.push(rusqlite::types::Value::Integer(
+                i64::from(class) * 100 + 100,
+            ));
+        }
+        if let Some(host) = host {
+            clauses.push("instr(lower(e.host), lower(?)) > 0");
+            values.push(rusqlite::types::Value::Text(host.to_string()));
+        }
+        if let Some(protocol) = protocol {
+            clauses.push("e.protocol COLLATE NOCASE = ?");
+            values.push(rusqlite::types::Value::Text(protocol.to_string()));
+        }
+
+        let where_sql = if clauses.is_empty() {
+            "1".to_string()
+        } else {
+            clauses.join(" AND ")
+        };
+        let total: i64 = connection.query_row(
+            &format!("SELECT COUNT(*) FROM {from} WHERE {where_sql}"),
+            rusqlite::params_from_iter(values.iter()),
+            |row| row.get(0),
+        )?;
+
+        if limit == 0 {
+            return Ok(SearchPage {
+                exchanges: Vec::new(),
+                total: total as u64,
+            });
+        }
+
+        let mut page_values = values;
+        page_values.push(rusqlite::types::Value::Integer(limit as i64));
+        page_values.push(rusqlite::types::Value::Integer(offset as i64));
         let mut statement = connection.prepare(&format!(
-            "SELECT {EXCHANGE_COLUMNS_ALIASED} FROM exchanges e
-             WHERE (e.method LIKE ?1 OR e.url LIKE ?1 OR e.host LIKE ?1
-                    OR CAST(e.status AS TEXT) LIKE ?1
-                    OR e.request_headers LIKE ?1 OR e.response_headers LIKE ?1
-                    OR e.request_trailers LIKE ?1 OR e.trailers LIKE ?1)
-               AND (?2 = '' OR e.session_id = ?2)
-             ORDER BY e.started_at DESC LIMIT ?3"
+            "SELECT {EXCHANGE_COLUMNS_ALIASED}
+             FROM {from}
+             WHERE {where_sql}
+             ORDER BY e.started_at DESC, e.rowid DESC
+             LIMIT ? OFFSET ?"
         ))?;
-        let rows = statement.query_map(params![pattern, session, limit as i64], row_to_exchange)?;
-        Ok(rows.filter_map(Result::ok).collect())
+        let rows = statement.query_map(
+            rusqlite::params_from_iter(page_values.iter()),
+            row_to_exchange,
+        )?;
+        Ok(SearchPage {
+            exchanges: rows.filter_map(Result::ok).collect(),
+            total: total as u64,
+        })
     }
 
     /// Apply retention: keep at most `max_sessions` finished sessions and
@@ -896,18 +1026,49 @@ impl Store {
         session_id: &str,
         limit: usize,
     ) -> Result<Vec<Exchange>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
+        Ok(self.session_exchanges_page(session_id, 0, limit)?.exchanges)
+    }
+
+    /// One page of session history plus the total count.
+    ///
+    /// Offsets count from the newest exchange: offset 0 is the newest page,
+    /// and each page is returned oldest-first so a client can prepend older
+    /// pages above the list it already shows.
+    pub fn session_exchanges_page(
+        &self,
+        session_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<SessionPage> {
         let connection = self.db.lock().expect("store mutex");
+        let total: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM exchanges WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        if limit == 0 {
+            return Ok(SessionPage {
+                exchanges: Vec::new(),
+                total: total as u64,
+            });
+        }
+
         let mut statement = connection.prepare(&format!(
             "SELECT {EXCHANGE_COLUMNS} FROM (
-                 SELECT * FROM exchanges
-                 WHERE session_id = ?1 ORDER BY started_at DESC LIMIT ?2
-             ) ORDER BY started_at ASC"
+                 SELECT *, rowid AS page_rowid FROM exchanges
+                 WHERE session_id = ?1
+                 ORDER BY started_at DESC, rowid DESC
+                 LIMIT ?2 OFFSET ?3
+             ) ORDER BY page_rowid ASC"
         ))?;
-        let rows = statement.query_map(params![session_id, limit as i64], row_to_exchange)?;
-        Ok(rows.filter_map(Result::ok).collect())
+        let rows = statement.query_map(
+            params![session_id, limit as i64, offset as i64],
+            row_to_exchange,
+        )?;
+        Ok(SessionPage {
+            exchanges: rows.filter_map(Result::ok).collect(),
+            total: total as u64,
+        })
     }
 }
 
@@ -1380,6 +1541,109 @@ mod tests {
     }
 
     #[test]
+    fn search_filters_combine_with_text_and_report_total() {
+        let store = temp_store("search-filters");
+        let session = store.create_session("filters").expect("session");
+        let rows = [
+            ("ex_a", "GET", 200, "https://api.example.com/a", "h2"),
+            ("ex_b", "POST", 404, "https://api.example.com/b", "h2"),
+            ("ex_c", "GET", 500, "https://other.test/c", "h2"),
+            ("ex_d", "GET", 404, "https://api.example.com/d", "http/1.1"),
+            ("ex_e", "GET", 404, "https://api.example.com/e", "h2"),
+        ];
+        for (index, (id, method, status, url, protocol)) in rows.iter().enumerate() {
+            let mut ex = exchange(id);
+            ex.method = method.to_string();
+            ex.status = *status;
+            ex.url = url.to_string();
+            ex.protocol = protocol.to_string();
+            ex.session_id = Some(session.id.clone());
+            ex.started_at = format!("2026-01-01T00:00:{index:02}.000+00:00");
+            store.insert(&ex).expect("insert");
+        }
+
+        let filter = SearchFilter {
+            query: "api".to_string(),
+            method: Some("get".to_string()),
+            status_class: Some(4),
+            host_contains: Some("EXAMPLE.com".to_string()),
+            protocol: Some("h2".to_string()),
+            ..Default::default()
+        };
+        let page = store.search_page(&filter, 0, 10).expect("filtered");
+        assert_eq!(page.total, 1);
+        assert_eq!(page.exchanges[0].id, "ex_e");
+
+        // Text plus one session narrows the same way.
+        let session_filter = SearchFilter {
+            query: "api".to_string(),
+            session_id: Some(session.id.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            store
+                .search_page(&session_filter, 0, 10)
+                .expect("session")
+                .total,
+            4
+        );
+
+        // Empty filters with an empty query is an empty search, not a scan.
+        assert_eq!(
+            store
+                .search_page(&SearchFilter::default(), 0, 10)
+                .expect("empty")
+                .total,
+            0
+        );
+    }
+
+    #[test]
+    fn search_pages_are_stable_and_do_not_overlap() {
+        let store = temp_store("search-pages");
+        for index in 0..7 {
+            let mut ex = exchange(&format!("ex_page_{index}"));
+            ex.url = format!("https://api.example.com/{index}");
+            ex.started_at = format!("2026-01-01T00:00:{index:02}.000+00:00");
+            store.insert(&ex).expect("insert");
+        }
+        let filter = SearchFilter {
+            query: "api".to_string(),
+            ..Default::default()
+        };
+
+        let first = store.search_page(&filter, 0, 3).expect("first");
+        let second = store.search_page(&filter, 3, 3).expect("second");
+        let third = store.search_page(&filter, 6, 3).expect("third");
+        assert_eq!(first.total, 7);
+        assert_eq!(second.total, 7);
+        assert_eq!(third.total, 7);
+        assert_eq!(first.exchanges.len(), 3);
+        assert_eq!(second.exchanges.len(), 3);
+        assert_eq!(third.exchanges.len(), 1);
+        assert_eq!(
+            first
+                .exchanges
+                .iter()
+                .map(|exchange| exchange.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ex_page_6", "ex_page_5", "ex_page_4"]
+        );
+        assert_eq!(second.exchanges[0].id, "ex_page_3");
+        assert_eq!(third.exchanges[0].id, "ex_page_0");
+
+        let all: Vec<&str> = first
+            .exchanges
+            .iter()
+            .chain(second.exchanges.iter())
+            .chain(third.exchanges.iter())
+            .map(|exchange| exchange.id.as_str())
+            .collect();
+        let unique: std::collections::HashSet<&str> = all.iter().copied().collect();
+        assert_eq!(unique.len(), all.len(), "pages never overlap");
+    }
+
+    #[test]
     fn prune_keeps_recent_sessions_and_exchanges() {
         let store = temp_store("prune");
         let oldest = store.create_session("oldest").expect("old session");
@@ -1690,6 +1954,63 @@ mod tests {
                 .len(),
             10
         );
+    }
+
+    #[test]
+    fn session_exchanges_page_walks_backwards_with_total() {
+        let store = temp_store("session-pages");
+        let session = store.create_session("pages").expect("session");
+        for index in 0..10 {
+            let mut ex = exchange(&format!("ex_{index}"));
+            ex.session_id = Some(session.id.clone());
+            ex.started_at = format!("2026-01-01T00:00:{index:02}.000+00:00");
+            store.insert(&ex).expect("insert");
+        }
+
+        let newest = store
+            .session_exchanges_page(&session.id, 0, 4)
+            .expect("newest");
+        assert_eq!(newest.total, 10);
+        assert_eq!(
+            newest
+                .exchanges
+                .iter()
+                .map(|exchange| exchange.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ex_6", "ex_7", "ex_8", "ex_9"]
+        );
+
+        let older = store
+            .session_exchanges_page(&session.id, 4, 4)
+            .expect("older");
+        assert_eq!(older.total, 10);
+        assert_eq!(
+            older
+                .exchanges
+                .iter()
+                .map(|exchange| exchange.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ex_2", "ex_3", "ex_4", "ex_5"]
+        );
+
+        let oldest = store
+            .session_exchanges_page(&session.id, 8, 4)
+            .expect("oldest");
+        assert_eq!(oldest.total, 10);
+        assert_eq!(
+            oldest
+                .exchanges
+                .iter()
+                .map(|exchange| exchange.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ex_0", "ex_1"]
+        );
+
+        let past_end = store
+            .session_exchanges_page(&session.id, 20, 4)
+            .expect("past end");
+        assert_eq!(past_end.total, 10);
+        assert!(past_end.exchanges.is_empty());
     }
 
     #[test]

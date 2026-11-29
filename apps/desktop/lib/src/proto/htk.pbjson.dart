@@ -587,6 +587,7 @@ const SessionExchangesRequest$json = {
   '2': [
     {'1': 'session_id', '3': 1, '4': 1, '5': 9, '10': 'sessionId'},
     {'1': 'limit', '3': 2, '4': 1, '5': 13, '10': 'limit'},
+    {'1': 'offset', '3': 3, '4': 1, '5': 13, '10': 'offset'},
   ],
 };
 
@@ -594,7 +595,7 @@ const SessionExchangesRequest$json = {
 final $typed_data.Uint8List sessionExchangesRequestDescriptor =
     $convert.base64Decode(
         'ChdTZXNzaW9uRXhjaGFuZ2VzUmVxdWVzdBIdCgpzZXNzaW9uX2lkGAEgASgJUglzZXNzaW9uSW'
-        'QSFAoFbGltaXQYAiABKA1SBWxpbWl0');
+        'QSFAoFbGltaXQYAiABKA1SBWxpbWl0EhYKBm9mZnNldBgDIAEoDVIGb2Zmc2V0');
 
 @$core.Deprecated('Use sessionExchangesResponseDescriptor instead')
 const SessionExchangesResponse$json = {
@@ -608,6 +609,7 @@ const SessionExchangesResponse$json = {
       '6': '.htk.v1.StoredExchange',
       '10': 'exchanges'
     },
+    {'1': 'total', '3': 2, '4': 1, '5': 4, '10': 'total'},
   ],
 };
 
@@ -615,7 +617,7 @@ const SessionExchangesResponse$json = {
 final $typed_data.Uint8List sessionExchangesResponseDescriptor =
     $convert.base64Decode(
         'ChhTZXNzaW9uRXhjaGFuZ2VzUmVzcG9uc2USNAoJZXhjaGFuZ2VzGAEgAygLMhYuaHRrLnYxLl'
-        'N0b3JlZEV4Y2hhbmdlUglleGNoYW5nZXM=');
+        'N0b3JlZEV4Y2hhbmdlUglleGNoYW5nZXMSFAoFdG90YWwYAiABKARSBXRvdGFs');
 
 @$core.Deprecated('Use searchExchangesRequestDescriptor instead')
 const SearchExchangesRequest$json = {
@@ -624,14 +626,21 @@ const SearchExchangesRequest$json = {
     {'1': 'query', '3': 1, '4': 1, '5': 9, '10': 'query'},
     {'1': 'session_id', '3': 2, '4': 1, '5': 9, '10': 'sessionId'},
     {'1': 'limit', '3': 3, '4': 1, '5': 13, '10': 'limit'},
+    {'1': 'method', '3': 4, '4': 1, '5': 9, '10': 'method'},
+    {'1': 'status_class', '3': 5, '4': 1, '5': 13, '10': 'statusClass'},
+    {'1': 'host_contains', '3': 6, '4': 1, '5': 9, '10': 'hostContains'},
+    {'1': 'protocol', '3': 7, '4': 1, '5': 9, '10': 'protocol'},
+    {'1': 'offset', '3': 8, '4': 1, '5': 13, '10': 'offset'},
   ],
 };
 
 /// Descriptor for `SearchExchangesRequest`. Decode as a `google.protobuf.DescriptorProto`.
-final $typed_data.Uint8List searchExchangesRequestDescriptor =
-    $convert.base64Decode(
-        'ChZTZWFyY2hFeGNoYW5nZXNSZXF1ZXN0EhQKBXF1ZXJ5GAEgASgJUgVxdWVyeRIdCgpzZXNzaW'
-        '9uX2lkGAIgASgJUglzZXNzaW9uSWQSFAoFbGltaXQYAyABKA1SBWxpbWl0');
+final $typed_data.Uint8List searchExchangesRequestDescriptor = $convert.base64Decode(
+    'ChZTZWFyY2hFeGNoYW5nZXNSZXF1ZXN0EhQKBXF1ZXJ5GAEgASgJUgVxdWVyeRIdCgpzZXNzaW'
+    '9uX2lkGAIgASgJUglzZXNzaW9uSWQSFAoFbGltaXQYAyABKA1SBWxpbWl0EhYKBm1ldGhvZBgE'
+    'IAEoCVIGbWV0aG9kEiEKDHN0YXR1c19jbGFzcxgFIAEoDVILc3RhdHVzQ2xhc3MSIwoNaG9zdF'
+    '9jb250YWlucxgGIAEoCVIMaG9zdENvbnRhaW5zEhoKCHByb3RvY29sGAcgASgJUghwcm90b2Nv'
+    'bBIWCgZvZmZzZXQYCCABKA1SBm9mZnNldA==');
 
 @$core.Deprecated('Use searchExchangesResponseDescriptor instead')
 const SearchExchangesResponse$json = {
@@ -645,6 +654,7 @@ const SearchExchangesResponse$json = {
       '6': '.htk.v1.StoredExchange',
       '10': 'exchanges'
     },
+    {'1': 'total', '3': 2, '4': 1, '5': 4, '10': 'total'},
   ],
 };
 
@@ -652,7 +662,7 @@ const SearchExchangesResponse$json = {
 final $typed_data.Uint8List searchExchangesResponseDescriptor =
     $convert.base64Decode(
         'ChdTZWFyY2hFeGNoYW5nZXNSZXNwb25zZRI0CglleGNoYW5nZXMYASADKAsyFi5odGsudjEuU3'
-        'RvcmVkRXhjaGFuZ2VSCWV4Y2hhbmdlcw==');
+        'RvcmVkRXhjaGFuZ2VSCWV4Y2hhbmdlcxIUCgV0b3RhbBgCIAEoBFIFdG90YWw=');
 
 @$core.Deprecated('Use getRulesRequestDescriptor instead')
 const GetRulesRequest$json = {
@@ -686,6 +696,39 @@ const RulesDocument$json = {
 /// Descriptor for `RulesDocument`. Decode as a `google.protobuf.DescriptorProto`.
 final $typed_data.Uint8List rulesDocumentDescriptor =
     $convert.base64Decode('Cg1SdWxlc0RvY3VtZW50EhIKBGpzb24YASABKAlSBGpzb24=');
+
+@$core.Deprecated('Use getSettingsRequestDescriptor instead')
+const GetSettingsRequest$json = {
+  '1': 'GetSettingsRequest',
+};
+
+/// Descriptor for `GetSettingsRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List getSettingsRequestDescriptor =
+    $convert.base64Decode('ChJHZXRTZXR0aW5nc1JlcXVlc3Q=');
+
+@$core.Deprecated('Use setSettingsRequestDescriptor instead')
+const SetSettingsRequest$json = {
+  '1': 'SetSettingsRequest',
+  '2': [
+    {'1': 'json', '3': 1, '4': 1, '5': 9, '10': 'json'},
+  ],
+};
+
+/// Descriptor for `SetSettingsRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List setSettingsRequestDescriptor = $convert
+    .base64Decode('ChJTZXRTZXR0aW5nc1JlcXVlc3QSEgoEanNvbhgBIAEoCVIEanNvbg==');
+
+@$core.Deprecated('Use settingsDocumentDescriptor instead')
+const SettingsDocument$json = {
+  '1': 'SettingsDocument',
+  '2': [
+    {'1': 'json', '3': 1, '4': 1, '5': 9, '10': 'json'},
+  ],
+};
+
+/// Descriptor for `SettingsDocument`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List settingsDocumentDescriptor = $convert
+    .base64Decode('ChBTZXR0aW5nc0RvY3VtZW50EhIKBGpzb24YASABKAlSBGpzb24=');
 
 @$core.Deprecated('Use pausedRequestDescriptor instead')
 const PausedRequest$json = {

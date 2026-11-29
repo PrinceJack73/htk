@@ -692,6 +692,8 @@ dependencies = [
  "htk-core",
  "htk-proto",
  "hyper-util",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-stream",
  "tonic",

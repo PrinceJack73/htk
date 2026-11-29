@@ -12,6 +12,7 @@ class DaemonConnectPanel extends StatelessWidget {
   const DaemonConnectPanel({
     super.key,
     required this.connected,
+    this.reconnecting = false,
     required this.busy,
     required this.starting,
     required this.trusted,
@@ -28,6 +29,7 @@ class DaemonConnectPanel extends StatelessWidget {
   });
 
   final bool connected;
+  final bool reconnecting;
   final bool busy;
   final bool starting;
   final bool? trusted;
@@ -64,7 +66,11 @@ class DaemonConnectPanel extends StatelessWidget {
                   HtkGlyph(HtkIcon.logo, size: 20, color: c.signal),
                   const SizedBox(width: HtkSpace.x2),
                   Text(
-                    connected ? 'Finish setting up' : 'Connect HTK',
+                    connected
+                        ? 'Finish setting up'
+                        : reconnecting
+                        ? 'Reconnecting'
+                        : 'Connect HTK',
                     style: HtkType.title.copyWith(color: c.textPrimary),
                   ),
                 ],
@@ -75,6 +81,8 @@ class DaemonConnectPanel extends StatelessWidget {
                     ? service == null
                           ? 'Enable the proxy to start capturing system traffic.'
                           : 'Trust the CA and route traffic through the proxy.'
+                    : reconnecting
+                    ? 'The daemon connection dropped. Retrying automatically…'
                     : 'Start the daemon, then trust the CA and route traffic.',
                 style: HtkType.body.copyWith(color: c.textSecondary),
               ),
@@ -84,6 +92,8 @@ class DaemonConnectPanel extends StatelessWidget {
                 title: 'Daemon',
                 detail: connected
                     ? 'Connected to $daemonLabel'
+                    : reconnecting
+                    ? 'Reconnecting to $daemonLabel…'
                     : starting
                     ? 'Starting htk daemon…'
                     : 'Not running',

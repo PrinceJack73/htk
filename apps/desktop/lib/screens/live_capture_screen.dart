@@ -22,9 +22,11 @@ import '../src/daemon/live_capture.dart';
 import '../src/editor/monaco_pane.dart';
 import '../src/platform/macos_system.dart';
 import '../src/proto/htk.pb.dart';
+import '../src/ui/app_settings.dart';
 import '../src/ui/capture_actions.dart';
 import '../src/ui/capture_filter.dart';
 import '../src/ui/saved_views.dart';
+import '../src/daemon/htk_client.dart';
 import 'body_inspector_view.dart';
 import 'capture_filter_bar.dart';
 import 'capture_row.dart';
@@ -496,9 +498,15 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   }
 
   /// Replace the client-side filter and keep the daemon selection honest.
+  /// While a daemon search is active the new dimensions are forwarded and the
+  /// search restarts from page 0, so paging covers the whole store.
   void _setFilter(CaptureFilter next) {
     if (next == _filter) return;
     setState(() => _filter = next);
+    final source = _source;
+    if (source?.searching == true && _searchController.text.trim().isNotEmpty) {
+      unawaited(source!.search(_searchController.text, filter: next));
+    }
     if (!next.isActive) {
       _lastRowCount = _source?.rows.length ?? 0;
       if (_follow.value && _scroll.hasClients) {
@@ -634,13 +642,15 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   void _onSearchChanged(String value) {
     _searchDebounce?.cancel();
     _searchDebounce = Timer(const Duration(milliseconds: 250), () {
-      unawaited(_source?.search(value) ?? Future<void>.value());
+      unawaited(
+        _source?.search(value, filter: _filter) ?? Future<void>.value(),
+      );
     });
   }
 
   void _submitSearch(String value) {
     _searchDebounce?.cancel();
-    unawaited(_source?.search(value) ?? Future<void>.value());
+    unawaited(_source?.search(value, filter: _filter) ?? Future<void>.value());
   }
 
   Future<void> _clearSearch() async {
@@ -1223,6 +1233,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           caPath: source?.daemon?.caPath,
           viewsPath: _viewsStore.path,
           connected: source?.connected ?? false,
+          client: source?.client,
         );
     }
   }
@@ -1272,6 +1283,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       final connected = source?.connected ?? false;
       return DaemonConnectPanel(
         connected: connected,
+        reconnecting: source?.reconnecting ?? false,
         busy: _connecting || _startingDaemon || _setupBusy,
         starting: _startingDaemon,
         trusted: _trusted,
@@ -1282,9 +1294,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
             : '${daemon.proxyHost}:${daemon.proxyPort}',
         error: _error ?? source?.error,
         onStartDaemon: () => unawaited(_startDaemon()),
-        onRetry: connected
-            ? () => unawaited(source?.reconnect() ?? Future<void>.value())
-            : _retry,
+        onRetry: source != null ? () => unawaited(source.reconnect()) : _retry,
         onTrust: connected ? () => unawaited(_toggleTrust()) : null,
         onProxy: connected ? () => unawaited(_toggleProxy()) : null,
         onOpenSetup: () => unawaited(_openSystem()),
@@ -1317,8 +1327,31 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           _SearchBanner(
             query: source.searchQuery,
             error: source.searchError,
-            matches: visibleCount,
+            matches: source.searchLoaded,
+            total: source.searchTotal,
             onClear: _clearSearch,
+          ),
+          const Hairline(),
+        ],
+        if (source.searching &&
+            (source.hasMoreSearch || source.searchLoadingMore)) ...[
+          _PagingBar(
+            buttonKey: const ValueKey('search-load-more'),
+            busy: source.searchLoadingMore,
+            label: 'Load more',
+            detail: '${source.searchLoaded} of ${source.searchTotal} matches',
+            onPressed: () => unawaited(source.loadMoreSearch()),
+          ),
+          const Hairline(),
+        ] else if (!source.searching &&
+            (source.hasOlderSession || source.sessionLoadingOlder)) ...[
+          _PagingBar(
+            buttonKey: const ValueKey('session-load-older'),
+            busy: source.sessionLoadingOlder,
+            label: 'Load older',
+            detail:
+                '${source.sessionLoaded} of ${source.sessionTotal} stored requests',
+            onPressed: () => unawaited(source.loadOlderSession()),
           ),
           const Hairline(),
         ],
@@ -2279,6 +2312,7 @@ class _CommandBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
     final connected = source?.connected ?? false;
+    final reconnecting = (source?.reconnecting ?? false) && !connected;
     return Container(
       height: HtkSize.commandBar,
       color: c.surface,
@@ -2297,12 +2331,26 @@ class _CommandBar extends StatelessWidget {
           const SizedBox(width: HtkSpace.x3),
           SizedBox(height: 16, child: Hairline(axis: Axis.vertical)),
           const SizedBox(width: HtkSpace.x3),
-          StatusDot(color: connected ? c.signal : c.textTertiary),
+          StatusDot(
+            color: reconnecting
+                ? c.warn
+                : connected
+                ? c.signal
+                : c.textTertiary,
+          ),
           const SizedBox(width: 6),
           Text(
-            connected ? 'LIVE' : 'OFFLINE',
+            reconnecting
+                ? 'RECONNECTING'
+                : connected
+                ? 'LIVE'
+                : 'OFFLINE',
             style: HtkType.label.copyWith(
-              color: connected ? c.signal : c.textTertiary,
+              color: reconnecting
+                  ? c.warn
+                  : connected
+                  ? c.signal
+                  : c.textTertiary,
             ),
           ),
           if (source?.sessionId != null) ...[
@@ -2401,8 +2449,10 @@ class _CommandBar extends StatelessWidget {
           if (capture) const SizedBox(width: HtkSpace.x2),
           if (capture)
             Text(
-              '${source?.rows.length ?? 0} '
-              '${searching ? 'matches' : 'requests'}',
+              searching
+                  ? '${source?.searchLoaded ?? 0} of '
+                        '${source?.searchTotal ?? 0} matches'
+                  : '${source?.rows.length ?? 0} requests',
               style: HtkType.numeric.copyWith(color: c.textSecondary),
             ),
         ],
@@ -2416,12 +2466,14 @@ class _SearchBanner extends StatelessWidget {
     required this.query,
     required this.error,
     required this.matches,
+    required this.total,
     required this.onClear,
   });
 
   final String? query;
   final String? error;
   final int matches;
+  final int total;
   final VoidCallback onClear;
 
   @override
@@ -2447,7 +2499,8 @@ class _SearchBanner extends StatelessWidget {
           ),
           if (error == null) ...[
             Text(
-              '$matches ${matches == 1 ? 'match' : 'matches'}',
+              '$matches of $total '
+              '${total == 1 ? 'match' : 'matches'}',
               style: HtkType.numeric.copyWith(color: c.textTertiary),
             ),
             const SizedBox(width: HtkSpace.x2),
@@ -2456,6 +2509,45 @@ class _SearchBanner extends StatelessWidget {
             label: 'Clear',
             kind: HtkButtonKind.quiet,
             onPressed: onClear,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// A compact page-navigation bar above the capture list.
+class _PagingBar extends StatelessWidget {
+  const _PagingBar({
+    this.buttonKey,
+    required this.busy,
+    required this.label,
+    required this.detail,
+    required this.onPressed,
+  });
+
+  final Key? buttonKey;
+  final bool busy;
+  final String label;
+  final String detail;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Container(
+      height: 32,
+      padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+      color: c.canvas,
+      child: Row(
+        children: [
+          Text(detail, style: HtkType.numeric.copyWith(color: c.textTertiary)),
+          const Spacer(),
+          HtkButton(
+            key: buttonKey,
+            label: busy ? 'Loading…' : label,
+            kind: HtkButtonKind.quiet,
+            onPressed: busy ? null : onPressed,
           ),
         ],
       ),
@@ -2534,12 +2626,17 @@ class _StatusBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
     final source = this.source;
-    final state = source?.stateLabel ?? 'disconnected';
+    final reconnecting =
+        (source?.reconnecting ?? false) && !(source?.connected ?? false);
+    final state = reconnecting
+        ? 'reconnecting'
+        : (source?.stateLabel ?? 'disconnected');
     // Recording/paused/closed are visually distinct, matching the session
-    // picker: green recording, amber paused, dim closed.
+    // picker: green recording, amber paused/reconnecting, dim closed.
     final stateColor = switch (state) {
       'recording' => c.signal,
       'paused' => c.warn,
+      'reconnecting' => c.warn,
       'historical' => c.info,
       _ => c.textTertiary,
     };
@@ -2550,7 +2647,11 @@ class _StatusBar extends StatelessWidget {
       child: Row(
         children: [
           StatusDot(
-            color: source?.connected ?? false ? c.signal : c.textTertiary,
+            color: reconnecting
+                ? c.warn
+                : (source?.connected ?? false)
+                ? c.signal
+                : c.textTertiary,
           ),
           const SizedBox(width: 6),
           Text(
@@ -3197,8 +3298,10 @@ class _DevicesPage extends StatelessWidget {
   }
 }
 
-/// Settings page: read-only daemon and local paths, no write controls.
-class _SettingsPage extends StatelessWidget {
+/// Settings page: editable daemon settings persisted by the daemon plus
+/// read-only daemon/local paths. Saving only writes the config document; the
+/// daemon applies it on the next restart.
+class _SettingsPage extends StatefulWidget {
   const _SettingsPage({
     required this.proxyHost,
     required this.proxyPort,
@@ -3206,6 +3309,7 @@ class _SettingsPage extends StatelessWidget {
     required this.caPath,
     required this.viewsPath,
     required this.connected,
+    required this.client,
   });
 
   final String? proxyHost;
@@ -3214,16 +3318,164 @@ class _SettingsPage extends StatelessWidget {
   final String? caPath;
   final String viewsPath;
   final bool connected;
+  final CaptureClient? client;
+
+  @override
+  State<_SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends State<_SettingsPage> {
+  final _maxSessions = TextEditingController();
+  final _maxSessionExchanges = TextEditingController();
+  final _maxFramePayloadBytes = TextEditingController();
+  final _maxExchangePayloadBytes = TextEditingController();
+  final _pauseTimeoutSecs = TextEditingController();
+  final _h3Listen = TextEditingController();
+  final _upstreamCas = TextEditingController();
+  final _maxBodyBytes = TextEditingController();
+  bool _loading = false;
+  bool _saving = false;
+  String? _error;
+  String? _status;
+
+  @override
+  void initState() {
+    super.initState();
+    _apply(AppSettings.defaults);
+    unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    for (final controller in [
+      _maxSessions,
+      _maxSessionExchanges,
+      _maxFramePayloadBytes,
+      _maxExchangePayloadBytes,
+      _pauseTimeoutSecs,
+      _h3Listen,
+      _upstreamCas,
+      _maxBodyBytes,
+    ]) {
+      controller.dispose();
+    }
+    super.dispose();
+  }
+
+  void _apply(AppSettings settings) {
+    _maxSessions.text = '${settings.maxSessions}';
+    _maxSessionExchanges.text = '${settings.maxSessionExchanges}';
+    _maxFramePayloadBytes.text = '${settings.maxFramePayloadBytes}';
+    _maxExchangePayloadBytes.text = '${settings.maxExchangePayloadBytes}';
+    _pauseTimeoutSecs.text = '${settings.pauseTimeoutSecs}';
+    _h3Listen.text = settings.h3Listen;
+    _upstreamCas.text = settings.upstreamCas.join('\n');
+    _maxBodyBytes.text = '${settings.maxBodyBytes}';
+  }
+
+  Future<void> _load() async {
+    final client = widget.client;
+    if (client == null) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final parsed = AppSettings.parse(await client.getSettings());
+      if (!mounted) return;
+      if (parsed == null) throw const FormatException('invalid settings JSON');
+      setState(() {
+        _apply(parsed);
+        _loading = false;
+        _status = null;
+      });
+    } catch (exception) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = 'Could not load settings: $exception';
+      });
+    }
+  }
+
+  Future<void> _save() async {
+    final client = widget.client;
+    if (client == null) return;
+    int? read(TextEditingController controller) =>
+        int.tryParse(controller.text.trim());
+    final maxSessions = read(_maxSessions);
+    final maxSessionExchanges = read(_maxSessionExchanges);
+    final maxFramePayloadBytes = read(_maxFramePayloadBytes);
+    final maxExchangePayloadBytes = read(_maxExchangePayloadBytes);
+    final pauseTimeoutSecs = read(_pauseTimeoutSecs);
+    final maxBodyBytes = read(_maxBodyBytes);
+    if (maxSessions == null ||
+        maxSessionExchanges == null ||
+        maxFramePayloadBytes == null ||
+        maxExchangePayloadBytes == null ||
+        pauseTimeoutSecs == null ||
+        maxBodyBytes == null) {
+      setState(() {
+        _error = 'Every numeric setting must be a whole number';
+        _status = null;
+      });
+      return;
+    }
+
+    final next = AppSettings(
+      maxSessions: maxSessions,
+      maxSessionExchanges: maxSessionExchanges,
+      maxFramePayloadBytes: maxFramePayloadBytes,
+      maxExchangePayloadBytes: maxExchangePayloadBytes,
+      pauseTimeoutSecs: pauseTimeoutSecs,
+      h3Listen: _h3Listen.text.trim(),
+      upstreamCas: [
+        for (final line in _upstreamCas.text.split(RegExp(r'[\n,]')))
+          if (line.trim().isNotEmpty) line.trim(),
+      ],
+      maxBodyBytes: maxBodyBytes,
+    );
+    final problem = next.validate();
+    if (problem != null) {
+      setState(() {
+        _error = problem;
+        _status = null;
+      });
+      return;
+    }
+
+    setState(() {
+      _saving = true;
+      _error = null;
+      _status = null;
+    });
+    try {
+      final saved = AppSettings.parse(await client.setSettings(next.encode()));
+      if (!mounted) return;
+      setState(() {
+        if (saved != null) _apply(saved);
+        _saving = false;
+        _status = 'Saved. Restart the daemon to apply these values.';
+      });
+    } catch (exception) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _error = 'Could not save settings: $exception';
+      });
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
-    final endpoint = proxyHost == null || proxyHost!.isEmpty
+    final endpoint = widget.proxyHost == null || widget.proxyHost!.isEmpty
         ? 'Not connected'
-        : '$proxyHost:${proxyPort ?? 0}';
-    final h3Endpoint = h3Address == null || h3Address!.isEmpty
+        : '${widget.proxyHost}:${widget.proxyPort ?? 0}';
+    final h3Endpoint = widget.h3Address == null || widget.h3Address!.isEmpty
         ? 'Disabled'
-        : h3Address!;
+        : widget.h3Address!;
+    final editable = widget.client != null;
     return ColoredBox(
       key: const ValueKey('settings-page'),
       color: c.canvas,
@@ -3232,7 +3484,7 @@ class _SettingsPage extends StatelessWidget {
         children: [
           const _SectionHeader(
             title: 'Settings',
-            subtitle: 'Read-only daemon and local paths',
+            subtitle: 'Daemon defaults and local paths · restart required',
             icon: HtkIcon.settings,
           ),
           const Hairline(),
@@ -3242,15 +3494,17 @@ class _SettingsPage extends StatelessWidget {
               child: Align(
                 alignment: Alignment.topLeft,
                 child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 720),
+                  constraints: const BoxConstraints(maxWidth: 760),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       _SettingsRow(
                         label: 'Daemon proxy',
                         value: endpoint,
-                        trailing: connected ? 'Connected' : 'Offline',
-                        trailingColor: connected ? c.signal : c.textTertiary,
+                        trailing: widget.connected ? 'Connected' : 'Offline',
+                        trailingColor: widget.connected
+                            ? c.signal
+                            : c.textTertiary,
                       ),
                       const Hairline(),
                       _SettingsRow(
@@ -3264,26 +3518,219 @@ class _SettingsPage extends StatelessWidget {
                       const Hairline(),
                       _SettingsRow(
                         label: 'CA certificate',
-                        value: caPath == null || caPath!.isEmpty
+                        value: widget.caPath == null || widget.caPath!.isEmpty
                             ? 'Not reported'
-                            : caPath!,
+                            : widget.caPath!,
                       ),
                       const Hairline(),
-                      _SettingsRow(label: 'Saved views', value: viewsPath),
+                      _SettingsRow(
+                        label: 'Saved views',
+                        value: widget.viewsPath,
+                      ),
                       const Hairline(),
                       _SettingsRow(
                         label: 'Daemon version',
                         value: 'Not reported by this daemon',
                       ),
                       const SizedBox(height: HtkSpace.x4),
+                      Row(
+                        children: [
+                          Text(
+                            'Daemon settings',
+                            style: HtkType.title.copyWith(color: c.textPrimary),
+                          ),
+                          const Spacer(),
+                          if (_loading)
+                            Text(
+                              'Loading…',
+                              style: HtkType.numeric.copyWith(
+                                color: c.textTertiary,
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
                       Text(
-                        'Settings are read-only in this build. Use the System '
-                        'section to change proxy and certificate trust.',
+                        'Saved to ~/.htk/config.json. The daemon reads these at '
+                        'startup; restart it to apply changes. Flags passed to '
+                        '`htk daemon` still win over the file.',
                         style: HtkType.body.copyWith(color: c.textTertiary),
                       ),
+                      const SizedBox(height: HtkSpace.x3),
+                      _SettingsField(
+                        key: const ValueKey('settings-max-sessions'),
+                        label: 'Max finished sessions',
+                        hint: '0 keeps every session',
+                        controller: _maxSessions,
+                        enabled: editable && !_saving,
+                      ),
+                      _SettingsField(
+                        key: const ValueKey('settings-max-session-exchanges'),
+                        label: 'Max exchanges per session',
+                        hint: '0 keeps every exchange',
+                        controller: _maxSessionExchanges,
+                        enabled: editable && !_saving,
+                      ),
+                      _SettingsField(
+                        key: const ValueKey('settings-max-frame-payload'),
+                        label: 'WS frame payload bytes',
+                        hint: '0 stores no payloads',
+                        controller: _maxFramePayloadBytes,
+                        enabled: editable && !_saving,
+                      ),
+                      _SettingsField(
+                        key: const ValueKey('settings-max-exchange-payload'),
+                        label: 'WS exchange payload bytes',
+                        hint: 'total per exchange; 0 stores no payloads',
+                        controller: _maxExchangePayloadBytes,
+                        enabled: editable && !_saving,
+                      ),
+                      _SettingsField(
+                        key: const ValueKey('settings-pause-timeout'),
+                        label: 'Breakpoint timeout (s)',
+                        hint: '1-3600',
+                        controller: _pauseTimeoutSecs,
+                        enabled: editable && !_saving,
+                      ),
+                      _SettingsField(
+                        key: const ValueKey('settings-h3-listen'),
+                        label: 'HTTP/3 listener',
+                        hint: 'host:port, or off',
+                        controller: _h3Listen,
+                        enabled: editable && !_saving,
+                      ),
+                      _SettingsField(
+                        key: const ValueKey('settings-upstream-cas'),
+                        label: 'Upstream CA paths',
+                        hint: 'one PEM path per line',
+                        controller: _upstreamCas,
+                        maxLines: 3,
+                        enabled: editable && !_saving,
+                      ),
+                      _SettingsField(
+                        key: const ValueKey('settings-max-body-bytes'),
+                        label: 'Max body bytes',
+                        hint: 'buffer limit for rules and pauses',
+                        controller: _maxBodyBytes,
+                        enabled: editable && !_saving,
+                      ),
+                      const SizedBox(height: HtkSpace.x3),
+                      Row(
+                        children: [
+                          HtkButton(
+                            key: const ValueKey('settings-save'),
+                            label: _saving ? 'Saving…' : 'Save',
+                            kind: HtkButtonKind.signal,
+                            onPressed: editable && !_saving
+                                ? () => unawaited(_save())
+                                : null,
+                          ),
+                          const SizedBox(width: HtkSpace.x2),
+                          HtkButton(
+                            label: 'Reload',
+                            kind: HtkButtonKind.quiet,
+                            onPressed: editable && !_saving
+                                ? () => unawaited(_load())
+                                : null,
+                          ),
+                          const Spacer(),
+                          if (_status != null)
+                            Flexible(
+                              child: Text(
+                                _status!,
+                                key: const ValueKey('settings-status'),
+                                textAlign: TextAlign.right,
+                                style: HtkType.numeric.copyWith(
+                                  color: c.signal,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      if (_error != null) ...[
+                        const SizedBox(height: HtkSpace.x2),
+                        Text(
+                          _error!,
+                          key: const ValueKey('settings-error'),
+                          style: HtkType.numeric.copyWith(color: c.danger),
+                        ),
+                      ],
+                      if (!editable) ...[
+                        const SizedBox(height: HtkSpace.x2),
+                        Text(
+                          'Connect to the daemon to edit settings. The values '
+                          'shown are the built-in defaults.',
+                          style: HtkType.body.copyWith(color: c.textTertiary),
+                        ),
+                      ],
                     ],
                   ),
                 ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SettingsField extends StatelessWidget {
+  const _SettingsField({
+    super.key,
+    required this.label,
+    required this.hint,
+    required this.controller,
+    required this.enabled,
+    this.maxLines = 1,
+  });
+
+  final String label;
+  final String hint;
+  final TextEditingController controller;
+  final bool enabled;
+  final int maxLines;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: HtkSpace.x1),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 200,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  HtkLabel(label),
+                  Text(
+                    hint,
+                    style: HtkType.numeric.copyWith(color: c.textTertiary),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Expanded(
+            child: Container(
+              constraints: const BoxConstraints(minHeight: 30),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: c.surface,
+                border: Border.all(color: c.hairline),
+                borderRadius: const BorderRadius.all(HtkRadius.control),
+              ),
+              child: HtkTextField(
+                controller: controller,
+                maxLines: maxLines,
+                readOnly: !enabled,
+                style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                padding: EdgeInsets.zero,
+                minHeight: 24,
               ),
             ),
           ),

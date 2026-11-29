@@ -13,6 +13,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../data/capture_sample.dart';
 import '../proto/htk.pb.dart';
+import '../ui/capture_filter.dart';
 import 'htk_client.dart';
 
 class _LiveExchange {
@@ -101,6 +102,10 @@ class LiveCaptureSource extends ChangeNotifier {
   int droppedEvents = 0;
   bool connected = false;
   bool recording = false;
+
+  /// True while the source is trying to (re)attach after a dropped daemon
+  /// connection. The screen surfaces this instead of a bare "offline".
+  bool reconnecting = false;
   int selected = -1;
 
   /// Non-null while the row list shows search results instead of live rows.
@@ -108,13 +113,39 @@ class LiveCaptureSource extends ChangeNotifier {
   String? searchError;
   bool _reloadingStored = false;
 
+  /// Search paging state. `searchTotal` is the daemon's full match count;
+  /// `_searchOffset` advances by the number of rows requested, not the number
+  /// returned, so a page that races a write cannot repeat rows.
+  int searchTotal = 0;
+  int searchLoaded = 0;
+  int _searchOffset = 0;
+  bool searchLoadingMore = false;
+  CaptureFilter _searchFilter = const CaptureFilter();
+
   /// Guards against an older, slower search response replacing a newer one.
   int _searchRequest = 0;
+
+  /// Session history paging. Page 0 is the newest 500 rows; older pages are
+  /// prepended above them.
+  int sessionTotal = 0;
+  int _sessionLoaded = 0;
+  bool sessionLoadingOlder = false;
+  String? sessionOlderError;
 
   /// Invalidates in-flight request-body fetches when the selection changes.
   int _requestBodyGeneration = 0;
 
   bool get searching => searchQuery != null;
+
+  /// True when the daemon reported more session rows than are loaded.
+  bool get hasOlderSession =>
+      !searching && sessionId != null && _sessionLoaded < sessionTotal;
+
+  /// Number of session-history rows currently loaded (page 0 and older pages).
+  int get sessionLoaded => _sessionLoaded;
+
+  /// True when more daemon search results exist beyond [searchLoaded].
+  bool get hasMoreSearch => searching && _searchOffset < searchTotal;
 
   Session? get currentSession {
     for (final session in sessions) {
@@ -166,12 +197,23 @@ class LiveCaptureSource extends ChangeNotifier {
     _searchRequest++;
     searchQuery = null;
     searchError = null;
+    searchTotal = 0;
+    searchLoaded = 0;
+    _searchOffset = 0;
+    searchLoadingMore = false;
+    _searchFilter = const CaptureFilter();
+    sessionLoadingOlder = false;
+    sessionOlderError = null;
+    sessionTotal = 0;
+    _sessionLoaded = 0;
     _resetRows();
 
-    final stored = await client.sessionExchanges(id);
-    for (final exchange in stored) {
+    final page = await client.sessionExchanges(id, offset: 0, limit: 500);
+    for (final exchange in page.exchanges) {
       _applyStored(exchange);
     }
+    sessionTotal = page.total;
+    _sessionLoaded = page.exchanges.length;
 
     if (subscribe && id == activeSessionId) {
       _subscription = client
@@ -181,18 +223,25 @@ class LiveCaptureSource extends ChangeNotifier {
             onError: (Object exception) {
               error = '$exception';
               connected = false;
+              reconnecting = true;
+              _subscription = null;
               notifyListeners();
+              _scheduleReconnect();
             },
             onDone: () {
+              if (_disposed) return;
               connected = false;
+              reconnecting = true;
+              _subscription = null;
               notifyListeners();
+              _scheduleReconnect();
             },
           );
     }
     notifyListeners();
   }
 
-  void _applyStored(StoredExchange stored) {
+  _LiveExchange _fromStored(StoredExchange stored) {
     final exchange =
         _LiveExchange(
             id: stored.id,
@@ -217,11 +266,75 @@ class LiveCaptureSource extends ChangeNotifier {
     if (stored.hasRequestBody() && stored.requestBody.blobId.isNotEmpty) {
       exchange.requestBlobId = stored.requestBody.blobId;
     }
+    return exchange;
+  }
+
+  void _applyStored(StoredExchange stored) {
+    final exchange = _fromStored(stored);
     _index[exchange.id] = _rows.length;
     _exchanges[exchange.id] = exchange;
     _order.add(exchange.id);
     _rows.add(_rowFor(exchange));
     _revision++;
+  }
+
+  /// Insert [stored] (oldest first) at the top of the list, never duplicating
+  /// a row that is already loaded. The selected row keeps its identity.
+  int _prependStored(List<StoredExchange> stored) {
+    var added = 0;
+    for (final item in stored.reversed) {
+      if (_exchanges.containsKey(item.id)) continue;
+      final exchange = _fromStored(item);
+      _exchanges[exchange.id] = exchange;
+      _order.insert(0, exchange.id);
+      _rows.insert(0, _rowFor(exchange));
+      added++;
+    }
+    if (added == 0) return 0;
+    _reindex();
+    if (selected >= 0) selected += added;
+    _revision++;
+    return added;
+  }
+
+  void _reindex() {
+    _index.clear();
+    for (var index = 0; index < _order.length; index++) {
+      _index[_order[index]] = index;
+    }
+  }
+
+  /// Load the next older page of session history above the current rows.
+  Future<void> loadOlderSession() async {
+    final id = sessionId;
+    if (id == null ||
+        searching ||
+        sessionLoadingOlder ||
+        _sessionLoaded >= sessionTotal) {
+      return;
+    }
+    final offset = _sessionLoaded;
+    final request = ++_searchRequest;
+    sessionLoadingOlder = true;
+    sessionOlderError = null;
+    notifyListeners();
+    try {
+      final page = await client.sessionExchanges(
+        id,
+        offset: offset,
+        limit: 500,
+      );
+      if (request != _searchRequest || id != sessionId || searching) return;
+      final added = _prependStored(page.exchanges);
+      _sessionLoaded += added;
+      sessionTotal = page.total;
+    } catch (exception) {
+      if (request != _searchRequest) return;
+      sessionOlderError = '$exception';
+    } finally {
+      if (request == _searchRequest) sessionLoadingOlder = false;
+      notifyListeners();
+    }
   }
 
   static Future<LiveCaptureSource> connect({String? host, int? port}) async {
@@ -236,60 +349,114 @@ class LiveCaptureSource extends ChangeNotifier {
     return source;
   }
 
-  /// Attach to the daemon, retrying briefly so starting the app before the
-  /// daemon is ready does not leave a dead view.
+  /// Attach to the daemon. A failed first attempt leaves the source in the
+  /// reconnecting state and schedules the next exponential-backoff retry, so
+  /// the UI never needs a second manual gesture.
   Future<void> start() async {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _reconnectAttempt = 0;
     await _subscription?.cancel();
     _subscription = null;
     error = null;
+    reconnecting = true;
+    notifyListeners();
+    await _attemptConnect();
+  }
 
-    for (var attempt = 0; attempt < 5; attempt++) {
-      try {
-        daemon = await client.status();
-        final session = await client.startSession(name: 'desktop');
-        connected = true;
-        recording = true;
-        await refreshSessions();
-        await _loadSession(session.id, subscribe: true);
-        return;
-      } catch (exception) {
-        error = '$exception';
-        connected = false;
-        notifyListeners();
-        if (attempt < 4) {
-          await Future<void>.delayed(const Duration(milliseconds: 800));
-        }
-      }
+  Timer? _reconnectTimer;
+  int _reconnectAttempt = 0;
+  bool _connectingNow = false;
+
+  /// 1 s, 2 s, 4 s … capped at 30 s.
+  static Duration _reconnectDelay(int attempt) {
+    final seconds = 1 << attempt.clamp(0, 5);
+    return Duration(seconds: seconds > 30 ? 30 : seconds);
+  }
+
+  Future<void> _attemptConnect() async {
+    if (_disposed || _connectingNow) return;
+    _connectingNow = true;
+    try {
+      daemon = await client.status();
+      final session = await client.startSession(name: 'desktop');
+      if (_disposed) return;
+      connected = true;
+      recording = true;
+      reconnecting = false;
+      error = null;
+      _reconnectAttempt = 0;
+      await refreshSessions();
+      if (_disposed) return;
+      await _loadSession(session.id, subscribe: true);
+    } catch (exception) {
+      if (_disposed) return;
+      error = '$exception';
+      connected = false;
+      reconnecting = true;
+      notifyListeners();
+      _scheduleReconnect();
+    } finally {
+      _connectingNow = false;
     }
+  }
+
+  void _scheduleReconnect() {
+    if (_disposed || _reconnectTimer != null) return;
+    final delay = _reconnectDelay(_reconnectAttempt);
+    if (_reconnectAttempt < 5) _reconnectAttempt++;
+    _reconnectTimer = Timer(delay, () {
+      _reconnectTimer = null;
+      unawaited(_attemptConnect());
+    });
   }
 
   /// Show daemon-side search results for [rawQuery] instead of live rows.
   /// Paused/cleared through [clearSearch]; live events are ignored meanwhile.
-  Future<void> search(String rawQuery) async {
+  ///
+  /// Search covers the whole store (all sessions), independent of the session
+  /// currently shown. [filter]'s active method/status/host dimensions are
+  /// forwarded to the daemon so paging covers the whole store rather than the
+  /// rows on screen.
+  Future<void> search(
+    String rawQuery, {
+    CaptureFilter? filter,
+    int limit = 100,
+  }) async {
     final query = rawQuery.trim();
     final id = sessionId;
     if (query.isEmpty) {
       await clearSearch();
       return;
     }
-    if (id == null || !connected) return;
+    if (!connected) return;
 
+    final activeFilter = filter ?? const CaptureFilter();
     final request = ++_searchRequest;
     try {
-      final results = await client.searchExchanges(
+      final page = await client.searchExchanges(
         query,
-        sessionId: id,
-        limit: 500,
+        method: _methodTerm(activeFilter),
+        statusClass: _statusClass(activeFilter),
+        hostContains: activeFilter.hostTerm,
+        offset: 0,
+        limit: limit,
       );
       // A newer query (or session switch/clear) won the race.
       if (request != _searchRequest || id != sessionId) return;
       _resetRows();
       // The daemon returns newest first; the list shows oldest first.
-      for (final exchange in results.reversed) {
+      for (final exchange in page.exchanges.reversed) {
         _applyStored(exchange);
       }
       searchQuery = query;
       searchError = null;
+      searchTotal = page.total;
+      searchLoaded = page.exchanges.length;
+      _searchOffset = limit;
+      _searchFilter = activeFilter;
+      searchLoadingMore = false;
+      sessionLoadingOlder = false;
       selected = -1;
       notifyListeners();
     } catch (exception) {
@@ -297,6 +464,68 @@ class LiveCaptureSource extends ChangeNotifier {
       searchError = '$exception';
       notifyListeners();
     }
+  }
+
+  /// Append the next page of daemon search results above the current rows.
+  Future<void> loadMoreSearch() async {
+    final query = searchQuery;
+    final id = sessionId;
+    if (query == null ||
+        id == null ||
+        searchLoadingMore ||
+        _searchOffset >= searchTotal) {
+      return;
+    }
+    final request = _searchRequest;
+    final offset = _searchOffset;
+    searchLoadingMore = true;
+    searchError = null;
+    notifyListeners();
+    try {
+      final page = await client.searchExchanges(
+        query,
+        method: _methodTerm(_searchFilter),
+        statusClass: _statusClass(_searchFilter),
+        hostContains: _searchFilter.hostTerm,
+        offset: offset,
+        limit: 100,
+      );
+      if (request != _searchRequest ||
+          id != sessionId ||
+          searchQuery != query) {
+        return;
+      }
+      final ordered = page.exchanges.reversed.toList();
+      final added = _prependStored(ordered);
+      searchLoaded += added;
+      searchTotal = page.total;
+      _searchOffset = offset + 100;
+    } catch (exception) {
+      if (request != _searchRequest) return;
+      searchError = '$exception';
+    } finally {
+      if (request == _searchRequest) searchLoadingMore = false;
+      notifyListeners();
+    }
+  }
+
+  static String _methodTerm(CaptureFilter filter) {
+    final method = filter.method;
+    if (method == CaptureMethodFilter.any ||
+        method == CaptureMethodFilter.other) {
+      return '';
+    }
+    return method.label;
+  }
+
+  static int _statusClass(CaptureFilter filter) {
+    return switch (filter.status) {
+      CaptureStatusFilter.any => 0,
+      CaptureStatusFilter.success => 2,
+      CaptureStatusFilter.redirect => 3,
+      CaptureStatusFilter.clientError => 4,
+      CaptureStatusFilter.serverError => 5,
+    };
   }
 
   /// Leave search mode and rebuild the row list from the active session.
@@ -307,6 +536,11 @@ class LiveCaptureSource extends ChangeNotifier {
     _searchRequest++;
     searchQuery = null;
     searchError = null;
+    searchTotal = 0;
+    searchLoaded = 0;
+    _searchOffset = 0;
+    searchLoadingMore = false;
+    _searchFilter = const CaptureFilter();
     selected = -1;
     if (id == null) {
       _resetRows();
@@ -316,12 +550,14 @@ class LiveCaptureSource extends ChangeNotifier {
 
     _reloadingStored = true;
     try {
-      final stored = await client.sessionExchanges(id);
+      final page = await client.sessionExchanges(id, offset: 0, limit: 500);
       if (id != sessionId) return;
       _resetRows();
-      for (final exchange in stored) {
+      for (final exchange in page.exchanges) {
         _applyStored(exchange);
       }
+      sessionTotal = page.total;
+      _sessionLoaded = page.exchanges.length;
     } catch (exception) {
       searchError = '$exception';
     } finally {
@@ -570,6 +806,17 @@ class LiveCaptureSource extends ChangeNotifier {
     switch (event.whichEvent()) {
       case CaptureEvent_Event.started:
         final started = event.started;
+        final existing = _exchanges[started.exchangeId];
+        if (existing != null) {
+          // A reattach or a stored page may already contain this row; update
+          // it in place instead of adding a duplicate.
+          existing.protocol = started.httpVersion.isEmpty
+              ? 'http/1.1'
+              : started.httpVersion;
+          _refreshRow(existing);
+          _notifySoon();
+          return;
+        }
         final exchange =
             _LiveExchange(
                 id: started.exchangeId,
@@ -757,6 +1004,8 @@ class LiveCaptureSource extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
     _notificationTimer?.cancel();
     _notificationTimer = null;
     _pendingNotification = false;
