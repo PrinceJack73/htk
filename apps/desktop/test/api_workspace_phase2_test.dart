@@ -23,6 +23,33 @@ class _FakeApiClient implements CaptureClient {
   }
 
   @override
+  Future<proto.PairingOffer> beginPairing({
+    String deviceName = '',
+    String deviceKind = '',
+  }) async => proto.PairingOffer(
+    pairingId: 'pair_test',
+    code: '123456',
+    host: '127.0.0.1',
+    port: 8091,
+  );
+
+  @override
+  Future<List<proto.PairedDevice>> listDevices() async => const [];
+
+  @override
+  Future<void> revokeDevice(String deviceId) async {}
+
+  @override
+  Future<proto.RemoteStatus> getRemoteStatus() async =>
+      proto.RemoteStatus(listen: '0.0.0.0:8091');
+
+  @override
+  Future<proto.RemoteStatus> setRemoteAccess({
+    required bool enabled,
+    String listen = '0.0.0.0:8091',
+  }) async => proto.RemoteStatus(enabled: enabled, listen: listen);
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 

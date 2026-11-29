@@ -14,6 +14,7 @@ import 'package:fixnum/fixnum.dart';
 import 'package:grpc/grpc.dart';
 
 import '../proto/htk.pbgrpc.dart';
+import 'pairing_link.dart';
 
 class HtkClientException implements Exception {
   HtkClientException(this.message);
@@ -215,15 +216,35 @@ abstract class CaptureClient {
   Future<void> clearApiHistory();
   Stream<CaptureEvent> events({Filter? filter, String sessionId});
   Future<Uint8List> blob(String blobId, {int offset, int length});
+
+  /// Create a one-time pairing offer for a companion. The daemon must have
+  /// remote access enabled, otherwise the RPC fails with a clear error.
+  Future<PairingOffer> beginPairing({String deviceName, String deviceKind});
+
+  /// Devices already paired with this daemon, newest first.
+  Future<List<PairedDevice>> listDevices();
+
+  /// Revoke one device; its access token stops working immediately.
+  Future<void> revokeDevice(String deviceId);
+
+  /// Current remote-access listener state, TLS certificate and fingerprint.
+  Future<RemoteStatus> getRemoteStatus();
+
+  /// Start, stop or rebind the remote-access listener. Returns the state the
+  /// daemon settled on (which may include an error).
+  Future<RemoteStatus> setRemoteAccess({required bool enabled, String listen});
+
   Future<void> close();
 }
 
 class HtkClient implements CaptureClient {
   HtkClient._(this._channel, this._token)
-    : _stub = CaptureServiceClient(_channel);
+    : _stub = CaptureServiceClient(_channel),
+      _pairing = PairingServiceClient(_channel);
 
   final ClientChannel _channel;
   final CaptureServiceClient _stub;
+  final PairingServiceClient _pairing;
   final String _token;
 
   static const defaultHost = '127.0.0.1';
@@ -661,6 +682,46 @@ class HtkClient implements CaptureClient {
       options: _options,
     );
     return Uint8List.fromList(chunk.data);
+  }
+
+  @override
+  Future<PairingOffer> beginPairing({
+    String deviceName = '',
+    String deviceKind = '',
+  }) {
+    return _pairing.beginPairing(
+      BeginPairingRequest(deviceName: deviceName, deviceKind: deviceKind),
+      options: _options,
+    );
+  }
+
+  @override
+  Future<List<PairedDevice>> listDevices() async {
+    final response = await _pairing.listDevices(Empty(), options: _options);
+    return response.devices;
+  }
+
+  @override
+  Future<void> revokeDevice(String deviceId) async {
+    await _pairing.revokeDevice(
+      RevokeDeviceRequest(deviceId: deviceId),
+      options: _options,
+    );
+  }
+
+  @override
+  Future<RemoteStatus> getRemoteStatus() =>
+      _pairing.getRemoteStatus(Empty(), options: _options);
+
+  @override
+  Future<RemoteStatus> setRemoteAccess({
+    required bool enabled,
+    String listen = defaultRemoteListen,
+  }) {
+    return _pairing.setRemoteAccess(
+      RemoteAccessRequest(enabled: enabled, listen: listen),
+      options: _options,
+    );
   }
 
   @override

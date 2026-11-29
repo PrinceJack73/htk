@@ -351,7 +351,54 @@ must be reverted.
   Expected: the connect panel shows **Connecting** with the spinner instead of
   flashing the first gRPC error, then lands on capture.
 
-## 17. Gates (record before sign-off)
+## 17. Devices and pairing (mobile-desktop)
+
+Requires a daemon build that implements `PairingService` (`GetRemoteStatus`,
+`SetRemoteAccess`, `BeginPairing`, `ListDevices`, `RevokeDevice`). Run the phone
+steps against the companion once it is available; the desktop half is verifiable
+without one.
+
+- [ ] **DV1** Open **Devices** with the daemon connected. Expected: the Remote
+  access card reports **Off — phones cannot connect**, the listen field shows
+  `0.0.0.0:8091`, the paired-device count is shown, and the TLS fingerprint is
+  present with a working **Copy** action.
+- [ ] **DV2** Enable remote access, save, and reopen the page. Expected: the
+  status becomes **Listening on …**, the saved listen address persists, and the
+  fingerprint stays stable across the reload.
+- [ ] **DV3** Enter an invalid listen value (`localhost`, port `0`, port
+  `70000`) and press **Save**. Expected: an inline validation message names the
+  expected `host:port` form and no RPC is made.
+- [ ] **DV4** Stop the daemon (or point the app at none) while Devices is open.
+  Expected: an explicit **Daemon offline** banner, all controls disabled, and no
+  uncaught error; reconnecting and reopening the page recovers.
+- [ ] **DV5** Press **Start pairing**. Expected: a one-time code, `host:port`,
+  TLS fingerprint, live `m:ss` expiry countdown, a QR code, and a copyable
+  `htk://pair?host=…&port=…&id=…&code=…&fp=…` link appear together. The link
+  alone carries the full offer; manual entry uses the code plus host and
+  fingerprint.
+- [ ] **DV6** Copy the pairing link and decode it (or scan the QR with a phone
+  on the same LAN, with no internet access). Expected: host, port, pairing id,
+  code and 64-hex fingerprint all match the page; the QR renders fully offline.
+- [ ] **DV7** Let the code expire (or start a code with a short TTL), then press
+  **Refresh code**. Expected: **Expired** appears and the QR dims; Refresh issues
+  a new offer and restarts the countdown. **Cancel** hides the offer.
+- [ ] **DV8** With remote access off, press **Start pairing**. Expected: a clear
+  “Remote access is off … turn it on and save” message and no offer is created.
+  The **Enable** shortcut saves remote access and then allows pairing.
+- [ ] **DV9** With at least one paired device, check the row. Expected: name,
+  iOS/Android kind, paired and last-seen times, and **Revoke**. Revoke first asks
+  for confirmation; Cancel keeps the device; confirming removes it and shows a
+  notice. The revoked device can no longer connect.
+- [ ] **DV10** Degrade the listener (port already in use, or bind failure) and
+  save. Expected: the daemon's error appears on the Remote access card in the
+  danger colour; the page stays interactive and a later save can recover.
+- [ ] **DV11** Resize the window to 960×600 minimum and open a pairing offer with
+  several paired devices. Expected: one scrolling column, no overflow stripes,
+  and every action remains reachable.
+- [ ] **DV12** Press `⌘K`, choose **Pair a phone**. Expected: the palette closes,
+  Devices opens and a pairing offer starts without a second click.
+
+## 18. Gates (record before sign-off)
 
 - [ ] `cargo fmt --check`
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
