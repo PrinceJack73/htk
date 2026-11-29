@@ -3,6 +3,7 @@
 //! assertions, OAuth and reports.
 
 use std::{
+    collections::BTreeMap,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
@@ -14,7 +15,8 @@ use std::{
 
 use htk_core::{
     init_crypto, render_run_json_report, render_run_junit_report, run_collection, ApiClient,
-    ReportFormat, RunOptions, RunnerError, UpstreamPool,
+    KeychainCommandRunner, KeychainError, ReportFormat, RunOptions, RunnerError, SecretMode,
+    SecretOptions, UpstreamPool,
 };
 use serde_json::{json, Value};
 use tokio::{
@@ -185,7 +187,7 @@ fn route(request: &Seen, tokens: &TokenCounter) -> Vec<u8> {
                 )
             }
         }
-        "/echo" => {
+        path if path.starts_with("/echo") => {
             let body = serde_json::to_vec(&json!({
                 "path": request.path.clone(),
                 "query": request.query().to_string(),
@@ -240,6 +242,7 @@ fn options(collection: &Path) -> RunOptions {
         fail_fast: false,
         timeout_ms: None,
         http_version: None,
+        secrets: Default::default(),
     }
 }
 
@@ -778,6 +781,256 @@ async fn password_grant_with_username_and_password() {
         protected.header("authorization"),
         Some("Bearer oauth-token")
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[derive(Default)]
+struct FakeKeychain {
+    values: BTreeMap<String, String>,
+    failures: BTreeMap<String, String>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl KeychainCommandRunner for FakeKeychain {
+    fn find_generic_password(&self, account: &str) -> Result<String, KeychainError> {
+        self.calls.lock().expect("calls").push(account.to_string());
+        if let Some(value) = self.values.get(account) {
+            return Ok(value.clone());
+        }
+        if let Some(message) = self.failures.get(account) {
+            return Err(KeychainError::Failed(message.clone()));
+        }
+        Err(KeychainError::NotFound)
+    }
+}
+
+struct EnvGuard {
+    name: &'static str,
+}
+
+impl EnvGuard {
+    fn set(name: &'static str, value: &str) -> Self {
+        std::env::set_var(name, value);
+        Self { name }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        std::env::remove_var(self.name);
+    }
+}
+
+#[tokio::test]
+async fn env_secret_resolves_empty_secret_and_stays_out_of_reports() {
+    const VALUE: &str = "env-probe-value-7f3";
+    let _guard = EnvGuard::set("HTK_SECRET_ENV_PROBE_TOKEN", VALUE);
+    let (addr, seen, _) = start_origin();
+    let root = temp_root("secrets-env");
+    let collection_path = root.join("collection.json");
+    let url = format!("http://{addr}/echo/") + "{{envProbeToken}}";
+    write_json(
+        &collection_path,
+        &collection(
+            json!([request("echo", "GET", url, json!({}))]),
+            json!([{"key": "envProbeToken", "value": "", "secret": true}]),
+        ),
+    );
+    let mut opts = options(&collection_path);
+    opts.secrets = SecretOptions {
+        mode: SecretMode::Env,
+        ..SecretOptions::default()
+    };
+    let report = run_collection(&client(), &opts).await.expect("run");
+    assert!(report.is_success(), "{:?}", report.warnings);
+    let seen = seen.lock().expect("seen");
+    assert_eq!(seen[0].path, format!("/echo/{VALUE}"));
+    let json = render_run_json_report(&report);
+    let junit = render_run_junit_report(&report);
+    assert!(!json.contains(VALUE), "JSON report leaked the secret");
+    assert!(!junit.contains(VALUE), "JUnit report leaked the secret");
+    assert!(
+        !report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("envProbeToken")),
+        "resolved secrets must not warn: {:?}",
+        report.warnings
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn env_secret_wins_over_the_keychain_and_keychain_resolves_otherwise() {
+    const ENV_VALUE: &str = "env-wins-value-4c1";
+    let _guard = EnvGuard::set("HTK_SECRET_KEY_PROBE", ENV_VALUE);
+    let (addr, seen, _) = start_origin();
+    let root = temp_root("secrets-precedence");
+    let collection_path = root.join("collection.json");
+    let url = format!("http://{addr}/echo/") + "{{keyProbe}}";
+    write_json(
+        &collection_path,
+        &collection(
+            json!([request("echo", "GET", url, json!({}))]),
+            json!([{"key": "keyProbe", "value": "", "secret": true}]),
+        ),
+    );
+    let keychain = Arc::new(FakeKeychain {
+        values: BTreeMap::from([(
+            "api.globals.keyProbe".to_string(),
+            "keychain-value-9e2".to_string(),
+        )]),
+        ..FakeKeychain::default()
+    });
+    let mut opts = options(&collection_path);
+    opts.secrets = SecretOptions {
+        mode: SecretMode::Keychain,
+        keychain: Some(keychain.clone()),
+        ..SecretOptions::default()
+    };
+    let report = run_collection(&client(), &opts).await.expect("run");
+    assert!(report.is_success(), "{:?}", report.warnings);
+    assert_eq!(
+        seen.lock().expect("seen")[0].path,
+        format!("/echo/{ENV_VALUE}")
+    );
+    assert!(
+        keychain.calls.lock().expect("calls").is_empty(),
+        "env values must be used before the Keychain"
+    );
+    assert!(!render_run_json_report(&report).contains(ENV_VALUE));
+    drop(_guard);
+
+    write_json(
+        &collection_path,
+        &collection(
+            json!([request(
+                "echo",
+                "GET",
+                format!("http://{addr}/echo/") + "{{keyProbe}}",
+                json!({})
+            )]),
+            json!([{"key": "keyProbe", "value": "", "secret": true}]),
+        ),
+    );
+    let report = run_collection(&client(), &opts).await.expect("run");
+    assert!(report.is_success(), "{:?}", report.warnings);
+    assert_eq!(
+        seen.lock().expect("seen")[1].path,
+        "/echo/keychain-value-9e2"
+    );
+    assert!(keychain
+        .calls
+        .lock()
+        .expect("calls")
+        .iter()
+        .any(|account| account == "api.globals.keyProbe"));
+    assert!(!render_run_json_report(&report).contains("keychain-value-9e2"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn secrets_file_values_resolve_and_env_wins_over_the_file() {
+    const FILE_VALUE: &str = "file-secret-value-5a4";
+    const ENV_VALUE: &str = "env-beats-file-8b6";
+    let _guard = EnvGuard::set("HTK_SECRET_FILE_PROBE", ENV_VALUE);
+    let (addr, seen, _) = start_origin();
+    let root = temp_root("secrets-file");
+    let collection_path = root.join("collection.json");
+    write_json(
+        &collection_path,
+        &collection(
+            json!([request(
+                "echo",
+                "GET",
+                format!("http://{addr}/echo/") + "{{fileProbe}}",
+                json!({})
+            )]),
+            json!([{"key": "fileProbe", "value": "", "secret": true}]),
+        ),
+    );
+    let mut overrides = BTreeMap::new();
+    overrides.insert("fileProbe".to_string(), FILE_VALUE.to_string());
+    let mut opts = options(&collection_path);
+    opts.secrets = SecretOptions {
+        mode: SecretMode::Env,
+        overrides,
+        keychain: None,
+    };
+    let report = run_collection(&client(), &opts).await.expect("run");
+    assert!(report.is_success(), "{:?}", report.warnings);
+    assert_eq!(
+        seen.lock().expect("seen")[0].path,
+        format!("/echo/{ENV_VALUE}")
+    );
+    assert!(!render_run_json_report(&report).contains(ENV_VALUE));
+    assert!(!render_run_json_report(&report).contains(FILE_VALUE));
+    drop(_guard);
+
+    let report = run_collection(&client(), &opts).await.expect("run");
+    assert!(report.is_success(), "{:?}", report.warnings);
+    assert_eq!(
+        seen.lock().expect("seen")[1].path,
+        format!("/echo/{FILE_VALUE}")
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn missing_secret_and_keychain_failure_warn_without_values() {
+    let (addr, seen, _) = start_origin();
+    let root = temp_root("secrets-missing");
+    let collection_path = root.join("collection.json");
+    write_json(
+        &collection_path,
+        &collection(
+            json!([
+                request(
+                    "missing",
+                    "GET",
+                    format!("http://{addr}/echo/") + "{{missingProbe}}",
+                    json!({})
+                ),
+                request(
+                    "failed",
+                    "GET",
+                    format!("http://{addr}/echo/") + "{{failProbe}}",
+                    json!({})
+                )
+            ]),
+            json!([
+                {"key": "missingProbe", "value": "", "secret": true},
+                {"key": "failProbe", "value": "", "secret": true}
+            ]),
+        ),
+    );
+    let keychain = Arc::new(FakeKeychain {
+        failures: BTreeMap::from([(
+            "api.globals.failProbe".to_string(),
+            "security exited with status 1".to_string(),
+        )]),
+        ..FakeKeychain::default()
+    });
+    let mut opts = options(&collection_path);
+    opts.secrets = SecretOptions {
+        mode: SecretMode::Keychain,
+        keychain: Some(keychain),
+        ..SecretOptions::default()
+    };
+    let report = run_collection(&client(), &opts).await.expect("run");
+    assert!(report.is_success(), "transport failures only");
+    let warnings = report.warnings.join("\n");
+    assert!(
+        warnings.contains("Secret variable \"missingProbe\" has no value"),
+        "{warnings}"
+    );
+    assert!(
+        warnings.contains("Keychain lookup for account api.globals.failProbe failed"),
+        "{warnings}"
+    );
+    let seen = seen.lock().expect("seen");
+    assert_eq!(seen[0].path, "/echo/{{missingProbe}}");
+    assert_eq!(seen[1].path, "/echo/{{failProbe}}");
     let _ = std::fs::remove_dir_all(root);
 }
 

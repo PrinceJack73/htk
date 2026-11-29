@@ -39,7 +39,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    fmt,
     path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -107,6 +110,141 @@ pub struct RunOptions {
     pub timeout_ms: Option<u64>,
     /// Override every request's HTTP version (`auto`, `h1`, `h2`, `h3`).
     pub http_version: Option<String>,
+    /// Secret sources for empty/secret variables. Reports never contain values.
+    pub secrets: SecretOptions,
+}
+
+/// Which stores the headless runner may read secret variable values from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SecretMode {
+    /// Explicit `HTK_SECRET_<NAME>` environment variables and `--secrets-file`
+    /// values only.
+    Env,
+    /// Environment/file values first, then the macOS login Keychain.
+    Keychain,
+    /// Environment/file values, then the Keychain on macOS (the CLI default).
+    #[default]
+    Auto,
+}
+
+impl SecretMode {
+    /// Parse a `--secrets` argument.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "env" => Some(Self::Env),
+            "keychain" => Some(Self::Keychain),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    /// True when this mode may consult the Keychain (subject to a configured
+    /// runner and platform support).
+    pub fn uses_keychain(self) -> bool {
+        matches!(self, Self::Keychain | Self::Auto)
+    }
+}
+
+/// One diagnostic from a Keychain command. Errors never contain secret values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeychainError {
+    /// `security` reported that the item does not exist.
+    NotFound,
+    /// The command could not run, or failed for another reason.
+    Failed(String),
+}
+
+/// Injectable `security find-generic-password` runner (the default reads the
+/// login Keychain through the `security` CLI).
+pub trait KeychainCommandRunner: Send + Sync {
+    fn find_generic_password(&self, account: &str) -> Result<String, KeychainError>;
+}
+
+/// macOS login Keychain lookup via `security find-generic-password`.
+#[derive(Debug, Clone)]
+pub struct SecurityKeychain {
+    service: String,
+}
+
+impl Default for SecurityKeychain {
+    fn default() -> Self {
+        Self {
+            service: "tools.htk.htkDesktop".to_string(),
+        }
+    }
+}
+
+impl SecurityKeychain {
+    /// Use a different Keychain service (bundle id), mainly for tests.
+    pub fn with_service(service: impl Into<String>) -> Self {
+        Self {
+            service: service.into(),
+        }
+    }
+}
+
+impl KeychainCommandRunner for SecurityKeychain {
+    fn find_generic_password(&self, account: &str) -> Result<String, KeychainError> {
+        let output = Command::new("security")
+            .args([
+                "find-generic-password",
+                "-s",
+                &self.service,
+                "-a",
+                account,
+                "-w",
+            ])
+            .output()
+            .map_err(|error| KeychainError::Failed(format!("could not run security: {error}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if output.status.code() == Some(44)
+                || stderr.to_ascii_lowercase().contains("could not be found")
+            {
+                return Err(KeychainError::NotFound);
+            }
+            return Err(KeychainError::Failed(format!(
+                "security exited with status {}",
+                output
+                    .status
+                    .code()
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "signal".to_string())
+            )));
+        }
+        let mut value = String::from_utf8(output.stdout)
+            .map_err(|_| KeychainError::Failed("security output was not UTF-8".to_string()))?;
+        while value.ends_with('\n') || value.ends_with('\r') {
+            value.pop();
+        }
+        Ok(value)
+    }
+}
+
+/// Secret lookup configuration for one run.
+///
+/// Precedence per variable name: `HTK_SECRET_<UPPER_SNAKE(name)`, then
+/// `--secrets-file`, then the Keychain account for the declaring scope
+/// (request → environment → globals, plus globals as a fallback).
+#[derive(Default, Clone)]
+pub struct SecretOptions {
+    pub mode: SecretMode,
+    /// Plaintext values loaded from `--secrets-file` (keyed by variable name).
+    /// Debug output lists names only, never values.
+    pub overrides: BTreeMap<String, String>,
+    /// `None` disables Keychain access even in `keychain`/`auto` mode.
+    pub keychain: Option<Arc<dyn KeychainCommandRunner>>,
+}
+
+impl fmt::Debug for SecretOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SecretOptions")
+            .field("mode", &self.mode)
+            .field("override_names", &self.overrides.keys().collect::<Vec<_>>())
+            .field("keychain", &self.keychain.is_some())
+            .finish()
+    }
 }
 
 /// One rendered report destination.
@@ -237,7 +375,7 @@ pub async fn run_collection(
     let started = Instant::now();
     let mut warnings = Vec::new();
 
-    let collection = load_collection(&options.collection_path, &mut warnings)?;
+    let mut collection = load_collection(&options.collection_path, &mut warnings)?;
     if collection.requests.is_empty() {
         return Err(RunnerError::Config(format!(
             "collection {} contains no requests",
@@ -246,11 +384,11 @@ pub async fn run_collection(
     }
     validate_overrides(options)?;
 
-    let environment = match &options.environment_path {
+    let mut environment = match &options.environment_path {
         Some(path) => load_environment(path, &mut warnings),
         None => None,
     };
-    let globals = match &options.globals_path {
+    let mut globals = match &options.globals_path {
         Some(path) => load_globals(path, &mut warnings),
         None => Vec::new(),
     };
@@ -258,6 +396,45 @@ pub async fn run_collection(
         Some(path) => Some(load_data(path)?),
         None => None,
     };
+
+    // Resolve secrets once, before any request runs. The resolved values stay
+    // in memory and are never written to a report or the collection document.
+    let environment_id = environment
+        .as_ref()
+        .map(|environment| environment.id.clone())
+        .filter(|id| !id.is_empty());
+    {
+        let mut resolver = SecretResolver::new(&options.secrets);
+        resolver.resolve_variables(
+            &mut globals,
+            SecretScope::Globals,
+            environment_id.as_deref(),
+            None,
+        );
+        if let Some(environment) = environment.as_mut() {
+            resolver.resolve_variables(
+                &mut environment.variables,
+                SecretScope::Environment,
+                environment_id.as_deref(),
+                None,
+            );
+        }
+        resolver.resolve_variables(
+            &mut collection.variables,
+            SecretScope::Collection,
+            environment_id.as_deref(),
+            None,
+        );
+        for request in &mut collection.requests {
+            resolver.resolve_variables(
+                &mut request.variables,
+                SecretScope::Request,
+                environment_id.as_deref(),
+                Some(&request.id),
+            );
+        }
+        warnings.extend(resolver.take_warnings());
+    }
 
     let iterations = resolve_iterations(options, data.as_deref(), &mut warnings)?;
 
@@ -281,6 +458,29 @@ pub async fn run_collection(
 
     let mut run_scope: BTreeMap<String, String> = BTreeMap::new();
     let mut redactor = SecretRedactor::default();
+    // Register every resolved secret up front so even a request that fails
+    // before it is built cannot leak a value through a report.
+    for variable in globals
+        .iter()
+        .chain(collection.variables.iter())
+        .chain(
+            environment
+                .as_ref()
+                .map(|environment| environment.variables.iter())
+                .into_iter()
+                .flatten(),
+        )
+        .chain(
+            collection
+                .requests
+                .iter()
+                .flat_map(|request| request.variables.iter()),
+        )
+    {
+        if variable.secret && !variable.value.is_empty() {
+            redactor.add(&variable.value);
+        }
+    }
     let mut oauth = OAuthCache::new();
     let mut stopped = false;
 
@@ -445,6 +645,7 @@ struct LoadedCollection {
 
 #[derive(Debug, Clone, Default)]
 struct LoadedEnvironment {
+    id: String,
     name: String,
     variables: Vec<Variable>,
 }
@@ -466,6 +667,7 @@ struct KeyValue {
 
 #[derive(Debug, Clone, Default)]
 struct RequestNode {
+    id: String,
     name: String,
     method: String,
     url: String,
@@ -942,6 +1144,7 @@ fn parse_request(value: &Value, warnings: &mut Vec<String>) -> Option<RequestNod
     };
     let name = as_string(map.get("name")).unwrap_or_else(|| default_request_name(&raw_url));
     Some(RequestNode {
+        id: text(map.get("id")),
         name,
         method: {
             let method = text(map.get("method"));
@@ -1120,7 +1323,14 @@ fn load_environment(path: &Path, warnings: &mut Vec<String>) -> Option<LoadedEnv
             .unwrap_or("environment")
             .to_string()
     });
+    let id = as_string(map.get("id")).unwrap_or_else(|| {
+        path.file_stem()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or_default()
+            .to_string()
+    });
     Some(LoadedEnvironment {
+        id,
         name,
         variables: variable_rows(map.get("variables").or_else(|| map.get("values"))),
     })
@@ -1278,6 +1488,192 @@ fn parse_csv_data(raw: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
 fn variable_pattern() -> &'static Regex {
     static PATTERN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     PATTERN.get_or_init(|| Regex::new(r"(\\)?\{\{\s*([^{}]+?)\s*\}\}").expect("variable pattern"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SecretScope {
+    Globals,
+    Collection,
+    Environment,
+    Request,
+}
+
+/// `apiToken` → `API_TOKEN`, `token` → `TOKEN`, `API_KEY` → `API_KEY`.
+fn upper_snake(input: &str) -> String {
+    let chars: Vec<char> = input.trim().chars().collect();
+    let mut out = String::new();
+    for (index, character) in chars.iter().enumerate() {
+        if !character.is_ascii_alphanumeric() {
+            if !out.is_empty() && !out.ends_with('_') {
+                out.push('_');
+            }
+            continue;
+        }
+        let previous = index.checked_sub(1).and_then(|index| chars.get(index));
+        let next = chars.get(index + 1);
+        let boundary = previous.is_some_and(|previous| {
+            (previous.is_ascii_lowercase() || previous.is_ascii_digit())
+                && character.is_ascii_uppercase()
+        }) || (previous.is_some_and(|previous| previous.is_ascii_uppercase())
+            && character.is_ascii_uppercase()
+            && next.is_some_and(|next| next.is_ascii_lowercase()));
+        if boundary && !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+        out.push(character.to_ascii_uppercase());
+    }
+    out.trim_end_matches('_').to_string()
+}
+
+fn secret_env_name(key: &str) -> String {
+    format!("HTK_SECRET_{}", upper_snake(key))
+}
+
+fn secret_accounts(
+    scope: SecretScope,
+    key: &str,
+    environment_id: Option<&str>,
+    request_id: Option<&str>,
+) -> Vec<String> {
+    let globals = format!("api.globals.{key}");
+    let environment = environment_id
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| format!("api.environment.{id}.{key}"));
+    let request = request_id
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| format!("api.request.{id}.{key}"));
+    match scope {
+        SecretScope::Request => request
+            .into_iter()
+            .chain(environment.clone())
+            .chain(std::iter::once(globals))
+            .collect(),
+        SecretScope::Environment | SecretScope::Collection => environment
+            .into_iter()
+            .chain(std::iter::once(globals))
+            .collect(),
+        SecretScope::Globals => vec![globals],
+    }
+}
+
+/// Resolves empty/secret variables once per run. Values are only placed in the
+/// in-memory scope; warnings name variables and accounts, never values.
+struct SecretResolver<'a> {
+    options: &'a SecretOptions,
+    cache: HashMap<String, Result<String, KeychainError>>,
+    failed_accounts: BTreeSet<String>,
+    warned_missing: BTreeSet<String>,
+    warnings: Vec<String>,
+}
+
+impl<'a> SecretResolver<'a> {
+    fn new(options: &'a SecretOptions) -> Self {
+        Self {
+            options,
+            cache: HashMap::new(),
+            failed_accounts: BTreeSet::new(),
+            warned_missing: BTreeSet::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn explicit(&self, key: &str) -> Option<String> {
+        let name = secret_env_name(key);
+        if let Ok(value) = std::env::var(&name) {
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+        self.options
+            .overrides
+            .get(key)
+            .filter(|value| !value.is_empty())
+            .cloned()
+    }
+
+    fn lookup(&mut self, account: &str) -> Option<String> {
+        if !self.options.mode.uses_keychain() {
+            return None;
+        }
+        let keychain = self.options.keychain.as_ref()?;
+        if let Some(cached) = self.cache.get(account) {
+            return match cached {
+                Ok(value) if !value.is_empty() => Some(value.clone()),
+                _ => None,
+            };
+        }
+        let result = keychain.find_generic_password(account);
+        if let Err(KeychainError::Failed(message)) = &result {
+            if self.failed_accounts.insert(account.to_string()) {
+                self.warnings.push(format!(
+                    "Keychain lookup for account {account} failed ({message}); continuing without it."
+                ));
+            }
+        }
+        let resolved = match &result {
+            Ok(value) if !value.is_empty() => Some(value.clone()),
+            _ => None,
+        };
+        self.cache.insert(account.to_string(), result);
+        resolved
+    }
+
+    fn resolve_variables(
+        &mut self,
+        variables: &mut [Variable],
+        scope: SecretScope,
+        environment_id: Option<&str>,
+        request_id: Option<&str>,
+    ) {
+        for variable in variables {
+            if !variable.enabled || variable.key.trim().is_empty() {
+                continue;
+            }
+            let key = variable.key.trim().to_string();
+            if let Some(value) = self.explicit(&key) {
+                variable.value = value;
+                variable.secret = true;
+                continue;
+            }
+            if !variable.value.is_empty() {
+                continue;
+            }
+            let accounts = secret_accounts(scope, &key, environment_id, request_id);
+            let mut resolved = None;
+            for account in &accounts {
+                if let Some(value) = self.lookup(account) {
+                    resolved = Some(value);
+                    break;
+                }
+            }
+            if let Some(value) = resolved {
+                variable.value = value;
+                variable.secret = true;
+                continue;
+            }
+            if variable.secret && self.warned_missing.insert(key.clone()) {
+                let checked_keychain =
+                    self.options.mode.uses_keychain() && self.options.keychain.is_some();
+                let sources = if checked_keychain {
+                    format!(
+                        "HTK_SECRET_{}, --secrets-file and Keychain ({})",
+                        upper_snake(&key),
+                        accounts.join(", ")
+                    )
+                } else {
+                    format!("HTK_SECRET_{} and --secrets-file", upper_snake(&key))
+                };
+                self.warnings.push(format!(
+                    "Secret variable \"{key}\" has no value; checked {sources}. \
+                     It stays unset and references are sent literally."
+                ));
+            }
+        }
+    }
+
+    fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
+    }
 }
 
 struct VariableScope {
@@ -1525,7 +1921,7 @@ async fn execute_request(
     for (name, value) in &headers {
         redactor.collect_header(name, value);
     }
-    for variable in collection.variables.iter().chain(
+    for variable in globals.iter().chain(collection.variables.iter()).chain(
         environment
             .map(|environment| environment.variables.iter())
             .into_iter()
@@ -3542,6 +3938,39 @@ fn log_warning(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_env_names_use_upper_snake() {
+        assert_eq!(upper_snake("token"), "TOKEN");
+        assert_eq!(upper_snake("apiToken"), "API_TOKEN");
+        assert_eq!(upper_snake("api-key"), "API_KEY");
+        assert_eq!(upper_snake("API_KEY"), "API_KEY");
+        assert_eq!(secret_env_name("clientSecret"), "HTK_SECRET_CLIENT_SECRET");
+        assert_eq!(SecretMode::parse("auto"), Some(SecretMode::Auto));
+        assert_eq!(SecretMode::parse("KEYCHAIN"), Some(SecretMode::Keychain));
+        assert_eq!(SecretMode::parse("env"), Some(SecretMode::Env));
+        assert_eq!(SecretMode::parse("vault"), None);
+    }
+
+    #[test]
+    fn secret_accounts_follow_request_environment_globals_order() {
+        assert_eq!(
+            secret_accounts(SecretScope::Request, "token", Some("env1"), Some("req1")),
+            vec![
+                "api.request.req1.token",
+                "api.environment.env1.token",
+                "api.globals.token"
+            ]
+        );
+        assert_eq!(
+            secret_accounts(SecretScope::Globals, "token", Some("env1"), Some("req1")),
+            vec!["api.globals.token"]
+        );
+        assert_eq!(
+            secret_accounts(SecretScope::Collection, "token", None, None),
+            vec!["api.globals.token"]
+        );
+    }
 
     #[test]
     fn variable_resolution_precedence_and_escaping() {
