@@ -1,0 +1,714 @@
+import 'dart:convert';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:htk_desktop/src/api/api_models.dart';
+import 'package:htk_desktop/src/api/openapi.dart';
+
+OpenApiImportResult _import(
+  Map<String, dynamic> document, {
+  String? name,
+  int maxOperations = openApiMaxOperations,
+  int maxInputBytes = openApiMaxInputBytes,
+}) => importOpenApi(
+  jsonEncode(document),
+  name: name,
+  maxOperations: maxOperations,
+  maxInputBytes: maxInputBytes,
+);
+
+Map<String, dynamic> _doc({
+  String version = '3.0.3',
+  String title = 'Fixture API',
+  List<dynamic>? servers,
+  List<dynamic>? tags,
+  required Map<String, dynamic> paths,
+  Map<String, dynamic>? components,
+  List<dynamic>? security,
+}) => {
+  'openapi': version,
+  'info': {'title': title, 'version': '1.0.0'},
+  'servers': ?servers,
+  'tags': ?tags,
+  'paths': paths,
+  'components': ?components,
+  'security': ?security,
+};
+
+Map<String, dynamic> _get([Map<String, dynamic>? operation]) => {
+  'get': operation ?? {'responses': <String, dynamic>{}},
+};
+
+ApiRequest _request(ApiCollection collection, String name) =>
+    collection.requests.firstWhere((request) => request.name == name);
+
+void main() {
+  test('minimal 3.0 document becomes one version-2 collection', () {
+    final result = _import(
+      _doc(
+        paths: {
+          '/pets': _get({
+            'summary': 'List pets',
+            'responses': {
+              '200': {'description': 'ok'},
+            },
+          }),
+        },
+      ),
+    );
+
+    expect(result.collection.version, apiCollectionVersion);
+    expect(result.collection.name, 'Fixture API');
+    expect(result.collection.variables.single.key, 'baseUrl');
+    expect(result.collection.variables.single.value, 'http://localhost');
+    final request = result.collection.requests.single;
+    expect(request.name, 'List pets');
+    expect(request.spec.method, 'GET');
+    expect(request.spec.url, '{{baseUrl}}/pets');
+    expect(request.auth.type, ApiAuthType.inherit);
+    expect(result.warnings, isEmpty);
+    expect(result.requestCount, 1);
+  });
+
+  test('3.1 servers, tags, fallback names and baseUrl variables', () {
+    final result = _import(
+      _doc(
+        version: '3.1.0',
+        servers: [
+          {
+            'url': 'https://{tenant}.example.test/v1/',
+            'variables': {
+              'tenant': {'default': 'acme'},
+            },
+          },
+        ],
+        tags: [
+          {'name': 'Pets'},
+          {'name': 'Store'},
+          {'name': 'Unused'},
+        ],
+        paths: {
+          '/pets': {
+            'get': {
+              'tags': ['Pets'],
+              'operationId': 'listPets',
+              'responses': <String, dynamic>{},
+            },
+          },
+          '/store/order': {
+            'post': {
+              'tags': ['Store'],
+              'summary': 'Place order',
+              'responses': <String, dynamic>{},
+            },
+          },
+          '/health': _get(),
+        },
+      ),
+    );
+
+    expect(
+      result.collection.variables.single.value,
+      'https://acme.example.test/v1',
+    );
+    expect(result.collection.items.map((item) => item.name), [
+      'Pets',
+      'Store',
+      'GET /health',
+    ]);
+    final pets = result.collection.items.first as ApiFolder;
+    expect(pets.items.single.name, 'listPets');
+    final store = result.collection.items[1] as ApiFolder;
+    expect(store.items.single.name, 'Place order');
+    expect(result.collection.requests.last.spec.url, '{{baseUrl}}/health');
+    expect(result.folderCount, 2);
+    expect(result.requestCount, 3);
+  });
+
+  test('path, query and header parameters become rows', () {
+    final result = _import(
+      _doc(
+        paths: {
+          '/pets/{petId}': {
+            'parameters': [
+              {
+                'name': 'petId',
+                'in': 'path',
+                'required': true,
+                'schema': {'type': 'string'},
+              },
+              {
+                'name': 'limit',
+                'in': 'query',
+                'required': true,
+                'schema': {'type': 'integer', 'default': 10},
+              },
+              {
+                'name': 'verbose',
+                'in': 'query',
+                'schema': {'type': 'boolean'},
+              },
+              {
+                'name': 'X-Trace',
+                'in': 'header',
+                'schema': {'type': 'string', 'example': 'abc'},
+              },
+              {
+                'name': 'X-Key',
+                'in': 'header',
+                'required': true,
+                'schema': {'type': 'string', 'default': 'k'},
+              },
+            ],
+            'get': {
+              'parameters': [
+                {
+                  'name': 'limit',
+                  'in': 'query',
+                  'required': true,
+                  'schema': {'type': 'integer', 'example': 25},
+                },
+                {
+                  'name': 'q',
+                  'in': 'query',
+                  'schema': {'type': 'string', 'example': 'ada'},
+                },
+              ],
+              'responses': <String, dynamic>{},
+            },
+          },
+        },
+      ),
+    );
+
+    final request = result.collection.requests.single;
+    expect(request.spec.url, '{{baseUrl}}/pets/{{petId}}');
+    expect(request.variables.single.key, 'petId');
+    expect(request.variables.single.value, '<petId>');
+    expect(request.params.map((param) => param.key), ['limit', 'verbose', 'q']);
+    expect(request.params[0].value, '25');
+    expect(request.params[0].enabled, isTrue);
+    expect(request.params[1].value, 'false');
+    expect(request.params[1].enabled, isFalse);
+    expect(request.params[2].value, 'ada');
+    expect(request.params[2].enabled, isFalse);
+    expect(request.spec.headers.map((header) => header.key), [
+      'X-Trace',
+      'X-Key',
+    ]);
+    expect(request.spec.headers[0].value, 'abc');
+    expect(request.spec.headers[0].enabled, isFalse);
+    expect(request.spec.headers[1].value, 'k');
+    expect(request.spec.headers[1].enabled, isTrue);
+  });
+
+  test('undeclared path templates get a variable and a warning', () {
+    final result = _import(_doc(paths: {'/pets/{petId}': _get()}));
+
+    final request = result.collection.requests.single;
+    expect(request.spec.url, '{{baseUrl}}/pets/{{petId}}');
+    expect(request.variables.single.value, '<petId>');
+    expect(result.warnings.join('\n'), contains('no parameter definition'));
+  });
+
+  test('local \$ref parameters, request bodies and schemas resolve', () {
+    final result = _import(
+      _doc(
+        components: {
+          'parameters': {
+            'PetId': {
+              'name': 'petId',
+              'in': 'path',
+              'required': true,
+              'schema': {'type': 'string', 'example': 'p1'},
+            },
+          },
+          'requestBodies': {
+            'PetBody': {
+              'content': {
+                'application/json': {
+                  'schema': {r'$ref': '#/components/schemas/Pet'},
+                },
+              },
+            },
+          },
+          'schemas': {
+            'Pet': {
+              'type': 'object',
+              'example': {'id': 'p1', 'name': 'Ada'},
+            },
+          },
+        },
+        paths: {
+          '/pets/{petId}': {
+            'parameters': [
+              {r'$ref': '#/components/parameters/PetId'},
+            ],
+            'post': {
+              'requestBody': {r'$ref': '#/components/requestBodies/PetBody'},
+              'responses': <String, dynamic>{},
+            },
+          },
+        },
+      ),
+    );
+
+    final request = result.collection.requests.single;
+    expect(request.spec.url, '{{baseUrl}}/pets/{{petId}}');
+    expect(request.variables.single.value, 'p1');
+    expect(request.spec.body.mode, ApiBodyMode.json);
+    expect(request.spec.body.text, contains('"id": "p1"'));
+    expect(request.spec.body.text, contains('"name": "Ada"'));
+    expect(
+      request.spec.headers
+          .where((header) => header.key == 'Content-Type')
+          .single
+          .value,
+      'application/json',
+    );
+    expect(result.warnings, isEmpty);
+  });
+
+  test('JSON request body without an example is an empty object', () {
+    final result = _import(
+      _doc(
+        paths: {
+          '/pets': {
+            'post': {
+              'requestBody': {
+                'content': {
+                  'application/json': {
+                    'schema': {'type': 'object'},
+                  },
+                },
+              },
+              'responses': <String, dynamic>{},
+            },
+          },
+        },
+      ),
+    );
+
+    final request = result.collection.requests.single;
+    expect(request.spec.body.mode, ApiBodyMode.json);
+    expect(request.spec.body.text, '{}');
+  });
+
+  test('urlencoded bodies become encoded raw text', () {
+    final result = _import(
+      _doc(
+        paths: {
+          '/pets': {
+            'post': {
+              'requestBody': {
+                'content': {
+                  'application/x-www-form-urlencoded': {
+                    'schema': {
+                      'type': 'object',
+                      'properties': {
+                        'name': {'type': 'string', 'example': 'Ada'},
+                        'age': {'type': 'integer', 'default': 30},
+                      },
+                    },
+                  },
+                },
+              },
+              'responses': <String, dynamic>{},
+            },
+          },
+        },
+      ),
+    );
+
+    final request = result.collection.requests.single;
+    expect(request.spec.body.mode, ApiBodyMode.raw);
+    expect(request.spec.body.text, 'name=Ada&age=30');
+    expect(
+      request.spec.headers
+          .where((header) => header.key == 'Content-Type')
+          .single
+          .value,
+      'application/x-www-form-urlencoded',
+    );
+  });
+
+  test('multipart bodies become text fields with placeholders', () {
+    final result = _import(
+      _doc(
+        paths: {
+          '/upload': {
+            'post': {
+              'requestBody': {
+                'content': {
+                  'multipart/form-data': {
+                    'schema': {
+                      'type': 'object',
+                      'properties': {
+                        'title': {'type': 'string'},
+                        'count': {'type': 'integer'},
+                        'avatar': {'type': 'string', 'format': 'binary'},
+                      },
+                    },
+                  },
+                },
+              },
+              'responses': <String, dynamic>{},
+            },
+          },
+        },
+      ),
+    );
+
+    final request = result.collection.requests.single;
+    expect(request.spec.body.mode, ApiBodyMode.multipart);
+    expect(
+      request.spec.body.multipart.map((field) => (field.name, field.value)),
+      [('title', '<title>'), ('count', '0'), ('avatar', '<avatar>')],
+    );
+    expect(request.spec.body.multipart.every((field) => !field.isFile), isTrue);
+    expect(
+      request.spec.headers
+          .where((header) => header.key == 'Content-Type')
+          .single
+          .value,
+      'multipart/form-data',
+    );
+  });
+
+  test('binary and other bodies fall back to base64/raw with a note', () {
+    final result = _import(
+      _doc(
+        paths: {
+          '/upload': {
+            'post': {
+              'requestBody': {
+                'content': {
+                  'application/octet-stream': {
+                    'schema': {'type': 'string', 'format': 'binary'},
+                  },
+                },
+              },
+              'responses': <String, dynamic>{},
+            },
+          },
+          '/notes': {
+            'post': {
+              'requestBody': {
+                'content': {
+                  'text/plain': {
+                    'schema': {'type': 'string'},
+                    'example': 'hello',
+                  },
+                },
+              },
+              'responses': <String, dynamic>{},
+            },
+          },
+        },
+      ),
+    );
+
+    final upload = _request(result.collection, 'POST /upload');
+    expect(upload.spec.body.mode, ApiBodyMode.base64);
+    expect(upload.spec.body.base64, isEmpty);
+    final notes = _request(result.collection, 'POST /notes');
+    expect(notes.spec.body.mode, ApiBodyMode.raw);
+    expect(notes.spec.body.text, 'hello');
+    expect(result.warnings.join('\n'), contains('binary media type'));
+    expect(result.warnings.join('\n'), contains('raw text body'));
+  });
+
+  test('basic collection auth with operation-level bearer and no-auth', () {
+    final result = _import(
+      _doc(
+        security: [
+          {'basicAuth': <dynamic>[]},
+        ],
+        components: {
+          'securitySchemes': {
+            'basicAuth': {'type': 'http', 'scheme': 'basic'},
+            'bearerAuth': {'type': 'http', 'scheme': 'bearer'},
+          },
+        },
+        paths: {
+          '/a': _get({
+            'security': [
+              {'bearerAuth': <dynamic>[]},
+            ],
+            'responses': <String, dynamic>{},
+          }),
+          '/b': _get({
+            'security': <dynamic>[],
+            'responses': <String, dynamic>{},
+          }),
+          '/c': _get(),
+        },
+      ),
+    );
+
+    expect(result.collection.auth.type, ApiAuthType.basic);
+    expect(_request(result.collection, 'GET /a').auth.type, ApiAuthType.bearer);
+    expect(_request(result.collection, 'GET /b').auth.type, ApiAuthType.none);
+    expect(
+      _request(result.collection, 'GET /c').auth.type,
+      ApiAuthType.inherit,
+    );
+  });
+
+  test('apiKey auth supports header and query locations', () {
+    final result = _import(
+      _doc(
+        security: [
+          {'headerKey': <dynamic>[]},
+        ],
+        components: {
+          'securitySchemes': {
+            'headerKey': {
+              'type': 'apiKey',
+              'in': 'header',
+              'name': 'X-API-Key',
+            },
+            'queryKey': {'type': 'apiKey', 'in': 'query', 'name': 'api_key'},
+          },
+        },
+        paths: {
+          '/a': _get(),
+          '/b': _get({
+            'security': [
+              {'queryKey': <dynamic>[]},
+            ],
+            'responses': <String, dynamic>{},
+          }),
+        },
+      ),
+    );
+
+    expect(result.collection.auth.type, ApiAuthType.apiKey);
+    expect(result.collection.auth.apiKeyName, 'X-API-Key');
+    expect(result.collection.auth.apiKeyInHeader, isTrue);
+    final override = _request(result.collection, 'GET /b').auth;
+    expect(override.type, ApiAuthType.apiKey);
+    expect(override.apiKeyName, 'api_key');
+    expect(override.apiKeyInHeader, isFalse);
+  });
+
+  test('OAuth2 becomes a Bearer placeholder with a warning', () {
+    final result = _import(
+      _doc(
+        security: [
+          {'oauth': <dynamic>[]},
+        ],
+        components: {
+          'securitySchemes': {
+            'oauth': {
+              'type': 'oauth2',
+              'flows': {
+                'clientCredentials': {
+                  'tokenUrl': 'https://auth.example.test/token',
+                  'scopes': <String, dynamic>{},
+                },
+              },
+            },
+          },
+        },
+        paths: {'/a': _get()},
+      ),
+    );
+
+    expect(result.collection.auth.type, ApiAuthType.bearer);
+    expect(result.collection.auth.token, isEmpty);
+    expect(result.warnings.join('\n'), contains('OAuth 2.0'));
+  });
+
+  test('cyclic local refs stop with a warning and fall back', () {
+    final result = _import(
+      _doc(
+        components: {
+          'schemas': {
+            'A': {r'$ref': '#/components/schemas/B'},
+            'B': {r'$ref': '#/components/schemas/A'},
+          },
+        },
+        paths: {
+          '/cycle': {
+            'post': {
+              'requestBody': {
+                'content': {
+                  'application/json': {
+                    'schema': {r'$ref': '#/components/schemas/A'},
+                  },
+                },
+              },
+              'responses': <String, dynamic>{},
+            },
+          },
+        },
+      ),
+    );
+
+    final request = result.collection.requests.single;
+    expect(request.spec.body.mode, ApiBodyMode.json);
+    expect(request.spec.body.text, '{}');
+    expect(result.warnings.join('\n'), contains('cyclic'));
+  });
+
+  test('cyclic multipart schemas stop without recursing', () {
+    final result = _import(
+      _doc(
+        components: {
+          'schemas': {
+            'Node': {
+              'type': 'object',
+              'properties': {
+                'id': {'type': 'string'},
+              },
+              'allOf': [
+                {r'$ref': '#/components/schemas/Node'},
+              ],
+            },
+          },
+        },
+        paths: {
+          '/node': {
+            'post': {
+              'requestBody': {
+                'content': {
+                  'multipart/form-data': {
+                    'schema': {r'$ref': '#/components/schemas/Node'},
+                  },
+                },
+              },
+              'responses': <String, dynamic>{},
+            },
+          },
+        },
+      ),
+    );
+
+    final request = result.collection.requests.single;
+    expect(request.spec.body.mode, ApiBodyMode.multipart);
+    expect(request.spec.body.multipart.single.name, 'id');
+    expect(result.warnings.join('\n'), contains('cyclic schema'));
+  });
+
+  test('the optional name overrides the info title', () {
+    final result = _import(_doc(paths: {'/pets': _get()}), name: 'My import');
+    expect(result.collection.name, 'My import');
+  });
+
+  test('unresolved parameter refs warn but keep the operation', () {
+    final result = _import(
+      _doc(
+        paths: {
+          '/pets': {
+            'parameters': [
+              {r'$ref': '#/components/parameters/Missing'},
+            ],
+            'get': {'responses': <String, dynamic>{}},
+          },
+        },
+      ),
+    );
+
+    expect(result.collection.requests.single.spec.url, '{{baseUrl}}/pets');
+    expect(result.warnings.join('\n'), contains('unresolved'));
+  });
+
+  test('one malformed operation is skipped, the rest import', () {
+    final result = _import(
+      _doc(
+        paths: {
+          '/bad': {'get': 'not-an-object'},
+          '/good': _get(),
+        },
+      ),
+    );
+
+    expect(result.collection.requests.single.spec.url, '{{baseUrl}}/good');
+    expect(result.warnings.join('\n'), contains('Skipped GET /bad'));
+  });
+
+  test('YAML documents are rejected with a clear message', () {
+    expect(
+      () => importOpenApi('openapi: 3.0.3\ninfo:\n  title: X\npaths: {}\n'),
+      throwsA(
+        isA<FormatException>().having(
+          (error) => error.message,
+          'message',
+          contains('YAML'),
+        ),
+      ),
+    );
+  });
+
+  test('empty, malformed and non-3.x documents throw', () {
+    void expectMessage(String document, String fragment) {
+      expect(
+        () => importOpenApi(document),
+        throwsA(
+          isA<FormatException>().having(
+            (error) => error.message,
+            'message',
+            contains(fragment),
+          ),
+        ),
+      );
+    }
+
+    expectMessage('   ', 'empty');
+    expectMessage('{', 'valid JSON');
+    expectMessage('[]', 'JSON object');
+    expectMessage('{"swagger":"2.0","info":{},"paths":{}}', 'Swagger');
+    expectMessage('{"info":{"title":"X"}}', 'openapi');
+    expectMessage('{"openapi":"2.0.0"}', 'Unsupported OpenAPI version');
+  });
+
+  test('a 3.x document with no paths produces an empty collection', () {
+    final result = _import(_doc(paths: {}));
+    expect(result.collection.requests, isEmpty);
+    expect(result.warnings.join('\n'), contains('no paths'));
+  });
+
+  test('operation and input caps are enforced', () {
+    final paths = <String, dynamic>{
+      for (var index = 0; index < 4; index++) '/p$index': _get(),
+    };
+    final capped = _import(_doc(paths: paths), maxOperations: 2);
+    expect(capped.requestCount, 2);
+    expect(capped.warnings.join('\n'), contains('first 2 operations'));
+
+    expect(
+      () => _import(_doc(paths: {}), maxInputBytes: 10),
+      throwsA(
+        isA<FormatException>().having(
+          (error) => error.message,
+          'message',
+          contains('limit'),
+        ),
+      ),
+    );
+  });
+
+  test('relative and missing servers fall back to localhost', () {
+    final relative = _import(
+      _doc(
+        servers: [
+          {'url': '/api'},
+        ],
+        paths: {'/pets': _get()},
+      ),
+    );
+    expect(relative.collection.variables.single.value, 'http://localhost/api');
+    expect(relative.warnings.join('\n'), contains('relative'));
+
+    final missing = _import(
+      _doc(
+        servers: [
+          {'description': 'no url'},
+        ],
+        paths: {'/pets': _get()},
+      ),
+    );
+    expect(missing.collection.variables.single.value, 'http://localhost');
+    expect(missing.warnings.join('\n'), contains('no URL'));
+  });
+}

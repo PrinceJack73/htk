@@ -283,10 +283,26 @@ runner with data-driven iterations.
       **Option B:** sandboxed JS (`pm.*` subset) for pre-request/tests. Requires
       a JS engine choice, a restricted API surface, timeouts and no host access;
       budget most of this phase's risk here.
-- [ ] OpenAPI 3 import (paths, params, request bodies, security schemes) if time
-      allows after Postman parity.
+- [x] OpenAPI 3 import (paths, params, request bodies, security schemes) if time
+      allows after Postman parity. (`lib/src/api/openapi.dart`: OpenAPI 3.0/3.1
+      **JSON only** — YAML is rejected; tags become folders, `servers[0].url`
+      becomes the collection `baseUrl` variable, path/query/header parameters
+      become variables/rows (optional rows disabled), JSON/urlencoded/
+      multipart/raw/base64 bodies, Basic/Bearer/API-key auth with an OAuth 2.0
+      Bearer warning, local `$ref` resolution with cycle/depth guards, 2 MiB
+      input and 2000 operation caps, per-operation warnings.)
+- [x] Standalone OpenAPI import panel. (`lib/screens/openapi_import_page.dart`:
+      paste JSON or a path, optional collection name, busy/error/warnings with
+      counts, `onImported`/`onClose`; hosts may use `importOpenApiSource`.)
+- [ ] Host wiring: mount the OpenAPI import panel on the API page/collection
+      menu and save the returned `ApiCollection`. The panel and converter are
+      ready; `api_client_page.dart` is intentionally untouched in this change.
 - [ ] Tests: runner ordering/failure/reporting, data iteration, scripting
       sandbox isolation and timeouts.
+- [x] Tests for the OpenAPI importer and panel: fixtures for 3.0/3.1, tags,
+      params, bodies, auth, `$ref` cycles, YAML rejection and caps
+      (`test/api_openapi_test.dart`), plus paste/path/error/warnings/callback,
+      busy and a11y panel tests (`test/openapi_import_page_test.dart`).
 
 ### Phase 4 — Collaboration and scale (optional)
 
@@ -360,3 +376,4 @@ weeks; Phase 3 scripting remains the largest single risk.
 | 2026-11-29 | 1 (verify) | End-to-end against the installed daemon: GET, JSON POST, collection save/list/delete and history; full gates green |
 | 2026-11-29 | 2 | Environments/variables/Keychain secrets, auth incl. OAuth2 and Digest, multipart/GraphQL, cookies, assertions Tests tab, history redaction; merged and gated |
 | 2026-11-29 | 2 (core) | `api2-core`: additive `RequestSpec` fields `body.mode:"multipart"` (text + file fields, generated boundary, per-file 32 MiB / total 64 MiB or `max_body_bytes` when smaller, sanitized filenames and extension-inferred content types, `Content-Length` by the transport), `body.mode:"graphql"` (validated JSON object, `application/json`), `auth:{"type":"digest"}` (RFC 7616 MD5/SHA-256, `qop=auth` + legacy no-qop, one retry, clear failures), and a persistent per-`context_id` cookie jar at `~/.htk/api-cookies.json` (0600, 2000 cookies/context, 4 KiB/cookie, domain/path/secure/expiry matching, Set-Cookie from redirects). Tests cover local-origin multipart/GraphQL, cookie set/send/redirect/scope/expiry/context/persistence, Digest MD5+SHA-256/legacy/failure/non-Digest 401, and no secret values in errors |
+| 2026-11-29 | 3 (openapi) | `api3-openapi`: standalone OpenAPI 3.0/3.1 JSON importer (tags→folders, baseUrl, path/query/header params, JSON/form/multipart/raw/base64 bodies, security schemes, local `$ref` guards, caps) plus the standalone import panel; host wiring remains pending |
