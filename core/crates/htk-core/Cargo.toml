@@ -35,4 +35,12 @@ zstd = "0.13"
 flate2 = "1"
 brotli-decompressor = "4"
 sha2 = "0.10"
+# Digest auth (RFC 7616) needs MD5 as well as SHA-256, plus HTTP-date parsing
+# for cookie expiry.
+md-5 = "0.10"
+httpdate = "1"
 hex = "0.4"
+
+[dev-dependencies]
+md-5 = "0.10"
+sha2 = "0.10"

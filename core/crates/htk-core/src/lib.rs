@@ -4,6 +4,8 @@
 //! into Phase 1; implementations are not.
 
 pub mod api_client;
+pub mod api_cookie;
+pub mod api_digest;
 pub mod api_store;
 pub mod bench;
 pub mod ca;
@@ -24,7 +26,11 @@ pub mod upstream;
 pub mod ws;
 pub mod ws_tunnel;
 
-pub use api_client::{ApiClient, ApiResponse, RequestSettings, RequestSpec, MAX_RESPONSE_BYTES};
+pub use api_client::{
+    ApiClient, ApiResponse, RequestAuth, RequestSettings, RequestSpec, MAX_MULTIPART_BODY_BYTES,
+    MAX_MULTIPART_FILE_BYTES, MAX_RESPONSE_BYTES,
+};
+pub use api_cookie::{CookieJar, MAX_COOKIES_PER_CONTEXT, MAX_COOKIE_BYTES};
 pub use api_store::{
     ApiStore, ApiStoreError, CollectionDocument, HistoryEntry, HistoryInsert, HistoryPage,
 };
