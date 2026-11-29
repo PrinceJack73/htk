@@ -3037,6 +3037,7 @@ class WebSocketFrame extends $pb.GeneratedMessage {
     $fixnum.Int64? messageBytes,
     $core.bool? reassembled,
     $core.bool? payloadHexTruncated,
+    $core.bool? injected,
   }) {
     final result = WebSocketFrame._();
     if (sequence != null) result.sequence = sequence;
@@ -3055,6 +3056,7 @@ class WebSocketFrame extends $pb.GeneratedMessage {
     if (reassembled != null) result.reassembled = reassembled;
     if (payloadHexTruncated != null)
       result.payloadHexTruncated = payloadHexTruncated;
+    if (injected != null) result.injected = injected;
     return result;
   }
 
@@ -3095,6 +3097,7 @@ class WebSocketFrame extends $pb.GeneratedMessage {
         defaultOrMaker: $fixnum.Int64.ZERO)
     ..aOB(13, _omitFieldNames ? '' : 'reassembled')
     ..aOB(14, _omitFieldNames ? '' : 'payloadHexTruncated')
+    ..aOB(15, _omitFieldNames ? '' : 'injected')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -3256,6 +3259,17 @@ class WebSocketFrame extends $pb.GeneratedMessage {
   $core.bool hasPayloadHexTruncated() => $_has(13);
   @$pb.TagNumber(14)
   void clearPayloadHexTruncated() => $_clearField(14);
+
+  /// The frame was injected through SendWebSocketFrame rather than relayed from
+  /// a peer. Additive.
+  @$pb.TagNumber(15)
+  $core.bool get injected => $_getBF(14);
+  @$pb.TagNumber(15)
+  set injected($core.bool value) => $_setBool(14, value);
+  @$pb.TagNumber(15)
+  $core.bool hasInjected() => $_has(14);
+  @$pb.TagNumber(15)
+  void clearInjected() => $_clearField(15);
 }
 
 class WebSocketFramesResponse extends $pb.GeneratedMessage {
@@ -3263,11 +3277,16 @@ class WebSocketFramesResponse extends $pb.GeneratedMessage {
     $core.Iterable<WebSocketFrame>? frames,
     $fixnum.Int64? matched,
     $fixnum.Int64? total,
+    $core.bool? live,
+    $core.int? maxFramePayloadBytes,
   }) {
     final result = WebSocketFramesResponse._();
     if (frames != null) result.frames.addAll(frames);
     if (matched != null) result.matched = matched;
     if (total != null) result.total = total;
+    if (live != null) result.live = live;
+    if (maxFramePayloadBytes != null)
+      result.maxFramePayloadBytes = maxFramePayloadBytes;
     return result;
   }
 
@@ -3290,6 +3309,9 @@ class WebSocketFramesResponse extends $pb.GeneratedMessage {
         defaultOrMaker: $fixnum.Int64.ZERO)
     ..a<$fixnum.Int64>(3, _omitFieldNames ? '' : 'total', $pb.PbFieldType.OU6,
         defaultOrMaker: $fixnum.Int64.ZERO)
+    ..aOB(4, _omitFieldNames ? '' : 'live')
+    ..aI(5, _omitFieldNames ? '' : 'maxFramePayloadBytes',
+        fieldType: $pb.PbFieldType.OU3)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -3340,6 +3362,227 @@ class WebSocketFramesResponse extends $pb.GeneratedMessage {
   $core.bool hasTotal() => $_has(2);
   @$pb.TagNumber(3)
   void clearTotal() => $_clearField(3);
+
+  /// True while the proxy is still relaying this exchange's socket, i.e. while
+  /// SendWebSocketFrame can succeed. Additive.
+  @$pb.TagNumber(4)
+  $core.bool get live => $_getBF(3);
+  @$pb.TagNumber(4)
+  set live($core.bool value) => $_setBool(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasLive() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearLive() => $_clearField(4);
+
+  /// Largest payload SendWebSocketFrame accepts in one frame. Additive.
+  @$pb.TagNumber(5)
+  $core.int get maxFramePayloadBytes => $_getIZ(4);
+  @$pb.TagNumber(5)
+  set maxFramePayloadBytes($core.int value) => $_setUnsignedInt32(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasMaxFramePayloadBytes() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearMaxFramePayloadBytes() => $_clearField(5);
+}
+
+class SendWebSocketFrameRequest extends $pb.GeneratedMessage {
+  factory SendWebSocketFrameRequest({
+    $core.String? exchangeId,
+    WebSocketDirection? direction,
+    $core.int? opcode,
+    $core.List<$core.int>? payload,
+    $core.bool? fin,
+    $core.bool? masked,
+  }) {
+    final result = SendWebSocketFrameRequest._();
+    if (exchangeId != null) result.exchangeId = exchangeId;
+    if (direction != null) result.direction = direction;
+    if (opcode != null) result.opcode = opcode;
+    if (payload != null) result.payload = payload;
+    if (fin != null) result.fin = fin;
+    if (masked != null) result.masked = masked;
+    return result;
+  }
+
+  SendWebSocketFrameRequest._();
+
+  factory SendWebSocketFrameRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SendWebSocketFrameRequest()..mergeFromBuffer(data, registry);
+  factory SendWebSocketFrameRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SendWebSocketFrameRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SendWebSocketFrameRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: SendWebSocketFrameRequest.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'exchangeId')
+    ..aE<WebSocketDirection>(2, _omitFieldNames ? '' : 'direction',
+        enumValues: WebSocketDirection.values)
+    ..aI(3, _omitFieldNames ? '' : 'opcode', fieldType: $pb.PbFieldType.OU3)
+    ..a<$core.List<$core.int>>(
+        4, _omitFieldNames ? '' : 'payload', $pb.PbFieldType.OY)
+    ..aOB(5, _omitFieldNames ? '' : 'fin')
+    ..aOB(6, _omitFieldNames ? '' : 'masked')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SendWebSocketFrameRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SendWebSocketFrameRequest copyWith(
+          void Function(SendWebSocketFrameRequest) updates) =>
+      super.copyWith((message) => updates(message as SendWebSocketFrameRequest))
+          as SendWebSocketFrameRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated(
+      'Use SendWebSocketFrameRequest() / SendWebSocketFrameRequest.new instead')
+  static SendWebSocketFrameRequest create() => SendWebSocketFrameRequest._();
+  static $pb.GeneratedMessage $_createMessage() =>
+      SendWebSocketFrameRequest._();
+  @$core.override
+  SendWebSocketFrameRequest createEmptyInstance() =>
+      SendWebSocketFrameRequest._();
+  @$core.pragma('dart2js:noInline')
+  static SendWebSocketFrameRequest getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<SendWebSocketFrameRequest>(
+          SendWebSocketFrameRequest.$_createMessage);
+  static SendWebSocketFrameRequest? _defaultInstance;
+
+  /// Captured handshake exchange id of a tunnel that is still open.
+  @$pb.TagNumber(1)
+  $core.String get exchangeId => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set exchangeId($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasExchangeId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearExchangeId() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  WebSocketDirection get direction => $_getN(1);
+  @$pb.TagNumber(2)
+  set direction(WebSocketDirection value) => $_setField(2, value);
+  @$pb.TagNumber(2)
+  $core.bool hasDirection() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearDirection() => $_clearField(2);
+
+  /// 1 = text, 2 = binary, 8 = close, 9 = ping, 10 = pong. Continuations and
+  /// reserved opcodes are rejected with INVALID_ARGUMENT.
+  @$pb.TagNumber(3)
+  $core.int get opcode => $_getIZ(2);
+  @$pb.TagNumber(3)
+  set opcode($core.int value) => $_setUnsignedInt32(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasOpcode() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearOpcode() => $_clearField(3);
+
+  /// Frame payload. Text must be valid UTF-8; control frames are at most 125 B;
+  /// every frame is capped at `max_frame_payload_bytes`.
+  @$pb.TagNumber(4)
+  $core.List<$core.int> get payload => $_getN(3);
+  @$pb.TagNumber(4)
+  set payload($core.List<$core.int> value) => $_setBytes(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasPayload() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearPayload() => $_clearField(4);
+
+  /// FIN bit. Only complete messages can be injected, so this must be true.
+  @$pb.TagNumber(5)
+  $core.bool get fin => $_getBF(4);
+  @$pb.TagNumber(5)
+  set fin($core.bool value) => $_setBool(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasFin() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearFin() => $_clearField(5);
+
+  /// Advisory masking hint. The daemon applies what the transport requires:
+  /// h1 client→server frames are masked, h2/h3 DATA-carried and
+  /// server→client frames are not.
+  @$pb.TagNumber(6)
+  $core.bool get masked => $_getBF(5);
+  @$pb.TagNumber(6)
+  set masked($core.bool value) => $_setBool(5, value);
+  @$pb.TagNumber(6)
+  $core.bool hasMasked() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearMasked() => $_clearField(6);
+}
+
+class SendWebSocketFrameResponse extends $pb.GeneratedMessage {
+  factory SendWebSocketFrameResponse({
+    WebSocketFrame? frame,
+  }) {
+    final result = SendWebSocketFrameResponse._();
+    if (frame != null) result.frame = frame;
+    return result;
+  }
+
+  SendWebSocketFrameResponse._();
+
+  factory SendWebSocketFrameResponse.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SendWebSocketFrameResponse()..mergeFromBuffer(data, registry);
+  factory SendWebSocketFrameResponse.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SendWebSocketFrameResponse()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SendWebSocketFrameResponse',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: SendWebSocketFrameResponse.$_createMessage)
+    ..aOM<WebSocketFrame>(1, _omitFieldNames ? '' : 'frame',
+        subBuilder: WebSocketFrame.$_createMessage)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SendWebSocketFrameResponse clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SendWebSocketFrameResponse copyWith(
+          void Function(SendWebSocketFrameResponse) updates) =>
+      super.copyWith(
+              (message) => updates(message as SendWebSocketFrameResponse))
+          as SendWebSocketFrameResponse;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated(
+      'Use SendWebSocketFrameResponse() / SendWebSocketFrameResponse.new instead')
+  static SendWebSocketFrameResponse create() => SendWebSocketFrameResponse._();
+  static $pb.GeneratedMessage $_createMessage() =>
+      SendWebSocketFrameResponse._();
+  @$core.override
+  SendWebSocketFrameResponse createEmptyInstance() =>
+      SendWebSocketFrameResponse._();
+  @$core.pragma('dart2js:noInline')
+  static SendWebSocketFrameResponse getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<SendWebSocketFrameResponse>(
+          SendWebSocketFrameResponse.$_createMessage);
+  static SendWebSocketFrameResponse? _defaultInstance;
+
+  /// The injected frame as captured by the observer. Absent in the rare case
+  /// where the frame had to wait behind an in-flight fragmented message; refresh
+  /// the frame list to see it.
+  @$pb.TagNumber(1)
+  WebSocketFrame get frame => $_getN(0);
+  @$pb.TagNumber(1)
+  set frame(WebSocketFrame value) => $_setField(1, value);
+  @$pb.TagNumber(1)
+  $core.bool hasFrame() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearFrame() => $_clearField(1);
+  @$pb.TagNumber(1)
+  WebSocketFrame ensureFrame() => $_ensure(0);
 }
 
 /// One captured Server-Sent Event.

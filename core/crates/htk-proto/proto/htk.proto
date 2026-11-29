@@ -181,6 +181,10 @@ service CaptureService {
   rpc ListPaused(ListPausedRequest) returns (ListPausedResponse);
   rpc ResolvePaused(ResolvePausedRequest) returns (Empty);
   rpc GetWebSocketFrames(WebSocketFramesRequest) returns (WebSocketFramesResponse);
+  // Inject one WebSocket frame into a *live* tunnelled socket, identified by
+  // the captured handshake exchange id. Fails with FAILED_PRECONDITION when the
+  // tunnel is unknown or already closed. Additive.
+  rpc SendWebSocketFrame(SendWebSocketFrameRequest) returns (SendWebSocketFrameResponse);
   // Stored Server-Sent Events for one exchange, oldest first. Additive.
   rpc GetSseEvents(GetSseEventsRequest) returns (GetSseEventsResponse);
   rpc StreamEvents(StreamEventsRequest) returns (stream CaptureEvent);
@@ -363,6 +367,9 @@ message WebSocketFrame {
   // The binary hex search index stopped before the end of the message (64 KiB
   // cap); the stored payload itself may still be complete. Additive.
   bool payload_hex_truncated = 14;
+  // The frame was injected through SendWebSocketFrame rather than relayed from
+  // a peer. Additive.
+  bool injected = 15;
 }
 
 message WebSocketFramesResponse {
@@ -373,6 +380,45 @@ message WebSocketFramesResponse {
   // Every frame captured for the exchange, independent of the query/limit.
   // Additive.
   uint64 total = 3;
+  // True while the proxy is still relaying this exchange's socket, i.e. while
+  // SendWebSocketFrame can succeed. Additive.
+  bool live = 4;
+  // Largest payload SendWebSocketFrame accepts in one frame. Additive.
+  uint32 max_frame_payload_bytes = 5;
+}
+
+// Which peer an injected frame is addressed to.
+enum WebSocketDirection {
+  WEB_SOCKET_DIRECTION_UNSPECIFIED = 0;
+  // Written to the origin (the proxy acts as the browser).
+  WEB_SOCKET_DIRECTION_CLIENT_TO_SERVER = 1;
+  // Written to the browser/client (the proxy acts as the server).
+  WEB_SOCKET_DIRECTION_SERVER_TO_CLIENT = 2;
+}
+
+message SendWebSocketFrameRequest {
+  // Captured handshake exchange id of a tunnel that is still open.
+  string exchange_id = 1;
+  WebSocketDirection direction = 2;
+  // 1 = text, 2 = binary, 8 = close, 9 = ping, 10 = pong. Continuations and
+  // reserved opcodes are rejected with INVALID_ARGUMENT.
+  uint32 opcode = 3;
+  // Frame payload. Text must be valid UTF-8; control frames are at most 125 B;
+  // every frame is capped at `max_frame_payload_bytes`.
+  bytes payload = 4;
+  // FIN bit. Only complete messages can be injected, so this must be true.
+  bool fin = 5;
+  // Advisory masking hint. The daemon applies what the transport requires:
+  // h1 client→server frames are masked, h2/h3 DATA-carried and
+  // server→client frames are not.
+  bool masked = 6;
+}
+
+message SendWebSocketFrameResponse {
+  // The injected frame as captured by the observer. Absent in the rare case
+  // where the frame had to wait behind an in-flight fragmented message; refresh
+  // the frame list to see it.
+  WebSocketFrame frame = 1;
 }
 
 // One captured Server-Sent Event.

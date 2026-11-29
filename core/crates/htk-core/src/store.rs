@@ -75,6 +75,10 @@ pub struct WsFrameRow {
     /// The hex representation stops before the end of the binary message.
     #[serde(default)]
     pub payload_hex_truncated: bool,
+    /// The frame was injected by the user through `SendWebSocketFrame` rather
+    /// than relayed from either peer. Additive; legacy rows read as `false`.
+    #[serde(default)]
+    pub injected: bool,
 }
 
 /// One stored Server-Sent Event. The event payload lives in the content
@@ -278,6 +282,7 @@ impl Store {
                 reassembled INTEGER NOT NULL DEFAULT 0,
                 payload_hex TEXT,
                 payload_hex_truncated INTEGER NOT NULL DEFAULT 0,
+                injected INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (exchange_id, sequence)
             );
 
@@ -467,6 +472,12 @@ impl Store {
             db.execute_batch(
                 "ALTER TABLE ws_frames
                  ADD COLUMN payload_hex_truncated INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        // User-injected frames (composer). Legacy rows are relayed frames.
+        if !ws_columns.iter().any(|name| name == "injected") {
+            db.execute_batch(
+                "ALTER TABLE ws_frames ADD COLUMN injected INTEGER NOT NULL DEFAULT 0",
             )?;
         }
 
@@ -1444,8 +1455,8 @@ fn insert_ws_frame_rows(
          (exchange_id, sequence, client_to_server, opcode, length, timestamp_ms,
           preview, truncated, payload_blob, payload_truncated, payload_size,
           payload_text, message_first_sequence, message_bytes, reassembled,
-          payload_hex, payload_hex_truncated)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+          payload_hex, payload_hex_truncated, injected)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
     )?;
     for frame in frames {
         // Only message starts are searchable. Binding `None` for every other
@@ -1475,6 +1486,7 @@ fn insert_ws_frame_rows(
             frame.reassembled as i64,
             payload_hex,
             frame.payload_hex_truncated as i64,
+            frame.injected as i64,
         ])?;
     }
     Ok(())
@@ -1530,7 +1542,7 @@ fn row_to_sse_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<SseEventRow> {
 const WS_FRAME_COLUMNS: &str = "w.sequence, w.client_to_server, w.opcode, w.length,
         w.timestamp_ms, w.preview, w.truncated, w.payload_blob,
         w.payload_truncated, w.payload_size, w.message_first_sequence,
-        w.message_bytes, w.reassembled, w.payload_hex_truncated";
+        w.message_bytes, w.reassembled, w.payload_hex_truncated, w.injected";
 
 /// Frame metadata for one exchange, oldest first (no payload blobs).
 fn ws_frame_rows(
@@ -1574,6 +1586,7 @@ fn row_to_ws_frame(row: &rusqlite::Row<'_>) -> rusqlite::Result<WsFrameRow> {
         reassembled: row.get::<_, i64>(12)? != 0,
         payload_hex: None,
         payload_hex_truncated: row.get::<_, i64>(13)? != 0,
+        injected: row.get::<_, i64>(14)? != 0,
     })
 }
 
@@ -1893,6 +1906,7 @@ mod tests {
             reassembled: false,
             payload_hex: None,
             payload_hex_truncated: false,
+            injected: false,
         }
     }
 
@@ -2359,6 +2373,7 @@ mod tests {
             reassembled: false,
             payload_hex: None,
             payload_hex_truncated: false,
+            injected: false,
         }];
         store
             .insert_ws_frames("ex_gone_a", &frames)
@@ -2418,6 +2433,7 @@ mod tests {
                 reassembled: false,
                 payload_hex: None,
                 payload_hex_truncated: false,
+                injected: false,
             },
             WsFrameRow {
                 sequence: 1,
@@ -2436,6 +2452,7 @@ mod tests {
                 reassembled: false,
                 payload_hex: None,
                 payload_hex_truncated: false,
+                injected: false,
             },
         ];
         store

@@ -11,7 +11,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -125,6 +125,100 @@ impl FrameLimits {
     }
 }
 
+/// Largest payload the composer may inject in one frame. Injection is not
+/// capture: it does not consume the per-exchange payload budget, so the hard
+/// parser ceiling is the only sane bound.
+pub const MAX_INJECT_PAYLOAD: usize = MAX_FRAME_PAYLOAD_CEILING;
+
+/// Reject frames a WebSocket peer would treat as a protocol violation.
+///
+/// Only complete messages are supported (`fin` must be set): the composer sends
+/// whole frames, never fragments. Returns a human-readable reason suitable for
+/// gRPC `INVALID_ARGUMENT`.
+pub fn validate_outgoing_frame(opcode: u8, payload: &[u8], fin: bool) -> Result<(), String> {
+    if !fin {
+        return Err("injected frames must set FIN (fragments are not supported)".to_string());
+    }
+    if payload.len() > MAX_INJECT_PAYLOAD {
+        return Err(format!(
+            "payload is {} bytes; the limit is {MAX_INJECT_PAYLOAD}",
+            payload.len()
+        ));
+    }
+    match opcode {
+        1 => {
+            if std::str::from_utf8(payload).is_err() {
+                return Err("text frames must carry valid UTF-8".to_string());
+            }
+        }
+        2 => {}
+        8 => {
+            if payload.len() == 1 {
+                return Err("a close frame payload is 0 or at least 2 bytes".to_string());
+            }
+            if payload.len() > 125 {
+                return Err("control frames carry at most 125 bytes".to_string());
+            }
+        }
+        9 | 10 => {
+            if payload.len() > 125 {
+                return Err("control frames carry at most 125 bytes".to_string());
+            }
+        }
+        other => {
+            return Err(format!(
+                "opcode {other} cannot be injected; use text (1), binary (2), close (8), ping (9) or pong (10)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Encode one complete frame for the wire. `masked` must follow the transport:
+/// h1 client→server frames are masked, everything else is not.
+pub fn encode_frame(opcode: u8, payload: &[u8], fin: bool, masked: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 14);
+    out.push(if fin { 0x80 } else { 0 } | (opcode & 0x0f));
+    let mask_bit = if masked { 0x80 } else { 0 };
+    let length = payload.len();
+    if length < 126 {
+        out.push(mask_bit | length as u8);
+    } else if length < 65_536 {
+        out.push(mask_bit | 126);
+        out.extend_from_slice(&(length as u16).to_be_bytes());
+    } else {
+        out.push(mask_bit | 127);
+        out.extend_from_slice(&(length as u64).to_be_bytes());
+    }
+    if masked {
+        let key = mask_key();
+        out.extend_from_slice(&key);
+        for (index, byte) in payload.iter().enumerate() {
+            out.push(byte ^ key[index % 4]);
+        }
+    } else {
+        out.extend_from_slice(payload);
+    }
+    out
+}
+
+/// A per-frame mask key. RFC 6455 only requires unpredictability from the
+/// client; a monotonic counter mixed with the clock is enough here and avoids
+/// pulling in a random number generator for four bytes.
+fn mask_key() -> [u8; 4] {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut value = nanos
+        ^ (COUNTER.fetch_add(1, Ordering::Relaxed) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    value ^= value >> 33;
+    value = value.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    value ^= value >> 33;
+    (value as u32).to_le_bytes()
+}
+
 /// A parsed frame: the metadata row to store plus the retained payload bytes.
 /// Payloads are not part of [`WsFrameRow`], so `ws_frames()` never reads them.
 #[derive(Debug, Clone)]
@@ -181,6 +275,9 @@ pub struct FrameParser {
     budget: Arc<AtomicU64>,
     /// Largest prefix retained per frame (configurable, 0 stores no payload).
     max_frame_payload: usize,
+    /// The next finalized frame was injected by the composer. Set only around
+    /// [`FrameParser::push_injected`], which carries exactly one frame.
+    injected_next: bool,
     /// Fragmented message currently being assembled, if any. Its frames are
     /// held until FIN so the first frame can own the complete payload.
     message: Option<MessageAssembly>,
@@ -235,6 +332,7 @@ impl FrameParser {
             sequence,
             budget,
             max_frame_payload,
+            injected_next: false,
             message: None,
         }
     }
@@ -352,6 +450,22 @@ impl FrameParser {
         }
     }
 
+    /// True while a frame header or payload is still incomplete, i.e. writing
+    /// unrelated bytes now would corrupt the peer's frame stream. Injection
+    /// waits for the boundary.
+    pub fn is_mid_frame(&self) -> bool {
+        self.pending.is_some() || !self.header.is_empty()
+    }
+
+    /// Parse bytes the proxy wrote *on behalf of the user* rather than relayed
+    /// from a peer. Exactly one complete frame is expected; it is captured with
+    /// [`WsFrameRow::injected`] set so the UI can tag it.
+    pub fn push_injected(&mut self, bytes: &[u8], out: &mut Vec<CapturedFrame>) {
+        self.injected_next = true;
+        self.push(bytes, out);
+        self.injected_next = false;
+    }
+
     /// Assign the shared sequence and emit the frame, unless the frame cap is
     /// already reached. Dropped frames return their payload reservation.
     fn finish_frame(&mut self, pending: Pending, out: &mut Vec<CapturedFrame>) {
@@ -360,6 +474,7 @@ impl FrameParser {
         let opcode = pending.opcode;
         let length = pending.length;
         let fin = pending.fin;
+        let injected = std::mem::take(&mut self.injected_next);
 
         if sequence >= MAX_FRAMES {
             self.refund(payload_limit);
@@ -386,6 +501,7 @@ impl FrameParser {
                 reassembled: false,
                 payload_hex: None,
                 payload_hex_truncated: false,
+                injected,
             },
             payload: pending.payload,
         };
@@ -859,6 +975,99 @@ mod tests {
     fn flush_interval_is_well_under_the_live_budget() {
         assert!(WS_FRAME_FLUSH_INTERVAL <= Duration::from_millis(150));
         assert_eq!(WS_FRAME_FLUSH_MAX, 200);
+    }
+
+    #[test]
+    fn encoded_frames_round_trip_through_the_parser() {
+        let mut parser = FrameParser::new(true, counter(), budget());
+        let mut frames = Vec::new();
+        let wire = encode_frame(1, b"composed", true, true);
+        assert_eq!(wire[1] & 0x80, 0x80, "client frames are masked");
+        parser.push_injected(&wire, &mut frames);
+
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].row.opcode, 1);
+        assert_eq!(frames[0].payload, b"composed");
+        assert!(frames[0].row.injected);
+        assert!(frames[0].row.client_to_server);
+        assert!(!parser.is_mid_frame());
+    }
+
+    #[test]
+    fn unmasked_encoded_frames_round_trip() {
+        let mut parser = FrameParser::new(false, counter(), budget());
+        let mut frames = Vec::new();
+        parser.push_injected(&encode_frame(2, &[0, 1, 2, 3], true, false), &mut frames);
+        assert_eq!(frames[0].payload, [0, 1, 2, 3]);
+        assert!(frames[0].row.injected);
+    }
+
+    #[test]
+    fn relayed_frames_are_not_marked_injected() {
+        let mut parser = FrameParser::new(false, counter(), budget());
+        let mut frames = Vec::new();
+        parser.push(&frame(1, b"relayed", false), &mut frames);
+        parser.push_injected(&encode_frame(1, b"composed", true, false), &mut frames);
+        parser.push(&frame(1, b"again", false), &mut frames);
+        assert_eq!(frames.len(), 3);
+        assert!(!frames[0].row.injected);
+        assert!(frames[1].row.injected);
+        assert!(!frames[2].row.injected);
+    }
+
+    #[test]
+    fn mid_frame_detection_tracks_header_and_payload() {
+        let mut parser = FrameParser::new(true, counter(), budget());
+        let mut frames = Vec::new();
+        let wire = frame(1, b"split", true);
+        parser.push(&wire[..1], &mut frames);
+        assert!(parser.is_mid_frame(), "partial header");
+        parser.push(&wire[1..5], &mut frames);
+        assert!(parser.is_mid_frame(), "partial payload");
+        parser.push(&wire[5..], &mut frames);
+        assert!(!parser.is_mid_frame());
+        assert_eq!(frames.len(), 1);
+    }
+
+    #[test]
+    fn outgoing_validation_rejects_bad_frames() {
+        assert!(validate_outgoing_frame(1, b"ok", true).is_ok());
+        assert!(validate_outgoing_frame(2, &[0xff, 0x00], true).is_ok());
+        assert!(validate_outgoing_frame(9, b"", true).is_ok());
+        assert!(validate_outgoing_frame(10, &[0; 125], true).is_ok());
+        assert!(validate_outgoing_frame(8, &1000u16.to_be_bytes(), true).is_ok());
+
+        // Fragments, unknown opcodes, invalid text, oversized control payloads.
+        assert!(validate_outgoing_frame(1, b"partial", false).is_err());
+        assert!(validate_outgoing_frame(0, b"", true).is_err());
+        assert!(validate_outgoing_frame(3, b"", true).is_err());
+        assert!(validate_outgoing_frame(1, &[0xff, 0xfe], true).is_err());
+        assert!(validate_outgoing_frame(9, &[0; 126], true).is_err());
+        assert!(validate_outgoing_frame(8, &[0], true).is_err());
+        assert!(validate_outgoing_frame(2, &[0; MAX_INJECT_PAYLOAD + 1], true).is_err());
+    }
+
+    #[test]
+    fn encoded_control_frame_is_short() {
+        let wire = encode_frame(9, b"hb", true, false);
+        assert_eq!(wire, vec![0x89, 2, b'h', b'b']);
+        let wire = encode_frame(8, &1000u16.to_be_bytes(), true, false);
+        assert_eq!(wire, vec![0x88, 2, 0x03, 0xe8]);
+    }
+
+    #[test]
+    fn encoded_large_frame_uses_extended_length() {
+        let payload = vec![7u8; 300];
+        let wire = encode_frame(2, &payload, true, false);
+        assert_eq!(wire[0], 0x82);
+        assert_eq!(wire[1], 126);
+        assert_eq!(u16::from_be_bytes([wire[2], wire[3]]), 300);
+        assert_eq!(wire.len(), 4 + 300);
+
+        let payload = vec![7u8; 70_000];
+        let wire = encode_frame(2, &payload, true, false);
+        assert_eq!(wire[1], 127);
+        assert_eq!(u64::from_be_bytes(wire[2..10].try_into().unwrap()), 70_000);
     }
 
     #[test]

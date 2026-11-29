@@ -47,12 +47,24 @@ class WsFramePage {
     required this.frames,
     required this.total,
     required this.matched,
+    this.live = false,
+    this.maxPayloadBytes = defaultMaxFramePayloadBytes,
   });
 
   final List<WebSocketFrame> frames;
   final int total;
   final int matched;
+
+  /// True while the proxy is still relaying the exchange's socket, i.e. while
+  /// the frame composer may send.
+  final bool live;
+
+  /// Largest payload the daemon accepts in one injected frame.
+  final int maxPayloadBytes;
 }
+
+/// Mirrors `htk_core::MAX_INJECT_PAYLOAD` (the capture ceiling).
+const int defaultMaxFramePayloadBytes = 64 * 1024 * 1024;
 
 /// Stored Server-Sent Events for one exchange plus the total event count.
 class SseEventPage {
@@ -99,6 +111,34 @@ abstract class CaptureClient {
     String query, {
     int limit,
   });
+
+  /// Frames plus the tunnel's live state, without a payload search.
+  ///
+  /// The default keeps older clients working by delegating to [wsFrames] and
+  /// reporting a closed tunnel.
+  Future<WsFramePage> wsFramePage(String exchangeId, {int limit = 1000}) async {
+    final frames = await wsFrames(exchangeId, limit: limit);
+    return WsFramePage(
+      frames: frames,
+      total: frames.length,
+      matched: frames.length,
+    );
+  }
+
+  /// Inject one complete frame into a live tunnel. Returns the captured frame,
+  /// or null when it had to wait behind an in-flight fragmented message.
+  Future<WebSocketFrame?> sendWsFrame(
+    String exchangeId, {
+    required bool clientToServer,
+    required int opcode,
+    required Uint8List payload,
+    bool fin = true,
+    bool masked = false,
+  }) async {
+    throw UnsupportedError(
+      'SendWebSocketFrame is not supported by this client',
+    );
+  }
 
   /// Stored SSE events for one exchange, oldest first.
   Future<SseEventPage> sseEvents(String exchangeId, {int offset, int limit});
@@ -370,7 +410,52 @@ class HtkClient implements CaptureClient {
       frames: response.frames,
       total: response.total.toInt(),
       matched: response.matched.toInt(),
+      live: response.live,
+      maxPayloadBytes: _maxPayload(response.maxFramePayloadBytes),
     );
+  }
+
+  @override
+  Future<WsFramePage> wsFramePage(String exchangeId, {int limit = 1000}) async {
+    final response = await _stub.getWebSocketFrames(
+      WebSocketFramesRequest(exchangeId: exchangeId, limit: limit),
+      options: _options,
+    );
+    return WsFramePage(
+      frames: response.frames,
+      total: response.total.toInt(),
+      matched: response.matched.toInt(),
+      live: response.live,
+      maxPayloadBytes: _maxPayload(response.maxFramePayloadBytes),
+    );
+  }
+
+  static int _maxPayload(int advertised) =>
+      advertised > 0 ? advertised : defaultMaxFramePayloadBytes;
+
+  @override
+  Future<WebSocketFrame?> sendWsFrame(
+    String exchangeId, {
+    required bool clientToServer,
+    required int opcode,
+    required Uint8List payload,
+    bool fin = true,
+    bool masked = false,
+  }) async {
+    final response = await _stub.sendWebSocketFrame(
+      SendWebSocketFrameRequest(
+        exchangeId: exchangeId,
+        direction: clientToServer
+            ? WebSocketDirection.WEB_SOCKET_DIRECTION_CLIENT_TO_SERVER
+            : WebSocketDirection.WEB_SOCKET_DIRECTION_SERVER_TO_CLIENT,
+        opcode: opcode,
+        payload: payload,
+        fin: fin,
+        masked: masked,
+      ),
+      options: _options,
+    );
+    return response.hasFrame() ? response.frame : null;
   }
 
   @override

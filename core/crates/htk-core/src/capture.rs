@@ -520,6 +520,9 @@ pub struct CaptureBus {
     frame_writer: Option<Arc<FrameWriter>>,
     body_writer: Option<Arc<BodyWriter>>,
     frame_limits: FrameLimits,
+    /// Live WebSocket tunnels the control plane may inject frames into. Shared
+    /// by every clone of this bus, so the daemon and proxy see one registry.
+    ws_tunnels: Arc<crate::ws_tunnel::WsTunnelRegistry>,
 }
 
 impl CaptureBus {
@@ -609,6 +612,7 @@ impl CaptureBus {
             frame_writer: None,
             body_writer: None,
             frame_limits,
+            ws_tunnels: Arc::new(crate::ws_tunnel::WsTunnelRegistry::new()),
         }
     }
 
@@ -661,6 +665,13 @@ impl CaptureBus {
     /// Payload budgets the proxy applies when it parses WebSocket frames.
     pub fn frame_limits(&self) -> FrameLimits {
         self.frame_limits
+    }
+
+    /// Live WebSocket tunnels, shared with every clone of this bus. The proxy
+    /// registers a tunnel while it relays; the daemon reads it to enable the
+    /// frame composer and to inject frames.
+    pub fn ws_tunnels(&self) -> Arc<crate::ws_tunnel::WsTunnelRegistry> {
+        Arc::clone(&self.ws_tunnels)
     }
 
     /// True while a session is recording (always true without a store).
@@ -1637,6 +1648,7 @@ mod tests {
                 reassembled: false,
                 payload_hex: None,
                 payload_hex_truncated: false,
+                injected: false,
             },
             payload: payload.to_vec(),
         }

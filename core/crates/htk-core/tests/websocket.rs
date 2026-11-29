@@ -7,11 +7,13 @@ use std::{
 };
 
 use htk_core::{
-    init_crypto, Ca, CaptureBus, FrameLimits, ProxyConfig, RuleStore, Store, UpstreamPool,
+    init_crypto, Ca, CaptureBus, CapturedFrame, FrameLimits, ProxyConfig, RuleStore, Store,
+    UpstreamPool, WsDirection,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::mpsc,
 };
 
 #[tokio::test]
@@ -238,6 +240,272 @@ async fn fragmented_messages_reassemble_and_search_once() {
             .matched,
         1
     );
+}
+
+/// The control plane (daemon `SendWebSocketFrame`) injects through the live
+/// tunnel registry: client→server frames reach the origin, server→client frames
+/// reach the browser, and both appear in the capture with the injected flag and
+/// in wire order.
+#[tokio::test]
+async fn injected_frames_relay_both_directions_and_are_captured() {
+    init_crypto();
+    let (origin_addr, mut origin_frames) = start_echo_origin().await;
+    let (proxy_addr, store_dir, capture) = start_proxy_capture(None, FrameLimits::default()).await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    let request = format!(
+        "GET http://{origin_addr}/socket HTTP/1.1\r\n\
+         Host: {origin_addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    client
+        .write_all(request.as_bytes())
+        .await
+        .expect("handshake");
+    client.flush().await.expect("flush");
+    let head = read_head(&mut client).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "expected 101:\n{head}");
+    let (opcode, payload) = read_server_frame(&mut client).await;
+    assert_eq!((opcode, payload.as_slice()), (1, b"hello".as_slice()));
+
+    let store = Store::open(&store_dir).expect("open store");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exchange_id = loop {
+        if let Some(exchange) = store.recent(5).expect("recent").into_iter().next() {
+            if exchange.status == 101 {
+                break exchange.id;
+            }
+        }
+        assert!(Instant::now() < deadline, "no 101 exchange captured");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    let registry = capture.ws_tunnels();
+    while !registry.is_live(&exchange_id) {
+        assert!(Instant::now() < deadline, "tunnel never registered as live");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Client -> server text: masked on the h1 hop, captured as injected.
+    let text = inject_frame(
+        &registry,
+        &exchange_id,
+        WsDirection::ClientToServer,
+        1,
+        b"rpc text",
+    )
+    .await;
+    assert!(text.row.injected);
+    assert!(text.row.client_to_server);
+    assert_eq!(text.row.opcode, 1);
+    assert_eq!(text.payload, b"rpc text");
+
+    let received = tokio::time::timeout(Duration::from_secs(2), origin_frames.recv())
+        .await
+        .expect("origin frame")
+        .expect("origin channel");
+    assert_eq!(received, (1, b"rpc text".to_vec()));
+    let (opcode, payload) = read_server_frame(&mut client).await;
+    assert_eq!((opcode, payload.as_slice()), (1, b"rpc text".as_slice()));
+
+    // Client -> server binary keeps the exact bytes.
+    let binary = inject_frame(
+        &registry,
+        &exchange_id,
+        WsDirection::ClientToServer,
+        2,
+        &[0x00, 0x01, 0x02, 0xff],
+    )
+    .await;
+    assert!(binary.row.injected);
+    assert_eq!(binary.row.opcode, 2);
+    assert_eq!(binary.payload, [0x00, 0x01, 0x02, 0xff]);
+    let received = tokio::time::timeout(Duration::from_secs(2), origin_frames.recv())
+        .await
+        .expect("origin frame")
+        .expect("origin channel");
+    assert_eq!(received, (2, vec![0x00, 0x01, 0x02, 0xff]));
+    let (opcode, payload) = read_server_frame(&mut client).await;
+    assert_eq!(opcode, 2);
+    assert_eq!(payload, [0x00, 0x01, 0x02, 0xff]);
+
+    // Server -> client text goes straight to the browser.
+    let down = inject_frame(
+        &registry,
+        &exchange_id,
+        WsDirection::ServerToClient,
+        1,
+        b"injected down",
+    )
+    .await;
+    assert!(down.row.injected);
+    assert!(!down.row.client_to_server);
+    let (opcode, payload) = read_server_frame(&mut client).await;
+    assert_eq!(
+        (opcode, payload.as_slice()),
+        (1, b"injected down".as_slice())
+    );
+
+    // The frozen exchange keeps the injected frames flagged and ordered.
+    let frames = wait_for_frames(&store, &exchange_id, 6).await;
+    assert!(!frames[0].injected, "the greeting is relayed, not injected");
+    let injected: Vec<_> = frames.iter().filter(|frame| frame.injected).collect();
+    assert_eq!(injected.len(), 3, "text + binary + server frame");
+    assert_eq!(
+        injected
+            .iter()
+            .map(|frame| (frame.client_to_server, frame.opcode))
+            .collect::<Vec<_>>(),
+        vec![(true, 1), (true, 2), (false, 1)]
+    );
+    for frame in &injected {
+        assert!(
+            frame.payload_blob.is_some(),
+            "injected payload was stored: {frame:?}"
+        );
+    }
+    let hits = store
+        .search_ws_frames(&exchange_id, "rpc text", 10)
+        .expect("payload search");
+    assert_eq!(hits.matched, 2, "injected text and its echo are indexed");
+    assert!(
+        hits.frames.iter().any(|frame| frame.injected),
+        "the injected frame is searchable"
+    );
+
+    drop(client);
+    // Closing the socket unregisters the tunnel: injection now fails.
+    let closed_deadline = Instant::now() + Duration::from_secs(2);
+    while registry.is_live(&exchange_id) {
+        assert!(
+            Instant::now() < closed_deadline,
+            "closed tunnel stayed registered"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(matches!(
+        registry.send(&exchange_id, WsDirection::ClientToServer, 1, b"late", true),
+        Err(htk_core::InjectError::NotLive)
+    ));
+    assert!(registry.is_empty(), "no tunnel entries leak");
+}
+
+async fn inject_frame(
+    registry: &htk_core::WsTunnelRegistry,
+    exchange_id: &str,
+    direction: WsDirection,
+    opcode: u8,
+    payload: &[u8],
+) -> CapturedFrame {
+    let receiver = registry
+        .send(exchange_id, direction, opcode, payload, true)
+        .expect("queued injection");
+    match tokio::time::timeout(Duration::from_secs(5), receiver)
+        .await
+        .expect("injection reply")
+        .expect("pump replied")
+    {
+        htk_core::InjectionReply::Captured(Some(frame)) => frame,
+        other => panic!("expected a captured frame, got {other:?}"),
+    }
+}
+
+/// Origin that greets, echoes every frame back, and reports what it received.
+async fn start_echo_origin() -> (SocketAddr, mpsc::UnboundedReceiver<(u8, Vec<u8>)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let addr = listener.local_addr().expect("origin addr");
+    let (sender, receiver) = mpsc::unbounded_channel();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                let _ = read_head(&mut stream).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\n\
+                          Upgrade: websocket\r\n\
+                          Connection: Upgrade\r\n\
+                          Sec-WebSocket-Accept: test-accept\r\n\r\n",
+                    )
+                    .await;
+                let _ = stream.write_all(&server_text_frame(b"hello")).await;
+                let _ = stream.flush().await;
+
+                let mut buffered = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while let Ok(read) = stream.read(&mut chunk).await {
+                    if read == 0 {
+                        break;
+                    }
+                    buffered.extend_from_slice(&chunk[..read]);
+                    while let Some((opcode, payload)) = take_masked_frame(&mut buffered) {
+                        let _ = sender.send((opcode, payload.clone()));
+                        let _ = stream
+                            .write_all(&server_frame(opcode, &payload, true))
+                            .await;
+                        let _ = stream.flush().await;
+                    }
+                }
+            });
+        }
+    });
+
+    (addr, receiver)
+}
+
+/// Remove one complete client frame from `buffer`, unmasking its payload.
+fn take_masked_frame(buffer: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
+    if buffer.len() < 2 {
+        return None;
+    }
+    let masked = buffer[1] & 0x80 != 0;
+    let len7 = buffer[1] & 0x7f;
+    let extended = match len7 {
+        126 => 2,
+        127 => 8,
+        _ => 0,
+    };
+    let header = 2 + extended + if masked { 4 } else { 0 };
+    if buffer.len() < header {
+        return None;
+    }
+    let length = match len7 {
+        126 => u16::from_be_bytes([buffer[2], buffer[3]]) as usize,
+        127 => {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&buffer[2..10]);
+            u64::from_be_bytes(raw) as usize
+        }
+        other => other as usize,
+    };
+    if buffer.len() < header + length {
+        return None;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        mask.copy_from_slice(&buffer[2 + extended..2 + extended + 4]);
+    }
+    let opcode = buffer[0] & 0x0f;
+    let payload = buffer[header..header + length]
+        .iter()
+        .enumerate()
+        .map(|(index, byte)| {
+            if masked {
+                byte ^ mask[index % 4]
+            } else {
+                *byte
+            }
+        })
+        .collect();
+    buffer.drain(..header + length);
+    Some((opcode, payload))
 }
 
 #[tokio::test]
@@ -729,6 +997,16 @@ async fn start_proxy_with(
     rules: Option<Arc<RuleStore>>,
     limits: FrameLimits,
 ) -> (SocketAddr, std::path::PathBuf) {
+    let (addr, dir, _capture) = start_proxy_capture(rules, limits).await;
+    (addr, dir)
+}
+
+/// Like [`start_proxy_with`] but hands back the capture bus, which owns the
+/// live WebSocket tunnel registry the control plane injects through.
+async fn start_proxy_capture(
+    rules: Option<Arc<RuleStore>>,
+    limits: FrameLimits,
+) -> (SocketAddr, std::path::PathBuf, CaptureBus) {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
     let addr = probe.local_addr().expect("proxy addr");
     drop(probe);
@@ -741,11 +1019,12 @@ async fn start_proxy_with(
         CaptureBus::open_with_store_and_limits(&dir.join("capture.jsonl"), &store_dir, limits)
             .expect("capture");
 
+    let proxy_capture = capture.clone();
     tokio::spawn(async move {
         let _ = htk_core::run(ProxyConfig {
             listen: addr,
             ca,
-            capture,
+            capture: proxy_capture,
             timeout: Duration::from_secs(10),
             max_body_bytes: 0,
             pool: Arc::new(UpstreamPool::default()),
@@ -758,7 +1037,7 @@ async fn start_proxy_with(
 
     for _ in 0..200 {
         if TcpStream::connect(addr).await.is_ok() {
-            return (addr, store_dir);
+            return (addr, store_dir, capture);
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

@@ -791,6 +791,125 @@ async fn h3_client_rejects_plain_connect_unknown_protocols_and_upgrade_tokens() 
     assert!(String::from_utf8_lossy(&reply.body).contains("extended CONNECT"));
 }
 
+/// RFC 9220 injection: client→server frames reach the h1 origin (masked on the
+/// origin hop), server→client frames reach the h3 client, and both are stored
+/// with the injected flag.
+#[tokio::test]
+async fn h3_client_extended_connect_injects_frames_both_ways() {
+    init_crypto();
+    let dir = temp_dir("h3-client-ws-inject");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let origin = start_h1_websocket_origin(Arc::clone(&origin_ca), None).await;
+    let proxy = start_h3_proxy(&dir, trust(origin_ca.ca_pem()), None).await;
+    let mut client = H3Client::connect(proxy.h3, proxy.ca_pem()).await;
+    let base = format!("https://127.0.0.1:{}", origin.port());
+
+    let (status, _headers, mut stream) = client
+        .connect_websocket(&format!("{base}/socket"), &[("origin", "https://app.test")])
+        .await;
+    assert_eq!(status, 200);
+
+    let mut buffered = Vec::new();
+    let (opcode, payload) = read_ws_frame(&mut stream, &mut buffered).await;
+    assert_eq!((opcode, payload.as_slice()), (1, b"hello ws".as_slice()));
+
+    let store = Store::open(&dir.join("store")).expect("store");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exchange_id = loop {
+        if let Some(exchange) = store
+            .recent(10)
+            .expect("recent")
+            .into_iter()
+            .find(|exchange| exchange.status == 101)
+        {
+            break exchange.id;
+        }
+        assert!(Instant::now() < deadline, "h3 websocket not captured");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let registry = proxy.capture.ws_tunnels();
+    while !registry.is_live(&exchange_id) {
+        assert!(Instant::now() < deadline, "h3 tunnel never registered");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let frame = inject_tunnel_frame(
+        &registry,
+        &exchange_id,
+        htk_core::WsDirection::ClientToServer,
+        1,
+        b"rpc h3",
+    )
+    .await;
+    assert!(frame.row.injected);
+    assert!(frame.row.client_to_server);
+    let (opcode, payload) = read_ws_frame(&mut stream, &mut buffered).await;
+    assert_eq!((opcode, payload.as_slice()), (1, b"rpc h3".as_slice()));
+
+    let frame = inject_tunnel_frame(
+        &registry,
+        &exchange_id,
+        htk_core::WsDirection::ServerToClient,
+        2,
+        &[4, 5, 6],
+    )
+    .await;
+    assert!(frame.row.injected);
+    assert!(!frame.row.client_to_server);
+    let (opcode, payload) = read_ws_frame(&mut stream, &mut buffered).await;
+    assert_eq!(opcode, 2);
+    assert_eq!(payload, [4, 5, 6]);
+
+    let frames = wait_for_injected(&store, &exchange_id, 2).await;
+    let injected: Vec<_> = frames.iter().filter(|frame| frame.injected).collect();
+    assert_eq!(
+        injected
+            .iter()
+            .map(|frame| (frame.client_to_server, frame.opcode))
+            .collect::<Vec<_>>(),
+        vec![(true, 1), (false, 2)]
+    );
+}
+
+async fn inject_tunnel_frame(
+    registry: &htk_core::WsTunnelRegistry,
+    exchange_id: &str,
+    direction: htk_core::WsDirection,
+    opcode: u8,
+    payload: &[u8],
+) -> htk_core::CapturedFrame {
+    let receiver = registry
+        .send(exchange_id, direction, opcode, payload, true)
+        .expect("queued injection");
+    match tokio::time::timeout(Duration::from_secs(5), receiver)
+        .await
+        .expect("injection reply")
+        .expect("pump replied")
+    {
+        htk_core::InjectionReply::Captured(Some(frame)) => frame,
+        other => panic!("expected a captured frame, got {other:?}"),
+    }
+}
+
+async fn wait_for_injected(
+    store: &Store,
+    exchange_id: &str,
+    count: usize,
+) -> Vec<htk_core::WsFrameRow> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let frames = store.ws_frames(exchange_id, count + 10).expect("frames");
+        if frames.iter().filter(|frame| frame.injected).count() >= count {
+            return frames;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "injected frames did not reach the store"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn h3_client_extended_connect_tunnels_websocket_and_captures_frames() {
     init_crypto();
@@ -1093,6 +1212,8 @@ async fn h3_listener_bind_failure_is_reported() {
 struct Proxy {
     h3: SocketAddr,
     ca_pem: String,
+    /// The proxy's capture bus, which owns the live WebSocket tunnel registry.
+    capture: CaptureBus,
 }
 
 impl Proxy {
@@ -1120,10 +1241,11 @@ async fn start_h3_proxy_with(
     let ca_path = dir.join("mitm-ca").join("ca.pem");
     let capture = CaptureBus::open_with_store(&dir.join("capture.jsonl"), &dir.join("store"))
         .expect("capture");
+    let proxy_capture = capture.clone();
     let config = Arc::new(ProxyConfig {
         listen: "127.0.0.1:0".parse().expect("listen"),
         ca,
-        capture,
+        capture: proxy_capture,
         timeout: Duration::from_secs(10),
         max_body_bytes,
         pool: Arc::new(UpstreamPool::default()),
@@ -1138,7 +1260,11 @@ async fn start_h3_proxy_with(
         let _ = htk_core::h3_server::serve(endpoint, config).await;
     });
     let pem = std::fs::read_to_string(&ca_path).expect("read MITM CA");
-    Proxy { h3, ca_pem: pem }
+    Proxy {
+        h3,
+        ca_pem: pem,
+        capture,
+    }
 }
 
 // --- origins -------------------------------------------------------------

@@ -20,6 +20,7 @@ import '../design/text_field.dart';
 import '../design/tokens.dart';
 import '../src/daemon/htk_client.dart';
 import '../src/proto/htk.pb.dart';
+import 'frame_composer.dart';
 import 'frame_detail_pane.dart';
 
 /// Column widths shared by the header and the rows.
@@ -141,6 +142,9 @@ class FrameList extends StatefulWidget {
     required this.loadPayload,
     required this.searchPayload,
     this.saveDirectory,
+    this.live = false,
+    this.maxPayloadBytes = defaultMaxFramePayloadBytes,
+    this.onSendFrame,
   });
 
   final String exchangeId;
@@ -159,6 +163,16 @@ class FrameList extends StatefulWidget {
 
   /// Optional directory for the future detail pane's "save payload" action.
   final String? saveDirectory;
+
+  /// True while the daemon still relays this exchange's socket. The composer
+  /// only sends while live.
+  final bool live;
+
+  /// Daemon cap for one injected frame payload.
+  final int maxPayloadBytes;
+
+  /// Injects one frame; resolves to the captured frame (or null when deferred).
+  final Future<WebSocketFrame?> Function(FrameDraft draft)? onSendFrame;
 
   @override
   State<FrameList> createState() => _FrameListState();
@@ -199,15 +213,31 @@ class _FrameListState extends State<FrameList> {
   /// rebuild. Invalidated when the displayed frames change.
   Map<int, WebSocketFrame>? _frameBySequence;
 
+  /// Frames injected from the composer since the list was last fetched. They
+  /// are appended in send order and deduped against the stored page so a
+  /// refresh does not show them twice.
+  final List<WebSocketFrame> _appended = [];
+
+  bool _composerOpen = false;
+  WebSocketFrame? _composerSeed;
+
   @override
   void didUpdateWidget(FrameList oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.frames, widget.frames)) {
       _frameBySequence = null;
+      // Drop appended copies once the fetched page contains them.
+      final stored = {
+        for (final frame in widget.frames) frame.sequence.toInt(),
+      };
+      _appended.removeWhere((frame) => stored.contains(frame.sequence.toInt()));
     }
     if (oldWidget.exchangeId != widget.exchangeId) {
       _selectedSequence = null;
       _selectedSnapshot = null;
+      _composerSeed = null;
+      _composerOpen = false;
+      _appended.clear();
       _resetPayloadResults();
     }
   }
@@ -225,9 +255,20 @@ class _FrameListState extends State<FrameList> {
   /// True when the daemon result is what the list currently shows.
   bool get _serverSearchActive => _payloadMode && _payloadQuery.isNotEmpty;
 
+  /// Fetched frames plus any frames injected since that fetch.
+  List<WebSocketFrame> get _localFrames {
+    if (_appended.isEmpty) return widget.frames;
+    final stored = {for (final frame in widget.frames) frame.sequence.toInt()};
+    final merged = [
+      ...widget.frames,
+      ..._appended.where((frame) => !stored.contains(frame.sequence.toInt())),
+    ];
+    return merged;
+  }
+
   /// Frames before local direction/kind filtering.
   List<WebSocketFrame> get _sourceFrames =>
-      _serverSearchActive ? _payloadFrames : widget.frames;
+      _serverSearchActive ? _payloadFrames : _localFrames;
 
   bool get _textFilterActive => _search.trim().isNotEmpty;
 
@@ -423,13 +464,62 @@ class _FrameListState extends State<FrameList> {
         const _FrameColumnHeader(),
         const Hairline(),
         Expanded(child: _buildList(c, visible)),
+        if (_composerOpen)
+          FrameComposer(
+            key: const ValueKey('frame-composer'),
+            live: widget.live,
+            maxPayloadBytes: widget.maxPayloadBytes,
+            seed: _composerSeed,
+            loadPayload: widget.loadPayload,
+            onSend: _sendFrame,
+            onClose: () => setState(() {
+              _composerOpen = false;
+              _composerSeed = null;
+            }),
+          ),
         _FrameDetailSlot(
           frame: _selectedFrame,
           loadPayload: widget.loadPayload,
           saveDirectory: widget.saveDirectory,
+          onEditAndSend: _editable(_selectedFrame) ? _editAndSend : null,
         ),
       ],
     );
+  }
+
+  /// Only complete data/control frames can be re-sent; continuations and close
+  /// frames have no composer equivalent.
+  bool _editable(WebSocketFrame? frame) =>
+      widget.live &&
+      widget.onSendFrame != null &&
+      frame != null &&
+      (frame.opcode == 1 ||
+          frame.opcode == 2 ||
+          frame.opcode == 9 ||
+          frame.opcode == 10);
+
+  void _editAndSend(WebSocketFrame frame) {
+    setState(() {
+      _composerSeed = frame;
+      _composerOpen = true;
+    });
+  }
+
+  /// Send one composed frame and append the captured injected frame. Errors
+  /// propagate so the composer can show them inline.
+  Future<WebSocketFrame?> _sendFrame(FrameDraft draft) async {
+    final send = widget.onSendFrame;
+    if (send == null) return null;
+    final frame = await send(draft);
+    if (frame != null && mounted) {
+      setState(() {
+        if (!_appended.any((existing) => existing.sequence == frame.sequence)) {
+          _appended.add(frame);
+        }
+        _frameBySequence = null;
+      });
+    }
+    return frame;
   }
 
   Widget _buildHeader(HtkPalette c, int visibleCount) {
@@ -481,6 +571,17 @@ class _FrameListState extends State<FrameList> {
               ],
             ),
           ),
+          HtkButton(
+            key: const ValueKey('frame-compose-open'),
+            label: 'Compose',
+            icon: HtkIcon.play,
+            kind: _composerOpen ? HtkButtonKind.signal : HtkButtonKind.quiet,
+            onPressed: () => setState(() {
+              _composerOpen = !_composerOpen;
+              if (!_composerOpen) _composerSeed = null;
+            }),
+          ),
+          const SizedBox(width: HtkSpace.x1),
           HtkButton(
             key: const ValueKey('frame-refresh'),
             label: 'Refresh',
@@ -876,6 +977,7 @@ class _FrameRow extends StatelessWidget {
       label:
           'Frame ${frame.sequence} ${frameDirectionLabel(frame)} '
           '${frameOpcodeLabel(frame.opcode)} ${frameSizeLabel(frame)} '
+          '${frame.injected ? 'injected ' : ''}'
           '${messageStart ? 'reassembled message ' : ''}$preview',
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
@@ -945,6 +1047,14 @@ class _FrameRow extends StatelessWidget {
                   ),
                   const SizedBox(width: 6),
                 ],
+                if (frame.injected) ...[
+                  _FrameTag(
+                    key: ValueKey('frame-injected-$sequence'),
+                    label: 'injected',
+                    color: c.warn,
+                  ),
+                  const SizedBox(width: 6),
+                ],
                 Expanded(
                   child: Text(
                     preview,
@@ -990,11 +1100,13 @@ class _FrameDetailSlot extends StatelessWidget {
     required this.frame,
     required this.loadPayload,
     required this.saveDirectory,
+    this.onEditAndSend,
   });
 
   final WebSocketFrame? frame;
   final Future<Uint8List> Function(String blobId) loadPayload;
   final String? saveDirectory;
+  final void Function(WebSocketFrame frame)? onEditAndSend;
 
   @override
   Widget build(BuildContext context) {
@@ -1019,6 +1131,9 @@ class _FrameDetailSlot extends StatelessWidget {
               frame: selected,
               loadPayload: loadPayload,
               saveDirectory: saveDirectory,
+              onEditAndSend: onEditAndSend == null
+                  ? null
+                  : () => onEditAndSend!(selected),
             ),
     );
   }

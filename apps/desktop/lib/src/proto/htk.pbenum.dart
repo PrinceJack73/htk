@@ -111,6 +111,36 @@ class PauseAction extends $pb.ProtobufEnum {
   const PauseAction._(super.value, super.name);
 }
 
+/// Which peer an injected frame is addressed to.
+class WebSocketDirection extends $pb.ProtobufEnum {
+  static const WebSocketDirection WEB_SOCKET_DIRECTION_UNSPECIFIED =
+      WebSocketDirection._(
+          0, _omitEnumNames ? '' : 'WEB_SOCKET_DIRECTION_UNSPECIFIED');
+
+  /// Written to the origin (the proxy acts as the browser).
+  static const WebSocketDirection WEB_SOCKET_DIRECTION_CLIENT_TO_SERVER =
+      WebSocketDirection._(
+          1, _omitEnumNames ? '' : 'WEB_SOCKET_DIRECTION_CLIENT_TO_SERVER');
+
+  /// Written to the browser/client (the proxy acts as the server).
+  static const WebSocketDirection WEB_SOCKET_DIRECTION_SERVER_TO_CLIENT =
+      WebSocketDirection._(
+          2, _omitEnumNames ? '' : 'WEB_SOCKET_DIRECTION_SERVER_TO_CLIENT');
+
+  static const $core.List<WebSocketDirection> values = <WebSocketDirection>[
+    WEB_SOCKET_DIRECTION_UNSPECIFIED,
+    WEB_SOCKET_DIRECTION_CLIENT_TO_SERVER,
+    WEB_SOCKET_DIRECTION_SERVER_TO_CLIENT,
+  ];
+
+  static final $core.List<WebSocketDirection?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 2);
+  static WebSocketDirection? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const WebSocketDirection._(super.value, super.name);
+}
+
 class ExportFormat extends $pb.ProtobufEnum {
   static const ExportFormat EXPORT_FORMAT_UNSPECIFIED =
       ExportFormat._(0, _omitEnumNames ? '' : 'EXPORT_FORMAT_UNSPECIFIED');
