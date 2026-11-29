@@ -18,6 +18,10 @@ import '../design/tooltip.dart';
 abstract final class CaptureColumns {
   static const double time = 94;
   static const double method = 58;
+
+  /// Breathing room between the method pill and the status code.
+  static const double methodStatusGap = 8;
+
   static const double status = 54;
   static const double size = 64;
   static const double duration = 70;
@@ -44,6 +48,7 @@ class CaptureColumnHeader extends StatelessWidget {
         children: [
           SizedBox(width: CaptureColumns.time, child: HtkLabel('Time')),
           SizedBox(width: CaptureColumns.method, child: HtkLabel('Method')),
+          SizedBox(width: CaptureColumns.methodStatusGap),
           SizedBox(width: CaptureColumns.status, child: HtkLabel('Status')),
           Expanded(child: HtkLabel('Host / Path')),
           SizedBox(
@@ -104,6 +109,7 @@ class CaptureRow extends StatelessWidget {
             width: CaptureColumns.method,
             child: MethodPill(exchange.method),
           ),
+          const SizedBox(width: CaptureColumns.methodStatusGap),
           SizedBox(
             width: CaptureColumns.status,
             child: StatusCode(exchange.status),

@@ -2906,10 +2906,17 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       );
     }
     if (!source.selectedHasRequestBody) {
-      return const _EmptyState(
-        title: 'No request body captured',
-        detail:
-            'Requests without a body, or bodies over 1 MiB, are not stored.',
+      final method = exchange.method.toUpperCase();
+      final bodyless = method == 'GET' || method == 'HEAD';
+      return _EmptyState(
+        title: bodyless
+            ? '$method has no request body'
+            : 'No request body captured',
+        detail: bodyless
+            ? '$method requests normally have no body. If a body was sent, '
+                  'it was not stored (over the configured capture limit).'
+            : 'Requests without a body, or bodies over the configured capture '
+                  'limit, are not stored.',
       );
     }
     return _EmptyState(

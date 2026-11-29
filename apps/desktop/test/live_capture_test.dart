@@ -1761,7 +1761,7 @@ void main() {
     await tester.pump();
     await tester.pump();
 
-    expect(find.text('No request body captured'), findsOneWidget);
+    expect(find.text('GET has no request body'), findsOneWidget);
     expect(
       client.requestedBlobs.where((blob) => blob.startsWith('req')).length,
       0,
