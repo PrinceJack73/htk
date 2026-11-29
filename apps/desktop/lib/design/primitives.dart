@@ -246,6 +246,86 @@ class _SpinnerPainter extends CustomPainter {
   bool shouldRepaint(_SpinnerPainter old) => old.color != color;
 }
 
+/// 16 px square checkbox with a 28 px hit target.
+class HtkCheckbox extends StatelessWidget {
+  const HtkCheckbox({
+    super.key,
+    required this.value,
+    this.onChanged,
+    this.semanticLabel,
+  });
+
+  final bool value;
+  final ValueChanged<bool>? onChanged;
+  final String? semanticLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final enabled = onChanged != null;
+    return Semantics(
+      label: semanticLabel,
+      checked: value,
+      enabled: enabled,
+      child: MouseRegion(
+        cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: enabled ? () => onChanged!(!value) : null,
+          child: SizedBox(
+            width: HtkSize.hitTarget,
+            height: HtkSize.hitTarget,
+            child: Center(
+              child: Container(
+                width: 16,
+                height: 16,
+                decoration: BoxDecoration(
+                  color: value ? c.signal : const Color(0x00000000),
+                  border: Border.all(
+                    color: value
+                        ? c.signal
+                        : enabled
+                        ? c.borderStrong
+                        : c.hairline,
+                  ),
+                  borderRadius: const BorderRadius.all(Radius.circular(3)),
+                ),
+                child: value
+                    ? CustomPaint(painter: _CheckPainter(c.canvas))
+                    : null,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CheckPainter extends CustomPainter {
+  _CheckPainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    final path = Path()
+      ..moveTo(size.width * 0.22, size.height * 0.52)
+      ..lineTo(size.width * 0.42, size.height * 0.72)
+      ..lineTo(size.width * 0.78, size.height * 0.3);
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  bool shouldRepaint(_CheckPainter old) => old.color != color;
+}
+
 enum HtkButtonKind { quiet, outline, signal, danger }
 
 /// 28 px button. No ripple, no elevation, no Material ink.

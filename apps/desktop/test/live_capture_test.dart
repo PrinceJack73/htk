@@ -90,6 +90,7 @@ class _FakeClient implements CaptureClient {
   String? lastRenamedId;
   String? lastRenamedName;
   String? lastDeletedId;
+  final List<String> deletedIds = [];
   String? lastExportedId;
   String? lastImportedHar;
   String? lastImportedName;
@@ -352,6 +353,7 @@ class _FakeClient implements CaptureClient {
   @override
   Future<void> deleteSession(String sessionId) async {
     lastDeletedId = sessionId;
+    deletedIds.add(sessionId);
     sessions = sessions.where((session) => session.id != sessionId).toList();
   }
 
@@ -1234,16 +1236,96 @@ void main() {
 
     await tester.tap(find.byKey(const ValueKey('session-delete-sess_old')));
     await tester.pump();
-    expect(find.textContaining('Delete “renamed work”?'), findsOneWidget);
-    await tester.tap(
-      find.byKey(const ValueKey('session-delete-confirm-sess_old')),
-    );
+    expect(find.byKey(const ValueKey('session-delete-dialog')), findsOneWidget);
+    expect(find.text('Delete session?'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('session-delete-confirm')));
     await tester.pumpAndSettle();
 
     expect(client.lastDeletedId, 'sess_old');
     expect(find.text('renamed work'), findsNothing);
     expect(find.text('sess_old'), findsNothing);
     expect(source.sessionId, 'sess_test');
+  });
+
+  testWidgets('selects multiple sessions and deletes them from the header', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..sessions = [
+        ..._FakeClient().sessions,
+        _historicalSession(),
+        Session(
+          id: 'sess_old2',
+          name: 'older work',
+          state: SessionState.SESSION_STATE_CLOSED,
+          startedAtUnixMs: Int64(1764240000000),
+          endedAtUnixMs: Int64(1764240100000),
+          requestCount: Int64(2),
+          bytesCaptured: Int64(12),
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.text('test'));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('session-select-sess_old')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('session-select-sess_old2')));
+    await tester.pump();
+    expect(find.text('Delete (2)'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('session-delete-selected')));
+    await tester.pump();
+    expect(find.text('Delete sessions?'), findsOneWidget);
+    expect(find.textContaining('2 sessions'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('session-delete-confirm')));
+    await tester.pumpAndSettle();
+
+    expect(client.deletedIds, containsAll(['sess_old', 'sess_old2']));
+    expect(find.text('old work'), findsNothing);
+    expect(find.text('older work'), findsNothing);
+  });
+
+  testWidgets('the sessions header selects all deletable sessions', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..sessions = [..._FakeClient().sessions, _historicalSession()];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.text('test'));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('session-select-all')));
+    await tester.pump();
+    expect(find.text('Delete (1)'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('session-delete-selected')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('session-delete-confirm')));
+    await tester.pumpAndSettle();
+    expect(client.deletedIds, ['sess_old']);
   });
 
   testWidgets('live screen renders rows and inspector', (tester) async {
@@ -3295,6 +3377,12 @@ void main() {
     // Dismissed with setup still incomplete: a compact guidance strip, not a
     // bare "Waiting for traffic" dead end.
     expect(find.byKey(const ValueKey('capture-ready-strip')), findsOneWidget);
+    final strip = tester.getRect(
+      find.byKey(const ValueKey('capture-ready-strip')),
+    );
+    expect(strip.width, lessThan(700));
+    expect(strip.height, lessThan(180));
+    expect(strip.top, lessThan(260));
     expect(find.text('Capture is ready'), findsOneWidget);
     expect(find.text('Waiting for traffic'), findsNothing);
     expect(find.textContaining('Trust the CA'), findsOneWidget);

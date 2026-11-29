@@ -27,6 +27,7 @@ enum HtkIcon {
   folder,
   edit,
   trash,
+  download,
 }
 
 class HtkGlyph extends StatelessWidget {
@@ -190,6 +191,11 @@ class _GlyphPainter extends CustomPainter {
           p,
         );
         line(7, 12, 9, 12);
+      case HtkIcon.download:
+        line(8, 2.5, 8, 10);
+        line(4.8, 7, 8, 10.2);
+        line(11.2, 7, 8, 10.2);
+        line(3, 13.2, 13, 13.2);
       case HtkIcon.edit:
         path
           ..moveTo(3 * s, 13 * s)

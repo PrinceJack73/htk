@@ -2379,7 +2379,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
               'Enable the system proxy, or send a request through the proxy, '
                   'to see traffic here.',
           };
-    return Center(
+    // A top-aligned, content-sized strip: Skip/Dismiss should not replace the
+    // whole capture pane with a full-height centered empty state.
+    return Align(
+      alignment: Alignment.topCenter,
       child: Padding(
         padding: const EdgeInsets.all(HtkSpace.x3),
         child: Container(
@@ -2392,13 +2395,16 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
             borderRadius: const BorderRadius.all(HtkRadius.panel),
           ),
           child: Row(
+            mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               HtkGlyph(HtkIcon.logo, size: 20, color: c.signal),
               const SizedBox(width: HtkSpace.x3),
-              Expanded(
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 300),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
                       'Capture is ready',
@@ -5411,8 +5417,10 @@ class _SessionsOverlay extends StatefulWidget {
 class _SessionsOverlayState extends State<_SessionsOverlay> {
   final TextEditingController _rename = TextEditingController();
   String? _renamingId;
-  String? _confirmDeleteId;
   String? _busyId;
+  final Set<String> _selected = {};
+  List<Session> _pendingDelete = const [];
+  bool _deleting = false;
   final Map<String, String> _messages = {};
 
   @override
@@ -5429,7 +5437,6 @@ class _SessionsOverlayState extends State<_SessionsOverlay> {
     );
     setState(() {
       _renamingId = session.id;
-      _confirmDeleteId = null;
       _messages.remove(session.id);
     });
   }
@@ -5458,23 +5465,34 @@ class _SessionsOverlayState extends State<_SessionsOverlay> {
     }
   }
 
-  Future<void> _delete(Session session) async {
+  void _askDelete(List<Session> sessions) {
+    if (sessions.isEmpty) return;
+    setState(() => _pendingDelete = sessions);
+  }
+
+  Future<void> _deleteMany(List<Session> sessions) async {
     final source = widget.source;
     if (source == null) return;
-    setState(() => _busyId = session.id);
-    try {
-      await source.deleteSession(session.id);
-      if (!mounted) return;
-      setState(() {
-        _confirmDeleteId = null;
-        _messages.remove(session.id);
-      });
-    } catch (exception) {
-      if (!mounted) return;
-      setState(() => _messages[session.id] = 'Delete failed: $exception');
-    } finally {
-      if (mounted) setState(() => _busyId = null);
+    setState(() {
+      _deleting = true;
+      _pendingDelete = const [];
+    });
+    for (final session in sessions) {
+      try {
+        await source.deleteSession(session.id);
+        if (!mounted) return;
+        setState(() {
+          _selected.remove(session.id);
+          _messages.remove(session.id);
+        });
+      } catch (exception) {
+        if (!mounted) return;
+        setState(() {
+          _messages[session.id] = 'Delete failed: $exception';
+        });
+      }
     }
+    if (mounted) setState(() => _deleting = false);
   }
 
   Future<void> _export(Session session) async {
@@ -5498,6 +5516,14 @@ class _SessionsOverlayState extends State<_SessionsOverlay> {
     final c = HtkTheme.of(context).c;
     final source = widget.source;
     final sessions = source?.sessions ?? const [];
+    final activeId = source?.activeSessionId;
+    final deletable = [
+      for (final session in sessions)
+        if (session.id != activeId) session,
+    ];
+    final allSelected =
+        deletable.isNotEmpty &&
+        deletable.every((session) => _selected.contains(session.id));
 
     return Stack(
       children: [
@@ -5523,8 +5549,38 @@ class _SessionsOverlayState extends State<_SessionsOverlay> {
               children: [
                 Row(
                   children: [
+                    HtkCheckbox(
+                      key: const ValueKey('session-select-all'),
+                      value: allSelected,
+                      semanticLabel: 'Select all sessions',
+                      onChanged: deletable.isEmpty
+                          ? null
+                          : (value) => setState(() {
+                              _selected.clear();
+                              if (value) {
+                                _selected.addAll(
+                                  deletable.map((session) => session.id),
+                                );
+                              }
+                            }),
+                    ),
+                    const SizedBox(width: HtkSpace.x1),
                     const HtkLabel('Sessions'),
                     const Spacer(),
+                    HtkButton(
+                      key: const ValueKey('session-delete-selected'),
+                      label: _selected.isEmpty
+                          ? 'Delete'
+                          : 'Delete (${_selected.length})',
+                      kind: HtkButtonKind.danger,
+                      onPressed: _selected.isEmpty || _deleting
+                          ? null
+                          : () => _askDelete([
+                              for (final session in sessions)
+                                if (_selected.contains(session.id)) session,
+                            ]),
+                    ),
+                    const SizedBox(width: HtkSpace.x2),
                     HtkButton(
                       label: 'Import HAR',
                       key: const ValueKey('session-import-har'),
@@ -5569,7 +5625,65 @@ class _SessionsOverlayState extends State<_SessionsOverlay> {
             ),
           ),
         ),
+        if (_pendingDelete.isNotEmpty) _deleteDialog(c),
       ],
+    );
+  }
+
+  Widget _deleteDialog(HtkPalette c) {
+    final count = _pendingDelete.length;
+    final label = count == 1 ? 'this session' : '$count sessions';
+    return Positioned.fill(
+      child: ColoredBox(
+        color: c.canvas.withValues(alpha: 0.72),
+        child: Center(
+          child: Container(
+            key: const ValueKey('session-delete-dialog'),
+            width: 420,
+            padding: const EdgeInsets.all(HtkSpace.x4),
+            decoration: BoxDecoration(
+              color: c.surface,
+              border: Border.all(color: c.borderStrong),
+              borderRadius: const BorderRadius.all(HtkRadius.panel),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  count == 1 ? 'Delete session?' : 'Delete sessions?',
+                  style: HtkType.title.copyWith(color: c.textPrimary),
+                ),
+                const SizedBox(height: HtkSpace.x2),
+                Text(
+                  'Delete $label? Their exchanges and unreferenced bodies are '
+                  'removed. This cannot be undone.',
+                  style: HtkType.body.copyWith(color: c.textSecondary),
+                ),
+                const SizedBox(height: HtkSpace.x3),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    HtkButton(
+                      key: const ValueKey('session-delete-cancel'),
+                      label: 'Cancel',
+                      onPressed: () =>
+                          setState(() => _pendingDelete = const []),
+                    ),
+                    const SizedBox(width: HtkSpace.x1),
+                    HtkButton(
+                      key: const ValueKey('session-delete-confirm'),
+                      label: 'Delete',
+                      kind: HtkButtonKind.danger,
+                      onPressed: () => unawaited(_deleteMany(_pendingDelete)),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -5621,6 +5735,21 @@ class _SessionsOverlayState extends State<_SessionsOverlay> {
             onTap: () => widget.onSelect(session.id),
             child: Row(
               children: [
+                if (!active)
+                  HtkCheckbox(
+                    key: ValueKey('session-select-${session.id}'),
+                    value: _selected.contains(session.id),
+                    semanticLabel: 'Select $name',
+                    onChanged: (value) => setState(() {
+                      if (value) {
+                        _selected.add(session.id);
+                      } else {
+                        _selected.remove(session.id);
+                      }
+                    }),
+                  )
+                else
+                  const SizedBox(width: HtkSize.hitTarget),
                 StatusDot(color: color),
                 const SizedBox(width: 8),
                 Expanded(
@@ -5733,53 +5862,28 @@ class _SessionsOverlayState extends State<_SessionsOverlay> {
                   ),
                 ],
               )
-            else if (_confirmDeleteId == session.id)
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      'Delete “$name”? Its exchanges and unreferenced bodies '
-                      'are removed.',
-                      style: HtkType.body.copyWith(color: c.danger),
-                    ),
-                  ),
-                  const SizedBox(width: HtkSpace.x1),
-                  HtkButton(
-                    key: ValueKey('session-delete-confirm-${session.id}'),
-                    label: 'Delete',
-                    kind: HtkButtonKind.outline,
-                    onPressed: busy ? null : () => _delete(session),
-                  ),
-                  HtkButton(
-                    label: 'Cancel',
-                    onPressed: () => setState(() => _confirmDeleteId = null),
-                  ),
-                ],
-              )
             else
               Row(
                 children: [
                   const Spacer(),
-                  HtkButton(
+                  _SessionIconButton(
                     key: ValueKey('session-rename-${session.id}'),
-                    label: 'Rename',
-                    onPressed: busy ? null : () => _startRename(session),
+                    icon: HtkIcon.edit,
+                    tooltip: 'Rename',
+                    onTap: busy ? null : () => _startRename(session),
                   ),
-                  HtkButton(
+                  _SessionIconButton(
                     key: ValueKey('session-export-${session.id}'),
-                    label: 'Export HAR',
-                    onPressed: busy ? null : () => _export(session),
+                    icon: HtkIcon.download,
+                    tooltip: 'Export HAR',
+                    onTap: busy ? null : () => _export(session),
                   ),
-                  HtkButton(
+                  _SessionIconButton(
                     key: ValueKey('session-delete-${session.id}'),
-                    label: 'Delete',
-                    onPressed: busy
-                        ? null
-                        : () => setState(() {
-                            _confirmDeleteId = session.id;
-                            _renamingId = null;
-                            _messages.remove(session.id);
-                          }),
+                    icon: HtkIcon.trash,
+                    tooltip: 'Delete',
+                    color: c.danger,
+                    onTap: busy ? null : () => _askDelete([session]),
                   ),
                 ],
               ),
@@ -5798,6 +5902,72 @@ class _SessionsOverlayState extends State<_SessionsOverlay> {
               ),
           ],
         ],
+      ),
+    );
+  }
+}
+
+/// Compact 22 px icon action used in the sessions overlay.
+class _SessionIconButton extends StatefulWidget {
+  const _SessionIconButton({
+    super.key,
+    required this.icon,
+    required this.tooltip,
+    required this.onTap,
+    this.color,
+  });
+
+  final HtkIcon icon;
+  final String tooltip;
+  final VoidCallback? onTap;
+  final Color? color;
+
+  @override
+  State<_SessionIconButton> createState() => _SessionIconButtonState();
+}
+
+class _SessionIconButtonState extends State<_SessionIconButton> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Semantics(
+      button: true,
+      label: widget.tooltip,
+      enabled: widget.onTap != null,
+      child: HtkTooltip(
+        message: widget.tooltip,
+        child: MouseRegion(
+          cursor: widget.onTap == null
+              ? SystemMouseCursors.basic
+              : SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: widget.onTap,
+            child: Container(
+              width: 22,
+              height: 22,
+              decoration: BoxDecoration(
+                color: _hovered && widget.onTap != null
+                    ? c.raised
+                    : const Color(0x00000000),
+                borderRadius: const BorderRadius.all(HtkRadius.control),
+              ),
+              child: Center(
+                child: HtkGlyph(
+                  widget.icon,
+                  size: 13,
+                  color: widget.onTap == null
+                      ? c.textTertiary
+                      : widget.color ?? c.textSecondary,
+                ),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
