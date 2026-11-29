@@ -1,0 +1,293 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../design/brand.dart';
+import '../design/tokens.dart';
+import '../design/widgets.dart';
+import '../model/models.dart';
+import '../state/companion_controller.dart';
+import '../util/format.dart';
+import 'connection_banner.dart';
+
+class SessionsScreen extends StatelessWidget {
+  const SessionsScreen({
+    super.key,
+    required this.controller,
+    required this.onOpenSession,
+  });
+
+  final CompanionController controller;
+  final ValueChanged<SessionInfo> onOpenSession;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return HtkPage(
+      padded: false,
+      child: Column(
+        children: [
+          _Header(controller: controller),
+          ConnectionBanner(controller: controller),
+          if (controller.sessionsError != null &&
+              controller.sessions.isNotEmpty)
+            HtkBanner(
+              message: controller.sessionsError!,
+              color: c.warn,
+              icon: Icons.warning_amber_rounded,
+              action: HtkIconButton(
+                icon: Icons.refresh_rounded,
+                label: 'Refresh sessions',
+                color: c.warn,
+                onPressed: () => controller.refreshSessions(),
+              ),
+            ),
+          Expanded(
+            child: RefreshIndicator(
+              color: c.signal,
+              backgroundColor: c.surface,
+              onRefresh: () => controller.refreshSessions(),
+              child: _body(context),
+            ),
+          ),
+          _Footer(controller: controller),
+        ],
+      ),
+    );
+  }
+
+  Widget _body(BuildContext context) {
+    final sessions = controller.sessions;
+    if (sessions.isEmpty) {
+      if (controller.sessionsLoading) {
+        return _scrollable(const HtkLoading(label: 'Loading sessions'));
+      }
+      if (!controller.isConnected &&
+          controller.status != CompanionStatus.connecting) {
+        return _scrollable(
+          HtkErrorState(
+            title: 'Desktop offline',
+            message:
+                controller.lastError ??
+                'The companion cannot reach the desktop. Check remote access '
+                    'and that both devices are on the same network.',
+            onRetry: controller.retryNow,
+          ),
+        );
+      }
+      if (controller.sessionsError != null) {
+        return _scrollable(
+          HtkErrorState(
+            title: 'Could not load sessions',
+            message: controller.sessionsError!,
+            onRetry: () => controller.refreshSessions(),
+          ),
+        );
+      }
+      return _scrollable(
+        const HtkEmptyState(
+          icon: Icons.list_alt_rounded,
+          title: 'No sessions yet',
+          message:
+              'Start a capture in the desktop app. New sessions '
+              'appear here automatically.',
+        ),
+      );
+    }
+
+    return ListView.builder(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: EdgeInsets.zero,
+      itemCount: sessions.length,
+      itemBuilder: (context, index) {
+        final session = sessions[index];
+        return _SessionRow(
+          session: session,
+          onTap: () => onOpenSession(session),
+        );
+      },
+    );
+  }
+
+  Widget _scrollable(Widget child) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        return SingleChildScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          child: SizedBox(height: constraints.maxHeight, child: child),
+        );
+      },
+    );
+  }
+}
+
+class _Header extends StatelessWidget {
+  const _Header({required this.controller});
+
+  final CompanionController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        HtkSpace.x4,
+        HtkSpace.x3,
+        HtkSpace.x2,
+        HtkSpace.x3,
+      ),
+      child: Row(
+        children: [
+          const HtkMark(size: 36),
+          const SizedBox(width: HtkSpace.x3),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Sessions',
+                  style: HtkType.title.copyWith(color: c.textPrimary),
+                ),
+                Text(
+                  controller.desktopAuthority.isEmpty
+                      ? 'HTK Companion'
+                      : controller.desktopAuthority,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: HtkType.label.copyWith(color: c.textTertiary),
+                ),
+              ],
+            ),
+          ),
+          ConnectionChip(controller: controller),
+          HtkIconButton(
+            icon: Icons.refresh_rounded,
+            label: 'Refresh sessions',
+            onPressed: () => controller.refreshSessions(),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SessionRow extends StatelessWidget {
+  const _SessionRow({required this.session, required this.onTap});
+
+  final SessionInfo session;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final stateColor = switch (session.phase) {
+      SessionPhase.recording => c.signal,
+      SessionPhase.paused => c.warn,
+      SessionPhase.closed => c.textTertiary,
+      SessionPhase.unspecified => c.textTertiary,
+    };
+    return Container(
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: c.hairline)),
+      ),
+      child: HtkInkRow(
+        onTap: onTap,
+        child: Row(
+          children: [
+            Container(
+              width: 8,
+              height: 8,
+              margin: const EdgeInsets.only(right: HtkSpace.x3),
+              decoration: BoxDecoration(
+                color: stateColor,
+                shape: BoxShape.circle,
+              ),
+            ),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          session.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: HtkType.bodyMedium.copyWith(
+                            color: c.textPrimary,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: HtkSpace.x2),
+                      HtkBadge(
+                        text: session.stateLabel.toUpperCase(),
+                        color: stateColor,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: HtkSpace.x1),
+                  Text(
+                    '${formatRelative(session.startedAt)} · '
+                    '${formatCount(session.requestCount)} requests · '
+                    '${formatBytes(session.bytesCaptured)}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: HtkType.label.copyWith(color: c.textTertiary),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: HtkSpace.x2),
+            Icon(Icons.chevron_right_rounded, color: c.textTertiary, size: 22),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _Footer extends StatelessWidget {
+  const _Footer({required this.controller});
+
+  final CompanionController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final sessions = controller.sessions;
+    final recording = sessions.where((session) => session.isRecording).length;
+    return Container(
+      padding: const EdgeInsets.symmetric(
+        horizontal: HtkSpace.x4,
+        vertical: HtkSpace.x2,
+      ),
+      decoration: BoxDecoration(
+        color: c.surface,
+        border: Border(top: BorderSide(color: c.hairline)),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            recording > 0 ? Icons.fiber_manual_record : Icons.schedule_rounded,
+            size: 12,
+            color: recording > 0 ? c.signal : c.textTertiary,
+          ),
+          const SizedBox(width: HtkSpace.x2),
+          Expanded(
+            child: Text(
+              recording > 0
+                  ? '$recording session${recording == 1 ? '' : 's'} recording'
+                  : 'No session recording',
+              style: HtkType.label.copyWith(color: c.textTertiary),
+            ),
+          ),
+          Text(
+            'PINNED TLS',
+            style: HtkType.label.copyWith(color: c.textTertiary),
+          ),
+          const SizedBox(width: HtkSpace.x1),
+          Icon(Icons.lock_outline_rounded, size: 13, color: c.signal),
+        ],
+      ),
+    );
+  }
+}
