@@ -24,6 +24,7 @@ use crate::{
         frame::{Frame, PayloadLen},
         headers::Header,
         push::PushId,
+        varint::VarInt,
     },
     qpack,
     quic::{self, SendStream as _},
@@ -62,6 +63,8 @@ where
     pub(super) recv_closing: Option<PushId>,
     // The id of the last stream received by this connection.
     pub(super) last_accepted_stream: Option<StreamId>,
+    // The maximum push ID the client advertised, if any.
+    pub(super) peer_max_push_id: Option<u64>,
 }
 
 impl<C, B> ConnectionState for Connection<C, B>
@@ -87,6 +90,11 @@ where
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn new(conn: C) -> Result<Self, ConnectionError> {
         super::builder::builder().build(conn).await
+    }
+
+    /// The `MAX_PUSH_ID` value advertised by the client, if it sent one.
+    pub fn peer_max_push_id(&self) -> Option<u64> {
+        self.peer_max_push_id
     }
 
     /// A cloneable handle for opening push streams.
@@ -255,7 +263,10 @@ where
                 ()
             }
             &Frame::Goaway(id) => self.inner.process_goaway(&mut self.recv_closing, id)?,
-            _frame @ Frame::MaxPushId(_) | _frame @ Frame::CancelPush(_) => {
+            &Frame::MaxPushId(id) => {
+                self.peer_max_push_id = Some(VarInt::from(id).0);
+            }
+            _frame @ Frame::CancelPush(_) => {
                 #[cfg(feature = "tracing")]
                 warn!("Control frame ignored {:?}", _frame);
 
@@ -380,6 +391,19 @@ where
         response: http::Response<()>,
         body: B,
     ) -> Result<(), StreamError> {
+        self.push_with_trailers(push_id, response, body, http::HeaderMap::new())
+            .await
+    }
+
+    /// Open a push stream for `push_id` and send the response HEADERS, body and
+    /// trailing HEADERS.
+    pub async fn push_with_trailers(
+        &mut self,
+        push_id: u64,
+        response: http::Response<()>,
+        body: B,
+        trailers: http::HeaderMap,
+    ) -> Result<(), StreamError> {
         let (parts, _) = response.into_parts();
         let header = Header::response(parts.status, parts.headers);
         let mut block = BytesMut::new();
@@ -418,6 +442,21 @@ where
                 .map_err(|error| StreamError::StreamError {
                     code: Code::H3_INTERNAL_ERROR,
                     reason: format!("write push body: {error}"),
+                })?;
+        }
+        if !trailers.is_empty() {
+            let mut block = BytesMut::new();
+            qpack::encode_stateless(&mut block, Header::trailer(trailers)).map_err(|_| {
+                StreamError::StreamError {
+                    code: Code::H3_INTERNAL_ERROR,
+                    reason: "failed to encode push response trailers".to_string(),
+                }
+            })?;
+            stream::write(&mut send, Frame::Headers(block.freeze()))
+                .await
+                .map_err(|error| StreamError::StreamError {
+                    code: Code::H3_INTERNAL_ERROR,
+                    reason: format!("write push trailers: {error}"),
                 })?;
         }
         poll_fn(|cx| send.poll_finish(cx))

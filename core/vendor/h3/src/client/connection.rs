@@ -8,7 +8,7 @@ use std::{
 
 use bytes::{Buf, BytesMut};
 use futures_util::future;
-use http::request;
+use http::{request, HeaderMap, Response};
 
 #[cfg(feature = "tracing")]
 use tracing::{info, instrument, trace};
@@ -22,7 +22,7 @@ use crate::{
     frame::FrameStream,
     proto::{frame::Frame, headers::Header, push::PushId},
     qpack,
-    quic::{self, StreamId},
+    quic::{self, RecvStream as _, StreamId},
     shared_state::{ConnectionState, SharedState},
     stream::{self, BufRecvStream},
 };
@@ -362,6 +362,12 @@ where
     pub(super) sent_closing: Option<PushId>,
     // Has a GOAWAY frame been received? If so, this is StreamId the last the remote will accept.
     pub(super) recv_closing: Option<StreamId>,
+    // Accepted push streams are delivered here until the application takes the
+    // receiver with `push_receiver()`.
+    pub(super) push_tx: tokio::sync::mpsc::Sender<PushedResponse<C::RecvStream, B>>,
+    pub(super) push_rx: Option<tokio::sync::mpsc::Receiver<PushedResponse<C::RecvStream, B>>>,
+    // Log the over-capacity push only once per connection.
+    pub(super) push_overflow_logged: bool,
 }
 
 impl<C, B> ConnectionState for Connection<C, B>
@@ -491,6 +497,148 @@ where
             );
         }
 
+        self.poll_pushes();
+
         Poll::Pending
+    }
+
+    /// Take the receiver for accepted pushed responses.
+    ///
+    /// Returns `None` when the receiver was already taken or push was disabled.
+    /// Pushed responses are only delivered once their `PUSH_PROMISE` has been
+    /// read from the parent request stream.
+    pub fn push_receiver(&mut self) -> Option<PushReceiver<C::RecvStream, B>> {
+        self.push_rx
+            .take()
+            .map(|rx| PushReceiver { rx })
+    }
+
+    fn poll_pushes(&mut self) {
+        for (push_id, frame) in self.inner.drain_ready_pushes() {
+            let Some(promised) = self.inner.shared.push().promised(push_id) else {
+                frame
+                    .into_inner()
+                    .stop_sending(Code::H3_REQUEST_CANCELLED.value());
+                continue;
+            };
+            let inner = connection::RequestStream::new(
+                frame,
+                self.inner.config.settings.max_field_section_size,
+                self.inner.shared.clone(),
+                false,
+            );
+            let pushed = PushedResponse {
+                push_id,
+                parent: promised.parent,
+                promise: promised.request,
+                stream: RequestStream { inner },
+            };
+            match self.push_tx.try_send(pushed) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(pushed)) => {
+                    if !self.push_overflow_logged {
+                        self.push_overflow_logged = true;
+                        #[cfg(feature = "tracing")]
+                        tracing::warn!(
+                            "dropping server pushes over the application queue capacity"
+                        );
+                    }
+                    // Dropping resets the push stream so the server is not
+                    // left blocked on an unread body.
+                    drop(pushed);
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(pushed)) => {
+                    drop(pushed);
+                }
+            }
+        }
+    }
+}
+
+/// A pushed response accepted by the connection driver.
+///
+/// The promised request headers come from the parent request stream's
+/// `PUSH_PROMISE`; the response HEADERS, DATA and trailers come from the push
+/// unidirectional stream.
+pub struct PushedResponse<S, B>
+where
+    S: quic::RecvStream,
+    B: Buf,
+{
+    push_id: u64,
+    parent: StreamId,
+    promise: http::Request<()>,
+    stream: RequestStream<S, B>,
+}
+
+impl<S, B> PushedResponse<S, B>
+where
+    S: quic::RecvStream,
+    B: Buf,
+{
+    /// The server push ID from the PUSH_PROMISE.
+    pub fn push_id(&self) -> u64 {
+        self.push_id
+    }
+
+    /// The request stream that carried the matching PUSH_PROMISE.
+    pub fn parent_stream_id(&self) -> StreamId {
+        self.parent
+    }
+
+    /// The promised request (method, URI, request headers).
+    pub fn promise(&self) -> &http::Request<()> {
+        &self.promise
+    }
+
+    /// Receive the pushed response HEADERS.
+    pub async fn recv_response(&mut self) -> Result<Response<()>, StreamError> {
+        self.stream.recv_response().await
+    }
+
+    /// Receive pushed response body data until the stream ends.
+    pub async fn recv_data(&mut self) -> Result<Option<impl Buf>, StreamError> {
+        self.stream.recv_data().await
+    }
+
+    /// Receive the optional trailers that follow the pushed body.
+    pub async fn recv_trailers(&mut self) -> Result<Option<HeaderMap>, StreamError> {
+        self.stream.recv_trailers().await
+    }
+
+    /// Ask the server to stop sending on this push stream.
+    pub fn stop_sending(&mut self, error_code: Code) {
+        self.stream.stop_sending(error_code);
+    }
+}
+
+impl<S, B> Drop for PushedResponse<S, B>
+where
+    S: quic::RecvStream,
+    B: Buf,
+{
+    fn drop(&mut self) {
+        // An unread push stream would otherwise hold QUIC flow-control credit.
+        self.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
+    }
+}
+
+/// Receiver for pushed responses accepted by a [`Connection`].
+pub struct PushReceiver<S, B>
+where
+    S: quic::RecvStream,
+    B: Buf,
+{
+    rx: tokio::sync::mpsc::Receiver<PushedResponse<S, B>>,
+}
+
+impl<S, B> PushReceiver<S, B>
+where
+    S: quic::RecvStream,
+    B: Buf,
+{
+    /// Wait for the next pushed response. `None` means the connection ended.
+    pub async fn recv(&mut self) -> Option<PushedResponse<S, B>> {
+        self.rx.recv().await
     }
 }

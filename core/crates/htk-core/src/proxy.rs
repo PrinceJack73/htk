@@ -1696,6 +1696,7 @@ where
         mut status,
         headers: mut response_headers,
         mut body,
+        push,
     } = pending;
     let original_content_type = header(&response_headers, "content-type");
     actions.apply_response_headers(matched, &mut response_headers);
@@ -1933,7 +1934,211 @@ where
         config,
     );
 
+    // Pushed responses are captured, never forwarded to the proxy's client.
+    // They run in the background so a slow push cannot delay the main
+    // exchange or keep the downstream connection open.
+    if let Some(push) = push {
+        if body.push_promise_count() > 0 {
+            tokio::spawn(capture_pushed_responses(
+                push,
+                meta.id.clone(),
+                meta.url.clone(),
+                config.capture.clone(),
+                config.max_body_bytes,
+                config.timeout,
+            ));
+        }
+    }
+
     Ok(keep_alive)
+}
+
+/// How long a pushed response may take to appear after its parent exchange
+/// finished before capture gives up on it.
+const PUSH_CAPTURE_WAIT: Duration = Duration::from_secs(3);
+
+static PUSH_EXCHANGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record each response pushed for one h3 request as a child exchange.
+///
+/// Push bodies are read to the end (so the origin is never blocked) but only
+/// the first `max_body_bytes` are stored, matching ordinary body capture. At
+/// most [`h3_upstream::H3_MAX_PUSH_ID`] pushes are recorded; the h3 layer also
+/// bounds its own queue.
+async fn capture_pushed_responses(
+    mut inbox: h3_upstream::PushInbox,
+    parent_exchange_id: String,
+    parent_url: String,
+    capture: CaptureBus,
+    max_body_bytes: usize,
+    timeout: Duration,
+) {
+    for _ in 0..h3_upstream::H3_MAX_PUSH_ID {
+        let mut pushed = match tokio::time::timeout(PUSH_CAPTURE_WAIT, inbox.recv()).await {
+            Ok(Some(pushed)) => pushed,
+            _ => return,
+        };
+        let started_at = chrono::Local::now()
+            .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
+            .to_string();
+        let started = Instant::now();
+
+        let method = pushed.promise().method().as_str().to_string();
+        let mut url = pushed.promise().uri().to_string();
+        if !url.contains("://") {
+            // A promise without :scheme/:authority: resolve it against the
+            // parent request so the child still has a usable URL.
+            url = resolve_push_url(&parent_url, &url);
+        }
+        let tls = url.starts_with("https://");
+        let request_headers: Vec<(String, String)> = pushed
+            .promise()
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        let promised_push_id = pushed.push_id();
+
+        let response = match tokio::time::timeout(timeout, pushed.recv_response()).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                debug!(push_id = promised_push_id, %error, "pushed response headers failed");
+                continue;
+            }
+            Err(_) => {
+                debug!(
+                    push_id = promised_push_id,
+                    "pushed response headers timed out"
+                );
+                continue;
+            }
+        };
+        let status = response.status().as_u16();
+        let response_headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+
+        let mut captured = Vec::new();
+        let mut overflow = false;
+        let mut body_bytes = 0usize;
+        loop {
+            let mut chunk = match tokio::time::timeout(timeout, pushed.recv_data()).await {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) => break,
+                Ok(Err(error)) => {
+                    debug!(push_id = promised_push_id, %error, "pushed response body failed");
+                    break;
+                }
+                Err(_) => {
+                    debug!(push_id = promised_push_id, "pushed response body timed out");
+                    break;
+                }
+            };
+            let length = chunk.remaining();
+            let data = chunk.copy_to_bytes(length);
+            body_bytes += length;
+            if max_body_bytes > 0 && !overflow {
+                if captured.len() + length <= max_body_bytes {
+                    captured.extend_from_slice(&data);
+                } else {
+                    overflow = true;
+                    captured.clear();
+                }
+            }
+        }
+        let trailers = match tokio::time::timeout(timeout, pushed.recv_trailers()).await {
+            Ok(Ok(Some(headers))) => headers
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        name.as_str().to_string(),
+                        String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+
+        let response_body = if captured.is_empty() {
+            None
+        } else {
+            let decoded = decode_content_encoding(
+                captured,
+                header(&response_headers, "content-encoding").as_deref(),
+            );
+            capture.put_body(&decoded)
+        };
+        let exchange_id = format!(
+            "ex_push_{}_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+            PUSH_EXCHANGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        info!(
+            method = %method,
+            url = %url,
+            status,
+            push_id = promised_push_id,
+            parent = %parent_exchange_id,
+            "captured pushed response"
+        );
+        capture.record(&Exchange {
+            id: exchange_id,
+            started_at,
+            duration_ms: started.elapsed().as_millis() as u64,
+            tls,
+            method,
+            url,
+            status,
+            protocol: "h3".to_string(),
+            request_headers: redact(&request_headers),
+            response_headers: redact(&response_headers),
+            trailers: redact(&trailers),
+            request_trailers: Vec::new(),
+            request_body_bytes: 0,
+            response_body_bytes: body_bytes,
+            client: "h3-push".to_string(),
+            parent_exchange_id: Some(parent_exchange_id.clone()),
+            session_id: None,
+            request_body: None,
+            response_body,
+        });
+    }
+}
+
+/// Resolve a relative promise target against the parent exchange's origin.
+fn resolve_push_url(parent_url: &str, target: &str) -> String {
+    let Some(scheme_end) = parent_url.find("://") else {
+        return target.to_string();
+    };
+    let after_scheme = &parent_url[scheme_end + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    if target.starts_with('/') {
+        format!(
+            "{}{}",
+            &parent_url[..scheme_end + 3 + authority_end],
+            target
+        )
+    } else {
+        format!(
+            "{}/{}",
+            &parent_url[..scheme_end + 3 + authority_end],
+            target
+        )
+    }
 }
 
 fn h2_client_head(
@@ -3469,6 +3674,7 @@ pub(crate) fn record_exchange(
         request_body_bytes: meta.request_body_len,
         response_body_bytes,
         client: meta.peer.to_string(),
+        parent_exchange_id: None,
         session_id: None,
         request_body: meta.request_body.clone(),
         response_body,

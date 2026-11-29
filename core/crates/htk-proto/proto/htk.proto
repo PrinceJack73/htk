@@ -488,6 +488,9 @@ message StoredExchange {
   string http_version = 14;
   repeated Header trailers = 15;
   repeated Header request_trailers = 16;
+  // For a pushed response captured as a child exchange, the exchange that
+  // caused it. Empty for ordinary exchanges. Additive.
+  string parent_exchange_id = 17;
 }
 
 message StreamEventsRequest {

@@ -94,6 +94,10 @@ pub struct Exchange {
     pub request_body_bytes: usize,
     pub response_body_bytes: usize,
     pub client: String,
+    /// The request exchange that caused this one, e.g. a response pushed for a
+    /// parent h3 request. `None` for ordinary exchanges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_exchange_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1563,6 +1567,7 @@ mod tests {
             request_body_bytes: 0,
             response_body_bytes: 11,
             client: "127.0.0.1:1".to_string(),
+            parent_exchange_id: None,
             session_id: None,
             request_body: None,
             response_body: None,

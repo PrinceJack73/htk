@@ -111,6 +111,24 @@ impl Builder {
         self
     }
 
+    /// Advertise server push with `MAX_PUSH_ID(max_push_id)`.
+    ///
+    /// The frame is sent on the control stream directly after `SETTINGS`.
+    /// Setting this to `0` keeps push disabled: a zero maximum is not useful
+    /// and no frame is sent. Pushed responses are delivered through
+    /// [`Connection::push_receiver`] by `PUSH_PROMISE` push ID.
+    pub fn enable_push(&mut self, max_push_id: u64) -> &mut Self {
+        self.config.max_push_id = (max_push_id > 0).then_some(max_push_id);
+        self
+    }
+
+    /// Bound the number of accepted push streams buffered for the application
+    /// (default 16). Streams over the bound are stopped and dropped.
+    pub fn push_queue_capacity(&mut self, capacity: usize) -> &mut Self {
+        self.config.push_queue_capacity = capacity.max(1);
+        self
+    }
+
     /// Create a new HTTP/3 client from a `quic` connection
     pub async fn build<C, O, B>(
         &mut self,
@@ -122,7 +140,7 @@ impl Builder {
         B: Buf,
     {
         let open = quic.opener();
-        let shared = SharedState::default();
+        let shared = SharedState::with_push(self.config.max_push_id);
 
         let conn_state = Arc::new(shared);
 
@@ -136,11 +154,18 @@ impl Builder {
             _buf: PhantomData,
         };
 
+        let (push_tx, push_rx) = tokio::sync::mpsc::channel(
+            self.config.push_queue_capacity.max(1),
+        );
+
         Ok((
             Connection {
                 inner,
                 sent_closing: None,
                 recv_closing: None,
+                push_tx,
+                push_rx: Some(push_rx),
+                push_overflow_logged: false,
             },
             send_request,
         ))

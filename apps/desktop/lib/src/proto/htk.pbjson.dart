@@ -1179,6 +1179,13 @@ const StoredExchange$json = {
       '6': '.htk.v1.Header',
       '10': 'requestTrailers'
     },
+    {
+      '1': 'parent_exchange_id',
+      '3': 17,
+      '4': 1,
+      '5': 9,
+      '10': 'parentExchangeId'
+    },
   ],
 };
 
@@ -1195,7 +1202,8 @@ final $typed_data.Uint8List storedExchangeDescriptor = $convert.base64Decode(
     'C3JlcXVlc3RCb2R5EjQKDXJlc3BvbnNlX2JvZHkYDSABKAsyDy5odGsudjEuQmxvYlJlZlIMcm'
     'VzcG9uc2VCb2R5EiEKDGh0dHBfdmVyc2lvbhgOIAEoCVILaHR0cFZlcnNpb24SKgoIdHJhaWxl'
     'cnMYDyADKAsyDi5odGsudjEuSGVhZGVyUgh0cmFpbGVycxI5ChByZXF1ZXN0X3RyYWlsZXJzGB'
-    'AgAygLMg4uaHRrLnYxLkhlYWRlclIPcmVxdWVzdFRyYWlsZXJz');
+    'AgAygLMg4uaHRrLnYxLkhlYWRlclIPcmVxdWVzdFRyYWlsZXJzEiwKEnBhcmVudF9leGNoYW5n'
+    'ZV9pZBgRIAEoCVIQcGFyZW50RXhjaGFuZ2VJZA==');
 
 @$core.Deprecated('Use streamEventsRequestDescriptor instead')
 const StreamEventsRequest$json = {

@@ -3970,6 +3970,7 @@ class StoredExchange extends $pb.GeneratedMessage {
     $core.String? httpVersion,
     $core.Iterable<Header>? trailers,
     $core.Iterable<Header>? requestTrailers,
+    $core.String? parentExchangeId,
   }) {
     final result = StoredExchange._();
     if (id != null) result.id = id;
@@ -3988,6 +3989,7 @@ class StoredExchange extends $pb.GeneratedMessage {
     if (httpVersion != null) result.httpVersion = httpVersion;
     if (trailers != null) result.trailers.addAll(trailers);
     if (requestTrailers != null) result.requestTrailers.addAll(requestTrailers);
+    if (parentExchangeId != null) result.parentExchangeId = parentExchangeId;
     return result;
   }
 
@@ -4032,6 +4034,7 @@ class StoredExchange extends $pb.GeneratedMessage {
         subBuilder: Header.$_createMessage)
     ..pPM<Header>(16, _omitFieldNames ? '' : 'requestTrailers',
         subBuilder: Header.$_createMessage)
+    ..aOS(17, _omitFieldNames ? '' : 'parentExchangeId')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -4180,6 +4183,17 @@ class StoredExchange extends $pb.GeneratedMessage {
 
   @$pb.TagNumber(16)
   $pb.PbList<Header> get requestTrailers => $_getList(15);
+
+  /// For a pushed response captured as a child exchange, the exchange that
+  /// caused it. Empty for ordinary exchanges. Additive.
+  @$pb.TagNumber(17)
+  $core.String get parentExchangeId => $_getSZ(16);
+  @$pb.TagNumber(17)
+  set parentExchangeId($core.String value) => $_setString(16, value);
+  @$pb.TagNumber(17)
+  $core.bool hasParentExchangeId() => $_has(16);
+  @$pb.TagNumber(17)
+  void clearParentExchangeId() => $_clearField(17);
 }
 
 class StreamEventsRequest extends $pb.GeneratedMessage {

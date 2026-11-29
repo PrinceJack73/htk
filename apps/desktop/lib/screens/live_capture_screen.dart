@@ -4091,6 +4091,7 @@ class _SettingsPageState extends State<_SettingsPage> {
   final _maxBodyBytes = TextEditingController();
   bool _h3Svcb = true;
   bool _h3ZeroRtt = true;
+  bool _h3Push = true;
   bool _loading = false;
   bool _saving = false;
   String? _error;
@@ -4138,6 +4139,7 @@ class _SettingsPageState extends State<_SettingsPage> {
     _h3Listen.text = settings.h3Listen;
     _h3Svcb = settings.h3Svcb;
     _h3ZeroRtt = settings.h3ZeroRtt;
+    _h3Push = settings.h3Push;
     _upstreamCas.text = settings.upstreamCas.join('\n');
     _maxBodyBytes.text = '${settings.maxBodyBytes}';
   }
@@ -4203,6 +4205,7 @@ class _SettingsPageState extends State<_SettingsPage> {
       h3Listen: _h3Listen.text.trim(),
       h3Svcb: _h3Svcb,
       h3ZeroRtt: _h3ZeroRtt,
+      h3Push: _h3Push,
       upstreamCas: [
         for (final line in _upstreamCas.text.split(RegExp(r'[\n,]')))
           if (line.trim().isNotEmpty) line.trim(),
@@ -4509,6 +4512,14 @@ class _SettingsPageState extends State<_SettingsPage> {
                         enabled: editable && !_saving,
                         onChanged: (value) =>
                             setState(() => _h3ZeroRtt = value),
+                      ),
+                      _SettingsToggle(
+                        key: const ValueKey('settings-h3-push'),
+                        label: 'HTTP/3 server push',
+                        hint: 'Capture pushed responses as child exchanges',
+                        value: _h3Push,
+                        enabled: editable && !_saving,
+                        onChanged: (value) => setState(() => _h3Push = value),
                       ),
                       _SettingsField(
                         key: const ValueKey('settings-upstream-cas'),

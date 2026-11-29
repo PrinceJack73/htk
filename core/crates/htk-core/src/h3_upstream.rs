@@ -34,11 +34,17 @@ use std::{
 
 use anyhow::{anyhow, Context, Result};
 use bytes::{Buf, Bytes};
-use h3::client::RequestStream;
+use h3::{
+    client::{PushedResponse, RequestStream},
+    quic::StreamId,
+};
 use h3_quinn::BidiStream;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request};
 use quinn::{Endpoint, TransportConfig, ZeroRttAccepted};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::{
+    io::{AsyncWrite, AsyncWriteExt},
+    sync::mpsc,
+};
 
 use crate::{
     h3_discovery::{self, CacheLookup, DiscoveryCache, HttpsResolver, SvcTarget},
@@ -63,12 +69,21 @@ const REQUEST_SKIP: &[&str] = &[
 /// RFC 9110 default when `Alt-Svc` omits `ma`: 24 hours.
 const DEFAULT_ALT_SVC_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Largest server-push ID the proxy advertises (`MAX_PUSH_ID`). Small on
+/// purpose: pushes are captured, not forwarded, and each one is bounded.
+pub const H3_MAX_PUSH_ID: u64 = 16;
+
+/// Accepted push streams buffered per connection (and per exchange inbox).
+pub const H3_PUSH_QUEUE: usize = 16;
+
 /// The h3 request/response stream returned by `SendRequest::send_request`.
 pub type H3Stream = RequestStream<BidiStream<Bytes>, Bytes>;
 
 struct PooledConnection {
     sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     connection: quinn::Connection,
+    /// Routes accepted pushed responses to the exchange that promised them.
+    push: Option<Arc<PushRouter>>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +122,9 @@ pub struct H3Options {
     pub svcb: bool,
     /// Allow 0-RTT for idempotent (GET/HEAD) upstream requests.
     pub zero_rtt: bool,
+    /// Advertise `MAX_PUSH_ID` and capture pushed responses (default:
+    /// enabled with a small cap).
+    pub push: bool,
 }
 
 impl Default for H3Options {
@@ -114,6 +132,7 @@ impl Default for H3Options {
         Self {
             svcb: true,
             zero_rtt: true,
+            push: true,
         }
     }
 }
@@ -129,6 +148,13 @@ impl H3Options {
     pub fn zero_rtt(enabled: bool) -> Self {
         Self {
             zero_rtt: enabled,
+            ..Self::default()
+        }
+    }
+
+    pub fn push(enabled: bool) -> Self {
+        Self {
+            push: enabled,
             ..Self::default()
         }
     }
@@ -176,6 +202,8 @@ pub struct PendingResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: H3Stream,
+    /// Pushed responses promised by this exchange, if push was advertised.
+    pub push: Option<PushInbox>,
 }
 
 /// Everything needed to open one RFC 9220 WebSocket extended CONNECT.
@@ -397,7 +425,7 @@ impl H3Pool {
         let mut allow_0rtt =
             self.options().zero_rtt && is_idempotent(method) && content_length.is_none();
 
-        let mut stream = loop {
+        let (mut stream, push) = loop {
             let request = build_request(method, host, port, path, headers, content_length)?;
             match self
                 .open_stream(
@@ -411,7 +439,7 @@ impl H3Pool {
                 )
                 .await?
             {
-                OpenStream::Sent(stream) => break *stream,
+                OpenStream::Sent(sent) => break sent.into_parts(),
                 OpenStream::Unavailable => return Ok(None),
                 OpenStream::ZeroRttRejected => {
                     // The server discarded the early-data request, so nothing
@@ -421,6 +449,8 @@ impl H3Pool {
                 }
             }
         };
+
+        let push = push.map(|router| router.register(stream.id()));
 
         if !body.is_empty() {
             tokio::time::timeout(timeout, stream.send_data(Bytes::copy_from_slice(body)))
@@ -449,7 +479,7 @@ impl H3Pool {
             .await
             .map_err(|_| anyhow!("h3 response timed out"))?
             .map_err(|error| anyhow!("read h3 response headers: {error}"))?;
-        Ok(Some(pending_response(response, stream)))
+        Ok(Some(pending_response(response, stream, push)))
     }
 
     /// Open the request HEADERS and hand back the stream for streamed DATA.
@@ -476,7 +506,7 @@ impl H3Pool {
         let mut allow_0rtt =
             self.options().zero_rtt && is_idempotent(method) && content_length.unwrap_or(0) == 0;
 
-        let stream = loop {
+        let (stream, push) = loop {
             let request = build_request(method, host, port, path, headers, content_length)?;
             match self
                 .open_stream(
@@ -490,7 +520,7 @@ impl H3Pool {
                 )
                 .await?
             {
-                OpenStream::Sent(stream) => break *stream,
+                OpenStream::Sent(sent) => break sent.into_parts(),
                 OpenStream::Unavailable => return Ok(None),
                 OpenStream::ZeroRttRejected => {
                     tracing::debug!(host = %connect_host, "0-RTT rejected; retrying at 1-RTT");
@@ -498,7 +528,8 @@ impl H3Pool {
                 }
             }
         };
-        Ok(Some(StreamingRequest { stream }))
+        let push = push.map(|router| router.register(stream.id()));
+        Ok(Some(StreamingRequest { stream, push }))
     }
 
     /// Open an RFC 9220 WebSocket extended CONNECT to an h3 origin.
@@ -553,7 +584,7 @@ impl H3Pool {
             )
             .await?
         {
-            OpenStream::Sent(stream) => *stream,
+            OpenStream::Sent(sent) => *sent.stream,
             OpenStream::Unavailable | OpenStream::ZeroRttRejected => return Ok(None),
         };
 
@@ -603,17 +634,23 @@ impl H3Pool {
             .lock()
             .expect("h3 pool mutex")
             .get(&key)
-            .map(|connection| (connection.sender.clone(), connection.connection.clone()));
+            .map(|connection| {
+                (
+                    connection.sender.clone(),
+                    connection.connection.clone(),
+                    connection.push.clone(),
+                )
+            });
         if pooled
             .as_ref()
-            .is_some_and(|(_, connection)| connection.close_reason().is_some())
+            .is_some_and(|(_, connection, _)| connection.close_reason().is_some())
         {
             self.evict_connection(&key);
             pooled = None;
         }
 
-        let (sender, zero_rtt) = match pooled {
-            Some((sender, _connection)) => (sender, None),
+        let (sender, zero_rtt, push) = match pooled {
+            Some((sender, _connection, push)) => (sender, None, push),
             None => {
                 let client_config = quic_client_config(origin_tls)?;
                 let (connection, zero_rtt) = match self
@@ -643,7 +680,7 @@ impl H3Pool {
                 let Some(connection) = pooled.get(&key) else {
                     return Ok(OpenStream::Unavailable);
                 };
-                (connection.sender.clone(), zero_rtt)
+                (connection.sender.clone(), zero_rtt, connection.push.clone())
             }
         };
 
@@ -656,7 +693,10 @@ impl H3Pool {
                     match tokio::time::timeout(timeout, accepted).await {
                         Ok(true) => {
                             self.zero_rtt_accepted.fetch_add(1, Ordering::Relaxed);
-                            Ok(OpenStream::Sent(Box::new(stream)))
+                            Ok(OpenStream::Sent(SentStream {
+                                stream: Box::new(stream),
+                                push,
+                            }))
                         }
                         Ok(false) | Err(_) => {
                             self.evict_connection(&key);
@@ -664,7 +704,10 @@ impl H3Pool {
                         }
                     }
                 } else {
-                    Ok(OpenStream::Sent(Box::new(stream)))
+                    Ok(OpenStream::Sent(SentStream {
+                        stream: Box::new(stream),
+                        push,
+                    }))
                 }
             }
             Ok(Err(error)) => {
@@ -756,21 +799,51 @@ impl H3Pool {
                 }
             };
 
+            let push_enabled = self.options().push;
             let (mut driver, sender) = {
                 let mut builder = h3::client::builder();
                 // RFC 9220 needs the extended CONNECT setting on the connection.
                 builder.enable_extended_connect(true);
+                if push_enabled {
+                    builder
+                        .enable_push(H3_MAX_PUSH_ID)
+                        .push_queue_capacity(H3_PUSH_QUEUE);
+                }
                 builder
                     .build(h3_quinn::Connection::new(connection.clone()))
                     .await
                     .context("h3 client handshake")?
+            };
+            // Push streams are accepted by the driver; route each one to the
+            // exchange that promised it.
+            let push = if push_enabled {
+                driver.push_receiver().map(|mut receiver| {
+                    let router = Arc::new(PushRouter::new());
+                    let task_router = Arc::clone(&router);
+                    tokio::spawn(async move {
+                        while let Some(pushed) = receiver.recv().await {
+                            task_router.route(pushed);
+                        }
+                        task_router.close();
+                    });
+                    router
+                })
+            } else {
+                None
             };
             // The h3 driver maintains control streams and QPACK state; it must
             // be polled for the lifetime of the connection.
             tokio::spawn(async move {
                 let _ = driver.wait_idle().await;
             });
-            return Ok((PooledConnection { sender, connection }, zero_rtt));
+            return Ok((
+                PooledConnection {
+                    sender,
+                    connection,
+                    push,
+                },
+                zero_rtt,
+            ));
         }
 
         Err(last_error.unwrap_or_else(|| anyhow!("no QUIC endpoint for {host}:{port}")))
@@ -798,13 +871,134 @@ impl H3Pool {
 /// client body arrives.
 pub struct StreamingRequest {
     stream: H3Stream,
+    push: Option<PushInbox>,
+}
+
+/// A request stream that was successfully opened, plus the connection's push
+/// router when push is enabled.
+struct SentStream {
+    stream: Box<H3Stream>,
+    push: Option<Arc<PushRouter>>,
+}
+
+impl SentStream {
+    fn into_parts(self) -> (H3Stream, Option<Arc<PushRouter>>) {
+        (*self.stream, self.push)
+    }
 }
 
 enum OpenStream {
-    Sent(Box<H3Stream>),
+    Sent(SentStream),
     Unavailable,
     /// The server rejected the 0-RTT attempt; no request bytes were processed.
     ZeroRttRejected,
+}
+
+/// Routes pushed responses from one h3 connection to the exchange that sent
+/// the parent request.
+struct PushRouter {
+    state: Mutex<RouterState>,
+}
+
+struct RouterState {
+    routes: HashMap<StreamId, mpsc::Sender<PushedResponse<h3_quinn::RecvStream, Bytes>>>,
+    /// Pushes that arrived before the parent exchange registered its inbox.
+    pending: Vec<PushedResponse<h3_quinn::RecvStream, Bytes>>,
+    closed: bool,
+}
+
+impl PushRouter {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(RouterState {
+                routes: HashMap::new(),
+                pending: Vec::new(),
+                closed: false,
+            }),
+        }
+    }
+
+    /// Register the inbox for a parent request stream and hand back a receiver
+    /// for any push that arrived before registration.
+    fn register(self: &Arc<Self>, parent: StreamId) -> PushInbox {
+        let (tx, rx) = mpsc::channel(H3_PUSH_QUEUE);
+        let mut state = self.state.lock().expect("h3 push router mutex");
+        if !state.closed {
+            state.routes.insert(parent, tx.clone());
+            let mut index = 0;
+            while index < state.pending.len() {
+                if state.pending[index].parent_stream_id() == parent {
+                    let pushed = state.pending.remove(index);
+                    if tx.try_send(pushed).is_err() {
+                        // Dropped, which resets the push stream.
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+        }
+        PushInbox {
+            rx,
+            router: Arc::clone(self),
+            parent,
+        }
+    }
+
+    fn unregister(&self, parent: StreamId) {
+        self.state
+            .lock()
+            .expect("h3 push router mutex")
+            .routes
+            .remove(&parent);
+    }
+
+    fn route(&self, pushed: PushedResponse<h3_quinn::RecvStream, Bytes>) {
+        let mut state = self.state.lock().expect("h3 push router mutex");
+        if state.closed {
+            return;
+        }
+        if let Some(sender) = state.routes.get(&pushed.parent_stream_id()) {
+            if sender.try_send(pushed).is_err() {
+                // Full or receiver gone: dropping resets the push stream.
+            }
+            return;
+        }
+        if state.pending.len() < H3_PUSH_QUEUE {
+            state.pending.push(pushed);
+        }
+        // Over the cap the push is dropped (and reset) rather than queued.
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().expect("h3 push router mutex");
+        state.closed = true;
+        state.pending.clear();
+        state.routes.clear();
+    }
+}
+
+/// Pushed responses promised by one upstream request.
+///
+/// Dropping the inbox unregisters it from the connection router; unread push
+/// streams are reset.
+pub struct PushInbox {
+    rx: mpsc::Receiver<PushedResponse<h3_quinn::RecvStream, Bytes>>,
+    router: Arc<PushRouter>,
+    parent: StreamId,
+}
+
+impl PushInbox {
+    /// Next pushed response for this parent, or `None` once the connection is
+    /// gone and no push is queued.
+    pub async fn recv(&mut self) -> Option<PushedResponse<h3_quinn::RecvStream, Bytes>> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for PushInbox {
+    fn drop(&mut self) {
+        self.router.unregister(self.parent);
+    }
 }
 
 fn is_idempotent(method: &str) -> bool {
@@ -858,11 +1052,15 @@ impl StreamingRequest {
             .await
             .map_err(|_| anyhow!("h3 response timed out"))?
             .context("read h3 response headers")?;
-        Ok(pending_response(response, self.stream))
+        Ok(pending_response(response, self.stream, self.push))
     }
 }
 
-fn pending_response(response: http::Response<()>, stream: H3Stream) -> PendingResponse {
+fn pending_response(
+    response: http::Response<()>,
+    stream: H3Stream,
+    push: Option<PushInbox>,
+) -> PendingResponse {
     let status = response.status().as_u16();
     let headers = response
         .headers()
@@ -878,6 +1076,7 @@ fn pending_response(response: http::Response<()>, stream: H3Stream) -> PendingRe
         status,
         headers,
         body: stream,
+        push,
     }
 }
 

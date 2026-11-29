@@ -60,6 +60,8 @@ pub struct DaemonConfig {
     pub h3_svcb: bool,
     /// Allow 0-RTT for idempotent upstream HTTP/3 requests.
     pub h3_0rtt: bool,
+    /// Advertise server push and capture pushed responses as child exchanges.
+    pub h3_push: bool,
     pub ca_dir: PathBuf,
     pub capture: PathBuf,
     pub store_dir: PathBuf,
@@ -152,6 +154,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
     pool.h3().configure(htk_core::h3_upstream::H3Options {
         svcb: config.h3_svcb,
         zero_rtt: config.h3_0rtt,
+        push: config.h3_push,
     });
     let proxy_config = ProxyConfig {
         listen: config.proxy,
@@ -441,7 +444,7 @@ fn started_event(exchange: &Exchange, session: &str, sequence: &AtomicU64) -> Ca
             http_version: exchange.protocol.clone(),
             tls: exchange.tls,
             client_address: exchange.client.clone(),
-            parent_exchange_id: String::new(),
+            parent_exchange_id: exchange.parent_exchange_id.clone().unwrap_or_default(),
         })),
     }
 }
@@ -488,6 +491,7 @@ fn to_stored_exchange(exchange: &Exchange) -> StoredExchange {
         response_headers: to_proto_headers(&exchange.response_headers),
         request_body: exchange.request_body.as_ref().map(to_proto_blob),
         response_body: exchange.response_body.as_ref().map(to_proto_blob),
+        parent_exchange_id: exchange.parent_exchange_id.clone().unwrap_or_default(),
     }
 }
 
@@ -1265,6 +1269,7 @@ impl CaptureService for Daemon {
             request_body_bytes: outcome.request_body.len(),
             response_body_bytes: outcome.response.body.len(),
             client: "replay".to_string(),
+            parent_exchange_id: None,
             session_id: None,
             request_body: request_stored,
             response_body: response_stored,
@@ -1929,10 +1934,26 @@ mod tests {
             request_body_bytes: 0,
             response_body_bytes: 0,
             client: "127.0.0.1:5000".to_string(),
+            parent_exchange_id: None,
             session_id: None,
             request_body: None,
             response_body: None,
         }
+    }
+
+    #[test]
+    fn exposes_parent_exchange_id_on_start_and_stored_rows() {
+        let mut child = exchange("GET", "https://example.com/asset.js", 200);
+        child.parent_exchange_id = Some("ex_parent".to_string());
+
+        let started = started_event(&child, "sess_1", &AtomicU64::new(0));
+        let Some(capture_event::Event::Started(started)) = started.event else {
+            panic!("expected a started event");
+        };
+        assert_eq!(started.parent_exchange_id, "ex_parent");
+
+        let stored = to_stored_exchange(&child);
+        assert_eq!(stored.parent_exchange_id, "ex_parent");
     }
 
     #[test]

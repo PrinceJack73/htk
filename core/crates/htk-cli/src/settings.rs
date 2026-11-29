@@ -90,6 +90,9 @@ pub struct AppSettings {
     pub h3_svcb: String,
     /// Allow 0-RTT for idempotent upstream HTTP/3 requests (`on`/`off`).
     pub h3_0rtt: String,
+    /// Advertise `MAX_PUSH_ID` and capture upstream HTTP/3 pushed responses
+    /// as child exchanges (`on`/`off`).
+    pub h3_push: String,
     /// Extra PEM roots trusted for upstream TLS.
     pub upstream_cas: Vec<PathBuf>,
     /// Largest body buffered per exchange for rules and pauses.
@@ -108,6 +111,7 @@ impl Default for AppSettings {
             h3_listen: default_h3_listen(),
             h3_svcb: default_on(),
             h3_0rtt: default_on(),
+            h3_push: default_on(),
             upstream_cas: Vec::new(),
             max_body_bytes: default_max_body_bytes(),
         }
@@ -145,6 +149,7 @@ impl AppSettings {
         }
         parse_switch("h3_svcb", &self.h3_svcb)?;
         parse_switch("h3_0rtt", &self.h3_0rtt)?;
+        parse_switch("h3_push", &self.h3_push)?;
         for path in &self.upstream_cas {
             if path.as_os_str().is_empty() {
                 bail!("upstream_cas entries must not be empty");
@@ -257,6 +262,7 @@ mod tests {
         assert_eq!(settings.h3_listen, "127.0.0.1:8443");
         assert_eq!(settings.h3_svcb, "on");
         assert_eq!(settings.h3_0rtt, "on");
+        assert_eq!(settings.h3_push, "on");
         assert_eq!(settings.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
         settings.validate().expect("defaults are valid");
     }
@@ -316,6 +322,11 @@ mod tests {
             ..Default::default()
         };
         assert!(settings.validate().is_ok());
+        let settings = AppSettings {
+            h3_push: "maybe".to_string(),
+            ..Default::default()
+        };
+        assert!(settings.validate().is_err());
 
         let settings = AppSettings {
             max_frame_payload_bytes: MAX_FRAME_PAYLOAD_CEILING + 1,

@@ -18,7 +18,7 @@ use base64::Engine;
 use bytes::Bytes;
 use htk_core::{
     h3_discovery::{DiscoveryError, DnsRecords, HttpsResolver, RecordKind, SvcRecord},
-    h3_upstream::{H3Options, H3Pool, H3Request},
+    h3_upstream::{H3Options, H3Pool, H3Request, H3_MAX_PUSH_ID},
     init_crypto, Ca, CaptureBus, PauseDecision, PauseStore, ProxyConfig, RuleStore, Store,
     UpstreamPool,
 };
@@ -43,6 +43,8 @@ struct State {
     tcp: Mutex<Vec<Seen>>,
     h3: Mutex<Vec<Seen>>,
     h3_connections: AtomicUsize,
+    /// Last MAX_PUSH_ID advertised by the proxy (None when push is off).
+    max_push_id: Mutex<Option<u64>>,
 }
 
 impl State {
@@ -56,6 +58,10 @@ impl State {
 
     fn h3_seen(&self) -> Vec<Seen> {
         self.h3.lock().expect("h3").clone()
+    }
+
+    fn max_push_id(&self) -> Option<u64> {
+        *self.max_push_id.lock().expect("max push id")
     }
 }
 
@@ -649,6 +655,7 @@ async fn svcb_switch_off_uses_alt_svc_only() {
         H3Options {
             svcb: false,
             zero_rtt: true,
+            push: true,
         },
     )
     .await;
@@ -680,11 +687,20 @@ async fn svcb_switch_off_uses_alt_svc_only() {
 }
 
 #[tokio::test]
-async fn unsolicited_push_promise_cannot_corrupt_the_main_response() {
+async fn pushed_responses_become_child_exchanges() {
     init_crypto();
     let dir = temp_dir("h3-push");
     let (origin, state) = start_origins(&dir, 60).await;
-    let proxy = start_proxy(&dir, trust_origin(&origin.ca), None).await;
+    let (proxy, capture) = start_proxy_with_capture(
+        &dir,
+        trust_origin(&origin.ca),
+        None,
+        None,
+        H3Options::default(),
+        10,
+    )
+    .await;
+    let session = capture.start_session("push").expect("session");
 
     request(proxy, origin.tcp, "GET", "/warm", &[], b"").await;
 
@@ -692,10 +708,15 @@ async fn unsolicited_push_promise_cannot_corrupt_the_main_response() {
     assert!(pushed.starts_with("HTTP/1.1 200"), "{pushed}");
     assert!(
         pushed.ends_with("h3 /push"),
-        "the push stream must not corrupt the main body:\n{pushed}"
+        "the push streams must not corrupt the main body:\n{pushed}"
+    );
+    assert_eq!(
+        state.max_push_id(),
+        Some(H3_MAX_PUSH_ID),
+        "the proxy advertises MAX_PUSH_ID"
     );
 
-    // The connection survives the ignored PUSH_PROMISE and remains pooled.
+    // The connection survives the pushes and remains pooled.
     let after = request(proxy, origin.tcp, "GET", "/after-push", &[], b"").await;
     assert!(after.ends_with("h3 /after-push"), "{after}");
     assert_eq!(state.h3_connections.load(Ordering::Relaxed), 1);
@@ -703,16 +724,191 @@ async fn unsolicited_push_promise_cannot_corrupt_the_main_response() {
     assert_eq!(state.tcp_hits(), 1);
     assert_eq!(state.h3_hits(), 2);
 
-    // Server push is not surfaced as a capture exchange (documented limit):
-    // only the three proxied requests are stored.
     let store = Store::open(&dir.join("store")).expect("store");
+    let parent = wait_for_exchange_suffix(&store, "/push").await;
+    let asset = wait_for_exchange(&store, "/pushed/asset.js").await;
+    let style = wait_for_exchange(&store, "/pushed/style.css").await;
+
+    assert_eq!(
+        asset.parent_exchange_id.as_deref(),
+        Some(parent.id.as_str())
+    );
+    assert_eq!(
+        style.parent_exchange_id.as_deref(),
+        Some(parent.id.as_str())
+    );
+    assert_eq!(asset.protocol, "h3");
+    assert_eq!(asset.client, "h3-push");
+    assert!(asset.tls);
+    assert_eq!(asset.method, "GET");
+    assert_eq!(
+        asset.url,
+        format!("https://{}/pushed/asset.js", parent_authority(&parent))
+    );
+    assert_eq!(asset.status, 200);
+    assert_eq!(asset.response_body_bytes, b"pushed asset".len());
+    assert!(
+        asset
+            .request_headers
+            .iter()
+            .any(|(name, value)| name == "x-pushed" && value == "1"),
+        "PUSH_PROMISE request headers are captured: {:?}",
+        asset.request_headers
+    );
+    assert!(asset
+        .response_headers
+        .iter()
+        .any(|(name, value)| name == "content-type" && value == "text/javascript"));
+    assert!(
+        asset
+            .trailers
+            .iter()
+            .any(|(name, value)| name == "x-push-checksum" && value == "abc"),
+        "pushed response trailers are captured: {:?}",
+        asset.trailers
+    );
+    let body = asset
+        .response_body
+        .as_ref()
+        .and_then(|blob| store.get_blob(&blob.id).expect("blob"))
+        .expect("pushed body");
+    assert_eq!(body, b"pushed asset");
+
+    assert_eq!(style.status, 201);
+    assert_eq!(
+        style
+            .response_headers
+            .iter()
+            .find(|(name, _)| name == "content-type")
+            .map(|(_, value)| value.as_str()),
+        Some("text/css")
+    );
+    assert_eq!(asset.session_id.as_deref(), Some(session.id.as_str()));
+    assert_eq!(style.session_id.as_deref(), Some(session.id.as_str()));
+
+    // Child pushes count toward the session like any other exchange.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if capture
+            .session(&session.id)
+            .expect("session")
+            .is_some_and(|row| row.request_count >= 5)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "session counters did not settle");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn push_off_sends_no_max_push_id_and_records_no_children() {
+    init_crypto();
+    let dir = temp_dir("h3-push-off");
+    let (origin, state) = start_origins(&dir, 60).await;
+    let proxy = start_proxy_with(
+        &dir,
+        trust_origin(&origin.ca),
+        None,
+        None,
+        H3Options {
+            push: false,
+            ..H3Options::default()
+        },
+        10,
+    )
+    .await;
+
+    request(proxy, origin.tcp, "GET", "/warm", &[], b"").await;
+
+    let pushed = request(proxy, origin.tcp, "GET", "/push", &[], b"").await;
+    assert!(pushed.starts_with("HTTP/1.1 200"), "{pushed}");
+    assert!(
+        pushed.ends_with("h3 /push"),
+        "the ignored push must not corrupt the main body:\n{pushed}"
+    );
+    assert_eq!(
+        state.max_push_id(),
+        None,
+        "push off must not advertise MAX_PUSH_ID"
+    );
+
+    // An over-limit, unadvertised promise is ignored too.
+    let over = request(proxy, origin.tcp, "GET", "/push-over", &[], b"").await;
+    assert!(over.starts_with("HTTP/1.1 200"), "{over}");
+    assert!(
+        over.ends_with("h3 /push-over"),
+        "an over-limit promise must not corrupt the main response:\n{over}"
+    );
+
+    // The connection survives the unadvertised PUSH_PROMISE and stays pooled.
+    let after = request(proxy, origin.tcp, "GET", "/after-push", &[], b"").await;
+    assert!(after.ends_with("h3 /after-push"), "{after}");
+    assert_eq!(state.h3_connections.load(Ordering::Relaxed), 1);
+
+    let store = Store::open(&dir.join("store")).expect("store");
+    // Give any (incorrect) background capture a chance to land.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let recent = store.recent(20).expect("recent");
     assert!(
         recent
             .iter()
-            .all(|exchange| !exchange.url.contains("asset.js")),
-        "no push exchange is recorded yet"
+            .all(|exchange| !exchange.url.contains("/pushed/")),
+        "push off must not capture child exchanges ({} rows)",
+        recent.len()
     );
+    assert!(recent
+        .iter()
+        .all(|exchange| exchange.parent_exchange_id.is_none()));
+}
+
+#[tokio::test]
+async fn push_cap_drops_excess_without_panicking() {
+    init_crypto();
+    let dir = temp_dir("h3-push-cap");
+    let (origin, state) = start_origins(&dir, 60).await;
+    let proxy = start_proxy(&dir, trust_origin(&origin.ca), None).await;
+
+    request(proxy, origin.tcp, "GET", "/warm", &[], b"").await;
+    let response = request(proxy, origin.tcp, "GET", "/push-many", &[], b"").await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        response.ends_with("h3 /push-many"),
+        "excess pushes must not corrupt the main response:\n{response}"
+    );
+
+    let store = Store::open(&dir.join("store")).expect("store");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let captured = store
+            .recent(64)
+            .expect("recent")
+            .into_iter()
+            .filter(|exchange| exchange.url.contains("/many/"))
+            .count();
+        if captured >= H3_MAX_PUSH_ID as usize {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "only {captured} capped pushes were captured"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Allow a (buggy) seventeenth child to land before asserting the cap.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let captured = store
+        .recent(64)
+        .expect("recent")
+        .into_iter()
+        .filter(|exchange| exchange.url.contains("/many/"))
+        .count();
+    assert_eq!(captured, H3_MAX_PUSH_ID as usize, "push capture is capped");
+
+    // The connection is still healthy after the dropped stream.
+    let after = request(proxy, origin.tcp, "GET", "/after-push", &[], b"").await;
+    assert!(after.ends_with("h3 /after-push"), "{after}");
+    assert_eq!(state.h3_connections.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
@@ -1057,6 +1253,8 @@ async fn accept_h3(endpoint: Endpoint, state: Arc<State>) {
             loop {
                 match connection.accept().await {
                     Ok(Some(resolver)) => {
+                        *state.max_push_id.lock().expect("max push id") =
+                            connection.peer_max_push_id();
                         let state = Arc::clone(&state);
                         let push = push.clone();
                         tokio::spawn(async move {
@@ -1111,22 +1309,102 @@ async fn serve_h3(
     state.h3.lock().expect("h3").push(Seen {
         method: method.clone(),
         path: path.clone(),
-        authority,
+        authority: authority.clone(),
         headers,
         body: body.clone(),
     });
 
-    if path == "/push" {
-        // A non-compliant push: the proxy never advertises MAX_PUSH_ID. The
-        // client must ignore PUSH_PROMISE + the push stream without disturbing
-        // the main response.
+    if path == "/push-over" {
+        // A non-compliant push ID: with push disabled the client must ignore
+        // the promise and stream without disturbing the main response.
         let promised = http::Request::builder()
             .method("GET")
-            .uri(format!("https://127.0.0.1{path}/asset.js"))
+            .uri(format!("https://{authority}/pushed-over/asset.js"))
+            .body(())
+            .expect("promised request");
+        let _ = stream.send_push_promise(99, promised).await;
+        let payload = Bytes::from_static(b"h3 /push-over");
+        let response = http::Response::builder()
+            .status(200)
+            .header("x-origin", "h3")
+            .header("content-length", payload.len())
+            .body(())
+            .expect("response");
+        if stream.send_response(response).await.is_err() {
+            return;
+        }
+        let _ = stream.send_data(payload).await;
+        let _ = stream.finish().await;
+        let push_response = http::Response::builder()
+            .status(200)
+            .header("content-type", "text/javascript")
+            .body(())
+            .expect("push response");
+        let _ = push
+            .push(99, push_response, Bytes::from_static(b"over-limit"))
+            .await;
+        return;
+    }
+
+    if path == "/push-many" {
+        // 17 valid pushes (id 0..=16) against a queue of 16: the last is
+        // stopped and dropped, the connection and main response survive.
+        for push_id in 0..=H3_MAX_PUSH_ID {
+            let promised = http::Request::builder()
+                .method("GET")
+                .uri(format!("https://{authority}/many/{push_id}.txt"))
+                .body(())
+                .expect("promised request");
+            if stream.send_push_promise(push_id, promised).await.is_err() {
+                return;
+            }
+        }
+        let payload = Bytes::from_static(b"h3 /push-many");
+        let response = http::Response::builder()
+            .status(200)
+            .header("x-origin", "h3")
+            .header("content-length", payload.len())
+            .body(())
+            .expect("response");
+        if stream.send_response(response).await.is_err() {
+            return;
+        }
+        let _ = stream.send_data(payload).await;
+        let _ = stream.finish().await;
+        for push_id in 0..=H3_MAX_PUSH_ID {
+            let push_response = http::Response::builder()
+                .status(200)
+                .body(())
+                .expect("push response");
+            let body = Bytes::from(format!("many {push_id}"));
+            if push.push(push_id, push_response, body).await.is_err() {
+                return;
+            }
+        }
+        return;
+    }
+
+    if path == "/push" {
+        // A compliant origin pushes two assets for this request. The proxy
+        // advertises MAX_PUSH_ID and captures both as child exchanges.
+        let promised = http::Request::builder()
+            .method("GET")
+            .uri(format!("https://{authority}/pushed/asset.js"))
             .header("x-pushed", "1")
             .body(())
             .expect("promised request");
-        let _ = stream.send_push_promise(0, promised).await;
+        if stream.send_push_promise(0, promised).await.is_err() {
+            return;
+        }
+        let promised = http::Request::builder()
+            .method("GET")
+            .uri(format!("https://{authority}/pushed/style.css"))
+            .header("x-pushed", "2")
+            .body(())
+            .expect("promised request");
+        if stream.send_push_promise(1, promised).await.is_err() {
+            return;
+        }
 
         let payload = Bytes::from_static(b"h3 /push");
         let response = http::Response::builder()
@@ -1146,8 +1424,24 @@ async fn serve_h3(
             .header("content-type", "text/javascript")
             .body(())
             .expect("push response");
+        let mut push_trailers = http::HeaderMap::new();
+        push_trailers.insert("x-push-checksum", "abc".parse().expect("trailer"));
         let _ = push
-            .push(0, push_response, Bytes::from_static(b"pushed asset"))
+            .push_with_trailers(
+                0,
+                push_response,
+                Bytes::from_static(b"pushed asset"),
+                push_trailers,
+            )
+            .await;
+
+        let push_response = http::Response::builder()
+            .status(201)
+            .header("content-type", "text/css")
+            .body(())
+            .expect("push response");
+        let _ = push
+            .push(1, push_response, Bytes::from_static(b"body{color:red}"))
             .await;
         return;
     }
@@ -1237,6 +1531,19 @@ async fn start_proxy_with(
     options: H3Options,
     timeout_secs: u64,
 ) -> SocketAddr {
+    start_proxy_with_capture(dir, upstream_tls, rules, resolver, options, timeout_secs)
+        .await
+        .0
+}
+
+async fn start_proxy_with_capture(
+    dir: &Path,
+    upstream_tls: Arc<rustls::ClientConfig>,
+    rules: Option<Arc<RuleStore>>,
+    resolver: Option<Arc<dyn HttpsResolver>>,
+    options: H3Options,
+    timeout_secs: u64,
+) -> (SocketAddr, CaptureBus) {
     let probe = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("reserve port");
@@ -1252,11 +1559,12 @@ async fn start_proxy_with(
         pool.h3().set_resolver(resolver);
     }
 
+    let proxy_capture = capture.clone();
     tokio::spawn(async move {
         let _ = htk_core::run(ProxyConfig {
             listen: addr,
             ca,
-            capture,
+            capture: proxy_capture,
             timeout: Duration::from_secs(timeout_secs),
             max_body_bytes: 2 * 1024 * 1024,
             pool,
@@ -1269,7 +1577,7 @@ async fn start_proxy_with(
 
     for _ in 0..200 {
         if TcpStream::connect(addr).await.is_ok() {
-            return addr;
+            return (addr, capture);
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -1416,6 +1724,35 @@ async fn wait_for_exchange(store: &Store, path: &str) -> htk_core::Exchange {
         assert!(Instant::now() < deadline, "exchange {path} not captured");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+async fn wait_for_exchange_suffix(store: &Store, suffix: &str) -> htk_core::Exchange {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(exchange) = store
+            .recent(50)
+            .expect("recent")
+            .into_iter()
+            .find(|exchange| exchange.url.ends_with(suffix))
+        {
+            return exchange;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "exchange with suffix {suffix} not captured"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn parent_authority(parent: &htk_core::Exchange) -> String {
+    parent
+        .url
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("127.0.0.1")
+        .to_string()
 }
 
 async fn unused_udp_port() -> u16 {

@@ -243,6 +243,7 @@ impl ImportEntry {
             request_body_bytes: self.request_body.len(),
             response_body_bytes: self.response_body.len(),
             client: "har".to_string(),
+            parent_exchange_id: None,
             session_id: Some(session.id.clone()),
             request_body,
             response_body,

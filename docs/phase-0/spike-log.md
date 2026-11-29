@@ -80,7 +80,7 @@ Recorded measurements and findings. Update after every spike run.
   `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` are clean; the
   ignored scale run was executed once.
 
-## S1ag — HTTP/3 discovery (SVCB/HTTPS), 0-RTT, push boundary: **PASS (push safely bounded)**
+## S1ag — HTTP/3 discovery (SVCB/HTTPS), 0-RTT, push capture: **PASS**
 
 - **SVCB/HTTPS discovery.** `h3_discovery` queries `HTTPS <origin>` and falls back to `SVCB`
   when the `HTTPS` answer is empty/errors. Records are decoded through `hickory-resolver` 0.26.3
@@ -95,20 +95,26 @@ Recorded measurements and findings. Update after every spike run.
   acceptance keeps the early-data request, rejection discards it and retries exactly once at
   1-RTT. POST/PUT/DELETE, CONNECT/WebSockets and bodies never opt in. Switch: `--h3-0rtt on|off`
   (default on) and `h3_0rtt`. The direct client listener still has no downstream 0-RTT.
-- **Server push.** The vendored `h3` fork gained `PushSender`/`send_push_promise` and a push
-  uni-stream header; the fix also uncovered and corrected an upstream PUSH_PROMISE double-encode
-  that desynchronised the request stream. The client does **not** advertise `MAX_PUSH_ID`, ignores
-  a PUSH_PROMISE that precedes/arrives with the response, and drops the push stream, so a
-  non-compliant origin cannot crash or corrupt the main response. Capturing pushed responses as
-  child exchanges (`parent_exchange_id`), persisting them and relaying them is **not** implemented:
-  `h3` 0.0.8 has no client push-stream API tied to a parent, the store has no parent column, and
-  there is no downstream push path. That is the documented boundary rather than a claim of support.
+- **Server push (S1ah).** The vendored `h3` fork implements the client half of RFC 9114 push.
+  `Builder::enable_push(16)` sends `MAX_PUSH_ID(16)` directly after `SETTINGS`; PUSH_PROMISE is
+  decoded, validated (over-limit/duplicate IDs are `H3_ID_ERROR`/`H3_GENERAL_PROTOCOL_ERROR`) and
+  tied to the parent request stream. Accepted push streams are buffered (bounded at 16, then
+  `H3_REQUEST_CANCELLED`) until their promise is known and surfaced as `PushedResponse` through
+  `Connection::push_receiver()` (`recv_response`/`recv_data`/`recv_trailers`). The proxy records
+  each one as a child exchange: `parent_exchange_id`, promised method/URL/request headers,
+  response status/headers/trailers and a `max_body_bytes`-bounded body, `protocol=h3`,
+  `client=h3-push`. `--h3-push on|off` (default on) / `h3_push` controls it; off sends no
+  `MAX_PUSH_ID` and ignores promises safely. Pushes are captured only, never relayed to the
+  proxy's client. `parent_exchange_id` is a migrated SQLite column, counted in session totals and
+  pruned with the parent.
 - Verified: `tests/h3_upstream.rs` (SVCB first request + IP hint target, SVCB preference, miss →
   Alt-Svc, failed-SVCB suppression, TTL re-query, switch off, 0-RTT ticket reuse, POST opt-out,
-  PUSH_PROMISE safety with the pooled connection still usable), `h3_discovery` unit tests
-  (priorities, alpn/no-default-alpn, port/hints, alias, malformed/empty, negative and positive
-  TTL, IP literals). `cargo fmt --check`, clippy `-D warnings`, the workspace tests and the
-  ignored scale test are green.
+  two pushed responses as children with parent/session/body/trailers, push-off with no
+  `MAX_PUSH_ID` and no children, over-limit promise safety with the pooled connection still
+  usable), store migration/prune tests, `h3_discovery` unit tests (priorities,
+  alpn/no-default-alpn, port/hints, alias, malformed/empty, negative and positive TTL,
+  IP literals). `cargo fmt --check`, clippy `-D warnings`, the workspace tests and the ignored
+  scale test are green.
 
 ## S1af — HTTP/3 WebSockets (RFC 9220, vendored `h3` patch): **PASS**
 

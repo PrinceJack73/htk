@@ -107,6 +107,10 @@ enum Command {
         /// default `on`). Non-idempotent requests never use 0-RTT.
         #[arg(long, value_enum)]
         h3_0rtt: Option<OnOff>,
+        /// Advertise server push to h3 origins and capture pushed responses
+        /// as child exchanges (`on`/`off`, default `on`, capped at 16).
+        #[arg(long, value_enum)]
+        h3_push: Option<OnOff>,
         /// Directory for the generated CA.
         #[arg(long, default_value = "~/.htk/ca")]
         ca_dir: String,
@@ -480,6 +484,7 @@ async fn main() -> Result<()> {
             h3_listen,
             h3_svcb,
             h3_0rtt,
+            h3_push,
             ca_dir,
             capture,
             store_dir,
@@ -513,6 +518,10 @@ async fn main() -> Result<()> {
                 Some(value) => value.enabled(),
                 None => settings::parse_switch("h3_0rtt", &settings.h3_0rtt)?,
             };
+            let h3_push = match h3_push {
+                Some(value) => value.enabled(),
+                None => settings::parse_switch("h3_push", &settings.h3_push)?,
+            };
             let max_sessions = max_sessions.unwrap_or(settings.max_sessions);
             let max_session_exchanges =
                 max_session_exchanges.unwrap_or(settings.max_session_exchanges);
@@ -542,6 +551,7 @@ async fn main() -> Result<()> {
                 h3_listen,
                 h3_svcb,
                 h3_0rtt,
+                h3_push,
                 ca_dir: expand(ca_dir),
                 capture: expand(capture),
                 store_dir: expand(store_dir),
@@ -1067,14 +1077,27 @@ mod tests {
 
     #[test]
     fn daemon_accepts_h3_switches() {
-        let cli = Cli::try_parse_from(["htk", "daemon", "--h3-svcb", "off", "--h3-0rtt", "on"])
-            .expect("parse");
+        let cli = Cli::try_parse_from([
+            "htk",
+            "daemon",
+            "--h3-svcb",
+            "off",
+            "--h3-0rtt",
+            "on",
+            "--h3-push",
+            "off",
+        ])
+        .expect("parse");
         match cli.command {
             Command::Daemon {
-                h3_svcb, h3_0rtt, ..
+                h3_svcb,
+                h3_0rtt,
+                h3_push,
+                ..
             } => {
                 assert_eq!(h3_svcb, Some(OnOff::Off));
                 assert_eq!(h3_0rtt, Some(OnOff::On));
+                assert_eq!(h3_push, Some(OnOff::Off));
             }
             _ => panic!("expected a daemon command"),
         }
