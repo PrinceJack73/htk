@@ -3,7 +3,22 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.3.1] — 2026-11-29
+
+Completes HTTP/3 server push capture.
+
+- The vendored h3 client advertises `MAX_PUSH_ID` (16 by default), accepts push
+  streams, and exposes promises to the proxy.
+- Pushed responses are captured as child exchanges with `parent_exchange_id`, the
+  promised URL/method/headers, response status/headers/trailers/body (bounded by
+  `max_body_bytes`), `protocol=h3` and `client=h3-push`.
+- Pushes are capture-only; the proxy does not relay them downstream.
+- Config: `--h3-push on|off` / `h3_push` (Settings), cap 16 per exchange.
+- Store migration adds `exchanges.parent_exchange_id` + index; child rows follow
+  parent pruning and session deletion.
+
 ## [0.3.0] — 2026-11-29
+
 
 ### HTTP/3
 
@@ -102,8 +117,8 @@ First packaged desktop release: a macOS app with the daemon inside the bundle.
   documented secrets. There is no auto-update/Sparkle feed and no Mac App Store path.
 - The app is macOS-only for now; Windows/Linux and the mobile companions are later work.
 - WebSockets over HTTP/3 and push handling rely on the vendored `h3` 0.0.8 fork until upstream
-  adds the protocol/push APIs. Pushed responses are not captured as child exchanges, and leading
-  dots in SVCB target names are treated as absolute rather than searched in the parent domain.
+  adds the protocol/push APIs. Leading dots in SVCB target names are treated as absolute rather
+  than searched in the parent domain.
 - SVCB discovery uses the system resolver (no DoH/DoT configuration of its own).
 - See [`docs/phase-2/README.md`](docs/phase-2/README.md#gaps) for remaining product gaps.
 
