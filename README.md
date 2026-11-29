@@ -71,6 +71,18 @@ cargo run -p htk-cli -- tail --host example.com --method GET --status 2
 
 Use `--grpc 127.0.0.1:8090` on the daemon (and `--grpc` on `tail`) for TCP, which is required on Windows.
 
+### HTTP/3 clients
+
+`htk daemon` also listens for HTTP/3 on `--h3-listen` (default `127.0.0.1:8443`,
+UDP; pass `--h3-listen off` to disable it). This is a **direct QUIC endpoint**,
+not a proxy hop: an HTTP system proxy cannot carry HTTP/3, so point an
+HTTP/3-capable client at `https://127.0.0.1:8443` explicitly and trust
+`~/.htk/ca/ca.pem`. Requests must use absolute-form or carry `:authority`; the
+scheme selects upstream TLS. Bodies are buffered for v1, upstream h3 is used
+only when an origin advertises it via `Alt-Svc`, and breakpoints/WebSocket
+upgrades are not available over h3 yet. A bind failure only disables the h3
+listener; the h1/h2 proxy keeps running.
+
 Recording is explicit:
 
 ```sh

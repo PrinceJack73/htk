@@ -13,7 +13,7 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use h2::{server::SendResponse, RecvStream, SendStream};
 use http::{HeaderName, HeaderValue};
 use tokio::{
@@ -24,7 +24,7 @@ use tracing::{debug, warn};
 
 use super::*;
 use crate::{
-    h2_upstream,
+    h2_upstream, h3_upstream,
     rules::{MockWebSocket, Rule, RuleActions},
     upstream::UpstreamKey,
     ws::{CapturedFrame, FrameObserver},
@@ -1290,20 +1290,21 @@ async fn stream_h2_body(
         .unwrap_or_default())
 }
 
-struct Fetched {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Body,
-    protocol: &'static str,
+pub(crate) struct Fetched {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Body,
+    pub(crate) protocol: &'static str,
 }
 
-enum Body {
+pub(crate) enum Body {
     H1(H1Body),
     H2(RecvStream),
+    H3(Box<h3_upstream::H3Stream>),
 }
 
 impl Body {
-    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+    pub(crate) async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
         match self {
             Body::H1(body) => body.next_chunk().await,
             Body::H2(recv) => {
@@ -1316,21 +1317,43 @@ impl Body {
                     .context("release h2 capacity")?;
                 Ok(Some(chunk.to_vec()))
             }
+            Body::H3(stream) => {
+                let Some(mut chunk) = stream.recv_data().await.context("read h3 body")? else {
+                    return Ok(None);
+                };
+                let length = chunk.remaining();
+                Ok(Some(chunk.copy_to_bytes(length).to_vec()))
+            }
         }
     }
 
-    fn into_reusable(self) -> Option<Upstream> {
+    pub(crate) fn into_reusable(self) -> Option<Upstream> {
         match self {
             Body::H1(body) => body.into_reusable(),
-            Body::H2(_) => None,
+            Body::H2(_) | Body::H3(_) => None,
         }
     }
 
-    async fn take_trailers(&mut self) -> Result<Vec<(String, String)>> {
+    pub(crate) async fn take_trailers(&mut self) -> Result<Vec<(String, String)>> {
         match self {
             Body::H1(body) => Ok(body.take_trailers()),
             Body::H2(recv) => {
                 let Some(headers) = recv.trailers().await.context("read h2 trailers")? else {
+                    return Ok(Vec::new());
+                };
+                Ok(headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.as_str().to_string(),
+                            String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                        )
+                    })
+                    .collect())
+            }
+            Body::H3(stream) => {
+                let Some(headers) = stream.recv_trailers().await.context("read h3 trailers")?
+                else {
                     return Ok(Vec::new());
                 };
                 Ok(headers
@@ -1352,7 +1375,7 @@ enum ChunkState {
     Data(usize),
 }
 
-struct H1Body {
+pub(crate) struct H1Body {
     reader: FramedReader<Upstream>,
     framing: Framing,
     remaining: usize,
@@ -1462,6 +1485,81 @@ impl H1Body {
     }
 }
 
+/// Fetch a response for the client-facing HTTP/3 listener.
+///
+/// A fresh Alt-Svc advertisement is tried first; a failure before the request
+/// headers leave evicts the entry and falls back to h1/h2. h1/h2 responses are
+/// still inspected for Alt-Svc so the *next* request can use h3.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_with_h3(
+    host: &str,
+    port: u16,
+    tls: bool,
+    path: &str,
+    method: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    trailers: &[(String, String)],
+    config: &ProxyConfig,
+) -> Result<Fetched> {
+    if tls {
+        if let Some(target) = config.pool.h3().fresh_target(host, port) {
+            let origin_tls = config.origin_tls()?;
+            match config
+                .pool
+                .h3()
+                .send_request(
+                    &origin_tls,
+                    h3_upstream::H3Request {
+                        method,
+                        host,
+                        port,
+                        connect_host: &target.host,
+                        connect_port: target.port,
+                        path,
+                        headers,
+                        body,
+                        trailers,
+                        timeout: config.timeout,
+                    },
+                )
+                .await
+            {
+                Ok(Some(pending)) => {
+                    config
+                        .pool
+                        .h3()
+                        .observe_alt_svc(host, port, &pending.headers);
+                    return Ok(Fetched {
+                        status: pending.status,
+                        headers: pending.headers,
+                        body: Body::H3(Box::new(pending.body)),
+                        protocol: "h3",
+                    });
+                }
+                // Nothing was sent: forget the advertisement and use h1/h2 once.
+                Ok(None) => {
+                    config.pool.h3().evict_origin(host, port);
+                    debug!(host, port, "h3 unavailable; falling back to h1/h2");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    let fetched = fetch(
+        host, port, tls, path, method, headers, body, trailers, config,
+    )
+    .await?;
+    if tls {
+        config
+            .pool
+            .h3()
+            .observe_alt_svc(host, port, &fetched.headers);
+    }
+    Ok(fetched)
+}
+
 /// Fetch a response for an h2 client stream from the origin, preferring h2.
 #[allow(clippy::too_many_arguments)]
 async fn fetch(
@@ -1519,7 +1617,7 @@ async fn fetch(
         let from_pool = pooled.is_some();
         let negotiated = match pooled {
             Some(upstream) => Negotiated::H1(upstream),
-            None => connect_negotiated(host, port, true, !force_h1, &origin_tls).await?,
+            None => connect_negotiated(host, port, tls, !force_h1, &origin_tls).await?,
         };
 
         match negotiated {

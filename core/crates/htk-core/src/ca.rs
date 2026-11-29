@@ -8,6 +8,7 @@ use std::{
     net::IpAddr,
     path::Path,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -100,6 +101,41 @@ impl Ca {
             .with_cert_resolver(resolver);
         config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
         Ok(TlsAcceptor::from(Arc::new(config)))
+    }
+
+    /// QUIC server TLS configuration for the client-facing HTTP/3 listener.
+    ///
+    /// TLS 1.3 only with ALPN `h3`, no client auth and no 0-RTT, reusing the
+    /// same per-SNI leaf resolver as the TCP MITM acceptor. `fallback_host` is
+    /// the certificate identity for clients that send no SNI (for example
+    /// literal IP addresses).
+    pub fn quic_server_config(
+        self: &Arc<Self>,
+        fallback_host: Option<&str>,
+    ) -> Result<quinn::ServerConfig> {
+        // The QUIC config is built from the ring provider, which must be
+        // installed before rustls resolves a default.
+        crate::init_crypto();
+        let resolver = Arc::new(CaResolver {
+            ca: Arc::clone(self),
+            fallback: fallback_host.map(str::to_string),
+        });
+        let mut tls = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        tls.max_early_data_size = 0;
+        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+            .map_err(|error| anyhow::anyhow!("build QUIC server TLS config: {error}"))?;
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        let mut transport = quinn::TransportConfig::default();
+        let idle = Duration::from_secs(60)
+            .try_into()
+            .map_err(|error| anyhow::anyhow!("QUIC idle timeout: {error}"))?;
+        transport.max_idle_timeout(Some(idle));
+        transport.keep_alive_interval(Some(Duration::from_secs(10)));
+        config.transport_config(Arc::new(transport));
+        Ok(config)
     }
 
     fn leaf_for(&self, host: &str) -> Option<Arc<CertifiedKey>> {

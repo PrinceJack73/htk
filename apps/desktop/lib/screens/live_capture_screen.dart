@@ -1214,6 +1214,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         return _SettingsPage(
           proxyHost: source?.daemon?.proxyHost,
           proxyPort: source?.daemon?.proxyPort,
+          h3Address: source?.daemon?.h3Address,
           caPath: source?.daemon?.caPath,
           viewsPath: _viewsStore.path,
           connected: source?.connected ?? false,
@@ -3176,6 +3177,7 @@ class _SettingsPage extends StatelessWidget {
   const _SettingsPage({
     required this.proxyHost,
     required this.proxyPort,
+    required this.h3Address,
     required this.caPath,
     required this.viewsPath,
     required this.connected,
@@ -3183,6 +3185,7 @@ class _SettingsPage extends StatelessWidget {
 
   final String? proxyHost;
   final int? proxyPort;
+  final String? h3Address;
   final String? caPath;
   final String viewsPath;
   final bool connected;
@@ -3193,6 +3196,9 @@ class _SettingsPage extends StatelessWidget {
     final endpoint = proxyHost == null || proxyHost!.isEmpty
         ? 'Not connected'
         : '$proxyHost:${proxyPort ?? 0}';
+    final h3Endpoint = h3Address == null || h3Address!.isEmpty
+        ? 'Disabled'
+        : h3Address!;
     return ColoredBox(
       key: const ValueKey('settings-page'),
       color: c.canvas,
@@ -3220,6 +3226,13 @@ class _SettingsPage extends StatelessWidget {
                         value: endpoint,
                         trailing: connected ? 'Connected' : 'Offline',
                         trailingColor: connected ? c.signal : c.textTertiary,
+                      ),
+                      const Hairline(),
+                      _SettingsRow(
+                        label: 'HTTP/3 (QUIC)',
+                        value: h3Endpoint,
+                        trailing: h3Endpoint == 'Disabled' ? null : 'Direct',
+                        trailingColor: c.textTertiary,
                       ),
                       const Hairline(),
                       _SettingsRow(label: 'Store path', value: '~/.htk/store'),

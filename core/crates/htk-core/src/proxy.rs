@@ -21,7 +21,7 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
-mod h2_server;
+pub(crate) mod h2_server;
 
 use crate::{
     ca::{client_config, Ca},
@@ -33,6 +33,7 @@ use crate::{
     ws::{CapturedFrame, FrameObserver},
 };
 
+#[derive(Clone)]
 pub struct ProxyConfig {
     pub listen: SocketAddr,
     pub ca: Arc<Ca>,
@@ -903,14 +904,14 @@ where
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Framing {
+pub(crate) enum Framing {
     Empty,
     Length(usize),
     Chunked,
     UntilClose,
 }
 
-fn response_framing(method: &str, status: u16, headers: &[(String, String)]) -> Framing {
+pub(crate) fn response_framing(method: &str, status: u16, headers: &[(String, String)]) -> Framing {
     if method.eq_ignore_ascii_case("HEAD")
         || status == 204
         || status == 304
@@ -1804,7 +1805,7 @@ where
 
 /// Upper bound on an upstream body buffered for a rule override. Larger
 /// bodies relay untouched so a rule cannot exhaust memory.
-const MAX_OVERRIDE_BODY: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_OVERRIDE_BODY: usize = 10 * 1024 * 1024;
 
 struct OverrideRelay {
     body_bytes: usize,
@@ -1818,10 +1819,10 @@ struct OverrideRelay {
 }
 
 /// A body after rule/pause rewriting, ready to send.
-struct RewrittenBody {
-    body: Vec<u8>,
+pub(crate) struct RewrittenBody {
+    pub(crate) body: Vec<u8>,
     /// The body no longer matches the upstream Content-Encoding.
-    replaced: bool,
+    pub(crate) replaced: bool,
 }
 
 fn is_multipart(content_type: Option<&str>) -> bool {
@@ -1835,7 +1836,7 @@ fn is_multipart(content_type: Option<&str>) -> bool {
 
 /// Whether replacing the body should also retag a multipart payload. The
 /// original `content-type` decides, unless a rule/decision sets one explicitly.
-fn replace_multipart_content_type(original: Option<&str>, explicit: bool) -> bool {
+pub(crate) fn replace_multipart_content_type(original: Option<&str>, explicit: bool) -> bool {
     is_multipart(original) && !explicit
 }
 
@@ -1867,7 +1868,7 @@ fn finish_rewritten_headers(
 }
 
 /// Apply the accumulated rule response actions to a fully buffered body.
-fn rewrite_response_for_rules(
+pub(crate) fn rewrite_response_for_rules(
     status: &mut u16,
     headers: &mut Vec<(String, String)>,
     payload: Vec<u8>,
@@ -2924,7 +2925,7 @@ const MAX_DECODED_BODY: usize = 4 * 1024 * 1024;
 /// Apply `Content-Encoding` in reverse order (gzip, br, …). Returns the input
 /// unchanged when any step is unsupported or fails, so capture never loses the
 /// bytes the origin actually sent.
-fn decode_content_encoding(body: Vec<u8>, header: Option<&str>) -> Vec<u8> {
+pub(crate) fn decode_content_encoding(body: Vec<u8>, header: Option<&str>) -> Vec<u8> {
     let Some(value) = header else {
         return body;
     };
@@ -2983,30 +2984,34 @@ fn read_limited<R: Read>(mut reader: R) -> Option<Vec<u8>> {
     }
 }
 
-struct ExchangeMeta {
-    id: String,
-    started_at: String,
-    started: Instant,
-    method: String,
-    url: String,
-    tls: bool,
-    peer: SocketAddr,
-    headers: Vec<(String, String)>,
-    request_body: Option<BlobRef>,
-    request_body_len: usize,
-    request_trailers: Vec<(String, String)>,
+pub(crate) struct ExchangeMeta {
+    pub(crate) id: String,
+    pub(crate) started_at: String,
+    pub(crate) started: Instant,
+    pub(crate) method: String,
+    pub(crate) url: String,
+    pub(crate) tls: bool,
+    pub(crate) peer: SocketAddr,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) request_body: Option<BlobRef>,
+    pub(crate) request_body_len: usize,
+    pub(crate) request_trailers: Vec<(String, String)>,
 }
 
-struct RecordedResponse<'a> {
-    status: u16,
-    headers: &'a [(String, String)],
-    body_bytes: usize,
-    body: Option<BlobRef>,
-    trailers: &'a [(String, String)],
-    protocol: &'static str,
+pub(crate) struct RecordedResponse<'a> {
+    pub(crate) status: u16,
+    pub(crate) headers: &'a [(String, String)],
+    pub(crate) body_bytes: usize,
+    pub(crate) body: Option<BlobRef>,
+    pub(crate) trailers: &'a [(String, String)],
+    pub(crate) protocol: &'static str,
 }
 
-fn record_exchange(meta: &ExchangeMeta, response: RecordedResponse<'_>, config: &ProxyConfig) {
+pub(crate) fn record_exchange(
+    meta: &ExchangeMeta,
+    response: RecordedResponse<'_>,
+    config: &ProxyConfig,
+) {
     let RecordedResponse {
         status,
         headers: response_headers,
@@ -3062,7 +3067,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_upstream_request(
+pub(crate) fn build_upstream_request(
     method: &str,
     path: &str,
     headers: &[(String, String)],
@@ -3263,7 +3268,7 @@ fn parse_absolute(target: &str) -> Result<AbsoluteUrl> {
     })
 }
 
-fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
+pub(crate) fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
     if let Some((host, port)) = authority.rsplit_once(':') {
         if let Ok(port) = port.parse::<u16>() {
             return (host.trim_matches(['[', ']']).to_string(), port);
@@ -3272,7 +3277,7 @@ fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
     (authority.trim_matches(['[', ']']).to_string(), default_port)
 }
 
-fn format_url(host: &str, port: u16, tls: bool, path: &str) -> String {
+pub(crate) fn format_url(host: &str, port: u16, tls: bool, path: &str) -> String {
     let scheme = if tls { "https" } else { "http" };
     let default_port = if tls { 443 } else { 80 };
     if port == default_port {
@@ -3306,7 +3311,7 @@ async fn connect_upstream(host: &str, port: u16) -> Result<TcpStream> {
     Err(last.unwrap_or_else(|| anyhow!("could not connect to {host}:{port}")))
 }
 
-fn header(headers: &[(String, String)], name: &str) -> Option<String> {
+pub(crate) fn header(headers: &[(String, String)], name: &str) -> Option<String> {
     headers
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))

@@ -142,6 +142,29 @@ response, expiry, fallback) rather than a throughput comparison. The main cost
 of the slice relative to h2 is the buffered request body, which is also the
 reason rule-matched uploads are kept on h1/h2 for v1.
 
+## HTTP/3 client side (direct QUIC endpoint)
+
+`--h3-listen` (default `127.0.0.1:8443`, `off` disables) starts a second,
+client-facing listener on UDP. It is deliberately not part of the TCP system
+proxy path: a system HTTP proxy cannot carry HTTP/3, so a client must be
+configured to use `https://<addr>` directly and trust the MITM CA. The daemon
+never routes h3 through `CONNECT`.
+
+| Path | Behaviour |
+|---|---|
+| TLS | 1.3 only, ALPN `h3`, MITM CA leaf per SNI (bound-address fallback for IP/no-SNI clients), no client auth, 0-RTT off |
+| Request target | absolute `https://host/path` or origin-form with `:authority`; `http` scheme selects a plaintext h1 upstream |
+| Request body/trailers | **buffered** for v1; captured only up to `max_body_bytes`, forwarded in full |
+| Upstream | h1/h2 through the shared forwarder; a fresh Alt-Svc entry selects the pooled h3 transport and is captured as `protocol=h3` |
+| Response | headers stream immediately, DATA is flow-controlled, h3 trailers are relayed as h3 trailers |
+| Response overrides | buffered up to the existing 10 MiB cap; a larger body relays untouched (same warning as h1/h2) |
+| Rules | same matching/order as the other client paths; delay, header set/remove, redirect, HTTP mock, request-body rewrite and response status/body overrides apply |
+| Not supported | request/response breakpoints, WebSocket/extended CONNECT (answers 501, including `mock_websocket`), upstream h3 without Alt-Svc, IPv6 Alt-Svc authorities |
+| Failure | listener bind failure only warns; the TCP proxy and daemon continue |
+
+`DaemonStatus.h3_address` reports the configured UDP endpoint (empty when
+disabled) so the desktop Settings page can show it read-only.
+
 ## Configurable budgets
 
 | Flag | Default | Meaning |

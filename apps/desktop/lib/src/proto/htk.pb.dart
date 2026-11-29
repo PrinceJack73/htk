@@ -27,12 +27,14 @@ class DaemonStatus extends $pb.GeneratedMessage {
     $core.int? proxyPort,
     $core.String? caPath,
     $core.String? storePath,
+    $core.String? h3Address,
   }) {
     final result = DaemonStatus._();
     if (proxyHost != null) result.proxyHost = proxyHost;
     if (proxyPort != null) result.proxyPort = proxyPort;
     if (caPath != null) result.caPath = caPath;
     if (storePath != null) result.storePath = storePath;
+    if (h3Address != null) result.h3Address = h3Address;
     return result;
   }
 
@@ -53,6 +55,7 @@ class DaemonStatus extends $pb.GeneratedMessage {
     ..aI(2, _omitFieldNames ? '' : 'proxyPort', fieldType: $pb.PbFieldType.OU3)
     ..aOS(3, _omitFieldNames ? '' : 'caPath')
     ..aOS(4, _omitFieldNames ? '' : 'storePath')
+    ..aOS(5, _omitFieldNames ? '' : 'h3Address')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -112,6 +115,18 @@ class DaemonStatus extends $pb.GeneratedMessage {
   $core.bool hasStorePath() => $_has(3);
   @$pb.TagNumber(4)
   void clearStorePath() => $_clearField(4);
+
+  /// Direct HTTP/3 (QUIC) endpoint, e.g. "127.0.0.1:8443". Empty when the
+  /// listener is disabled. This is not reachable through a system proxy: clients
+  /// must point at it explicitly. Additive.
+  @$pb.TagNumber(5)
+  $core.String get h3Address => $_getSZ(4);
+  @$pb.TagNumber(5)
+  set h3Address($core.String value) => $_setString(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasH3Address() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearH3Address() => $_clearField(5);
 }
 
 class Session extends $pb.GeneratedMessage {

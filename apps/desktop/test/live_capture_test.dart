@@ -70,6 +70,7 @@ class _FakeClient implements CaptureClient {
     proxyHost: '127.0.0.1',
     proxyPort: 8081,
     caPath: '/tmp/htk-ca.pem',
+    h3Address: '127.0.0.1:8443',
   );
 
   @override
@@ -2834,6 +2835,8 @@ void main() {
     expect(find.byKey(const ValueKey('settings-page')), findsOneWidget);
     expect(find.text('~/.htk/store'), findsOneWidget);
     expect(find.text('127.0.0.1:8081'), findsOneWidget);
+    expect(find.text('127.0.0.1:8443'), findsOneWidget);
+    expect(find.text('HTTP/3 (QUIC)'), findsOneWidget);
     expect(rail('rail-settings').selected, isTrue);
 
     await tester.tap(find.byKey(const ValueKey('rail-capture')));

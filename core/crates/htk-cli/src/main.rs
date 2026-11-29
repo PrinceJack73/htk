@@ -79,6 +79,12 @@ enum Command {
         /// Proxy listen address (traffic plane).
         #[arg(long, default_value = "127.0.0.1:8081")]
         proxy: SocketAddr,
+        /// UDP address for the direct HTTP/3 (QUIC) listener, or `off`.
+        ///
+        /// This is not a system proxy: clients must point at https://<addr>
+        /// explicitly and trust the generated CA. `off` disables the listener.
+        #[arg(long, default_value = "127.0.0.1:8443")]
+        h3_listen: String,
         /// Directory for the generated CA.
         #[arg(long, default_value = "~/.htk/ca")]
         ca_dir: String,
@@ -424,6 +430,7 @@ async fn main() -> Result<()> {
             socket,
             grpc,
             proxy,
+            h3_listen,
             ca_dir,
             capture,
             store_dir,
@@ -440,6 +447,7 @@ async fn main() -> Result<()> {
             daemon::run(daemon::DaemonConfig {
                 transport,
                 proxy,
+                h3_listen: parse_h3_listen(&h3_listen)?,
                 ca_dir: expand(ca_dir),
                 capture: expand(capture),
                 store_dir: expand(store_dir),
@@ -784,6 +792,17 @@ async fn main() -> Result<()> {
     }
 }
 
+fn parse_h3_listen(raw: &str) -> Result<Option<SocketAddr>> {
+    let value = raw.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    let addr = value
+        .parse::<SocketAddr>()
+        .with_context(|| format!("--h3-listen must be an address or `off`, got {raw:?}"))?;
+    Ok(Some(addr))
+}
+
 fn parse_headers(raw: Vec<String>) -> Result<Vec<(String, String)>> {
     raw.into_iter()
         .map(|header| {
@@ -897,5 +916,41 @@ mod tests {
             (0, 0),
             "0 disables payload capture"
         );
+    }
+
+    fn daemon_h3_listen(args: &[&str]) -> Option<std::net::SocketAddr> {
+        let cli = Cli::try_parse_from(args).expect("parse");
+        match cli.command {
+            Command::Daemon { h3_listen, .. } => parse_h3_listen(&h3_listen).expect("h3 listen"),
+            _ => panic!("expected a daemon command"),
+        }
+    }
+
+    #[test]
+    fn daemon_h3_listener_defaults_to_loopback_8443() {
+        assert_eq!(
+            daemon_h3_listen(&["htk", "daemon"]),
+            Some("127.0.0.1:8443".parse().expect("addr"))
+        );
+    }
+
+    #[test]
+    fn daemon_h3_listener_accepts_an_address_or_off() {
+        assert_eq!(
+            daemon_h3_listen(&["htk", "daemon", "--h3-listen", "0.0.0.0:9443"]),
+            Some("0.0.0.0:9443".parse().expect("addr"))
+        );
+        assert_eq!(
+            daemon_h3_listen(&["htk", "daemon", "--h3-listen", "off"]),
+            None
+        );
+        let cli = Cli::try_parse_from(["htk", "daemon", "--h3-listen", "nope"])
+            .expect("clap only stores the string");
+        match cli.command {
+            Command::Daemon { h3_listen, .. } => {
+                assert!(parse_h3_listen(&h3_listen).is_err());
+            }
+            _ => panic!("expected a daemon command"),
+        }
     }
 }

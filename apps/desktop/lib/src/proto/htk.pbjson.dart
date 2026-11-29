@@ -102,6 +102,7 @@ const DaemonStatus$json = {
     {'1': 'proxy_port', '3': 2, '4': 1, '5': 13, '10': 'proxyPort'},
     {'1': 'ca_path', '3': 3, '4': 1, '5': 9, '10': 'caPath'},
     {'1': 'store_path', '3': 4, '4': 1, '5': 9, '10': 'storePath'},
+    {'1': 'h3_address', '3': 5, '4': 1, '5': 9, '10': 'h3Address'},
   ],
 };
 
@@ -109,7 +110,7 @@ const DaemonStatus$json = {
 final $typed_data.Uint8List daemonStatusDescriptor = $convert.base64Decode(
     'CgxEYWVtb25TdGF0dXMSHQoKcHJveHlfaG9zdBgBIAEoCVIJcHJveHlIb3N0Eh0KCnByb3h5X3'
     'BvcnQYAiABKA1SCXByb3h5UG9ydBIXCgdjYV9wYXRoGAMgASgJUgZjYVBhdGgSHQoKc3RvcmVf'
-    'cGF0aBgEIAEoCVIJc3RvcmVQYXRo');
+    'cGF0aBgEIAEoCVIJc3RvcmVQYXRoEh0KCmgzX2FkZHJlc3MYBSABKAlSCWgzQWRkcmVzcw==');
 
 @$core.Deprecated('Use sessionDescriptor instead')
 const Session$json = {

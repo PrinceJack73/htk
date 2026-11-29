@@ -17,6 +17,10 @@ message DaemonStatus {
   uint32 proxy_port = 2;
   string ca_path = 3;
   string store_path = 4;
+  // Direct HTTP/3 (QUIC) endpoint, e.g. "127.0.0.1:8443". Empty when the
+  // listener is disabled. This is not reachable through a system proxy: clients
+  // must point at it explicitly. Additive.
+  string h3_address = 5;
 }
 
 message Session {

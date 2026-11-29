@@ -47,6 +47,8 @@ pub enum Transport {
 pub struct DaemonConfig {
     pub transport: Transport,
     pub proxy: SocketAddr,
+    /// Direct UDP/QUIC endpoint for HTTP/3 clients; `None` disables it.
+    pub h3_listen: Option<SocketAddr>,
     pub ca_dir: PathBuf,
     pub capture: PathBuf,
     pub store_dir: PathBuf,
@@ -126,6 +128,34 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         rules: Some(Arc::clone(&rules)),
         pause: Some(Arc::clone(&pause)),
     };
+
+    // HTTP/3 is a direct UDP endpoint next to the TCP proxy: a system HTTP
+    // proxy cannot carry QUIC. Bind before the status snapshot so the reported
+    // address is real; a bind failure only disables h3, never the daemon.
+    let h3_address = match config.h3_listen {
+        Some(h3_listen) => match htk_core::h3_server::bind(&proxy_config, h3_listen) {
+            Ok(endpoint) => {
+                let local = endpoint.local_addr().unwrap_or(h3_listen);
+                let h3_config = Arc::new(proxy_config.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = htk_core::h3_server::serve(endpoint, h3_config).await {
+                        tracing::warn!(%error, "HTTP/3 listener stopped");
+                    }
+                });
+                Some(local)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    addr = %h3_listen,
+                    %error,
+                    "HTTP/3 listener unavailable; continuing without it"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+
     tokio::spawn(async move {
         if let Err(error) = htk_core::run(proxy_config).await {
             eprintln!("proxy stopped: {error:#}");
@@ -136,6 +166,12 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
 
     println!("HTK2 daemon");
     println!("  proxy:    http://{}", config.proxy);
+    match h3_address {
+        Some(addr) => println!(
+            "  h3:       https://{addr} (direct QUIC endpoint; system proxies cannot route HTTP/3)"
+        ),
+        None => println!("  h3:       disabled"),
+    }
     match &config.transport {
         Transport::Uds(path) => println!("  control:  unix://{}", path.display()),
         Transport::Tcp(addr) => println!("  control:  http://{addr}"),
@@ -182,6 +218,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
             proxy_port: config.proxy.port() as u32,
             ca_path: config.ca_dir.join("ca.pem").display().to_string(),
             store_path: config.store_dir.display().to_string(),
+            h3_address: h3_address.map(|addr| addr.to_string()).unwrap_or_default(),
         },
     };
 
