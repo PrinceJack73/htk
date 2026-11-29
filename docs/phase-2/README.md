@@ -292,9 +292,9 @@ code signature.
   restarts only a daemon it owns; an externally started daemon still needs **Retry** or the first-run
   panel. There is no infinite reconnect across an explicit user disconnect.
 - The inspector's Overview is read-only; request-header edits are not persisted to the capture.
-- Search pages 100 daemon matches at a time with **Load more** and ignores live events until cleared;
-  retention has no in-app controls yet (daemon flags only) and never trims the active session while it
-  records.
+- Search pages 100 daemon matches at a time with **Load more** and ignores live events until cleared.
+  Retention limits are editable in Settings and persist to `~/.htk/config.json`, but the running daemon
+  applies them at startup; the active session is never trimmed while it records.
 - Filters are client-side over the rows already loaded (live window or the search result batch); they do
   not query the whole store, and saved views do not include the text-search query.
 - Capture is best-effort under memory pressure: frame batches and body blobs are dropped whole when their

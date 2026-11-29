@@ -18,6 +18,9 @@ First packaged desktop release: a macOS app with the daemon inside the bundle.
 - Search over stored captures (SQLite FTS5) with paged **Load more**, plus session
   history paging via **Load older**.
 - Method/status/host filters, saved views, keyboard navigation and command-bar search.
+- Keyboard and accessibility pass: focusable buttons/rail/toggles with signal focus rings,
+  Enter/Space activation, focus tooltips, `⌘K` command palette, `⌘1–⌘7` section shortcuts,
+  `j`/`k` row navigation and a `?` shortcut reference.
 
 ### Rules, breakpoints and sessions
 
@@ -29,7 +32,13 @@ First packaged desktop release: a macOS app with the daemon inside the bundle.
   configurable daemon settings persisted in `~/.htk/config.json`.
 - WebSocket frames list and detail pane with direction/kind filters, full-payload search,
   text/JSON/hex views and copy/save.
-- HTTP/3 direct QUIC endpoint (not a system-proxy hop) with Alt-Svc upstream support.
+- Fragmented WebSocket messages are reassembled before indexing (text FTS and byte-aligned hex
+  search for binary, 64 KiB hex cap), with reassembled markers and 100 ms live frame flushes.
+- Live Server-Sent Events capture: incremental parser (multi-line data, comments, id/retry),
+  bounded events persisted on h1/h2/h3, and a live **Events** inspector tab with Pretty/Raw/Hex
+  event data, copy/save and a LIVE badge.
+- HTTP/3 direct QUIC endpoint (not a system-proxy hop) with Alt-Svc upstream support and RFC 9220
+  WebSockets over extended CONNECT, including `mock_websocket` and upstream h3 origins.
 
 ### macOS integration
 
@@ -62,6 +71,8 @@ First packaged desktop release: a macOS app with the daemon inside the bundle.
 - Builds are ad-hoc signed by default; notarized Developer ID builds require the
   documented secrets. There is no auto-update/Sparkle feed and no Mac App Store path.
 - The app is macOS-only for now; Windows/Linux and the mobile companions are later work.
+- WebSockets over HTTP/3 rely on a one-change vendored `h3` 0.0.8 fork until upstream adds the
+  protocol; SVCB discovery, h3 server push/0-RTT and frame-level WebSocket editing remain deferred.
 - See [`docs/phase-2/README.md`](docs/phase-2/README.md#gaps) for remaining product gaps.
 
 ## [0.1.0] — Phase 0/1 development
