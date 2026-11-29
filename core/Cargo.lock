@@ -837,6 +837,7 @@ version = "0.6.4"
 dependencies = [
  "anyhow",
  "async-stream",
+ "base64",
  "chrono",
  "clap",
  "htk-core",

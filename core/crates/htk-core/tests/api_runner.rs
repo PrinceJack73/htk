@@ -14,9 +14,9 @@ use std::{
 };
 
 use htk_core::{
-    init_crypto, render_run_json_report, render_run_junit_report, run_collection, ApiClient,
-    KeychainCommandRunner, KeychainError, ReportFormat, RunOptions, RunnerError, SecretMode,
-    SecretOptions, UpstreamPool,
+    init_crypto, render_run_json_report, render_run_junit_report, run_collection, send_request,
+    ApiClient, KeychainCommandRunner, KeychainError, ReportFormat, RunOptions, RunnerError,
+    SecretMode, SecretOptions, SendOptions, UpstreamPool,
 };
 use serde_json::{json, Value};
 use tokio::{
@@ -1101,4 +1101,119 @@ fn report_formats_parse() {
     assert_eq!(ReportFormat::parse("JUnit"), Some(ReportFormat::JUnit));
     assert_eq!(ReportFormat::parse("xml"), Some(ReportFormat::JUnit));
     assert_eq!(ReportFormat::parse("html"), None);
+}
+
+fn send_options(request: Value) -> SendOptions {
+    SendOptions {
+        request,
+        environment_path: None,
+        globals_path: None,
+        timeout_ms: Some(5000),
+        http_version: None,
+        secrets: SecretOptions {
+            mode: SecretMode::Env,
+            overrides: BTreeMap::new(),
+            keychain: None,
+        },
+    }
+}
+
+#[tokio::test]
+async fn sends_one_request_with_environment_globals_and_secrets() {
+    let (addr, seen, _) = start_origin();
+    let root = temp_root("send");
+    let environment_path = root.join("environment.json");
+    let globals_path = root.join("globals.json");
+    write_json(
+        &globals_path,
+        &json!({"variables": [{"key": "who", "value": "globals"}]}),
+    );
+    write_json(
+        &environment_path,
+        &json!({"version": 1, "id": "env_send", "name": "Send",
+        "variables": [
+            {"key": "base", "value": format!("http://{addr}")},
+            {"key": "token", "value": "", "secret": true}
+        ]}),
+    );
+
+    let mut options = send_options(json!({
+        "method": "POST",
+        "url": "{{base}}/echo?who={{who}}",
+        "headers": [{"name": "X-Session", "value": "{{token}}"}],
+        "body": {"mode": "json", "text": "{\"password\":\"{{token}}\"}"},
+        "auth": {"type": "bearer", "token": "{{token}}"},
+    }));
+    options.environment_path = Some(environment_path);
+    options.globals_path = Some(globals_path);
+    options
+        .secrets
+        .overrides
+        .insert("token".into(), "s3cret".into());
+
+    let response = send_request(&client(), &options).await.expect("send");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.protocol, "http/1.1");
+    assert!(response.error.is_none());
+    assert!(!response.is_transport_error());
+    assert!(String::from_utf8_lossy(&response.body).contains("\"query\":\"who=globals\""));
+    assert!(!response.warnings.iter().any(|w| w.contains("s3cret")));
+
+    let seen = seen.lock().expect("seen");
+    let request = seen.last().expect("request");
+    assert_eq!(request.header("x-session"), Some("s3cret"));
+    assert_eq!(request.header("authorization"), Some("Bearer s3cret"));
+    assert_eq!(request.query(), "who=globals");
+    let body = String::from_utf8_lossy(&request.body);
+    assert!(body.contains("\"password\":\"s3cret\""));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn send_reports_transport_failures_and_config_errors() {
+    let mut options = send_options(json!({
+        "method": "GET",
+        "url": "http://127.0.0.1:1/",
+    }));
+    options.timeout_ms = Some(1000);
+    let response = send_request(&client(), &options).await.expect("response");
+    assert_eq!(response.status, 0);
+    assert!(response.is_transport_error());
+    assert!(response.error.is_some());
+
+    let options = send_options(json!({"method": "GET"}));
+    let error = send_request(&client(), &options)
+        .await
+        .expect_err("missing url");
+    assert!(matches!(error, RunnerError::Config(_)));
+
+    let options = send_options(json!({"url": "http://127.0.0.1:1/"}));
+    let error = send_request(&client(), &options)
+        .await
+        .expect_err("missing method");
+    assert!(matches!(error, RunnerError::Config(_)));
+
+    let mut options = send_options(json!({
+        "method": "GET",
+        "url": "http://127.0.0.1:1/",
+    }));
+    options.http_version = Some("h9".to_string());
+    let error = send_request(&client(), &options)
+        .await
+        .expect_err("bad version");
+    assert!(matches!(error, RunnerError::Config(_)));
+}
+
+#[tokio::test]
+async fn send_accepts_a_bare_request_spec_headers_object() {
+    let (addr, seen, _) = start_origin();
+    let options = send_options(json!({
+        "method": "GET",
+        "url": format!("http://{addr}/echo"),
+        "headers": {"X-Session": "plain"},
+    }));
+    let response = send_request(&client(), &options).await.expect("send");
+    assert_eq!(response.status, 200);
+    let seen = seen.lock().expect("seen");
+    assert_eq!(seen[0].header("x-session"), Some("plain"));
 }

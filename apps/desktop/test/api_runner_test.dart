@@ -240,7 +240,9 @@ void main() {
                 {
                   'listen': 'test',
                   'script': {
-                    'exec': ['pm.test()'],
+                    'exec': [
+                      'pm.expect(pm.response.json().token).to.be.a("string");',
+                    ],
                   },
                 },
               ],
@@ -248,7 +250,7 @@ void main() {
           ],
         }),
       );
-      expect(imported.warnings.join('\n'), contains('Extract rules'));
+      expect(imported.warnings.join('\n'), contains('not supported'));
 
       final warnings = <String>[];
       encodePostmanCollection(
@@ -547,6 +549,47 @@ void main() {
       expect(run.failedAssertions, 1);
       expect(run.completed, 2);
       expect(run.summary, '1 passed / 1 failed');
+    });
+
+    test('report filenames carry a UTC timestamp', () {
+      expect(
+        apiRunReportFileName(
+          'Payments / v2',
+          startedAt: DateTime.utc(2026, 11, 29, 12, 34, 56),
+        ),
+        'htk-run-payments-v2-20261129-123456.json',
+      );
+      expect(
+        apiRunReportFileName(
+          'Payments',
+          startedAt: DateTime.utc(2026, 1, 2, 3, 4, 5),
+        ),
+        'htk-run-payments-20260102-030405.json',
+      );
+    });
+
+    test('report export adds a collision suffix instead of overwriting', () async {
+      final collection = ApiCollection(
+        id: 'col_report',
+        name: 'Report',
+        items: [_request('req_one', '/one')],
+      );
+      controller.collections = [collection];
+      controller.selectCollection(collection);
+      await controller.startRun();
+      final run = controller.run!;
+      final expected =
+          '${temp.path}${Platform.pathSeparator}'
+          '${apiRunReportFileName(run.collectionName, startedAt: run.startedAt)}';
+      expect(run.reportPath, expected);
+
+      File(expected).deleteSync();
+      File(expected).writeAsStringSync('previous run');
+      run.reportPath = null;
+      final path = await controller.exportRunReport();
+      expect(path, endsWith('-1.json'));
+      expect(File(expected).readAsStringSync(), 'previous run');
+      expect(jsonDecode(File(path).readAsStringSync())['summary']['passed'], 1);
     });
 
     test('report redacts secrets and auth/cookie text', () async {

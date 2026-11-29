@@ -1,6 +1,8 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:htk_desktop/screens/openapi_import_page.dart';
 import 'package:htk_desktop/src/api/api_models.dart';
 import 'package:htk_desktop/src/api/openapi.dart';
 
@@ -627,14 +629,108 @@ void main() {
     expect(result.warnings.join('\n'), contains('Skipped GET /bad'));
   });
 
-  test('YAML documents are rejected with a clear message', () {
+  test('YAML produces the same collection as the equivalent JSON', () {
+    final jsonResult = _import(
+      _doc(
+        servers: [
+          {'url': 'https://api.test/v1'},
+        ],
+        tags: [
+          {'name': 'Pets'},
+        ],
+        paths: {
+          '/pets': _get({
+            'tags': ['Pets'],
+            'summary': 'List pets',
+            'responses': {
+              '200': {'description': 'ok'},
+            },
+          }),
+        },
+      ),
+    );
+    final yamlResult = importOpenApi('''
+openapi: 3.0.3
+info:
+  title: Fixture API
+  version: 1.0.0
+servers:
+  - url: https://api.test/v1
+tags:
+  - name: Pets
+paths:
+  /pets:
+    get:
+      tags: [Pets]
+      summary: List pets
+      responses:
+        200:
+          description: ok
+''');
+
+    expect(yamlResult.warnings, isEmpty);
+    expect(yamlResult.collection.name, jsonResult.collection.name);
     expect(
-      () => importOpenApi('openapi: 3.0.3\ninfo:\n  title: X\npaths: {}\n'),
+      [
+        for (final variable in yamlResult.collection.variables)
+          '${variable.key}=${variable.value}',
+      ],
+      [
+        for (final variable in jsonResult.collection.variables)
+          '${variable.key}=${variable.value}',
+      ],
+    );
+    String shape(OpenApiImportResult result) => [
+      for (final request in result.collection.requests)
+        '${request.name}|${request.spec.method}|${request.spec.url}|'
+            '${request.spec.body.mode}|${request.params.length}',
+    ].join('\n');
+    expect(shape(yamlResult), shape(jsonResult));
+    expect(yamlResult.warnings, isEmpty);
+  });
+
+  test('YAML anchors and aliases are resolved', () {
+    final result = importOpenApi('''
+openapi: 3.1.0
+info: {title: Anchored, version: 1.0.0}
+paths:
+  /a:
+    get: &operation
+      summary: A
+      responses: &ok
+        200: {description: ok}
+  /b:
+    get:
+      summary: B
+      responses: *ok
+''');
+
+    expect(result.requestCount, 2);
+    expect(result.collection.requests.map((request) => request.name), [
+      'A',
+      'B',
+    ]);
+    expect(result.warnings, isEmpty);
+  });
+
+  test('malformed YAML is rejected with a clear message', () {
+    expect(
+      () => importOpenApi('openapi: 3.0.3\npaths: [unclosed\n'),
       throwsA(
         isA<FormatException>().having(
           (error) => error.message,
           'message',
           contains('YAML'),
+        ),
+      ),
+    );
+    expect(
+      () => importOpenApi('- just\n- a list\n'),
+      throwsA(
+        isA<FormatException>().having(
+          (error) => error.message,
+          'message',
+          contains('mapping'),
         ),
       ),
     );
@@ -711,4 +807,37 @@ void main() {
     expect(missing.collection.variables.single.value, 'http://localhost');
     expect(missing.warnings.join('\n'), contains('no URL'));
   });
+
+  test(
+    'importOpenApiSource reads a .yaml path and detects pasted YAML',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'htk-openapi-yaml',
+      );
+      try {
+        final file = File('${directory.path}/openapi.yaml');
+        await file.writeAsString('''
+openapi: 3.0.3
+info: {title: From file, version: 1.0.0}
+paths:
+  /health:
+    get:
+      summary: Health
+      responses:
+        200: {description: ok}
+''');
+        final result = await importOpenApiSource(file.path);
+        expect(result.requestCount, 1);
+        expect(result.collection.name, 'From file');
+        expect(result.collection.requests.single.name, 'Health');
+
+        expect(looksLikeOpenApiDocument('openapi: 3.0.3\npaths: {}'), isTrue);
+        expect(looksLikeOpenApiDocument('  {"openapi":"3.0.3"}'), isTrue);
+        expect(looksLikeOpenApiDocument('/tmp/openapi.yaml'), isFalse);
+        expect(looksLikeOpenApiDocument('relative/openapi.yml'), isFalse);
+      } finally {
+        await directory.delete(recursive: true);
+      }
+    },
+  );
 }

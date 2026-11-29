@@ -590,8 +590,17 @@ class ApiCollectionRun {
 }
 
 /// Report filename in the download directory.
-String apiRunReportFileName(String collectionName) =>
-    'htk-run-${safeApiFileName(collectionName)}.json';
+///
+/// The UTC timestamp keeps separate runs from overwriting each other; the
+/// workspace appends `-1`, `-2`, … if two runs start in the same second.
+String apiRunReportFileName(String collectionName, {DateTime? startedAt}) {
+  final at = (startedAt ?? DateTime.now()).toUtc();
+  String two(int value) => value.toString().padLeft(2, '0');
+  final stamp =
+      '${at.year.toString().padLeft(4, '0')}${two(at.month)}${two(at.day)}'
+      '-${two(at.hour)}${two(at.minute)}${two(at.second)}';
+  return 'htk-run-${safeApiFileName(collectionName)}-$stamp.json';
+}
 
 /// Extracted response values can be credentials too. Rules whose names look
 /// sensitive are masked in the report even when the value never appeared in a

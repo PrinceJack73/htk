@@ -254,6 +254,12 @@ must be reverted.
   Expected: exit codes 0/1/2 match pass/failure/config error; reports contain
   per-iteration/per-request results; an existing report is overwritten with a
   warning; report URLs are redacted.
+- [ ] **T5** Run collections twice into the same Downloads folder, then use
+  `htk api send --request ./req.json` (and once with `--json`).
+  Expected: reports are `htk-run-<collection>-<UTC timestamp>.json` and never
+  overwrite (`-1`, `-2` only on a same-second collision); `api send` prints
+  status/protocol/duration/size/headers/body (or one JSON object), exits 0 for a
+  4xx, 1 on a transport error, 2 on config errors, and writes no history/report.
 
 ## 14. API client — assertions, import/export
 
@@ -261,20 +267,27 @@ must be reverted.
   assertions; make one fail.
   Expected: the Tests view shows pass/fail with expected/actual/description and a
   summary; a failing assertion fails the request/run.
-- [ ] **G2** Export the collection as Postman v2.1 and re-import it.
+- [ ] **G2** Import a Postman v2.1 collection with request-level test scripts, then
+  export it and re-import.
   Expected: folders, requests, params, headers, bodies and common auth round-trip;
-  warnings list anything unsupported (script tests, referenced files).
+  common `pm.*` status/time/header/JSON-path/body checks become Tests rows, script
+  lines that cannot be mapped warn without echoing code; Extract rules and
+  declarative tests are omitted on export with a warning.
 - [ ] **G3** Import a Postman environment with secret flags.
   Expected: secret values are masked/empty in JSON and require re-entry; non-secret
   values import.
-- [ ] **G4** Import an OpenAPI 3.0 and a 3.1 JSON document from the collection
-  toolbar; also try YAML.
-  Expected: tags become folders, `servers[0].url` becomes `baseUrl`, params/bodies/
-  auth are mapped, warnings are listed; YAML is rejected clearly.
+- [ ] **G4** Import an OpenAPI 3.0 and a 3.1 document from the collection toolbar,
+  once as JSON and once as YAML (anchors allowed, `.yaml`/`.yml` paths, or pasted);
+  also try malformed YAML.
+  Expected: YAML produces the same collection as the equivalent JSON; tags become
+  folders, `servers[0].url` becomes `baseUrl`, params/bodies/auth are mapped,
+  warnings are listed; malformed YAML is rejected clearly.
 - [ ] **G5** Send a request with a JSON body containing nested `password`,
-  `access_token` and arrays; inspect API History.
-  Expected: values under sensitive keys are `[redacted]`, keys/structure remain, and
-  non-sensitive values are untouched. Response bodies are not rewritten.
+  `access_token` and arrays; inspect API History. Then send a multipart request
+  with a text field named `password` and a file field.
+  Expected: values under sensitive keys are `[redacted]`, keys/structure remain,
+  non-sensitive values are untouched, the multipart text value is masked and the
+  file path/filename remain readable. Response bodies are not rewritten.
 
 ## 15. Window, menu bar, login item
 

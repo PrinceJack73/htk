@@ -74,6 +74,41 @@ fn is_sensitive_name(name: &str) -> bool {
         .any(|needle| name.contains(needle))
 }
 
+/// Mask text values of multipart fields whose names look sensitive. File rows
+/// keep their path/filename/content type so history still explains what was
+/// uploaded.
+fn redact_multipart_fields(body: &mut serde_json::Map<String, serde_json::Value>) {
+    let Some(fields) = body
+        .get_mut("multipart")
+        .and_then(|multipart| multipart.as_object_mut())
+        .and_then(|multipart| multipart.get_mut("fields"))
+        .and_then(|fields| fields.as_array_mut())
+    else {
+        return;
+    };
+    for field in fields {
+        let Some(map) = field.as_object_mut() else {
+            continue;
+        };
+        let name = map
+            .get("name")
+            .or_else(|| map.get("key"))
+            .and_then(|name| name.as_str())
+            .unwrap_or_default();
+        if !is_sensitive_name(name) {
+            continue;
+        }
+        // Only text values are credentials. `path`/`filename` identify a
+        // local file and stay readable.
+        if map.get("value").is_some_and(|value| !value.is_null()) {
+            map.insert(
+                "value".to_string(),
+                serde_json::Value::String("[redacted]".to_string()),
+            );
+        }
+    }
+}
+
 fn redact_query(url: &str) -> String {
     let Some((base, query)) = url.split_once('?') else {
         return url.to_string();
@@ -159,11 +194,12 @@ fn redact_json_body(text: &str) -> Option<String> {
 
 /// Copy of a request document safe to persist in API history.
 ///
-/// Redacts Authorization/Cookie-style headers, auth credentials, sensible URL
-/// query values (API keys/tokens), urlencoded form fields and values under
-/// sensitive keys in JSON bodies (recursively, keeping structure and keys).
-/// Bodies that are not JSON or urlencoded (text, XML, multipart, binary/base64)
-/// remain verbatim: they are user data, not credentials we can identify.
+/// Redacts Authorization/Cookie-style headers, auth credentials, sensitive URL
+/// query values (API keys/tokens), urlencoded form fields, values under
+/// sensitive keys in JSON bodies (recursively, keeping structure and keys), and
+/// multipart text fields whose names look sensitive (file rows keep their
+/// path/filename). Other bodies (text, XML, binary/base64) remain verbatim:
+/// they are user data, not credentials we can identify.
 pub fn redact_request_document(document: &str) -> String {
     let mut value: serde_json::Value = match serde_json::from_str(document) {
         Ok(value) => value,
@@ -230,6 +266,8 @@ pub fn redact_request_document(document: &str) -> String {
                 let redacted = redact_form_body(text);
                 body.insert("text".to_string(), serde_json::Value::String(redacted));
             }
+        } else if mode == "multipart" {
+            redact_multipart_fields(body);
         } else if mode == "json"
             || mode == "graphql"
             || (mode == "raw" && content_type.contains("json"))
@@ -866,6 +904,26 @@ mod tests {
             redacted.contains("\"base64\":\"c2VjcmV0\""),
             "binary bodies stay verbatim: {redacted}"
         );
+    }
+
+    #[test]
+    fn redacts_multipart_text_fields_but_keeps_file_rows() {
+        let document = r#"{"method":"POST","url":"https://api.test/upload",
+            "headers":[{"name":"Content-Type","value":"multipart/form-data"}],
+            "body":{"mode":"multipart","multipart":{"fields":[
+                {"name":"password","value":"hunter2"},
+                {"name":"access_token","value":"aaa"},
+                {"name":"note","value":"hello"},
+                {"name":"avatar","path":"/tmp/avatar.png","filename":"avatar.png","content_type":"image/png"}
+            ]}}}"#;
+        let redacted = redact_request_document(document);
+        assert!(!redacted.contains("hunter2"));
+        assert!(!redacted.contains("\"aaa\""));
+        assert!(redacted.contains("hello"));
+        assert!(redacted.contains("/tmp/avatar.png"));
+        assert!(redacted.contains("avatar.png"));
+        assert!(redacted.contains("image/png"));
+        assert!(redacted.contains("\"value\":\"[redacted]\""));
     }
 
     #[test]

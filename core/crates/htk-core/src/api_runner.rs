@@ -572,6 +572,262 @@ pub async fn run_collection(
     Ok(report)
 }
 
+/// One single-shot `htk api send`.
+///
+/// Unlike a collection run this never writes API history: the caller owns the
+/// response and decides what to display. Variables resolve with the same
+/// precedence as [`run_collection`] (request -> environment -> globals) and
+/// secrets are resolved exactly once.
+pub struct SendOptions {
+    /// A request document (`RequestSpec`-shaped, or a desktop request item).
+    pub request: Value,
+    /// Optional environment document (id/path resolution is the CLI's job).
+    pub environment_path: Option<PathBuf>,
+    /// Optional globals document (`~/.htk/api-globals.json`).
+    pub globals_path: Option<PathBuf>,
+    /// Override the request timeout in milliseconds.
+    pub timeout_ms: Option<u64>,
+    /// Override the request HTTP version (`auto`, `h1`, `h2`, `h3`).
+    pub http_version: Option<String>,
+    /// Secret sources for empty/secret variables. Values are never reported.
+    pub secrets: SecretOptions,
+}
+
+/// A completed single request, including the raw response body.
+#[derive(Debug, Clone)]
+pub struct SentResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub trailers: Vec<(String, String)>,
+    pub protocol: String,
+    pub duration_ms: u64,
+    pub final_url: String,
+    pub redirect_count: u32,
+    pub body: Vec<u8>,
+    /// Transport/timeout/redirect/truncation note; empty on a clean response.
+    pub error: Option<String>,
+    /// Resolution/warning text (scrubbed of secret values).
+    pub warnings: Vec<String>,
+}
+
+impl SentResponse {
+    /// True when the request never produced an HTTP response.
+    pub fn is_transport_error(&self) -> bool {
+        self.status == 0 && self.error.is_some()
+    }
+}
+
+/// Send one request document and return the response without recording
+/// history. Configuration problems (bad request document) return
+/// [`RunnerError::Config`]; transport failures are reported in
+/// [`SentResponse::error`].
+pub async fn send_request(
+    client: &ApiClient,
+    options: &SendOptions,
+) -> Result<SentResponse, RunnerError> {
+    validate_send_overrides(options.timeout_ms, options.http_version.as_deref())?;
+
+    let mut warnings = Vec::new();
+    let mut environment = match &options.environment_path {
+        Some(path) => load_environment(path, &mut warnings),
+        None => None,
+    };
+    let mut globals = match &options.globals_path {
+        Some(path) => load_globals(path, &mut warnings),
+        None => Vec::new(),
+    };
+    let mut request = parse_request(&options.request, &mut warnings)
+        .ok_or_else(|| RunnerError::Config("request document must be a JSON object".to_string()))?;
+    // A single send is explicit: unlike a collection item, it must name both a
+    // method and a URL.
+    if options
+        .request
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        return Err(RunnerError::Config(
+            "request method is required".to_string(),
+        ));
+    }
+    if options
+        .request
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        return Err(RunnerError::Config("request url is required".to_string()));
+    }
+
+    let environment_id = environment
+        .as_ref()
+        .map(|environment| environment.id.clone())
+        .filter(|id| !id.is_empty());
+    {
+        let mut resolver = SecretResolver::new(&options.secrets);
+        resolver.resolve_variables(
+            &mut globals,
+            SecretScope::Globals,
+            environment_id.as_deref(),
+            None,
+        );
+        if let Some(environment) = environment.as_mut() {
+            resolver.resolve_variables(
+                &mut environment.variables,
+                SecretScope::Environment,
+                environment_id.as_deref(),
+                None,
+            );
+        }
+        resolver.resolve_variables(
+            &mut request.variables,
+            SecretScope::Request,
+            environment_id.as_deref(),
+            Some(&request.id),
+        );
+        warnings.extend(resolver.take_warnings());
+    }
+
+    let collection = LoadedCollection {
+        id: "api-send".to_string(),
+        name: "API send".to_string(),
+        ..LoadedCollection::default()
+    };
+    let run_scope = BTreeMap::new();
+    let mut redactor = SecretRedactor::default();
+    for variable in globals.iter().chain(
+        environment
+            .as_ref()
+            .map(|environment| environment.variables.iter())
+            .into_iter()
+            .flatten(),
+    ) {
+        if variable.secret && !variable.value.is_empty() {
+            redactor.add(&variable.value);
+        }
+    }
+    for variable in &request.variables {
+        if variable.secret && !variable.value.is_empty() {
+            redactor.add(&variable.value);
+        }
+    }
+
+    let mut oauth = OAuthCache::new();
+    let options = RunOptions {
+        collection_path: PathBuf::new(),
+        environment_path: None,
+        globals_path: None,
+        iterations: None,
+        data_path: None,
+        fail_fast: false,
+        timeout_ms: options.timeout_ms,
+        http_version: options.http_version.clone(),
+        secrets: SecretOptions {
+            mode: SecretMode::Env,
+            overrides: BTreeMap::new(),
+            keychain: None,
+        },
+    };
+    let outcome = execute_request(
+        client,
+        &request,
+        &collection,
+        environment.as_ref(),
+        &globals,
+        &run_scope,
+        &options,
+        &mut oauth,
+        &mut redactor,
+        &mut warnings,
+    )
+    .await;
+
+    if outcome.config_error {
+        let message = outcome
+            .report
+            .error
+            .unwrap_or_else(|| "invalid request".to_string());
+        return Err(RunnerError::Config(redactor.scrub(&message)));
+    }
+    let response = outcome.response;
+    let mut error = response
+        .as_ref()
+        .and_then(|response| response.error.clone())
+        .or(if response.is_none() {
+            outcome.report.error.clone()
+        } else {
+            None
+        })
+        .map(|value| redactor.scrub(&value));
+    if response.is_none() && error.is_none() {
+        error = Some("request did not produce a response".to_string());
+    }
+    let (status, headers, trailers, protocol, duration_ms, final_url, redirect_count, body) =
+        match response {
+            Some(response) => (
+                response.status,
+                response.headers,
+                response.trailers,
+                response.protocol,
+                response.duration_ms,
+                redact_api_url(&response.final_url),
+                response.redirect_count,
+                response.body,
+            ),
+            None => (
+                0,
+                Vec::new(),
+                Vec::new(),
+                String::new(),
+                0,
+                String::new(),
+                0,
+                Vec::new(),
+            ),
+        };
+    Ok(SentResponse {
+        status,
+        headers,
+        trailers,
+        protocol,
+        duration_ms,
+        final_url,
+        redirect_count,
+        body,
+        error,
+        warnings: warnings
+            .iter()
+            .map(|warning| redactor.scrub(warning))
+            .collect(),
+    })
+}
+
+fn validate_send_overrides(
+    timeout_ms: Option<u64>,
+    http_version: Option<&str>,
+) -> Result<(), RunnerError> {
+    if let Some(timeout) = timeout_ms {
+        if timeout == 0 || timeout > MAX_TIMEOUT_MS {
+            return Err(RunnerError::Config(format!(
+                "--timeout-ms must be between 1 and {MAX_TIMEOUT_MS}"
+            )));
+        }
+    }
+    if let Some(version) = http_version {
+        if !matches!(
+            version.trim().to_ascii_lowercase().as_str(),
+            "auto" | "h1" | "h2" | "h3"
+        ) {
+            return Err(RunnerError::Config(format!(
+                "--http-version must be auto, h1, h2 or h3 (got {version:?})"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_overrides(options: &RunOptions) -> Result<(), RunnerError> {
     if let Some(timeout) = options.timeout_ms {
         if timeout == 0 || timeout > MAX_TIMEOUT_MS {
@@ -850,7 +1106,21 @@ fn list_value(value: Option<&Value>) -> &[Value] {
 }
 
 fn key_value_rows(value: Option<&Value>) -> Vec<KeyValue> {
-    list_value(value)
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    // RequestSpec allows `headers` to be an object of name -> value.
+    if let Some(map) = value.as_object() {
+        return map
+            .iter()
+            .map(|(key, value)| KeyValue {
+                key: key.clone(),
+                value: as_string(Some(value)).unwrap_or_default(),
+                enabled: true,
+            })
+            .collect();
+    }
+    list_value(Some(value))
         .iter()
         .filter_map(|item| item.as_object())
         .map(|map| {
@@ -1811,6 +2081,10 @@ struct RequestOutcome {
     assertions: Vec<AssertionResult>,
     extracted: BTreeMap<String, String>,
     passed: bool,
+    /// The completed response, when the request reached the transport.
+    response: Option<ApiResponse>,
+    /// True only when the request document could not be built into a spec.
+    config_error: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1914,6 +2188,8 @@ async fn execute_request(
             assertions: Vec::new(),
             extracted: BTreeMap::new(),
             passed: false,
+            response: None,
+            config_error: false,
         };
     }
 
@@ -1976,6 +2252,8 @@ async fn execute_request(
                 assertions: Vec::new(),
                 extracted: BTreeMap::new(),
                 passed: false,
+                response: None,
+                config_error: true,
             };
         }
     };
@@ -2024,6 +2302,8 @@ async fn execute_request(
         assertions,
         extracted,
         passed,
+        response: Some(response),
+        config_error: false,
     }
 }
 

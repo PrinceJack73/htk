@@ -7,9 +7,14 @@
 /// nearest equivalent and documented in the exporter.
 library;
 
+// Regex fragments are raw strings concatenated to keep every backslash
+// readable; interpolation would require escaping each one.
+// ignore_for_file: prefer_interpolation_to_compose_strings
+
 import 'dart:convert';
 
 import 'api_models.dart';
+import 'assertions.dart';
 
 const String postmanCollectionSchema =
     'https://schema.getpostman.com/json/collection/v2.1.0/collection.json';
@@ -95,12 +100,7 @@ List<ApiItem> _parseItems(
         warnings: warnings,
       );
       if (parsed != null) {
-        if (map['event'] is List && (map['event'] as List).isNotEmpty) {
-          warnings.add(
-            'Postman scripts/tests on "$name" are not imported; recreate '
-            'response variables with Extract rules.',
-          );
-        }
+        parsed.tests.addAll(_parseTests(name, map['event'], warnings));
         items.add(parsed);
       }
     } catch (error) {
@@ -364,6 +364,322 @@ String _fallbackName(String url) {
 }
 
 // ---------------------------------------------------------------------------
+// Postman test-script mapping
+// ---------------------------------------------------------------------------
+
+// Only whole JS literals are accepted; expressions, variables and function
+// calls are never evaluated.
+const String _jsString =
+    r'''(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\$]|\\.)*`)''';
+const String _jsNumber = r'-?\d+(?:\.\d+)?';
+const String _jsLiteralPattern = '(?:$_jsString|$_jsNumber|true|false|null)';
+final RegExp _statusCall = RegExp(
+  r'pm\.response\.to\.have\.status\(\s*(\d{3})\s*\)',
+);
+final RegExp _statusEql = RegExp(
+  r'pm\.expect\(\s*pm\.response\.code\s*\)\.to\.(?:be\.)?(?:eql|equal)\(\s*(\d{3})\s*\)',
+);
+final RegExp _statusClass = RegExp(
+  r'pm\.response\.to\.be\.(success|redirection|clientError|serverError|info|ok)\b',
+);
+final RegExp _statusWithin = RegExp(
+  r'pm\.expect\(\s*pm\.response\.code\s*\)\.to\.be\.within\(\s*(\d{3})\s*,\s*(\d{3})\s*\)',
+);
+final RegExp _durationBelow = RegExp(
+  r'pm\.expect\(\s*pm\.response\.responseTime\s*\)\.to\.be\.'
+          r'(below|lessThan|at\.most|within)\(\s*(' +
+      _jsNumber +
+      r')'
+          r'(?:\s*,\s*(' +
+      _jsNumber +
+      r'))?\s*\)',
+);
+final RegExp _headerEql = RegExp(
+  r'pm\.expect\(\s*pm\.response\.headers\.get\(\s*(' +
+      _jsString +
+      r')\s*\)\s*\)'
+          r'\.to\.(?:be\.)?(eql|equal|contain|include)\(\s*(' +
+      _jsLiteralPattern +
+      r')\s*\)',
+);
+final RegExp _headerExists = RegExp(
+  r'pm\.response\.to\.have\.header\(\s*(' + _jsString + r')\s*\)',
+);
+final RegExp _jsonPathEql = RegExp(
+  r'pm\.expect\(\s*pm\.response\.json\(\)'
+          r'((?:\.[A-Za-z_$][A-Za-z0-9_$]*|\[\s*(?:\d+|' +
+      _jsString +
+      r')\s*\])+)'
+          r'\s*\)\.to\.(?:be\.)?(eql|equal|contain|include)\(\s*(' +
+      _jsLiteralPattern +
+      r')\s*\)',
+);
+final RegExp _textEql = RegExp(
+  r'pm\.expect\(\s*pm\.response\.text\(\)\s*\)'
+          r'\.to\.(?:be\.)?(?:include|contain)\(\s*(' +
+      _jsString +
+      r')\s*\)',
+);
+final RegExp _scriptWrapper = RegExp(
+  r'^(?:pm\.test\(|pm\.sendRequest\(|\}\)|\)\;|\};|if\s*\(|for\s*\(|while\s*\(|[{}]\s*;?\s*$)',
+);
+final RegExp _pathSegment = RegExp(
+  r'^\[\s*(?:(\d+)|(' + _jsString + r'))\s*\]$',
+);
+
+/// Map Postman `event` test scripts to declarative assertions.
+///
+/// Recognised statements become [ApiAssertion]s; the rest are counted and
+/// reported with one warning, never executed and never echoed (script text may
+/// contain credentials).
+List<ApiAssertion> _parseTests(
+  String name,
+  Object? rawEvents,
+  List<String> warnings,
+) {
+  final assertions = <ApiAssertion>[];
+  var unsupported = 0;
+  final events = rawEvents is List
+      ? rawEvents
+      : (rawEvents is Map ? [rawEvents] : const []);
+  for (final event in events) {
+    final map = _map(event);
+    if (_string(map['listen']).trim().toLowerCase() != 'test') continue;
+    final script = _map(map['script']);
+    if (_string(script['src']).trim().isNotEmpty) {
+      unsupported++;
+      continue;
+    }
+    final rawExec = script['exec'];
+    final exec = rawExec is String ? [rawExec] : _list(rawExec);
+    for (final source in exec) {
+      for (final rawLine in _string(source).split('\n')) {
+        final line = rawLine.trim();
+        if (line.isEmpty || line.startsWith('//')) continue;
+        final mapped = _mapTestLine(line);
+        if (mapped != null) {
+          assertions.add(mapped);
+        } else if (!_scriptWrapper.hasMatch(line)) {
+          unsupported++;
+        }
+      }
+    }
+  }
+  if (unsupported > 0) {
+    warnings.add(
+      'Postman tests on "$name": $unsupported statement(s) are not supported '
+      'and were skipped. Only status, response-time, header, JSON-path and '
+      'body-contains checks are imported; recreate the rest with the Tests '
+      'tab.',
+    );
+  }
+  return assertions;
+}
+
+ApiAssertion? _mapTestLine(String line) {
+  final status = _statusCall.firstMatch(line);
+  if (status != null) {
+    return buildStatusAssertion(int.parse(status.group(1)!));
+  }
+  final statusEql = _statusEql.firstMatch(line);
+  if (statusEql != null) {
+    return buildStatusAssertion(int.parse(statusEql.group(1)!));
+  }
+  final statusClass = _statusClass.firstMatch(line);
+  if (statusClass != null) {
+    final range = switch (statusClass.group(1)) {
+      'info' => '1xx',
+      'success' => '2xx',
+      'redirection' => '3xx',
+      'clientError' => '4xx',
+      'serverError' => '5xx',
+      _ => '200',
+    };
+    return range == '200'
+        ? buildStatusAssertion(200)
+        : buildStatusRangeAssertion(range);
+  }
+  final statusWithin = _statusWithin.firstMatch(line);
+  if (statusWithin != null) {
+    return buildStatusRangeAssertion(
+      '${statusWithin.group(1)}-${statusWithin.group(2)}',
+    );
+  }
+  final duration = _durationBelow.firstMatch(line);
+  if (duration != null) {
+    final operator = duration.group(1)!;
+    final first = num.parse(duration.group(2)!);
+    final second = duration.group(3);
+    final limit = second == null
+        ? first
+        : (first == 0 ? num.parse(second) : first);
+    final assertion = buildResponseTimeAssertion(limit.ceil());
+    return operator == 'below' || operator == 'lessThan'
+        ? assertion.copy(operator: ApiAssertionOperator.lessThan)
+        : assertion;
+  }
+  final headerExists = _headerExists.firstMatch(line);
+  if (headerExists != null) {
+    final header = _jsLiteral(headerExists.group(1)!) as String;
+    return ApiAssertion(
+      type: ApiAssertionType.header,
+      target: header,
+      operator: ApiAssertionOperator.exists,
+      expected: '',
+    );
+  }
+  final header = _headerEql.firstMatch(line);
+  if (header != null) {
+    final headerName = _jsLiteral(header.group(1)!) as String;
+    final value = _jsLiteral(header.group(3)!);
+    final operator = header.group(2)!;
+    return ApiAssertion(
+      type: ApiAssertionType.header,
+      target: headerName,
+      operator: operator == 'contain' || operator == 'include'
+          ? ApiAssertionOperator.contains
+          : ApiAssertionOperator.equals,
+      expected: value is String ? value : _encodeJsonValue(value),
+    );
+  }
+  final text = _textEql.firstMatch(line);
+  if (text != null) {
+    return ApiAssertion(
+      type: ApiAssertionType.body,
+      operator: ApiAssertionOperator.contains,
+      expected: _jsLiteral(text.group(1)!) as String,
+    );
+  }
+  final json = _jsonPathEql.firstMatch(line);
+  if (json != null) {
+    final path = _normalizeJsonPath(json.group(1)!);
+    final value = _jsLiteral(json.group(3)!);
+    final operator = json.group(2)!;
+    return ApiAssertion(
+      type: ApiAssertionType.body,
+      target: path,
+      operator: operator == 'contain' || operator == 'include'
+          ? ApiAssertionOperator.jsonPathContains
+          : ApiAssertionOperator.jsonPathEquals,
+      expected: _encodeJsonValue(value),
+    );
+  }
+  return null;
+}
+
+String _encodeJsonValue(Object? value) {
+  try {
+    return jsonEncode(value);
+  } catch (_) {
+    return '$value';
+  }
+}
+
+String _normalizeJsonPath(String raw) {
+  var path = raw.startsWith('.') ? raw.substring(1) : raw;
+  final buffer = StringBuffer();
+  var index = 0;
+  while (index < path.length) {
+    if (path[index] != '[') {
+      buffer.write(path[index]);
+      index++;
+      continue;
+    }
+    final close = path.indexOf(']', index);
+    if (close < 0) return path;
+    final segment = _pathSegment.firstMatch(path.substring(index, close + 1));
+    if (segment == null) return path;
+    final number = segment.group(1);
+    if (number != null) {
+      buffer.write('[$number]');
+    } else {
+      final decoded = _jsLiteral(segment.group(2)!) as String;
+      buffer.write('[${jsonEncode(decoded)}]');
+    }
+    index = close + 1;
+  }
+  return buffer.isEmpty ? path : buffer.toString();
+}
+
+/// Decode one whole JS literal. Throws [FormatException] for anything that is
+/// not a self-contained literal (expressions, identifiers, interpolation).
+Object? _jsLiteral(String raw) {
+  final text = raw.trim();
+  switch (text) {
+    case 'true':
+      return true;
+    case 'false':
+      return false;
+    case 'null':
+      return null;
+  }
+  if (RegExp('^$_jsNumber\$').hasMatch(text)) return num.parse(text);
+  if (text.length < 2) {
+    throw FormatException('Not a JS literal: $text');
+  }
+  final quote = text[0];
+  if (!const ['"', "'", '`'].contains(quote) || !text.endsWith(quote)) {
+    throw FormatException('Not a JS literal: $text');
+  }
+  final body = text.substring(1, text.length - 1);
+  if (quote == '`' && body.contains(r'${')) {
+    throw const FormatException('Template interpolation is not supported.');
+  }
+  final out = StringBuffer();
+  var index = 0;
+  while (index < body.length) {
+    final char = body[index++];
+    if (char != r'\') {
+      out.write(char);
+      continue;
+    }
+    if (index >= body.length) {
+      throw const FormatException('Unterminated JS escape.');
+    }
+    final escape = body[index++];
+    switch (escape) {
+      case 'n':
+        out.write('\n');
+      case 'r':
+        out.write('\r');
+      case 't':
+        out.write('\t');
+      case 'b':
+        out.write('\b');
+      case 'f':
+        out.write('\f');
+      case 'v':
+        out.write('\v');
+      case '0':
+        out.write('\u0000');
+      case 'u':
+        if (index + 4 > body.length) {
+          throw const FormatException('Incomplete unicode escape.');
+        }
+        final code = int.tryParse(body.substring(index, index + 4), radix: 16);
+        if (code == null) {
+          throw const FormatException('Invalid unicode escape.');
+        }
+        out.writeCharCode(code);
+        index += 4;
+      case 'x':
+        if (index + 2 > body.length) {
+          throw const FormatException('Incomplete hex escape.');
+        }
+        final code = int.tryParse(body.substring(index, index + 2), radix: 16);
+        if (code == null) {
+          throw const FormatException('Invalid hex escape.');
+        }
+        out.writeCharCode(code);
+        index += 2;
+      default:
+        out.write(escape);
+    }
+  }
+  return out.toString();
+}
+
+// ---------------------------------------------------------------------------
 // Export
 // ---------------------------------------------------------------------------
 
@@ -375,6 +691,12 @@ Map<String, dynamic> exportPostmanCollection(
     warnings?.add(
       'Postman export omits Extract rules; response variables will not '
       'round-trip through Postman.',
+    );
+  }
+  if (collection.requests.any((request) => request.tests.isNotEmpty)) {
+    warnings?.add(
+      'Postman export omits declarative tests; they will not round-trip '
+      'through Postman.',
     );
   }
   return {

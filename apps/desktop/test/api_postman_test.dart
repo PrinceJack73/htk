@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:htk_desktop/src/api/api_models.dart';
+import 'package:htk_desktop/src/api/assertions.dart';
 import 'package:htk_desktop/src/api/postman.dart';
 
 const _fixture = '''
@@ -216,5 +217,128 @@ void main() {
       'htk-payments-v2.postman.json',
     );
     expect(apiPostmanFileName('***'), 'htk-collection.postman.json');
+  });
+
+  group('Postman test scripts', () {
+    ApiRequest importOne(List<String> script) {
+      final result = importPostmanCollection(
+        jsonEncode({
+          'info': {'name': 'Tests'},
+          'item': [
+            {
+              'name': 'Login',
+              'request': {'method': 'GET', 'url': 'https://api.test/login'},
+              'event': [
+                {
+                  'listen': 'test',
+                  'script': {'exec': script},
+                },
+              ],
+            },
+          ],
+        }),
+      );
+      expect(result.warnings, isEmpty);
+      return result.collection.requests.single;
+    }
+
+    test('maps common pm.* assertions to declarative tests', () {
+      final request = importOne([
+        'pm.test("status", function () {',
+        '  pm.response.to.have.status(200);',
+        '});',
+        'pm.expect(pm.response.code).to.eql(201);',
+        'pm.expect(pm.response.responseTime).to.be.below(500);',
+        'pm.expect(pm.response.headers.get("X-Trace")).to.eql("abc-123");',
+        'pm.expect(pm.response.headers.get("Content-Type")).to.include("json");',
+        'pm.expect(pm.response.json().data.items[0].id).to.eql(42);',
+        'pm.expect(pm.response.json()["user name"]).to.equal("Ada");',
+        'pm.expect(pm.response.text()).to.include("welcome");',
+        'pm.response.to.be.success;',
+      ]);
+      final tests = request.tests;
+      expect(tests, hasLength(9));
+      expect(tests[0].type, ApiAssertionType.status);
+      expect(tests[0].operator, ApiAssertionOperator.equals);
+      expect(tests[0].expected, '200');
+      expect(tests[1].expected, '201');
+      expect(tests[2].type, ApiAssertionType.duration);
+      expect(tests[2].operator, ApiAssertionOperator.lessThan);
+      expect(tests[2].expected, '500');
+      expect(tests[3].type, ApiAssertionType.header);
+      expect(tests[3].target, 'X-Trace');
+      expect(tests[3].operator, ApiAssertionOperator.equals);
+      expect(tests[3].expected, 'abc-123');
+      expect(tests[4].operator, ApiAssertionOperator.contains);
+      expect(tests[5].type, ApiAssertionType.body);
+      expect(tests[5].target, 'data.items[0].id');
+      expect(tests[5].operator, ApiAssertionOperator.jsonPathEquals);
+      expect(tests[5].expected, '42');
+      expect(tests[6].target, '["user name"]');
+      expect(tests[6].expected, '"Ada"');
+      expect(tests[7].operator, ApiAssertionOperator.contains);
+      expect(tests[7].expected, 'welcome');
+      expect(tests[8].operator, ApiAssertionOperator.inRange);
+      expect(tests[8].target, '2xx');
+    });
+
+    test('unmapped and negated scripts warn without echoing code', () {
+      final result = importPostmanCollection(
+        jsonEncode({
+          'info': {'name': 'Tests'},
+          'item': [
+            {
+              'name': 'Login',
+              'request': {'method': 'GET', 'url': 'https://api.test/login'},
+              'event': [
+                {
+                  'listen': 'test',
+                  'script': {
+                    'exec': [
+                      'pm.expect(pm.response.json().token).to.be.a("string");',
+                      'pm.expect(pm.response.code).to.not.eql(500);',
+                      'const secret = "hunter2";',
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+      );
+      final request = result.collection.requests.single;
+      expect(request.tests, isEmpty);
+      final warning = result.warnings.join('\n');
+      expect(warning, contains('not supported'));
+      expect(warning, isNot(contains('hunter2')));
+    });
+
+    test('escaped JS string literals are decoded safely', () {
+      final request = importOne([
+        r'pm.expect(pm.response.headers.get("X-Quote")).to.eql("a\"b\nc");',
+        r"pm.expect(pm.response.text()).to.include('it\'s ok');",
+        r'pm.expect(pm.response.json().name).to.eql("line\n\u00e9");',
+        r'pm.expect(pm.response.headers.get("X-Hex")).to.eql("\x41");',
+      ]);
+      expect(request.tests, hasLength(4));
+      expect(request.tests[0].expected, 'a"b\nc');
+      expect(request.tests[1].expected, "it's ok");
+      expect(request.tests[2].expected, '"line\\né"');
+      expect(request.tests[3].expected, 'A');
+    });
+
+    test('export warns that declarative tests are omitted', () {
+      final warnings = <String>[];
+      encodePostmanCollection(
+        ApiCollection(
+          name: 'Tests',
+          items: [
+            ApiRequest(name: 'Login', tests: [buildStatusAssertion(200)]),
+          ],
+        ),
+        warnings: warnings,
+      );
+      expect(warnings.join('\n'), contains('declarative tests'));
+    });
   });
 }
