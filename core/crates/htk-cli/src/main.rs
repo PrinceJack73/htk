@@ -2,7 +2,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use htk_core::{init_crypto, run_bench, BenchConfig, Ca, CaptureBus, ProxyConfig};
+use htk_core::{init_crypto, run_bench, BenchConfig, Ca, CaptureBus, FrameLimits, ProxyConfig};
 use tracing_subscriber::{fmt, EnvFilter};
 
 mod daemon;
@@ -108,6 +108,13 @@ enum Command {
         /// the exchange unchanged.
         #[arg(long, default_value_t = DEFAULT_PAUSE_TIMEOUT_SECS)]
         pause_timeout_secs: u64,
+        /// Largest WebSocket frame payload retained (bytes; 0 stores none).
+        #[arg(long, default_value_t = htk_core::MAX_FRAME_PAYLOAD)]
+        max_frame_payload_bytes: usize,
+        /// Total WebSocket payload retained per exchange, both directions
+        /// (bytes; 0 stores none).
+        #[arg(long, default_value_t = htk_core::MAX_EXCHANGE_PAYLOAD)]
+        max_exchange_payload_bytes: u64,
     },
 
     /// Stream capture events from a running daemon.
@@ -426,6 +433,8 @@ async fn main() -> Result<()> {
             upstream_cas,
             rules,
             pause_timeout_secs,
+            max_frame_payload_bytes,
+            max_exchange_payload_bytes,
         } => {
             let transport = transport(grpc, socket.clone());
             daemon::run(daemon::DaemonConfig {
@@ -443,6 +452,7 @@ async fn main() -> Result<()> {
                     .collect(),
                 rules: expand(rules),
                 pause_timeout_secs,
+                frame_limits: FrameLimits::new(max_frame_payload_bytes, max_exchange_payload_bytes),
             })
             .await
         }
@@ -835,6 +845,57 @@ mod tests {
         assert_eq!(
             daemon_pause_timeout(&["htk", "daemon", "--pause-timeout-secs", "5"]),
             5
+        );
+    }
+
+    fn daemon_frame_limits(args: &[&str]) -> (usize, u64) {
+        let cli = Cli::try_parse_from(args).expect("parse");
+        match cli.command {
+            Command::Daemon {
+                max_frame_payload_bytes,
+                max_exchange_payload_bytes,
+                ..
+            } => (max_frame_payload_bytes, max_exchange_payload_bytes),
+            _ => panic!("expected a daemon command"),
+        }
+    }
+
+    #[test]
+    fn daemon_frame_budgets_default_to_frame_history() {
+        assert_eq!(
+            daemon_frame_limits(&["htk", "daemon"]),
+            (htk_core::MAX_FRAME_PAYLOAD, htk_core::MAX_EXCHANGE_PAYLOAD)
+        );
+        assert_eq!(
+            daemon_frame_limits(&["htk", "daemon"]),
+            (1_048_576, 33_554_432)
+        );
+    }
+
+    #[test]
+    fn daemon_accepts_frame_budget_flags() {
+        assert_eq!(
+            daemon_frame_limits(&[
+                "htk",
+                "daemon",
+                "--max-frame-payload-bytes",
+                "4096",
+                "--max-exchange-payload-bytes",
+                "65536",
+            ]),
+            (4096, 65_536)
+        );
+        assert_eq!(
+            daemon_frame_limits(&[
+                "htk",
+                "daemon",
+                "--max-frame-payload-bytes",
+                "0",
+                "--max-exchange-payload-bytes",
+                "0",
+            ]),
+            (0, 0),
+            "0 disables payload capture"
         );
     }
 }

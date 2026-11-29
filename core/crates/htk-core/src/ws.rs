@@ -25,6 +25,58 @@ pub const MAX_FRAME_PAYLOAD: usize = 1024 * 1024;
 /// Once exhausted, later frames keep metadata and preview but store no payload.
 pub const MAX_EXCHANGE_PAYLOAD: u64 = 32 * 1024 * 1024;
 
+/// Upper bound accepted for a configurable per-frame budget. A retained frame
+/// this large is already pathological; bigger values are treated as a typo.
+pub const MAX_FRAME_PAYLOAD_CEILING: usize = 64 * 1024 * 1024;
+
+/// Upper bound accepted for a configurable per-exchange budget.
+pub const MAX_EXCHANGE_PAYLOAD_CEILING: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Payload capture budgets. Both default to the historical constants; `0`
+/// disables payload capture for that scope while frame metadata and the 256 B
+/// preview keep flowing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameLimits {
+    /// Bytes retained per frame.
+    pub max_frame_payload: usize,
+    /// Bytes retained per exchange, shared by both directions.
+    pub max_exchange_payload: u64,
+}
+
+impl Default for FrameLimits {
+    fn default() -> Self {
+        Self {
+            max_frame_payload: MAX_FRAME_PAYLOAD,
+            max_exchange_payload: MAX_EXCHANGE_PAYLOAD,
+        }
+    }
+}
+
+impl FrameLimits {
+    pub fn new(max_frame_payload: usize, max_exchange_payload: u64) -> Self {
+        Self {
+            max_frame_payload,
+            max_exchange_payload,
+        }
+    }
+
+    /// Reject values that would let one capture allocate unbounded memory.
+    /// `0` is always valid and means "store no payloads".
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.max_frame_payload <= MAX_FRAME_PAYLOAD_CEILING,
+            "max-frame-payload-bytes must be <= {MAX_FRAME_PAYLOAD_CEILING} (got {})",
+            self.max_frame_payload
+        );
+        anyhow::ensure!(
+            self.max_exchange_payload <= MAX_EXCHANGE_PAYLOAD_CEILING,
+            "max-exchange-payload-bytes must be <= {MAX_EXCHANGE_PAYLOAD_CEILING} (got {})",
+            self.max_exchange_payload
+        );
+        Ok(())
+    }
+}
+
 /// A parsed frame: the metadata row to store plus the retained payload bytes.
 /// Payloads are not part of [`WsFrameRow`], so `ws_frames()` never reads them.
 #[derive(Debug, Clone)]
@@ -39,22 +91,30 @@ pub struct CapturedFrame {
 pub struct FrameObserver {
     sequence: Arc<AtomicU64>,
     budget: Arc<AtomicU64>,
+    limits: FrameLimits,
 }
 
 impl FrameObserver {
     pub fn new() -> Self {
+        Self::with_limits(FrameLimits::default())
+    }
+
+    /// Observer with explicit payload budgets (see [`FrameLimits`]).
+    pub fn with_limits(limits: FrameLimits) -> Self {
         Self {
             sequence: Arc::new(AtomicU64::new(0)),
-            budget: Arc::new(AtomicU64::new(MAX_EXCHANGE_PAYLOAD)),
+            budget: Arc::new(AtomicU64::new(limits.max_exchange_payload)),
+            limits,
         }
     }
 
     /// Parser for one direction of this exchange.
     pub fn parser(&self, client_to_server: bool) -> FrameParser {
-        FrameParser::new(
+        FrameParser::new_with_limits(
             client_to_server,
             Arc::clone(&self.sequence),
             Arc::clone(&self.budget),
+            self.limits.max_frame_payload,
         )
     }
 }
@@ -71,6 +131,8 @@ pub struct FrameParser {
     pending: Option<Pending>,
     sequence: Arc<AtomicU64>,
     budget: Arc<AtomicU64>,
+    /// Largest prefix retained per frame (configurable, 0 stores no payload).
+    max_frame_payload: usize,
 }
 
 struct Pending {
@@ -91,14 +153,26 @@ struct Pending {
 
 impl FrameParser {
     /// `budget` is the exchange-wide payload allowance shared with the parser
-    /// for the opposite direction.
+    /// for the opposite direction. Uses the historical [`MAX_FRAME_PAYLOAD`]
+    /// per-frame cap.
     pub fn new(client_to_server: bool, sequence: Arc<AtomicU64>, budget: Arc<AtomicU64>) -> Self {
+        Self::new_with_limits(client_to_server, sequence, budget, MAX_FRAME_PAYLOAD)
+    }
+
+    /// Like [`FrameParser::new`] with an explicit per-frame payload cap.
+    pub fn new_with_limits(
+        client_to_server: bool,
+        sequence: Arc<AtomicU64>,
+        budget: Arc<AtomicU64>,
+        max_frame_payload: usize,
+    ) -> Self {
         Self {
             client_to_server,
             header: Vec::with_capacity(14),
             pending: None,
             sequence,
             budget,
+            max_frame_payload,
         }
     }
 
@@ -182,7 +256,7 @@ impl FrameParser {
             // Reserve the payload allowance up front so the two directions
             // share one budget; a frame that cannot get any keeps metadata and
             // preview but no payload.
-            let wanted = length.min(MAX_FRAME_PAYLOAD as u64);
+            let wanted = length.min(self.max_frame_payload as u64);
             let granted = reserve_budget(&self.budget, wanted);
 
             self.pending = Some(Pending {
@@ -405,5 +479,71 @@ mod tests {
         assert!(frames[0].row.payload_truncated);
         assert_eq!(frames[0].row.length, 4);
         assert_eq!(frames[0].row.preview, b"abcd");
+    }
+
+    #[test]
+    fn configurable_frame_cap_truncates_at_the_limit() {
+        let observer = FrameObserver::with_limits(FrameLimits::new(4, 1024));
+        let mut parser = observer.parser(false);
+        let mut frames = Vec::new();
+        parser.push(&frame(1, b"abcdefgh", false), &mut frames);
+
+        assert_eq!(frames[0].payload, b"abcd");
+        assert_eq!(frames[0].row.payload_size, 4);
+        assert!(frames[0].row.payload_truncated);
+        assert_eq!(frames[0].row.length, 8);
+        // Metadata and preview are unaffected by the budget.
+        assert_eq!(frames[0].row.preview, b"abcdefgh");
+        assert!(!frames[0].row.truncated);
+    }
+
+    #[test]
+    fn zero_frame_budget_stores_metadata_only() {
+        let observer = FrameObserver::with_limits(FrameLimits::new(0, 1024));
+        let mut parser = observer.parser(true);
+        let mut frames = Vec::new();
+        parser.push(&frame(1, b"payload", true), &mut frames);
+
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].payload.is_empty());
+        assert_eq!(frames[0].row.payload_size, 0);
+        assert!(frames[0].row.payload_truncated);
+        assert_eq!(frames[0].row.preview, b"payload");
+        assert_eq!(frames[0].row.length, 7);
+    }
+
+    #[test]
+    fn zero_exchange_budget_stores_no_payloads() {
+        let observer = FrameObserver::with_limits(FrameLimits::new(1024, 0));
+        let mut parser = observer.parser(false);
+        let mut frames = Vec::new();
+        parser.push(&frame(1, b"payload", false), &mut frames);
+        parser.push(&frame(1, b"again", false), &mut frames);
+
+        assert_eq!(frames.len(), 2);
+        for frame in &frames {
+            assert!(frame.payload.is_empty());
+            assert_eq!(frame.row.payload_size, 0);
+            assert!(frame.row.payload_truncated);
+        }
+        assert_eq!(frames[0].row.preview, b"payload");
+        assert_eq!(frames[1].row.preview, b"again");
+    }
+
+    #[test]
+    fn limits_validate_against_ceilings() {
+        assert!(FrameLimits::default().validate().is_ok());
+        assert!(FrameLimits::new(0, 0).validate().is_ok());
+        assert!(
+            FrameLimits::new(MAX_FRAME_PAYLOAD_CEILING, MAX_EXCHANGE_PAYLOAD_CEILING)
+                .validate()
+                .is_ok()
+        );
+        assert!(FrameLimits::new(MAX_FRAME_PAYLOAD_CEILING + 1, 0)
+            .validate()
+            .is_err());
+        assert!(FrameLimits::new(0, MAX_EXCHANGE_PAYLOAD_CEILING + 1)
+            .validate()
+            .is_err());
     }
 }

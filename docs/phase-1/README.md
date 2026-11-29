@@ -34,7 +34,9 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | Breakpoint timeout | `htk daemon --pause-timeout-secs <secs>` (default 120) configures how long `pause_request`/`pause_response` hold an exchange before continuing it unchanged; the value is threaded into the daemon's shared `PauseStore` | `pause` unit test for the configured timeout, CLI parse tests for the flag and default |
 | WebSocket pass-through: `Upgrade` preserved, `101` relayed, bidirectional tunnel, handshake captured | `tests/websocket.rs` (local echo origin) |
 | WebSocket frame metadata: direction, opcode, length, 256 B preview, shared sequence; flushed ~2/s and on close | `tests/websocket.rs` asserts both directions are stored; parser unit tests |
-| WebSocket frame payloads: up to 1 MiB per frame and a 32 MiB per-exchange budget shared across directions, stored as content-addressed blobs (zstd dedupe) with `payload_blob_id`/`payload_truncated`/`payload_size`; over-cap or over-budget frames keep metadata + preview and are flagged truncated; `ws_frames()` reads metadata only | `tests/websocket.rs` (payload bytes both directions), `tests/h2_client.rs` extended CONNECT, parser + store unit tests (truncation, budget, migration, GC) |
+| WebSocket frame payloads: up to 1 MiB per frame and a 32 MiB per-exchange budget shared across directions (both configurable via `--max-frame-payload-bytes` / `--max-exchange-payload-bytes`, `0` disables payload capture; ceilings 64 MiB / 4 GiB), stored as content-addressed blobs (zstd dedupe) with `payload_blob_id`/`payload_truncated`/`payload_size`; over-cap or over-budget frames keep metadata + preview and are flagged truncated; `ws_frames()` reads metadata only | `tests/websocket.rs` (payload bytes both directions, custom 2 B budget truncates both ways), `tests/h2_client.rs` extended CONNECT, parser + store unit tests (truncation, budget, zero budget, migration, GC), CLI flag parse tests |
+| WebSocket frame capture off the proxy task: each ~500 ms / 200-frame flush enqueues a batch (metadata + payload bytes, moved) onto a bounded frame writer; payload compression, blob writes and frame rows happen on the blocking pool, in order per exchange. A full queue drops the batch, counts it (`dropped_frames()`) and logs at most once per second; connection close and SIGINT/SIGTERM shutdown drain pending batches (best effort, 500 ms) | `capture.rs` unit tests (async write + flush drains, full-queue drops without blocking, bus drop drains, budget validation); `tests/websocket.rs` |
+| Store scale evidence: 50k exchanges, newest-500 session page (new `(session_id, started_at)` index; daemon no longer materialises the whole session), FTS search, 10k frame metadata rows; loopback benchmark rerun | `tests/scale.rs --ignored`, numbers in `docs/phase-1/performance.md` |
 | Content-Encoding decoding before storage (gzip, deflate, br, zstd, stacked, 4 MiB cap) | gzip 412 B wire body stored as 577 B `<!doctype html>`; unit tests round-trip and fall back on corrupt/unknown |
 | Bounded, batched capture writer; JSONL + SQLite off the request path | `capture.rs` / `store.rs` tests; `docs/phase-1/batching.md` |
 | Replay (`ReplayExchange` / `htk replay`) | direct-to-origin HTTP/1.1; header overrides (replace/append) and removals, body override; replays are recorded as new exchanges with the headers actually sent |
@@ -52,6 +54,7 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 
 ## Gate reminders
 
-- ≤ 5% p50 overhead at ≥ 20 ms RTT (currently +3.8%).
+- ≤ 5% p50 overhead at ≥ 20 ms RTT (currently +3.9%, `HTK_LOG=warn`; +5.3% with default INFO logging).
 - Proxy throughput ≥ 8k req/s (currently ~22k on loopback with JSONL capture).
 - 1 GB capture opens in < 3 s; 24 h soak without leaks.
+- Store scale sample: 50k exchanges insert in 2.7 s, newest-500 session page in 2.8 ms (debug build; see `docs/phase-1/performance.md`).

@@ -214,6 +214,12 @@ impl Store {
             )?;
         }
 
+        // Session history reads the newest exchanges of one session; the
+        // session column arrived by migration, so index it after that.
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS exchanges_session ON exchanges(session_id, started_at);",
+        )?;
+
         // WebSocket frame payloads: stores capture full payload blobs. Older
         // stores keep their metadata rows and gain empty payload columns.
         let ws_columns: Vec<String> = {
@@ -397,28 +403,21 @@ impl Store {
         }
         let mut connection = self.db.lock().expect("store mutex");
         let transaction = connection.transaction()?;
-        {
-            let mut statement = transaction.prepare(
-                "INSERT OR REPLACE INTO ws_frames
-                 (exchange_id, sequence, client_to_server, opcode, length, timestamp_ms,
-                  preview, truncated, payload_blob, payload_truncated, payload_size)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            )?;
-            for frame in frames {
-                statement.execute(params![
-                    exchange_id,
-                    frame.sequence as i64,
-                    frame.client_to_server as i64,
-                    frame.opcode as i64,
-                    frame.length as i64,
-                    frame.timestamp_ms,
-                    frame.preview,
-                    frame.truncated as i64,
-                    frame.payload_blob,
-                    frame.payload_truncated as i64,
-                    frame.payload_size as i64,
-                ])?;
-            }
+        insert_ws_frame_rows(&transaction, exchange_id, frames)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Insert frame rows for several exchanges in one transaction. Used by the
+    /// background frame writer so a burst of flush windows costs one commit.
+    pub fn insert_ws_frames_batch(&self, batches: &[(String, Vec<WsFrameRow>)]) -> Result<()> {
+        if batches.iter().all(|(_, frames)| frames.is_empty()) {
+            return Ok(());
+        }
+        let mut connection = self.db.lock().expect("store mutex");
+        let transaction = connection.transaction()?;
+        for (exchange_id, frames) in batches {
+            insert_ws_frame_rows(&transaction, exchange_id, frames)?;
         }
         transaction.commit()?;
         Ok(())
@@ -776,6 +775,59 @@ impl Store {
         let rows = statement.query_map(params![session_id], row_to_exchange)?;
         Ok(rows.filter_map(Result::ok).collect())
     }
+
+    /// The newest `limit` exchanges of a session, returned oldest first. This
+    /// is the UI page path for large sessions: the index on
+    /// `(session_id, started_at)` bounds the scan to the requested rows instead
+    /// of materialising the whole session.
+    pub fn session_exchanges_limited(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Exchange>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let connection = self.db.lock().expect("store mutex");
+        let mut statement = connection.prepare(&format!(
+            "SELECT {EXCHANGE_COLUMNS} FROM (
+                 SELECT * FROM exchanges
+                 WHERE session_id = ?1 ORDER BY started_at DESC LIMIT ?2
+             ) ORDER BY started_at ASC"
+        ))?;
+        let rows = statement.query_map(params![session_id, limit as i64], row_to_exchange)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+}
+
+/// Bind and execute frame rows inside an open transaction.
+fn insert_ws_frame_rows(
+    connection: &Connection,
+    exchange_id: &str,
+    frames: &[WsFrameRow],
+) -> Result<()> {
+    let mut statement = connection.prepare(
+        "INSERT OR REPLACE INTO ws_frames
+         (exchange_id, sequence, client_to_server, opcode, length, timestamp_ms,
+          preview, truncated, payload_blob, payload_truncated, payload_size)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+    )?;
+    for frame in frames {
+        statement.execute(params![
+            exchange_id,
+            frame.sequence as i64,
+            frame.client_to_server as i64,
+            frame.opcode as i64,
+            frame.length as i64,
+            frame.timestamp_ms,
+            frame.preview,
+            frame.truncated as i64,
+            frame.payload_blob,
+            frame.payload_truncated as i64,
+            frame.payload_size as i64,
+        ])?;
+    }
+    Ok(())
 }
 
 /// Delete blob metadata rows no exchange or WebSocket frame references any
@@ -1473,6 +1525,60 @@ mod tests {
         let loaded = store.ws_frames("ex_ws_truncated", 10).expect("frames");
         assert!(loaded[0].payload_truncated);
         assert_eq!(loaded[0].payload_size, 7);
+    }
+
+    #[test]
+    fn inserts_frame_batches_for_several_exchanges_in_one_transaction() {
+        let store = temp_store("ws-frame-batches");
+        let batches = vec![
+            ("ex_a".to_string(), vec![frame_row(0, None, false)]),
+            (
+                "ex_b".to_string(),
+                vec![frame_row(0, None, false), frame_row(1, None, false)],
+            ),
+            ("ex_empty".to_string(), Vec::new()),
+        ];
+        store
+            .insert_ws_frames_batch(&batches)
+            .expect("batch insert");
+
+        assert_eq!(store.ws_frames("ex_a", 10).expect("a").len(), 1);
+        assert_eq!(store.ws_frames("ex_b", 10).expect("b").len(), 2);
+        assert!(store.ws_frames("ex_empty", 10).expect("empty").is_empty());
+
+        // An all-empty batch is a no-op, not an error.
+        store
+            .insert_ws_frames_batch(&[("ex_c".to_string(), Vec::new())])
+            .expect("empty batch");
+    }
+
+    #[test]
+    fn session_exchanges_limited_returns_the_newest_page() {
+        let store = temp_store("session-page");
+        let session = store.create_session("page").expect("session");
+        for index in 0..10 {
+            let mut ex = exchange(&format!("ex_{index}"));
+            ex.session_id = Some(session.id.clone());
+            ex.started_at = format!("2026-01-01T00:00:{index:02}.000+00:00");
+            store.insert(&ex).expect("insert");
+        }
+
+        let page = store
+            .session_exchanges_limited(&session.id, 3)
+            .expect("page");
+        let ids: Vec<&str> = page.iter().map(|exchange| exchange.id.as_str()).collect();
+        assert_eq!(ids, ["ex_7", "ex_8", "ex_9"], "newest page, oldest first");
+        assert!(store
+            .session_exchanges_limited(&session.id, 0)
+            .expect("zero")
+            .is_empty());
+        assert_eq!(
+            store
+                .session_exchanges_limited(&session.id, 100)
+                .expect("all")
+                .len(),
+            10
+        );
     }
 
     #[test]

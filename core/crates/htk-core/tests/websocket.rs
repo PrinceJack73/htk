@@ -6,7 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use htk_core::{init_crypto, Ca, CaptureBus, ProxyConfig, RuleStore, Store, UpstreamPool};
+use htk_core::{
+    init_crypto, Ca, CaptureBus, FrameLimits, ProxyConfig, RuleStore, Store, UpstreamPool,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -113,6 +115,81 @@ async fn websocket_upgrade_tunnels_frames_and_captures_them() {
                 .collect();
             panic!("expected two captured frames, got {summary:?}");
         }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A custom payload budget truncates frame payloads without affecting the
+/// 256 B preview or the frame metadata.
+#[tokio::test]
+async fn websocket_frame_budget_truncates_captured_payloads() {
+    init_crypto();
+    let (origin_addr, _origin) = start_origin().await;
+    // 2 B per frame, 4 B per exchange: each direction stores a 2 B prefix.
+    let limits = FrameLimits::new(2, 4);
+    let (proxy_addr, store_dir) = start_proxy_with(None, limits).await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    let request = format!(
+        "GET http://{origin_addr}/socket HTTP/1.1\r\n\
+         Host: {origin_addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    client
+        .write_all(request.as_bytes())
+        .await
+        .expect("handshake");
+    client.flush().await.expect("flush");
+    let head = read_head(&mut client).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "expected 101:\n{head}");
+
+    let (opcode, payload) = read_server_frame(&mut client).await;
+    assert_eq!((opcode, payload.as_slice()), (0x1, b"hello".as_slice()));
+    client
+        .write_all(&client_text_frame(b"ping"))
+        .await
+        .expect("client frame");
+    client.flush().await.expect("flush");
+    drop(client);
+
+    let store = Store::open(&store_dir).expect("open store");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let exchange_id = store
+            .recent(5)
+            .expect("recent")
+            .into_iter()
+            .find(|exchange| exchange.status == 101)
+            .map(|exchange| exchange.id);
+        if let Some(exchange_id) = exchange_id {
+            let frames = store.ws_frames(&exchange_id, 10).expect("frames");
+            if frames.len() >= 2 {
+                let server = frames
+                    .iter()
+                    .find(|frame| !frame.client_to_server)
+                    .expect("server frame");
+                let client = frames
+                    .iter()
+                    .find(|frame| frame.client_to_server)
+                    .expect("client frame");
+                // Previews and lengths are untouched by the budget.
+                assert_eq!(server.preview, b"hello");
+                assert_eq!(server.length, 5);
+                assert_eq!(client.preview, b"ping");
+                // Payloads hold the configured 2 B prefix and are flagged.
+                assert_eq!(server.payload_size, 2);
+                assert!(server.payload_truncated);
+                assert_eq!(client.payload_size, 2);
+                assert!(client.payload_truncated);
+                let blob = server.payload_blob.as_deref().expect("server payload blob");
+                assert_eq!(store.get_blob(blob).expect("payload"), Some(b"he".to_vec()));
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "frames were not captured");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -386,6 +463,13 @@ async fn start_proxy() -> (SocketAddr, std::path::PathBuf) {
 }
 
 async fn start_proxy_with_rules(rules: Option<Arc<RuleStore>>) -> (SocketAddr, std::path::PathBuf) {
+    start_proxy_with(rules, FrameLimits::default()).await
+}
+
+async fn start_proxy_with(
+    rules: Option<Arc<RuleStore>>,
+    limits: FrameLimits,
+) -> (SocketAddr, std::path::PathBuf) {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
     let addr = probe.local_addr().expect("proxy addr");
     drop(probe);
@@ -395,7 +479,8 @@ async fn start_proxy_with_rules(rules: Option<Arc<RuleStore>>) -> (SocketAddr, s
     let store_dir = dir.join("store");
     let ca = Arc::new(Ca::load_or_create(&dir.join("ca")).expect("CA"));
     let capture =
-        CaptureBus::open_with_store(&dir.join("capture.jsonl"), &store_dir).expect("capture");
+        CaptureBus::open_with_store_and_limits(&dir.join("capture.jsonl"), &store_dir, limits)
+            .expect("capture");
 
     tokio::spawn(async move {
         let _ = htk_core::run(ProxyConfig {

@@ -14,7 +14,7 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use htk_core::{har, replay, CaptureBus, Exchange, ProxyConfig, SessionRow, Store};
+use htk_core::{har, replay, CaptureBus, Exchange, FrameLimits, ProxyConfig, SessionRow, Store};
 use htk_proto::v1::{
     capture_event,
     capture_service_client::CaptureServiceClient,
@@ -62,6 +62,8 @@ pub struct DaemonConfig {
     /// How long a breakpoint waits for a client decision before continuing the
     /// exchange unchanged.
     pub pause_timeout_secs: u64,
+    /// WebSocket payload capture budgets (0 disables payload capture).
+    pub frame_limits: FrameLimits,
 }
 
 /// Replays are best-effort debugging calls; 30 s covers a slow origin without
@@ -69,8 +71,16 @@ pub struct DaemonConfig {
 const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn run(config: DaemonConfig) -> Result<()> {
+    config
+        .frame_limits
+        .validate()
+        .context("invalid WebSocket payload budgets")?;
     let token = load_or_create_token(&config.token_file)?;
-    let capture = CaptureBus::open_with_store(&config.capture, &config.store_dir)?;
+    let capture = CaptureBus::open_with_store_and_limits(
+        &config.capture,
+        &config.store_dir,
+        config.frame_limits,
+    )?;
     let store = Arc::new(Store::open(&config.store_dir)?);
 
     // Retention runs at startup and when a session stops, never during live
@@ -138,6 +148,16 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         "  pause:    {} s breakpoint timeout",
         config.pause_timeout_secs
     );
+    println!(
+        "  ws frames: {} B/frame, {} B/exchange payload budget{}",
+        config.frame_limits.max_frame_payload,
+        config.frame_limits.max_exchange_payload,
+        if config.frame_limits.max_exchange_payload == 0 {
+            " (payload capture off)"
+        } else {
+            ""
+        }
+    );
     println!();
     println!("Stream events with:");
     let tail_hint = match &config.transport {
@@ -147,7 +167,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
     println!("{tail_hint} --token-file {}", config.token_file.display());
 
     let daemon = Daemon {
-        capture,
+        capture: capture.clone(),
         store,
         rules,
         pause,
@@ -165,7 +185,36 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         },
     };
 
-    serve(config.transport, daemon).await
+    let drain = capture.clone();
+    tokio::select! {
+        result = serve(config.transport, daemon) => result,
+        _ = shutdown_signal() => {
+            tracing::info!("shutdown signal; draining capture queues");
+            let drained =
+                tokio::time::timeout(Duration::from_millis(500), drain.flush()).await;
+            if drained.is_err() {
+                tracing::warn!("capture drain timed out; some frame batches may be lost");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Daemon shutdown: drain both capture writers (best effort, 500 ms) so frame
+/// batches enqueued by closing tunnels and the last exchanges land on disk.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 async fn serve(transport: Transport, daemon: Daemon) -> Result<()> {
@@ -616,13 +665,10 @@ impl CaptureService for Daemon {
         }
 
         let limit = request.limit.clamp(1, 5000) as usize;
-        let mut exchanges = self
+        let exchanges = self
             .capture
-            .session_exchanges(&request.session_id)
+            .session_exchanges_limited(&request.session_id, limit)
             .map_err(|error| Status::internal(error.to_string()))?;
-        if exchanges.len() > limit {
-            exchanges.drain(..exchanges.len() - limit);
-        }
 
         Ok(Response::new(SessionExchangesResponse {
             exchanges: exchanges.iter().map(to_stored_exchange).collect(),

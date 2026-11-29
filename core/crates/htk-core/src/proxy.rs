@@ -984,7 +984,7 @@ where
     client.flush().await?;
 
     // Reuse the tunnel parser so mock frames are stored exactly like real ones.
-    let observer = FrameObserver::new();
+    let observer = FrameObserver::with_limits(config.capture.frame_limits());
     let mut parser = observer.parser(false);
     let mut frames: Vec<CapturedFrame> = Vec::new();
     parser.push(&wire, &mut frames);
@@ -1001,7 +1001,7 @@ where
         config,
     );
     if !frames.is_empty() {
-        config.capture.record_frames(&meta.id, &frames);
+        config.capture.record_frames(&meta.id, &mut frames);
     }
 
     if mock.close_after {
@@ -1864,7 +1864,7 @@ where
     let (upstream_read, upstream_write) = tokio::io::split(upstream);
     // One sequence and one payload allowance per exchange, shared by both
     // directions.
-    let observer = FrameObserver::new();
+    let observer = FrameObserver::with_limits(config.capture.frame_limits());
 
     let to_upstream = pump_websocket(
         client_read,
