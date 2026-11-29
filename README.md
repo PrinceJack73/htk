@@ -4,8 +4,9 @@ Cross-platform HTTP/TLS debugging proxy: Rust core, Flutter UI, Android + iOS co
 
 **Status:** v0.6.0 — desktop v1 feature-complete. The macOS app (Flutter UI + bundled
 universal `htk` daemon), live capture/inspection, rules, breakpoints, sessions/HAR,
-WebSocket tooling and system proxy/CA integration are working. The mobile companions
-remain a later track.
+WebSocket tooling, system proxy/CA integration and the API testing client
+(collections, environments/Keychain, Postman/OpenAPI import, in-app and headless
+runners) are working. The mobile companions remain a later track.
 **Plan:** [`PLAN.md`](PLAN.md) (Plan B: small team, desktop-first) · **Scope:** [`docs/scope/v1-cut-line.md`](docs/scope/v1-cut-line.md) · **Changelog:** [`CHANGELOG.md`](CHANGELOG.md)
 
 ## macOS app
@@ -109,10 +110,12 @@ UDP; pass `--h3-listen off` to disable it). This is a **direct QUIC endpoint**,
 not a proxy hop: an HTTP system proxy cannot carry HTTP/3, so point an
 HTTP/3-capable client at `https://127.0.0.1:8443` explicitly and trust
 `~/.htk/ca/ca.pem`. Requests must use absolute-form or carry `:authority`; the
-scheme selects upstream TLS. Bodies are buffered for v1, upstream h3 is used
-only when an origin advertises it via `Alt-Svc`, and breakpoints/WebSocket
-upgrades are not available over h3 yet. A bind failure only disables the h3
-listener; the h1/h2 proxy keeps running.
+scheme selects upstream TLS. Request bodies stream with a capped capture tee,
+upstream h3 is discovered through HTTPS/SVCB DNS first and Alt-Svc second,
+bodyless GET/HEAD may use 0-RTT (one 1-RTT retry on rejection), and server push
+is captured as child exchanges. Rules, breakpoints/overrides and WebSocket
+extended CONNECT (RFC 9220) work over h3; push is never relayed to clients. A
+bind failure only disables the h3 listener; the h1/h2 proxy keeps running.
 
 Recording is explicit:
 
@@ -164,7 +167,8 @@ cd core && cargo run -p htk-cli -- system-proxy off
 - [`docs/phase-0/README.md`](docs/phase-0/README.md) — Phase 0 checklist
 - [`docs/phase-1/README.md`](docs/phase-1/README.md) — daemon, sessions, replay, HAR export
 - [`docs/phase-2/README.md`](docs/phase-2/README.md) — desktop UI status, gaps and next steps
-- [`docs/phase-3/api-testing-client.md`](docs/phase-3/api-testing-client.md) — planned Postman-style API client (collections, environments, runner)
+- [`docs/phase-3/api-testing-client.md`](docs/phase-3/api-testing-client.md) — API testing client (collections, environments, runner)
+- [`docs/qa/desktop-0.6-checklist.md`](docs/qa/desktop-0.6-checklist.md) — manual QA script for the 0.6 desktop build
 - [`docs/packaging.md`](docs/packaging.md) — macOS bundle, DMG, signing and notarization
 - [`docs/scope/v1-cut-line.md`](docs/scope/v1-cut-line.md) — what ships in v1 and what doesn't
 - [`docs/design/ui-direction.md`](docs/design/ui-direction.md) — the design language (deliberately not stock Material)

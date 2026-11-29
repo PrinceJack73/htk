@@ -127,8 +127,8 @@ Unit + widget coverage lives in `test/live_capture_test.dart`; the Frames tab ha
 for direction/kind/preview filtering, the no-matches state, selection across Refresh, and selection reset
 on exchange change. Keyboard coverage lives in `test/primitives_a11y_test.dart` (Tab order, Enter/Space,
 focus rings, semantics, disabled controls), `test/tooltip_test.dart` (focus tooltips) and the palette /
-section / j-k / shortcut-reference cases at the end of `live_capture_test.dart`. Full suite: **372 passed,
-1 skipped**; `flutter analyze` is clean.
+section / j-k / shortcut-reference cases at the end of `live_capture_test.dart`. Full suite: **469
+passed, 1 skipped**; `flutter analyze` is clean.
 
 ## Performance at scale
 
@@ -324,18 +324,23 @@ code signature.
 - System integration is macOS-only. The self-contained app shell (bundled daemon supervisor, menu bar/tray, login item, close-to-tray) is documented in [app-shell.md](app-shell.md). Packaging runs through `make package-macos` ([packaging.md](../packaging.md)); builds are ad-hoc signed by default and become signed/notarized only when the release env vars are supplied. The app and bundled daemon are universal, the window restores its frame, and there is no auto-update or Mac App Store path yet.
 - HTTP/3 is a **direct QUIC endpoint**, not a system-proxy path: request bodies stream with a `max_body_bytes` capture tee, breakpoints and response overrides work, and upstream h3 is discovered through HTTPS/SVCB DNS records first and Alt-Svc second (bracketed IPv6 authorities and SVCB IP hints are supported; `--h3-svcb off` and the `h3_svcb` setting disable DNS discovery). Bodyless GET/HEAD may use upstream 0-RTT with a cached ticket; rejection retries once at 1-RTT, and non-idempotent requests never opt in (`--h3-0rtt off` disables it). WebSockets work over RFC 9220 extended CONNECT (`CONNECT` + `:protocol=websocket`): the listener answers 200 and relays DATA with the normal frame capture, `mock_websocket` answers locally, and the origin is reached over h3 when a target is fresh or over h1 otherwise. A plain `CONNECT`, another `:protocol`, or `Upgrade: websocket` answers 501. Server push is **captured, not relayed**: the client advertises `MAX_PUSH_ID(16)` by default (`--h3-push on|off`, `h3_push`), validates PUSH_PROMISE, reads each pushed response bounded by `max_body_bytes`, and records it as a child exchange (`parent_exchange_id`, promised method/URL/headers, response status/headers/trailers/body, `protocol=h3`, `client=h3-push`). With push off no `MAX_PUSH_ID` is sent and an unadvertised/over-limit promise or push is ignored, so it cannot corrupt the main exchange. This relies on a vendored `h3` 0.0.8 fork (`core/vendor/h3/PATCHES.md`) that adds `Protocol::WEBSOCKET` and the client push API, and should be dropped when upstream adds both. The Settings page shows the endpoint (`DaemonStatus.h3_address`).
 - The mobile companion is a separate track, not part of desktop v1.
-- API client (Phase 1) is **UI-complete against the committed `htk.proto` contract**; the desktop
-  page, models, Postman import/export and tests are in place. The daemon-side sender and collection
-  store land separately, so until they do the page is exercised with fake clients and the API rail
-  reports offline instead of pretending a send succeeded. Collection ids are local until
-  `SaveApiCollection` returns the daemon's document; the page adopts the returned id/name. Postman
-  import never reads referenced form-data files (their paths are reported and the text fields still
-  round-trip), and collection variables are stored/imported but not yet substituted at send time.
+- API client (Phases 1–3) is **shipping in 0.6.0** against the committed `htk.proto` contract:
+  collections/folders/requests, the builder with Params/Headers/Body/Auth/Tests/Settings, the
+  response pane with Pretty/Raw/Hex, history, environments/globals with Keychain secrets, OAuth 2.0
+  and Digest auth, multipart/GraphQL bodies, cookie jar, Postman v2.1 and OpenAPI 3 JSON
+  import/export, declarative assertions, and in-app plus headless runners with data files and
+  extract chaining. The daemon performs sends through `SendApiRequest`; the API page is not
+  exercised with fake clients anymore. Remaining limits: `htk api send` does not exist (use
+  `htk api run`), Postman import never reads referenced form-data files (paths are reported and
+  text fields still round-trip), and Postman JavaScript tests/scripts are not imported (declarative
+  assertions only, Option A).
 - The Phase 3 in-app runner runs the **saved** collection (drafts are ignored and left intact), one
   request at a time, capped at 1000 iterations. Data files are typed paths (no picker). A run lives
   only in memory; the sole persisted artifact is `~/Downloads/htk-run-<collection>.json`, which omits
   request headers/bodies and masks Authorization/Cookie-like text, known session secrets and
   sensitive extraction names. Postman round-trips do not carry `extract` rules (a warning is shown).
+  The headless `htk api run` resolves secrets from `HTK_SECRET_*`, `--secrets-file` and (macOS) the
+  login Keychain, and supports JSON/JUnit reports with secret-free output.
 
 ## App shell
 

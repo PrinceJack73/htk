@@ -35,8 +35,9 @@ pub use api_cookie::{CookieJar, MAX_COOKIES_PER_CONTEXT, MAX_COOKIE_BYTES};
 pub use api_runner::{
     render_json as render_run_json_report, render_junit as render_run_junit_report,
     resolve_json_path as resolve_api_json_path, run_collection, AssertionResult, ExtractionReport,
-    IterationReport, JsonPathResolution, ReportCollection, ReportFormat, RequestReport, RunOptions,
-    RunReport, RunnerError, MAX_ASSERTIONS, MAX_ASSERTION_JSON_BYTES,
+    IterationReport, JsonPathResolution, KeychainCommandRunner, KeychainError, ReportCollection,
+    ReportFormat, RequestReport, RunOptions, RunReport, RunnerError, SecretMode, SecretOptions,
+    SecurityKeychain, MAX_ASSERTIONS, MAX_ASSERTION_JSON_BYTES,
 };
 pub use api_store::{
     redact_api_url, redact_request_document, ApiStore, ApiStoreError, CollectionDocument,

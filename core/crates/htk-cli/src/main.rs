@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -9,7 +10,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use htk_core::{
     init_crypto, run_bench, run_collection, ApiClient, BenchConfig, Ca, CaptureBus, CookieJar,
-    FrameLimits, ProxyConfig, ReportFormat, RunOptions, UpstreamPool, MAX_TIMEOUT_MS,
+    FrameLimits, ProxyConfig, ReportFormat, RunOptions, SecretMode, SecretOptions,
+    SecurityKeychain, UpstreamPool, MAX_TIMEOUT_MS,
 };
 use tracing_subscriber::{fmt, EnvFilter};
 
@@ -30,6 +32,27 @@ enum OnOff {
 impl OnOff {
     fn enabled(self) -> bool {
         self == OnOff::On
+    }
+}
+
+/// Secret sources for `htk api run`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum SecretsArg {
+    /// `HTK_SECRET_*` environment variables and `--secrets-file` only.
+    Env,
+    /// Environment/file values, then the macOS login Keychain.
+    Keychain,
+    /// Environment/file values, then the Keychain on macOS (default).
+    Auto,
+}
+
+impl From<SecretsArg> for SecretMode {
+    fn from(value: SecretsArg) -> Self {
+        match value {
+            SecretsArg::Env => SecretMode::Env,
+            SecretsArg::Keychain => SecretMode::Keychain,
+            SecretsArg::Auto => SecretMode::Auto,
+        }
     }
 }
 
@@ -395,6 +418,14 @@ enum ApiAction {
         /// Globals document path (default `~/.htk/api-globals.json`).
         #[arg(long, default_value = "~/.htk/api-globals.json")]
         globals: String,
+        /// Secret sources for empty/secret variables (default: env then
+        /// Keychain on macOS).
+        #[arg(long, value_enum, default_value_t = SecretsArg::Auto)]
+        secrets: SecretsArg,
+        /// JSON object mapping variable names to plaintext values. Values are
+        /// never logged and take precedence over the Keychain.
+        #[arg(long, value_name = "PATH")]
+        secrets_file: Option<PathBuf>,
         /// Iteration count. Defaults to the data row count, else 1.
         #[arg(long)]
         iterations: Option<usize>,
@@ -930,6 +961,8 @@ async fn main() -> Result<()> {
                 collection_file,
                 environment,
                 globals,
+                secrets,
+                secrets_file,
                 iterations,
                 data,
                 fail_fast,
@@ -946,6 +979,8 @@ async fn main() -> Result<()> {
                     collection_file,
                     environment,
                     globals,
+                    secrets,
+                    secrets_file,
                     iterations,
                     data,
                     fail_fast,
@@ -1047,6 +1082,8 @@ struct ApiRunArgs {
     collection_file: Option<PathBuf>,
     environment: Option<String>,
     globals: String,
+    secrets: SecretsArg,
+    secrets_file: Option<PathBuf>,
     iterations: Option<usize>,
     data: Option<PathBuf>,
     fail_fast: bool,
@@ -1102,6 +1139,7 @@ async fn api_run_inner(args: ApiRunArgs) -> Result<i32, String> {
         .data
         .as_ref()
         .map(|path| expand(path.display().to_string()));
+    let secret_options = secret_options(args.secrets, args.secrets_file.as_deref())?;
 
     let pool = Arc::new(UpstreamPool::default());
     let mut client = ApiClient::new(pool, None);
@@ -1118,6 +1156,7 @@ async fn api_run_inner(args: ApiRunArgs) -> Result<i32, String> {
         fail_fast: args.fail_fast,
         timeout_ms: args.timeout_ms,
         http_version: args.http_version,
+        secrets: secret_options,
     };
     let report = match run_collection(&client, &options).await {
         Ok(report) => report,
@@ -1168,12 +1207,75 @@ async fn api_run_inner(args: ApiRunArgs) -> Result<i32, String> {
                 })?;
             }
         }
+        if path.exists() {
+            eprintln!("warning: overwriting existing report {}", path.display());
+        }
         std::fs::write(&path, content)
             .map_err(|error| format!("write report {}: {error}", path.display()))?;
         println!("report written: {}", path.display());
     }
 
     Ok(if report.is_success() { 0 } else { 1 })
+}
+
+fn secret_options(mode: SecretsArg, file: Option<&Path>) -> Result<SecretOptions, String> {
+    let mode: SecretMode = mode.into();
+    let overrides = match file {
+        Some(path) => load_secrets_file(&expand(path.display().to_string()))?,
+        None => BTreeMap::new(),
+    };
+    let keychain = if mode.uses_keychain() {
+        if cfg!(target_os = "macos") {
+            Some(Arc::new(SecurityKeychain::default()) as Arc<dyn htk_core::KeychainCommandRunner>)
+        } else {
+            if matches!(mode, SecretMode::Keychain) {
+                eprintln!(
+                    "warning: Keychain secrets are only available on macOS; \
+                     using environment and --secrets-file values"
+                );
+            }
+            None
+        }
+    } else {
+        None
+    };
+    Ok(SecretOptions {
+        mode,
+        overrides,
+        keychain,
+    })
+}
+
+fn load_secrets_file(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|error| format!("read secrets file {}: {error}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|error| format!("secrets file {} is not valid JSON: {error}", path.display()))?;
+    let Some(map) = value.as_object() else {
+        return Err(format!(
+            "secrets file {} must be a JSON object of name -> value",
+            path.display()
+        ));
+    };
+    let mut overrides = BTreeMap::new();
+    for (name, value) in map {
+        let text = match value {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Number(number) => number.to_string(),
+            serde_json::Value::Bool(value) => value.to_string(),
+            serde_json::Value::Null => continue,
+            _ => {
+                return Err(format!(
+                    "secrets file {} value for {name:?} must be a string, number or boolean",
+                    path.display()
+                ))
+            }
+        };
+        if !name.trim().is_empty() && !text.is_empty() {
+            overrides.insert(name.trim().to_string(), text);
+        }
+    }
+    Ok(overrides)
 }
 
 fn report_destinations(args: &ApiRunArgs) -> Result<Vec<(ReportFormat, PathBuf)>, String> {
@@ -1315,12 +1417,24 @@ fn transport(grpc: Option<SocketAddr>, socket: String) -> daemon::Transport {
 }
 
 fn expand(path: String) -> PathBuf {
+    if path == "~" {
+        if let Some(home) = home_dir() {
+            return home;
+        }
+    }
     if let Some(rest) = path.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
+        if let Some(home) = home_dir() {
+            return home.join(rest);
         }
     }
     PathBuf::from(path)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .map(PathBuf::from)
 }
 
 #[cfg(test)]
@@ -1414,6 +1528,10 @@ mod tests {
             "col_abc",
             "--environment",
             "staging",
+            "--secrets",
+            "env",
+            "--secrets-file",
+            "/tmp/secrets.json",
             "--data",
             "/tmp/rows.csv",
             "--iterations",
@@ -1442,11 +1560,15 @@ mod tests {
                         http_version,
                         reports,
                         report_junit,
+                        secrets,
+                        secrets_file,
                         ..
                     },
             } => {
                 assert_eq!(collection.as_deref(), Some("col_abc"));
                 assert_eq!(environment.as_deref(), Some("staging"));
+                assert_eq!(secrets, SecretsArg::Env);
+                assert_eq!(secrets_file, Some(PathBuf::from("/tmp/secrets.json")));
                 assert_eq!(data, Some(PathBuf::from("/tmp/rows.csv")));
                 assert_eq!(iterations, Some(3));
                 assert!(fail_fast);
@@ -1558,6 +1680,8 @@ mod tests {
             collection_file: Some(collection.clone()),
             environment: None,
             globals: root.join("globals.json").display().to_string(),
+            secrets: SecretsArg::Env,
+            secrets_file: None,
             iterations: None,
             data: None,
             fail_fast: false,
@@ -1598,6 +1722,8 @@ mod tests {
             collection_file: None,
             environment: None,
             globals: root.join("globals.json").display().to_string(),
+            secrets: SecretsArg::Env,
+            secrets_file: None,
             iterations: None,
             data: None,
             fail_fast: false,
@@ -1613,27 +1739,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn api_report_destinations_parse_formats() {
-        let args = ApiRunArgs {
-            collection: Some("col_abc".to_string()),
-            collection_file: None,
+    fn api_args(collection: Option<&str>, collection_file: Option<PathBuf>) -> ApiRunArgs {
+        ApiRunArgs {
+            collection: collection.map(str::to_string),
+            collection_file,
             environment: None,
             globals: "~/.htk/api-globals.json".to_string(),
+            secrets: SecretsArg::Env,
+            secrets_file: None,
             iterations: None,
             data: None,
             fail_fast: false,
             timeout_ms: None,
             http_version: None,
-            reports: vec![
-                "json:/tmp/a.json".to_string(),
-                "junit:/tmp/b.xml".to_string(),
-            ],
+            reports: Vec::new(),
             report_json: None,
             report_junit: None,
             cookie_jar: "~/.htk/api-cookies.json".to_string(),
-            no_cookies: false,
-        };
+            no_cookies: true,
+        }
+    }
+
+    #[test]
+    fn api_report_destinations_parse_formats() {
+        let mut args = api_args(Some("col_abc"), None);
+        args.reports = vec![
+            "json:/tmp/a.json".to_string(),
+            "junit:/tmp/b.xml".to_string(),
+        ];
         let destinations = report_destinations(&args).expect("destinations");
         assert_eq!(destinations.len(), 2);
         assert_eq!(destinations[0].0, ReportFormat::Json);
@@ -1644,6 +1777,92 @@ mod tests {
         assert!(report_destinations(&bad).is_err());
         bad.reports = vec!["json".to_string()];
         assert!(report_destinations(&bad).is_err());
+    }
+
+    #[test]
+    fn paths_expand_a_leading_tilde() {
+        let home = home_dir().expect("home directory");
+        assert_eq!(expand("~".to_string()), home);
+        assert_eq!(
+            expand("~/report.json".to_string()),
+            home.join("report.json")
+        );
+        assert_eq!(
+            expand("~other/file".to_string()),
+            PathBuf::from("~other/file"),
+            "only a bare ~ or ~/ is expanded"
+        );
+    }
+
+    #[test]
+    fn collection_arguments_accept_paths_and_ids() {
+        let root = std::env::temp_dir().join(format!(
+            "htk-cli-collection-path-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("temp");
+        let collection = root.join("Payments.json");
+        std::fs::write(&collection, "{}").expect("collection");
+
+        let by_flag = api_args(None, Some(collection.clone()));
+        assert_eq!(resolve_collection(&by_flag).expect("flag"), collection);
+
+        let by_position = api_args(Some(collection.to_str().expect("path")), None);
+        assert_eq!(
+            resolve_collection(&by_position).expect("positional"),
+            collection
+        );
+
+        let missing = api_args(
+            Some(root.join("missing.json").to_str().expect("path")),
+            None,
+        );
+        assert!(resolve_collection(&missing).is_err());
+
+        let invalid = api_args(Some("../not-an-id"), None);
+        assert!(resolve_collection(&invalid).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn secrets_file_reads_a_json_map() {
+        let root = std::env::temp_dir().join(format!(
+            "htk-cli-secrets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("temp");
+        let path = root.join("secrets.json");
+        std::fs::write(
+            &path,
+            r#"{"token":"abc","count":2,"enabled":true,"skip":null,"  ":"ignored"}"#,
+        )
+        .expect("secrets");
+        let secrets = load_secrets_file(&path).expect("parse");
+        assert_eq!(secrets.get("token").map(String::as_str), Some("abc"));
+        assert_eq!(secrets.get("count").map(String::as_str), Some("2"));
+        assert_eq!(secrets.get("enabled").map(String::as_str), Some("true"));
+        assert!(!secrets.contains_key("skip"));
+
+        let options = secret_options(SecretsArg::Env, Some(&path)).expect("options");
+        assert_eq!(options.mode, SecretMode::Env);
+        assert!(options.keychain.is_none());
+        assert_eq!(
+            options.overrides.get("token").map(String::as_str),
+            Some("abc")
+        );
+
+        std::fs::write(root.join("array.json"), "[]").expect("array");
+        assert!(load_secrets_file(&root.join("array.json")).is_err());
+        assert!(load_secrets_file(&root.join("missing.json")).is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -98,11 +98,72 @@ fn redact_form_body(text: &str) -> String {
         .join("&")
 }
 
+/// Names whose JSON-form values are credentials. Broader than exact names:
+/// `accessToken`, `client_secret` and `X-Auth-Token` all match.
+fn is_sensitive_body_key(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "password"
+            | "passwd"
+            | "token"
+            | "secret"
+            | "api_key"
+            | "apikey"
+            | "api-key"
+            | "client_secret"
+            | "authorization"
+            | "cookie"
+            | "set-cookie"
+            | "access_token"
+            | "refresh_token"
+            | "credential"
+            | "credentials"
+    ) {
+        return true;
+    }
+    ["token", "secret", "password", "credential"]
+        .iter()
+        .any(|needle| name.contains(needle))
+}
+
+/// Recurse through a JSON value, replacing values under sensitive keys while
+/// keeping the object/array shape and every key.
+fn redact_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, entry) in map.iter_mut() {
+                if is_sensitive_body_key(key) {
+                    *entry = serde_json::Value::String("[redacted]".to_string());
+                } else {
+                    redact_json_value(entry);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Mask secret JSON values without dropping keys or structure. Non-JSON text
+/// (including binary payloads represented as base64) is returned unchanged.
+fn redact_json_body(text: &str) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(text).ok()?;
+    redact_json_value(&mut value);
+    serde_json::to_string(&value).ok()
+}
+
 /// Copy of a request document safe to persist in API history.
 ///
 /// Redacts Authorization/Cookie-style headers, auth credentials, sensible URL
-/// query values (API keys/tokens) and urlencoded form fields. Bodies of other
-/// content types remain verbatim: they are user data, not credentials.
+/// query values (API keys/tokens), urlencoded form fields and values under
+/// sensitive keys in JSON bodies (recursively, keeping structure and keys).
+/// Bodies that are not JSON or urlencoded (text, XML, multipart, binary/base64)
+/// remain verbatim: they are user data, not credentials we can identify.
 pub fn redact_request_document(document: &str) -> String {
     let mut value: serde_json::Value = match serde_json::from_str(document) {
         Ok(value) => value,
@@ -141,36 +202,40 @@ pub fn redact_request_document(document: &str) -> String {
             }
         }
     }
-    let form_body = value
+    let content_type = value
         .get("headers")
         .and_then(|headers| headers.as_array())
         .map(|headers| {
-            headers.iter().any(|header| {
-                let name = header
-                    .get("name")
-                    .and_then(|name| name.as_str())
-                    .unwrap_or_default();
-                let value = header
-                    .get("value")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default();
-                name.eq_ignore_ascii_case("content-type")
-                    && value
-                        .to_ascii_lowercase()
-                        .contains("application/x-www-form-urlencoded")
-            })
-        })
-        .unwrap_or(false);
-    if form_body {
-        if let Some(body) = value.get_mut("body").and_then(|body| body.as_object_mut()) {
-            let mode = body
-                .get("mode")
-                .and_then(|mode| mode.as_str())
+            headers
+                .iter()
+                .find(|header| {
+                    header
+                        .get("name")
+                        .and_then(|name| name.as_str())
+                        .is_some_and(|name| name.eq_ignore_ascii_case("content-type"))
+                })
+                .and_then(|header| header.get("value").and_then(|value| value.as_str()))
                 .unwrap_or_default()
-                .to_string();
-            if mode == "raw" {
-                if let Some(text) = body.get("text").and_then(|text| text.as_str()) {
-                    let redacted = redact_form_body(text);
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    if let Some(body) = value.get_mut("body").and_then(|body| body.as_object_mut()) {
+        let mode = body
+            .get("mode")
+            .and_then(|mode| mode.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if content_type.contains("application/x-www-form-urlencoded") && mode == "raw" {
+            if let Some(text) = body.get("text").and_then(|text| text.as_str()) {
+                let redacted = redact_form_body(text);
+                body.insert("text".to_string(), serde_json::Value::String(redacted));
+            }
+        } else if mode == "json"
+            || mode == "graphql"
+            || (mode == "raw" && content_type.contains("json"))
+        {
+            if let Some(text) = body.get("text").and_then(|text| text.as_str()) {
+                if let Some(redacted) = redact_json_body(text) {
                     body.insert("text".to_string(), serde_json::Value::String(redacted));
                 }
             }
@@ -746,6 +811,67 @@ mod tests {
             redact_api_url("https://x.test/?token=abc&q=1"),
             "https://x.test/?token=[redacted]&q=1"
         );
+    }
+
+    #[test]
+    fn redacts_sensitive_json_body_values_recursively() {
+        let document = r#"{"method":"POST","url":"https://api.test/a",
+            "headers":[{"name":"Content-Type","value":"application/json"}],
+            "body":{"mode":"json","text":"{\"user\":{\"name\":\"Ada\",\"password\":\"hunter2\"},\"items\":[{\"access_token\":\"aaa\"},{\"label\":\"ok\"}],\"profile\":{\"apiKey\":\"bbb\",\"nested\":{\"client_secret\":\"ccc\"}},\"count\":2,\"active\":true}"}}"#;
+        let redacted = redact_request_document(document);
+        assert!(!redacted.contains("hunter2"));
+        assert!(!redacted.contains("aaa"));
+        assert!(!redacted.contains("bbb"));
+        assert!(!redacted.contains("ccc"));
+        let value: serde_json::Value = serde_json::from_str(&redacted).expect("redacted json");
+        let body: serde_json::Value =
+            serde_json::from_str(value["body"]["text"].as_str().expect("text")).expect("body json");
+        assert_eq!(body["user"]["name"], "Ada");
+        assert_eq!(body["user"]["password"], "[redacted]");
+        assert_eq!(body["items"][0]["access_token"], "[redacted]");
+        assert_eq!(body["items"][1]["label"], "ok");
+        assert_eq!(body["profile"]["apiKey"], "[redacted]");
+        assert_eq!(body["profile"]["nested"]["client_secret"], "[redacted]");
+        assert_eq!(body["count"], 2);
+        assert_eq!(body["active"], true);
+    }
+
+    #[test]
+    fn redacts_urlencoded_body_without_touching_other_modes() {
+        let form = r#"{"method":"POST","url":"https://api.test/a",
+            "headers":[{"name":"Content-Type","value":"application/x-www-form-urlencoded"}],
+            "body":{"mode":"raw","text":"user=ada&password=hunter2&token=abc&note=hello+world"}}"#;
+        let redacted = redact_request_document(form);
+        assert!(!redacted.contains("hunter2"));
+        assert!(!redacted.contains("abc"));
+        assert!(redacted.contains("user=ada"));
+        assert!(redacted.contains("password=[redacted]"));
+        assert!(redacted.contains("token=[redacted]"));
+        assert!(redacted.contains("note=hello+world"));
+
+        let text = r#"{"method":"POST","url":"https://api.test/a",
+            "headers":[{"name":"Content-Type","value":"text/plain"}],
+            "body":{"mode":"raw","text":"{\"password\":\"plain-text\"}"}}"#;
+        let redacted = redact_request_document(text);
+        assert!(
+            redacted.contains("plain-text"),
+            "non-JSON bodies stay verbatim"
+        );
+
+        let binary = r#"{"method":"POST","url":"https://api.test/a",
+            "headers":[{"name":"Content-Type","value":"application/octet-stream"}],
+            "body":{"mode":"base64","base64":"c2VjcmV0"}}"#;
+        let redacted = redact_request_document(binary);
+        assert!(
+            redacted.contains("\"base64\":\"c2VjcmV0\""),
+            "binary bodies stay verbatim: {redacted}"
+        );
+    }
+
+    #[test]
+    fn response_like_documents_are_not_rewritten() {
+        let document = r#"{"response":{"body":{"password":"keep-me"},"status":200}}"#;
+        assert_eq!(redact_request_document(document), document);
     }
 
     #[test]
