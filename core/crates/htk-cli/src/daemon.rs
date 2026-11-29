@@ -3,14 +3,14 @@
 
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, Context, Result};
@@ -26,23 +26,28 @@ use htk_proto::v1::{
     pairing_service_server::{PairingService, PairingServiceServer},
     ApiCollectionDocument, ApiCollectionList, ApiDocumentId, ApiHistoryEntry, ApiHistoryRequest,
     ApiHistoryResponse, ApiSendRequest, ApiSendResponse, BeginPairingRequest, BlobChunk,
-    CaptureEvent, CaptureStats, ClaimPairingRequest, DaemonStatus, DeleteSessionRequest, Empty,
-    ExchangeCompleted, ExchangeHeaders, ExchangeStarted, ExportFormat, ExportSessionRequest,
-    ExportSessionResponse, Filter, GetBlobRangeRequest, GetRulesRequest, GetSettingsRequest,
-    GetSseEventsRequest, GetSseEventsResponse, Header as ProtoHeader, ImportHarRequest,
-    ListPausedRequest, ListPausedResponse, ListSessionsRequest, ListSessionsResponse, PairedDevice,
-    PairedDeviceList, PairingOffer, PairingResult, PauseAction, PauseDirection, PausedRequest,
-    RemoteAccessRequest, RemoteStatus, RenameSessionRequest, ReplayExchangeRequest, ReplayResult,
-    ResolvePausedRequest, RevokeDeviceRequest, RulesDocument, SearchExchangesRequest,
-    SearchExchangesResponse, SendWebSocketFrameRequest, SendWebSocketFrameResponse,
-    SendWebSocketFramesRequest, SendWebSocketFramesResponse, Session, SessionControlRequest,
-    SessionExchangesRequest, SessionExchangesResponse, SessionState, SetRulesRequest,
-    SetSettingsRequest, SettingsDocument, SseEvent as ProtoSseEvent, StartSessionRequest,
-    StopSessionRequest, StoredExchange, StreamEventsRequest, Timing, UpdateFilterRequest,
-    WebSocketDirection, WebSocketFrame, WebSocketFramesRequest, WebSocketFramesResponse,
+    CaCertificate, CaptureEvent, CaptureStats, ClaimPairingRequest, DaemonStatus,
+    DeleteSessionRequest, Empty, ExchangeCompleted, ExchangeHeaders, ExchangeStarted, ExportFormat,
+    ExportSessionRequest, ExportSessionResponse, Filter, GetBlobRangeRequest, GetRulesRequest,
+    GetSettingsRequest, GetSseEventsRequest, GetSseEventsResponse, Header as ProtoHeader,
+    ImportHarRequest, ListPausedRequest, ListPausedResponse, ListSessionsRequest,
+    ListSessionsResponse, PairedDevice, PairedDeviceList, PairingOffer, PairingResult, PauseAction,
+    PauseDirection, PausedRequest, RemoteAccessRequest, RemoteStatus, RenameSessionRequest,
+    ReplayExchangeRequest, ReplayResult, ResolvePausedRequest, RevokeDeviceRequest, RulesDocument,
+    SearchExchangesRequest, SearchExchangesResponse, SendWebSocketFrameRequest,
+    SendWebSocketFrameResponse, SendWebSocketFramesRequest, SendWebSocketFramesResponse, Session,
+    SessionControlRequest, SessionExchangesRequest, SessionExchangesResponse, SessionState,
+    SetRulesRequest, SetSettingsRequest, SettingsDocument, SseEvent as ProtoSseEvent,
+    StartSessionRequest, StopSessionRequest, StoredExchange, StreamEventsRequest, Timing,
+    TunnelData, UpdateFilterRequest, WebSocketDirection, WebSocketFrame, WebSocketFramesRequest,
+    WebSocketFramesResponse,
 };
-use tokio::net::TcpStream;
-use tokio_stream::{Stream, StreamExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::{mpsc, OwnedSemaphorePermit, Semaphore},
+};
+use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
 use tonic::{
     transport::{server::Router, Server},
     Request, Response, Status,
@@ -308,6 +313,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
             h3_address: h3_address.map(|addr| addr.to_string()).unwrap_or_default(),
         },
         pairing,
+        tunnels: Arc::new(TunnelManager::default()),
     });
     daemon.pairing.remote.attach_daemon(Arc::downgrade(&daemon));
 
@@ -434,6 +440,158 @@ struct Retention {
     max_session_exchanges: usize,
 }
 
+/// Largest proxy-tunnel chunk read from the local proxy socket. The gRPC
+/// message carrying it is bounded by the same value, so a tunnel never buffers
+/// an unbounded amount of payload.
+const TUNNEL_READ_BYTES: usize = 16 * 1024;
+/// Outgoing queue between the proxy reader and the gRPC response stream.
+const TUNNEL_OUTGOING_QUEUE: usize = 16;
+const TUNNEL_DEFAULT_MAX_PER_DEVICE: usize = 32;
+const TUNNEL_DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Per-device proxy-tunnel concurrency and idle policy.
+///
+/// Each device gets its own semaphore so one companion cannot exhaust another
+/// device's allowance. Permits are held for the lifetime of a tunnel and
+/// released when either direction closes.
+struct TunnelManager {
+    max_per_device: usize,
+    idle_timeout: Duration,
+    devices: Mutex<HashMap<String, Arc<Semaphore>>>,
+}
+
+impl Default for TunnelManager {
+    fn default() -> Self {
+        Self::new(TUNNEL_DEFAULT_MAX_PER_DEVICE, TUNNEL_DEFAULT_IDLE_TIMEOUT)
+    }
+}
+
+impl TunnelManager {
+    fn new(max_per_device: usize, idle_timeout: Duration) -> Self {
+        Self {
+            max_per_device,
+            idle_timeout,
+            devices: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn max_per_device(&self) -> usize {
+        self.max_per_device
+    }
+
+    fn idle_timeout(&self) -> Duration {
+        self.idle_timeout
+    }
+
+    /// Reserve one tunnel slot for `device`. Returns `None` instead of waiting
+    /// so a client that opens too many streams gets a clear RESOURCE_EXHAUSTED.
+    fn try_acquire(&self, device: &str) -> Option<OwnedSemaphorePermit> {
+        let semaphore = {
+            let mut devices = self.devices.lock().expect("tunnel limiter mutex");
+            Arc::clone(
+                devices
+                    .entry(device.to_string())
+                    .or_insert_with(|| Arc::new(Semaphore::new(self.max_per_device))),
+            )
+        };
+        semaphore.try_acquire_owned().ok()
+    }
+}
+
+/// Pipe raw proxy bytes between one gRPC tunnel stream and one local TCP
+/// connection.
+///
+/// The phone writes an ordinary HTTP proxy byte stream (absolute-form requests
+/// or CONNECT), so no framing is added. Upload chunks are written straight to
+/// the socket (no queue), and proxy reads are copied into a bounded outgoing
+/// channel. Closing either half closes the other: a graceful client half-close
+/// shuts the TCP write side, a proxy EOF ends the response stream, and a reset
+/// or idle timeout aborts both directions.
+fn tunnel_stream(
+    mut incoming: tonic::Streaming<TunnelData>,
+    upstream: TcpStream,
+    idle_timeout: Duration,
+    permit: OwnedSemaphorePermit,
+) -> ReceiverStream<Result<TunnelData, Status>> {
+    let (tx, rx) = mpsc::channel(TUNNEL_OUTGOING_QUEUE);
+    let (mut tcp_read, mut tcp_write) = upstream.into_split();
+    let activity = Arc::new(Mutex::new(Instant::now()));
+    let cancelled = Arc::new(tokio::sync::Notify::new());
+
+    let upload_activity = Arc::clone(&activity);
+    let upload_cancelled = Arc::clone(&cancelled);
+    let upload = tokio::spawn(async move {
+        loop {
+            match incoming.next().await {
+                Some(Ok(chunk)) => {
+                    if chunk.data.is_empty() {
+                        continue;
+                    }
+                    if tcp_write.write_all(&chunk.data).await.is_err() {
+                        break;
+                    }
+                    if tcp_write.flush().await.is_err() {
+                        break;
+                    }
+                    *upload_activity.lock().expect("tunnel activity mutex") = Instant::now();
+                }
+                // The gRPC request stream failed or was reset: stop the relay
+                // instead of leaving the proxy connection idle until timeout.
+                Some(Err(_)) => {
+                    upload_cancelled.notify_waiters();
+                    break;
+                }
+                None => break,
+            }
+        }
+        // Both a half-close (client finished sending) and a reset end up here;
+        // a half-close lets the response continue until the proxy closes.
+        let _ = tcp_write.shutdown().await;
+    });
+
+    tokio::spawn(async move {
+        let _permit = permit;
+        let mut buffer = vec![0u8; TUNNEL_READ_BYTES];
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                read = tcp_read.read(&mut buffer) => match read {
+                    Ok(0) => break,
+                    Ok(bytes) => {
+                        *activity.lock().expect("tunnel activity mutex") = Instant::now();
+                        if tx
+                            .send(Ok(TunnelData {
+                                data: buffer[..bytes].to_vec(),
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            // The client stopped reading the response stream.
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                },
+                _ = cancelled.notified() => break,
+                _ = ticker.tick() => {
+                    let idle = activity
+                        .lock()
+                        .expect("tunnel activity mutex")
+                        .elapsed();
+                    if idle >= idle_timeout {
+                        break;
+                    }
+                }
+            }
+        }
+        upload.abort();
+        let _ = upload.await;
+    });
+
+    ReceiverStream::new(rx)
+}
+
 #[derive(Clone)]
 pub(crate) struct Daemon {
     capture: CaptureBus,
@@ -448,6 +606,7 @@ pub(crate) struct Daemon {
     sequence: Arc<AtomicU64>,
     status: DaemonStatus,
     pairing: PairingState,
+    tunnels: Arc<TunnelManager>,
 }
 
 impl Daemon {
@@ -717,6 +876,8 @@ fn stored_sse_event(exchange_id: &str, row: &htk_core::SseEventRow) -> ProtoSseE
 impl CaptureService for Daemon {
     type StreamEventsStream =
         Pin<Box<dyn Stream<Item = Result<CaptureEvent, Status>> + Send + 'static>>;
+    type ProxyTunnelStream =
+        Pin<Box<dyn Stream<Item = Result<TunnelData, Status>> + Send + 'static>>;
 
     async fn get_status(&self, request: Request<Empty>) -> Result<Response<DaemonStatus>, Status> {
         self.authorize(&request)?;
@@ -1741,6 +1902,76 @@ impl CaptureService for Daemon {
             .map_err(|error| Status::internal(format!("history task failed: {error}")))?
             .map_err(api_store_status)?;
         Ok(Response::new(Empty {}))
+    }
+
+    async fn proxy_tunnel(
+        &self,
+        request: Request<tonic::Streaming<TunnelData>>,
+    ) -> Result<Response<Self::ProxyTunnelStream>, Status> {
+        self.authorize(&request)?;
+        // Remote calls carry the device id so each companion has its own
+        // concurrency allowance; local CLI/test callers share one bucket.
+        let device = request
+            .extensions()
+            .get::<crate::remote::RemoteDevice>()
+            .map(|device| device.id.clone())
+            .unwrap_or_else(|| "local".to_string());
+        let Some(permit) = self.tunnels.try_acquire(&device) else {
+            return Err(Status::resource_exhausted(format!(
+                "too many active proxy tunnels for this device (max {})",
+                self.tunnels.max_per_device()
+            )));
+        };
+        let port = self.status.proxy_port;
+        if port == 0 || port > u16::MAX as u32 {
+            return Err(Status::failed_precondition(
+                "the daemon proxy listener is not configured",
+            ));
+        }
+        let proxy = SocketAddr::from((Ipv4Addr::LOCALHOST, port as u16));
+        let upstream = TcpStream::connect(proxy).await.map_err(|error| {
+            Status::unavailable(format!("connect to the local proxy failed: {error}"))
+        })?;
+        let stream = tunnel_stream(
+            request.into_inner(),
+            upstream,
+            self.tunnels.idle_timeout(),
+            permit,
+        );
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn get_ca_certificate(
+        &self,
+        request: Request<Empty>,
+    ) -> Result<Response<CaCertificate>, Status> {
+        self.authorize(&request)?;
+        let path = self.status.ca_path.trim();
+        if path.is_empty() {
+            return Err(Status::failed_precondition(
+                "the daemon CA path is not configured",
+            ));
+        }
+        let path = PathBuf::from(path);
+        let pem = tokio::fs::read(&path).await.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Status::not_found(format!("CA certificate not found at {}", path.display()))
+            } else {
+                Status::internal(format!("read CA certificate failed: {error}"))
+            }
+        })?;
+        if pem.is_empty() {
+            return Err(Status::failed_precondition(format!(
+                "CA certificate at {} is empty",
+                path.display()
+            )));
+        }
+        // The trust anchor only: the private key lives beside it and is never
+        // returned over any RPC.
+        Ok(Response::new(CaCertificate {
+            pem,
+            path: path.display().to_string(),
+        }))
     }
 }
 
@@ -3869,6 +4100,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "htk-daemon-{name}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
     fn test_daemon(name: &str) -> (Arc<Daemon>, Arc<String>, PathBuf) {
         test_daemon_with(name, PairingSessions::new())
     }
@@ -3877,12 +4118,23 @@ mod tests {
         name: &str,
         sessions: PairingSessions,
     ) -> (Arc<Daemon>, Arc<String>, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "htk-daemon-{name}-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        test_daemon_configured(name, sessions, |_| {})
+    }
+
+    fn test_daemon_configured(
+        name: &str,
+        sessions: PairingSessions,
+        configure: impl FnOnce(&mut Daemon),
+    ) -> (Arc<Daemon>, Arc<String>, PathBuf) {
+        let dir = test_dir(name);
+        test_daemon_at(dir, sessions, configure)
+    }
+
+    fn test_daemon_at(
+        dir: PathBuf,
+        sessions: PairingSessions,
+        configure: impl FnOnce(&mut Daemon),
+    ) -> (Arc<Daemon>, Arc<String>, PathBuf) {
         let capture = CaptureBus::open_with_store(&dir.join("capture.jsonl"), &dir.join("store"))
             .expect("capture");
         let store = Arc::new(Store::open(&dir.join("store")).expect("store"));
@@ -3901,7 +4153,7 @@ mod tests {
             sessions,
         )
         .expect("pairing");
-        let daemon = Arc::new(Daemon {
+        let mut daemon = Daemon {
             capture,
             store,
             rules,
@@ -3917,9 +4169,577 @@ mod tests {
             sequence: Arc::new(AtomicU64::new(0)),
             status: DaemonStatus::default(),
             pairing,
-        });
+            tunnels: Arc::new(TunnelManager::default()),
+        };
+        configure(&mut daemon);
+        let daemon = Arc::new(daemon);
         daemon.pairing.remote.attach_daemon(Arc::downgrade(&daemon));
         (daemon, token, dir)
+    }
+
+    /// Bind a real MITM proxy beside the test daemon. The daemon's
+    /// `status.proxy_port` points the tunnel at this listener.
+    async fn start_tunnel_proxy(ca: Arc<htk_core::Ca>, ca_pem: &Path, dir: &Path) -> SocketAddr {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve proxy port");
+        let addr = probe.local_addr().expect("proxy addr");
+        drop(probe);
+        let capture = CaptureBus::open_with_store(
+            &dir.join("tunnel-capture.jsonl"),
+            &dir.join("tunnel-store"),
+        )
+        .expect("tunnel proxy capture");
+        let certificates = htk_core::ca::load_certificates(ca_pem).expect("upstream roots");
+        let upstream_tls = Arc::new(
+            htk_core::ca::client_config_with_extra_roots(&certificates)
+                .expect("upstream TLS config"),
+        );
+        tokio::spawn(async move {
+            let _ = htk_core::run(ProxyConfig {
+                listen: addr,
+                ca,
+                capture,
+                timeout: Duration::from_secs(10),
+                max_body_bytes: 0,
+                pool: Arc::new(htk_core::UpstreamPool::default()),
+                upstream_tls: Some(upstream_tls),
+                rules: None,
+                pause: None,
+            })
+            .await;
+        });
+        for _ in 0..200 {
+            if TcpStream::connect(addr).await.is_ok() {
+                return addr;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("tunnel proxy did not start");
+    }
+
+    /// One-request HTTP/1.1 origin. The response closes the connection.
+    async fn start_http_origin(body: &'static str) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("origin bind");
+        let addr = listener.local_addr().expect("origin addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 4096];
+                    let mut head = Vec::new();
+                    loop {
+                        match stream.read(&mut buffer).await {
+                            Ok(0) => return,
+                            Ok(bytes) => {
+                                head.extend_from_slice(&buffer[..bytes]);
+                                if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// One-request TLS origin signed by the same test CA. The proxy trusts it
+    /// through `upstream_tls`, so a CONNECT tunnel can reach it end to end.
+    async fn start_tls_origin(ca: Arc<htk_core::Ca>, body: &'static str) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("TLS origin bind");
+        let addr = listener.local_addr().expect("TLS origin addr");
+        let acceptor = ca
+            .acceptor_for_alpn(Some("127.0.0.1"), &[b"http/1.1"])
+            .expect("TLS origin acceptor");
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut buffer = vec![0u8; 4096];
+                    let mut head = Vec::new();
+                    loop {
+                        match tls.read(&mut buffer).await {
+                            Ok(0) => return,
+                            Ok(bytes) => {
+                                head.extend_from_slice(&buffer[..bytes]);
+                                if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(response.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// Start remote access, pair a device over the pinned TLS listener, and
+    /// return the channel plus the issued token and device id.
+    async fn start_remote_and_pair(
+        daemon: &Arc<Daemon>,
+        token: &str,
+    ) -> (tonic::transport::Channel, String, String) {
+        use htk_proto::v1::{pairing_service_client::PairingServiceClient, RemoteAccessRequest};
+        use tonic::transport::{Certificate, Channel, ClientTlsConfig};
+
+        let started = daemon
+            .set_remote_access(
+                authorized(
+                    RemoteAccessRequest {
+                        enabled: true,
+                        listen: "127.0.0.1:0".to_string(),
+                    },
+                    token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("start remote")
+            .into_inner();
+        assert!(started.enabled, "{:?}", started.error);
+        let port = started
+            .listen
+            .rsplit(':')
+            .next()
+            .and_then(|port| port.parse::<u16>().ok())
+            .expect("remote port");
+        let offer = daemon
+            .begin_pairing(
+                authorized(
+                    BeginPairingRequest {
+                        device_name: "Tunnel phone".to_string(),
+                        device_kind: "android".to_string(),
+                    },
+                    token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("pairing offer")
+            .into_inner();
+
+        let mut last = None;
+        let mut channel = None;
+        for _ in 0..200 {
+            match Channel::from_shared(format!("https://127.0.0.1:{port}"))
+                .expect("uri")
+                .tls_config(
+                    ClientTlsConfig::new()
+                        .ca_certificate(Certificate::from_pem(
+                            daemon.pairing.remote.identity().ca_pem().as_bytes(),
+                        ))
+                        .domain_name("localhost"),
+                )
+                .expect("tls")
+                .connect()
+                .await
+            {
+                Ok(value) => {
+                    channel = Some(value);
+                    break;
+                }
+                Err(error) => last = Some(error),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let channel = channel.unwrap_or_else(|| panic!("connect remote listener: {last:?}"));
+        let claimed = PairingServiceClient::new(channel.clone())
+            .claim_pairing(ClaimPairingRequest {
+                pairing_id: offer.pairing_id,
+                code: offer.code,
+                device_public_key: String::new(),
+            })
+            .await
+            .expect("claim over TLS")
+            .into_inner();
+        (channel, claimed.access_token, claimed.device_id)
+    }
+
+    /// Adapt one authenticated gRPC tunnel to an in-memory duplex stream so
+    /// tests can speak plain HTTP or run a TLS handshake through it.
+    async fn open_remote_tunnel(
+        channel: tonic::transport::Channel,
+        token: &str,
+    ) -> tokio::io::DuplexStream {
+        let (request_tx, mut request_rx) = mpsc::channel::<TunnelData>(16);
+        let request_stream = async_stream::stream! {
+            while let Some(item) = request_rx.recv().await {
+                yield item;
+            }
+        };
+        let mut client = CaptureServiceClient::new(channel);
+        let mut response = client
+            .proxy_tunnel(authorized(request_stream, token).expect("authorized"))
+            .await
+            .expect("open proxy tunnel")
+            .into_inner();
+
+        let (local, remote) = tokio::io::duplex(64 * 1024);
+        let (mut remote_read, mut remote_write) = tokio::io::split(remote);
+        tokio::spawn(async move {
+            let mut buffer = vec![0u8; TUNNEL_READ_BYTES];
+            loop {
+                match remote_read.read(&mut buffer).await {
+                    Ok(0) => break,
+                    Ok(bytes) => {
+                        if request_tx
+                            .send(TunnelData {
+                                data: buffer[..bytes].to_vec(),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(chunk) = response.next().await {
+                match chunk {
+                    Ok(chunk) => {
+                        if remote_write.write_all(&chunk.data).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = remote_write.shutdown().await;
+        });
+        local
+    }
+
+    async fn tunnel_http(
+        channel: tonic::transport::Channel,
+        token: &str,
+        origin: SocketAddr,
+        path: &str,
+    ) -> String {
+        let mut tunnel = open_remote_tunnel(channel, token).await;
+        let request = format!(
+            "GET http://127.0.0.1:{}{path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            origin.port(),
+            origin.port()
+        );
+        tunnel
+            .write_all(request.as_bytes())
+            .await
+            .expect("tunnel request");
+        tunnel.flush().await.expect("tunnel flush");
+        let mut response = Vec::new();
+        tunnel
+            .read_to_end(&mut response)
+            .await
+            .expect("tunnel response");
+        String::from_utf8_lossy(&response).to_string()
+    }
+
+    #[test]
+    fn tunnel_limiter_is_per_device_and_releases_permits() {
+        let manager = TunnelManager::new(2, Duration::from_secs(1));
+        let first = manager.try_acquire("device-a").expect("first");
+        let second = manager.try_acquire("device-a").expect("second");
+        assert!(
+            manager.try_acquire("device-a").is_none(),
+            "third concurrent tunnel must be rejected"
+        );
+        let other = manager.try_acquire("device-b").expect("other device");
+        drop(first);
+        assert!(manager.try_acquire("device-a").is_some());
+        drop(second);
+        drop(other);
+        assert_eq!(manager.max_per_device(), 2);
+    }
+
+    #[tokio::test]
+    async fn ca_certificate_serves_the_trust_anchor_only() {
+        let dir = test_dir("ca-certificate");
+        let ca_dir = dir.join("ca");
+        let ca = htk_core::Ca::load_or_create(&ca_dir).expect("ca");
+        let ca_path = ca_dir.join("ca.pem");
+        let (daemon, token, dir) = test_daemon_at(dir, PairingSessions::new(), |daemon| {
+            daemon.status.ca_path = ca_path.display().to_string();
+        });
+
+        let returned = daemon
+            .get_ca_certificate(authorized(Empty {}, &token).expect("authorized"))
+            .await
+            .expect("CA certificate")
+            .into_inner();
+        assert_eq!(returned.pem, ca.ca_pem().as_bytes());
+        assert_eq!(returned.pem, std::fs::read(&ca_path).expect("ca.pem"));
+        assert_eq!(returned.path, ca_path.display().to_string());
+        let text = String::from_utf8_lossy(&returned.pem);
+        assert!(text.contains("BEGIN CERTIFICATE"));
+        assert!(!text.contains("PRIVATE KEY"));
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (missing_daemon, token, missing_dir) =
+            test_daemon_configured("ca-missing", PairingSessions::new(), |daemon| {
+                daemon.status.ca_path = std::env::temp_dir()
+                    .join("htk-definitely-missing-ca.pem")
+                    .display()
+                    .to_string();
+            });
+        let missing = missing_daemon
+            .get_ca_certificate(authorized(Empty {}, &token).expect("authorized"))
+            .await
+            .expect_err("missing CA");
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+        let _ = std::fs::remove_dir_all(missing_dir);
+
+        let (unconfigured_daemon, token, unconfigured_dir) =
+            test_daemon_configured("ca-unconfigured", PairingSessions::new(), |_| {});
+        let unconfigured = unconfigured_daemon
+            .get_ca_certificate(authorized(Empty {}, &token).expect("authorized"))
+            .await
+            .expect_err("unconfigured CA");
+        assert_eq!(unconfigured.code(), tonic::Code::FailedPrecondition);
+        let _ = std::fs::remove_dir_all(unconfigured_dir);
+    }
+
+    #[tokio::test]
+    async fn remote_proxy_tunnel_idles_out_and_releases_slot() {
+        use htk_proto::v1::RemoteAccessRequest;
+
+        htk_core::init_crypto();
+        let dir = test_dir("remote-tunnel-idle");
+        let ca_dir = dir.join("ca");
+        let ca = Arc::new(htk_core::Ca::load_or_create(&ca_dir).expect("ca"));
+        let ca_path = ca_dir.join("ca.pem");
+        let proxy_addr = start_tunnel_proxy(Arc::clone(&ca), &ca_path, &dir).await;
+        let (daemon, token, dir) = test_daemon_at(dir, PairingSessions::new(), |daemon| {
+            daemon.status.proxy_port = proxy_addr.port() as u32;
+            daemon.status.ca_path = ca_path.display().to_string();
+            // One slot, short idle window, so the test cannot hang.
+            daemon.tunnels = Arc::new(TunnelManager::new(1, Duration::from_millis(150)));
+        });
+
+        let (channel, device_token, _) = start_remote_and_pair(&daemon, &token).await;
+        let mut idle = open_remote_tunnel(channel.clone(), &device_token).await;
+        let mut probe = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(3), idle.read(&mut probe))
+            .await
+            .expect("idle tunnel did not close")
+            .expect("idle tunnel read");
+        assert_eq!(read, 0, "idle tunnel should end its response stream");
+
+        // The idle tunnel's permit is gone: with a one-tunnel limit another
+        // stream can still be opened and used.
+        let origin = start_http_origin("after idle").await;
+        let response = tunnel_http(channel, &device_token, origin, "/after-idle").await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("after idle"), "{response}");
+
+        let _ = daemon
+            .set_remote_access(
+                authorized(
+                    RemoteAccessRequest {
+                        enabled: false,
+                        listen: String::new(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn remote_proxy_tunnel_streams_http_connect_and_ca() {
+        use htk_proto::v1::RemoteAccessRequest;
+
+        htk_core::init_crypto();
+        let dir = test_dir("remote-tunnel");
+        let ca_dir = dir.join("ca");
+        let ca = Arc::new(htk_core::Ca::load_or_create(&ca_dir).expect("ca"));
+        let ca_path = ca_dir.join("ca.pem");
+        let proxy_addr = start_tunnel_proxy(Arc::clone(&ca), &ca_path, &dir).await;
+        let (daemon, token, dir) = test_daemon_at(dir, PairingSessions::new(), |daemon| {
+            daemon.status.proxy_port = proxy_addr.port() as u32;
+            daemon.status.ca_path = ca_path.display().to_string();
+        });
+
+        let (channel, device_token, device_id) = start_remote_and_pair(&daemon, &token).await;
+        let mut capture = CaptureServiceClient::new(channel.clone());
+
+        // The remote CA is exactly the local trust anchor used by the proxy.
+        let certificate = capture
+            .get_ca_certificate(authorized(Empty {}, &device_token).expect("authorized"))
+            .await
+            .expect("remote CA certificate")
+            .into_inner();
+        assert_eq!(certificate.pem, ca.ca_pem().as_bytes());
+        assert_eq!(certificate.pem, std::fs::read(&ca_path).expect("ca.pem"));
+        assert_eq!(certificate.path, ca_path.display().to_string());
+        assert!(!String::from_utf8_lossy(&certificate.pem).contains("PRIVATE KEY"));
+
+        // Absolute-form HTTP through the tunnel.
+        let origin = start_http_origin("hello through the tunnel").await;
+        let response = tunnel_http(channel.clone(), &device_token, origin, "/via-tunnel").await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("hello through the tunnel"), "{response}");
+
+        // Two streams at once are independent and both complete.
+        let origin_a = start_http_origin("concurrent-a").await;
+        let origin_b = start_http_origin("concurrent-b").await;
+        let (first, second) = tokio::join!(
+            tunnel_http(channel.clone(), &device_token, origin_a, "/a"),
+            tunnel_http(channel.clone(), &device_token, origin_b, "/b")
+        );
+        assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+        assert!(first.ends_with("concurrent-a"), "{first}");
+        assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+        assert!(second.ends_with("concurrent-b"), "{second}");
+
+        // CONNECT + TLS through the same raw byte tunnel.
+        let tls_origin = start_tls_origin(Arc::clone(&ca), "secure through the tunnel").await;
+        let mut tunnel = open_remote_tunnel(channel.clone(), &device_token).await;
+        let connect = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            tls_origin.port(),
+            tls_origin.port()
+        );
+        tunnel
+            .write_all(connect.as_bytes())
+            .await
+            .expect("CONNECT request");
+        tunnel.flush().await.expect("CONNECT flush");
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = tunnel.read(&mut byte).await.expect("CONNECT response");
+            assert!(read > 0, "EOF before CONNECT response completed");
+            head.push(byte[0]);
+        }
+        assert!(
+            String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&head)
+        );
+
+        let certificates = htk_core::ca::load_certificates(&ca_path).expect("roots");
+        let mut client_config =
+            htk_core::ca::client_config_with_extra_roots(&certificates).expect("TLS client config");
+        client_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from("127.0.0.1")
+            .expect("server name");
+        let mut tls = connector
+            .connect(name, tunnel)
+            .await
+            .expect("TLS handshake through tunnel");
+        tls.write_all(b"GET /secure HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("TLS request");
+        tls.flush().await.expect("TLS flush");
+        let mut secure = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            match tls.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(bytes) => {
+                    secure.extend_from_slice(&buffer[..bytes]);
+                    if secure.ends_with(b"secure through the tunnel") {
+                        break;
+                    }
+                }
+                // The MITM proxy closes the TCP tunnel without a TLS
+                // close_notify after a `Connection: close` response.
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(error) => panic!("TLS response: {error}"),
+            }
+        }
+        let secure = String::from_utf8_lossy(&secure);
+        assert!(secure.starts_with("HTTP/1.1 200"), "{secure}");
+        assert!(secure.ends_with("secure through the tunnel"), "{secure}");
+
+        // Missing or invalid credentials never create a tunnel.
+        let missing = CaptureServiceClient::new(channel.clone())
+            .proxy_tunnel(tokio_stream::empty::<TunnelData>())
+            .await
+            .expect_err("missing token");
+        assert_eq!(missing.code(), tonic::Code::Unauthenticated);
+        let invalid = CaptureServiceClient::new(channel.clone())
+            .proxy_tunnel(
+                authorized(tokio_stream::empty::<TunnelData>(), "not-a-device-token")
+                    .expect("authorized"),
+            )
+            .await
+            .expect_err("invalid token");
+        assert_eq!(invalid.code(), tonic::Code::Unauthenticated);
+
+        // Revocation applies to an already-open channel and to both new RPCs.
+        daemon
+            .revoke_device(
+                authorized(
+                    RevokeDeviceRequest {
+                        device_id: device_id.clone(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("revoke");
+        let revoked_ca = capture
+            .get_ca_certificate(authorized(Empty {}, &device_token).expect("authorized"))
+            .await
+            .expect_err("revoked CA");
+        assert_eq!(revoked_ca.code(), tonic::Code::Unauthenticated);
+        let revoked_tunnel = CaptureServiceClient::new(channel.clone())
+            .proxy_tunnel(
+                authorized(tokio_stream::empty::<TunnelData>(), &device_token).expect("authorized"),
+            )
+            .await
+            .expect_err("revoked tunnel");
+        assert_eq!(revoked_tunnel.code(), tonic::Code::Unauthenticated);
+
+        // Close the listener before the proxy task outlives the test.
+        let _ = daemon
+            .set_remote_access(
+                authorized(
+                    RemoteAccessRequest {
+                        enabled: false,
+                        listen: String::new(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -3964,6 +4784,7 @@ mod tests {
             sequence: Arc::new(AtomicU64::new(0)),
             status: DaemonStatus::default(),
             pairing,
+            tunnels: Arc::new(TunnelManager::default()),
         };
 
         let waiting = Arc::clone(&pause);

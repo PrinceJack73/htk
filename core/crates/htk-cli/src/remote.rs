@@ -25,7 +25,7 @@ use htk_proto::v1::{
     capture_service_server::{CaptureService, CaptureServiceServer},
     pairing_service_server::{PairingService, PairingServiceServer},
     ApiCollectionDocument, ApiCollectionList, ApiDocumentId, ApiHistoryRequest, ApiHistoryResponse,
-    ApiSendRequest, ApiSendResponse, BeginPairingRequest, BlobChunk, CaptureEvent,
+    ApiSendRequest, ApiSendResponse, BeginPairingRequest, BlobChunk, CaCertificate, CaptureEvent,
     ClaimPairingRequest, DaemonStatus, DeleteSessionRequest, Empty, ExportSessionRequest,
     ExportSessionResponse, GetBlobRangeRequest, GetRulesRequest, GetSettingsRequest,
     GetSseEventsRequest, GetSseEventsResponse, ImportHarRequest, ListPausedRequest,
@@ -35,7 +35,7 @@ use htk_proto::v1::{
     SearchExchangesResponse, SendWebSocketFrameRequest, SendWebSocketFrameResponse,
     SendWebSocketFramesRequest, SendWebSocketFramesResponse, SessionControlRequest,
     SessionExchangesRequest, SessionExchangesResponse, SetRulesRequest, SetSettingsRequest,
-    SettingsDocument, StartSessionRequest, StopSessionRequest, StreamEventsRequest,
+    SettingsDocument, StartSessionRequest, StopSessionRequest, StreamEventsRequest, TunnelData,
     UpdateFilterRequest, WebSocketFramesRequest, WebSocketFramesResponse,
 };
 use tokio::{
@@ -56,6 +56,13 @@ use crate::daemon::Daemon;
 /// bearer token; clients can never set extensions themselves.
 #[derive(Clone, Debug)]
 pub(crate) struct RemoteAuthenticated;
+
+/// The authenticated device behind a remote request, inserted only after token
+/// verification. Tunnel concurrency is scoped by this id.
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteDevice {
+    pub id: String,
+}
 
 /// Shared pairing/remote state. Lives on `Daemon` for the local management
 /// RPCs and is cloned into the remote services.
@@ -337,6 +344,9 @@ impl RemoteCapture {
             .map_err(|error| Status::internal(error.to_string()))?
             .ok_or_else(|| Status::unauthenticated("invalid or revoked device token"))?;
         request.extensions_mut().insert(RemoteAuthenticated);
+        request.extensions_mut().insert(RemoteDevice {
+            id: device.id.clone(),
+        });
         Ok(device)
     }
 }
@@ -349,6 +359,8 @@ fn remote_unavailable() -> Status {
 impl CaptureService for RemoteCapture {
     type StreamEventsStream =
         Pin<Box<dyn Stream<Item = Result<CaptureEvent, Status>> + Send + 'static>>;
+    type ProxyTunnelStream =
+        Pin<Box<dyn Stream<Item = Result<TunnelData, Status>> + Send + 'static>>;
 
     async fn get_status(
         &self,
@@ -555,6 +567,22 @@ impl CaptureService for RemoteCapture {
     }
     async fn clear_api_history(&self, _request: Request<Empty>) -> Result<Response<Empty>, Status> {
         Err(remote_unavailable())
+    }
+
+    async fn proxy_tunnel(
+        &self,
+        mut request: Request<tonic::Streaming<TunnelData>>,
+    ) -> Result<Response<Self::ProxyTunnelStream>, Status> {
+        self.authenticate(&mut request)?;
+        CaptureService::proxy_tunnel(&*self.daemon, request).await
+    }
+
+    async fn get_ca_certificate(
+        &self,
+        mut request: Request<Empty>,
+    ) -> Result<Response<CaCertificate>, Status> {
+        self.authenticate(&mut request)?;
+        CaptureService::get_ca_certificate(&*self.daemon, request).await
     }
 }
 

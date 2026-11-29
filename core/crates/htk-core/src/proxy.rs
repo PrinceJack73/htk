@@ -111,7 +111,7 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, config: Arc<ProxyConfig
     let (method, target, _version) = parse_request_line(&head)?;
 
     if method.eq_ignore_ascii_case("CONNECT") {
-        let (host, _port) = split_host_port(&target, 443);
+        let (host, port) = split_host_port(&target, 443);
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
@@ -125,7 +125,7 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, config: Arc<ProxyConfig
             .await
             .context("TLS handshake with client failed")?;
         if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
-            return h2_server::serve(tls, peer, Arc::clone(&config), host).await;
+            return h2_server::serve(tls, peer, Arc::clone(&config), (host, port)).await;
         }
         let (inner_head, inner_leftover) = read_head(&mut tls).await?;
         serve_connection(
@@ -134,7 +134,7 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, config: Arc<ProxyConfig
             inner_leftover,
             peer,
             &config,
-            Some(host),
+            Some((host, port)),
         )
         .await
     } else {
@@ -149,7 +149,7 @@ async fn serve_connection<S>(
     mut leftover: Vec<u8>,
     peer: SocketAddr,
     config: &ProxyConfig,
-    tunnel_host: Option<String>,
+    tunnel_host: Option<(String, u16)>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -157,8 +157,8 @@ where
     loop {
         let (method, target, _version) = parse_request_line(&head)?;
         let (path, host, port, tls) = match &tunnel_host {
-            Some(default_host) if target.starts_with('/') => {
-                (target.clone(), default_host.clone(), 443, true)
+            Some((default_host, default_port)) if target.starts_with('/') => {
+                (target.clone(), default_host.clone(), *default_port, true)
             }
             _ => {
                 let parsed = parse_absolute(&target)?;

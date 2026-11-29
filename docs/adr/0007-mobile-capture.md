@@ -1,7 +1,8 @@
 # ADR-0007 — Mobile capture architecture
 
 **Status:** accepted for remote-only v1 (2026-11-30) · Phase 4 companion
-daemon landed; on-device capture remains a later option.
+daemon landed; the authenticated on-device capture transport landed 2026-11-30,
+while the mobile client/OS integration remains a later option.
 
 **Decision boundary:** v1 ships **Option A (remote-only)**. The desktop daemon
 serves a TLS gRPC listener on the LAN; the companion pins the listener's
@@ -55,6 +56,26 @@ The companions must eventually capture traffic on-device. Both platforms restric
   answer `UNIMPLEMENTED`; device/pairing management stays local.
 - `SetRemoteAccess` starts/stops the listener at runtime (bind errors land in
   `RemoteStatus.error`) and persists the preference for the next start.
+- **On-device capture transport (daemon half).** The companion can run a
+  phone-local HTTP proxy and tunnel each client connection over the existing
+  pinned TLS gRPC channel (`ProxyTunnel`, raw bytes in both directions). The
+  apps see only the phone-local proxy; the desktop MITM proxy stays bound to
+  loopback, so no proxy listener is exposed on the LAN. This is not Option B/C
+  capture yet (no `VpnService` or Network Extension).
+  - The same device Bearer token as every other remote RPC guards the stream;
+    unauthenticated and revoked tokens are rejected before a local connection
+    is opened.
+  - At most 32 concurrent tunnels per device; a device over the cap receives
+    `RESOURCE_EXHAUSTED` instead of growing tasks and sockets without bound.
+    Reads are 16 KiB into a bounded outgoing queue, and a stream closes after
+    five minutes without traffic.
+  - Client EOF half-closes the local TCP write side, proxy EOF ends the gRPC
+    response, and reset/cancel or the idle timeout closes both directions.
+  - `GetCaCertificate` returns `ca.pem` and its path, never the private key, so
+    the phone can install the trust anchor. A missing or unconfigured CA fails
+    with a clear status.
+  - `CONNECT` tunnels preserve the requested `host:port`, so TLS origins on
+    ports other than 443 work.
 - **Out of scope here:** VPN/`VpnService`, Network Extension, TUN, captive
   portals and on-device packet capture. Those are Option B/C work and require
   separate spikes and entitlements.
