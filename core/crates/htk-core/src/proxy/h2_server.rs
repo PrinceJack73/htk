@@ -193,16 +193,23 @@ async fn handle_stream(
             }
             _ => StreamingFraming::chunked(),
         };
+        let h3_target = if tls && !rules_block_h3(&matched) {
+            config.pool.h3().fresh_target(&host, port)
+        } else {
+            None
+        };
 
-        let mut sink =
-            match open_streaming(config, &method, &host, port, tls, &path, &headers, framing).await
-            {
-                Ok(sink) => sink,
-                Err(error) => {
-                    reject(&mut respond, 502);
-                    return Err(error);
-                }
-            };
+        let mut sink = match open_streaming(
+            config, &method, &host, port, tls, &path, &headers, framing, h3_target,
+        )
+        .await
+        {
+            Ok(sink) => sink,
+            Err(error) => {
+                reject(&mut respond, 502);
+                return Err(error);
+            }
+        };
 
         let mut tee = BodyTee::new(config.max_body_bytes);
         if let Err(error) = sink.send(&first, config.timeout).await {
@@ -253,6 +260,12 @@ async fn handle_stream(
                 headers: pending.headers,
                 body: Body::H2(pending.body),
                 protocol: "h2",
+            },
+            UpstreamResponse::H3(pending) => Fetched {
+                status: pending.status,
+                headers: pending.headers,
+                body: Body::H3(Box::new(pending.body)),
+                protocol: "h3",
             },
             UpstreamResponse::H1 {
                 upstream,
@@ -887,11 +900,7 @@ fn websocket_handshake(
     headers: &[(String, String)],
 ) -> String {
     let default_port = if tls { 443 } else { 80 };
-    let authority = if port == default_port {
-        host.to_string()
-    } else {
-        format!("{host}:{port}")
-    };
+    let authority = host_authority(host, port, default_port);
     let mut out = format!(
         "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\n         Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Key: {}\r\n",
@@ -1385,7 +1394,7 @@ pub(crate) struct H1Body {
 }
 
 impl H1Body {
-    fn new(upstream: Upstream, leftover: Vec<u8>, framing: Framing) -> Self {
+    pub(crate) fn new(upstream: Upstream, leftover: Vec<u8>, framing: Framing) -> Self {
         let remaining = match framing {
             Framing::Length(length) => length,
             _ => 0,

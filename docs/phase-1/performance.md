@@ -126,21 +126,22 @@ warm origin pays one QUIC + h3 handshake and then reuses the pooled connection
 
 | Path | Behaviour |
 |---|---|
-| First request | h1/h2 over TCP, exactly as before; response headers are scanned for `alt-svc` |
-| Later requests | pooled h3 connection; request HEADERS then DATA |
-| Request body | **buffered** before the h3 send (v1); no streaming and no byte cap, so a very large upload is held in memory |
-| Response body | streamed back to the h1/h2 client as DATA arrives; no buffering |
-| Response trailers | h3 trailers become h1 chunked trailers; a Content-Length response keeps them in the capture only |
-| Capture | `protocol="h3"`, normal `response_body_bytes` and body blobs; 1 MiB responses are covered by `tests/h3_upstream.rs` |
+| First request | h1/h2 over TCP, exactly as before; response headers are scanned for `alt-svc` (including bracketed IPv6 authorities) |
+| Later requests | pooled h3 connection; request HEADERS, then DATA as it arrives |
+| Request body | **streamed** on all three client paths; `h3_upstream::StreamingRequest` sends QUIC DATA and trailers, and the buffered `send_request` remains for rules that need the whole body. A `BodyTee` retains at most `max_body_bytes` for capture while the stream itself is uncapped |
+| Response body | streamed back to the h1/h2/h3 client as DATA arrives; no buffering |
+| Response trailers | h3 trailers become h1 chunked trailers (h3 client: h3 trailers); a Content-Length response keeps them in the capture only |
+| Capture | `protocol="h3"`, real `request_body_bytes`/`response_body_bytes`; the capture tee drops bodies over `max_body_bytes`, as elsewhere |
 | Failure before HEADERS | connection and Alt-Svc entry evicted, one h1/h2 retry |
 | Failure after HEADERS | error returned; the request is not replayed |
-| Rule matches | requests needing a buffered body or response (request-body rewrite, mock/mock_websocket, pause, status/body override) stay on h1/h2; header edits, redirects and delays still apply on h3 |
+| Rule matches | only `mock`/`mock_websocket` and WebSocket upgrades stay on h1/h2; body rewrites, pause_request/pause_response and response status/body overrides all work over h3 (buffered up to the 10 MiB override cap) |
+| Discovery | Alt-Svc only; SVCB/DNS discovery is deliberately out of scope |
 
 The loopback benchmark origin is TCP-only, so these numbers do not include an
-h3 variant; the test evidence is functional (discovery, reuse, trailers, large
-response, expiry, fallback) rather than a throughput comparison. The main cost
-of the slice relative to h2 is the buffered request body, which is also the
-reason rule-matched uploads are kept on h1/h2 for v1.
+h3 variant; the test evidence is functional (discovery, reuse, trailers,
+3 MiB streaming upload, large response, expiry, fallback, overrides,
+breakpoints) rather than a throughput comparison. Request bodies no longer add
+a memory cost relative to h2 on the h3 path.
 
 ## HTTP/3 client side (direct QUIC endpoint)
 
@@ -154,12 +155,14 @@ never routes h3 through `CONNECT`.
 |---|---|
 | TLS | 1.3 only, ALPN `h3`, MITM CA leaf per SNI (bound-address fallback for IP/no-SNI clients), no client auth, 0-RTT off |
 | Request target | absolute `https://host/path` or origin-form with `:authority`; `http` scheme selects a plaintext h1 upstream |
-| Request body/trailers | **buffered** for v1; captured only up to `max_body_bytes`, forwarded in full |
-| Upstream | h1/h2 through the shared forwarder; a fresh Alt-Svc entry selects the pooled h3 transport and is captured as `protocol=h3` |
+| Request body/trailers | **streamed** after a one-frame peek; bodyless requests keep the buffered path; captured only up to `max_body_bytes`, forwarded in full; trailers forwarded (h2/h3 upstreams at finish, h1 when the client used chunked framing) |
+| Upstream | h1/h2 through the shared forwarder, or the pooled h3 transport when Alt-Svc has a fresh entry; captured as `protocol=h3` when h3 carried it |
 | Response | headers stream immediately, DATA is flow-controlled, h3 trailers are relayed as h3 trailers |
 | Response overrides | buffered up to the existing 10 MiB cap; a larger body relays untouched (same warning as h1/h2) |
+| Breakpoints | `pause_request`/`pause_response` at the h1/h2 points: CONTINUE may replace headers/body (and status for responses), ABORT answers 403/502 and is captured as `protocol=aborted` |
 | Rules | same matching/order as the other client paths; delay, header set/remove, redirect, HTTP mock, request-body rewrite and response status/body overrides apply |
-| Not supported | request/response breakpoints, WebSocket/extended CONNECT (answers 501, including `mock_websocket`), upstream h3 without Alt-Svc, IPv6 Alt-Svc authorities |
+| WebSockets | **not supported**: `h3` 0.0.8 cannot represent `:protocol=websocket`, so CONNECT/upgrade requests answer 501 (tested); h1/h2 WebSockets are unchanged |
+| Not supported | upstream h3 without Alt-Svc, DNS/SVCB discovery |
 | Failure | listener bind failure only warns; the TCP proxy and daemon continue |
 
 `DaemonStatus.h3_address` reports the configured UDP endpoint (empty when
@@ -266,7 +269,9 @@ Reading the numbers:
   `spawn_blocking`.
 - Shutdown drains are best effort: a commit that exceeds 500 ms (for example a
   full disk) is abandoned rather than delaying process exit.
-- HTTP/3 v1 requires an Alt-Svc advertisement (no DNS/SVCB or manual endpoint),
-  buffers request bodies without a cap, ignores `clear`, disables 0-RTT, and
-  leaves client-facing QUIC out of scope. Rule-matched buffering/override
-  traffic stays on h1/h2.
+- HTTP/3 requires an Alt-Svc advertisement (no DNS/SVCB or manual endpoint),
+  ignores `clear` (a known service is kept until `ma=` expires) and disables
+  0-RTT. Request bodies stream; only `mock`/`mock_websocket` and WebSocket
+  upgrades stay on h1/h2. `h3` 0.0.8's extended-CONNECT support covers
+  `webtransport`/`connect-udp` only, which is why WebSockets over h3 answer
+  501 rather than being half-implemented.

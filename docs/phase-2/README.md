@@ -212,7 +212,7 @@ always re-check inside the built `.app`.
   bounded queues are full (`dropped_frames()` / `dropped_bodies()` + throttled warnings), and exchanges
   keep accurate byte counters without a body ref.
 - System integration is macOS-only; there is no tray/menu-bar mode, auto-update or signed distribution.
-- HTTP/3 is a **direct QUIC endpoint**, not a system-proxy path: request bodies/trailers are buffered, breakpoints and WebSocket/extended-CONNECT are unsupported there, upstream h3 relies on Alt-Svc (no SVCB), IPv6 Alt-Svc targets are skipped, and there is no server push/0-RTT. The Settings page shows the endpoint (`DaemonStatus.h3_address`).
+- HTTP/3 is a **direct QUIC endpoint**, not a system-proxy path: request bodies stream with a `max_body_bytes` capture tee, breakpoints and response overrides work, and upstream h3 relies on Alt-Svc (no SVCB; bracketed IPv6 authorities are supported). WebSockets/extended CONNECT remain unsupported there because `h3` 0.0.8 cannot represent `:protocol=websocket` (CONNECT/upgrade answers 501), and there is no server push/0-RTT. The Settings page shows the endpoint (`DaemonStatus.h3_address`).
 - The mobile companion is a separate track, not part of desktop v1.
 
 ## Next

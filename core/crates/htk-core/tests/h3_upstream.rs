@@ -14,7 +14,10 @@ use std::{
 
 use base64::Engine;
 use bytes::Bytes;
-use htk_core::{init_crypto, Ca, CaptureBus, ProxyConfig, RuleStore, Store, UpstreamPool};
+use htk_core::{
+    init_crypto, Ca, CaptureBus, PauseDecision, PauseStore, ProxyConfig, RuleStore, Store,
+    UpstreamPool,
+};
 use quinn::Endpoint;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::{
@@ -222,7 +225,7 @@ async fn h3_failure_falls_back_to_h2_once() {
 }
 
 #[tokio::test]
-async fn rule_matched_uploads_stay_on_h2_but_still_record_alt_svc() {
+async fn rule_matched_uploads_and_overrides_use_h3() {
     init_crypto();
     let dir = temp_dir("h3-rules");
     let (origin, state) = start_origins(&dir, 60).await;
@@ -230,32 +233,135 @@ async fn rule_matched_uploads_stay_on_h2_but_still_record_alt_svc() {
     let rules = Arc::new(RuleStore::open(&dir.join("rules.json")).expect("rules"));
     rules
         .replace_json(
-            r#"{"rules":[{"name":"upload","path_contains":"/upload",
-                "request_body":"rewritten"}]}"#,
+            r#"{"rules":[
+                {"name":"upload","path_contains":"/upload","request_body":"rewritten"},
+                {"name":"override","path_contains":"/override",
+                 "response_status":202,"response_body":"overridden"}
+            ]}"#,
         )
         .expect("save rules");
     let proxy = start_proxy(&dir, trust_origin(&origin.ca), Some(rules)).await;
 
     request(proxy, origin.tcp, "GET", "/warm", &[], b"").await;
 
-    // A request-body rewrite needs buffering, so it is not eligible for h3 v1.
+    // A request-body rewrite is buffered, but the buffered h3 path can still
+    // carry it: only mocks/upgrades stay off h3.
     let upload = request(proxy, origin.tcp, "POST", "/upload", &[], b"original").await;
     assert!(upload.starts_with("HTTP/1.1 200"), "{upload}");
-    assert!(upload.ends_with("h2 body:9"), "{upload}");
-    assert_eq!(state.h3_hits(), 0, "rule-matched upload must use h2");
-    assert_eq!(state.tcp_hits(), 2);
-    let seen = state.tcp.lock().expect("tcp").clone();
-    assert_eq!(seen[1].body, b"rewritten");
+    assert!(upload.ends_with("h3 body:9"), "{upload}");
+    assert_eq!(state.h3_hits(), 1, "rule-matched upload should use h3");
+    assert_eq!(state.tcp_hits(), 1);
+    let seen = state.h3_seen();
+    assert_eq!(seen[0].body, b"rewritten");
+    assert_eq!(
+        seen[0]
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .map(|(_, value)| value.as_str()),
+        Some("9")
+    );
     assert_eq!(
         captured_protocol(&dir, "/upload").await.as_deref(),
-        Some("h2")
+        Some("h3")
     );
 
-    // The h2 response to the rule-matched request still recorded Alt-Svc, so
-    // ordinary traffic afterwards uses h3.
-    let after = request(proxy, origin.tcp, "GET", "/after", &[], b"").await;
-    assert!(after.ends_with("h3 /after"), "{after}");
+    // A response status/body override needs a buffered response, and applies
+    // after the h3 response headers arrive.
+    let override_response = request(proxy, origin.tcp, "GET", "/override", &[], b"").await;
+    assert!(
+        override_response.starts_with("HTTP/1.1 202"),
+        "{override_response}"
+    );
+    assert!(
+        override_response.ends_with("overridden"),
+        "{override_response}"
+    );
+    assert_eq!(state.h3_hits(), 2);
+    assert_eq!(
+        captured_protocol(&dir, "/override").await.as_deref(),
+        Some("h3")
+    );
+}
+
+#[tokio::test]
+async fn h1_client_streams_a_large_upload_to_discovered_h3() {
+    init_crypto();
+    let dir = temp_dir("h3-upstream-stream");
+    let (origin, state) = start_origins(&dir, 60).await;
+    let proxy = start_proxy(&dir, trust_origin(&origin.ca), None).await;
+
+    request(proxy, origin.tcp, "GET", "/warm", &[], b"").await;
+
+    let body = vec![b'u'; 3 * 1024 * 1024];
+    let response = request(proxy, origin.tcp, "POST", "/echo", &[], &body).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{}", &response[..80]);
+    assert!(
+        response.contains(&format!("h3 body:{}", body.len())),
+        "{}",
+        &response[response.len().saturating_sub(160)..]
+    );
+    assert_eq!(state.h3_hits(), 1, "the upload must travel over h3");
+    assert_eq!(state.h3_seen()[0].body.len(), body.len());
+
+    let store = Store::open(&dir.join("store")).expect("store");
+    let exchange = wait_for_exchange(&store, "/echo").await;
+    assert_eq!(exchange.protocol, "h3");
+    assert_eq!(exchange.request_body_bytes, body.len());
+    assert!(
+        exchange.request_body.is_none(),
+        "the capture tee drops bodies over max_body_bytes"
+    );
+}
+
+#[tokio::test]
+async fn h3_upstream_response_breakpoint_overrides_the_response() {
+    init_crypto();
+    let dir = temp_dir("h3-upstream-pause");
+    let (origin, state) = start_origins(&dir, 60).await;
+
+    let rules = Arc::new(RuleStore::open(&dir.join("rules.json")).expect("rules"));
+    rules
+        .replace_json(
+            r#"{"rules":[{"name":"pause-response","path_contains":"/paused",
+                "pause_response":true}]}"#,
+        )
+        .expect("save rules");
+    let pause = Arc::new(PauseStore::new(Duration::from_secs(5)));
+    let proxy = start_proxy_with_pause(
+        &dir,
+        trust_origin(&origin.ca),
+        Some(rules),
+        Arc::clone(&pause),
+    )
+    .await;
+
+    request(proxy, origin.tcp, "GET", "/warm", &[], b"").await;
+
+    let task = tokio::spawn(request(proxy, origin.tcp, "GET", "/paused", &[], b""));
+    let paused = wait_for_pause(&pause, "pause-response").await;
+    assert_eq!(paused.status, Some(200));
+    assert_eq!(paused.body, b"h3 /paused");
+    pause
+        .resolve(
+            &paused.id,
+            PauseDecision {
+                continue_request: true,
+                status: Some(202),
+                body: Some(b"paused override".to_vec()),
+                ..Default::default()
+            },
+        )
+        .expect("resolve");
+    let response = task.await.expect("task");
+    assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+    assert!(response.ends_with("paused override"), "{response}");
     assert_eq!(state.h3_hits(), 1);
+
+    let store = Store::open(&dir.join("store")).expect("store");
+    let exchange = wait_for_exchange(&store, "/paused").await;
+    assert_eq!(exchange.protocol, "h3");
+    assert_eq!(exchange.status, 202);
 }
 
 // --- origin harness -------------------------------------------------------
@@ -577,6 +683,61 @@ async fn start_proxy_with_timeout(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("proxy did not start");
+}
+
+async fn start_proxy_with_pause(
+    dir: &Path,
+    upstream_tls: Arc<rustls::ClientConfig>,
+    rules: Option<Arc<RuleStore>>,
+    pause: Arc<PauseStore>,
+) -> SocketAddr {
+    let probe = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("reserve port");
+    let addr = probe.local_addr().expect("proxy addr");
+    drop(probe);
+
+    let ca = Arc::new(Ca::load_or_create(&dir.join("mitm-ca")).expect("MITM CA"));
+    let capture = CaptureBus::open_with_store(&dir.join("capture.jsonl"), &dir.join("store"))
+        .expect("capture");
+
+    tokio::spawn(async move {
+        let _ = htk_core::run(ProxyConfig {
+            listen: addr,
+            ca,
+            capture,
+            timeout: Duration::from_secs(10),
+            max_body_bytes: 2 * 1024 * 1024,
+            pool: Arc::new(UpstreamPool::default()),
+            upstream_tls: Some(upstream_tls),
+            rules,
+            pause: Some(pause),
+        })
+        .await;
+    });
+
+    for _ in 0..200 {
+        if TcpStream::connect(addr).await.is_ok() {
+            return addr;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("proxy did not start");
+}
+
+async fn wait_for_pause(pause: &PauseStore, rule: &str) -> htk_core::PausedRequest {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(paused) = pause
+            .list()
+            .into_iter()
+            .find(|paused| paused.rule_name == rule)
+        {
+            return paused;
+        }
+        assert!(Instant::now() < deadline, "pause {rule} did not appear");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 fn trust_origin(ca: &Ca) -> Arc<rustls::ClientConfig> {

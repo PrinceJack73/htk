@@ -14,7 +14,10 @@ use std::{
 
 use base64::Engine;
 use bytes::{Buf, Bytes};
-use htk_core::{init_crypto, Ca, CaptureBus, ProxyConfig, RuleStore, Store, UpstreamPool};
+use htk_core::{
+    init_crypto, Ca, CaptureBus, PauseDecision, PauseStore, ProxyConfig, RuleStore, Store,
+    UpstreamPool,
+};
 use quinn::Endpoint;
 use rustls::pki_types::CertificateDer;
 use tokio::{
@@ -87,9 +90,27 @@ impl H3Client {
         body: &[u8],
         trailers: &[(&str, &str)],
     ) -> H3Reply {
+        self.request_with_protocol(method, url, headers, body, trailers, None)
+            .await
+    }
+
+    /// Send a CONNECT with an RFC 8441/9220 `:protocol` extension, when the
+    /// crate can represent it.
+    async fn request_with_protocol(
+        &mut self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+        trailers: &[(&str, &str)],
+        protocol: Option<h3::ext::Protocol>,
+    ) -> H3Reply {
         let mut builder = http::Request::builder().method(method).uri(url);
         for (name, value) in headers {
             builder = builder.header(*name, *value);
+        }
+        if let Some(protocol) = protocol {
+            builder = builder.extension(protocol);
         }
         let request = builder.body(()).expect("h3 request");
         let mut stream = self
@@ -416,6 +437,311 @@ async fn h3_client_applies_rules_headers_mock_redirect_and_body_rewrite() {
 }
 
 #[tokio::test]
+async fn h3_client_streams_multi_mib_uploads_to_each_upstream() {
+    init_crypto();
+    let dir = temp_dir("h3-stream-upload");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let h1 = start_h1_origin(Arc::clone(&origin_ca), None).await;
+    let h2 = start_h2_origin(Arc::clone(&origin_ca), None).await;
+    let (h3_origin, hits) = start_h3_origin(Arc::clone(&origin_ca)).await;
+    // A second h2 origin advertises the h3 origin for the Alt-Svc leg.
+    let h2_advert = start_h2_origin(Arc::clone(&origin_ca), Some(h3_origin.port())).await;
+    // A 64 KiB capture cap forces the tee to drop bytes without dropping data.
+    let proxy = start_h3_proxy_with(&dir, trust(origin_ca.ca_pem()), None, None, 64 * 1024).await;
+    let mut client = H3Client::connect(proxy.h3, proxy.ca_pem()).await;
+
+    let body = vec![b'z'; 3 * 1024 * 1024];
+    for (label, origin) in [("h1", h1), ("h2", h2)] {
+        let reply = client
+            .request(
+                "POST",
+                &format!("https://127.0.0.1:{}/echo?target={label}", origin.port()),
+                &[],
+                &body,
+                &[],
+            )
+            .await;
+        assert_eq!(
+            reply.status,
+            200,
+            "{label}: {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        assert_eq!(reply.body.len(), body.len(), "{label} body length");
+        assert!(reply.body.iter().all(|byte| *byte == b'z'), "{label}");
+
+        let store = Store::open(&dir.join("store")).expect("store");
+        let exchange = wait_for_exchange(&store, &format!("target={label}")).await;
+        assert_eq!(
+            exchange.request_body_bytes,
+            body.len(),
+            "{label} capture length"
+        );
+        assert!(
+            exchange.request_body.is_none(),
+            "{label}: a body over the capture cap is not stored"
+        );
+    }
+
+    // The same body streams over a discovered h3 upstream.
+    let base = format!("https://127.0.0.1:{}", h2_advert.port());
+    let warm = client.get(&format!("{base}/warm")).await;
+    assert_eq!(header(&warm.headers, "x-origin"), Some("h2"));
+    let reply = client
+        .request("POST", &format!("{base}/echo?target=h3"), &[], &body, &[])
+        .await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(header(&reply.headers, "x-origin"), Some("h3"));
+    assert_eq!(reply.body.len(), body.len());
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+    let store = Store::open(&dir.join("store")).expect("store");
+    let exchange = wait_for_exchange(&store, "target=h3").await;
+    assert_eq!(exchange.protocol, "h3");
+    assert_eq!(exchange.request_body_bytes, body.len());
+    assert!(exchange.request_body.is_none());
+}
+
+#[tokio::test]
+async fn h3_client_preserves_request_trailers_to_h1_and_h3() {
+    init_crypto();
+    let dir = temp_dir("h3-stream-trailers");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let h1 = start_h1_origin(Arc::clone(&origin_ca), None).await;
+    let (h3_origin, _) = start_h3_origin(Arc::clone(&origin_ca)).await;
+    let h2 = start_h2_origin(Arc::clone(&origin_ca), Some(h3_origin.port())).await;
+    let proxy = start_h3_proxy(&dir, trust(origin_ca.ca_pem()), None).await;
+    let mut client = H3Client::connect(proxy.h3, proxy.ca_pem()).await;
+
+    let reply = client
+        .request(
+            "POST",
+            &format!("https://127.0.0.1:{}/trailer-echo", h1.port()),
+            &[],
+            b"{}",
+            &[("x-req-trailer", "abc")],
+        )
+        .await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, b"abc");
+
+    // Warm the h2 origin so the next request uses the advertised h3 upstream.
+    let base = format!("https://127.0.0.1:{}", h2.port());
+    let warm = client.get(&format!("{base}/warm")).await;
+    assert_eq!(header(&warm.headers, "x-origin"), Some("h2"));
+    let reply = client
+        .request(
+            "POST",
+            &format!("{base}/trailer-echo"),
+            &[],
+            b"{}",
+            &[("x-req-trailer", "xyz")],
+        )
+        .await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(header(&reply.headers, "x-origin"), Some("h3"));
+    assert_eq!(reply.body, b"xyz");
+
+    let store = Store::open(&dir.join("store")).expect("store");
+    let h3_exchange = wait_for_exchange(&store, &format!(":{}/trailer-echo", h2.port())).await;
+    assert_eq!(
+        h3_exchange.request_trailers,
+        [("x-req-trailer".to_string(), "xyz".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn h3_client_request_breakpoints_continue_and_abort() {
+    init_crypto();
+    let dir = temp_dir("h3-pause-request");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let origin = start_h2_origin(Arc::clone(&origin_ca), None).await;
+
+    let rules = Arc::new(RuleStore::open(&dir.join("rules.json")).expect("rules"));
+    rules
+        .replace_json(
+            r#"{"rules":[
+                {"name":"pause-request","path_contains":"/pause","pause_request":true},
+                {"name":"abort-request","path_contains":"/abort","pause_request":true}
+            ]}"#,
+        )
+        .expect("save rules");
+    let pause = Arc::new(PauseStore::new(Duration::from_secs(5)));
+    let proxy = start_h3_proxy_with(
+        &dir,
+        trust(origin_ca.ca_pem()),
+        Some(rules),
+        Some(Arc::clone(&pause)),
+        2 * 1024 * 1024,
+    )
+    .await;
+    let base = format!("https://127.0.0.1:{}", origin.port());
+
+    // CONTINUE with an edited body; the h2 origin echoes it.
+    let mut client = H3Client::connect(proxy.h3, proxy.ca_pem()).await;
+    let url = format!("{base}/echo/pause");
+    let task =
+        tokio::spawn(async move { client.request("POST", &url, &[], b"original", &[]).await });
+    let paused = wait_for_pause(&pause, "pause-request").await;
+    assert_eq!(paused.method, "POST");
+    assert_eq!(paused.body, b"original");
+    assert_eq!(paused.body_len, 8);
+    pause
+        .resolve(
+            &paused.id,
+            PauseDecision {
+                continue_request: true,
+                body: Some(b"edited".to_vec()),
+                ..Default::default()
+            },
+        )
+        .expect("resolve continue");
+    let reply = task.await.expect("task");
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, b"edited");
+
+    // ABORT answers 403 and records the exchange as aborted.
+    let mut client = H3Client::connect(proxy.h3, proxy.ca_pem()).await;
+    let url = format!("{base}/abort");
+    let task =
+        tokio::spawn(async move { client.request("POST", &url, &[], b"dropped", &[]).await });
+    let paused = wait_for_pause(&pause, "abort-request").await;
+    pause
+        .resolve(
+            &paused.id,
+            PauseDecision {
+                continue_request: false,
+                ..Default::default()
+            },
+        )
+        .expect("resolve abort");
+    let reply = task.await.expect("task");
+    assert_eq!(reply.status, 403);
+
+    let store = Store::open(&dir.join("store")).expect("store");
+    let aborted = wait_for_exchange(&store, "/abort").await;
+    assert_eq!(aborted.status, 403);
+    assert_eq!(aborted.protocol, "aborted");
+}
+
+#[tokio::test]
+async fn h3_client_response_breakpoints_override_and_abort() {
+    init_crypto();
+    let dir = temp_dir("h3-pause-response");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let origin = start_h2_origin(Arc::clone(&origin_ca), None).await;
+
+    let rules = Arc::new(RuleStore::open(&dir.join("rules.json")).expect("rules"));
+    rules
+        .replace_json(
+            r#"{"rules":[
+                {"name":"pause-response","path_contains":"/pause-response","pause_response":true},
+                {"name":"abort-response","path_contains":"/abort-response","pause_response":true}
+            ]}"#,
+        )
+        .expect("save rules");
+    let pause = Arc::new(PauseStore::new(Duration::from_secs(5)));
+    let proxy = start_h3_proxy_with(
+        &dir,
+        trust(origin_ca.ca_pem()),
+        Some(rules),
+        Some(Arc::clone(&pause)),
+        2 * 1024 * 1024,
+    )
+    .await;
+    let base = format!("https://127.0.0.1:{}", origin.port());
+
+    let mut client = H3Client::connect(proxy.h3, proxy.ca_pem()).await;
+    let url = format!("{base}/pause-response");
+    let task = tokio::spawn(async move { client.get(&url).await });
+    let paused = wait_for_pause(&pause, "pause-response").await;
+    assert_eq!(paused.status, Some(200));
+    assert_eq!(paused.body, b"hello from origin");
+    pause
+        .resolve(
+            &paused.id,
+            PauseDecision {
+                continue_request: true,
+                status: Some(201),
+                body: Some(b"edited response".to_vec()),
+                ..Default::default()
+            },
+        )
+        .expect("resolve response");
+    let reply = task.await.expect("task");
+    assert_eq!(reply.status, 201);
+    assert_eq!(reply.body, b"edited response");
+    assert_eq!(header(&reply.headers, "content-length"), Some("15"));
+
+    let mut client = H3Client::connect(proxy.h3, proxy.ca_pem()).await;
+    let url = format!("{base}/abort-response");
+    let task = tokio::spawn(async move { client.get(&url).await });
+    let paused = wait_for_pause(&pause, "abort-response").await;
+    pause
+        .resolve(
+            &paused.id,
+            PauseDecision {
+                continue_request: false,
+                ..Default::default()
+            },
+        )
+        .expect("resolve abort");
+    let reply = task.await.expect("task");
+    assert_eq!(reply.status, 502);
+
+    let store = Store::open(&dir.join("store")).expect("store");
+    let aborted = wait_for_exchange(&store, "/abort-response").await;
+    assert_eq!(aborted.status, 502);
+    assert_eq!(aborted.protocol, "aborted");
+}
+
+#[tokio::test]
+async fn h3_client_rejects_connect_and_websocket_upgrades() {
+    init_crypto();
+    let dir = temp_dir("h3-websocket");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let origin = start_h1_origin(Arc::clone(&origin_ca), None).await;
+    let proxy = start_h3_proxy(&dir, trust(origin_ca.ca_pem()), None).await;
+    let mut client = H3Client::connect(proxy.h3, proxy.ca_pem()).await;
+    let base = format!("https://127.0.0.1:{}", origin.port());
+
+    // A plain CONNECT is rejected with a clear message.
+    let reply = client
+        .request("CONNECT", &format!("{base}/socket"), &[], b"", &[])
+        .await;
+    assert_eq!(reply.status, 501);
+    assert!(String::from_utf8_lossy(&reply.body).contains("extended CONNECT"));
+
+    // RFC 9220 needs `:protocol=websocket`, which h3 0.0.8 cannot represent; a
+    // CONNECT with a protocol the crate *can* represent is still rejected, so
+    // the limitation is reported and never half-implemented.
+    let reply = client
+        .request_with_protocol(
+            "CONNECT",
+            &format!("{base}/socket"),
+            &[],
+            b"",
+            &[],
+            Some(h3::ext::Protocol::WEB_TRANSPORT),
+        )
+        .await;
+    assert_eq!(reply.status, 501);
+
+    // An ordinary h3 request that asks to upgrade is rejected too.
+    let reply = client
+        .request(
+            "GET",
+            &format!("{base}/socket"),
+            &[("upgrade", "websocket"), ("connection", "upgrade")],
+            b"",
+            &[],
+        )
+        .await;
+    assert_eq!(reply.status, 501);
+    assert!(String::from_utf8_lossy(&reply.body).contains("WebSocket"));
+}
+
+#[tokio::test]
 async fn h3_client_relays_large_bodies_and_reports_errors_without_panicking() {
     init_crypto();
     let dir = temp_dir("h3-client-errors");
@@ -510,6 +836,16 @@ async fn start_h3_proxy(
     upstream_tls: Arc<rustls::ClientConfig>,
     rules: Option<Arc<RuleStore>>,
 ) -> Proxy {
+    start_h3_proxy_with(dir, upstream_tls, rules, None, 2 * 1024 * 1024).await
+}
+
+async fn start_h3_proxy_with(
+    dir: &Path,
+    upstream_tls: Arc<rustls::ClientConfig>,
+    rules: Option<Arc<RuleStore>>,
+    pause: Option<Arc<PauseStore>>,
+    max_body_bytes: usize,
+) -> Proxy {
     let ca = Arc::new(Ca::load_or_create(&dir.join("mitm-ca")).expect("MITM CA"));
     let ca_path = dir.join("mitm-ca").join("ca.pem");
     let capture = CaptureBus::open_with_store(&dir.join("capture.jsonl"), &dir.join("store"))
@@ -519,11 +855,11 @@ async fn start_h3_proxy(
         ca,
         capture,
         timeout: Duration::from_secs(10),
-        max_body_bytes: 2 * 1024 * 1024,
+        max_body_bytes,
         pool: Arc::new(UpstreamPool::default()),
         upstream_tls: Some(upstream_tls),
         rules,
-        pause: None,
+        pause,
     });
     let endpoint = htk_core::h3_server::bind(&config, "127.0.0.1:0".parse().expect("addr"))
         .expect("bind h3 listener");
@@ -628,6 +964,7 @@ async fn start_h1_origin(ca: Arc<Ca>, advertised_h3: Option<u16>) -> SocketAddr 
                         "/trailer-echo" => trailer_value.into_bytes(),
                         "/big" => vec![b'x'; 256 * 1024],
                         "/large" => vec![b'x'; 1024 * 1024],
+                        path if path.starts_with("/echo") => body.clone(),
                         _ => format!("http/1.1 {path}").into_bytes(),
                     };
                     let mut head = format!(
@@ -706,6 +1043,7 @@ async fn start_h2_origin(ca: Arc<Ca>, advertised_h3: Option<u16>) -> SocketAddr 
                         let payload = match path.as_str() {
                             "/post" => body,
                             "/big" => vec![b'x'; 256 * 1024],
+                            path if path.starts_with("/echo") => body,
                             _ => b"hello from origin".to_vec(),
                         };
                         let mut response = http::Response::builder()
@@ -749,15 +1087,43 @@ async fn start_plain_h1_origin() -> SocketAddr {
                         .and_then(|line| line.split_whitespace().nth(1))
                         .unwrap_or("/")
                         .to_string();
-                    let length = head
-                        .lines()
-                        .filter_map(|line| line.split_once(':'))
-                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                        .and_then(|(_, value)| value.trim().parse().ok())
-                        .unwrap_or(0);
-                    let mut request_body = vec![0u8; length];
-                    if length > 0 && socket.read_exact(&mut request_body).await.is_err() {
-                        return;
+                    let lower = head.to_ascii_lowercase();
+                    let mut request_body = Vec::new();
+                    if lower.contains("transfer-encoding: chunked") {
+                        loop {
+                            let line = read_crlf_line(&mut socket).await;
+                            let size = usize::from_str_radix(
+                                line.trim().split(';').next().unwrap_or(""),
+                                16,
+                            )
+                            .unwrap_or(0);
+                            if size == 0 {
+                                loop {
+                                    let trailer = read_crlf_line(&mut socket).await;
+                                    if trailer.trim().is_empty() {
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                            let mut chunk = vec![0u8; size + 2];
+                            if socket.read_exact(&mut chunk).await.is_err() {
+                                return;
+                            }
+                            chunk.truncate(size);
+                            request_body.extend_from_slice(&chunk);
+                        }
+                    } else {
+                        let length = head
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, value)| value.trim().parse().ok())
+                            .unwrap_or(0);
+                        request_body = vec![0u8; length];
+                        if length > 0 && socket.read_exact(&mut request_body).await.is_err() {
+                            return;
+                        }
                     }
                     let payload = match path.as_str() {
                         "/post" => request_body,
@@ -822,8 +1188,20 @@ async fn start_h3_origin(ca: Arc<Ca>) -> (SocketAddr, Arc<AtomicUsize>) {
                             let length = chunk.remaining();
                             body.extend_from_slice(&chunk.copy_to_bytes(length));
                         }
+                        let trailers = stream
+                            .recv_trailers()
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                        let trailer_value = trailers
+                            .get("x-req-trailer")
+                            .map(|value| value.as_bytes().to_vec())
+                            .unwrap_or_default();
                         let payload = match path.as_str() {
                             "/post" => body,
+                            path if path.starts_with("/echo") => body,
+                            "/trailer-echo" => trailer_value,
                             _ => b"hello from origin".to_vec(),
                         };
                         let response = http::Response::builder()
@@ -877,6 +1255,21 @@ async fn wait_for_exchange(store: &Store, path: &str) -> htk_core::Exchange {
             return exchange;
         }
         assert!(Instant::now() < deadline, "exchange {path} not captured");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_for_pause(pause: &PauseStore, rule: &str) -> htk_core::PausedRequest {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(paused) = pause
+            .list()
+            .into_iter()
+            .find(|paused| paused.rule_name == rule)
+        {
+            return paused;
+        }
+        assert!(Instant::now() < deadline, "pause {rule} did not appear");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

@@ -11,9 +11,11 @@
 //! reusing the proxy's existing webpki + `--upstream-ca` roots; 0-RTT is
 //! disabled so a replayed early-data request can never reach an origin.
 //!
-//! v1 buffers request bodies before sending (a QUIC stream cannot be handed to
-//! the client-body relay without restructuring the h1 path), while response
-//! bodies stream back to the client as they arrive.
+//! Request bodies stream: the h1/h2/h3 client paths open the upstream stream
+//! after HEADERS and relay DATA as it arrives, teeing a capture-limited copy.
+//! The buffered [`H3Pool::send_request`] entry point remains for rule/mock cases
+//! that need the whole body in hand. Response bodies stream back to the client
+//! as they arrive.
 
 use std::{
     collections::HashMap,
@@ -26,7 +28,7 @@ use anyhow::{anyhow, Context, Result};
 use bytes::{Buf, Bytes};
 use h3::client::RequestStream;
 use h3_quinn::BidiStream;
-use http::{HeaderName, HeaderValue, Method, Request};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request};
 use quinn::{Endpoint, TransportConfig};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
@@ -88,6 +90,22 @@ pub struct H3Request<'a> {
     pub headers: &'a [(String, String)],
     pub body: &'a [u8],
     pub trailers: &'a [(String, String)],
+    pub timeout: Duration,
+}
+
+/// Everything needed to open a streaming upstream request over h3.
+///
+/// The body arrives later through [`StreamingRequest::send_data`]; only the
+/// declared length (if the client announced one) is known up front.
+pub struct H3StreamRequest<'a> {
+    pub method: &'a str,
+    pub host: &'a str,
+    pub port: u16,
+    pub connect_host: &'a str,
+    pub connect_port: u16,
+    pub path: &'a str,
+    pub headers: &'a [(String, String)],
+    pub content_length: Option<usize>,
     pub timeout: Duration,
 }
 
@@ -191,6 +209,79 @@ impl H3Pool {
         let content_length = (!body.is_empty()).then_some(body.len());
         let request = build_request(method, host, port, path, headers, content_length)?;
 
+        let Some(mut stream) = self
+            .open_stream(origin_tls, connect_host, connect_port, timeout, request)
+            .await?
+        else {
+            return Ok(None);
+        };
+
+        if !body.is_empty() {
+            tokio::time::timeout(timeout, stream.send_data(Bytes::copy_from_slice(body)))
+                .await
+                .map_err(|_| anyhow!("h3 request body timed out"))?
+                .context("send h3 request body")?;
+        }
+        if trailers.is_empty() {
+            tokio::time::timeout(timeout, stream.finish())
+                .await
+                .map_err(|_| anyhow!("h3 request finish timed out"))?
+                .context("finish h3 request stream")?;
+        } else {
+            tokio::time::timeout(timeout, stream.send_trailers(trailer_map(trailers)))
+                .await
+                .map_err(|_| anyhow!("h3 request trailers timed out"))?
+                .context("send h3 request trailers")?;
+            // Trailers end the DATA phase but do not FIN the QUIC stream.
+            tokio::time::timeout(timeout, stream.finish())
+                .await
+                .map_err(|_| anyhow!("h3 request finish timed out"))?
+                .context("finish h3 request stream")?;
+        }
+
+        let response = tokio::time::timeout(timeout, stream.recv_response())
+            .await
+            .map_err(|_| anyhow!("h3 response timed out"))?
+            .context("read h3 response headers")?;
+        Ok(Some(pending_response(response, stream)))
+    }
+
+    /// Open the request HEADERS and hand back the stream for streamed DATA.
+    ///
+    /// Mirrors [`Self::send_request`]'s connection handling: `Ok(None)` means
+    /// nothing was sent and the caller may retry over h1/h2.
+    pub async fn send_request_streaming(
+        &self,
+        origin_tls: &rustls::ClientConfig,
+        request: H3StreamRequest<'_>,
+    ) -> Result<Option<StreamingRequest>> {
+        let H3StreamRequest {
+            method,
+            host,
+            port,
+            connect_host,
+            connect_port,
+            path,
+            headers,
+            content_length,
+            timeout,
+        } = request;
+        let request = build_request(method, host, port, path, headers, content_length)?;
+        Ok(self
+            .open_stream(origin_tls, connect_host, connect_port, timeout, request)
+            .await?
+            .map(|stream| StreamingRequest { stream }))
+    }
+
+    /// Pool lookup/connect then send the request HEADERS.
+    async fn open_stream(
+        &self,
+        origin_tls: &rustls::ClientConfig,
+        connect_host: &str,
+        connect_port: u16,
+        timeout: Duration,
+        request: Request<()>,
+    ) -> Result<Option<H3Stream>> {
         let key = UpstreamKey {
             tls: true,
             host: connect_host.to_ascii_lowercase(),
@@ -239,67 +330,18 @@ impl H3Pool {
         };
 
         let mut sender = sender;
-        let mut stream = match tokio::time::timeout(timeout, sender.send_request(request)).await {
-            Ok(Ok(stream)) => stream,
+        match tokio::time::timeout(timeout, sender.send_request(request)).await {
+            Ok(Ok(stream)) => Ok(Some(stream)),
             Ok(Err(error)) => {
                 tracing::debug!(%error, "h3 request could not be sent");
                 self.evict_connection(&key);
-                return Ok(None);
+                Ok(None)
             }
             Err(_) => {
                 self.evict_connection(&key);
-                return Ok(None);
+                Ok(None)
             }
-        };
-
-        if !body.is_empty() {
-            tokio::time::timeout(timeout, stream.send_data(Bytes::copy_from_slice(body)))
-                .await
-                .map_err(|_| anyhow!("h3 request body timed out"))?
-                .context("send h3 request body")?;
         }
-        if trailers.is_empty() {
-            tokio::time::timeout(timeout, stream.finish())
-                .await
-                .map_err(|_| anyhow!("h3 request finish timed out"))?
-                .context("finish h3 request stream")?;
-        } else {
-            let mut map = http::HeaderMap::new();
-            for (name, value) in trailers {
-                let (Ok(name), Ok(value)) = (
-                    HeaderName::from_bytes(name.as_bytes()),
-                    HeaderValue::from_str(value),
-                ) else {
-                    continue;
-                };
-                map.append(name, value);
-            }
-            tokio::time::timeout(timeout, stream.send_trailers(map))
-                .await
-                .map_err(|_| anyhow!("h3 request trailers timed out"))?
-                .context("send h3 request trailers")?;
-        }
-
-        let response = tokio::time::timeout(timeout, stream.recv_response())
-            .await
-            .map_err(|_| anyhow!("h3 response timed out"))?
-            .context("read h3 response headers")?;
-        let status = response.status().as_u16();
-        let headers = response
-            .headers()
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.as_str().to_string(),
-                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                )
-            })
-            .collect();
-        Ok(Some(PendingResponse {
-            status,
-            headers,
-            body: stream,
-        }))
     }
 
     async fn connect(
@@ -320,13 +362,14 @@ impl H3Pool {
         let mut last_error = None;
         for address in addresses {
             let endpoint = self.endpoint_for(address)?;
-            let connecting = match endpoint.connect_with(client_config.clone(), address, host) {
-                Ok(connecting) => connecting,
-                Err(error) => {
-                    last_error = Some(anyhow!("open QUIC connection to {address}: {error}"));
-                    continue;
-                }
-            };
+            let connecting =
+                match endpoint.connect_with(client_config.clone(), address, server_name(host)) {
+                    Ok(connecting) => connecting,
+                    Err(error) => {
+                        last_error = Some(anyhow!("open QUIC connection to {address}: {error}"));
+                        continue;
+                    }
+                };
             let connection = match tokio::time::timeout(timeout, connecting).await {
                 Ok(Ok(connection)) => connection,
                 Ok(Err(error)) => {
@@ -372,6 +415,102 @@ impl H3Pool {
     }
 }
 
+/// A request whose HEADERS have gone out; DATA and trailers follow as the
+/// client body arrives.
+pub struct StreamingRequest {
+    stream: H3Stream,
+}
+
+impl StreamingRequest {
+    /// Send one body chunk, waiting for QUIC flow control.
+    pub async fn send_data(&mut self, data: Bytes, timeout: Duration) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        tokio::time::timeout(timeout, self.stream.send_data(data))
+            .await
+            .map_err(|_| anyhow!("h3 request body timed out"))?
+            .context("send h3 request body")
+    }
+
+    /// Close the request stream (trailers when present) and read the response.
+    pub async fn finish(
+        mut self,
+        trailers: &[(String, String)],
+        timeout: Duration,
+    ) -> Result<PendingResponse> {
+        if trailers.is_empty() {
+            tokio::time::timeout(timeout, self.stream.finish())
+                .await
+                .map_err(|_| anyhow!("h3 request finish timed out"))?
+                .context("finish h3 request stream")?;
+        } else {
+            tokio::time::timeout(timeout, self.stream.send_trailers(trailer_map(trailers)))
+                .await
+                .map_err(|_| anyhow!("h3 request trailers timed out"))?
+                .context("send h3 request trailers")?;
+            tokio::time::timeout(timeout, self.stream.finish())
+                .await
+                .map_err(|_| anyhow!("h3 request finish timed out"))?
+                .context("finish h3 request stream")?;
+        }
+        let response = tokio::time::timeout(timeout, self.stream.recv_response())
+            .await
+            .map_err(|_| anyhow!("h3 response timed out"))?
+            .context("read h3 response headers")?;
+        Ok(pending_response(response, self.stream))
+    }
+}
+
+fn pending_response(response: http::Response<()>, stream: H3Stream) -> PendingResponse {
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    PendingResponse {
+        status,
+        headers,
+        body: stream,
+    }
+}
+
+fn trailer_map(trailers: &[(String, String)]) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for (name, value) in trailers {
+        let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) else {
+            continue;
+        };
+        map.append(name, value);
+    }
+    map
+}
+
+/// Read the response trailer HEADERS block, if any.
+pub async fn read_trailers(stream: &mut H3Stream) -> Result<Vec<(String, String)>> {
+    let Some(headers) = stream.recv_trailers().await.context("read h3 trailers")? else {
+        return Ok(Vec::new());
+    };
+    Ok(headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect())
+}
+
 /// Translate the proxy's origin TLS config into a QUIC config: ALPN `h3`,
 /// TLS 1.3 only, no 0-RTT, same roots and verifier.
 fn quic_client_config(origin: &rustls::ClientConfig) -> Result<quinn::ClientConfig> {
@@ -399,12 +538,7 @@ fn build_request(
     headers: &[(String, String)],
     content_length: Option<usize>,
 ) -> Result<Request<()>> {
-    let authority = if port == 443 {
-        host.to_string()
-    } else {
-        format!("{host}:{port}")
-    };
-    let uri = format!("https://{authority}{path}")
+    let uri = format!("https://{}{path}", authority(host, port))
         .parse::<http::Uri>()
         .with_context(|| format!("build h3 URI for {host}{path}"))?;
     let method = Method::from_bytes(method.as_bytes()).context("invalid request method")?;
@@ -562,17 +696,48 @@ fn parse_alt_svc(
     found
 }
 
-/// `:PORT` (same host) or `HOST:PORT`. IPv6 literals are not supported by
-/// Alt-Svc's authority form here and are skipped.
+/// `:PORT` (same host) or `HOST:PORT`, including bracketed IPv6 literals
+/// (`[::1]:443`). The returned host is unbracketed so it can be used directly
+/// for DNS resolution, `:authority`/SNI and URI construction (which re-adds the
+/// brackets).
 fn parse_authority(origin_host: &str, authority: &str) -> Option<(String, u16)> {
     if let Some(port) = authority.strip_prefix(':') {
         return Some((origin_host.to_string(), port.parse().ok()?));
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        let port = rest.strip_prefix(':')?.parse().ok()?;
+        return Some((host.to_string(), port));
     }
     let (host, port) = authority.rsplit_once(':')?;
     if host.is_empty() {
         return None;
     }
     Some((host.to_string(), port.parse().ok()?))
+}
+
+/// Build an authority value for a URI, bracketing IPv6 literals.
+fn authority(host: &str, port: u16) -> String {
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == 443 {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// SNI/server-name value for an origin host; IPv6 literals are unbracketed.
+fn server_name(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 #[cfg(test)]
@@ -635,6 +800,61 @@ mod tests {
                 .contains_key(&("example.test".to_string(), 443)),
             "expired entries are dropped on inspection"
         );
+    }
+
+    #[test]
+    fn parses_ipv6_alt_svc_authorities() {
+        let (target, max_age) =
+            parse_alt_svc("example.test", &headers(r#"h3="[::1]:443"; ma=30"#)).expect("parsed");
+        assert_eq!(target.host, "::1");
+        assert_eq!(target.port, 443);
+        assert_eq!(max_age, Duration::from_secs(30));
+
+        // The target host resolves, formats as a URI authority and is used as
+        // SNI without its brackets.
+        assert_eq!(authority(&target.host, target.port), "[::1]");
+        assert_eq!(authority(&target.host, 8443), "[::1]:8443");
+        assert_eq!(server_name("[::1]"), "::1");
+        assert_eq!(server_name("::1"), "::1");
+
+        // A same-host `:port` alternative keeps the (possibly IPv6) origin host.
+        let (target, _) = parse_alt_svc("::1", &headers(r#"h3=":8443""#)).expect("parsed");
+        assert_eq!(target.host, "::1");
+        assert_eq!(target.port, 8443);
+    }
+
+    #[test]
+    fn skips_invalid_ipv6_alt_svc_authorities() {
+        for value in [
+            r#"h3="[::1]""#,
+            r#"h3="[::1]:"#,
+            r#"h3="[]:443""#,
+            r#"h3="[::1]:nope""#,
+            r#"h3="::1:443""#,
+        ] {
+            assert!(
+                parse_alt_svc("example.test", &headers(value)).is_none(),
+                "{value} must not select h3"
+            );
+        }
+    }
+
+    #[test]
+    fn caches_and_expires_ipv6_alternates() {
+        let pool = H3Pool::default();
+        pool.observe_alt_svc("example.test", 443, &headers(r#"h3="[::1]:8443"; ma=60"#));
+        let target = pool.fresh_target("example.test", 443).expect("target");
+        assert_eq!(target.host, "::1");
+        assert_eq!(target.port, 8443);
+
+        // Force the entry stale: inspection drops it.
+        pool.alt_svc
+            .lock()
+            .expect("alt-svc mutex")
+            .get_mut(&("example.test".to_string(), 443))
+            .expect("entry")
+            .expires = Instant::now() - Duration::from_secs(1);
+        assert!(pool.fresh_target("example.test", 443).is_none());
     }
 
     #[test]
