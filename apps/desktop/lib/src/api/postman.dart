@@ -94,7 +94,15 @@ List<ApiItem> _parseItems(
         collectionAuth: collectionAuth,
         warnings: warnings,
       );
-      if (parsed != null) items.add(parsed);
+      if (parsed != null) {
+        if (map['event'] is List && (map['event'] as List).isNotEmpty) {
+          warnings.add(
+            'Postman scripts/tests on "$name" are not imported; recreate '
+            'response variables with Extract rules.',
+          );
+        }
+        items.add(parsed);
+      }
     } catch (error) {
       warnings.add('Skipped an unreadable Postman item: $error');
     }
@@ -359,30 +367,44 @@ String _fallbackName(String url) {
 // Export
 // ---------------------------------------------------------------------------
 
-Map<String, dynamic> exportPostmanCollection(ApiCollection collection) => {
-  'info': {
-    'name': collection.name,
-    'schema': postmanCollectionSchema,
-    '_postman_id': collection.id,
-  },
-  if (collection.variables.isNotEmpty)
-    'variable': [
-      for (final variable in collection.variables)
-        {
-          'key': variable.key,
-          'value': variable.value,
-          if (!variable.enabled) 'disabled': true,
-        },
-    ],
-  if (collection.auth.type != ApiAuthType.none &&
-      collection.auth.type != ApiAuthType.inherit)
-    'auth': _exportAuth(collection.auth),
-  'item': [for (final item in collection.items) _exportItem(item)],
-};
+Map<String, dynamic> exportPostmanCollection(
+  ApiCollection collection, {
+  List<String>? warnings,
+}) {
+  if (collection.requests.any((request) => request.extract.isNotEmpty)) {
+    warnings?.add(
+      'Postman export omits Extract rules; response variables will not '
+      'round-trip through Postman.',
+    );
+  }
+  return {
+    'info': {
+      'name': collection.name,
+      'schema': postmanCollectionSchema,
+      '_postman_id': collection.id,
+    },
+    if (collection.variables.isNotEmpty)
+      'variable': [
+        for (final variable in collection.variables)
+          {
+            'key': variable.key,
+            'value': variable.value,
+            if (!variable.enabled) 'disabled': true,
+          },
+      ],
+    if (collection.auth.type != ApiAuthType.none &&
+        collection.auth.type != ApiAuthType.inherit)
+      'auth': _exportAuth(collection.auth),
+    'item': [for (final item in collection.items) _exportItem(item)],
+  };
+}
 
-String encodePostmanCollection(ApiCollection collection) =>
+String encodePostmanCollection(
+  ApiCollection collection, {
+  List<String>? warnings,
+}) =>
     const JsonEncoder.withIndent('  ')
-        .convert(exportPostmanCollection(collection));
+        .convert(exportPostmanCollection(collection, warnings: warnings));
 
 Map<String, dynamic> _exportItem(ApiItem item) => switch (item) {
   ApiFolder() => {

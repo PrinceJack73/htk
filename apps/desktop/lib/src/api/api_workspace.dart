@@ -15,6 +15,7 @@ import '../daemon/htk_client.dart';
 import '../proto/htk.pb.dart' hide ApiHistoryEntry;
 import 'api_environment_store.dart';
 import 'api_history.dart';
+import 'api_runner.dart';
 import 'assertions.dart';
 import 'api_models.dart';
 import 'api_oauth.dart';
@@ -85,8 +86,36 @@ class ApiWorkspaceController extends ChangeNotifier {
 
   /// Results of the draft's assertions for the last send.
   List<ApiTestResult> testResults = const [];
+
+  /// Results of the draft's Extract rules for the last send.
+  List<ApiExtractionResult> extractionResults = const [];
   bool sending = false;
   String? sendError;
+
+  // -------------------------------------------------------------------------
+  // Collection runner (configuration lives in memory only)
+  // -------------------------------------------------------------------------
+
+  /// The current or most recent run; null before the first run.
+  ApiCollectionRun? run;
+  bool _runActive = false;
+  bool _stopRunRequested = false;
+  String? runError;
+
+  /// Target folder inside [selectedCollection]; null runs the whole collection.
+  String? runTargetFolderId;
+  int runIterations = 1;
+  bool runStopOnFailure = false;
+
+  /// Optional CSV/JSON data-file path and its inline validation state.
+  String runDataPath = '';
+  String? runDataError;
+  ApiRunData? runDataPreview;
+
+  /// Warnings from the last Postman export (e.g. Extract rules are omitted).
+  List<String> lastExportWarnings = const [];
+
+  bool get running => _runActive;
 
   List<ApiHistoryEntry> history = const [];
   int historyTotal = 0;
@@ -447,10 +476,16 @@ class ApiWorkspaceController extends ChangeNotifier {
 
   /// Build the exact JSON `SendApiRequest` receives, resolving variables,
   /// auth and OAuth before the call.
+  ///
+  /// [runVariables] is the runner's iteration/extraction scope. Set
+  /// [reportWarnings] to false while running a collection so the builder's
+  /// unresolved-variable banner does not flicker for each request.
   Future<Map<String, dynamic>> buildSendDocument(
     ApiRequest draft,
     ApiCollection collection, {
     ApiEnvironment? environment,
+    Map<String, String> runVariables = const {},
+    bool reportWarnings = true,
   }) async {
     final env =
         environment ?? (activeEnvironmentId == null ? null : activeEnvironment);
@@ -460,6 +495,7 @@ class ApiWorkspaceController extends ChangeNotifier {
       collection: collection,
       environment: env,
       globals: globals,
+      runVariables: runVariables,
       resolvedSecrets: secrets,
       secretNames: secretNames,
     );
@@ -484,9 +520,11 @@ class ApiWorkspaceController extends ChangeNotifier {
       if (draft.spec.body.hasInvalidGraphqlVariables)
         'GraphQL variables are not valid JSON; {} was sent.',
     ];
-    variableWarnings = warnings;
     _sessionSecrets.addAll(secrets.values);
-    _notify();
+    if (reportWarnings) {
+      variableWarnings = warnings;
+      _notify();
+    }
     return document;
   }
 
@@ -600,6 +638,10 @@ class ApiWorkspaceController extends ChangeNotifier {
   }
 
   void selectCollection(ApiCollection collection) {
+    if (selectedCollectionId != collection.id) {
+      runTargetFolderId = null;
+      runError = null;
+    }
     selectedCollectionId = collection.id;
     selectedRequestId = null;
     selectedFolderId = null;
@@ -806,6 +848,14 @@ class ApiWorkspaceController extends ChangeNotifier {
     _notify();
   }
 
+  /// Extract rules are part of the draft too.
+  void updateExtractions(ApiRequest draft, List<ApiExtraction> extractions) {
+    draft.extract = extractions;
+    _drafts[draft.id] = draft;
+    extractionResults = const [];
+    _notify();
+  }
+
   bool isRequestDirty(ApiRequest draft) {
     final collection = selectedCollection;
     final stored = collection?.findRequest(draft.id);
@@ -889,19 +939,28 @@ class ApiWorkspaceController extends ChangeNotifier {
     sendError = null;
     response = null;
     testResults = const [];
+    extractionResults = const [];
     variableWarnings = const [];
     _notify();
     try {
       final document = jsonEncode(await buildSendDocument(draft, collection));
       final result = await client.sendApiRequest(document);
       response = ApiResponseView.fromProto(result);
+      final contentType = response!.headerValue('content-type');
       testResults = evaluateApiAssertions(
         draft.tests,
         status: response!.status,
         durationMs: response!.durationMs,
         headers: response!.headers,
         body: response!.body,
-        contentType: response!.headerValue('content-type'),
+        contentType: contentType,
+      );
+      extractionResults = evaluateApiExtractions(
+        draft.extract,
+        status: response!.status,
+        headers: response!.headers,
+        body: response!.body,
+        contentType: contentType,
       );
     } catch (error) {
       sendError = _describe(error);
@@ -912,6 +971,329 @@ class ApiWorkspaceController extends ChangeNotifier {
     if (response != null) {
       await loadHistory();
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Collection runner
+  // -------------------------------------------------------------------------
+
+  /// Choose the run target inside the selected collection (null = whole
+  /// collection). The target is in-memory only and never saved.
+  void selectRunTarget(String? folderId) {
+    runTargetFolderId = folderId;
+    runError = null;
+    _notify();
+  }
+
+  void setRunIterations(int iterations) {
+    runIterations = iterations.clamp(1, 1000);
+    runError = null;
+    _notify();
+  }
+
+  void setRunStopOnFailure(bool value) {
+    runStopOnFailure = value;
+    _notify();
+  }
+
+  /// Set and immediately validate the optional data file so errors appear
+  /// before Run is pressed.
+  void setRunDataPath(String path) {
+    runDataPath = path;
+    runError = null;
+    _validateRunData();
+    _notify();
+  }
+
+  ApiRunData? _validateRunData() {
+    final path = runDataPath.trim();
+    if (path.isEmpty) {
+      runDataPreview = null;
+      runDataError = null;
+      return null;
+    }
+    try {
+      final content = File(path).readAsStringSync();
+      final data = parseApiRunData(content, fileName: path);
+      runDataPreview = data;
+      runDataError = null;
+      return data;
+    } on ApiRunDataException catch (error) {
+      runDataPreview = null;
+      runDataError = error.message;
+      return null;
+    } catch (error) {
+      runDataPreview = null;
+      runDataError = 'Could not read data file: ${_describe(error)}';
+      return null;
+    }
+  }
+
+  /// Requests in saved tree order for the current target. Folders contribute
+  /// their requests recursively; drafts are ignored so a run never mutates or
+  /// depends on unsaved edits.
+  List<({ApiRequest request, String folderPath})> runRequests(
+    ApiCollection collection,
+    String? folderId,
+  ) {
+    final folder = folderId == null ? null : collection.findItem(folderId);
+    final nodes = folder is ApiFolder ? folder.items : collection.items;
+    final requests = <({ApiRequest request, String folderPath})>[];
+    void walk(List<ApiItem> items, List<String> path) {
+      for (final item in items) {
+        if (item is ApiFolder) {
+          walk(item.items, [...path, item.name]);
+        } else if (item is ApiRequest) {
+          requests.add((request: item, folderPath: path.join(' / ')));
+        }
+      }
+    }
+
+    walk(nodes, [if (folder is ApiFolder) folder.name]);
+    return requests;
+  }
+
+  /// Start a run. Does nothing (and reports inline) when another run is still
+  /// active, the page is offline or the configuration/data file is invalid.
+  Future<void> startRun() async {
+    if (_runActive) return;
+    runError = null;
+    final collection = selectedCollection;
+    if (collection == null) {
+      runError = 'Select a collection before running.';
+      _notify();
+      return;
+    }
+    final client = _client;
+    if (client == null || !_connected) {
+      runError = 'Connect to the daemon to run collections.';
+      _notify();
+      return;
+    }
+    final folderId = runTargetFolderId;
+    final folder = folderId == null ? null : collection.findItem(folderId);
+    if (folderId != null && folder is! ApiFolder) {
+      runError = 'The selected folder no longer exists.';
+      _notify();
+      return;
+    }
+    final requests = runRequests(collection, folderId);
+    if (requests.isEmpty) {
+      runError = 'This target has no requests to run.';
+      _notify();
+      return;
+    }
+
+    final data = _validateRunData();
+    if (runDataError != null) {
+      _notify();
+      return;
+    }
+    final iterations = data == null
+        ? runIterations.clamp(1, 1000)
+        : data.rows.length;
+    if (iterations <= 0) {
+      runError = 'Add at least one data row or iteration.';
+      _notify();
+      return;
+    }
+    if (iterations > 1000) {
+      runError = 'A run is capped at 1000 iterations.';
+      _notify();
+      return;
+    }
+
+    final rowsPerIteration = requests.length;
+    final next = ApiCollectionRun(
+      collectionId: collection.id,
+      collectionName: collection.name,
+      folderId: folderId,
+      folderName: folder is ApiFolder ? folder.name : null,
+      requestCount: rowsPerIteration,
+      iterations: iterations,
+      dataFileName: _baseName(runDataPath),
+      startedAt: DateTime.now(),
+      expectedRows: rowsPerIteration * iterations,
+    );
+    run = next;
+    _runActive = true;
+    _stopRunRequested = false;
+    _notify();
+
+    final iterationRows =
+        data?.rows ??
+        List<Map<String, String>>.generate(
+          iterations,
+          (_) => const <String, String>{},
+        );
+
+    try {
+      outer:
+      for (var iteration = 0; iteration < iterationRows.length; iteration++) {
+        if (_stopRunRequested) {
+          next.stopped = true;
+          break;
+        }
+        // Extracted values are scoped to one iteration and shadow data-file
+        // values for later requests in that same iteration.
+        final runVariables = <String, String>{...iterationRows[iteration]};
+        for (final entry in requests) {
+          if (_stopRunRequested) {
+            next.stopped = true;
+            break outer;
+          }
+          final row = ApiRunRow(
+            iteration: iteration + 1,
+            requestId: entry.request.id,
+            name: entry.request.name,
+            method: entry.request.spec.method,
+            url: entry.request.spec.url,
+            folderPath: entry.folderPath,
+            totalAssertions: entry.request.tests.where((t) => t.enabled).length,
+            totalExtractions: entry.request.extract.length,
+          );
+          next.rows.add(row);
+          _notify();
+          await _runRequest(
+            row,
+            entry.request,
+            collection,
+            runVariables,
+            client,
+          );
+          if (runStopOnFailure && row.failed) {
+            next.stopped = true;
+            break outer;
+          }
+        }
+      }
+    } finally {
+      next.finishedAt = DateTime.now();
+      next.finished = true;
+      runError = null;
+      try {
+        await exportRunReport();
+      } catch (error) {
+        next.reportError = _describe(error);
+      } finally {
+        _runActive = false;
+        _stopRunRequested = false;
+        _notify();
+      }
+    }
+  }
+
+  /// Ask the runner to stop after the in-flight request completes.
+  void stopRun() {
+    if (!_runActive) return;
+    _stopRunRequested = true;
+    _notify();
+  }
+
+  Future<void> _runRequest(
+    ApiRunRow row,
+    ApiRequest stored,
+    ApiCollection collection,
+    Map<String, String> runVariables,
+    CaptureClient client,
+  ) async {
+    final started = DateTime.now();
+    try {
+      final request = stored.copy();
+      final validationError = validateForSend(request);
+      if (validationError != null) {
+        row.error = validationError;
+        return;
+      }
+      final document = jsonEncode(
+        await buildSendDocument(
+          request,
+          collection,
+          runVariables: runVariables,
+          reportWarnings: false,
+        ),
+      );
+      final response = ApiResponseView.fromProto(
+        await client.sendApiRequest(document),
+      );
+      row.status = response.status;
+      row.durationMs = response.durationMs > 0
+          ? response.durationMs
+          : DateTime.now().difference(started).inMilliseconds;
+      row.error = response.error;
+      final contentType = response.headerValue('content-type');
+      row.assertions = evaluateApiAssertions(
+        request.tests,
+        status: response.status,
+        durationMs: row.durationMs,
+        headers: response.headers,
+        body: response.body,
+        contentType: contentType,
+      );
+      row.extractions = evaluateApiExtractions(
+        request.extract,
+        status: response.status,
+        headers: response.headers,
+        body: response.body,
+        contentType: contentType,
+      );
+      if (response.error.isEmpty) {
+        final extracted = <String, String>{};
+        final missing = <String>[];
+        for (final result in row.extractions) {
+          if (result.found && result.error.isEmpty) {
+            extracted[result.name] = result.value;
+            // Later requests in this iteration see the chained value. It
+            // shadows iteration/environment/collection/globals, never the
+            // request's own variables.
+            runVariables[result.name] = result.value;
+          } else {
+            missing.add(result.name);
+          }
+        }
+        row.extracted = extracted;
+        row.missingVariables = missing;
+      }
+    } catch (error) {
+      row.error = _describe(error);
+      row.durationMs = row.durationMs > 0
+          ? row.durationMs
+          : DateTime.now().difference(started).inMilliseconds;
+    } finally {
+      row.done = true;
+      _notify();
+    }
+  }
+
+  /// Write the last run as `htk-run-<collection>.json` in the download
+  /// directory. Only this file persists; the run itself lives in memory.
+  Future<String> exportRunReport() async {
+    final current = run;
+    if (current == null) {
+      throw StateError('Run a collection before exporting a report.');
+    }
+    final directory = downloadDirectory ?? _defaultDownloadDirectory();
+    final path =
+        '$directory${Platform.pathSeparator}'
+        '${apiRunReportFileName(current.collectionName)}';
+    final file = File(path);
+    file.parent.createSync(recursive: true);
+    file.writeAsStringSync(
+      const JsonEncoder.withIndent('  ')
+          .convert(current.toJson(secrets: _sessionSecrets)),
+      flush: true,
+    );
+    current.reportPath = path;
+    current.reportError = null;
+    _notify();
+    return path;
+  }
+
+  static String? _baseName(String path) {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) return null;
+    final segments = trimmed.split(Platform.pathSeparator);
+    return segments.isEmpty ? trimmed : segments.last;
   }
 
   // -------------------------------------------------------------------------
@@ -1017,9 +1399,12 @@ class ApiWorkspaceController extends ChangeNotifier {
     final path =
         '$directory${Platform.pathSeparator}'
         '${apiPostmanFileName(collection.name)}';
+    final warnings = <String>[];
+    final document = encodePostmanCollection(collection, warnings: warnings);
+    lastExportWarnings = warnings;
     final file = File(path);
     file.parent.createSync(recursive: true);
-    file.writeAsStringSync(encodePostmanCollection(collection), flush: true);
+    file.writeAsStringSync(document, flush: true);
     return path;
   }
 

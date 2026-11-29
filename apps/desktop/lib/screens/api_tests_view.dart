@@ -13,6 +13,8 @@ import '../design/primitives.dart';
 import '../design/text_field.dart';
 import '../design/tokens.dart';
 import '../design/tooltip.dart';
+import '../src/api/api_models.dart';
+import '../src/api/api_runner.dart';
 import '../src/api/assertions.dart';
 
 /// Editable list of [ApiAssertion]s with pass/fail results.
@@ -23,6 +25,9 @@ class ApiTestsView extends StatelessWidget {
     required this.onChanged,
     this.results,
     this.enabled = true,
+    this.extractions = const [],
+    this.onExtractionsChanged,
+    this.extractionResults,
   });
 
   final List<ApiAssertion> assertions;
@@ -35,6 +40,15 @@ class ApiTestsView extends StatelessWidget {
   /// and action is read-only/disabled.
   final bool enabled;
 
+  /// Chained-variable rules shown below the assertions.
+  final List<ApiExtraction> extractions;
+
+  /// Null hides the Extract section (older hosts/tests).
+  final ValueChanged<List<ApiExtraction>>? onExtractionsChanged;
+
+  /// Latest extraction results for the selected request's last send.
+  final List<ApiExtractionResult>? extractionResults;
+
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
@@ -46,6 +60,18 @@ class ApiTestsView extends StatelessWidget {
       for (final result in results ?? const <ApiTestResult>[])
         if (result.assertionId.isNotEmpty) result.assertionId: result,
     };
+    final extractionErrors = apiExtractionErrors(extractions);
+    final extractionResultByName = {
+      for (final result in extractionResults ?? const <ApiExtractionResult>[])
+        result.name: result,
+    };
+    final onExtractionsChanged = this.onExtractionsChanged;
+    final extractPassed =
+        extractionResults?.where((result) => !result.failed).length ?? 0;
+    final extractFailed =
+        extractionResults?.where((result) => result.failed).length ?? 0;
+    final hasExtractResults =
+        extractionResults != null && extractionResults!.isNotEmpty;
 
     return Container(
       key: const ValueKey('api-tests-view'),
@@ -109,6 +135,102 @@ class ApiTestsView extends StatelessWidget {
                   },
                 ),
               ],
+            if (onExtractionsChanged != null) ...[
+              const SizedBox(height: HtkSpace.x5),
+              const Hairline(),
+              const SizedBox(height: HtkSpace.x3),
+              Row(
+                children: [
+                  Expanded(
+                    child: Wrap(
+                      spacing: HtkSpace.x2,
+                      runSpacing: HtkSpace.x1,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        HtkLabel('Extract', color: c.textSecondary),
+                        _SummaryChip(
+                          passed: extractPassed,
+                          failed: extractFailed,
+                          hasResults: hasExtractResults,
+                          keyValue: 'api-extract-summary',
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: HtkSpace.x2),
+                  HtkButton(
+                    key: const ValueKey('api-extract-add'),
+                    label: 'Add extraction',
+                    kind: HtkButtonKind.outline,
+                    tooltip: enabled
+                        ? 'Read a value from the response for later requests'
+                        : 'Extractions are read-only while a request is in flight',
+                    onPressed: enabled
+                        ? () => onExtractionsChanged([
+                            ...extractions,
+                            ApiExtraction(),
+                          ])
+                        : null,
+                  ),
+                ],
+              ),
+              const SizedBox(height: HtkSpace.x1),
+              Text(
+                'After a successful send each value becomes {{name}} for '
+                'later requests in the same runner iteration. Values are never '
+                'written back to the collection.',
+                style: HtkType.body.copyWith(
+                  color: c.textTertiary,
+                  fontSize: 11,
+                ),
+              ),
+              const SizedBox(height: HtkSpace.x2),
+              if (extractions.isEmpty)
+                _EmptyExtract(
+                  enabled: enabled,
+                  onAdd: () => onExtractionsChanged([ApiExtraction()]),
+                )
+              else
+                for (var index = 0; index < extractions.length; index++) ...[
+                  if (index > 0) const SizedBox(height: HtkSpace.x2),
+                  _ExtractionRow(
+                    key: ValueKey('api-extract-row-${extractions[index].id}'),
+                    index: index,
+                    extraction: extractions[index],
+                    error: extractionErrors[index],
+                    result:
+                        extractionResultByName[extractions[index].trimmedName],
+                    enabled: enabled,
+                    canMoveUp: index > 0,
+                    canMoveDown: index < extractions.length - 1,
+                    onChanged: (next) {
+                      final copy = [...extractions];
+                      copy[index] = next;
+                      onExtractionsChanged(copy);
+                    },
+                    onRemove: () {
+                      final copy = [...extractions]..removeAt(index);
+                      onExtractionsChanged(copy);
+                    },
+                    onMoveUp: index == 0
+                        ? null
+                        : () {
+                            final copy = [...extractions];
+                            final row = copy.removeAt(index);
+                            copy.insert(index - 1, row);
+                            onExtractionsChanged(copy);
+                          },
+                    onMoveDown: index >= extractions.length - 1
+                        ? null
+                        : () {
+                            final copy = [...extractions];
+                            final row = copy.removeAt(index);
+                            copy.insert(index + 1, row);
+                            onExtractionsChanged(copy);
+                          },
+                  ),
+                ],
+            ],
           ],
         ),
       ),
@@ -126,11 +248,13 @@ class _SummaryChip extends StatelessWidget {
     required this.passed,
     required this.failed,
     required this.hasResults,
+    this.keyValue = 'api-tests-summary',
   });
 
   final int passed;
   final int failed;
   final bool hasResults;
+  final String keyValue;
 
   @override
   Widget build(BuildContext context) {
@@ -151,7 +275,7 @@ class _SummaryChip extends StatelessWidget {
       ),
       child: Text(
         '$passed passed / $failed failed',
-        key: const ValueKey('api-tests-summary'),
+        key: ValueKey(keyValue),
         style: HtkType.numeric.copyWith(color: color),
       ),
     );
@@ -199,6 +323,310 @@ class _EmptyTests extends StatelessWidget {
             onPressed: enabled ? onAdd : null,
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _EmptyExtract extends StatelessWidget {
+  const _EmptyExtract({required this.enabled, required this.onAdd});
+
+  final bool enabled;
+  final VoidCallback onAdd;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Container(
+      key: const ValueKey('api-extract-empty'),
+      padding: const EdgeInsets.all(HtkSpace.x4),
+      decoration: BoxDecoration(
+        color: c.surface,
+        borderRadius: const BorderRadius.all(HtkRadius.panel),
+        border: Border.all(color: c.hairline),
+      ),
+      child: Column(
+        children: [
+          Text(
+            'No extracted variables',
+            key: const ValueKey('api-extract-empty-title'),
+            style: HtkType.title.copyWith(color: c.textPrimary),
+          ),
+          const SizedBox(height: HtkSpace.x1),
+          Text(
+            'Read an ID from one response and use {{id}} in the next request. '
+            'Values live only for the current runner iteration.',
+            textAlign: TextAlign.center,
+            style: HtkType.body.copyWith(color: c.textSecondary),
+          ),
+          const SizedBox(height: HtkSpace.x3),
+          HtkButton(
+            key: const ValueKey('api-extract-empty-add'),
+            label: 'Add extraction',
+            icon: HtkIcon.chevronRight,
+            kind: HtkButtonKind.signal,
+            onPressed: enabled ? onAdd : null,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ExtractionRow extends StatefulWidget {
+  const _ExtractionRow({
+    super.key,
+    required this.index,
+    required this.extraction,
+    required this.error,
+    required this.result,
+    required this.enabled,
+    required this.canMoveUp,
+    required this.canMoveDown,
+    required this.onChanged,
+    required this.onRemove,
+    required this.onMoveUp,
+    required this.onMoveDown,
+  });
+
+  final int index;
+  final ApiExtraction extraction;
+  final String? error;
+  final ApiExtractionResult? result;
+  final bool enabled;
+  final bool canMoveUp;
+  final bool canMoveDown;
+  final ValueChanged<ApiExtraction> onChanged;
+  final VoidCallback onRemove;
+  final VoidCallback? onMoveUp;
+  final VoidCallback? onMoveDown;
+
+  @override
+  State<_ExtractionRow> createState() => _ExtractionRowState();
+}
+
+class _ExtractionRowState extends State<_ExtractionRow> {
+  late final TextEditingController _name = TextEditingController(
+    text: widget.extraction.name,
+  );
+  late final TextEditingController _path = TextEditingController(
+    text: widget.extraction.path,
+  );
+
+  @override
+  void didUpdateWidget(_ExtractionRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_name.text != widget.extraction.name) {
+      _name.text = widget.extraction.name;
+    }
+    if (_path.text != widget.extraction.path) {
+      _path.text = widget.extraction.path;
+    }
+  }
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _path.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final extraction = widget.extraction;
+    final result = widget.result;
+    final border = widget.error != null
+        ? c.danger.withValues(alpha: 0.48)
+        : result == null
+        ? c.hairline
+        : result.failed
+        ? c.danger.withValues(alpha: 0.42)
+        : c.signal.withValues(alpha: 0.36);
+    final pathVisible = extraction.source != ApiExtractionSource.status;
+    return Container(
+      key: ValueKey('api-extract-row-${widget.index}'),
+      padding: const EdgeInsets.all(HtkSpace.x2),
+      decoration: BoxDecoration(
+        color: c.surface,
+        borderRadius: const BorderRadius.all(HtkRadius.panel),
+        border: Border.all(color: border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Text(
+                'EXTRACT ${widget.index + 1}',
+                style: HtkType.pill.copyWith(color: c.textTertiary),
+              ),
+              const Spacer(),
+              _ExtractAction(
+                key: ValueKey('api-extract-up-${widget.index}'),
+                icon: HtkIcon.chevronRight,
+                rotate: -1.5707963267948966,
+                tooltip: 'Move up',
+                onTap: widget.enabled ? widget.onMoveUp : null,
+              ),
+              _ExtractAction(
+                key: ValueKey('api-extract-down-${widget.index}'),
+                icon: HtkIcon.chevronRight,
+                rotate: 1.5707963267948966,
+                tooltip: 'Move down',
+                onTap: widget.enabled ? widget.onMoveDown : null,
+              ),
+              _IconAction(
+                key: ValueKey('api-extract-remove-${widget.index}'),
+                icon: HtkIcon.close,
+                tooltip: 'Remove extraction',
+                onTap: widget.enabled ? widget.onRemove : null,
+              ),
+            ],
+          ),
+          const SizedBox(height: HtkSpace.x1),
+          Wrap(
+            spacing: HtkSpace.x2,
+            runSpacing: HtkSpace.x1,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              _LabeledField(
+                fieldKey: ValueKey('api-extract-name-${widget.index}'),
+                label: 'Name',
+                width: 180,
+                placeholder: 'token',
+                controller: _name,
+                readOnly: !widget.enabled,
+                onChanged: (value) =>
+                    widget.onChanged(extraction.copy(name: value)),
+              ),
+              _SelectField<ApiExtractionSource>(
+                key: ValueKey('api-extract-source-${widget.index}'),
+                label: 'From',
+                width: 142,
+                value: extraction.source,
+                options: ApiExtractionSource.values,
+                optionLabel: (value) => value.label,
+                optionKey: (value) => value.name,
+                optionKeyPrefix: 'api-extract-option-${widget.index}',
+                enabled: widget.enabled,
+                tooltip: 'Choose where the value comes from',
+                onChanged: (value) => widget.onChanged(
+                  extraction.copy(
+                    source: value,
+                    path: value == ApiExtractionSource.status
+                        ? ''
+                        : extraction.path,
+                  ),
+                ),
+              ),
+              if (pathVisible)
+                _LabeledField(
+                  fieldKey: ValueKey('api-extract-path-${widget.index}'),
+                  label: extraction.source == ApiExtractionSource.header
+                      ? 'Header'
+                      : 'JSON path',
+                  width: 210,
+                  placeholder: extraction.source == ApiExtractionSource.header
+                      ? 'X-Request-Id'
+                      : r'$.id',
+                  controller: _path,
+                  readOnly: !widget.enabled,
+                  onChanged: (value) =>
+                      widget.onChanged(extraction.copy(path: value)),
+                ),
+            ],
+          ),
+          if (widget.error != null) ...[
+            const SizedBox(height: HtkSpace.x1),
+            Text(
+              widget.error!,
+              key: ValueKey('api-extract-error-${widget.index}'),
+              style: HtkType.body.copyWith(color: c.danger, fontSize: 11),
+            ),
+          ],
+          if (result != null) ...[
+            const SizedBox(height: HtkSpace.x1),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _ResultTag(passed: !result.failed),
+                const SizedBox(width: HtkSpace.x1),
+                Expanded(
+                  child: Text(
+                    result.found && result.error.isEmpty
+                        ? '{{${result.name}}} = ${result.value}'
+                        : result.error,
+                    key: ValueKey('api-extract-result-${widget.index}'),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: HtkType.dataStyle.copyWith(
+                      color: result.failed ? c.danger : c.textSecondary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _ExtractAction extends StatefulWidget {
+  const _ExtractAction({
+    super.key,
+    required this.icon,
+    required this.rotate,
+    required this.tooltip,
+    required this.onTap,
+  });
+
+  final HtkIcon icon;
+  final double rotate;
+  final String tooltip;
+  final VoidCallback? onTap;
+
+  @override
+  State<_ExtractAction> createState() => _ExtractActionState();
+}
+
+class _ExtractActionState extends State<_ExtractAction> {
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final enabled = widget.onTap != null;
+    final button = GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: widget.onTap,
+      child: SizedBox(
+        width: 24,
+        height: 24,
+        child: Center(
+          child: Transform.rotate(
+            angle: widget.rotate,
+            child: HtkGlyph(
+              widget.icon,
+              size: 11,
+              color: enabled ? c.textSecondary : c.textTertiary,
+            ),
+          ),
+        ),
+      ),
+    );
+    return Semantics(
+      label: widget.tooltip,
+      button: true,
+      enabled: enabled,
+      child: Focus(
+        canRequestFocus: enabled,
+        skipTraversal: !enabled,
+        onFocusChange: (value) => setState(() => _focused = value),
+        onKeyEvent: (node, event) => htkActivateOnKey(event, widget.onTap),
+        child: HtkFocusRing(visible: _focused, child: button),
       ),
     );
   }

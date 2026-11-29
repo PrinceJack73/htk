@@ -5,7 +5,7 @@ environments, tests and collection runs, alongside HTK's capture/proxy tooling.
 
 | | |
 |---|---|
-| **Status** | Phase 2 complete and verified — shipping in `0.5.0`; Phase 3 (runner/scripts) planned |
+| **Status** | Phase 2 complete and verified — shipping in `0.5.0`; Phase 3 in-app runner, data iterations and extraction implemented (headless/scripts/OpenAPI pending) |
 | **Baseline** | `fd560a0`, app `0.4.0+5` |
 | **Baseline** | `c90b8aa` (RPC contract), app `0.3.1+4` |
 | **Owner** | TBD |
@@ -272,10 +272,20 @@ history writer.
 **Estimate:** 2–3 engineer-weeks · **Exit:** headless CI runs plus an in-app
 runner with data-driven iterations.
 
-- [ ] In-app runner: collection/folder selection, ordering, stop-on-failure,
-      progress and summary.
-- [ ] Iterations and data files (CSV/JSON), per-iteration variable sets.
-- [ ] Chained variables between requests (set from response JSON/header).
+- [x] In-app runner: collection/folder selection, ordering, stop-on-failure,
+      progress and summary. (`lib/screens/api_runner_view.dart`,
+      `lib/src/api/api_runner.dart`, `ApiWorkspaceController.startRun`; the
+      sidebar's third **Runner** tab runs the saved tree in order, one request
+      at a time, and keeps the builder/response panes usable.)
+- [x] Iterations and data files (CSV/JSON), per-iteration variable sets.
+      (CSV supports quoted commas/quotes/newlines; JSON accepts an array of
+      objects with scalar values. With a data file the row count is the
+      iteration count, otherwise the iterations field is used. Validation is
+      inline before Run.)
+- [x] Chained variables between requests (set from response JSON/header).
+      (`extract` rows on each request: `{name, source: json|header|status,
+      path}`; values are run-scoped, reset per iteration, shadow data-file
+      values for later requests, and are never written back to the collection.)
 - [ ] Headless `htk api run <collection>` with JSON + JUnit reports for CI;
       document exit codes and secrets handling.
 - [ ] Scripting decision executed:
@@ -303,6 +313,9 @@ runner with data-driven iterations.
       params, bodies, auth, `$ref` cycles, YAML rejection and caps
       (`test/api_openapi_test.dart`), plus paste/path/error/warnings/callback,
       busy and a11y panel tests (`test/openapi_import_page_test.dart`).
+- [x] Tests: runner ordering/failure/reporting, data iteration and extraction
+      chaining. (`test/api_runner_test.dart`, `test/api_runner_view_test.dart`;
+      scripting is intentionally not implemented, matching Option A.)
 
 ### Phase 4 — Collaboration and scale (optional)
 
@@ -377,3 +390,4 @@ weeks; Phase 3 scripting remains the largest single risk.
 | 2026-11-29 | 2 | Environments/variables/Keychain secrets, auth incl. OAuth2 and Digest, multipart/GraphQL, cookies, assertions Tests tab, history redaction; merged and gated |
 | 2026-11-29 | 2 (core) | `api2-core`: additive `RequestSpec` fields `body.mode:"multipart"` (text + file fields, generated boundary, per-file 32 MiB / total 64 MiB or `max_body_bytes` when smaller, sanitized filenames and extension-inferred content types, `Content-Length` by the transport), `body.mode:"graphql"` (validated JSON object, `application/json`), `auth:{"type":"digest"}` (RFC 7616 MD5/SHA-256, `qop=auth` + legacy no-qop, one retry, clear failures), and a persistent per-`context_id` cookie jar at `~/.htk/api-cookies.json` (0600, 2000 cookies/context, 4 KiB/cookie, domain/path/secure/expiry matching, Set-Cookie from redirects). Tests cover local-origin multipart/GraphQL, cookie set/send/redirect/scope/expiry/context/persistence, Digest MD5+SHA-256/legacy/failure/non-Digest 401, and no secret values in errors |
 | 2026-11-29 | 3 (openapi) | `api3-openapi`: standalone OpenAPI 3.0/3.1 JSON importer (tags→folders, baseUrl, path/query/header params, JSON/form/multipart/raw/base64 bodies, security schemes, local `$ref` guards, caps) plus the standalone import panel; host wiring remains pending |
+| 2026-11-29 | 3 (UI) | `api3-ui`: sidebar **Runner** tab (collection/folder target, iterations, CSV/JSON data file, stop-on-failure, Run/Stop, streamed rows and summary), request `extract` rows with an Extract editor in the Tests tab, run-scoped chained variables, inline data-file validation, and a redacted `~/Downloads/htk-run-<collection>.json` report. No core/proto changes; unit + widget coverage added and full Flutter gates green |

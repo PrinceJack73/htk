@@ -960,7 +960,14 @@ class ApiJsonPathResolution {
 /// Supported: dot keys (`user.name`), array indexes (`items[0]`), quoted keys
 /// (`["a b"]`, `user["a b"]`), chained segments and an optional leading `$`.
 /// No filters, wildcards, recursive descent or functions are supported.
-ApiJsonPathResolution resolveApiJsonPath(Object? document, String path) {
+///
+/// Pass [syntaxOnly] to validate the path grammar without a document (used by
+/// the extraction editor before a response exists).
+ApiJsonPathResolution resolveApiJsonPath(
+  Object? document,
+  String path, {
+  bool syntaxOnly = false,
+}) {
   final source = path.trim();
   if (source.isEmpty || source == r'$') {
     return ApiJsonPathResolution.found(document);
@@ -990,7 +997,9 @@ ApiJsonPathResolution resolveApiJsonPath(Object? document, String path) {
           invalid('empty key at position $start'),
         );
       }
-      final step = _readKey(current, key);
+      final step = syntaxOnly
+          ? const _PathStep.found(null)
+          : _readKey(current, key);
       if (step.error != null) {
         return ApiJsonPathResolution.invalid(invalid(step.error!));
       }
@@ -1067,7 +1076,9 @@ ApiJsonPathResolution resolveApiJsonPath(Object? document, String path) {
           );
         }
         index++;
-        final step = _readKey(current, buffer.toString());
+        final step = syntaxOnly
+            ? const _PathStep.found(null)
+            : _readKey(current, buffer.toString());
         if (step.error != null) {
           return ApiJsonPathResolution.invalid(invalid(step.error!));
         }
@@ -1104,7 +1115,7 @@ ApiJsonPathResolution resolveApiJsonPath(Object? document, String path) {
           return const ApiJsonPathResolution.missing();
         }
         current = current[position];
-      } else {
+      } else if (!syntaxOnly) {
         return ApiJsonPathResolution.invalid(
           invalid('cannot index ${_jsonType(current)} with [$raw]'),
         );
@@ -1124,7 +1135,9 @@ ApiJsonPathResolution resolveApiJsonPath(Object? document, String path) {
           invalid('empty key at position $start'),
         );
       }
-      final step = _readKey(current, key);
+      final step = syntaxOnly
+          ? const _PathStep.found(null)
+          : _readKey(current, key);
       if (step.error != null) {
         return ApiJsonPathResolution.invalid(invalid(step.error!));
       }
@@ -1137,6 +1150,14 @@ ApiJsonPathResolution resolveApiJsonPath(Object? document, String path) {
     );
   }
   return ApiJsonPathResolution.found(current);
+}
+
+/// Validate only the grammar of a JSON path, without a document. Returns null
+/// when the path is usable and a human-readable message otherwise.
+String? validateApiJsonPathSyntax(String path) {
+  final trimmed = path.trim();
+  if (trimmed.isEmpty) return 'JSON path is empty.';
+  return resolveApiJsonPath(null, trimmed, syntaxOnly: true).error;
 }
 
 class _PathStep {

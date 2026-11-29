@@ -21,10 +21,11 @@ import '../src/api/api_workspace.dart';
 import '../src/body/body_content.dart';
 import '../src/editor/monaco_pane.dart';
 import 'api_environment_panel.dart';
+import 'api_runner_view.dart';
 import 'api_tests_view.dart';
 import 'body_inspector_view.dart';
 
-enum _SidebarTab { collections, history }
+enum _SidebarTab { collections, history, runner }
 
 enum _BuilderTab { params, headers, body, auth, tests, settings }
 
@@ -435,10 +436,13 @@ class _ApiClientPageState extends State<ApiClientPage> {
     try {
       final path = await widget.controller.exportPostman(collection);
       if (!mounted) return;
+      final warnings = widget.controller.lastExportWarnings;
       setState(() {
         _exportBusy = false;
         _exportOpen = false;
-        _exportStatus = 'Exported to $path';
+        _exportStatus = warnings.isEmpty
+            ? 'Exported to $path'
+            : 'Exported to $path — ${warnings.join(' ')}';
       });
     } catch (error) {
       if (!mounted) return;
@@ -638,6 +642,14 @@ class _ApiClientPageState extends State<ApiClientPage> {
                       unawaited(controller.loadHistory());
                     },
                   ),
+                  const SizedBox(width: HtkSpace.x4),
+                  HtkTab(
+                    key: const ValueKey('api-sidebar-runner'),
+                    label: 'Runner',
+                    selected: _sidebarTab == _SidebarTab.runner,
+                    onTap: () =>
+                        setState(() => _sidebarTab = _SidebarTab.runner),
+                  ),
                 ],
               ),
             ),
@@ -652,9 +664,11 @@ class _ApiClientPageState extends State<ApiClientPage> {
                   'collections. Drafts stay local.',
             ),
           Expanded(
-            child: _sidebarTab == _SidebarTab.collections
-                ? _buildCollections(c)
-                : _buildHistory(c),
+            child: switch (_sidebarTab) {
+              _SidebarTab.collections => _buildCollections(c),
+              _SidebarTab.history => _buildHistory(c),
+              _SidebarTab.runner => ApiRunnerView(controller: controller),
+            },
           ),
           if (controller.importWarnings.isNotEmpty)
             _InlineNotice(
@@ -1451,6 +1465,10 @@ class _ApiClientPageState extends State<ApiClientPage> {
           assertions: draft.tests,
           results: widget.controller.testResults,
           onChanged: (tests) => widget.controller.updateTests(draft, tests),
+          extractions: draft.extract,
+          extractionResults: widget.controller.extractionResults,
+          onExtractionsChanged: (extractions) =>
+              widget.controller.updateExtractions(draft, extractions),
         );
       case _BuilderTab.settings:
         return _buildSettingsTab(draft, c);
