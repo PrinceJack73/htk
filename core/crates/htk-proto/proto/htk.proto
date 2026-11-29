@@ -323,8 +323,11 @@ message ResolvePausedRequest {
 message WebSocketFramesRequest {
   string exchange_id = 1;
   uint32 limit = 2;
-  // Case-insensitive search over indexed text-frame payloads. Empty keeps the
-  // ordinary frame list (metadata + preview only).
+  // Payload search over complete messages. An even-length ASCII hex query
+  // ([0-9a-fA-F]+) searches binary messages by byte sequence; any other query
+  // is a case-insensitive text search. Fragmented messages match once, on
+  // their first frame. Empty keeps the ordinary frame list (metadata + preview
+  // only).
   string query = 3;
 }
 
@@ -342,6 +345,19 @@ message WebSocketFrame {
   bool payload_truncated = 9;
   // Uncompressed payload size actually stored in the blob.
   uint64 payload_size = 10;
+  // Sequence of the first frame of the message this frame belongs to. Equal
+  // to `sequence` for standalone frames and message starts. Additive.
+  uint64 message_first_sequence = 11;
+  // Declared payload bytes of the whole message (sum of its fragments).
+  // Additive.
+  uint64 message_bytes = 12;
+  // The message arrived in more than one fragment; the first frame carries
+  // the complete reassembled payload and the others are metadata/preview only.
+  // Additive.
+  bool reassembled = 13;
+  // The binary hex search index stopped before the end of the message (64 KiB
+  // cap); the stored payload itself may still be complete. Additive.
+  bool payload_hex_truncated = 14;
 }
 
 message WebSocketFramesResponse {

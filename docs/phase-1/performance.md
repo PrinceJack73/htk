@@ -6,8 +6,9 @@ scale/benchmark numbers used as evidence for the Phase 1 performance slice.
 
 ## Async frame capture
 
-Before this slice, every WebSocket flush (about twice a second, or every 200
-frames) called `CaptureBus::record_frames` on the proxy task. That function
+Before this slice, every WebSocket flush (about twice a second at the time, now
+every 100 ms or 200 buffered frames) called `CaptureBus::record_frames` on the
+proxy task. That function
 hashed each payload with SHA-256, zstd-compressed it, wrote a blob file, inserted
 a `blobs` row and finally opened a SQLite transaction for the frame rows. On a
 busy socket those writes ran on the same task that relays bytes, so a slow disk
@@ -184,6 +185,15 @@ disabled) so the desktop Settings page can show it read-only.
   proxy only changed in four `FrameObserver::new()` → `FrameObserver::with_limits(...)`
   call sites (two in `proxy.rs`, two in `proxy/h2_server.rs`) plus the
   `record_frames` call sites that now pass `&mut`.
+- Fragmented messages draw from the same budgets: the reassembled message prefix
+  is capped at `--max-frame-payload-bytes`, continuations reserve and return
+  their share of the exchange budget, and unused reservations are refunded.
+- The binary search index is separately capped at 64 KiB per message
+  (`MAX_WS_HEX_INDEX_BYTES`); the blob itself follows the budgets above.
+- Live flush latency: `WS_FRAME_FLUSH_INTERVAL` is 100 ms and the frame cap is
+  200 (`WS_FRAME_FLUSH_MAX`), so frames appear within ~150 ms while the socket
+  stays open. Connection close flushes immediately and finalizes any partial
+  fragmented message as truncated.
 
 ## Scale evidence
 

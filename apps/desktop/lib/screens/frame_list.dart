@@ -3,7 +3,9 @@
 /// Built from product primitives only (no Material chrome). Direction and kind
 /// filters are always local. Text search has two scopes: **Preview** filters
 /// the 256 B preview locally, **Full payload** debounces and asks the daemon to
-/// search the indexed text-frame payloads for the exchange.
+/// search indexed complete messages: text for ordinary queries, binary hex for
+/// even-length hex queries. Fragmented messages appear once, on their first
+/// frame, tagged `reassembled`.
 library;
 
 import 'dart:async';
@@ -504,15 +506,16 @@ class _FrameListState extends State<FrameList> {
       }
       return const _FrameEmptyState(
         title: 'No frames captured yet',
-        detail: 'Frames flush about twice a second while the socket is open.',
+        detail: 'Frames flush within ~100 ms while the socket is open.',
       );
     }
     if (visible.isEmpty) {
       return _FrameEmptyState(
         title: 'No frames match the filters',
         detail: _payloadMode
-            ? 'Full-payload search covers indexed text frames; binary frames '
-                  'are not searched.'
+            ? 'Full-payload search covers complete text messages and binary '
+                  'messages by even-length hex (first 64 KiB). Fragments match '
+                  'once, on their first frame.'
             : 'Text search covers the preview only.',
         action: HtkButton(
           key: const ValueKey('frame-empty-clear'),
@@ -861,12 +864,19 @@ class _FrameRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
     final preview = framePreview(frame);
+    final sequence = frame.sequence.toInt();
+    // Only the first frame of a reassembled message carries the full payload
+    // and the search hit; tag it so the repeated continuation rows read as one
+    // message.
+    final messageStart =
+        frame.reassembled && frame.messageFirstSequence.toInt() == sequence;
     return Semantics(
       button: true,
       selected: selected,
       label:
           'Frame ${frame.sequence} ${frameDirectionLabel(frame)} '
-          '${frameOpcodeLabel(frame.opcode)} ${frameSizeLabel(frame)} $preview',
+          '${frameOpcodeLabel(frame.opcode)} ${frameSizeLabel(frame)} '
+          '${messageStart ? 'reassembled message ' : ''}$preview',
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
         child: GestureDetector(
@@ -927,6 +937,14 @@ class _FrameRow extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: HtkSpace.x2),
+                if (messageStart) ...[
+                  _FrameTag(
+                    key: ValueKey('frame-reassembled-$sequence'),
+                    label: 'reassembled',
+                    color: c.info,
+                  ),
+                  const SizedBox(width: 6),
+                ],
                 Expanded(
                   child: Text(
                     preview,
@@ -941,6 +959,27 @@ class _FrameRow extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// 3 px inline pill used for row-level markers such as `reassembled`.
+class _FrameTag extends StatelessWidget {
+  const _FrameTag({super.key, required this.label, required this.color});
+
+  final String label;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.10),
+        borderRadius: const BorderRadius.all(HtkRadius.pill),
+        border: Border.all(color: color.withValues(alpha: 0.22)),
+      ),
+      child: Text(label, style: HtkType.pill.copyWith(color: color)),
     );
   }
 }

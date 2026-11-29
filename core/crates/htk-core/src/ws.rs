@@ -3,10 +3,18 @@
 //! Frames are relayed byte-for-byte; this parser only observes them, so it must
 //! never stall the tunnel. It keeps the 256 B preview metadata always and, while
 //! budget allows, an observer copy of the payload for the frame inspector.
+//!
+//! Fragmented messages (RFC 6455 §5.4) are reassembled per direction: the first
+//! `text`/`binary` fragment is held together with its continuations until FIN,
+//! then emitted as one message whose first frame owns the complete payload.
+//! Control frames may interleave; they are held for ordering but never joined.
 
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
 
 use crate::store::WsFrameRow;
@@ -31,6 +39,46 @@ pub const MAX_FRAME_PAYLOAD_CEILING: usize = 64 * 1024 * 1024;
 
 /// Upper bound accepted for a configurable per-exchange budget.
 pub const MAX_EXCHANGE_PAYLOAD_CEILING: u64 = 4 * 1024 * 1024 * 1024;
+
+/// How long the tunnel may sit idle before buffered frames are flushed to the
+/// store. 100 ms keeps live frames visible well inside the UI's ~150 ms budget.
+pub const WS_FRAME_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Frames buffered for one direction before a flush is forced.
+pub const WS_FRAME_FLUSH_MAX: usize = 200;
+
+/// Flush decision for the frame relay: whichever comes first, the frame cap or
+/// the idle interval. Kept separate from the clock so tests can fake time.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameFlushPolicy {
+    interval: Duration,
+    max_frames: usize,
+}
+
+impl FrameFlushPolicy {
+    pub const fn new(interval: Duration, max_frames: usize) -> Self {
+        Self {
+            interval,
+            max_frames,
+        }
+    }
+
+    /// The idle interval, suitable for `timeout` around the tunnel read.
+    pub fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    /// True when `buffered` frames should be committed now.
+    pub fn should_flush(&self, buffered: usize, idle: Duration) -> bool {
+        buffered >= self.max_frames.max(1) || idle >= self.interval
+    }
+}
+
+impl Default for FrameFlushPolicy {
+    fn default() -> Self {
+        Self::new(WS_FRAME_FLUSH_INTERVAL, WS_FRAME_FLUSH_MAX)
+    }
+}
 
 /// Payload capture budgets. Both default to the historical constants; `0`
 /// disables payload capture for that scope while frame metadata and the 256 B
@@ -133,10 +181,14 @@ pub struct FrameParser {
     budget: Arc<AtomicU64>,
     /// Largest prefix retained per frame (configurable, 0 stores no payload).
     max_frame_payload: usize,
+    /// Fragmented message currently being assembled, if any. Its frames are
+    /// held until FIN so the first frame can own the complete payload.
+    message: Option<MessageAssembly>,
 }
 
 struct Pending {
     opcode: u8,
+    fin: bool,
     masked: bool,
     mask: [u8; 4],
     mask_offset: usize,
@@ -147,8 +199,18 @@ struct Pending {
     /// Payload bytes retained for this frame; at most `payload_limit`.
     payload: Vec<u8>,
     /// Bytes reserved from the exchange-wide budget when the frame header was
-    /// parsed. Returned only if the frame is dropped.
+    /// parsed. Unused bytes are returned when the frame is absorbed or dropped.
     payload_limit: usize,
+}
+
+/// Frames of one incomplete message plus the reassembled payload prefix.
+struct MessageAssembly {
+    declared: u64,
+    payload: Vec<u8>,
+    /// First [`MAX_PREVIEW`] bytes of the message, across fragments, so the
+    /// message start is shown even when the first fragment is tiny.
+    preview: Vec<u8>,
+    frames: Vec<CapturedFrame>,
 }
 
 impl FrameParser {
@@ -173,6 +235,7 @@ impl FrameParser {
             sequence,
             budget,
             max_frame_payload,
+            message: None,
         }
     }
 
@@ -213,7 +276,7 @@ impl FrameParser {
                     .is_some_and(|pending| pending.remaining == 0)
                 {
                     let pending = self.pending.take().expect("pending");
-                    self.finish(pending, out);
+                    self.finish_frame(pending, out);
                 }
                 continue;
             }
@@ -261,6 +324,7 @@ impl FrameParser {
 
             self.pending = Some(Pending {
                 opcode: self.header[0] & 0x0f,
+                fin: self.header[0] & 0x80 != 0,
                 masked,
                 mask,
                 mask_offset: 0,
@@ -275,40 +339,191 @@ impl FrameParser {
 
             if length == 0 {
                 let pending = self.pending.take().expect("pending");
-                self.finish(pending, out);
+                self.finish_frame(pending, out);
             }
+        }
+    }
+
+    /// Finalize an incomplete message at connection close. Its frames are
+    /// emitted with the prefix received so far, marked reassembled/truncated.
+    pub fn flush(&mut self, out: &mut Vec<CapturedFrame>) {
+        if let Some(message) = self.message.take() {
+            self.finish_message(message, true, false, out);
         }
     }
 
     /// Assign the shared sequence and emit the frame, unless the frame cap is
     /// already reached. Dropped frames return their payload reservation.
-    fn finish(&mut self, pending: Pending, out: &mut Vec<CapturedFrame>) {
+    fn finish_frame(&mut self, pending: Pending, out: &mut Vec<CapturedFrame>) {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let payload_limit = pending.payload_limit as u64;
+        let opcode = pending.opcode;
+        let length = pending.length;
+        let fin = pending.fin;
+
         if sequence >= MAX_FRAMES {
-            self.budget
-                .fetch_add(pending.payload_limit as u64, Ordering::Relaxed);
+            self.refund(payload_limit);
             return;
         }
 
-        let payload_size = pending.payload.len() as u64;
-        out.push(CapturedFrame {
+        let mut frame = CapturedFrame {
             row: WsFrameRow {
                 sequence,
                 client_to_server: self.client_to_server,
-                opcode: pending.opcode,
-                length: pending.length,
+                opcode,
+                length,
                 timestamp_ms: chrono::Utc::now().timestamp_millis(),
                 preview: pending.preview,
                 truncated: pending.truncated,
                 payload_blob: None,
                 // A frame is payload-truncated when the retained bytes are
                 // fewer than its declared length (cap, budget, or both).
-                payload_truncated: pending.length > payload_size,
-                payload_size,
+                payload_truncated: length > pending.payload.len() as u64,
+                payload_size: pending.payload.len() as u64,
                 payload_text: None,
+                message_first_sequence: sequence,
+                message_bytes: length,
+                reassembled: false,
+                payload_hex: None,
+                payload_hex_truncated: false,
             },
             payload: pending.payload,
-        });
+        };
+        // Any reservation the frame could not use goes back to the shared
+        // exchange budget.
+        self.refund(payload_limit.saturating_sub(frame.payload.len() as u64));
+
+        // Control frames never join a message, but while one is assembling
+        // they are held with it so sequences stay in wire order.
+        if opcode >= 8 {
+            match self.message.as_mut() {
+                Some(message) => message.frames.push(frame),
+                None => out.push(frame),
+            }
+            return;
+        }
+
+        // A continuation joins the open message; without one it is a protocol
+        // violation, kept as an ordinary metadata row.
+        if opcode == 0 {
+            match self.message.take() {
+                Some(mut message) => {
+                    message.declared = message.declared.saturating_add(length);
+                    self.absorb(&mut message, &mut frame);
+                    message.frames.push(frame);
+                    if fin {
+                        self.finish_message(message, true, true, out);
+                    } else {
+                        self.message = Some(message);
+                    }
+                }
+                None => out.push(frame),
+            }
+            return;
+        }
+
+        // A new data message. FIN=1 is a complete single-frame message.
+        if fin {
+            let payload = std::mem::take(&mut frame.payload);
+            let preview = std::mem::take(&mut frame.row.preview);
+            self.finish_message(
+                MessageAssembly {
+                    declared: length,
+                    payload,
+                    preview,
+                    frames: vec![frame],
+                },
+                false,
+                true,
+                out,
+            );
+            return;
+        }
+
+        // An unterminated previous message is abandoned (protocol violation)
+        // and emitted truncated before the new one starts.
+        if let Some(previous) = self.message.take() {
+            self.finish_message(previous, true, false, out);
+        }
+        let mut message = MessageAssembly {
+            declared: length,
+            payload: Vec::new(),
+            preview: Vec::new(),
+            frames: Vec::new(),
+        };
+        self.absorb(&mut message, &mut frame);
+        message.frames.push(frame);
+        self.message = Some(message);
+    }
+
+    /// Move as much of the frame payload as the message budget allows into the
+    /// assembly, and clear the per-frame copy. Unused reservation is refunded.
+    fn absorb(&mut self, message: &mut MessageAssembly, frame: &mut CapturedFrame) {
+        // The preview follows the message, not the payload budget, so a small
+        // first fragment still shows the start of the reassembled text.
+        let room = MAX_PREVIEW.saturating_sub(message.preview.len());
+        let take_preview = room.min(frame.row.preview.len());
+        message
+            .preview
+            .extend_from_slice(&frame.row.preview[..take_preview]);
+
+        let payload = std::mem::take(&mut frame.payload);
+        let room = self.max_frame_payload.saturating_sub(message.payload.len());
+        let take = room.min(payload.len());
+        message.payload.extend_from_slice(&payload[..take]);
+        frame.row.payload_size = 0;
+        frame.row.payload_truncated = false;
+        self.refund((payload.len() - take) as u64);
+    }
+
+    /// Emit a message's frames in order. The first data frame owns the complete
+    /// reassembled payload; continuations stay metadata/preview only.
+    ///
+    /// `reassembled` is true for every message that started with FIN=0;
+    /// `complete` is false when the connection closed before FIN.
+    fn finish_message(
+        &mut self,
+        mut message: MessageAssembly,
+        reassembled: bool,
+        complete: bool,
+        out: &mut Vec<CapturedFrame>,
+    ) {
+        let first_sequence = message
+            .frames
+            .first()
+            .map(|frame| frame.row.sequence)
+            .unwrap_or(0);
+        let declared = message.declared;
+        let stored = message.payload.len() as u64;
+        let mut payload = std::mem::take(&mut message.payload);
+        let mut preview = std::mem::take(&mut message.preview);
+        let preview_len = preview.len() as u64;
+
+        for (index, frame) in message.frames.iter_mut().enumerate() {
+            if frame.row.opcode >= 8 {
+                continue;
+            }
+            frame.row.reassembled = reassembled;
+            frame.row.message_first_sequence = first_sequence;
+            frame.row.message_bytes = declared;
+            if index == 0 {
+                frame.payload = std::mem::take(&mut payload);
+                frame.row.preview = std::mem::take(&mut preview);
+                frame.row.truncated = !complete || declared > preview_len;
+                frame.row.payload_size = stored;
+                frame.row.payload_truncated = !complete || declared > stored;
+            } else {
+                frame.row.payload_size = 0;
+                frame.row.payload_truncated = false;
+            }
+        }
+        out.extend(message.frames);
+    }
+
+    fn refund(&self, bytes: u64) {
+        if bytes > 0 {
+            self.budget.fetch_add(bytes, Ordering::Relaxed);
+        }
     }
 }
 
@@ -349,7 +564,11 @@ mod tests {
     }
 
     fn frame(opcode: u8, payload: &[u8], masked: bool) -> Vec<u8> {
-        let mut out = vec![0x80 | opcode];
+        frame_with_fin(opcode, payload, masked, true)
+    }
+
+    fn frame_with_fin(opcode: u8, payload: &[u8], masked: bool, fin: bool) -> Vec<u8> {
+        let mut out = vec![if fin { 0x80 } else { 0 } | opcode];
         let mask_bit = if masked { 0x80 } else { 0 };
         let length = payload.len();
         if length < 126 {
@@ -529,6 +748,132 @@ mod tests {
         }
         assert_eq!(frames[0].row.preview, b"payload");
         assert_eq!(frames[1].row.preview, b"again");
+    }
+
+    #[test]
+    fn fragmented_text_message_reassembles_once_on_the_first_frame() {
+        let mut parser = FrameParser::new(false, counter(), budget());
+        let mut frames = Vec::new();
+        let mut wire = frame_with_fin(1, b"hel", false, false);
+        wire.extend_from_slice(&frame_with_fin(0, b"lo ", false, false));
+        wire.extend_from_slice(&frame(0, b"world", false));
+        parser.push(&wire, &mut frames);
+
+        assert_eq!(frames.len(), 3, "all fragments are emitted at completion");
+        assert_eq!(frames[0].payload, b"hello world");
+        assert_eq!(frames[0].row.preview, b"hello world");
+        assert!(!frames[0].row.truncated);
+        assert_eq!(frames[0].row.message_bytes, 11);
+        assert_eq!(frames[0].row.message_first_sequence, frames[0].row.sequence);
+        assert!(frames[0].row.reassembled);
+        assert_eq!(frames[0].row.payload_size, 11);
+        assert!(!frames[0].row.payload_truncated);
+        // Fragments keep metadata/preview only and point at the message start.
+        for frame in &frames[1..] {
+            assert_eq!(frame.row.opcode, 0);
+            assert!(frame.payload.is_empty());
+            assert_eq!(frame.row.payload_size, 0);
+            assert!(frame.row.reassembled);
+            assert_eq!(frame.row.message_first_sequence, frames[0].row.sequence);
+            assert_eq!(frame.row.message_bytes, 11);
+        }
+        assert_eq!(frames[1].row.preview, b"lo ");
+        assert_eq!(frames[2].row.preview, b"world");
+    }
+
+    #[test]
+    fn fragmented_binary_message_reassembles_for_hex_search() {
+        let mut parser = FrameParser::new(true, counter(), budget());
+        let mut frames = Vec::new();
+        let mut wire = frame_with_fin(2, &[0xde, 0xad], true, false);
+        wire.extend_from_slice(&frame(0, &[0xbe, 0xef], true));
+        parser.push(&wire, &mut frames);
+
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].row.opcode, 2);
+        assert_eq!(frames[0].payload, [0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(frames[0].row.message_bytes, 4);
+        assert!(frames[0].row.reassembled);
+        assert_eq!(frames[1].payload, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn interleaved_control_frame_is_not_joined_to_the_message() {
+        let mut parser = FrameParser::new(false, counter(), budget());
+        let mut frames = Vec::new();
+        let mut wire = frame_with_fin(1, b"one", false, false);
+        wire.extend_from_slice(&frame(9, b"hb", false));
+        wire.extend_from_slice(&frame_with_fin(0, b"two", false, false));
+        wire.extend_from_slice(&frame(0, b"!", false));
+        parser.push(&wire, &mut frames);
+
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0].payload, b"onetwo!");
+        assert_eq!(frames[0].row.message_bytes, 7);
+        let ping = &frames[1];
+        assert_eq!(ping.row.opcode, 9);
+        assert_eq!(ping.payload, b"hb");
+        assert!(!ping.row.reassembled);
+        assert_eq!(ping.row.message_bytes, 2);
+        assert_eq!(ping.row.message_first_sequence, ping.row.sequence);
+        // Wire order and sequences survive the interleave.
+        let sequences: Vec<u64> = frames.iter().map(|frame| frame.row.sequence).collect();
+        assert_eq!(sequences, vec![0, 1, 2, 3]);
+        assert_eq!(frames[2].row.opcode, 0);
+        assert!(frames[2].payload.is_empty());
+    }
+
+    #[test]
+    fn over_budget_message_keeps_a_truncated_prefix() {
+        let observer = FrameObserver::with_limits(FrameLimits::new(4, 1024));
+        let mut parser = observer.parser(false);
+        let mut frames = Vec::new();
+        let mut wire = frame_with_fin(1, b"abcd", false, false);
+        wire.extend_from_slice(&frame(0, b"efgh", false));
+        parser.push(&wire, &mut frames);
+
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].payload, b"abcd");
+        assert_eq!(frames[0].row.payload_size, 4);
+        assert_eq!(frames[0].row.message_bytes, 8);
+        assert!(frames[0].row.payload_truncated);
+        assert!(frames[0].row.reassembled);
+    }
+
+    #[test]
+    fn flush_emits_an_unterminated_message_as_truncated() {
+        let mut parser = FrameParser::new(false, counter(), budget());
+        let mut frames = Vec::new();
+        parser.push(&frame_with_fin(1, b"partial", false, false), &mut frames);
+        assert!(frames.is_empty(), "frames wait for the message to finish");
+
+        parser.flush(&mut frames);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].payload, b"partial");
+        assert!(frames[0].row.reassembled);
+        assert!(frames[0].row.payload_truncated);
+        assert_eq!(frames[0].row.message_bytes, 7);
+    }
+
+    #[test]
+    fn flush_interval_is_well_under_the_live_budget() {
+        assert!(WS_FRAME_FLUSH_INTERVAL <= Duration::from_millis(150));
+        assert_eq!(WS_FRAME_FLUSH_MAX, 200);
+    }
+
+    #[test]
+    fn flush_policy_uses_a_fake_clock() {
+        let policy = FrameFlushPolicy::new(Duration::from_millis(100), 200);
+        // Not yet idle enough, and below the frame cap.
+        assert!(!policy.should_flush(0, Duration::from_millis(99)));
+        assert!(!policy.should_flush(199, Duration::ZERO));
+        // Idle interval elapses.
+        assert!(policy.should_flush(0, Duration::from_millis(100)));
+        // Frame cap reached even with no idle time.
+        assert!(policy.should_flush(200, Duration::ZERO));
+        // A zero cap still flushes eventually instead of never.
+        assert!(!FrameFlushPolicy::new(Duration::from_millis(100), 0)
+            .should_flush(0, Duration::from_millis(1)));
     }
 
     #[test]

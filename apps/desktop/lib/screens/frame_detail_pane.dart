@@ -72,6 +72,22 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
   bool get _isTruncated =>
       widget.frame.payloadTruncated || widget.frame.truncated;
 
+  /// The frame that owns the complete payload of a reassembled message.
+  bool get _isMessageStart =>
+      widget.frame.reassembled &&
+      widget.frame.messageFirstSequence.toInt() ==
+          widget.frame.sequence.toInt();
+
+  /// A continuation frame: metadata/preview only, payload lives on the start.
+  bool get _isContinuation => widget.frame.reassembled && !_isMessageStart;
+
+  /// Declared message size, falling back to the frame length for standalone
+  /// frames.
+  int get _messageBytes {
+    final bytes = widget.frame.messageBytes.toInt();
+    return bytes > 0 ? bytes : widget.frame.length.toInt();
+  }
+
   @override
   void initState() {
     super.initState();
@@ -85,7 +101,10 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
     final next = widget.frame;
     final changed = previous.payloadBlobId != next.payloadBlobId ||
         previous.sequence != next.sequence ||
-        previous.payloadSize != next.payloadSize;
+        previous.payloadSize != next.payloadSize ||
+        previous.messageBytes != next.messageBytes ||
+        previous.messageFirstSequence != next.messageFirstSequence ||
+        previous.reassembled != next.reassembled;
     if (!changed) return;
     _resetPayload();
     if (_hasBlob) unawaited(_load());
@@ -352,6 +371,15 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
             key: const ValueKey('frame-length'),
             style: HtkType.numeric.copyWith(color: c.textSecondary),
           ),
+          if (frame.reassembled)
+            Text(
+              _isMessageStart
+                  ? 'message ${_formatBytes(_messageBytes)}'
+                  : 'message #${frame.messageFirstSequence} · '
+                        '${_formatBytes(_messageBytes)}',
+              key: const ValueKey('frame-message-bytes'),
+              style: HtkType.numeric.copyWith(color: c.textTertiary),
+            ),
           Text(
             _timeLabel(frame),
             key: const ValueKey('frame-time'),
@@ -363,6 +391,9 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
               key: const ValueKey('frame-payload-size'),
               style: HtkType.numeric.copyWith(color: c.textTertiary),
             ),
+          if (_isMessageStart) _Tag(label: 'reassembled', color: c.info),
+          if (_isContinuation)
+            _Tag(label: 'fragment #${frame.messageFirstSequence}', color: c.info),
         ],
       ),
     );
@@ -420,10 +451,16 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
   Widget _preview(HtkPalette c) {
     final frame = widget.frame;
     final preview = Uint8List.fromList(frame.preview);
-    final note = _isTruncated
+    final note = _isContinuation
+        ? 'Continuation fragment'
+        : _isTruncated
         ? 'Payload truncated at capture'
         : 'Payload not captured';
-    final detail = _isTruncated
+    final detail = _isContinuation
+        ? 'This fragment is part of message #${frame.messageFirstSequence}; the '
+              'complete ${_formatBytes(_messageBytes)} payload is stored on its '
+              'first frame.'
+        : _isTruncated
         ? 'Only the first ${preview.length} B were retained; the rest was '
             'dropped by the capture budget.'
         : 'The daemon did not store this frame body; the preview below is all '
@@ -472,7 +509,8 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
       if (truncated)
         Text(
           'Stored first ${_formatBytes(widget.frame.hasPayloadSize() ? widget.frame.payloadSize.toInt() : bytes.length)} '
-          'of ${_formatBytes(widget.frame.length.toInt())} — capture truncated',
+          'of ${_formatBytes(_isMessageStart ? _messageBytes : widget.frame.length.toInt())} '
+          '— capture truncated',
           key: const ValueKey('frame-truncated-note'),
           style: HtkType.body.copyWith(color: c.warn),
         ),

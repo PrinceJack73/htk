@@ -575,12 +575,13 @@ class LiveCaptureSource extends ChangeNotifier {
     _revision++;
   }
 
-  /// WebSocket frames recorded for an exchange (captured up to ~500 ms ago).
+  /// WebSocket frames recorded for an exchange (captured up to ~100 ms ago).
   Future<List<WebSocketFrame>> frames(String exchangeId) =>
       client.wsFrames(exchangeId);
 
-  /// Frames of one exchange filtered by full text-payload search. The daemon
-  /// searches the indexed text frames; `total`/`matched` drive "N of total".
+  /// Frames of one exchange filtered by full-payload search. The daemon
+  /// searches complete text messages, or binary messages when the query is
+  /// even-length hex; `total`/`matched` drive "N of total".
   Future<WsFramePage> searchFrames(String exchangeId, String query) =>
       client.searchWsFrames(exchangeId, query);
 

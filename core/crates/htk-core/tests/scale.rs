@@ -75,6 +75,11 @@ fn frame(sequence: u64) -> WsFrameRow {
         payload_truncated: false,
         payload_size: 0,
         payload_text: None,
+        message_first_sequence: sequence,
+        message_bytes: 0,
+        reassembled: false,
+        payload_hex: None,
+        payload_hex_truncated: false,
     }
 }
 

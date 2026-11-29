@@ -129,6 +129,179 @@ async fn websocket_upgrade_tunnels_frames_and_captures_them() {
 /// A custom payload budget truncates frame payloads without affecting the
 /// 256 B preview or the frame metadata.
 #[tokio::test]
+async fn fragmented_messages_reassemble_and_search_once() {
+    init_crypto();
+    let (origin_addr, _origin) = start_fragment_origin().await;
+    let (proxy_addr, store_dir) = start_proxy().await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    let request = format!(
+        "GET http://{origin_addr}/socket HTTP/1.1\r\n\
+         Host: {origin_addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    client
+        .write_all(request.as_bytes())
+        .await
+        .expect("handshake");
+    let head = read_head(&mut client).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "expected 101:\n{head}");
+
+    // Fragmented binary message, client -> server (masked).
+    let mut wire = client_frame(2, &[0xde, 0xad], false);
+    wire.extend_from_slice(&client_frame(0, &[0xbe, 0xef], true));
+    client.write_all(&wire).await.expect("binary fragments");
+    client.flush().await.expect("flush");
+    drop(client);
+
+    let store = Store::open(&store_dir).expect("open store");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exchange_id = loop {
+        if let Some(exchange) = store.recent(5).expect("recent").into_iter().next() {
+            if exchange.status == 101 {
+                break exchange.id;
+            }
+        }
+        assert!(Instant::now() < deadline, "no 101 exchange captured");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    let frames = wait_for_frames(&store, &exchange_id, 6).await;
+    assert_eq!(frames.len(), 6, "4 server + 2 client frames");
+
+    let text_start = frames
+        .iter()
+        .find(|frame| frame.opcode == 1)
+        .expect("text message start");
+    assert!(text_start.reassembled);
+    assert_eq!(text_start.message_first_sequence, text_start.sequence);
+    assert_eq!(text_start.message_bytes, 11);
+    assert_eq!(text_start.payload_size, 11);
+    assert_eq!(
+        text_start.preview, b"hello world",
+        "the first frame previews the reassembled message start"
+    );
+    let blob = text_start.payload_blob.as_deref().expect("message blob");
+    assert_eq!(
+        store.get_blob(blob).expect("blob"),
+        Some(b"hello world".to_vec()),
+        "the first frame stores the complete message"
+    );
+    // Interleaved ping is its own frame, not part of the message.
+    let ping = frames.iter().find(|frame| frame.opcode == 9).expect("ping");
+    assert!(!ping.reassembled);
+    assert_eq!(ping.payload_size, 2);
+    // Continuations keep metadata/preview only: two for the server text
+    // message, one for the client binary message.
+    let continuations: Vec<_> = frames.iter().filter(|frame| frame.opcode == 0).collect();
+    assert_eq!(continuations.len(), 3);
+    for frame in continuations.iter().filter(|frame| !frame.client_to_server) {
+        assert!(frame.reassembled);
+        assert_eq!(frame.payload_size, 0);
+        assert!(frame.payload_blob.is_none());
+        assert_eq!(frame.message_first_sequence, text_start.sequence);
+    }
+
+    let hit = store
+        .search_ws_frames(&exchange_id, "hello world", 100)
+        .expect("text search");
+    assert_eq!(hit.matched, 1, "the complete message matches exactly once");
+    assert_eq!(hit.frames[0].sequence, text_start.sequence);
+    assert!(hit.frames[0].reassembled);
+    assert_eq!(
+        store
+            .search_ws_frames(&exchange_id, "world", 100)
+            .expect("fragment text")
+            .matched,
+        1
+    );
+
+    let binary = frames
+        .iter()
+        .find(|frame| frame.opcode == 2)
+        .expect("binary message start");
+    assert!(binary.reassembled);
+    assert_eq!(binary.message_bytes, 4);
+    assert_eq!(binary.payload_size, 4);
+    let hex_hit = store
+        .search_ws_frames(&exchange_id, "deadbeef", 100)
+        .expect("hex search");
+    assert_eq!(hex_hit.matched, 1);
+    assert_eq!(hex_hit.frames[0].sequence, binary.sequence);
+    assert_eq!(
+        store
+            .search_ws_frames(&exchange_id, "beef", 100)
+            .expect("hex suffix")
+            .matched,
+        1
+    );
+}
+
+#[tokio::test]
+async fn frames_flush_before_the_socket_closes() {
+    init_crypto();
+    let (origin_addr, _origin) = start_origin().await;
+    let (proxy_addr, store_dir) = start_proxy().await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    let request = format!(
+        "GET http://{origin_addr}/socket HTTP/1.1\r\n\
+         Host: {origin_addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    client
+        .write_all(request.as_bytes())
+        .await
+        .expect("handshake");
+    let head = read_head(&mut client).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "expected 101:\n{head}");
+    // Read the greeting so the tunnel is fully established.
+    let (opcode, payload) = read_server_frame(&mut client).await;
+    assert_eq!((opcode, payload.as_slice()), (1, b"hello".as_slice()));
+
+    client
+        .write_all(&client_text_frame(b"ping"))
+        .await
+        .expect("client frame");
+    client.flush().await.expect("flush");
+
+    let store = Store::open(&store_dir).expect("open store");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let exchange_id = loop {
+        if let Some(exchange) = store.recent(5).expect("recent").into_iter().next() {
+            if exchange.status == 101 {
+                break exchange.id;
+            }
+        }
+        assert!(Instant::now() < deadline, "no 101 exchange captured");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    // The socket is still open; the idle flush interval must surface the frame.
+    loop {
+        let frames = store.ws_frames(&exchange_id, 10).expect("frames");
+        if frames
+            .iter()
+            .any(|frame| frame.client_to_server && frame.preview == b"ping")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "frame did not flush while the socket stayed open"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(client);
+}
+
+#[tokio::test]
 async fn websocket_frame_budget_truncates_captured_payloads() {
     init_crypto();
     let (origin_addr, _origin) = start_origin().await;
@@ -417,10 +590,89 @@ fn client_text_frame(payload: &[u8]) -> Vec<u8> {
 }
 
 fn server_text_frame(payload: &[u8]) -> Vec<u8> {
+    server_frame(1, payload, true)
+}
+
+fn server_frame(opcode: u8, payload: &[u8], fin: bool) -> Vec<u8> {
     assert!(payload.len() < 126);
-    let mut out = vec![0x81, payload.len() as u8];
+    let mut out = vec![if fin { 0x80 } else { 0 } | opcode, payload.len() as u8];
     out.extend_from_slice(payload);
     out
+}
+
+fn client_frame(opcode: u8, payload: &[u8], fin: bool) -> Vec<u8> {
+    assert!(payload.len() < 126);
+    let mask = [1u8, 2, 3, 4];
+    let mut out = vec![
+        if fin { 0x80 } else { 0 } | opcode,
+        0x80 | payload.len() as u8,
+    ];
+    out.extend_from_slice(&mask);
+    for (index, byte) in payload.iter().enumerate() {
+        out.push(byte ^ mask[index % 4]);
+    }
+    out
+}
+
+/// Origin that greets with a fragmented text message containing an interleaved
+/// ping, then discards whatever the client sends.
+async fn start_fragment_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let addr = listener.local_addr().expect("origin addr");
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _ = read_head(&mut stream).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\n\
+                          Upgrade: websocket\r\n\
+                          Connection: Upgrade\r\n\
+                          Sec-WebSocket-Accept: test-accept\r\n\r\n",
+                    )
+                    .await;
+                let mut wire = server_frame(1, b"hel", false);
+                wire.extend_from_slice(&server_frame(0, b"lo ", false));
+                wire.extend_from_slice(&server_frame(9, b"hb", true));
+                wire.extend_from_slice(&server_frame(0, b"world", true));
+                let _ = stream.write_all(&wire).await;
+                let _ = stream.flush().await;
+
+                let mut buffer = [0u8; 1024];
+                while let Ok(read) = stream.read(&mut buffer).await {
+                    if read == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    (addr, handle)
+}
+
+async fn wait_for_frames(
+    store: &Store,
+    exchange_id: &str,
+    count: usize,
+) -> Vec<htk_core::WsFrameRow> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let frames = store.ws_frames(exchange_id, count + 10).expect("frames");
+        if frames.len() >= count {
+            return frames;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "only {} of {count} frames captured",
+            frames.len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 async fn start_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {

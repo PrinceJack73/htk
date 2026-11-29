@@ -957,6 +957,10 @@ impl CaptureService for Daemon {
                     payload_blob_id: frame.payload_blob.clone().unwrap_or_default(),
                     payload_truncated: frame.payload_truncated,
                     payload_size: frame.payload_size,
+                    message_first_sequence: frame.message_first_sequence,
+                    message_bytes: frame.message_bytes,
+                    reassembled: frame.reassembled,
+                    payload_hex_truncated: frame.payload_hex_truncated,
                 })
                 .collect(),
             matched: page.matched,
@@ -2400,6 +2404,11 @@ mod tests {
             payload_truncated: false,
             payload_size: 12,
             payload_text: text.map(str::to_string),
+            message_first_sequence: sequence,
+            message_bytes: 12,
+            reassembled: false,
+            payload_hex: None,
+            payload_hex_truncated: false,
         };
         daemon
             .store
@@ -2472,6 +2481,108 @@ mod tests {
         assert_eq!(all.matched, 3);
         assert_eq!(all.total, 3);
         assert_eq!(all.frames.len(), 3);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn get_web_socket_frames_returns_reassembled_and_binary_hits() {
+        let (daemon, token, dir) = test_daemon("ws-frame-rpc-reassembled");
+        let text_start = htk_core::store::WsFrameRow {
+            sequence: 0,
+            client_to_server: false,
+            opcode: 1,
+            length: 5,
+            timestamp_ms: 0,
+            preview: b"hello".to_vec(),
+            truncated: false,
+            payload_blob: None,
+            payload_truncated: false,
+            payload_size: 11,
+            payload_text: Some("hello world".to_string()),
+            message_first_sequence: 0,
+            message_bytes: 11,
+            reassembled: true,
+            payload_hex: None,
+            payload_hex_truncated: false,
+        };
+        let mut text_cont = text_start.clone();
+        text_cont.sequence = 1;
+        text_cont.opcode = 0;
+        text_cont.length = 6;
+        text_cont.preview = b"world".to_vec();
+        text_cont.payload_text = None;
+        text_cont.payload_size = 0;
+        let mut binary = text_start.clone();
+        binary.sequence = 2;
+        binary.opcode = 2;
+        binary.length = 2;
+        binary.preview = vec![0xde, 0xad];
+        binary.payload_text = None;
+        binary.payload_hex = Some(htk_core::store::ws_hex_index(&[0xde, 0xad, 0xbe, 0xef]));
+        binary.payload_hex_truncated = true;
+        binary.payload_size = 4;
+        binary.message_bytes = 4;
+        binary.message_first_sequence = 2;
+        let mut binary_cont = binary.clone();
+        binary_cont.sequence = 3;
+        binary_cont.opcode = 0;
+        binary_cont.message_first_sequence = 2;
+        binary_cont.payload_hex = None;
+        binary_cont.payload_size = 0;
+
+        daemon
+            .store
+            .insert_ws_frames(
+                "ex_ws_reassembled",
+                &[text_start, text_cont, binary, binary_cont],
+            )
+            .expect("frames");
+
+        let text = daemon
+            .get_web_socket_frames(
+                authorized(
+                    WebSocketFramesRequest {
+                        exchange_id: "ex_ws_reassembled".to_string(),
+                        limit: 100,
+                        query: "world".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("text")
+            .into_inner();
+        assert_eq!(text.total, 4);
+        assert_eq!(text.matched, 1, "a reassembled message matches once");
+        assert_eq!(text.frames.len(), 1);
+        let frame = &text.frames[0];
+        assert_eq!(frame.sequence, 0);
+        assert!(frame.reassembled);
+        assert_eq!(frame.message_first_sequence, 0);
+        assert_eq!(frame.message_bytes, 11);
+
+        let hex = daemon
+            .get_web_socket_frames(
+                authorized(
+                    WebSocketFramesRequest {
+                        exchange_id: "ex_ws_reassembled".to_string(),
+                        limit: 100,
+                        query: "DEADBEEF".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("hex")
+            .into_inner();
+        assert_eq!(hex.matched, 1);
+        assert_eq!(hex.frames[0].sequence, 2);
+        assert!(hex.frames[0].reassembled);
+        assert!(hex.frames[0].payload_hex_truncated);
+        assert_eq!(hex.frames[0].message_bytes, 4);
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -893,6 +893,22 @@ const WebSocketFrame$json = {
       '10': 'payloadTruncated'
     },
     {'1': 'payload_size', '3': 10, '4': 1, '5': 4, '10': 'payloadSize'},
+    {
+      '1': 'message_first_sequence',
+      '3': 11,
+      '4': 1,
+      '5': 4,
+      '10': 'messageFirstSequence'
+    },
+    {'1': 'message_bytes', '3': 12, '4': 1, '5': 4, '10': 'messageBytes'},
+    {'1': 'reassembled', '3': 13, '4': 1, '5': 8, '10': 'reassembled'},
+    {
+      '1': 'payload_hex_truncated',
+      '3': 14,
+      '4': 1,
+      '5': 8,
+      '10': 'payloadHexTruncated'
+    },
   ],
 };
 
@@ -904,7 +920,10 @@ final $typed_data.Uint8List webSocketFrameDescriptor = $convert.base64Decode(
     'BNcxIYCgdwcmV2aWV3GAYgASgMUgdwcmV2aWV3EhwKCXRydW5jYXRlZBgHIAEoCFIJdHJ1bmNh'
     'dGVkEiYKD3BheWxvYWRfYmxvYl9pZBgIIAEoCVINcGF5bG9hZEJsb2JJZBIrChFwYXlsb2FkX3'
     'RydW5jYXRlZBgJIAEoCFIQcGF5bG9hZFRydW5jYXRlZBIhCgxwYXlsb2FkX3NpemUYCiABKARS'
-    'C3BheWxvYWRTaXpl');
+    'C3BheWxvYWRTaXplEjQKFm1lc3NhZ2VfZmlyc3Rfc2VxdWVuY2UYCyABKARSFG1lc3NhZ2VGaX'
+    'JzdFNlcXVlbmNlEiMKDW1lc3NhZ2VfYnl0ZXMYDCABKARSDG1lc3NhZ2VCeXRlcxIgCgtyZWFz'
+    'c2VtYmxlZBgNIAEoCFILcmVhc3NlbWJsZWQSMgoVcGF5bG9hZF9oZXhfdHJ1bmNhdGVkGA4gAS'
+    'gIUhNwYXlsb2FkSGV4VHJ1bmNhdGVk');
 
 @$core.Deprecated('Use webSocketFramesResponseDescriptor instead')
 const WebSocketFramesResponse$json = {
