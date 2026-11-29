@@ -111,6 +111,11 @@ class LiveCaptureSource extends ChangeNotifier {
   List<Session> sessions = const [];
   DaemonStatus? daemon;
   String? error;
+
+  /// Failed attempts since the last successful attach (1 after the first
+  /// failure). The onboarding panel uses it to show a loading state briefly
+  /// instead of flashing the error while the daemon is coming up.
+  int get reconnectAttempt => _reconnectAttempt;
   int droppedEvents = 0;
   bool connected = false;
   bool recording = false;

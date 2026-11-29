@@ -2036,10 +2036,18 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       // bundled daemon is still binding. Present that as "starting" rather
       // than flashing the gRPC error before the automatic retry.
       final daemonStarting = _daemonStarting && !connected;
+      final sourceReconnecting = (source?.reconnecting ?? false) && !connected;
+      final transientReconnect =
+          sourceReconnecting && (source?.reconnectAttempt ?? 0) <= 1;
+      final connectionPending =
+          _connecting ||
+          _startingDaemon ||
+          daemonStarting ||
+          transientReconnect;
       return DaemonConnectPanel(
         connected: connected,
-        reconnecting: (source?.reconnecting ?? false) && !daemonStarting,
-        busy: _connecting || _startingDaemon || daemonStarting || _setupBusy,
+        reconnecting: sourceReconnecting && !daemonStarting,
+        busy: connectionPending || _setupBusy,
         starting: _startingDaemon || daemonStarting,
         trusted: _trusted,
         proxyEnabled: proxyOn,
@@ -2047,7 +2055,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         daemonLabel: daemon == null
             ? '127.0.0.1:8090'
             : '${daemon.proxyHost}:${daemon.proxyPort}',
-        error: daemonStarting ? null : (_error ?? source?.error),
+        error: daemonStarting || transientReconnect
+            ? null
+            : (_error ?? source?.error),
         onStartDaemon: () => unawaited(_startDaemon()),
         onRetry: source != null ? () => unawaited(source.reconnect()) : _retry,
         onTrust: connected ? () => unawaited(_toggleTrust()) : null,

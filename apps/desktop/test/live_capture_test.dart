@@ -4582,6 +4582,39 @@ void main() {
     expect(find.byKey(const ValueKey('settings-error')), findsOneWidget);
   });
 
+  testWidgets('shows a connecting indicator instead of the first gRPC error', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()..statusFailures = 1;
+    final source = LiveCaptureSource(client);
+    await tester.pumpWidget(
+      _liveScreen(
+        source,
+        connect: () async {
+          await source.start();
+          return source;
+        },
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    // First attempt failed; the retry is ~1s away, so show Connecting rather
+    // than flashing the gRPC error.
+    expect(find.byKey(const ValueKey('daemon-connecting')), findsOneWidget);
+    expect(find.textContaining('daemon offline'), findsNothing);
+
+    await tester.pump(const Duration(milliseconds: 1100));
+    await tester.pump();
+    expect(source.connected, isTrue);
+    expect(find.byKey(const ValueKey('daemon-connecting')), findsNothing);
+  });
+
   testWidgets('reconnects with exponential backoff and stops on dispose', (
     tester,
   ) async {

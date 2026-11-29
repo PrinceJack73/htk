@@ -8,6 +8,8 @@ import 'icons.dart';
 import 'tokens.dart';
 import 'tooltip.dart';
 
+import 'dart:math' as math;
+
 /// 1 px divider.
 class Hairline extends StatelessWidget {
   const Hairline({
@@ -176,6 +178,72 @@ KeyEventResult htkActivateOnKey(KeyEvent event, VoidCallback? onActivate) {
   }
   onActivate();
   return KeyEventResult.handled;
+}
+
+/// Small indeterminate loader for short waits (daemon starting/connecting).
+///
+/// A 270° signal arc rotating once per second; no Material progress widget.
+class HtkSpinner extends StatefulWidget {
+  const HtkSpinner({super.key, this.size = 12, this.color});
+
+  final double size;
+  final Color? color;
+
+  @override
+  State<HtkSpinner> createState() => _HtkSpinnerState();
+}
+
+class _HtkSpinnerState extends State<HtkSpinner>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 900),
+  )..repeat();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final color = widget.color ?? HtkTheme.of(context).c.signal;
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    final arc = CustomPaint(
+      size: Size.square(widget.size),
+      painter: _SpinnerPainter(color),
+    );
+    return SizedBox.square(
+      dimension: widget.size,
+      child: reduceMotion
+          ? arc
+          : RotationTransition(turns: _controller, child: arc),
+    );
+  }
+}
+
+class _SpinnerPainter extends CustomPainter {
+  _SpinnerPainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.6
+      ..strokeCap = StrokeCap.round;
+    final rect = Rect.fromCircle(
+      center: size.center(Offset.zero),
+      radius: size.width / 2 - 1,
+    );
+    canvas.drawArc(rect, -math.pi / 2, math.pi * 1.5, false, paint);
+  }
+
+  @override
+  bool shouldRepaint(_SpinnerPainter old) => old.color != color;
 }
 
 enum HtkButtonKind { quiet, outline, signal }

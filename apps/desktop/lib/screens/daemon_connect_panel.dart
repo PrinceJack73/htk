@@ -69,10 +69,19 @@ class DaemonConnectPanel extends StatelessWidget {
                     connected
                         ? 'Finish setting up'
                         : reconnecting
-                        ? 'Reconnecting'
+                        ? busy
+                              ? 'Connecting'
+                              : 'Reconnecting'
                         : 'Connect HTK',
                     style: HtkType.title.copyWith(color: c.textPrimary),
                   ),
+                  if (!connected && busy) ...[
+                    const SizedBox(width: HtkSpace.x2),
+                    const HtkSpinner(
+                      key: ValueKey('daemon-connecting'),
+                      size: 12,
+                    ),
+                  ],
                 ],
               ),
               const SizedBox(height: 4),
@@ -82,7 +91,9 @@ class DaemonConnectPanel extends StatelessWidget {
                           ? 'Enable the proxy to start capturing system traffic.'
                           : 'Trust the CA and route traffic through the proxy.'
                     : reconnecting
-                    ? 'The daemon connection dropped. Retrying automatically…'
+                    ? busy
+                          ? 'Waiting for the daemon to become ready…'
+                          : 'The daemon connection dropped. Retrying automatically…'
                     : 'Start the daemon, then trust the CA and route traffic.',
                 style: HtkType.body.copyWith(color: c.textSecondary),
               ),
@@ -92,16 +103,20 @@ class DaemonConnectPanel extends StatelessWidget {
                 title: 'Daemon',
                 detail: connected
                     ? 'Connected to $daemonLabel'
-                    : reconnecting
-                    ? 'Reconnecting to $daemonLabel…'
                     : starting
                     ? 'Starting htk daemon…'
+                    : reconnecting
+                    ? 'Connecting to $daemonLabel…'
                     : 'Not running',
                 done: connected,
                 action: connected
                     ? null
                     : HtkButton(
-                        label: starting ? 'Starting…' : 'Start daemon',
+                        label: starting
+                            ? 'Starting…'
+                            : reconnecting && busy
+                            ? 'Connecting…'
+                            : 'Start daemon',
                         icon: HtkIcon.play,
                         kind: HtkButtonKind.signal,
                         onPressed: busy ? null : onStartDaemon,
