@@ -205,9 +205,14 @@ log "stamped CFBundleShortVersionString=$BUILD_NAME CFBundleVersion=$BUILD_NUMBE
 IDENTITY="${CODESIGN_IDENTITY:--}"
 [[ -n "$IDENTITY" ]] || IDENTITY="-"
 
-SIGN_ARGS=(--force --options runtime --sign "$IDENTITY")
-if [[ "$IDENTITY" != "-" ]]; then
-	SIGN_ARGS+=(--timestamp)
+# The hardened runtime enables library validation, which rejects the
+# Flutter-built frameworks when the app itself is only ad-hoc signed (each
+# ad-hoc binary has its own identity, so dyld fails with "different Team IDs").
+# Ad-hoc therefore signs without the runtime; Developer ID keeps it.
+if [[ "$IDENTITY" == "-" ]]; then
+	SIGN_ARGS=(--force --sign -)
+else
+	SIGN_ARGS=(--force --options runtime --timestamp --sign "$IDENTITY")
 fi
 
 log "signing bundled daemon with identity '$IDENTITY'"

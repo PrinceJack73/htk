@@ -81,14 +81,20 @@ sync. Override without editing the file via `BUILD_NAME` / `BUILD_NUMBER`.
 ### Ad-hoc (default)
 
 Without `CODESIGN_IDENTITY`, the script signs the nested daemon and the app with
-`-` (ad-hoc), hardened runtime enabled, and the release entitlements:
+`-` (ad-hoc) and the release entitlements, **without** the hardened runtime:
 
 ```sh
-codesign --force --options runtime --sign - Contents/Resources/bin/htk
-codesign --force --options runtime --sign - \
+codesign --force --sign - Contents/Resources/bin/htk
+codesign --force --sign - \
   --entitlements macos/Runner/Release.entitlements htk_desktop.app
 codesign --verify --deep --strict htk_desktop.app
 ```
+
+The hardened runtime (`--options runtime`) must not be used with an ad-hoc app:
+it enables library validation, and each ad-hoc binary has its own identity, so
+dyld refuses to load the Flutter frameworks (`different Team IDs`) and the app
+dies before `main()` — Finder reports a launch failure and no daemon starts.
+Only the Developer ID path below enables the runtime.
 
 Ad-hoc signatures are only valid on the machine that built them. They do **not**
 satisfy Gatekeeper elsewhere, cannot be notarized, and are invalidated by any
