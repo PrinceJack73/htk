@@ -130,6 +130,19 @@ impl FrameLimits {
 /// parser ceiling is the only sane bound.
 pub const MAX_INJECT_PAYLOAD: usize = MAX_FRAME_PAYLOAD_CEILING;
 
+/// Largest number of fragments accepted in one injected message. The payload
+/// cap already bounds the allocation; this only stops a pathological RPC full
+/// of empty continuation frames.
+pub const MAX_INJECT_FRAGMENTS: usize = 4096;
+
+/// One protocol frame supplied by the control plane for injection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutgoingFrame<'a> {
+    pub opcode: u8,
+    pub payload: &'a [u8],
+    pub fin: bool,
+}
+
 /// Reject frames a WebSocket peer would treat as a protocol violation.
 ///
 /// Only complete messages are supported (`fin` must be set): the composer sends
@@ -174,6 +187,79 @@ pub fn validate_outgoing_frame(opcode: u8, payload: &[u8], fin: bool) -> Result<
     Ok(())
 }
 
+/// Validate a sequence of frames as exactly one WebSocket message.
+///
+/// A single frame is validated like [`validate_outgoing_frame`], so the
+/// existing text/binary/control convenience still works. Multiple frames must
+/// be one fragmented data message: a text (1) or binary (2) frame with FIN=0,
+/// zero or more continuation (0) frames with FIN=0, and a final continuation
+/// with FIN=1. Text is validated across fragment boundaries. The assembled
+/// payload is held to [`MAX_INJECT_PAYLOAD`].
+pub fn validate_outgoing_message(frames: &[OutgoingFrame<'_>]) -> Result<(), String> {
+    if frames.is_empty() {
+        return Err("a message needs at least one frame".to_string());
+    }
+    if frames.len() > MAX_INJECT_FRAGMENTS {
+        return Err(format!(
+            "a message has {} fragments; the limit is {MAX_INJECT_FRAGMENTS}",
+            frames.len()
+        ));
+    }
+    if frames.len() == 1 {
+        let frame = frames[0];
+        return validate_outgoing_frame(frame.opcode, frame.payload, frame.fin);
+    }
+
+    let first = frames[0];
+    if first.fin {
+        return Err("only the last frame of a fragmented message may set FIN".to_string());
+    }
+    if !matches!(first.opcode, 1 | 2) {
+        return Err(
+            "a fragmented message must start with a text (1) or binary (2) frame".to_string(),
+        );
+    }
+    let last_index = frames.len() - 1;
+    for (index, frame) in frames.iter().enumerate().skip(1) {
+        if frame.opcode != 0 {
+            return Err(format!(
+                "frame {index} of a fragmented message must be a continuation (opcode 0), got {}",
+                frame.opcode
+            ));
+        }
+        let expected = index == last_index;
+        if frame.fin != expected {
+            return Err(if expected {
+                "the last frame of a fragmented message must set FIN".to_string()
+            } else {
+                format!("frame {index} must not set FIN before the message ends")
+            });
+        }
+    }
+
+    let total = frames
+        .iter()
+        .try_fold(0usize, |total, frame| {
+            total.checked_add(frame.payload.len())
+        })
+        .ok_or_else(|| "message payload length overflowed".to_string())?;
+    if total > MAX_INJECT_PAYLOAD {
+        return Err(format!(
+            "message payload is {total} bytes; the limit is {MAX_INJECT_PAYLOAD}"
+        ));
+    }
+    if first.opcode == 1 {
+        let mut assembled = Vec::with_capacity(total);
+        for frame in frames {
+            assembled.extend_from_slice(frame.payload);
+        }
+        if std::str::from_utf8(&assembled).is_err() {
+            return Err("text frames must carry valid UTF-8".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Encode one complete frame for the wire. `masked` must follow the transport:
 /// h1 client→server frames are masked, everything else is not.
 pub fn encode_frame(opcode: u8, payload: &[u8], fin: bool, masked: bool) -> Vec<u8> {
@@ -200,6 +286,26 @@ pub fn encode_frame(opcode: u8, payload: &[u8], fin: bool, masked: bool) -> Vec<
         out.extend_from_slice(payload);
     }
     out
+}
+
+/// Encode a validated frame sequence as one contiguous wire buffer. Keeping the
+/// whole message in one buffer is what makes injection atomic: the tunnel pump
+/// writes it in one operation, so relayed bytes cannot land between fragments.
+pub fn encode_message(frames: &[OutgoingFrame<'_>], masked: bool) -> Vec<u8> {
+    let capacity = frames
+        .iter()
+        .map(|frame| frame.payload.len() + 14)
+        .sum::<usize>();
+    let mut wire = Vec::with_capacity(capacity);
+    for frame in frames {
+        wire.extend_from_slice(&encode_frame(
+            frame.opcode,
+            frame.payload,
+            frame.fin,
+            masked,
+        ));
+    }
+    wire
 }
 
 /// A per-frame mask key. RFC 6455 only requires unpredictability from the
@@ -275,9 +381,10 @@ pub struct FrameParser {
     budget: Arc<AtomicU64>,
     /// Largest prefix retained per frame (configurable, 0 stores no payload).
     max_frame_payload: usize,
-    /// The next finalized frame was injected by the composer. Set only around
-    /// [`FrameParser::push_injected`], which carries exactly one frame.
-    injected_next: bool,
+    /// Frames finalized during [`FrameParser::push_injected`] are marked
+    /// injected. The flag spans the whole push rather than one frame, so every
+    /// fragment of an injected message carries the tag.
+    injected: bool,
     /// Fragmented message currently being assembled, if any. Its frames are
     /// held until FIN so the first frame can own the complete payload.
     message: Option<MessageAssembly>,
@@ -332,7 +439,7 @@ impl FrameParser {
             sequence,
             budget,
             max_frame_payload,
-            injected_next: false,
+            injected: false,
             message: None,
         }
     }
@@ -458,12 +565,13 @@ impl FrameParser {
     }
 
     /// Parse bytes the proxy wrote *on behalf of the user* rather than relayed
-    /// from a peer. Exactly one complete frame is expected; it is captured with
-    /// [`WsFrameRow::injected`] set so the UI can tag it.
+    /// from a peer. One frame or one complete fragmented message is expected;
+    /// every frame it produces is captured with [`WsFrameRow::injected`] set so
+    /// the UI can tag the whole message.
     pub fn push_injected(&mut self, bytes: &[u8], out: &mut Vec<CapturedFrame>) {
-        self.injected_next = true;
+        self.injected = true;
         self.push(bytes, out);
-        self.injected_next = false;
+        self.injected = false;
     }
 
     /// Assign the shared sequence and emit the frame, unless the frame cap is
@@ -474,7 +582,7 @@ impl FrameParser {
         let opcode = pending.opcode;
         let length = pending.length;
         let fin = pending.fin;
-        let injected = std::mem::take(&mut self.injected_next);
+        let injected = self.injected;
 
         if sequence >= MAX_FRAMES {
             self.refund(payload_limit);
@@ -1027,6 +1135,182 @@ mod tests {
         parser.push(&wire[5..], &mut frames);
         assert!(!parser.is_mid_frame());
         assert_eq!(frames.len(), 1);
+    }
+
+    #[test]
+    fn fragmented_outgoing_message_validation() {
+        let text = [
+            OutgoingFrame {
+                opcode: 1,
+                payload: b"hel",
+                fin: false,
+            },
+            OutgoingFrame {
+                opcode: 0,
+                payload: b"lo",
+                fin: true,
+            },
+        ];
+        assert!(validate_outgoing_message(&text).is_ok());
+        // Binary may split a multi-byte scalar across fragments.
+        let binary = [
+            OutgoingFrame {
+                opcode: 2,
+                payload: &[0xde, 0xad],
+                fin: false,
+            },
+            OutgoingFrame {
+                opcode: 0,
+                payload: &[0xbe, 0xef],
+                fin: true,
+            },
+        ];
+        assert!(validate_outgoing_message(&binary).is_ok());
+
+        let invalid: [&[OutgoingFrame<'_>]; 7] = [
+            &[],
+            // first frame is not a data message
+            &[
+                OutgoingFrame {
+                    opcode: 9,
+                    payload: b"",
+                    fin: false,
+                },
+                OutgoingFrame {
+                    opcode: 0,
+                    payload: b"",
+                    fin: true,
+                },
+            ],
+            // a continuation is missing its FIN
+            &[
+                OutgoingFrame {
+                    opcode: 1,
+                    payload: b"a",
+                    fin: false,
+                },
+                OutgoingFrame {
+                    opcode: 0,
+                    payload: b"b",
+                    fin: false,
+                },
+            ],
+            // a middle frame sets FIN too early
+            &[
+                OutgoingFrame {
+                    opcode: 1,
+                    payload: b"a",
+                    fin: false,
+                },
+                OutgoingFrame {
+                    opcode: 0,
+                    payload: b"b",
+                    fin: true,
+                },
+                OutgoingFrame {
+                    opcode: 0,
+                    payload: b"c",
+                    fin: true,
+                },
+            ],
+            // a non-continuation joins the message
+            &[
+                OutgoingFrame {
+                    opcode: 1,
+                    payload: b"a",
+                    fin: false,
+                },
+                OutgoingFrame {
+                    opcode: 1,
+                    payload: b"b",
+                    fin: true,
+                },
+            ],
+            // invalid UTF-8 across the fragment boundary
+            &[
+                OutgoingFrame {
+                    opcode: 1,
+                    payload: &[0xe2],
+                    fin: false,
+                },
+                OutgoingFrame {
+                    opcode: 0,
+                    payload: &[0x28, 0xa1],
+                    fin: true,
+                },
+            ],
+            // control frames cannot be fragmented
+            &[
+                OutgoingFrame {
+                    opcode: 8,
+                    payload: &[],
+                    fin: false,
+                },
+                OutgoingFrame {
+                    opcode: 0,
+                    payload: &[],
+                    fin: true,
+                },
+            ],
+        ];
+        for (index, frames) in invalid.iter().enumerate() {
+            assert!(
+                validate_outgoing_message(frames).is_err(),
+                "case {index} should be rejected"
+            );
+        }
+        // A single complete data frame remains valid and maps to the legacy
+        // single-frame semantics.
+        assert!(validate_outgoing_message(&[OutgoingFrame {
+            opcode: 1,
+            payload: b"a",
+            fin: true,
+        }])
+        .is_ok());
+        let huge = vec![0u8; MAX_INJECT_PAYLOAD + 1];
+        assert!(validate_outgoing_message(&[OutgoingFrame {
+            opcode: 2,
+            payload: &huge,
+            fin: true,
+        }])
+        .is_err());
+    }
+
+    #[test]
+    fn encoded_message_round_trips_and_marks_every_fragment_injected() {
+        let frames = [
+            OutgoingFrame {
+                opcode: 1,
+                payload: b"hel",
+                fin: false,
+            },
+            OutgoingFrame {
+                opcode: 0,
+                payload: b"lo ",
+                fin: false,
+            },
+            OutgoingFrame {
+                opcode: 0,
+                payload: b"world",
+                fin: true,
+            },
+        ];
+        let wire = encode_message(&frames, true);
+        let mut parser = FrameParser::new(true, counter(), budget());
+        let mut captured = Vec::new();
+        parser.push_injected(&wire, &mut captured);
+        assert_eq!(captured.len(), 3);
+        assert!(captured.iter().all(|frame| frame.row.injected));
+        assert_eq!(captured[0].payload, b"hello world");
+        assert!(captured[0].row.reassembled);
+        assert_eq!(captured[0].row.message_bytes, 11);
+        assert_eq!(
+            captured
+                .iter()
+                .map(|frame| (frame.row.sequence, frame.payload.len()))
+                .collect::<Vec<_>>(),
+            vec![(0, 11), (1, 0), (2, 0)]
+        );
     }
 
     #[test]

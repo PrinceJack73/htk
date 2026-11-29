@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     capture::CaptureBus,
-    ws::{encode_frame, CapturedFrame, FrameParser},
+    ws::{encode_frame, encode_message, CapturedFrame, FrameParser, OutgoingFrame},
 };
 
 /// Which side of the tunnel an injected frame is written to.
@@ -37,19 +37,36 @@ pub enum WsDirection {
 /// Kept small: a stalled pump must not pin many 64 MiB payloads in memory.
 const INJECTION_QUEUE: usize = 4;
 
-/// One frame handed to a pump. `wire` is a complete encoded frame.
+/// One frame or one complete fragmented message handed to a pump.
 pub struct Injection {
+    /// Complete encoded bytes. A fragmented message arrives as one buffer, so
+    /// the pump writes every fragment together and relayed frames cannot land
+    /// between them.
     pub wire: Vec<u8>,
+    /// Protocol frames contained in `wire` (1 for the historical single-frame
+    /// RPC).
+    pub frame_count: usize,
     pub reply: oneshot::Sender<InjectionReply>,
 }
 
-/// What the pump managed to do with an injected frame.
+impl Injection {
+    /// True when this injection is a fragmented message rather than one frame.
+    pub fn is_message(&self) -> bool {
+        self.frame_count > 1
+    }
+}
+
+/// What the pump managed to do with an injected frame or message.
 #[derive(Debug)]
 pub enum InjectionReply {
     /// Bytes were written and captured. `None` when the frame could not be
     /// emitted on its own (it joined an in-flight fragmented message), in which
     /// case the caller should refresh rather than append.
     Captured(Option<CapturedFrame>),
+    /// A fragmented message was written and captured. Frames are in wire order;
+    /// the first carries the reassembled payload. Empty when the message could
+    /// not be emitted yet.
+    CapturedMessage(Vec<CapturedFrame>),
     /// The write failed; the tunnel is going away.
     Failed,
 }
@@ -147,20 +164,62 @@ impl WsTunnelRegistry {
         payload: &[u8],
         fin: bool,
     ) -> Result<oneshot::Receiver<InjectionReply>, InjectError> {
-        let (sender, mask_upstream_frames) = {
-            let tunnels = self.tunnels.lock().expect("ws tunnel registry");
-            let tunnel = tunnels.get(exchange_id).ok_or(InjectError::NotLive)?;
-            let sender = match direction {
-                WsDirection::ClientToServer => tunnel.to_server.clone(),
-                WsDirection::ServerToClient => tunnel.to_client.clone(),
-            };
-            (sender, tunnel.mask_upstream_frames)
-        };
+        let (sender, mask_upstream_frames) = self.sender(exchange_id, direction)?;
         let masked = direction == WsDirection::ClientToServer && mask_upstream_frames;
         let wire = encode_frame(opcode, payload, fin, masked);
+        self.enqueue(sender, wire, 1)
+    }
+
+    /// Frame and queue one complete fragmented message.
+    ///
+    /// The whole message is encoded into a single [`Injection`] and queued
+    /// once. The pump's writer is the only task that touches the destination,
+    /// and it writes the buffer in one operation, so a relayed frame can never
+    /// be spliced between fragments.
+    ///
+    /// `frames` must already be validated with
+    /// [`crate::ws::validate_outgoing_message`]; the registry cannot report a
+    /// protocol error through [`InjectError`].
+    pub fn send_message(
+        &self,
+        exchange_id: &str,
+        direction: WsDirection,
+        frames: &[OutgoingFrame<'_>],
+    ) -> Result<oneshot::Receiver<InjectionReply>, InjectError> {
+        let (sender, mask_upstream_frames) = self.sender(exchange_id, direction)?;
+        let masked = direction == WsDirection::ClientToServer && mask_upstream_frames;
+        let wire = encode_message(frames, masked);
+        self.enqueue(sender, wire, frames.len())
+    }
+
+    /// Look up the queue for one direction while holding the registry lock.
+    fn sender(
+        &self,
+        exchange_id: &str,
+        direction: WsDirection,
+    ) -> Result<(mpsc::Sender<Injection>, bool), InjectError> {
+        let tunnels = self.tunnels.lock().expect("ws tunnel registry");
+        let tunnel = tunnels.get(exchange_id).ok_or(InjectError::NotLive)?;
+        let sender = match direction {
+            WsDirection::ClientToServer => tunnel.to_server.clone(),
+            WsDirection::ServerToClient => tunnel.to_client.clone(),
+        };
+        Ok((sender, tunnel.mask_upstream_frames))
+    }
+
+    fn enqueue(
+        &self,
+        sender: mpsc::Sender<Injection>,
+        wire: Vec<u8>,
+        frame_count: usize,
+    ) -> Result<oneshot::Receiver<InjectionReply>, InjectError> {
         let (reply, receiver) = oneshot::channel();
         sender
-            .try_send(Injection { wire, reply })
+            .try_send(Injection {
+                wire,
+                frame_count,
+                reply,
+            })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => InjectError::Busy,
                 mpsc::error::TrySendError::Closed(_) => InjectError::NotLive,
@@ -209,19 +268,33 @@ pub fn record_injection(
     exchange_id: &str,
     pending: &mut Vec<CapturedFrame>,
 ) -> Option<CapturedFrame> {
+    record_injection_frames(parser, wire, capture, exchange_id, pending)
+        .last()
+        .cloned()
+}
+
+/// Like [`record_injection`] but returns every frame the push produced, in wire
+/// order. A fragmented message yields all of its frames; the first owns the
+/// reassembled payload. The frames are also handed to the capture writer.
+pub fn record_injection_frames(
+    parser: &mut FrameParser,
+    wire: &[u8],
+    capture: &CaptureBus,
+    exchange_id: &str,
+    pending: &mut Vec<CapturedFrame>,
+) -> Vec<CapturedFrame> {
     let mut produced = Vec::new();
     parser.push_injected(wire, &mut produced);
-    let captured = produced.last().cloned();
-    pending.append(&mut produced);
+    pending.extend(produced.iter().cloned());
     if !pending.is_empty() {
         capture.record_frames(exchange_id, pending);
     }
-    captured
+    produced
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::ws::{FrameLimits, FrameObserver};
+    use crate::ws::{FrameLimits, FrameObserver, OutgoingFrame};
 
     use super::*;
 
@@ -279,6 +352,62 @@ mod tests {
         assert!(matches!(
             registry.send("ex_ws", WsDirection::ServerToClient, 1, b"x", true),
             Err(InjectError::NotLive)
+        ));
+    }
+
+    #[tokio::test]
+    async fn send_message_queues_one_atomic_fragmented_injection() {
+        let registry = registry();
+        let (_guard, mut to_server, _to_client) = registry.register("ex_msg", true);
+        let frames = [
+            OutgoingFrame {
+                opcode: 1,
+                payload: b"hel",
+                fin: false,
+            },
+            OutgoingFrame {
+                opcode: 0,
+                payload: b"lo",
+                fin: true,
+            },
+        ];
+        let receiver = registry
+            .send_message("ex_msg", WsDirection::ClientToServer, &frames)
+            .expect("queued");
+        let injection = to_server.recv().await.expect("injection");
+        assert_eq!(injection.frame_count, 2);
+        assert!(injection.is_message());
+        // One masked 0x01 FIN=0 frame followed by a masked 0x00 FIN=1 frame,
+        // delivered as one buffer so the pump writes them together.
+        assert_eq!(injection.wire[0], 0x01);
+        assert_eq!(injection.wire[1] & 0x80, 0x80);
+        assert_eq!(injection.wire[9], 0x80, "the continuation sets FIN");
+
+        let capture = CaptureBus::open(
+            &std::env::temp_dir().join(format!("htk-ws-msg-{}.jsonl", std::process::id())),
+        )
+        .expect("capture bus");
+        let observer = FrameObserver::with_limits(FrameLimits::default());
+        let mut parser = observer.parser(true);
+        let mut pending = Vec::new();
+        let captured = record_injection_frames(
+            &mut parser,
+            &injection.wire,
+            &capture,
+            "ex_msg",
+            &mut pending,
+        );
+        assert_eq!(captured.len(), 2);
+        assert!(captured.iter().all(|frame| frame.row.injected));
+        assert_eq!(captured[0].payload, b"hello");
+        assert!(captured[0].row.reassembled);
+        assert!(pending.is_empty(), "the injection flush drained the buffer");
+        let _ = injection
+            .reply
+            .send(InjectionReply::CapturedMessage(captured));
+        assert!(matches!(
+            receiver.await,
+            Ok(InjectionReply::CapturedMessage(frames)) if frames.len() == 2
         ));
     }
 

@@ -138,6 +138,13 @@ class _FakeClient implements CaptureClient {
   }) => throw UnimplementedError();
 
   @override
+  Future<List<WebSocketFrame>> sendWsFrames(
+    String exchangeId, {
+    required bool clientToServer,
+    required List<WsFrameSpec> frames,
+  }) => throw UnimplementedError();
+
+  @override
   Future<SseEventPage> sseEvents(
     String exchangeId, {
     int offset = 0,

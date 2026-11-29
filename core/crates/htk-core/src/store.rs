@@ -822,6 +822,68 @@ impl Store {
         Ok(())
     }
 
+    /// Keep only the newest `keep` stored events for an exchange, evicting the
+    /// oldest rows (and any blobs they uniquely referenced). Sequence numbers
+    /// are not rewritten, so the remaining rows stay a contiguous, monotonic
+    /// suffix of the wire stream. `keep == 0` is a no-op rather than an
+    /// instruction to delete everything.
+    pub fn trim_sse_events(&self, exchange_id: &str, keep: usize) -> Result<usize> {
+        if keep == 0 {
+            return Ok(0);
+        }
+        let mut connection = self.db.lock().expect("store mutex");
+        let transaction = connection.transaction()?;
+        let cutoff: Option<i64> = transaction
+            .query_row(
+                "SELECT sequence FROM sse_events WHERE exchange_id = ?1
+                 ORDER BY sequence DESC LIMIT 1 OFFSET ?2",
+                params![exchange_id, keep as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(cutoff) = cutoff else {
+            return Ok(0);
+        };
+        let mut candidates = Vec::new();
+        {
+            let mut statement = transaction.prepare(
+                "SELECT DISTINCT data_blob FROM sse_events
+                 WHERE exchange_id = ?1 AND sequence <= ?2 AND data_blob IS NOT NULL",
+            )?;
+            let rows =
+                statement.query_map(params![exchange_id, cutoff], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                candidates.push(row?);
+            }
+        }
+        let removed = transaction.execute(
+            "DELETE FROM sse_events WHERE exchange_id = ?1 AND sequence <= ?2",
+            params![exchange_id, cutoff],
+        )?;
+        let mut orphans = Vec::new();
+        for id in candidates {
+            let referenced: bool = transaction.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM exchanges WHERE request_blob = ?1 OR response_blob = ?1
+                     UNION ALL
+                     SELECT 1 FROM ws_frames WHERE payload_blob = ?1
+                     UNION ALL
+                     SELECT 1 FROM sse_events WHERE data_blob = ?1
+                 )",
+                params![id],
+                |row| row.get(0),
+            )?;
+            if !referenced {
+                transaction.execute("DELETE FROM blobs WHERE id = ?1", params![id])?;
+                orphans.push(id);
+            }
+        }
+        transaction.commit()?;
+        drop(connection);
+        remove_blob_files(&self.blobs, &orphans);
+        Ok(removed)
+    }
+
     /// One page of an exchange's SSE events, oldest sequence first, plus the
     /// exchange's total event count.
     pub fn sse_events(

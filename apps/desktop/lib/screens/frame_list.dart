@@ -182,6 +182,11 @@ class _FrameListState extends State<FrameList> {
   /// Debounce for the daemon-side payload search (matches the capture search).
   static const Duration _payloadSearchDebounce = Duration(milliseconds: 250);
 
+  /// How often a live socket is re-checked while the Frames tab is visible.
+  /// The refresh also updates `live` and `max_frame_payload_bytes`, so the
+  /// composer disables itself within one tick of the socket closing.
+  static const Duration livenessInterval = Duration(seconds: 1);
+
   FrameDirectionFilter _direction = FrameDirectionFilter.all;
   FrameKindFilter _kind = FrameKindFilter.all;
   FrameSearchScope _scope = FrameSearchScope.preview;
@@ -221,9 +226,42 @@ class _FrameListState extends State<FrameList> {
   bool _composerOpen = false;
   WebSocketFrame? _composerSeed;
 
+  /// Periodic liveness refresh while the tunnel is open. Cancelled when the
+  /// socket closes (the parent rebuilds with `live: false`), when the exchange
+  /// changes, and when the tab/page is disposed.
+  Timer? _liveness;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncLiveness();
+  }
+
+  void _syncLiveness() {
+    if (!widget.live) {
+      _liveness?.cancel();
+      _liveness = null;
+      return;
+    }
+    _liveness ??= Timer.periodic(livenessInterval, (_) {
+      if (mounted) widget.onRefresh();
+    });
+  }
+
+  void _restartLiveness() {
+    _liveness?.cancel();
+    _liveness = null;
+    _syncLiveness();
+  }
+
   @override
   void didUpdateWidget(FrameList oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.exchangeId != widget.exchangeId) {
+      _restartLiveness();
+    } else if (oldWidget.live != widget.live) {
+      _syncLiveness();
+    }
     if (!identical(oldWidget.frames, widget.frames)) {
       _frameBySequence = null;
       // Drop appended copies once the fetched page contains them.
@@ -244,6 +282,7 @@ class _FrameListState extends State<FrameList> {
 
   @override
   void dispose() {
+    _liveness?.cancel();
     _payloadDebounce?.cancel();
     _searchController.dispose();
     _searchFocus.dispose();

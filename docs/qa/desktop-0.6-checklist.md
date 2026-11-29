@@ -140,7 +140,14 @@ must be reverted.
   its message start.
 - [ ] **W4** Compose a text frame and a ping while the socket is live.
   Expected: the frame is sent, appears with an `injected` tag, and is searchable.
-- [ ] **W5** Try **Edit & send** on a closed socket.
+- [ ] **W5** Enable **Fragments**, send 3 text frames, then repeat with binary.
+  Expected: the origin receives one assembled message, the capture shows one reassembled
+  `injected` message (continuations listed but payload/preview only), and full-payload
+  search matches it once. A ping with Fragments is rejected inline.
+- [ ] **W6** Close the origin/client while the Frames tab and composer are open.
+  Expected: within ~1 s the composer shows the closed state and Send is disabled without
+  a manual Refresh; a race-time send fails inline.
+- [ ] **W7** Try **Edit & send** on a closed socket.
   Expected: the action is disabled or fails inline with a clear liveness error.
 
 ## 8. SSE
@@ -153,8 +160,15 @@ must be reverted.
   and selection survives new events/Refresh.
 - [ ] **E3** Refresh after the stream closes.
   Expected: stored events and the final buffered body remain available.
-- [ ] **E4** Run the automated h2-origin SSE test (`cargo test -p htk-core --test sse`).
-  Expected: both h1 and h2 cases pass (live events, final body, stored rows).
+- [ ] **E4** Run the automated SSE tests (`cargo test -p htk-core --test sse` and the
+  `h3_client_event_stream` case in `--test h3_client`).
+  Expected: h1, h2 and h3 client cases pass (live events before close, final body, stored rows).
+- [ ] **E5** Add a response breakpoint to an event stream, then continue it.
+  Expected: no events appear while paused; after Continue the buffered events appear and
+  the final body is stored.
+- [ ] **E6** Stream more than 10,000 events (or lower the cap in a unit test).
+  Expected: the newest 10,000 stored events remain with monotonic sequences, live delivery
+  never stops, and one warning counts the evictions.
 
 ## 9. HTTP/3
 

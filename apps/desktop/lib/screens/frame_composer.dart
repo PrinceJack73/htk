@@ -15,6 +15,7 @@ import '../design/icons.dart';
 import '../design/primitives.dart';
 import '../design/text_field.dart';
 import '../design/tokens.dart';
+import '../src/daemon/htk_client.dart';
 import '../src/proto/htk.pb.dart';
 
 /// Frame kinds the composer can send. Control frames are always text payloads.
@@ -30,7 +31,7 @@ enum FrameComposeKind {
   final int opcode;
 }
 
-/// One composed frame, ready for the daemon.
+/// One composed frame (or one fragmented message), ready for the daemon.
 class FrameDraft {
   const FrameDraft({
     required this.clientToServer,
@@ -38,6 +39,7 @@ class FrameDraft {
     required this.payload,
     required this.fin,
     required this.masked,
+    this.fragments,
   });
 
   final bool clientToServer;
@@ -47,10 +49,46 @@ class FrameDraft {
 
   /// Advisory: the daemon applies what the transport requires.
   final bool masked;
+
+  /// When non-empty, the daemon sends these frames as one atomic message and
+  /// ignores [opcode]/[fin] (which still describe the single-frame view).
+  final List<WsFrameSpec>? fragments;
 }
 
 /// Largest control-frame payload (RFC 6455 §5.5).
 const int maxControlPayloadBytes = 125;
+
+/// Largest fragment count the composer offers. The daemon accepts up to 4096;
+/// the UI keeps the field small enough to stay legible.
+const int maxComposerFragments = 256;
+
+/// Split [payload] into [count] frames carrying exactly one message: the first
+/// keeps [opcode], the rest are continuations, and only the last sets FIN.
+/// Empty payloads still produce one empty frame per requested fragment.
+List<WsFrameSpec> splitMessage({
+  required int opcode,
+  required Uint8List payload,
+  required int count,
+}) {
+  final total = count < 1 ? 1 : count;
+  final frames = <WsFrameSpec>[];
+  var offset = 0;
+  for (var index = 0; index < total; index += 1) {
+    final remaining = payload.length - offset;
+    final left = total - index;
+    final size = remaining <= 0 ? 0 : (remaining / left).ceil();
+    final end = size == 0 ? offset : (offset + size).clamp(0, payload.length);
+    frames.add(
+      WsFrameSpec(
+        opcode: index == 0 ? opcode : 0,
+        payload: Uint8List.sublistView(payload, offset, end),
+        fin: index == total - 1,
+      ),
+    );
+    offset = end;
+  }
+  return frames;
+}
 
 /// Payload bytes decode from the binary editor, or an error for the user.
 ({Uint8List? bytes, String? error}) decodeBase64Payload(String raw) {
@@ -101,9 +139,14 @@ class FrameComposer extends StatefulWidget {
 class FrameComposerState extends State<FrameComposer> {
   final TextEditingController _payload = TextEditingController();
   final FocusNode _payloadFocus = FocusNode(debugLabel: 'ws-compose-payload');
+  final TextEditingController _fragmentCount = TextEditingController(
+    text: '2',
+  );
+  final FocusNode _fragmentFocus = FocusNode(debugLabel: 'ws-compose-fragments');
 
   bool _clientToServer = true;
   FrameComposeKind _kind = FrameComposeKind.text;
+  bool _fragments = false;
   bool _sending = false;
   bool _sent = false;
   String? _error;
@@ -129,6 +172,8 @@ class FrameComposerState extends State<FrameComposer> {
   void dispose() {
     _payload.dispose();
     _payloadFocus.dispose();
+    _fragmentCount.dispose();
+    _fragmentFocus.dispose();
     super.dispose();
   }
 
@@ -199,6 +244,24 @@ class FrameComposerState extends State<FrameComposer> {
       _error = 'Control frames carry at most $maxControlPayloadBytes B';
       return null;
     }
+    List<WsFrameSpec>? fragments;
+    if (_fragments) {
+      if (_isControl) {
+        _error = 'Control frames cannot be fragmented';
+        return null;
+      }
+      final count = int.tryParse(_fragmentCount.text.trim());
+      if (count == null || count < 2 || count > maxComposerFragments) {
+        _error =
+            'Fragments must be between 2 and $maxComposerFragments frames';
+        return null;
+      }
+      fragments = splitMessage(
+        opcode: _kind.opcode,
+        payload: bytes,
+        count: count,
+      );
+    }
     return FrameDraft(
       clientToServer: _clientToServer,
       opcode: _kind.opcode,
@@ -206,6 +269,7 @@ class FrameComposerState extends State<FrameComposer> {
       fin: true,
       // Only the transport can decide; h1 origins require masking.
       masked: _clientToServer,
+      fragments: fragments,
     );
   }
 
@@ -292,6 +356,10 @@ class FrameComposerState extends State<FrameComposer> {
                   _kindRow(c),
                   const SizedBox(height: HtkSpace.x1),
                   _editor(c, enabled),
+                  if (_fragments) ...[
+                    const SizedBox(height: HtkSpace.x1),
+                    _fragmentRow(c, enabled),
+                  ],
                   if (_error != null) ...[
                     const SizedBox(height: HtkSpace.x1),
                     Text(
@@ -405,8 +473,78 @@ class FrameComposerState extends State<FrameComposer> {
                   }),
                 ),
               ),
+            const SizedBox(width: HtkSpace.x1),
+            _ComposerChip(
+              key: const ValueKey('ws-composer-fragments'),
+              label: 'Fragments',
+              selected: _fragments,
+              onTap: () => setState(() {
+                _fragments = !_fragments;
+                _error = null;
+                _sent = false;
+              }),
+            ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _fragmentRow(HtkPalette c, bool enabled) {
+    return SizedBox(
+      height: 24,
+      child: Row(
+        children: [
+          Text(
+            'frames',
+            style: HtkType.numeric.copyWith(color: c.textTertiary),
+          ),
+          const SizedBox(width: HtkSpace.x1),
+          SizedBox(
+            width: 56,
+            child: Container(
+              height: 24,
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              decoration: BoxDecoration(
+                color: enabled ? c.canvas : c.canvas.withValues(alpha: 0.5),
+                border: Border.all(color: c.hairline),
+                borderRadius: const BorderRadius.all(HtkRadius.control),
+              ),
+              child: HtkTextField(
+                key: const ValueKey('ws-composer-fragment-count'),
+                controller: _fragmentCount,
+                focusNode: _fragmentFocus,
+                readOnly: !enabled,
+                placeholder: '2',
+                style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                padding: EdgeInsets.zero,
+                minHeight: 20,
+                onChanged: (_) {
+                  if (_error != null || _sent) {
+                    setState(() {
+                      _error = null;
+                      _sent = false;
+                    });
+                  }
+                },
+              ),
+            ),
+          ),
+          const SizedBox(width: HtkSpace.x2),
+          Expanded(
+            child: Text(
+              _isControl
+                  ? 'control frames cannot be split'
+                  : 'sent as one atomic fragmented message',
+              key: const ValueKey('ws-composer-fragments-note'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: HtkType.numeric.copyWith(
+                color: _isControl ? c.danger : c.textTertiary,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

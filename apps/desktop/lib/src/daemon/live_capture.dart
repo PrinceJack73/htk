@@ -600,8 +600,11 @@ class LiveCaptureSource extends ChangeNotifier {
   Future<WsFramePage> frames(String exchangeId) =>
       client.wsFramePage(exchangeId);
 
-  /// Inject one complete frame into a live tunnel. Returns the captured frame,
-  /// or null when it had to wait behind an in-flight fragmented message.
+  /// Inject one complete frame (or one fragmented message when [fragments] is
+  /// non-empty) into a live tunnel. Returns the first captured frame, or null
+  /// when it had to wait behind an in-flight fragmented message. A fragmented
+  /// send returns the message-start frame; the continuation rows arrive with
+  /// the next liveness refresh.
   Future<WebSocketFrame?> sendFrame(
     String exchangeId, {
     required bool clientToServer,
@@ -609,14 +612,25 @@ class LiveCaptureSource extends ChangeNotifier {
     required Uint8List payload,
     bool fin = true,
     bool masked = false,
-  }) => client.sendWsFrame(
-    exchangeId,
-    clientToServer: clientToServer,
-    opcode: opcode,
-    payload: payload,
-    fin: fin,
-    masked: masked,
-  );
+    List<WsFrameSpec>? fragments,
+  }) async {
+    if (fragments != null && fragments.isNotEmpty) {
+      final frames = await client.sendWsFrames(
+        exchangeId,
+        clientToServer: clientToServer,
+        frames: fragments,
+      );
+      return frames.isEmpty ? null : frames.first;
+    }
+    return client.sendWsFrame(
+      exchangeId,
+      clientToServer: clientToServer,
+      opcode: opcode,
+      payload: payload,
+      fin: fin,
+      masked: masked,
+    );
+  }
 
   /// Stored Server-Sent Events for an exchange, oldest first.
   Future<SseEventPage> sseEvents(

@@ -2650,6 +2650,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         payload: draft.payload,
         fin: draft.fin,
         masked: draft.masked,
+        fragments: draft.fragments,
       ),
     );
   }

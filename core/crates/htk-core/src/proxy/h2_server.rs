@@ -506,6 +506,11 @@ async fn handle_stream(
             let mut captured = buffered.clone();
             captured.truncate(config.max_body_bytes);
             let mut body_bytes = buffered.len();
+            // The response continues now, so events in the buffered prefix can
+            // be emitted; the rest streams through the parser below.
+            if let Some(sse) = sse.as_mut() {
+                sse.push(&buffered);
+            }
             send_chunk(&mut send, Bytes::from(buffered)).await?;
             loop {
                 let chunk = tokio::time::timeout(config.timeout, body.next_chunk())
@@ -515,6 +520,9 @@ async fn handle_stream(
                     break;
                 };
                 body_bytes += chunk.len();
+                if let Some(sse) = sse.as_mut() {
+                    sse.push(&chunk);
+                }
                 send_chunk(&mut send, Bytes::from(chunk)).await?;
             }
             let trailers = body.take_trailers().await?;
@@ -598,6 +606,13 @@ async fn handle_stream(
             } else {
                 new_body.len()
             };
+            // Buffered SSE is deliberately not live while a pause/override is
+            // open; the final body is parsed once as the response continues.
+            if !head_only && !no_body_status {
+                if let Some(sse) = sse.as_mut() {
+                    sse.push(&new_body);
+                }
+            }
             let captured = if head_only || no_body_status {
                 Vec::new()
             } else {
@@ -655,11 +670,6 @@ async fn handle_stream(
         );
     }
 
-    if buffering {
-        if let Some(sse) = sse.as_mut() {
-            sse.push(&captured);
-        }
-    }
     if let Some(sse) = sse.as_mut() {
         sse.finish();
     }
@@ -1081,14 +1091,20 @@ async fn deliver_client_injection(
         let _ = request.reply.send(InjectionReply::Failed);
         return Err(error);
     }
-    let captured = crate::ws_tunnel::record_injection(
+    let frame_count = request.frame_count;
+    let frames = crate::ws_tunnel::record_injection_frames(
         parser,
         &request.wire,
         &config.capture,
         exchange_id,
         pending,
     );
-    let _ = request.reply.send(InjectionReply::Captured(captured));
+    let reply = if frame_count > 1 {
+        InjectionReply::CapturedMessage(frames)
+    } else {
+        InjectionReply::Captured(frames.into_iter().last())
+    };
+    let _ = request.reply.send(reply);
     Ok(())
 }
 

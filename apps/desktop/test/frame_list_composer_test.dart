@@ -39,6 +39,8 @@ class _Harness {
 
   List<WebSocketFrame> frames;
   bool live = true;
+  String exchangeId = 'ex_ws';
+  int refreshes = 0;
   final List<FrameDraft> sent = [];
   WebSocketFrame? result;
   Object? error;
@@ -57,13 +59,13 @@ class _Harness {
               width: 900,
               height: 1300,
               child: FrameList(
-                exchangeId: 'ex_ws',
+                exchangeId: exchangeId,
                 frames: frames,
                 loading: false,
                 error: null,
                 live: live,
                 maxPayloadBytes: 1024,
-                onRefresh: () {},
+                onRefresh: () => refreshes++,
                 loadPayload: (blobId) async =>
                     Uint8List.fromList(utf8.encode(blobs[blobId] ?? '')),
                 searchPayload: (exchangeId, query) async => WsFramePage(
@@ -288,5 +290,51 @@ void main() {
 
     expect(find.byKey(const ValueKey('ws-composer-error')), findsOneWidget);
     expect(find.byKey(const ValueKey('frame-row-1')), findsNothing);
+  });
+
+  testWidgets('a live tunnel refreshes liveness once per second', (
+    tester,
+  ) async {
+    final harness = _Harness([_frame(sequence: 0, preview: 'first')]);
+    await _pump(tester, harness);
+    expect(harness.refreshes, 0);
+
+    await tester.pump(const Duration(seconds: 1));
+    expect(harness.refreshes, 1);
+    await tester.pump(const Duration(seconds: 2));
+    expect(harness.refreshes, 3);
+  });
+
+  testWidgets('liveness stops when the tunnel closes', (tester) async {
+    final harness = _Harness([_frame(sequence: 0, preview: 'first')]);
+    await _pump(tester, harness);
+    await tester.pump(const Duration(seconds: 1));
+    expect(harness.refreshes, 1);
+
+    harness.live = false;
+    await _pump(tester, harness);
+    await tester.pump(const Duration(seconds: 3));
+    expect(harness.refreshes, 1, reason: 'no timer after the close');
+    expect(find.byKey(const ValueKey('ws-composer-closed')), findsNothing);
+    await _tap(tester, find.byKey(const ValueKey('frame-compose-open')));
+    expect(find.byKey(const ValueKey('ws-composer-closed')), findsOneWidget);
+  });
+
+  testWidgets('changing exchange restarts the timer and disposing stops it', (
+    tester,
+  ) async {
+    final harness = _Harness([_frame(sequence: 0, preview: 'first')]);
+    await _pump(tester, harness);
+    await tester.pump(const Duration(seconds: 1));
+    expect(harness.refreshes, 1);
+
+    harness.exchangeId = 'ex_other';
+    await _pump(tester, harness);
+    await tester.pump(const Duration(seconds: 1));
+    expect(harness.refreshes, 2, reason: 'the timer restarts for the new tab');
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 3));
+    expect(harness.refreshes, 2, reason: 'dispose cancels the timer');
   });
 }

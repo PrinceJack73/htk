@@ -862,6 +862,164 @@ async fn h2_client_extended_connect_injects_frames_both_ways() {
     );
 }
 
+/// RFC 8441 fragmented injection: the message is written as one DATA unit and
+/// captured as one reassembled message with every fragment tagged injected.
+#[tokio::test]
+async fn h2_client_extended_connect_injects_a_fragmented_message() {
+    init_crypto();
+    let dir = temp_dir("h2-client-ws-fragments");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = listener.local_addr().expect("origin addr");
+    let acceptor = origin_ca
+        .acceptor_with_alpn(&[b"http/1.1"])
+        .expect("h1 acceptor");
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.expect("accept");
+        let mut tls = acceptor.accept(socket).await.expect("origin TLS");
+        let head = read_head(&mut tls).await;
+        assert!(head.starts_with("GET /ws HTTP/1.1"), "handshake:\n{head}");
+        tls.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+              Connection: Upgrade\r\nSec-WebSocket-Accept: test-accept\r\n\r\n",
+        )
+        .await
+        .expect("101");
+        tls.write_all(&ws_frame_bytes(1, b"hello ws"))
+            .await
+            .expect("greeting");
+        tls.flush().await.expect("flush");
+        let mut chunk = [0u8; 1024];
+        while let Ok(read) = tls.read(&mut chunk).await {
+            if read == 0 {
+                break;
+            }
+        }
+    });
+
+    let proxy_ca = Arc::new(Ca::load_or_create(&dir.join("mitm-ca")).expect("MITM CA"));
+    let origin_tls = trust(origin_ca.ca_pem(), &[b"h2", b"http/1.1"]);
+    let (proxy_addr, capture) =
+        start_proxy_capture(&dir, Arc::clone(&proxy_ca), origin_tls, None, None).await;
+
+    let mut tcp = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    tcp.write_all(
+        format!(
+            "CONNECT localhost:{} HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        )
+        .as_bytes(),
+    )
+    .await
+    .expect("CONNECT");
+    tcp.flush().await.expect("flush");
+    assert!(read_head(&mut tcp).await.starts_with("HTTP/1.1 200"));
+
+    let client_tls = trust(proxy_ca.ca_pem(), &[b"h2"]);
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+    let tls = TlsConnector::from(client_tls)
+        .connect(name, tcp)
+        .await
+        .expect("TLS to proxy");
+    let (sender, connection) = h2::client::handshake(tls).await.expect("h2 handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let uri = format!("https://localhost:{}/ws", origin_addr.port());
+    let mut request = http::Request::builder()
+        .method("CONNECT")
+        .uri(uri)
+        .body(())
+        .expect("request");
+    request
+        .extensions_mut()
+        .insert(h2::ext::Protocol::from_static("websocket"));
+    let mut ready = sender.clone().ready().await.expect("h2 ready");
+    let (response, _stream) = ready.send_request(request, false).expect("CONNECT sent");
+    let response = response.await.expect("upgrade response");
+    assert_eq!(response.status().as_u16(), 200);
+    let mut recv = response.into_body();
+
+    let mut buffered = Vec::new();
+    let (opcode, payload) = recv_ws_frame(&mut recv, &mut buffered).await;
+    assert_eq!((opcode, payload.as_slice()), (1, b"hello ws".as_slice()));
+
+    let store = Store::open(&dir.join("store")).expect("store");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exchange_id = loop {
+        if let Some(exchange) = store
+            .recent(10)
+            .expect("recent")
+            .into_iter()
+            .find(|exchange| exchange.status == 101)
+        {
+            break exchange.id;
+        }
+        assert!(Instant::now() < deadline, "websocket exchange not captured");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let registry = capture.ws_tunnels();
+    while !registry.is_live(&exchange_id) {
+        assert!(
+            Instant::now() < deadline,
+            "h2 tunnel never registered as live"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let text = [
+        htk_core::ws::OutgoingFrame {
+            opcode: 1,
+            payload: b"hel",
+            fin: false,
+        },
+        htk_core::ws::OutgoingFrame {
+            opcode: 0,
+            payload: b"lo",
+            fin: true,
+        },
+    ];
+    let receiver = registry
+        .send_message(&exchange_id, htk_core::WsDirection::ServerToClient, &text)
+        .expect("queued message");
+    let captured = match tokio::time::timeout(Duration::from_secs(5), receiver)
+        .await
+        .expect("injection reply")
+        .expect("pump replied")
+    {
+        htk_core::InjectionReply::CapturedMessage(frames) => frames,
+        other => panic!("expected a captured message, got {other:?}"),
+    };
+    assert_eq!(captured.len(), 2);
+    assert!(captured.iter().all(|frame| frame.row.injected));
+    assert_eq!(captured[0].payload, b"hello");
+    assert!(captured[0].row.reassembled);
+
+    let (opcode, payload) = recv_ws_frame(&mut recv, &mut buffered).await;
+    assert_eq!((opcode, payload.as_slice()), (1, b"hel".as_slice()));
+    let (opcode, payload) = recv_ws_frame(&mut recv, &mut buffered).await;
+    assert_eq!((opcode, payload.as_slice()), (0, b"lo".as_slice()));
+
+    let frames = wait_for_injected(&store, &exchange_id, 2).await;
+    let injected: Vec<_> = frames.iter().filter(|frame| frame.injected).collect();
+    assert_eq!(
+        injected
+            .iter()
+            .map(|frame| (frame.opcode, frame.payload_size))
+            .collect::<Vec<_>>(),
+        vec![(1, 5), (0, 0)]
+    );
+    // The greeting also matches; the injected message is indexed once.
+    let hit = store
+        .search_ws_frames(&exchange_id, "hello", 10)
+        .expect("search");
+    assert_eq!(hit.matched, 2);
+    assert_eq!(hit.frames.iter().filter(|frame| frame.injected).count(), 1);
+}
+
 async fn inject_tunnel_frame(
     registry: &htk_core::WsTunnelRegistry,
     exchange_id: &str,

@@ -185,6 +185,11 @@ service CaptureService {
   // the captured handshake exchange id. Fails with FAILED_PRECONDITION when the
   // tunnel is unknown or already closed. Additive.
   rpc SendWebSocketFrame(SendWebSocketFrameRequest) returns (SendWebSocketFrameResponse);
+  // Inject exactly one WebSocket message, optionally fragmented, into a *live*
+  // tunnelled socket. All frames are written as one atomic unit (a relayed
+  // frame can never land between fragments) and captured through the normal
+  // reassembly/search pipeline with `injected` set. Additive.
+  rpc SendWebSocketFrames(SendWebSocketFramesRequest) returns (SendWebSocketFramesResponse);
   // Stored Server-Sent Events for one exchange, oldest first. Additive.
   rpc GetSseEvents(GetSseEventsRequest) returns (GetSseEventsResponse);
   rpc StreamEvents(StreamEventsRequest) returns (stream CaptureEvent);
@@ -429,6 +434,35 @@ message SendWebSocketFrameResponse {
   WebSocketFrame frame = 1;
 }
 
+// One frame of an injected message. Fragmented messages must be exactly one
+// message: the first frame is text (1) or binary (2) with FIN=0, middle frames
+// are continuations (0) with FIN=0, and the last is a continuation with FIN=1.
+// A single frame may also be a control frame (8/9/10), mapped to
+// SendWebSocketFrame semantics.
+message WebSocketFrameSpec {
+  uint32 opcode = 1;
+  bytes payload = 2;
+  bool fin = 3;
+}
+
+message SendWebSocketFramesRequest {
+  // Captured handshake exchange id of a tunnel that is still open.
+  string exchange_id = 1;
+  WebSocketDirection direction = 2;
+  // At least one frame; at most 4096. Text is validated as UTF-8 across
+  // fragments and the assembled payload is capped at
+  // `max_frame_payload_bytes`.
+  repeated WebSocketFrameSpec frames = 3;
+}
+
+message SendWebSocketFramesResponse {
+  // Every frame captured for the injected message, in wire order. The first
+  // carries the reassembled payload; continuations are metadata/preview only.
+  // Empty in the rare case where the message had to wait behind an in-flight
+  // fragmented message; refresh the frame list to see it.
+  repeated WebSocketFrame frames = 1;
+}
+
 // One captured Server-Sent Event.
 //
 // Storage design: the complete (bounded) event data is a content-addressed
@@ -437,6 +471,10 @@ message SendWebSocketFrameResponse {
 // `CaptureEvent.sse` carry the complete bounded `data` inline (the blob id is
 // assigned asynchronously by the storage writer) and leave `data` empty when
 // read back through GetSseEvents.
+//
+// Per exchange the store keeps the newest 10,000 events (oldest stored rows are
+// evicted once the cap is passed; `sequence` stays monotonic, so the first
+// stored row may not be 0). Live subscribers still see every event.
 message SseEvent {
   string exchange_id = 1;
   // Per-exchange wire order, starting at 0.
@@ -473,7 +511,8 @@ message GetSseEventsRequest {
 
 message GetSseEventsResponse {
   repeated SseEvent events = 1;
-  // Every event captured for the exchange, independent of offset/limit.
+  // Stored events for the exchange, independent of offset/limit. At most the
+  // 10,000-event cap; older rows are evicted, not dropped silently.
   uint64 total = 2;
 }
 
