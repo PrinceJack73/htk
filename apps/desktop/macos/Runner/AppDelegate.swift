@@ -139,6 +139,17 @@ final class ShellBridge: NSObject {
       setCloseToTray(enabled)
       pushState()
       result(stateMap)
+    case "setAppearance":
+      let mode = (call.arguments as? [String: Any])?["appearance"] as? String ?? "system"
+      switch mode {
+      case "dark":
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+      case "light":
+        NSApp.appearance = NSAppearance(named: .aqua)
+      default:
+        NSApp.appearance = nil
+      }
+      result(nil)
     case "openWindow":
       showWindow()
       result(nil)

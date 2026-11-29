@@ -6,7 +6,6 @@
 <title>Monaco</title>
 <style>
   html, body, #editor { margin: 0; height: 100%; width: 100%; background: #0A0B0D; }
-  .monaco-editor, .monaco-editor-background { background-color: #0A0B0D !important; }
   #error {
     display: none;
     box-sizing: border-box;
@@ -43,8 +42,8 @@
     console.error(message);
   }
 
-  function createEditor(config) {
-    monaco.editor.defineTheme('htk', {
+  function defineThemes() {
+    monaco.editor.defineTheme('htk-dark', {
       base: 'vs-dark',
       inherit: true,
       rules: [
@@ -54,10 +53,34 @@
       ],
       colors: { 'editor.background': '#0A0B0D', 'editorLineNumber.foreground': '#3A3F47' }
     });
+    monaco.editor.defineTheme('htk-light', {
+      base: 'vs',
+      inherit: true,
+      rules: [
+        { token: 'string.key.json', foreground: '2563EB' },
+        { token: 'string.value.json', foreground: '4F7A00' },
+        { token: 'number', foreground: 'B45309' }
+      ],
+      colors: { 'editor.background': '#F7F8FA', 'editorLineNumber.foreground': '#8A93A0' }
+    });
+  }
+
+  window.setTheme = function (name) {
+    var light = name === 'light';
+    var background = light ? '#F7F8FA' : '#0A0B0D';
+    document.documentElement.style.background = background;
+    document.body.style.background = background;
+    if (editor) monaco.editor.setTheme(light ? 'htk-light' : 'htk-dark');
+  };
+
+  function createEditor(config) {
+    var light = config.theme === 'light';
+    defineThemes();
+    window.setTheme(light ? 'light' : 'dark');
     editor = monaco.editor.create(document.getElementById('editor'), {
       value: '',
       language: config.language || 'plaintext',
-      theme: 'htk',
+      theme: light ? 'htk-light' : 'htk-dark',
       readOnly: !!config.readOnly,
       automaticLayout: true,
       minimap: { enabled: false },

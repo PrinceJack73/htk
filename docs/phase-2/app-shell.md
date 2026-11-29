@@ -27,6 +27,10 @@ is in flight (`DaemonSupervisor.starting`) the onboarding panel shows
 **Starting htk daemon…** and suppresses the first connect's transient gRPC
 error, which otherwise flashes for about a second before the retry succeeds.
 
+The appearance choice is mirrored to the native shell (`setAppearance`), which
+sets `NSApp.appearance` so the title bar and menus match the Flutter palette;
+`system` clears the override and follows macOS.
+
 ### Ownership rules
 
 | Situation | Result |

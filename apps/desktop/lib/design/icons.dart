@@ -22,6 +22,7 @@ enum HtkIcon {
   copy,
   certificate,
   device,
+  contrast,
 }
 
 class HtkGlyph extends StatelessWidget {
@@ -63,9 +64,7 @@ class _GlyphPainter extends CustomPainter {
     }
 
     void circle(double cx, double cy, double r, {bool fill = false}) {
-      final paint = fill
-          ? (Paint()..color = color)
-          : p;
+      final paint = fill ? (Paint()..color = color) : p;
       canvas.drawCircle(Offset(cx * s, cy * s), r * s, paint);
     }
 
@@ -101,7 +100,14 @@ class _GlyphPainter extends CustomPainter {
         line(7, 11.5, 9, 11.5);
       case HtkIcon.globe:
         circle(8, 8, 6);
-        canvas.drawOval(Rect.fromCenter(center: Offset(8 * s, 8 * s), width: 6 * s, height: 12 * s), p);
+        canvas.drawOval(
+          Rect.fromCenter(
+            center: Offset(8 * s, 8 * s),
+            width: 6 * s,
+            height: 12 * s,
+          ),
+          p,
+        );
         line(2, 8, 14, 8);
       case HtkIcon.rules:
         line(2.5, 4.5, 13.5, 4.5);
@@ -180,9 +186,27 @@ class _GlyphPainter extends CustomPainter {
           p,
         );
         line(7, 12, 9, 12);
+      case HtkIcon.contrast:
+        circle(8, 8, 6);
+        path
+          ..moveTo(8 * s, 2 * s)
+          ..arcTo(
+            Rect.fromCircle(center: Offset(8 * s, 8 * s), radius: 6 * s),
+            -math.pi / 2,
+            math.pi,
+            false,
+          )
+          ..close();
+        canvas.drawPath(
+          path,
+          Paint()
+            ..color = color
+            ..style = PaintingStyle.fill,
+        );
     }
   }
 
   @override
-  bool shouldRepaint(_GlyphPainter old) => old.icon != icon || old.color != color;
+  bool shouldRepaint(_GlyphPainter old) =>
+      old.icon != icon || old.color != color;
 }

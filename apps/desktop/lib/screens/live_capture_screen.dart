@@ -17,6 +17,7 @@ import '../design/icons.dart';
 import '../design/primitives.dart';
 import '../design/text_field.dart';
 import '../design/tokens.dart';
+import '../design/tooltip.dart';
 import '../src/app_version.dart';
 import '../src/daemon/daemon_launcher.dart';
 import '../src/daemon/daemon_supervisor.dart';
@@ -26,6 +27,7 @@ import '../src/platform/app_shell.dart';
 import '../src/platform/macos_system.dart';
 import '../src/proto/htk.pb.dart';
 import '../src/ui/app_settings.dart';
+import '../src/ui/appearance.dart';
 import '../src/ui/capture_actions.dart';
 import '../src/ui/capture_filter.dart';
 import '../src/ui/saved_views.dart';
@@ -63,6 +65,7 @@ class LiveCaptureScreen extends StatefulWidget {
     this.viewsPath,
     this.appShell,
     this.daemonSupervisor,
+    this.appearance,
   });
 
   /// Overridable for tests and for pointing at a different daemon.
@@ -76,6 +79,10 @@ class LiveCaptureScreen extends StatefulWidget {
 
   /// Supervises the bundled daemon. Created (but not started) when omitted.
   final DaemonSupervisor? daemonSupervisor;
+
+  /// Appearance preference (system/dark/light). A local, non-persistent
+  /// controller is created when omitted (tests and embedded use).
+  final AppearanceController? appearance;
 
   /// System integration (proxy/trust); injectable for tests.
   final SystemIntegration? system;
@@ -138,6 +145,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   /// Native shell (menu bar, login item) and the daemon supervisor. Both are
   /// created as inert defaults when the app root did not inject them.
   late final AppShell _shell = widget.appShell ?? AppShell.unavailable();
+  late final AppearanceController _appearance =
+      widget.appearance ?? AppearanceController();
+  late final bool _ownsAppearance = widget.appearance == null;
   late final DaemonSupervisor _supervisor =
       widget.daemonSupervisor ?? DaemonSupervisor();
   late final bool _ownsSupervisor = widget.daemonSupervisor == null;
@@ -218,6 +228,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _lifecycle = AppLifecycleListener(onExitRequested: _handleExitRequested);
     _shell.onAction = _onShellAction;
     unawaited(_shell.init());
+    _appearance.addListener(_syncNativeAppearance);
+    unawaited(_syncNativeAppearance());
     _supervisor.addListener(_onSupervisorChanged);
     unawaited(_loadDaemonVersion());
     unawaited(_syncShell());
@@ -393,6 +405,11 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     if (!mounted || version == null) return;
     setState(() => _daemonVersion = version);
   }
+
+  /// Keep the native window chrome (title bar, menus) in step with the app
+  /// palette; `system` clears the override.
+  Future<void> _syncNativeAppearance() =>
+      _shell.setAppearance(_appearance.mode.id);
 
   /// Mirror recording/pause/proxy state into the status-item menu.
   Future<void> _syncShell() async {
@@ -771,6 +788,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _viewNameController.dispose();
     _lifecycle.dispose();
     _shell.onAction = null;
+    _appearance.removeListener(_syncNativeAppearance);
     _supervisor.removeListener(_onSupervisorChanged);
     if (_ownsSupervisor) _supervisor.dispose();
     _headerDraft?.dispose();
@@ -783,6 +801,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _listRevision.dispose();
     _inspectorRevision.dispose();
     _follow.dispose();
+    if (_ownsAppearance) _appearance.dispose();
     super.dispose();
   }
 
@@ -1277,6 +1296,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                         selected: _section,
                         pausedCount: _pausedCount,
                         onSelect: _selectSection,
+                        appearance: _appearance,
                       ),
                       const Hairline(axis: Axis.vertical),
                       Expanded(child: _buildSection()),
@@ -1409,6 +1429,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           daemonVersion: _daemonVersion,
           daemonManaged: _supervisor.owned,
           daemonPid: _supervisor.pid,
+          appearance: _appearance,
         );
     }
   }
@@ -2425,29 +2446,32 @@ class _HeaderRowActionState extends State<_HeaderRowAction> {
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
-    return Semantics(
-      button: true,
-      label: widget.label,
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.onTap,
-          child: Container(
-            width: 24,
-            height: 24,
-            margin: const EdgeInsets.symmetric(horizontal: 1),
-            decoration: BoxDecoration(
-              color: _hovered ? c.raised : const Color(0x00000000),
-              borderRadius: const BorderRadius.all(HtkRadius.control),
-            ),
-            child: Center(
-              child: HtkGlyph(
-                widget.icon,
-                size: 13,
-                color: _hovered ? c.textPrimary : c.textTertiary,
+    return HtkTooltip(
+      message: widget.label,
+      child: Semantics(
+        button: true,
+        label: widget.label,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: widget.onTap,
+            child: Container(
+              width: 24,
+              height: 24,
+              margin: const EdgeInsets.symmetric(horizontal: 1),
+              decoration: BoxDecoration(
+                color: _hovered ? c.raised : const Color(0x00000000),
+                borderRadius: const BorderRadius.all(HtkRadius.control),
+              ),
+              child: Center(
+                child: HtkGlyph(
+                  widget.icon,
+                  size: 13,
+                  color: _hovered ? c.textPrimary : c.textTertiary,
+                ),
               ),
             ),
           ),
@@ -2586,16 +2610,20 @@ class _CommandBar extends StatelessWidget {
                     ),
                   ),
                   if (searching)
-                    GestureDetector(
-                      key: const ValueKey('capture-search-clear'),
-                      behavior: HitTestBehavior.opaque,
-                      onTap: onClearSearch,
-                      child: Padding(
-                        padding: const EdgeInsets.all(4),
-                        child: HtkGlyph(
-                          HtkIcon.close,
-                          size: 11,
-                          color: c.textSecondary,
+                    HtkTooltip(
+                      message: 'Clear search',
+                      shortcut: 'esc',
+                      child: GestureDetector(
+                        key: const ValueKey('capture-search-clear'),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: onClearSearch,
+                        child: Padding(
+                          padding: const EdgeInsets.all(4),
+                          child: HtkGlyph(
+                            HtkIcon.close,
+                            size: 11,
+                            color: c.textSecondary,
+                          ),
                         ),
                       ),
                     ),
@@ -2738,15 +2766,26 @@ class _PagingBar extends StatelessWidget {
 }
 
 class _Rail extends StatelessWidget {
-  const _Rail({required this.selected, this.pausedCount = 0, this.onSelect});
+  const _Rail({
+    required this.selected,
+    this.pausedCount = 0,
+    this.onSelect,
+    this.appearance,
+  });
 
   final _Section selected;
   final int pausedCount;
   final ValueChanged<_Section>? onSelect;
+  final AppearanceController? appearance;
 
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
+    final appearance = this.appearance;
+    final platform =
+        MediaQuery.maybePlatformBrightnessOf(context) ?? Brightness.dark;
+    final brightness = appearance?.resolve(platform) ?? platform;
+    final nextTheme = brightness == Brightness.dark ? 'light' : 'dark';
     void select(_Section section) => onSelect?.call(section);
     return Container(
       width: HtkSize.rail,
@@ -2759,12 +2798,14 @@ class _Rail extends StatelessWidget {
             icon: HtkIcon.globe,
             selected: selected == _Section.capture,
             onTap: () => select(_Section.capture),
+            tooltip: 'Capture',
           ),
           RailButton(
             key: const ValueKey('rail-rules'),
             icon: HtkIcon.rules,
             selected: selected == _Section.rules,
             onTap: () => select(_Section.rules),
+            tooltip: 'Rules',
           ),
           RailButton(
             key: const ValueKey('rail-pause'),
@@ -2773,25 +2814,38 @@ class _Rail extends StatelessWidget {
             onTap: () => select(_Section.paused),
             badge: pausedCount,
             badgeKey: const ValueKey('rail-pause-badge'),
+            tooltip: 'Paused exchanges',
           ),
           RailButton(
             key: const ValueKey('rail-system'),
             icon: HtkIcon.certificate,
             selected: selected == _Section.system,
             onTap: () => select(_Section.system),
+            tooltip: 'System setup',
           ),
           const Spacer(),
+          RailButton(
+            key: const ValueKey('rail-appearance'),
+            icon: HtkIcon.contrast,
+            onTap: appearance == null
+                ? null
+                : () => unawaited(appearance.toggle(platform)),
+            tooltip: 'Switch to $nextTheme theme',
+            shortcut: appearance?.mode.label ?? 'System',
+          ),
           RailButton(
             key: const ValueKey('rail-devices'),
             icon: HtkIcon.device,
             selected: selected == _Section.devices,
             onTap: () => select(_Section.devices),
+            tooltip: 'Devices',
           ),
           RailButton(
             key: const ValueKey('rail-settings'),
             icon: HtkIcon.settings,
             selected: selected == _Section.settings,
             onTap: () => select(_Section.settings),
+            tooltip: 'Settings',
           ),
         ],
       ),
@@ -3323,7 +3377,11 @@ class _SetupOverlay extends StatelessWidget {
                   children: [
                     const HtkLabel('System integration'),
                     const Spacer(),
-                    RailButton(icon: HtkIcon.close, onTap: onClose),
+                    RailButton(
+                      icon: HtkIcon.close,
+                      onTap: onClose,
+                      tooltip: 'Close',
+                    ),
                   ],
                 ),
                 const SizedBox(height: HtkSpace.x3),
@@ -3496,6 +3554,7 @@ class _SettingsPage extends StatefulWidget {
     required this.daemonVersion,
     required this.daemonManaged,
     required this.daemonPid,
+    required this.appearance,
   });
 
   final String? proxyHost;
@@ -3509,6 +3568,7 @@ class _SettingsPage extends StatefulWidget {
   final String? daemonVersion;
   final bool daemonManaged;
   final int? daemonPid;
+  final AppearanceController appearance;
 
   @override
   State<_SettingsPage> createState() => _SettingsPageState();
@@ -3750,6 +3810,52 @@ class _SettingsPageState extends State<_SettingsPage> {
                             ? c.signal
                             : c.textTertiary,
                       ),
+                      const SizedBox(height: HtkSpace.x4),
+                      Text(
+                        'Appearance',
+                        style: HtkType.title.copyWith(color: c.textPrimary),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Theme changes apply immediately. System follows the '
+                        'macOS appearance; the rail toggle switches between '
+                        'dark and light.',
+                        style: HtkType.body.copyWith(color: c.textTertiary),
+                      ),
+                      const SizedBox(height: HtkSpace.x3),
+                      ListenableBuilder(
+                        listenable: widget.appearance,
+                        builder: (context, _) {
+                          final mode = widget.appearance.mode;
+                          return Row(
+                            children: [
+                              for (final choice in AppThemeMode.values) ...[
+                                HtkButton(
+                                  key: ValueKey('settings-theme-${choice.id}'),
+                                  label: choice.label,
+                                  kind: mode == choice
+                                      ? HtkButtonKind.signal
+                                      : HtkButtonKind.outline,
+                                  tooltip: choice.description,
+                                  onPressed: () => unawaited(
+                                    widget.appearance.setMode(choice),
+                                  ),
+                                ),
+                                if (choice != AppThemeMode.values.last)
+                                  const SizedBox(width: HtkSpace.x2),
+                              ],
+                            ],
+                          );
+                        },
+                      ),
+                      if (widget.appearance.saveError != null) ...[
+                        const SizedBox(height: HtkSpace.x1),
+                        Text(
+                          'The theme applies now but could not be saved: '
+                          '${widget.appearance.saveError}',
+                          style: HtkType.body.copyWith(color: c.warn),
+                        ),
+                      ],
                       const SizedBox(height: HtkSpace.x4),
                       Text(
                         'Application',
@@ -4296,7 +4402,11 @@ class _SessionsOverlayState extends State<_SessionsOverlay> {
                       onPressed: widget.onImportHar,
                     ),
                     const SizedBox(width: HtkSpace.x2),
-                    RailButton(icon: HtkIcon.close, onTap: widget.onClose),
+                    RailButton(
+                      icon: HtkIcon.close,
+                      onTap: widget.onClose,
+                      tooltip: 'Close sessions',
+                    ),
                   ],
                 ),
                 const SizedBox(height: HtkSpace.x3),

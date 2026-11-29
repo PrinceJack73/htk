@@ -6,14 +6,17 @@ import 'design/tokens.dart';
 import 'screens/live_capture_screen.dart';
 import 'src/daemon/daemon_supervisor.dart';
 import 'src/platform/app_shell.dart';
+import 'src/ui/appearance.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   // Native menu-bar shell: no-op on non-macOS or when the Runner side is
   // missing, so the app still runs in tests and dev builds.
   final shell = AppShell();
   final supervisor = DaemonSupervisor();
+  final store = AppearanceStore();
+  final appearance = AppearanceController(mode: store.load(), store: store);
   unawaited(shell.init());
 
   // Self-contained startup: adopt a daemon that is already listening, or spawn
@@ -21,7 +24,13 @@ void main() {
   // connect when the supervisor reports the daemon ready.
   unawaited(supervisor.ensureRunning());
 
-  runApp(HtkApp(appShell: shell, daemonSupervisor: supervisor));
+  runApp(
+    HtkApp(
+      appShell: shell,
+      daemonSupervisor: supervisor,
+      appearance: appearance,
+    ),
+  );
 }
 
 /// Live app root: reads traffic from the daemon.
@@ -29,28 +38,57 @@ void main() {
 /// Deliberately a [WidgetsApp] rather than `MaterialApp`: HTK2 has no Material
 /// surface anywhere in the product. The static Phase 0 design lives in
 /// `lib/design_main.dart` and is used only by the golden test.
-class HtkApp extends StatelessWidget {
-  const HtkApp({super.key, this.appShell, this.daemonSupervisor});
+class HtkApp extends StatefulWidget {
+  const HtkApp({
+    super.key,
+    this.appShell,
+    this.daemonSupervisor,
+    this.appearance,
+  });
 
   final AppShell? appShell;
   final DaemonSupervisor? daemonSupervisor;
 
+  /// Appearance preference. A default (system) controller is created when
+  /// omitted, which keeps tests and tooling free of `~/.htk` file access.
+  final AppearanceController? appearance;
+
+  @override
+  State<HtkApp> createState() => _HtkAppState();
+}
+
+class _HtkAppState extends State<HtkApp> {
+  late final AppearanceController _appearance =
+      widget.appearance ?? AppearanceController();
+
+  @override
+  void dispose() {
+    if (widget.appearance == null) _appearance.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
-    return WidgetsApp(
-      title: 'HTK',
-      color: const Color(0xFF0A0B0D),
-      debugShowCheckedModeBanner: false,
-      builder: (context, child) {
-        return HtkThemeScope(
-          brightness: Brightness.dark,
-          child: DefaultTextStyle(
-            style: HtkType.body.copyWith(color: const Color(0xFFE8EAED)),
-            child: LiveCaptureScreen(
-              appShell: appShell,
-              daemonSupervisor: daemonSupervisor,
-            ),
-          ),
+    return ListenableBuilder(
+      listenable: _appearance,
+      builder: (context, _) {
+        final platform =
+            WidgetsBinding.instance.platformDispatcher.platformBrightness;
+        final palette = HtkPalettes.of(_appearance.resolve(platform));
+        return WidgetsApp(
+          title: 'HTK',
+          color: palette.canvas,
+          debugShowCheckedModeBanner: false,
+          builder: (context, child) {
+            return HtkThemeHost(
+              appearance: _appearance,
+              child: LiveCaptureScreen(
+                appShell: widget.appShell,
+                daemonSupervisor: widget.daemonSupervisor,
+                appearance: _appearance,
+              ),
+            );
+          },
         );
       },
     );

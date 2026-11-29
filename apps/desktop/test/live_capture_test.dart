@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:fixnum/fixnum.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -21,6 +22,7 @@ import 'package:htk_desktop/src/editor/monaco_pane.dart';
 import 'package:htk_desktop/src/platform/app_shell.dart';
 import 'package:htk_desktop/src/platform/macos_system.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart';
+import 'package:htk_desktop/src/ui/appearance.dart';
 import 'package:htk_desktop/src/ui/capture_filter.dart';
 
 class _FakeClient implements CaptureClient {
@@ -525,6 +527,7 @@ Widget _liveScreen(
   MonacoController? bodyController,
   AppShell? appShell,
   DaemonSupervisor? supervisor,
+  AppearanceController? appearance,
   Future<LiveCaptureSource> Function()? connect,
 }) => HtkThemeScope(
   brightness: Brightness.dark,
@@ -540,6 +543,7 @@ Widget _liveScreen(
         viewsPath: viewsPath,
         appShell: appShell,
         daemonSupervisor: supervisor,
+        appearance: appearance,
       ),
     ),
   ),
@@ -4202,6 +4206,91 @@ void main() {
     expect(find.textContaining('Starting htk daemon'), findsNothing);
     expect(find.textContaining('capture'), findsWidgets);
     expect(online.connected, isTrue);
+  });
+
+  testWidgets('switches dark/light from Settings and the rail', (tester) async {
+    tester.view.physicalSize = const Size(1440, 1000);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final dir = Directory.systemTemp.createTempSync('htk-theme-widget-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final store = AppearanceStore(path: '${dir.path}/ui.json');
+    final appearance = AppearanceController(
+      mode: AppThemeMode.dark,
+      store: store,
+    );
+    addTearDown(appearance.dispose);
+
+    final source = LiveCaptureSource(_FakeClient());
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source, appearance: appearance));
+    await tester.pump();
+    await tester.pump();
+
+    // The rail toggle switches to light immediately.
+    await tester.tap(find.byKey(const ValueKey('rail-appearance')));
+    await tester.pump();
+    expect(appearance.mode, AppThemeMode.light);
+
+    // Settings offers all three choices; System follows the platform.
+    await tester.tap(find.byKey(const ValueKey('rail-appearance')));
+    await tester.pump();
+    expect(appearance.mode, AppThemeMode.dark);
+
+    await tester.tap(find.byKey(const ValueKey('rail-settings')));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('settings-theme-system')),
+    );
+    await tester.tap(find.byKey(const ValueKey('settings-theme-system')));
+    await tester.pump();
+    expect(appearance.mode, AppThemeMode.system);
+
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('settings-theme-light')),
+    );
+    await tester.tap(find.byKey(const ValueKey('settings-theme-light')));
+    await tester.pump();
+    expect(appearance.mode, AppThemeMode.light);
+  });
+
+  testWidgets('rail buttons explain themselves on hover', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final source = LiveCaptureSource(_FakeClient());
+    await source.start();
+    // The production app runs under WidgetsApp; provide its Overlay so the
+    // tooltip can attach here too.
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Overlay(
+          initialEntries: [OverlayEntry(builder: (_) => _liveScreen(source))],
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.addPointer(location: Offset.zero);
+    await tester.pump();
+    await gesture.moveTo(
+      tester.getCenter(find.byKey(const ValueKey('rail-capture'))),
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump();
+
+    expect(find.text('Capture'), findsOneWidget);
+    await gesture.removePointer();
   });
 
   testWidgets('settings toggles drive the native app shell', (tester) async {

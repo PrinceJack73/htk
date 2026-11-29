@@ -1,0 +1,197 @@
+/// Hover tooltip for icon-only controls and shortcut hints.
+///
+/// Deliberately not Material's `Tooltip`: this uses the overlay directly so
+/// the bubble keeps the Obsidian & Signal surface, hairline and type ramp in
+/// both palettes.
+library;
+
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+
+import 'tokens.dart';
+
+/// Wraps [child] and shows [message] after [wait] while the pointer is over it.
+///
+/// The bubble is anchored under the target and aligns left, centre or right
+/// depending on the target's position, so rail buttons and right-edge close
+/// buttons both stay on screen.
+class HtkTooltip extends StatefulWidget {
+  const HtkTooltip({
+    super.key,
+    required this.message,
+    required this.child,
+    this.shortcut,
+    this.wait = const Duration(milliseconds: 350),
+    this.enabled = true,
+  });
+
+  final String message;
+
+  /// Optional keyboard hint rendered after the message, e.g. `⌘F`.
+  final String? shortcut;
+  final Widget child;
+  final Duration wait;
+  final bool enabled;
+
+  @override
+  State<HtkTooltip> createState() => _HtkTooltipState();
+}
+
+class _HtkTooltipState extends State<HtkTooltip> {
+  final OverlayPortalController _portal = OverlayPortalController();
+  final LayerLink _link = LayerLink();
+  Timer? _timer;
+  bool _hovering = false;
+  Alignment _targetAnchor = Alignment.bottomCenter;
+  Alignment _followerAnchor = Alignment.topCenter;
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  void _onEnter() {
+    if (!widget.enabled) return;
+    _hovering = true;
+    _timer?.cancel();
+    _timer = Timer(widget.wait, () {
+      if (!mounted || !_hovering) return;
+      _chooseAlignment();
+      _portal.show();
+    });
+  }
+
+  void _onExit() {
+    _hovering = false;
+    _timer?.cancel();
+    _timer = null;
+    if (_portal.isShowing) _portal.hide();
+  }
+
+  /// Keep the bubble inside the window: left/right near the edges, otherwise
+  /// centred under the target.
+  void _chooseAlignment() {
+    final box = context.findRenderObject();
+    final size = MediaQuery.maybeSizeOf(context);
+    if (box is! RenderBox || size == null || !box.hasSize) return;
+    final origin = box.localToGlobal(Offset.zero);
+    final center = origin.dx + box.size.width / 2;
+    const edge = 120.0;
+    if (center < edge) {
+      _targetAnchor = Alignment.bottomLeft;
+      _followerAnchor = Alignment.topLeft;
+    } else if (center > size.width - edge) {
+      _targetAnchor = Alignment.bottomRight;
+      _followerAnchor = Alignment.topRight;
+    } else {
+      _targetAnchor = Alignment.bottomCenter;
+      _followerAnchor = Alignment.topCenter;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Be a no-op outside an app shell (design spikes, embedded previews):
+    // OverlayPortal requires an Overlay ancestor.
+    if (!widget.enabled || Overlay.maybeOf(context) == null) {
+      return widget.child;
+    }
+    return OverlayPortal(
+      controller: _portal,
+      overlayChildBuilder: (context) {
+        return Positioned(
+          left: 0,
+          top: 0,
+          child: CompositedTransformFollower(
+            link: _link,
+            showWhenUnlinked: false,
+            targetAnchor: _targetAnchor,
+            followerAnchor: _followerAnchor,
+            offset: const Offset(0, 6),
+            child: _TooltipBubble(
+              message: widget.message,
+              shortcut: widget.shortcut,
+            ),
+          ),
+        );
+      },
+      child: CompositedTransformTarget(
+        link: _link,
+        child: MouseRegion(
+          onEnter: (_) => _onEnter(),
+          onExit: (_) => _onExit(),
+          child: Listener(onPointerDown: (_) => _onExit(), child: widget.child),
+        ),
+      ),
+    );
+  }
+}
+
+class _TooltipBubble extends StatelessWidget {
+  const _TooltipBubble({required this.message, this.shortcut});
+
+  final String message;
+  final String? shortcut;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return ExcludeSemantics(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 280),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+          decoration: BoxDecoration(
+            color: c.overlay,
+            border: Border.all(color: c.borderStrong),
+            borderRadius: const BorderRadius.all(HtkRadius.control),
+            boxShadow: const [
+              BoxShadow(
+                color: Color(0x33000000),
+                blurRadius: 12,
+                offset: Offset(0, 4),
+              ),
+            ],
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Flexible(
+                child: Text(
+                  message,
+                  style: HtkType.body.copyWith(
+                    color: c.textPrimary,
+                    fontSize: 12,
+                    height: 16 / 12,
+                  ),
+                ),
+              ),
+              if (shortcut != null) ...[
+                const SizedBox(width: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 5,
+                    vertical: 1,
+                  ),
+                  decoration: BoxDecoration(
+                    border: Border.all(color: c.hairline),
+                    borderRadius: const BorderRadius.all(HtkRadius.pill),
+                  ),
+                  child: Text(
+                    shortcut!,
+                    style: HtkType.numeric.copyWith(
+                      color: c.textTertiary,
+                      fontSize: 10,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

@@ -210,6 +210,13 @@ class AppShell extends ChangeNotifier {
     }
   }
 
+  /// Match the native window chrome (title bar, menus) to the app palette.
+  /// `system` clears the override so macOS follows its own appearance.
+  Future<void> setAppearance(String appearance) async {
+    if (!_isMacOS) return;
+    await _invokeQuietly('setAppearance', {'appearance': appearance});
+  }
+
   Future<void> openWindow() async {
     if (!_isMacOS) return;
     await _invokeQuietly('openWindow');
@@ -304,9 +311,9 @@ class AppShell extends ChangeNotifier {
     );
   }
 
-  Future<void> _invokeQuietly(String method) async {
+  Future<void> _invokeQuietly(String method, [Object? arguments]) async {
     try {
-      await _transport!.invokeMethod(method);
+      await _transport!.invokeMethod(method, arguments);
     } on MissingPluginException {
       // No native shell.
     } on PlatformException {

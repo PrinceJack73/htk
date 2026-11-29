@@ -53,13 +53,13 @@ class HtkPalette {
   final Color other;
 
   Color forMethod(String method) => switch (method.toUpperCase()) {
-        'GET' || 'HEAD' => get,
-        'POST' => post,
-        'PUT' => put,
-        'DELETE' => delete,
-        'PATCH' => patch,
-        _ => other,
-      };
+    'GET' || 'HEAD' => get,
+    'POST' => post,
+    'PUT' => put,
+    'DELETE' => delete,
+    'PATCH' => patch,
+    _ => other,
+  };
 
   /// Server status classes: 2xx signal, 3xx info, 4xx warn, 5xx danger.
   Color forStatus(int status) {
@@ -117,6 +117,15 @@ const _light = HtkPalette(
   patch: Color(0xFF7C3AED),
   other: Color(0xFF5A6270),
 );
+
+/// Palette lookup shared by the theme scope and app-level chrome.
+abstract final class HtkPalettes {
+  static const HtkPalette dark = _dark;
+  static const HtkPalette light = _light;
+
+  static HtkPalette of(Brightness brightness) =>
+      brightness == Brightness.dark ? dark : light;
+}
 
 /// Space scale (4 px grid).
 abstract final class HtkSpace {
@@ -227,7 +236,12 @@ abstract final class HtkType {
 /// Resolves the palette for the current brightness and exposes it via
 /// [HtkTheme.of]. Deliberately not a Material theme.
 class HtkTheme extends InheritedWidget {
-  const HtkTheme({super.key, required this.palette, required this.brightness, required super.child});
+  const HtkTheme({
+    super.key,
+    required this.palette,
+    required this.brightness,
+    required super.child,
+  });
 
   final HtkPalette palette;
   final Brightness brightness;
@@ -247,7 +261,11 @@ class HtkTheme extends InheritedWidget {
 
 /// Root theme provider.
 class HtkThemeScope extends StatelessWidget {
-  const HtkThemeScope({super.key, required this.brightness, required this.child});
+  const HtkThemeScope({
+    super.key,
+    required this.brightness,
+    required this.child,
+  });
 
   final Brightness brightness;
   final Widget child;
@@ -255,7 +273,7 @@ class HtkThemeScope extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return HtkTheme(
-      palette: brightness == Brightness.dark ? _dark : _light,
+      palette: HtkPalettes.of(brightness),
       brightness: brightness,
       child: child,
     );

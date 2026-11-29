@@ -323,6 +323,7 @@ class CaptureViewsPanel extends StatelessWidget {
                         key: const ValueKey('capture-views-close'),
                         icon: HtkIcon.close,
                         onTap: onClose,
+                        tooltip: 'Close saved views',
                       ),
                     ],
                   ),

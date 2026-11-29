@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 
 import 'icons.dart';
 import 'tokens.dart';
+import 'tooltip.dart';
 
 /// 1 px divider.
 class Hairline extends StatelessWidget {
@@ -120,6 +121,8 @@ class HtkButton extends StatefulWidget {
     this.onPressed,
     this.kind = HtkButtonKind.quiet,
     this.trailing,
+    this.tooltip,
+    this.shortcut,
   });
 
   final String label;
@@ -127,6 +130,12 @@ class HtkButton extends StatefulWidget {
   final VoidCallback? onPressed;
   final HtkButtonKind kind;
   final Widget? trailing;
+
+  /// Hover hint; defaults to nothing because the label is already visible.
+  final String? tooltip;
+
+  /// Keyboard hint shown with [tooltip], e.g. `⌘F`.
+  final String? shortcut;
 
   @override
   State<HtkButton> createState() => _HtkButtonState();
@@ -152,7 +161,7 @@ class _HtkButtonState extends State<HtkButton> {
       ),
     };
 
-    return MouseRegion(
+    final button = MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
@@ -186,6 +195,12 @@ class _HtkButtonState extends State<HtkButton> {
           ),
         ),
       ),
+    );
+    if (widget.tooltip == null && widget.shortcut == null) return button;
+    return HtkTooltip(
+      message: widget.tooltip ?? widget.label,
+      shortcut: widget.shortcut,
+      child: button,
     );
   }
 }
@@ -222,11 +237,20 @@ class RailButton extends StatefulWidget {
     this.onTap,
     this.badge,
     this.badgeKey,
+    this.tooltip,
+    this.shortcut,
   });
 
   final HtkIcon icon;
   final bool selected;
   final VoidCallback? onTap;
+
+  /// Icon-only buttons have no visible label: this is shown on hover and is
+  /// also their accessibility label.
+  final String? tooltip;
+
+  /// Optional keyboard hint shown with [tooltip].
+  final String? shortcut;
 
   /// Optional small count in the corner (for example pending breakpoints).
   final int? badge;
@@ -245,7 +269,7 @@ class _RailButtonState extends State<RailButton> {
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
     final badge = widget.badge ?? 0;
-    return MouseRegion(
+    final button = MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
@@ -299,6 +323,18 @@ class _RailButtonState extends State<RailButton> {
         ),
       ),
     );
+    final label = widget.tooltip;
+    if (label == null) return button;
+    return Semantics(
+      label: label,
+      button: true,
+      selected: widget.selected,
+      child: HtkTooltip(
+        message: label,
+        shortcut: widget.shortcut,
+        child: button,
+      ),
+    );
   }
 }
 
@@ -310,6 +346,7 @@ class HtkTab extends StatelessWidget {
     required this.selected,
     this.count,
     this.onTap,
+    this.tooltip,
   });
 
   final String label;
@@ -317,10 +354,13 @@ class HtkTab extends StatelessWidget {
   final int? count;
   final VoidCallback? onTap;
 
+  /// Optional hover hint for tabs whose label needs more context.
+  final String? tooltip;
+
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
-    return GestureDetector(
+    final tab = GestureDetector(
       onTap: onTap,
       child: Container(
         height: 32,
@@ -353,6 +393,9 @@ class HtkTab extends StatelessWidget {
         ),
       ),
     );
+    final hint = tooltip;
+    if (hint == null) return tab;
+    return HtkTooltip(message: hint, child: tab);
   }
 }
 
@@ -365,17 +408,21 @@ class HtkToggle extends StatelessWidget {
     required this.value,
     required this.onChanged,
     this.semanticLabel,
+    this.tooltip,
   });
 
   final bool value;
   final ValueChanged<bool>? onChanged;
   final String? semanticLabel;
 
+  /// Optional hover hint; the visible row label usually says enough.
+  final String? tooltip;
+
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
     final enabled = onChanged != null;
-    return Semantics(
+    final toggle = Semantics(
       label: semanticLabel,
       toggled: value,
       enabled: enabled,
@@ -415,5 +462,8 @@ class HtkToggle extends StatelessWidget {
         ),
       ),
     );
+    final hint = tooltip;
+    if (hint == null) return toggle;
+    return HtkTooltip(message: hint, child: toggle);
   }
 }

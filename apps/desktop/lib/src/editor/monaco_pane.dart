@@ -6,10 +6,13 @@
 /// 2 MB body is not shipped over the bridge on every keystroke.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/widgets.dart';
 import 'package:webview_flutter/webview_flutter.dart';
+
+import '../../design/tokens.dart';
 
 /// Page wrapper for the bundled Monaco distribution. Declared as a directory
 /// asset in pubspec.yaml; `vs/` is resolved relative to it.
@@ -54,6 +57,9 @@ class _MonacoPaneState extends State<MonacoPane> {
   late final WebViewController _web;
   bool _ready = false;
   String _applied = '';
+  Brightness? _brightness;
+
+  Brightness get _currentBrightness => _brightness ?? Brightness.dark;
 
   @override
   void initState() {
@@ -90,10 +96,20 @@ class _MonacoPaneState extends State<MonacoPane> {
       ..loadFlutterAsset(_monacoAsset);
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final next = HtkTheme.of(context).brightness;
+    if (_brightness == next) return;
+    _brightness = next;
+    if (_ready) unawaited(_applyTheme());
+  }
+
   Future<void> _startEditor() async {
     final config = jsonEncode({
       'language': widget.language,
       'readOnly': widget.readOnly,
+      'theme': _currentBrightness == Brightness.light ? 'light' : 'dark',
     });
     await _web.runJavaScript(
       'window.startEditor && window.startEditor($config);',
@@ -107,9 +123,7 @@ class _MonacoPaneState extends State<MonacoPane> {
       oldWidget.controller?._detach(this);
       widget.controller?._attach(this);
     }
-    if (widget.text != oldWidget.text &&
-        widget.text != _applied &&
-        _ready) {
+    if (widget.text != oldWidget.text && widget.text != _applied && _ready) {
       writeValue(widget.text);
     }
   }
@@ -118,6 +132,13 @@ class _MonacoPaneState extends State<MonacoPane> {
   void dispose() {
     widget.controller?._detach(this);
     super.dispose();
+  }
+
+  Future<void> _applyTheme() async {
+    final name = _currentBrightness == Brightness.light ? 'light' : 'dark';
+    await _web.runJavaScript(
+      'window.setTheme && window.setTheme(${jsonEncode(name)});',
+    );
   }
 
   Future<void> writeValue(String text) async {

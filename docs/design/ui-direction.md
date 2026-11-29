@@ -21,6 +21,10 @@ HTK2 must feel like a **precision instrument**: dense, quiet, keyboard-first, fa
 ## Palette
 
 Dark is the default; light is a first-class theme, not an afterthought.
+The appearance preference is System / Dark / Light, persisted in
+`~/.htk/ui.json`; System follows the macOS appearance, the rail contrast
+button flips dark/light instantly, and Settings exposes all three. The native
+window chrome and the bundled Monaco editor follow the same choice.
 
 | Token | Dark | Light | Use |
 |---|---|---|---|
@@ -73,6 +77,7 @@ Body/URL text is **always monospace** — it is data, and alignment matters more
 |---|---|---|
 | `HtkCommandBar` | `AppBar` | 44 px, inline global filter, capture toggle, live counter |
 | `HtkIconRail` | `NavigationRail` | 48 px, tooltip on hover, no labels |
+| `HtkTooltip` | Material `Tooltip` | Overlay-anchored hint in the current palette, 350 ms hover delay, optional shortcut chip; also the accessibility label for icon-only controls |
 | `HtkSplit` | `Row` + manual | Draggable 1 px dividers, double-click to reset |
 | `HtkDataGrid` | `DataTable` | Virtualized, resizable columns, sticky header |
 | `MethodPill` | `Chip` | 3 px radius, 10 px mono uppercase, 8% tinted background |
