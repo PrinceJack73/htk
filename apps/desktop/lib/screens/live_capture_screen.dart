@@ -17,9 +17,12 @@ import '../design/icons.dart';
 import '../design/primitives.dart';
 import '../design/text_field.dart';
 import '../design/tokens.dart';
+import '../src/app_version.dart';
 import '../src/daemon/daemon_launcher.dart';
+import '../src/daemon/daemon_supervisor.dart';
 import '../src/daemon/live_capture.dart';
 import '../src/editor/monaco_pane.dart';
+import '../src/platform/app_shell.dart';
 import '../src/platform/macos_system.dart';
 import '../src/proto/htk.pb.dart';
 import '../src/ui/app_settings.dart';
@@ -58,6 +61,8 @@ class LiveCaptureScreen extends StatefulWidget {
     this.monacoEnabled = true,
     this.bodyController,
     this.viewsPath,
+    this.appShell,
+    this.daemonSupervisor,
   });
 
   /// Overridable for tests and for pointing at a different daemon.
@@ -65,6 +70,12 @@ class LiveCaptureScreen extends StatefulWidget {
 
   /// Overridable for tests; defaults to probing/launching the daemon binary.
   final Future<DaemonLaunchResult> Function()? startDaemon;
+
+  /// Native menu-bar/login-item bridge. Created as a no-op when omitted.
+  final AppShell? appShell;
+
+  /// Supervises the bundled daemon. Created (but not started) when omitted.
+  final DaemonSupervisor? daemonSupervisor;
 
   /// System integration (proxy/trust); injectable for tests.
   final SystemIntegration? system;
@@ -123,6 +134,18 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   String? _orphanService;
   bool _proxyEnabledByUs = false;
   late final AppLifecycleListener _lifecycle;
+
+  /// Native shell (menu bar, login item) and the daemon supervisor. Both are
+  /// created as inert defaults when the app root did not inject them.
+  late final AppShell _shell = widget.appShell ?? AppShell.unavailable();
+  late final DaemonSupervisor _supervisor =
+      widget.daemonSupervisor ?? DaemonSupervisor();
+  late final bool _ownsSupervisor = widget.daemonSupervisor == null;
+
+  /// Set once a supervisor start has triggered a reconnect, so a daemon that
+  /// keeps failing does not loop the UI through connect attempts.
+  bool _supervisorRetried = false;
+  String? _daemonVersion;
   String? _setupError;
   String? _service;
   ProxyStatus? _proxy;
@@ -193,6 +216,11 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     super.initState();
     _scroll.addListener(_onScrollChanged);
     _lifecycle = AppLifecycleListener(onExitRequested: _handleExitRequested);
+    _shell.onAction = _onShellAction;
+    unawaited(_shell.init());
+    _supervisor.addListener(_onSupervisorChanged);
+    unawaited(_loadDaemonVersion());
+    unawaited(_syncShell());
     unawaited(_loadViews());
     _connect();
   }
@@ -212,6 +240,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       });
       _lastRowCount = source.rows.length;
       _syncPausePolling();
+      unawaited(_syncShell());
       unawaited(_refreshSystem());
     } catch (exception) {
       if (!mounted) return;
@@ -287,7 +316,76 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         // Best effort: the exit must not be blocked by a failed prompt.
       }
     }
+    // Stop only a daemon this app started; a user-run daemon keeps serving.
+    try {
+      await _supervisor.stopOwned();
+    } catch (_) {
+      // Quitting must never hang on process cleanup.
+    }
     return AppExitResponse.exit;
+  }
+
+  /// Menu actions from the native status item.
+  void _onShellAction(AppShellAction action) {
+    switch (action) {
+      case AppShellAction.pause:
+        unawaited(_source?.pause() ?? Future<void>.value());
+      case AppShellAction.resume:
+        unawaited(_source?.resume() ?? Future<void>.value());
+      case AppShellAction.toggleProxy:
+        unawaited(_toggleProxy());
+      case AppShellAction.openWindow:
+        // Native already ordered the window front; keep the current section.
+        break;
+      case AppShellAction.quit:
+        unawaited(_quitFromShell());
+    }
+  }
+
+  /// Quit initiated from the menu: run the same cleanup as Cmd+Q, then let the
+  /// native shell terminate the app.
+  Future<void> _quitFromShell() async {
+    await _handleExitRequested();
+    await _shell.terminateApp();
+  }
+
+  void _onSupervisorChanged() {
+    if (!mounted) return;
+    unawaited(_syncShell());
+    final supervised = _supervisor.running || _supervisor.owned;
+    if (!supervised) {
+      _supervisorRetried = false;
+      return;
+    }
+    final source = _source;
+    if (source == null ||
+        source.connected ||
+        _connecting ||
+        _supervisorRetried) {
+      return;
+    }
+    // The supervisor brought a daemon up after the first connect failed (the
+    // common cold-start case); retry once so the app lands on capture.
+    _supervisorRetried = true;
+    unawaited(_retry());
+  }
+
+  Future<void> _loadDaemonVersion() async {
+    final version = await _supervisor.daemonVersion();
+    if (!mounted || version == null) return;
+    setState(() => _daemonVersion = version);
+  }
+
+  /// Mirror recording/pause/proxy state into the status-item menu.
+  Future<void> _syncShell() async {
+    final source = _source;
+    final daemon = source?.daemon;
+    final proxyOn = daemon != null && (_proxy?.enabled ?? false);
+    await _shell.updateCapture(
+      recording: source?.recording ?? false,
+      pausedCount: _pausedCount,
+      systemProxy: proxyOn,
+    );
   }
 
   void _onSourceChanged() {
@@ -297,6 +395,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       unawaited(_checkOrphanProxy());
     }
     _syncPausePolling();
+    unawaited(_syncShell());
     final source = _source;
     final filtered = _filter.isActive ? _filteredRows : null;
     final count = filtered?.length ?? source?.rows.length ?? 0;
@@ -392,6 +491,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         _paused = const [];
         _pausedCount = 0;
         if (mounted) setState(() {});
+        unawaited(_syncShell());
       }
       return;
     }
@@ -448,6 +548,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       _pausedCount = count;
       if (switching) _section = _Section.paused;
     });
+    unawaited(_syncShell());
   }
 
   /// Rail selection. Capture state lives on the screen (source, filter,
@@ -624,13 +725,20 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       _startingDaemon = true;
       _error = null;
     });
-    final result = await (widget.startDaemon ?? launchDaemon)();
+    final started = widget.startDaemon != null
+        ? await widget.startDaemon!()
+        : await _supervisor.ensureRunning().then(
+            (result) => DaemonLaunchResult(
+              started: result.started,
+              message: result.message,
+            ),
+          );
     if (!mounted) return;
     setState(() {
       _startingDaemon = false;
-      if (!result.started) _error = result.message;
+      if (!started.started) _error = started.message;
     });
-    if (result.started) {
+    if (started.started) {
       await _retry();
     }
   }
@@ -644,6 +752,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _hostFilterFocus.dispose();
     _viewNameController.dispose();
     _lifecycle.dispose();
+    _shell.onAction = null;
+    _supervisor.removeListener(_onSupervisorChanged);
+    if (_ownsSupervisor) _supervisor.dispose();
     _headerDraft?.dispose();
     _source?.removeListener(_onSourceChanged);
     _source?.dispose();
@@ -1038,6 +1149,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         _trusted = trusted;
         _setupBusy = false;
       });
+      unawaited(_syncShell());
     } catch (exception) {
       if (!mounted) return;
       setState(() {
@@ -1275,6 +1387,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           viewsPath: _viewsStore.path,
           connected: source?.connected ?? false,
           client: source?.client,
+          shell: _shell,
+          daemonVersion: _daemonVersion,
+          daemonManaged: _supervisor.owned,
+          daemonPid: _supervisor.pid,
         );
     }
   }
@@ -3354,6 +3470,10 @@ class _SettingsPage extends StatefulWidget {
     required this.viewsPath,
     required this.connected,
     required this.client,
+    required this.shell,
+    required this.daemonVersion,
+    required this.daemonManaged,
+    required this.daemonPid,
   });
 
   final String? proxyHost;
@@ -3363,6 +3483,10 @@ class _SettingsPage extends StatefulWidget {
   final String viewsPath;
   final bool connected;
   final CaptureClient? client;
+  final AppShell shell;
+  final String? daemonVersion;
+  final bool daemonManaged;
+  final int? daemonPid;
 
   @override
   State<_SettingsPage> createState() => _SettingsPageState();
@@ -3387,11 +3511,18 @@ class _SettingsPageState extends State<_SettingsPage> {
   void initState() {
     super.initState();
     _apply(AppSettings.defaults);
+    widget.shell.addListener(_onShellChanged);
+    unawaited(widget.shell.refresh());
     unawaited(_load());
+  }
+
+  void _onShellChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    widget.shell.removeListener(_onShellChanged);
     for (final controller in [
       _maxSessions,
       _maxSessionExchanges,
@@ -3519,6 +3650,8 @@ class _SettingsPageState extends State<_SettingsPage> {
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
+    final shell = widget.shell;
+    final shellState = shell.state;
     final endpoint = widget.proxyHost == null || widget.proxyHost!.isEmpty
         ? 'Not connected'
         : '${widget.proxyHost}:${widget.proxyPort ?? 0}';
@@ -3579,9 +3712,74 @@ class _SettingsPageState extends State<_SettingsPage> {
                       ),
                       const Hairline(),
                       _SettingsRow(
-                        label: 'Daemon version',
-                        value: 'Not reported by this daemon',
+                        key: const ValueKey('settings-app-version'),
+                        label: 'App version',
+                        value: '$htkAppVersion ($htkAppBuildNumber)',
                       ),
+                      const Hairline(),
+                      _SettingsRow(
+                        key: const ValueKey('settings-daemon-version'),
+                        label: 'Daemon version',
+                        value: widget.daemonVersion ?? 'Not reported',
+                        trailing: widget.daemonManaged
+                            ? 'Managed (pid ${widget.daemonPid ?? '?'})'
+                            : 'External',
+                        trailingColor: widget.daemonManaged
+                            ? c.signal
+                            : c.textTertiary,
+                      ),
+                      const SizedBox(height: HtkSpace.x4),
+                      Text(
+                        'Application',
+                        style: HtkType.title.copyWith(color: c.textPrimary),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Menu bar and login behaviour applies immediately. '
+                        'Menu bar mode hides the Dock icon; close-to-tray keeps '
+                        'HTK running when the window is closed.',
+                        style: HtkType.body.copyWith(color: c.textTertiary),
+                      ),
+                      const SizedBox(height: HtkSpace.x3),
+                      _SettingsToggle(
+                        key: const ValueKey('settings-launch-at-login'),
+                        label: 'Launch at login',
+                        hint: shellState.launchAtLoginSupported
+                            ? 'Start HTK when you log in'
+                            : 'Requires macOS 13 or later',
+                        value: shellState.launchAtLogin,
+                        enabled:
+                            shellState.available &&
+                            shellState.launchAtLoginSupported,
+                        onChanged: (value) =>
+                            unawaited(shell.setLaunchAtLogin(value)),
+                      ),
+                      _SettingsToggle(
+                        key: const ValueKey('settings-menu-bar-mode'),
+                        label: 'Menu bar mode',
+                        hint: 'Hide the Dock icon, keep the status item',
+                        value: shellState.menuBarMode,
+                        enabled: shellState.available,
+                        onChanged: (value) =>
+                            unawaited(shell.setMenuBarMode(value)),
+                      ),
+                      _SettingsToggle(
+                        key: const ValueKey('settings-close-to-tray'),
+                        label: 'Close to tray',
+                        hint: 'Keep running when the window is closed',
+                        value: shellState.closeToTray,
+                        enabled: shellState.available,
+                        onChanged: (value) =>
+                            unawaited(shell.setCloseToTray(value)),
+                      ),
+                      if (!shellState.available) ...[
+                        const SizedBox(height: HtkSpace.x1),
+                        Text(
+                          'The native menu bar shell is unavailable in this '
+                          'build.',
+                          style: HtkType.body.copyWith(color: c.textTertiary),
+                        ),
+                      ],
                       const SizedBox(height: HtkSpace.x4),
                       Row(
                         children: [
@@ -3799,6 +3997,7 @@ class _SettingsField extends StatelessWidget {
 
 class _SettingsRow extends StatelessWidget {
   const _SettingsRow({
+    super.key,
     required this.label,
     required this.value,
     this.trailing,
@@ -3836,6 +4035,59 @@ class _SettingsRow extends StatelessWidget {
               ),
             ),
           ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Label + switch row for app-level (non-daemon) preferences.
+class _SettingsToggle extends StatelessWidget {
+  const _SettingsToggle({
+    super.key,
+    required this.label,
+    required this.hint,
+    required this.value,
+    required this.enabled,
+    required this.onChanged,
+  });
+
+  final String label;
+  final String hint;
+  final bool value;
+  final bool enabled;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: HtkSpace.x1),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 200,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                HtkLabel(label),
+                Text(
+                  hint,
+                  style: HtkType.numeric.copyWith(color: c.textTertiary),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: HtkToggle(
+                value: value,
+                onChanged: enabled ? onChanged : null,
+                semanticLabel: label,
+              ),
+            ),
+          ),
         ],
       ),
     );

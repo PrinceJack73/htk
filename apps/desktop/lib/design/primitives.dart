@@ -8,7 +8,12 @@ import 'tokens.dart';
 
 /// 1 px divider.
 class Hairline extends StatelessWidget {
-  const Hairline({super.key, this.axis = Axis.horizontal, this.color, this.indent = 0});
+  const Hairline({
+    super.key,
+    this.axis = Axis.horizontal,
+    this.color,
+    this.indent = 0,
+  });
 
   final Axis axis;
   final Color? color;
@@ -18,7 +23,11 @@ class Hairline extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = color ?? HtkTheme.of(context).c.hairline;
     return axis == Axis.horizontal
-        ? Container(height: 1, margin: EdgeInsets.only(left: indent), color: c)
+        ? Container(
+            height: 1,
+            margin: EdgeInsets.only(left: indent),
+            color: c,
+          )
         : Container(width: 1, color: c);
   }
 }
@@ -76,7 +85,9 @@ class StatusCode extends StatelessWidget {
   Widget build(BuildContext context) {
     return Text(
       '$status',
-      style: HtkType.numeric.copyWith(color: HtkTheme.of(context).c.forStatus(status)),
+      style: HtkType.numeric.copyWith(
+        color: HtkTheme.of(context).c.forStatus(status),
+      ),
     );
   }
 }
@@ -130,15 +141,15 @@ class _HtkButtonState extends State<HtkButton> {
     final (bg, fg, border) = switch (widget.kind) {
       HtkButtonKind.signal => (c.signal, c.canvas, c.signal),
       HtkButtonKind.outline => (
-          _hovered ? c.raised : const Color(0x00000000),
-          c.textPrimary,
-          c.borderStrong,
-        ),
+        _hovered ? c.raised : const Color(0x00000000),
+        c.textPrimary,
+        c.borderStrong,
+      ),
       HtkButtonKind.quiet => (
-          _hovered ? c.raised : const Color(0x00000000),
-          c.textSecondary,
-          const Color(0x00000000),
-        ),
+        _hovered ? c.raised : const Color(0x00000000),
+        c.textSecondary,
+        const Color(0x00000000),
+      ),
     };
 
     return MouseRegion(
@@ -151,7 +162,9 @@ class _HtkButtonState extends State<HtkButton> {
           duration: HtkMotion.hover,
           curve: HtkMotion.curve,
           height: HtkSize.hitTarget,
-          padding: EdgeInsets.symmetric(horizontal: widget.icon == null ? 10 : 8),
+          padding: EdgeInsets.symmetric(
+            horizontal: widget.icon == null ? 10 : 8,
+          ),
           decoration: BoxDecoration(
             color: bg,
             borderRadius: const BorderRadius.all(HtkRadius.control),
@@ -192,7 +205,10 @@ class KeyHint extends StatelessWidget {
         border: Border.all(color: c.hairline),
         borderRadius: const BorderRadius.all(HtkRadius.pill),
       ),
-      child: Text(text, style: HtkType.numeric.copyWith(color: c.textTertiary, fontSize: 10)),
+      child: Text(
+        text,
+        style: HtkType.numeric.copyWith(color: c.textTertiary, fontSize: 10),
+      ),
     );
   }
 }
@@ -243,8 +259,8 @@ class _RailButtonState extends State<RailButton> {
             color: widget.selected
                 ? c.signalDim
                 : _hovered
-                    ? c.raised
-                    : const Color(0x00000000),
+                ? c.raised
+                : const Color(0x00000000),
             borderRadius: const BorderRadius.all(HtkRadius.control),
           ),
           child: Stack(
@@ -328,9 +344,74 @@ class HtkTab extends StatelessWidget {
             ),
             if (count != null) ...[
               const SizedBox(width: 6),
-              Text('$count', style: HtkType.numeric.copyWith(color: c.textTertiary)),
+              Text(
+                '$count',
+                style: HtkType.numeric.copyWith(color: c.textTertiary),
+              ),
             ],
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 34 × 20 binary switch. No Material: a track and a 14 px knob.
+///
+/// The whole 28 px hit target is tappable; [onChanged] null disables it.
+class HtkToggle extends StatelessWidget {
+  const HtkToggle({
+    super.key,
+    required this.value,
+    required this.onChanged,
+    this.semanticLabel,
+  });
+
+  final bool value;
+  final ValueChanged<bool>? onChanged;
+  final String? semanticLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final enabled = onChanged != null;
+    return Semantics(
+      label: semanticLabel,
+      toggled: value,
+      enabled: enabled,
+      child: MouseRegion(
+        cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: enabled ? () => onChanged!(!value) : null,
+          child: Container(
+            width: 42,
+            height: HtkSize.hitTarget,
+            alignment: Alignment.centerLeft,
+            child: AnimatedContainer(
+              duration: HtkMotion.hover,
+              curve: HtkMotion.curve,
+              width: 34,
+              height: 20,
+              padding: const EdgeInsets.all(3),
+              alignment: value ? Alignment.centerRight : Alignment.centerLeft,
+              decoration: BoxDecoration(
+                color: value
+                    ? c.signal.withValues(alpha: enabled ? 1 : 0.4)
+                    : c.surface,
+                border: Border.all(color: value ? c.signal : c.borderStrong),
+                borderRadius: const BorderRadius.all(Radius.circular(10)),
+              ),
+              child: Container(
+                width: 14,
+                height: 14,
+                decoration: BoxDecoration(
+                  color: value ? c.canvas : c.textTertiary,
+                  shape: BoxShape.circle,
+                ),
+              ),
+            ),
+          ),
         ),
       ),
     );

@@ -212,9 +212,20 @@ always re-check inside the built `.app`.
 - Capture is best-effort under memory pressure: frame batches and body blobs are dropped whole when their
   bounded queues are full (`dropped_frames()` / `dropped_bodies()` + throttled warnings), and exchanges
   keep accurate byte counters without a body ref.
-- System integration is macOS-only; there is no tray/menu-bar mode, auto-update or signed distribution.
+- System integration is macOS-only. The self-contained app shell (bundled daemon supervisor, menu bar/tray, login item, close-to-tray) is documented in [app-shell.md](app-shell.md); there is no auto-update or signed distribution yet.
 - HTTP/3 is a **direct QUIC endpoint**, not a system-proxy path: request bodies stream with a `max_body_bytes` capture tee, breakpoints and response overrides work, and upstream h3 relies on Alt-Svc (no SVCB; bracketed IPv6 authorities are supported). WebSockets/extended CONNECT remain unsupported there because `h3` 0.0.8 cannot represent `:protocol=websocket` (CONNECT/upgrade answers 501), and there is no server push/0-RTT. The Settings page shows the endpoint (`DaemonStatus.h3_address`).
 - The mobile companion is a separate track, not part of desktop v1.
+
+## App shell
+
+`apps/desktop/lib/main.dart` now starts a `DaemonSupervisor` against
+`HTK.app/Contents/Resources/bin/htk` (falling back to `HTK_BIN`/cargo/homebrew),
+adopts a user-started daemon instead of duplicating it, restarts only an owned
+daemon after a crash, and stops that daemon on quit. The native `htk/shell`
+channel adds the status-item menu, `SMAppService` launch-at-login, menu-bar mode
+(Dock icon hidden) and close-to-tray; Settings exposes the toggles plus read-only
+app/daemon versions. Details, ownership table and manual verification steps:
+[app-shell.md](app-shell.md).
 
 ## Next
 
