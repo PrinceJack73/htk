@@ -3,7 +3,22 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.6.1] — 2026-11-29
+
+### Reliability
+
+- Startup diagnostics: the app writes `~/.htk/app.log` (timestamped start,
+  first-frame and uncaught Flutter/platform errors) so a packaged app launched
+  from Finder no longer fails silently.
+- A widget build failure now renders a visible “HTK hit a startup error” panel
+  with the message instead of a blank/grey window.
+- Native first-frame watchdog: if Flutter has not reported its first frame
+  after five seconds, the window is re-ordered, marked for layout/display and
+  redrawn; the event is logged. Reopening a hidden window also forces a redraw.
+- `appReady` shell message cancels the watchdog once the first frame renders.
+
 ## [0.6.0] — 2026-11-29
+
 
 ### API testing client (Phase 3)
 
