@@ -180,6 +180,38 @@ was healthy. Both entitlements files now set `com.apple.security.app-sandbox` to
 Note: `tool/live_smoke.sh` runs as an unsandboxed Dart process, so it cannot catch sandbox regressions —
 always re-check inside the built `.app`.
 
+## Packaging
+
+`apps/desktop/tool/package_macos.sh` (or `make package-macos`) builds the
+release daemon and Flutter app, bundles the daemon at
+`Contents/Resources/bin/htk`, stamps both versions from `pubspec.yaml`, signs,
+and writes a checksummed DMG to `dist/`:
+
+```sh
+make package-macos
+# dist/htk-0.1.0-1-macos-arm64.dmg
+# dist/htk-0.1.0-1-macos-arm64.dmg.sha256
+```
+
+- The default signature is ad-hoc (`codesign --sign -`, hardened runtime),
+  verified with `codesign --verify --deep --strict`. It runs on the build
+  machine but does not satisfy Gatekeeper elsewhere.
+- `CODESIGN_IDENTITY` selects a Developer ID; `APPLE_ID` + `TEAM_ID` +
+  `NOTARY_PASSWORD` or `NOTARY_PROFILE` additionally submit with `notarytool`,
+  staple the ticket and run `spctl`.
+- `SKIP_BUILD=1`, `SKIP_DMG=1`, `KEEP_SYMBOLS=1`, `BUILD_NAME`/`BUILD_NUMBER`
+  and `CARGO_TARGET_DIR` are supported; the script refuses non-macOS hosts.
+- Full layout, signing/notarization variables, verification commands and the
+  unsigned-install caveat live in [`docs/packaging.md`](../packaging.md).
+- Manual CI: `.github/workflows/release-macos.yml` (`workflow_dispatch`) runs
+  the same script and uploads `dist/*`; no secrets are needed for unsigned.
+
+Remaining distribution limits: builds are **unsigned by default**, Apple
+Silicon/Intel artifacts are built separately (no universal binary), the app is
+macOS-only, and there is no auto-update, Sparkle feed, DMG background/licence
+pane or Mac App Store path. The app is not sandboxed and the bundle is not
+hardened against tampering beyond the code signature.
+
 ## Gaps
 
 - Navigation is a single rail selecting content pages (Capture, Rules, Paused, System, Devices,
@@ -212,7 +244,9 @@ always re-check inside the built `.app`.
 - Capture is best-effort under memory pressure: frame batches and body blobs are dropped whole when their
   bounded queues are full (`dropped_frames()` / `dropped_bodies()` + throttled warnings), and exchanges
   keep accurate byte counters without a body ref.
-- System integration is macOS-only; there is no tray/menu-bar mode, auto-update or signed distribution.
+- System integration is macOS-only; there is no tray/menu-bar mode or auto-update. Packaging exists
+  (`docs/packaging.md`) but builds are ad-hoc signed by default and only signed/notarized when the
+  release env vars are provided.
 - HTTP/3 is a **direct QUIC endpoint**, not a system-proxy path: request bodies stream with a `max_body_bytes` capture tee, breakpoints and response overrides work, and upstream h3 relies on Alt-Svc (no SVCB; bracketed IPv6 authorities are supported). WebSockets/extended CONNECT remain unsupported there because `h3` 0.0.8 cannot represent `:protocol=websocket` (CONNECT/upgrade answers 501), and there is no server push/0-RTT. The Settings page shows the endpoint (`DaemonStatus.h3_address`).
 - The mobile companion is a separate track, not part of desktop v1.
 

@@ -1,5 +1,6 @@
 # build output
 core/target/
+dist/
 apps/desktop/build/
 apps/desktop/.dart_tool/
 apps/desktop/.flutter-plugins*
