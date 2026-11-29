@@ -2,12 +2,20 @@
 
 Cross-platform HTTP/TLS debugging proxy: Rust core, Flutter UI, Android + iOS companions.
 
-**Status:** v0.7.2 — desktop v1 feature-complete. The macOS app (Flutter UI + bundled
+**Status:** v0.8.0 — desktop v1 feature-complete. The macOS app (Flutter UI + bundled
 universal `htk` daemon), live capture/inspection, rules, breakpoints, sessions/HAR,
 WebSocket tooling, system proxy/CA integration and the API testing client
 (collections, environments/Keychain, Postman/OpenAPI import, in-app and headless
 runners) are working. The mobile companions remain a later track.
 **Plan:** [`PLAN.md`](PLAN.md) (Plan B: small team, desktop-first) · **Scope:** [`docs/scope/v1-cut-line.md`](docs/scope/v1-cut-line.md) · **Changelog:** [`CHANGELOG.md`](CHANGELOG.md)
+
+## Mobile companion
+
+`apps/mobile` is the HTK Companion (Android/iOS). It pairs with the desktop over
+pinned TLS and provides remote session browsing, live capture, and request/
+response inspection. On the desktop, open **Devices**, enable **Remote access**
+and choose **Pair a phone**. See [apps/mobile/README.md](apps/mobile/README.md).
+On-device capture (Android VpnService / iOS Network Extension) is a later phase.
 
 ## macOS app
 
@@ -15,7 +23,7 @@ The release artifact is a DMG containing `htk_desktop.app` and an `/Applications
 symlink. The app bundle ships the `htk` daemon (universal arm64 + x86_64) and starts
 it on launch, so there is nothing else to install.
 
-1. Open `htk-0.7.2-16-macos-universal.dmg` and drag **HTK** (`htk_desktop`) into
+1. Open `htk-0.8.0-17-macos-universal.dmg` and drag **HTK** (`htk_desktop`) into
    Applications.
 2. Launch it from Applications. Builds are ad-hoc signed by default, so on first
    launch macOS may block it: right-click the app → **Open**, or allow it under
@@ -28,7 +36,7 @@ it on launch, so there is nothing else to install.
 Build the DMG locally (macOS, Xcode command line tools, Rust + Flutter):
 
 ```sh
-make package-macos          # dist/htk-0.7.2-16-macos-universal.dmg + .sha256
+make package-macos          # dist/htk-0.8.0-17-macos-universal.dmg + .sha256
 make package-macos-unsigned # explicit ad-hoc signature
 ```
 

@@ -3,7 +3,27 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.8.0] — 2026-11-30
+
+### Mobile companion (remote-only v1)
+
+- New `apps/mobile` Flutter app for Android and iOS: pair with the desktop over
+  pinned TLS, browse sessions, stream live exchanges, and inspect
+  request/response headers and bodies (JSON/text/hex), with pause/resume and
+  reconnect/backoff.
+- Desktop **Devices** page: remote access toggle/listen address, TLS fingerprint,
+  one-time pairing code with expiry, offline QR + copyable `htk://pair?...`
+  link, paired-device list and revoke.
+- Daemon remote service: one-time 6-digit pairing codes (5 min, attempt-limited),
+  hashed device tokens in `~/.htk/devices.json` (0600), generated TLS
+  identity, and Bearer-authenticated read/control RPCs over TLS. Remote access is
+  off by default; pairing/device administration stays desktop-only.
+- Companion security: certificate pinning before the code is sent, token and
+  certificate in the platform secure store, no tokens in logs/preferences.
+- Android debug APK and iOS simulator builds verified; 61 companion tests.
+
 ## [0.7.2] — 2026-11-30
+
 
 - Added an 8 px gap between the method and status columns in the capture list
   (header and rows) so the method pill no longer touches the status code.
