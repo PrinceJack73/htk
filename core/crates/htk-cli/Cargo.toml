@@ -19,6 +19,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 async-stream = "0.3"
 chrono.workspace = true
 anyhow.workspace = true
+base64 = "0.22"
 tokio.workspace = true
 clap.workspace = true
 serde.workspace = true

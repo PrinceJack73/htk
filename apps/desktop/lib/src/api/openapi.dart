@@ -1,10 +1,12 @@
-/// OpenAPI 3.0/3.1 JSON import.
+/// OpenAPI 3.0/3.1 JSON or YAML import.
 ///
-/// The importer is deliberately standalone (no new packages) and forgiving in
-/// the same way as the Postman importer: one bad operation, parameter or
-/// `$ref` becomes a warning, never a failed collection. Only document-level
-/// problems (empty input, YAML, invalid JSON, a non-OpenAPI-3 root) throw
-/// [FormatException].
+/// The importer is deliberately forgiving in the same way as the Postman
+/// importer: one bad operation, parameter or `$ref` becomes a warning, never a
+/// failed collection. Only document-level problems (empty input, invalid
+/// JSON/YAML, a non-OpenAPI-3 root) throw [FormatException].
+///
+/// YAML input (including anchors and aliases) is converted to the equivalent
+/// JSON value first, then the JSON converter below runs unchanged.
 ///
 /// Conversion rules:
 /// - `servers[0].url` becomes the collection variable `baseUrl`; request URLs
@@ -20,6 +22,8 @@
 library;
 
 import 'dart:convert';
+
+import 'package:yaml/yaml.dart';
 
 import 'api_models.dart';
 
@@ -74,7 +78,7 @@ class OpenApiImportResult {
   }
 }
 
-/// Import an OpenAPI 3.0/3.1 JSON document.
+/// Import an OpenAPI 3.0/3.1 JSON or YAML document.
 ///
 /// Throws [FormatException] for document-level failures only. Everything else
 /// is reported on [OpenApiImportResult.warnings].
@@ -94,30 +98,27 @@ OpenApiImportResult importOpenApi(
   final trimmed = document.trim();
   if (trimmed.isEmpty) {
     throw const FormatException(
-      'OpenAPI document is empty. Paste an OpenAPI 3 JSON document or enter '
-      'a path to one.',
+      'OpenAPI document is empty. Paste an OpenAPI 3 JSON or YAML document or '
+      'enter a path to one.',
     );
   }
-  if (!trimmed.startsWith('{')) {
-    if (_looksLikeYaml(trimmed)) {
-      throw const FormatException(
-        'YAML OpenAPI documents are not supported; paste the JSON form of '
-        'the document instead.',
-      );
+  final Map<String, dynamic> root;
+  if (trimmed.startsWith('{')) {
+    Object? decoded;
+    try {
+      decoded = jsonDecode(trimmed);
+    } catch (error) {
+      throw FormatException('OpenAPI document is not valid JSON: $error');
     }
+    if (decoded is! Map) {
+      throw const FormatException('OpenAPI document must be a JSON object.');
+    }
+    root = Map<String, dynamic>.from(decoded);
+  } else if (_looksLikeYaml(trimmed)) {
+    root = _decodeYamlDocument(trimmed);
+  } else {
     throw const FormatException('OpenAPI document must be a JSON object.');
   }
-
-  Object? decoded;
-  try {
-    decoded = jsonDecode(trimmed);
-  } catch (error) {
-    throw FormatException('OpenAPI document is not valid JSON: $error');
-  }
-  if (decoded is! Map) {
-    throw const FormatException('OpenAPI document must be a JSON object.');
-  }
-  final root = Map<String, dynamic>.from(decoded);
   final version = _text(root['openapi']).trim();
   if (version.isEmpty) {
     if (root['swagger'] != null) {
@@ -252,6 +253,103 @@ OpenApiImportResult importOpenApi(
   return OpenApiImportResult(
     collection: collection,
     warnings: warnings.finish(),
+  );
+}
+
+Map<String, dynamic> _decodeYamlDocument(String document) {
+  Object? parsed;
+  try {
+    parsed = loadYaml(document);
+  } catch (error) {
+    throw FormatException('OpenAPI YAML is not valid: $error');
+  }
+  if (parsed == null) {
+    throw const FormatException('OpenAPI YAML document is empty.');
+  }
+  if (parsed is! Map) {
+    throw const FormatException(
+      'OpenAPI YAML must be a mapping at the top level.',
+    );
+  }
+  final converted = _yamlToJson(
+    parsed,
+    depth: 0,
+    seen: Set<Object>.identity(),
+    budget: _YamlBudget(),
+  );
+  return Map<String, dynamic>.from(converted! as Map);
+}
+
+/// Node budget for YAML alias expansion.
+class _YamlBudget {
+  int remaining = 500000;
+
+  void spend() {
+    if (--remaining < 0) {
+      throw const FormatException(
+        'OpenAPI YAML expands to too many values (alias expansion limit).',
+      );
+    }
+  }
+}
+
+/// Convert the `package:yaml` node graph to plain JSON values.
+///
+/// Scalar mapping keys (for example unquoted `200` response codes) become
+/// strings. Recursive aliases, alias-expansion blow-ups and pathological
+/// nesting are rejected instead of overflowing the stack.
+Object? _yamlToJson(
+  Object? value, {
+  required int depth,
+  required Set<Object> seen,
+  required _YamlBudget budget,
+}) {
+  budget.spend();
+  if (depth > 64) {
+    throw const FormatException(
+      'OpenAPI YAML is nested too deeply or contains a recursive alias.',
+    );
+  }
+  if (value is Map) {
+    if (!seen.add(value)) {
+      throw const FormatException('OpenAPI YAML contains a recursive alias.');
+    }
+    final result = <String, dynamic>{};
+    for (final entry in value.entries) {
+      final key = entry.key;
+      final text = switch (key) {
+        String() => key,
+        num() || bool() => '$key',
+        _ => throw FormatException(
+          'OpenAPI YAML keys must be scalar (got ${key.runtimeType}).',
+        ),
+      };
+      result[text] = _yamlToJson(
+        entry.value,
+        depth: depth + 1,
+        seen: seen,
+        budget: budget,
+      );
+    }
+    seen.remove(value);
+    return result;
+  }
+  if (value is List) {
+    if (!seen.add(value)) {
+      throw const FormatException('OpenAPI YAML contains a recursive alias.');
+    }
+    final result = [
+      for (final item in value)
+        _yamlToJson(item, depth: depth + 1, seen: seen, budget: budget),
+    ];
+    seen.remove(value);
+    return result;
+  }
+  if (value == null || value is String || value is num || value is bool) {
+    return value;
+  }
+  throw FormatException(
+    'OpenAPI YAML contains an unsupported value (${value.runtimeType}).',
   );
 }
 

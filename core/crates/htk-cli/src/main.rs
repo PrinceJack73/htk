@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use base64::Engine as _;
 use clap::{Parser, Subcommand};
 use htk_core::{
     init_crypto, run_bench, run_collection, ApiClient, BenchConfig, Ca, CaptureBus, CookieJar,
@@ -366,7 +367,7 @@ enum Command {
         out: PathBuf,
     },
 
-    /// API testing client commands (headless collection runner).
+    /// API testing client commands (headless collection runner and single send).
     Api {
         #[command(subcommand)]
         action: ApiAction,
@@ -456,6 +457,49 @@ enum ApiAction {
         /// Do not apply or persist cookies during the run.
         #[arg(long)]
         no_cookies: bool,
+    },
+    /// Send one request without running a collection or writing API history.
+    ///
+    /// `--request` accepts an inline JSON document or a path to one; the shape
+    /// is the desktop request item (method/url/headers/body/auth/settings/
+    /// variables) or a bare RequestSpec. Variables and auth resolve exactly as
+    /// in `htk api run`.
+    ///
+    /// Exit status: 0 for any HTTP response (including 4xx/5xx), 1 when the
+    /// transport failed, 2 for usage or configuration errors.
+    #[command(after_help = "Examples:
+  htk api send --request ./req.json
+  htk api send --request '{\"method\":\"GET\",\"url\":\"https://api.test/health\"}'
+  htk api send --request req.json --environment staging --json
+  htk api send --request req.json --secrets env --secrets-file ci-secrets.json")]
+    Send {
+        /// Inline JSON request document, or a path to a JSON file.
+        #[arg(long, value_name = "PATH|JSON")]
+        request: String,
+        /// Environment id from ~/.htk/api-environments or a path to an
+        /// environment JSON file.
+        #[arg(long)]
+        environment: Option<String>,
+        /// Globals document path (default `~/.htk/api-globals.json`).
+        #[arg(long, default_value = "~/.htk/api-globals.json")]
+        globals: String,
+        /// Secret sources for empty/secret variables (default: env then
+        /// Keychain on macOS).
+        #[arg(long, value_enum, default_value_t = SecretsArg::Auto)]
+        secrets: SecretsArg,
+        /// JSON object mapping variable names to plaintext values. Values are
+        /// never logged and take precedence over the Keychain.
+        #[arg(long, value_name = "PATH")]
+        secrets_file: Option<PathBuf>,
+        /// Override the request timeout in milliseconds.
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        /// Override the request HTTP version (auto, h1, h2, h3).
+        #[arg(long)]
+        http_version: Option<String>,
+        /// Emit one machine-readable JSON object instead of headers + body.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -998,6 +1042,32 @@ async fn main() -> Result<()> {
                 }
                 Ok(())
             }
+            ApiAction::Send {
+                request,
+                environment,
+                globals,
+                secrets,
+                secrets_file,
+                timeout_ms,
+                http_version,
+                json,
+            } => {
+                let code = api_send(ApiSendArgs {
+                    request,
+                    environment,
+                    globals,
+                    secrets,
+                    secrets_file,
+                    timeout_ms,
+                    http_version,
+                    json,
+                })
+                .await;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                Ok(())
+            }
         },
         Command::Bench {
             requests,
@@ -1074,6 +1144,200 @@ async fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+#[derive(Clone)]
+struct ApiSendArgs {
+    request: String,
+    environment: Option<String>,
+    globals: String,
+    secrets: SecretsArg,
+    secrets_file: Option<PathBuf>,
+    timeout_ms: Option<u64>,
+    http_version: Option<String>,
+    json: bool,
+}
+
+async fn api_send(args: ApiSendArgs) -> i32 {
+    match api_send_inner(args).await {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("error: {message}");
+            2
+        }
+    }
+}
+
+async fn api_send_inner(args: ApiSendArgs) -> Result<i32, String> {
+    let document = load_send_document(&args.request)?;
+    let environment_path = match &args.environment {
+        Some(value) => Some(resolve_environment(value)?),
+        None => None,
+    };
+    let globals_path = {
+        let path = expand(args.globals.clone());
+        path.is_file().then_some(path)
+    };
+    let secret_options = secret_options(args.secrets, args.secrets_file.as_deref())?;
+    let client = ApiClient::new(Arc::new(UpstreamPool::default()), None);
+    let response = htk_core::send_request(
+        &client,
+        &htk_core::SendOptions {
+            request: document,
+            environment_path,
+            globals_path,
+            timeout_ms: args.timeout_ms,
+            http_version: args.http_version,
+            secrets: secret_options,
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+
+    for warning in &response.warnings {
+        eprintln!("warning: {warning}");
+    }
+    if let Some(error) = &response.error {
+        eprintln!("error: {error}");
+    }
+    if args.json {
+        print_send_json(&response)?;
+    } else {
+        print_send_human(&response)?;
+    }
+    Ok(if response.is_transport_error() { 1 } else { 0 })
+}
+
+fn load_send_document(raw: &str) -> Result<serde_json::Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--request is empty".to_string());
+    }
+    let (text, label) = if trimmed.starts_with('{') {
+        (trimmed.to_string(), "inline request".to_string())
+    } else {
+        let path = expand(raw.to_string());
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("read request {}: {error}", path.display()))?;
+        (text, format!("request {}", path.display()))
+    };
+    let value: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|error| format!("{label} is not valid JSON: {error}"))?;
+    if !value.is_object() {
+        return Err(format!("{label} must be a JSON object"));
+    }
+    Ok(value)
+}
+
+fn print_send_human(response: &htk_core::SentResponse) -> Result<(), String> {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    writeln!(out, "status: {}", response.status).map_err(|error| error.to_string())?;
+    writeln!(
+        out,
+        "protocol: {}",
+        if response.protocol.is_empty() {
+            "-"
+        } else {
+            &response.protocol
+        }
+    )
+    .map_err(|error| error.to_string())?;
+    writeln!(out, "duration: {} ms", response.duration_ms).map_err(|error| error.to_string())?;
+    writeln!(out, "size: {} bytes", response.body.len()).map_err(|error| error.to_string())?;
+    if response.redirect_count > 0 {
+        writeln!(
+            out,
+            "redirects: {} (final {})",
+            response.redirect_count,
+            redact_cli_url(&response.final_url)
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    for (name, value) in &response.headers {
+        writeln!(out, "{name}: {value}").map_err(|error| error.to_string())?;
+    }
+    if !response.trailers.is_empty() {
+        writeln!(out, "trailers:").map_err(|error| error.to_string())?;
+        for (name, value) in &response.trailers {
+            writeln!(out, "  {name}: {value}").map_err(|error| error.to_string())?;
+        }
+    }
+    writeln!(out).map_err(|error| error.to_string())?;
+    out.write_all(&response.body)
+        .map_err(|error| error.to_string())?;
+    out.flush().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn print_send_json(response: &htk_core::SentResponse) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(&send_json_value(response))
+        .map_err(|error| error.to_string())?;
+    println!("{text}");
+    Ok(())
+}
+
+fn send_json_value(response: &htk_core::SentResponse) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    object.insert("status".to_string(), serde_json::json!(response.status));
+    object.insert("protocol".to_string(), serde_json::json!(response.protocol));
+    object.insert(
+        "duration_ms".to_string(),
+        serde_json::json!(response.duration_ms),
+    );
+    object.insert(
+        "final_url".to_string(),
+        serde_json::json!(redact_cli_url(&response.final_url)),
+    );
+    object.insert(
+        "redirect_count".to_string(),
+        serde_json::json!(response.redirect_count),
+    );
+    object.insert(
+        "headers".to_string(),
+        serde_json::json!(response
+            .headers
+            .iter()
+            .map(|(name, value)| serde_json::json!({"name": name, "value": value}))
+            .collect::<Vec<_>>()),
+    );
+    object.insert(
+        "trailers".to_string(),
+        serde_json::json!(response
+            .trailers
+            .iter()
+            .map(|(name, value)| serde_json::json!({"name": name, "value": value}))
+            .collect::<Vec<_>>()),
+    );
+    object.insert(
+        "body_size".to_string(),
+        serde_json::json!(response.body.len()),
+    );
+    match std::str::from_utf8(&response.body) {
+        Ok(text) => {
+            object.insert("body".to_string(), serde_json::json!(text));
+            object.insert("body_base64".to_string(), serde_json::Value::Null);
+        }
+        Err(_) => {
+            object.insert("body".to_string(), serde_json::Value::Null);
+            object.insert(
+                "body_base64".to_string(),
+                serde_json::json!(base64::engine::general_purpose::STANDARD.encode(&response.body)),
+            );
+        }
+    }
+    if let Some(error) = &response.error {
+        object.insert("error".to_string(), serde_json::json!(error));
+    }
+    if !response.warnings.is_empty() {
+        object.insert("warnings".to_string(), serde_json::json!(response.warnings));
+    }
+    serde_json::Value::Object(object)
+}
+
+fn redact_cli_url(url: &str) -> String {
+    htk_core::redact_api_url(url)
 }
 
 #[derive(Clone)]
@@ -1952,5 +2216,272 @@ mod tests {
             }
             _ => panic!("expected a daemon command"),
         }
+    }
+
+    // -- htk api send -------------------------------------------------------
+
+    fn start_echo_origin(requests: usize) -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for _ in 0..requests {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buffer = [0u8; 16384];
+                let mut request = Vec::new();
+                loop {
+                    match socket.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            request.extend_from_slice(&buffer[..read]);
+                            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let text = String::from_utf8_lossy(&request).to_string();
+                let missing = text.starts_with("GET /missing ");
+                recorded.lock().expect("seen").push(text);
+                let response: &[u8] = if missing {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                let _ = socket.write_all(response);
+            }
+        });
+        (addr, seen)
+    }
+
+    fn send_args(request: String, root: &Path) -> ApiSendArgs {
+        ApiSendArgs {
+            request,
+            environment: None,
+            globals: root.join("globals.json").display().to_string(),
+            secrets: SecretsArg::Env,
+            secrets_file: None,
+            timeout_ms: Some(5000),
+            http_version: None,
+            json: false,
+        }
+    }
+
+    fn send_root() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "htk-cli-api-send-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("temp");
+        root
+    }
+
+    #[test]
+    fn api_send_accepts_a_file_or_inline_request() {
+        let cli = Cli::try_parse_from([
+            "htk",
+            "api",
+            "send",
+            "--request",
+            "/tmp/req.json",
+            "--environment",
+            "staging",
+            "--secrets",
+            "env",
+            "--secrets-file",
+            "/tmp/secrets.json",
+            "--json",
+        ])
+        .expect("parse");
+        match cli.command {
+            Command::Api {
+                action:
+                    ApiAction::Send {
+                        request,
+                        environment,
+                        secrets,
+                        secrets_file,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(request, "/tmp/req.json");
+                assert_eq!(environment.as_deref(), Some("staging"));
+                assert_eq!(secrets, SecretsArg::Env);
+                assert_eq!(secrets_file, Some(PathBuf::from("/tmp/secrets.json")));
+                assert!(json);
+            }
+            _ => panic!("expected an api send command"),
+        }
+        assert!(Cli::try_parse_from(["htk", "api", "send"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn api_send_reads_a_file_and_an_inline_request() {
+        let (addr, seen) = start_echo_origin(2);
+        let root = send_root();
+        let path = root.join("req.json");
+        std::fs::write(
+            &path,
+            format!(r#"{{"method":"GET","url":"http://{addr}/hello"}}"#),
+        )
+        .expect("request");
+
+        assert_eq!(
+            api_send(send_args(path.display().to_string(), &root)).await,
+            0
+        );
+        let inline = format!(r#"{{"method":"GET","url":"http://{addr}/inline"}}"#);
+        assert_eq!(api_send(send_args(inline, &root)).await, 0);
+
+        assert_eq!(
+            api_send(send_args(
+                root.join("missing.json").display().to_string(),
+                &root
+            ))
+            .await,
+            2,
+            "a missing request file is a configuration error"
+        );
+        std::fs::write(root.join("array.json"), "[]").expect("array");
+        assert_eq!(
+            api_send(send_args(
+                root.join("array.json").display().to_string(),
+                &root
+            ))
+            .await,
+            2
+        );
+        {
+            let seen = seen.lock().expect("seen");
+            assert_eq!(seen.len(), 2);
+            assert!(seen[0].starts_with("GET /hello "));
+            assert!(seen[1].starts_with("GET /inline "));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn api_send_resolves_environment_globals_and_secrets() {
+        let (addr, seen) = start_echo_origin(1);
+        let root = send_root();
+        let environment = root.join("environment.json");
+        std::fs::write(
+            &environment,
+            serde_json::json!({
+                "version": 1,
+                "id": "env_send",
+                "name": "Send",
+                "variables": [
+                    {"key": "base", "value": format!("http://{addr}")},
+                    {"key": "token", "value": "", "secret": true}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("environment");
+        std::fs::write(
+            root.join("globals.json"),
+            r#"{"variables":[{"key":"who","value":"globals"}]}"#,
+        )
+        .expect("globals");
+        let secrets = root.join("secrets.json");
+        std::fs::write(&secrets, r#"{"token":"s3cret"}"#).expect("secrets");
+        let request = serde_json::json!({
+            "method": "GET",
+            "url": "{{base}}/echo?who={{who}}",
+            "headers": [{"name": "X-Token", "value": "{{token}}"}],
+            "auth": {"type": "bearer", "token": "{{token}}"}
+        });
+        let mut args = send_args(request.to_string(), &root);
+        args.environment = Some(environment.display().to_string());
+        args.secrets_file = Some(secrets);
+
+        assert_eq!(api_send(args).await, 0);
+        let seen = seen.lock().expect("seen");
+        assert!(seen[0].starts_with("GET /echo?who=globals "));
+        assert!(seen[0].contains("x-token: s3cret"));
+        assert!(seen[0].contains("authorization: Bearer s3cret"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn api_send_exit_codes_follow_response_and_transport() {
+        let (addr, _seen) = start_echo_origin(2);
+        let root = send_root();
+        assert_eq!(
+            api_send(send_args(
+                format!(r#"{{"method":"GET","url":"http://{addr}/missing"}}"#),
+                &root
+            ))
+            .await,
+            0,
+            "4xx is still a response"
+        );
+
+        let mut transport = send_args(
+            r#"{"method":"GET","url":"http://127.0.0.1:1/"}"#.to_string(),
+            &root,
+        );
+        transport.timeout_ms = Some(1000);
+        assert_eq!(api_send(transport).await, 1);
+
+        let config = send_args(r#"{"method":"GET"}"#.to_string(), &root);
+        assert_eq!(api_send(config).await, 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn api_send_json_output_has_bodies_and_errors() {
+        let response = htk_core::SentResponse {
+            status: 200,
+            headers: vec![("content-type".to_string(), "text/plain".to_string())],
+            trailers: vec![("grpc-status".to_string(), "0".to_string())],
+            protocol: "h1".to_string(),
+            duration_ms: 4,
+            final_url: "https://api.test/a?token=hidden".to_string(),
+            redirect_count: 1,
+            body: b"ok".to_vec(),
+            error: None,
+            warnings: vec![],
+        };
+        let value = send_json_value(&response);
+        assert_eq!(value["status"], 200);
+        assert_eq!(value["protocol"], "h1");
+        assert_eq!(value["body"], "ok");
+        assert_eq!(value["body_size"], 2);
+        assert_eq!(value["headers"][0]["name"], "content-type");
+        assert_eq!(value["trailers"][0]["value"], "0");
+        assert_eq!(value["final_url"], "https://api.test/a?token=[redacted]");
+        assert!(value.get("error").is_none());
+
+        let binary = htk_core::SentResponse {
+            body: vec![0xff, 0xfe],
+            ..response
+        };
+        let value = send_json_value(&binary);
+        assert!(value["body"].is_null());
+        assert_eq!(value["body_base64"], "//4=");
+        assert_eq!(value["body_size"], 2);
+
+        let failed = htk_core::SentResponse {
+            status: 0,
+            body: Vec::new(),
+            error: Some("request timed out".to_string()),
+            ..binary
+        };
+        let value = send_json_value(&failed);
+        assert_eq!(value["status"], 0);
+        assert_eq!(value["error"], "request timed out");
+        assert!(failed.is_transport_error());
     }
 }

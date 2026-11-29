@@ -263,9 +263,22 @@ void main() {
     expect(find.byKey(const ValueKey('api-runner-progress')), findsOneWidget);
     expect(find.text('{{token}} = tok-1'), findsWidgets);
 
-    final report = File('${temp.path}/htk-run-payments.json');
-    expect(report.existsSync(), isTrue);
+    final reports = temp
+        .listSync()
+        .whereType<File>()
+        .where(
+          (file) =>
+              file.uri.pathSegments.last.startsWith('htk-run-payments-') &&
+              file.path.endsWith('.json'),
+        )
+        .toList();
+    expect(reports, hasLength(1));
+    final report = reports.single;
     expect(jsonDecode(report.readAsStringSync())['summary']['passed'], 4);
+    expect(
+      RegExp(r'htk-run-payments-\d{8}-\d{6}\.json$').hasMatch(report.path),
+      isTrue,
+    );
 
     // The Export action rewrites the same report.
     report.deleteSync();

@@ -343,15 +343,47 @@ htk api run col_8f2a1c --secrets keychain --environment staging
 - **Secrets**: report URLs go through the history redactor (sensitive query
   names masked), and every report string is scrubbed of resolved
   Authorization/Cookie/API-key/secret-variable values and OAuth tokens before
-  it is written. Headless runs do not write API history.
+  it is written. Headless runs do not write API history. API history also masks
+  multipart text fields whose names look sensitive (file rows keep their
+  path/filename), alongside the existing JSON/urlencoded/multipart handling.
+
+#### Phase 3 single-request send (`htk api send`, implemented)
+
+```
+htk api send --request ./req.json
+htk api send --request '{"method":"GET","url":"https://api.test/health"}'
+htk api send --request req.json --environment staging --json
+htk api send --request req.json --secrets env --secrets-file ci-secrets.json
+```
+
+- `--request` accepts an inline JSON object or a path to one. The document is
+  the desktop request item shape (`method`, `url`, optional `headers`,
+  `params`, `body`, `settings`, `auth`, `variables`) or a bare `RequestSpec`
+  (`headers` may also be an object map). `method` and `url` are required.
+- Variables resolve with the same precedence and helpers as `htk api run`
+  (request → environment → globals), and `--environment <id|path>`,
+  `--globals <path>`, `--secrets env|keychain|auto` and `--secrets-file` behave
+  identically. Basic/Bearer/API-key/Digest/OAuth 2.0 auth is resolved the same
+  way, including the in-memory OAuth token cache.
+- The response is printed as `status`, `protocol`, `duration`, `size`, headers,
+  trailers (when present), a blank line, then the raw body. `--json` emits one
+  object with `status`, `protocol`, `duration_ms`, `final_url`,
+  `redirect_count`, `headers`, `trailers`, `body_size`, `body` (UTF-8) or
+  `body_base64` (binary), plus optional `error` and `warnings`.
+- Exit status: `0` for any HTTP response (including 4xx/5xx), `1` when the
+  transport failed (status 0), `2` for usage/config errors (missing file, bad
+  JSON, missing method/URL, bad `--timeout-ms`/`--http-version`). Errors and
+  warnings are scrubbed of resolved secret values. A single send never writes
+  API history or a report file.
 
 Known caveats: no scripts are evaluated (declarative assertions only); folder
 selection/filters are not exposed yet (the whole collection runs); the
 in-app runner stays Phase 3 UI work. Cookies are on by default in the CLI
 (`--no-cookies` disables them) and use the same `~/.htk/api-cookies.json` jar
-as the daemon. `~` expands in collection/environment/globals/data/report paths.
-Secret values from `--secrets-file` are held in memory only; do not commit that
-file.
+as the daemon, except `htk api send`, which uses an in-memory client and writes
+no cookie file. `~` expands in collection/environment/globals/data/report
+paths. Secret values from `--secrets-file` are held in memory only; do not
+commit that file.
 
 ### Phase 3 — Collection runner and scripts
 
@@ -384,24 +416,37 @@ runner with data-driven iterations.
       access.
 - [x] OpenAPI 3 import (paths, params, request bodies, security schemes) if time
       allows after Postman parity. (`lib/src/api/openapi.dart`: OpenAPI 3.0/3.1
-      **JSON only** — YAML is rejected; tags become folders, `servers[0].url`
-      becomes the collection `baseUrl` variable, path/query/header parameters
-      become variables/rows (optional rows disabled), JSON/urlencoded/
-      multipart/raw/base64 bodies, Basic/Bearer/API-key auth with an OAuth 2.0
-      Bearer warning, local `$ref` resolution with cycle/depth guards, 2 MiB
-      input and 2000 operation caps, per-operation warnings.)
+      **JSON or YAML** — YAML is parsed with the pure-Dart `yaml` package
+      (anchors/aliases resolved, recursive aliases rejected) and then converted
+      to the same JSON value; tags become folders, `servers[0].url` becomes the
+      collection `baseUrl` variable, path/query/header parameters become
+      variables/rows (optional rows disabled), JSON/urlencoded/multipart/raw/
+      base64 bodies, Basic/Bearer/API-key auth with an OAuth 2.0 Bearer warning,
+      local `$ref` resolution with cycle/depth guards, 2 MiB input and 2000
+      operation caps, per-operation warnings.)
 - [x] Standalone OpenAPI import panel. (`lib/screens/openapi_import_page.dart`:
-      paste JSON or a path, optional collection name, busy/error/warnings with
-      counts, `onImported`/`onClose`; hosts may use `importOpenApiSource`.)
+      paste JSON/YAML or a path (`.json`/`.yaml`/`.yml`), optional collection
+      name, busy/error/warnings with counts, `onImported`/`onClose`; hosts may
+      use `importOpenApiSource`.)
 - [x] Host wiring: the OpenAPI panel is mounted from the API collection
       toolbar and saves the imported collection through the daemon.
 - [x] Core/CLI tests: runner ordering/failure/reporting, data iteration,
       extraction, OAuth, assertion parity and secret-free reports.
       (`core/crates/htk-core/tests/api_runner.rs`.)
 - [x] Tests for the OpenAPI importer and panel: fixtures for 3.0/3.1, tags,
-      params, bodies, auth, `$ref` cycles, YAML rejection and caps
-      (`test/api_openapi_test.dart`), plus paste/path/error/warnings/callback,
-      busy and a11y panel tests (`test/openapi_import_page_test.dart`).
+      params, bodies, auth, `$ref` cycles, YAML parity/anchors/malformed input
+      and caps (`test/api_openapi_test.dart`), plus paste/path/error/warnings/
+      callback, busy and a11y panel tests (`test/openapi_import_page_test.dart`).
+- [x] Postman test-script mapping (declarative only): item `event` scripts with
+      `listen: "test"` are scanned for literal, common assertions —
+      `pm.response.to.have.status(200)`, `pm.expect(pm.response.code).to.eql(200)`,
+      status class/`within` ranges, `responseTime` below/at-most,
+      header get equals/contains/exists, `pm.response.json()` JSON-path
+      equals/contains, and `pm.response.text()` contains. Whole JS literals are
+      decoded (quotes, escapes, `\u`/`\x`) but never executed; template
+      interpolation and expressions are rejected. Unmapped statements produce a
+      value-free warning. Export omits declarative tests with a warning, as it
+      does for Extract rules.
 - [x] Tests: runner ordering/failure/reporting, data iteration and extraction
       chaining. (`test/api_runner_test.dart`, `test/api_runner_view_test.dart`;
       scripting is intentionally not implemented, matching Option A.)
@@ -483,5 +528,6 @@ sandboxed JS remains a separate, optional track.
 | 2026-11-29 | 3 (core/CLI) | `api3-core`: headless `htk api run` (`core/crates/htk-core/src/api_runner.rs`): folder-ordered execution, desktop variable precedence/escaping/depth limits, environments/globals, Basic/Bearer/API-key/Digest/OAuth2 (client-credentials + password, in-memory cache), the full assertion engine with caps, `extract` chained variables (JSON/header/status), CSV/JSON iterations, `--fail-fast`, timeout/HTTP-version overrides, JSON + JUnit reports, exit codes 0/1/2 and secret-scrubbed output. Tests: local-origin runner integration (ordering, variables, data, extraction, fail-fast, assertion parity, OAuth, reports, config errors) and CLI report/exit-code coverage |
 | 2026-11-29 | 2 (core) | `api2-core`: additive `RequestSpec` fields `body.mode:"multipart"` (text + file fields, generated boundary, per-file 32 MiB / total 64 MiB or `max_body_bytes` when smaller, sanitized filenames and extension-inferred content types, `Content-Length` by the transport), `body.mode:"graphql"` (validated JSON object, `application/json`), `auth:{"type":"digest"}` (RFC 7616 MD5/SHA-256, `qop=auth` + legacy no-qop, one retry, clear failures), and a persistent per-`context_id` cookie jar at `~/.htk/api-cookies.json` (0600, 2000 cookies/context, 4 KiB/cookie, domain/path/secure/expiry matching, Set-Cookie from redirects). Tests cover local-origin multipart/GraphQL, cookie set/send/redirect/scope/expiry/context/persistence, Digest MD5+SHA-256/legacy/failure/non-Digest 401, and no secret values in errors |
 | 2026-11-29 | 3 (openapi) | `api3-openapi`: standalone OpenAPI 3.0/3.1 JSON importer (tags→folders, baseUrl, path/query/header params, JSON/form/multipart/raw/base64 bodies, security schemes, local `$ref` guards, caps) plus the standalone import panel and API-page host wiring |
-| 2026-11-29 | 3 (UI) | `api3-ui`: sidebar **Runner** tab (collection/folder target, iterations, CSV/JSON data file, stop-on-failure, Run/Stop, streamed rows and summary), request `extract` rows with an Extract editor in the Tests tab, run-scoped chained variables, inline data-file validation, and a redacted `~/Downloads/htk-run-<collection>.json` report. No core/proto changes; unit + widget coverage added and full Flutter gates green |
+| 2026-11-29 | 3 (UI) | `api3-ui`: sidebar **Runner** tab (collection/folder target, iterations, CSV/JSON data file, stop-on-failure, Run/Stop, streamed rows and summary), request `extract` rows with an Extract editor in the Tests tab, run-scoped chained variables, inline data-file validation, and a redacted `~/Downloads/htk-run-<collection>-<UTC stamp>.json` report (`-1`, `-2` on collision). No core/proto changes; unit + widget coverage added and full Flutter gates green |
 | 2026-11-29 | 3 (hardening) | Headless runner secrets (`HTK_SECRET_*`, `--secrets-file`, macOS Keychain via `security`, `--secrets env\|keychain\|auto`), recursive JSON body redaction for API history, `~` expansion for all runner paths, report overwrite warning, and an h2-origin SSE integration test; docs and the 0.6 manual QA checklist refreshed |
+| 2026-11-30 | 3 (polish) | `htk api send` (inline/file RequestSpec, env/globals/secrets, human + `--json` output, exit 0/1/2, no history), OpenAPI YAML import via the pure-Dart `yaml` package (anchors/aliases, malformed-input and recursive-alias guards; JSON converter unchanged), Postman `event` test scripts mapped to declarative assertions with value-free warnings, UTC-timestamped in-app report filenames (`-1`, `-2` on collision), and multipart text-field redaction in API history; tests and docs refreshed |

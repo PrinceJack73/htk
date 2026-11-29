@@ -1283,17 +1283,32 @@ class ApiWorkspaceController extends ChangeNotifier {
     }
   }
 
-  /// Write the last run as `htk-run-<collection>.json` in the download
-  /// directory. Only this file persists; the run itself lives in memory.
+  /// Write the last run as `htk-run-<collection>-<UTC stamp>.json` in the
+  /// download directory. Only this file persists; the run itself lives in
+  /// memory. Runs never overwrite each other: an existing timestamp gets a
+  /// `-1`, `-2`, … suffix.
   Future<String> exportRunReport() async {
     final current = run;
     if (current == null) {
       throw StateError('Run a collection before exporting a report.');
     }
     final directory = downloadDirectory ?? _defaultDownloadDirectory();
-    final path =
-        '$directory${Platform.pathSeparator}'
-        '${apiRunReportFileName(current.collectionName)}';
+    final separator = Platform.pathSeparator;
+    final existing = current.reportPath;
+    String path;
+    if (existing != null && File(existing).existsSync()) {
+      path = existing;
+    } else {
+      final base =
+          '$directory$separator'
+          '${apiRunReportFileName(current.collectionName, startedAt: current.startedAt)}';
+      path = base;
+      var suffix = 0;
+      while (File(path).existsSync()) {
+        suffix++;
+        path = base.replaceFirst(RegExp(r'\.json$'), '-$suffix.json');
+      }
+    }
     final file = File(path);
     file.parent.createSync(recursive: true);
     file.writeAsStringSync(

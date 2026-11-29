@@ -1,8 +1,8 @@
-/// OpenAPI 3 JSON import panel.
+/// OpenAPI 3 JSON or YAML import panel.
 ///
 /// Standalone on purpose: the host mounts it on the API page and supplies
-/// [OpenApiImportPage.onImport]. There is no file picker and no new package:
-/// paste the JSON, or type/paste a path and let [importOpenApiSource] read it.
+/// [OpenApiImportPage.onImport]. There is no file picker: paste JSON or YAML,
+/// or type/paste a path and let [importOpenApiSource] read it.
 library;
 
 import 'dart:io';
@@ -19,6 +19,18 @@ import '../src/api/openapi.dart';
 /// True when [source] looks like a pasted JSON document rather than a path.
 bool looksLikeOpenApiJson(String source) => source.trimLeft().startsWith('{');
 
+/// True when [source] is pasted document text (JSON or YAML) rather than a
+/// filesystem path.
+bool looksLikeOpenApiDocument(String source) {
+  final trimmed = source.trimLeft();
+  if (trimmed.isEmpty) return false;
+  if (trimmed.startsWith('{') || trimmed.startsWith('---')) return true;
+  if (RegExp(r'^openapi\s*:', multiLine: true).hasMatch(trimmed)) return true;
+  // Multi-line text cannot be a path; treat it as a YAML document so the
+  // importer reports the real problem instead of "file not found".
+  return trimmed.contains('\n');
+}
+
 /// Default import callback for hosts: paste a document or read a file path,
 /// then run [importOpenApi]. Name is optional.
 Future<OpenApiImportResult> importOpenApiSource(
@@ -28,10 +40,10 @@ Future<OpenApiImportResult> importOpenApiSource(
   final trimmed = source.trim();
   if (trimmed.isEmpty) {
     throw const FormatException(
-      'Paste an OpenAPI 3 JSON document or enter a path to one.',
+      'Paste an OpenAPI 3 JSON or YAML document or enter a path to one.',
     );
   }
-  final document = looksLikeOpenApiJson(trimmed)
+  final document = looksLikeOpenApiDocument(trimmed)
       ? trimmed
       : await File(trimmed).readAsString();
   return importOpenApi(document, name: name);
@@ -87,7 +99,8 @@ class _OpenApiImportPageState extends State<OpenApiImportPage> {
     final source = _source.text.trim();
     if (source.isEmpty) {
       setState(() {
-        _error = 'Paste an OpenAPI 3 JSON document or enter a path to one.';
+        _error =
+            'Paste an OpenAPI 3 JSON or YAML document or enter a path to one.';
         _status = null;
         _result = null;
       });
@@ -189,14 +202,14 @@ class _OpenApiImportPageState extends State<OpenApiImportPage> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  'An OpenAPI 3.0/3.1 JSON document becomes one collection. '
-                  'Tags become folders, servers become the baseUrl variable, '
-                  'and parameters, bodies and security schemes become request '
-                  'rows. YAML is not supported.',
+                  'An OpenAPI 3.0/3.1 JSON or YAML document becomes one '
+                  'collection. Tags become folders, servers become the baseUrl '
+                  'variable, and parameters, bodies and security schemes become '
+                  'request rows.',
                   style: HtkType.body.copyWith(color: c.textSecondary),
                 ),
                 const SizedBox(height: HtkSpace.x4),
-                const HtkLabel('OpenAPI JSON document or path'),
+                const HtkLabel('OpenAPI JSON/YAML document or path'),
                 const SizedBox(height: HtkSpace.x1),
                 Container(
                   decoration: BoxDecoration(
@@ -212,8 +225,8 @@ class _OpenApiImportPageState extends State<OpenApiImportPage> {
                     key: const ValueKey('openapi-import-source'),
                     controller: _source,
                     placeholder:
-                        'Paste {"openapi":"3.0.3", …} here, or '
-                        '/Users/me/Downloads/openapi.json',
+                        'Paste {"openapi":"3.0.3", …} or openapi: 3.0.3 … '
+                        'here, or /Users/me/Downloads/openapi.yaml',
                     maxLines: 8,
                     minHeight: 168,
                     style: HtkType.dataStyle.copyWith(color: c.textPrimary),

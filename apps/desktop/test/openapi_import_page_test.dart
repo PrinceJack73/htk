@@ -181,7 +181,9 @@ void main() {
     await tester.pump();
     expect(calls, 0);
     expect(
-      find.text('Paste an OpenAPI 3 JSON document or enter a path to one.'),
+      find.text(
+        'Paste an OpenAPI 3 JSON or YAML document or enter a path to one.',
+      ),
       findsOneWidget,
     );
 
