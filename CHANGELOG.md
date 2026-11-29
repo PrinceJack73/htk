@@ -3,7 +3,20 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.6.6] — 2026-11-30
+
+### Capture/sessions UI
+
+- The post-Skip “Capture is ready” guidance is now a top-aligned,
+  content-sized strip instead of a full-height centered panel.
+- Session rows use icon actions: pencil (rename), download (Export HAR) and a
+  red trash (delete). The active session remains non-destructive.
+- Added per-session checkboxes, a header select-all checkbox, and a header
+  **Delete** button; deleting one or many sessions requires confirmation and
+  removes them in sequence.
+
 ## [0.6.5] — 2026-11-30
+
 
 ### API client UI
 
