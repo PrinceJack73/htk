@@ -107,6 +107,34 @@ impl Ca {
             return Some(Arc::clone(hit));
         }
 
+        let (certificate, key_der) = self.sign_leaf(host)?;
+        let signing_key =
+            rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(key_der)).ok()?;
+        let certified = Arc::new(CertifiedKey::new(vec![certificate], signing_key));
+
+        if let Ok(mut cache) = self.leaves.lock() {
+            cache.insert(host.to_string(), Arc::clone(&certified));
+        }
+        Some(certified)
+    }
+
+    /// Issue a fresh leaf certificate and private key for `host`.
+    ///
+    /// QUIC origins (and other transports that need an explicit certificate
+    /// rather than an SNI resolver) use this; the MITM acceptor keeps using the
+    /// cached [`CertifiedKey`] path above.
+    pub fn issue_leaf(
+        &self,
+        host: &str,
+    ) -> Result<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)> {
+        self.sign_leaf(host)
+            .ok_or_else(|| anyhow::anyhow!("issue leaf certificate for {host}"))
+    }
+
+    fn sign_leaf(
+        &self,
+        host: &str,
+    ) -> Option<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)> {
         let mut params = if let Ok(ip) = host.parse::<IpAddr>() {
             let mut params = CertificateParams::new(Vec::<String>::new()).ok()?;
             params.subject_alt_names.push(SanType::IpAddress(ip));
@@ -125,18 +153,10 @@ impl Ca {
             .signed_by(&key, &self.issuer, &self.issuer_key)
             .ok()?;
 
-        let key_der = PrivatePkcs8KeyDer::from(key.serialize_der());
-        let signing_key =
-            rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(key_der)).ok()?;
-        let certified = Arc::new(CertifiedKey::new(
-            vec![CertificateDer::from(cert.der().to_vec())],
-            signing_key,
-        ));
-
-        if let Ok(mut cache) = self.leaves.lock() {
-            cache.insert(host.to_string(), Arc::clone(&certified));
-        }
-        Some(certified)
+        Some((
+            CertificateDer::from(cert.der().to_vec()),
+            PrivatePkcs8KeyDer::from(key.serialize_der()),
+        ))
     }
 }
 

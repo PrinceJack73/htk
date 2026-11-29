@@ -115,6 +115,33 @@ run in the background during the drain windows). The caller still pays hashing
 and a copy; it no longer pays compression, file I/O or the SQLite commit, and
 its tail is no longer coupled to disk latency.
 
+## HTTP/3 upstream (Alt-Svc)
+
+Upstream h3 does not add a discovery probe to the request path. The first
+request to an origin is unchanged (h1 or h2 over TCP); only when its response
+carries `alt-svc: h3=…` does the next request to that origin use QUIC. The
+advertisement is cached per origin and honoured until `ma=` expires, so a
+warm origin pays one QUIC + h3 handshake and then reuses the pooled connection
+(one per alternate authority, one UDP endpoint per address family).
+
+| Path | Behaviour |
+|---|---|
+| First request | h1/h2 over TCP, exactly as before; response headers are scanned for `alt-svc` |
+| Later requests | pooled h3 connection; request HEADERS then DATA |
+| Request body | **buffered** before the h3 send (v1); no streaming and no byte cap, so a very large upload is held in memory |
+| Response body | streamed back to the h1/h2 client as DATA arrives; no buffering |
+| Response trailers | h3 trailers become h1 chunked trailers; a Content-Length response keeps them in the capture only |
+| Capture | `protocol="h3"`, normal `response_body_bytes` and body blobs; 1 MiB responses are covered by `tests/h3_upstream.rs` |
+| Failure before HEADERS | connection and Alt-Svc entry evicted, one h1/h2 retry |
+| Failure after HEADERS | error returned; the request is not replayed |
+| Rule matches | requests needing a buffered body or response (request-body rewrite, mock/mock_websocket, pause, status/body override) stay on h1/h2; header edits, redirects and delays still apply on h3 |
+
+The loopback benchmark origin is TCP-only, so these numbers do not include an
+h3 variant; the test evidence is functional (discovery, reuse, trailers, large
+response, expiry, fallback) rather than a throughput comparison. The main cost
+of the slice relative to h2 is the buffered request body, which is also the
+reason rule-matched uploads are kept on h1/h2 for v1.
+
 ## Configurable budgets
 
 | Flag | Default | Meaning |
@@ -216,3 +243,7 @@ Reading the numbers:
   `spawn_blocking`.
 - Shutdown drains are best effort: a commit that exceeds 500 ms (for example a
   full disk) is abandoned rather than delaying process exit.
+- HTTP/3 v1 requires an Alt-Svc advertisement (no DNS/SVCB or manual endpoint),
+  buffers request bodies without a cap, ignores `clear`, disables 0-RTT, and
+  leaves client-facing QUIC out of scope. Rule-matched buffering/override
+  traffic stays on h1/h2.

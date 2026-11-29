@@ -7,6 +7,7 @@ pub mod bench;
 pub mod ca;
 pub mod capture;
 pub mod h2_upstream;
+pub mod h3_upstream;
 pub mod har;
 pub mod pause;
 pub mod proxy;

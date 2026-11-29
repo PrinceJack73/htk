@@ -11,6 +11,43 @@ Recorded measurements and findings. Update after every spike run.
 | Flutter / Dart | 3.50.1 / 3.14.0 |
 | Date | 2026-11-28 |
 
+## S1w — HTTP/3 upstream via Alt-Svc: **PASS**
+
+- **Transport.** `h3_upstream::H3Pool` owns one QUIC endpoint per address family and one pooled h3
+  connection per alternate authority (host + UDP port). TLS is 1.3 with ALPN `h3`; SNI uses the origin
+  host, roots are the existing webpki set plus `--upstream-ca`, and 0-RTT is disabled. The h3 client
+  config is derived from `ProxyConfig::upstream_tls` by cloning it and switching ALPN to `h3`, so an
+  injected test CA (or an enterprise CA) is trusted without a second configuration knob.
+- **Selection is Alt-Svc-only.** The first request to an origin goes over h1/h2. Responses are scanned
+  for `alt-svc` (`h3=":PORT"` or `h3="HOST:PORT"`), and the entry is cached per origin `(host, port)`
+  until `ma=` expires (24 h default). `ma=0` is not cacheable. `clear` and non-h3 protocols are ignored.
+  Later requests use the cached h3 target only while the entry is fresh; the request authority keeps the
+  original origin port, not the alternate UDP port.
+- **Failure handling.** A connection/send failure before the request HEADERS go out evicts the h3
+  connection and the Alt-Svc entry, then retries the request once over h1/h2. Anything after HEADERS is
+  returned as an error, so a POST is never replayed. A pooled h3 connection with a QUIC close reason, a
+  GOAWAY or a stream-open failure is evicted and re-opened on the next request.
+- **Relay.** v1 buffers the request body for h3 (no request streaming); the response body streams back
+  and h3 trailers become h1 chunked trailers (Content-Length responses keep them in the capture, as on
+  h2). Exchanges are captured with `protocol="h3"` and the real byte counters/body blobs. Header edits,
+  redirects and delays apply before the h3 attempt.
+- **Rule boundary.** Requests matched by a rule that needs buffering (request-body rewrite,
+  `mock`, `mock_websocket`, `pause_request`, `pause_response`) or a response override
+  (`response_status`/`response_body`) stay on h1/h2 for v1. Their responses still record Alt-Svc, so
+  plain traffic after them uses h3.
+- Verified: `tests/h3_upstream.rs`: a local h2 origin advertising Alt-Svc followed by a local
+  QUIC/h3 origin (certificate from `Ca`, trusted through the injected upstream TLS config) covering
+  discovery, connection reuse, POST body with response trailers, a 1 MiB response + capture, `ma=0`
+  expiry, fallback on a dead QUIC port and the rule boundary; five `h3_upstream` unit tests cover
+  parsing/caching, `clear`, `ma=0` and clock expiry. `cargo test --workspace` **157 passed, 1 ignored**
+  (scale); the ignored scale run was executed once: 50k exchanges 3.3 s, page 3.6 ms, FTS 248 ms, 10k
+  frame rows 39 ms. `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --check`
+  clean.
+- Caveats: upstream only — there is no client-facing QUIC listener yet (client side remains h1/h2);
+  discovery requires Alt-Svc (no DNS/SVCB or manual h3 endpoint); request bodies are buffered with no
+  cap before the h3 send; Alt-Svc authorities must be `host:port` (IPv6 literals are skipped); `clear`
+  is ignored; 0-RTT and h3 server push are disabled.
+
 ## S1v — Async HTTP body blobs and h1 request trailers: **PASS**
 
 - **Bodies off the proxy task.** `CaptureBus::put_body` now only hashes the body (SHA-256), does a
