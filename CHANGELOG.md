@@ -3,7 +3,31 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.6.5] — 2026-11-30
+
+### API client UI
+
+- Collection/folder/request rows now show **pencil** and **red trash** icon actions
+  at the right of the selected name (no inline Rename/Delete text buttons).
+- Deleting a collection/folder/request opens a confirmation dialog; nothing is
+  removed until **Delete** is confirmed.
+- Environments show a red trash action with confirmation, and workspace globals
+  get **Clear globals** with confirmation.
+- When no environment is active but globals exist, the API sidebar selector shows
+  `Globals · N` instead of “No environment”.
+
+### API tooling
+
+- `htk api send` for one-off requests (inline/path JSON, environments, secrets,
+  `--json`, exit codes).
+- OpenAPI **YAML** import (anchors/aliases, cycle/size guards) alongside JSON.
+- Postman test scripts map common status/time/header/JSON-path/body assertions;
+  unsupported lines warn without executing code.
+- Timestamped in-app run reports; multipart text-field secret redaction.
+- Name prompts select the full value on click for quick replacement.
+
 ## [0.6.4] — 2026-11-30
+
 
 - Fixed creating an API collection returning `NOT_FOUND`: new collections are
   sent with an empty id so the daemon assigns `col_…`, and unsaved collections
