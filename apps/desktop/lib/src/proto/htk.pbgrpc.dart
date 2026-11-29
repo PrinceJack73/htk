@@ -1003,6 +1003,28 @@ class PairingServiceClient extends $grpc.Client {
     return $createUnaryCall(_$revokeDevice, request, options: options);
   }
 
+  /// Companion management (desktop UI). Additive.
+  $grpc.ResponseFuture<$0.PairedDeviceList> listDevices(
+    $0.Empty request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$listDevices, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.RemoteStatus> getRemoteStatus(
+    $0.Empty request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$getRemoteStatus, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.RemoteStatus> setRemoteAccess(
+    $0.RemoteAccessRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$setRemoteAccess, request, options: options);
+  }
+
   // method descriptors
 
   static final _$beginPairing =
@@ -1020,6 +1042,21 @@ class PairingServiceClient extends $grpc.Client {
           '/htk.v1.PairingService/RevokeDevice',
           ($0.RevokeDeviceRequest value) => value.writeToBuffer(),
           $0.Empty.fromBuffer);
+  static final _$listDevices =
+      $grpc.ClientMethod<$0.Empty, $0.PairedDeviceList>(
+          '/htk.v1.PairingService/ListDevices',
+          ($0.Empty value) => value.writeToBuffer(),
+          $0.PairedDeviceList.fromBuffer);
+  static final _$getRemoteStatus =
+      $grpc.ClientMethod<$0.Empty, $0.RemoteStatus>(
+          '/htk.v1.PairingService/GetRemoteStatus',
+          ($0.Empty value) => value.writeToBuffer(),
+          $0.RemoteStatus.fromBuffer);
+  static final _$setRemoteAccess =
+      $grpc.ClientMethod<$0.RemoteAccessRequest, $0.RemoteStatus>(
+          '/htk.v1.PairingService/SetRemoteAccess',
+          ($0.RemoteAccessRequest value) => value.writeToBuffer(),
+          $0.RemoteStatus.fromBuffer);
 }
 
 @$pb.GrpcServiceName('htk.v1.PairingService')
@@ -1051,6 +1088,28 @@ abstract class PairingServiceBase extends $grpc.Service {
         ($core.List<$core.int> value) =>
             $0.RevokeDeviceRequest.fromBuffer(value),
         ($0.Empty value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.Empty, $0.PairedDeviceList>(
+        'ListDevices',
+        listDevices_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) => $0.Empty.fromBuffer(value),
+        ($0.PairedDeviceList value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.Empty, $0.RemoteStatus>(
+        'GetRemoteStatus',
+        getRemoteStatus_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) => $0.Empty.fromBuffer(value),
+        ($0.RemoteStatus value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.RemoteAccessRequest, $0.RemoteStatus>(
+        'SetRemoteAccess',
+        setRemoteAccess_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.RemoteAccessRequest.fromBuffer(value),
+        ($0.RemoteStatus value) => value.writeToBuffer()));
   }
 
   $async.Future<$0.PairingOffer> beginPairing_Pre($grpc.ServiceCall $call,
@@ -1076,4 +1135,28 @@ abstract class PairingServiceBase extends $grpc.Service {
 
   $async.Future<$0.Empty> revokeDevice(
       $grpc.ServiceCall call, $0.RevokeDeviceRequest request);
+
+  $async.Future<$0.PairedDeviceList> listDevices_Pre(
+      $grpc.ServiceCall $call, $async.Future<$0.Empty> $request) async {
+    return listDevices($call, await $request);
+  }
+
+  $async.Future<$0.PairedDeviceList> listDevices(
+      $grpc.ServiceCall call, $0.Empty request);
+
+  $async.Future<$0.RemoteStatus> getRemoteStatus_Pre(
+      $grpc.ServiceCall $call, $async.Future<$0.Empty> $request) async {
+    return getRemoteStatus($call, await $request);
+  }
+
+  $async.Future<$0.RemoteStatus> getRemoteStatus(
+      $grpc.ServiceCall call, $0.Empty request);
+
+  $async.Future<$0.RemoteStatus> setRemoteAccess_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.RemoteAccessRequest> $request) async {
+    return setRemoteAccess($call, await $request);
+  }
+
+  $async.Future<$0.RemoteStatus> setRemoteAccess(
+      $grpc.ServiceCall call, $0.RemoteAccessRequest request);
 }

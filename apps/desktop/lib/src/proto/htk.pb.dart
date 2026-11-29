@@ -5476,11 +5476,20 @@ class PairingOffer extends $pb.GeneratedMessage {
     $core.String? pairingId,
     $core.String? code,
     $fixnum.Int64? expiresAtUnixMs,
+    $core.List<$core.int>? hostCertificateFingerprint,
+    $core.String? host,
+    $core.int? port,
+    $core.List<$core.int>? hostCertificate,
   }) {
     final result = PairingOffer._();
     if (pairingId != null) result.pairingId = pairingId;
     if (code != null) result.code = code;
     if (expiresAtUnixMs != null) result.expiresAtUnixMs = expiresAtUnixMs;
+    if (hostCertificateFingerprint != null)
+      result.hostCertificateFingerprint = hostCertificateFingerprint;
+    if (host != null) result.host = host;
+    if (port != null) result.port = port;
+    if (hostCertificate != null) result.hostCertificate = hostCertificate;
     return result;
   }
 
@@ -5500,6 +5509,12 @@ class PairingOffer extends $pb.GeneratedMessage {
     ..aOS(1, _omitFieldNames ? '' : 'pairingId')
     ..aOS(2, _omitFieldNames ? '' : 'code')
     ..aInt64(3, _omitFieldNames ? '' : 'expiresAtUnixMs')
+    ..a<$core.List<$core.int>>(4,
+        _omitFieldNames ? '' : 'hostCertificateFingerprint', $pb.PbFieldType.OY)
+    ..aOS(5, _omitFieldNames ? '' : 'host')
+    ..aI(6, _omitFieldNames ? '' : 'port', fieldType: $pb.PbFieldType.OU3)
+    ..a<$core.List<$core.int>>(
+        7, _omitFieldNames ? '' : 'hostCertificate', $pb.PbFieldType.OY)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -5550,6 +5565,45 @@ class PairingOffer extends $pb.GeneratedMessage {
   $core.bool hasExpiresAtUnixMs() => $_has(2);
   @$pb.TagNumber(3)
   void clearExpiresAtUnixMs() => $_clearField(3);
+
+  /// Enough to build a QR/manual pairing form. Fingerprint is SHA-256 of the
+  /// DER certificate; the companion pins it before claiming.
+  @$pb.TagNumber(4)
+  $core.List<$core.int> get hostCertificateFingerprint => $_getN(3);
+  @$pb.TagNumber(4)
+  set hostCertificateFingerprint($core.List<$core.int> value) =>
+      $_setBytes(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasHostCertificateFingerprint() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearHostCertificateFingerprint() => $_clearField(4);
+
+  @$pb.TagNumber(5)
+  $core.String get host => $_getSZ(4);
+  @$pb.TagNumber(5)
+  set host($core.String value) => $_setString(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasHost() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearHost() => $_clearField(5);
+
+  @$pb.TagNumber(6)
+  $core.int get port => $_getIZ(5);
+  @$pb.TagNumber(6)
+  set port($core.int value) => $_setUnsignedInt32(5, value);
+  @$pb.TagNumber(6)
+  $core.bool hasPort() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearPort() => $_clearField(6);
+
+  @$pb.TagNumber(7)
+  $core.List<$core.int> get hostCertificate => $_getN(6);
+  @$pb.TagNumber(7)
+  set hostCertificate($core.List<$core.int> value) => $_setBytes(6, value);
+  @$pb.TagNumber(7)
+  $core.bool hasHostCertificate() => $_has(6);
+  @$pb.TagNumber(7)
+  void clearHostCertificate() => $_clearField(7);
 }
 
 class ClaimPairingRequest extends $pb.GeneratedMessage {
@@ -5641,6 +5695,7 @@ class PairingResult extends $pb.GeneratedMessage {
     $core.String? host,
     $core.int? port,
     $core.List<$core.int>? hostCertificateFingerprint,
+    $core.List<$core.int>? hostCertificate,
   }) {
     final result = PairingResult._();
     if (deviceId != null) result.deviceId = deviceId;
@@ -5649,6 +5704,7 @@ class PairingResult extends $pb.GeneratedMessage {
     if (port != null) result.port = port;
     if (hostCertificateFingerprint != null)
       result.hostCertificateFingerprint = hostCertificateFingerprint;
+    if (hostCertificate != null) result.hostCertificate = hostCertificate;
     return result;
   }
 
@@ -5671,6 +5727,8 @@ class PairingResult extends $pb.GeneratedMessage {
     ..aI(4, _omitFieldNames ? '' : 'port', fieldType: $pb.PbFieldType.OU3)
     ..a<$core.List<$core.int>>(5,
         _omitFieldNames ? '' : 'hostCertificateFingerprint', $pb.PbFieldType.OY)
+    ..a<$core.List<$core.int>>(
+        6, _omitFieldNames ? '' : 'hostCertificate', $pb.PbFieldType.OY)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -5740,6 +5798,15 @@ class PairingResult extends $pb.GeneratedMessage {
   $core.bool hasHostCertificateFingerprint() => $_has(4);
   @$pb.TagNumber(5)
   void clearHostCertificateFingerprint() => $_clearField(5);
+
+  @$pb.TagNumber(6)
+  $core.List<$core.int> get hostCertificate => $_getN(5);
+  @$pb.TagNumber(6)
+  set hostCertificate($core.List<$core.int> value) => $_setBytes(5, value);
+  @$pb.TagNumber(6)
+  $core.bool hasHostCertificate() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearHostCertificate() => $_clearField(6);
 }
 
 class RevokeDeviceRequest extends $pb.GeneratedMessage {
@@ -5798,6 +5865,355 @@ class RevokeDeviceRequest extends $pb.GeneratedMessage {
   $core.bool hasDeviceId() => $_has(0);
   @$pb.TagNumber(1)
   void clearDeviceId() => $_clearField(1);
+}
+
+class PairedDevice extends $pb.GeneratedMessage {
+  factory PairedDevice({
+    $core.String? id,
+    $core.String? name,
+    $core.String? kind,
+    $fixnum.Int64? createdAtUnixMs,
+    $fixnum.Int64? lastSeenUnixMs,
+  }) {
+    final result = PairedDevice._();
+    if (id != null) result.id = id;
+    if (name != null) result.name = name;
+    if (kind != null) result.kind = kind;
+    if (createdAtUnixMs != null) result.createdAtUnixMs = createdAtUnixMs;
+    if (lastSeenUnixMs != null) result.lastSeenUnixMs = lastSeenUnixMs;
+    return result;
+  }
+
+  PairedDevice._();
+
+  factory PairedDevice.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      PairedDevice()..mergeFromBuffer(data, registry);
+  factory PairedDevice.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      PairedDevice()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'PairedDevice',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: PairedDevice.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'id')
+    ..aOS(2, _omitFieldNames ? '' : 'name')
+    ..aOS(3, _omitFieldNames ? '' : 'kind')
+    ..aInt64(4, _omitFieldNames ? '' : 'createdAtUnixMs')
+    ..aInt64(5, _omitFieldNames ? '' : 'lastSeenUnixMs')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  PairedDevice clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  PairedDevice copyWith(void Function(PairedDevice) updates) =>
+      super.copyWith((message) => updates(message as PairedDevice))
+          as PairedDevice;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use PairedDevice() / PairedDevice.new instead')
+  static PairedDevice create() => PairedDevice._();
+  static $pb.GeneratedMessage $_createMessage() => PairedDevice._();
+  @$core.override
+  PairedDevice createEmptyInstance() => PairedDevice._();
+  @$core.pragma('dart2js:noInline')
+  static PairedDevice getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<PairedDevice>(
+          PairedDevice.$_createMessage);
+  static PairedDevice? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get id => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set id($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearId() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.String get name => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set name($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasName() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearName() => $_clearField(2);
+
+  @$pb.TagNumber(3)
+  $core.String get kind => $_getSZ(2);
+  @$pb.TagNumber(3)
+  set kind($core.String value) => $_setString(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasKind() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearKind() => $_clearField(3);
+
+  @$pb.TagNumber(4)
+  $fixnum.Int64 get createdAtUnixMs => $_getI64(3);
+  @$pb.TagNumber(4)
+  set createdAtUnixMs($fixnum.Int64 value) => $_setInt64(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasCreatedAtUnixMs() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearCreatedAtUnixMs() => $_clearField(4);
+
+  @$pb.TagNumber(5)
+  $fixnum.Int64 get lastSeenUnixMs => $_getI64(4);
+  @$pb.TagNumber(5)
+  set lastSeenUnixMs($fixnum.Int64 value) => $_setInt64(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasLastSeenUnixMs() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearLastSeenUnixMs() => $_clearField(5);
+}
+
+class PairedDeviceList extends $pb.GeneratedMessage {
+  factory PairedDeviceList({
+    $core.Iterable<PairedDevice>? devices,
+  }) {
+    final result = PairedDeviceList._();
+    if (devices != null) result.devices.addAll(devices);
+    return result;
+  }
+
+  PairedDeviceList._();
+
+  factory PairedDeviceList.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      PairedDeviceList()..mergeFromBuffer(data, registry);
+  factory PairedDeviceList.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      PairedDeviceList()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'PairedDeviceList',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: PairedDeviceList.$_createMessage)
+    ..pPM<PairedDevice>(1, _omitFieldNames ? '' : 'devices',
+        subBuilder: PairedDevice.$_createMessage)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  PairedDeviceList clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  PairedDeviceList copyWith(void Function(PairedDeviceList) updates) =>
+      super.copyWith((message) => updates(message as PairedDeviceList))
+          as PairedDeviceList;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use PairedDeviceList() / PairedDeviceList.new instead')
+  static PairedDeviceList create() => PairedDeviceList._();
+  static $pb.GeneratedMessage $_createMessage() => PairedDeviceList._();
+  @$core.override
+  PairedDeviceList createEmptyInstance() => PairedDeviceList._();
+  @$core.pragma('dart2js:noInline')
+  static PairedDeviceList getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<PairedDeviceList>(
+          PairedDeviceList.$_createMessage);
+  static PairedDeviceList? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $pb.PbList<PairedDevice> get devices => $_getList(0);
+}
+
+class RemoteAccessRequest extends $pb.GeneratedMessage {
+  factory RemoteAccessRequest({
+    $core.bool? enabled,
+    $core.String? listen,
+  }) {
+    final result = RemoteAccessRequest._();
+    if (enabled != null) result.enabled = enabled;
+    if (listen != null) result.listen = listen;
+    return result;
+  }
+
+  RemoteAccessRequest._();
+
+  factory RemoteAccessRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      RemoteAccessRequest()..mergeFromBuffer(data, registry);
+  factory RemoteAccessRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      RemoteAccessRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'RemoteAccessRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: RemoteAccessRequest.$_createMessage)
+    ..aOB(1, _omitFieldNames ? '' : 'enabled')
+    ..aOS(2, _omitFieldNames ? '' : 'listen')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  RemoteAccessRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  RemoteAccessRequest copyWith(void Function(RemoteAccessRequest) updates) =>
+      super.copyWith((message) => updates(message as RemoteAccessRequest))
+          as RemoteAccessRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core
+      .Deprecated('Use RemoteAccessRequest() / RemoteAccessRequest.new instead')
+  static RemoteAccessRequest create() => RemoteAccessRequest._();
+  static $pb.GeneratedMessage $_createMessage() => RemoteAccessRequest._();
+  @$core.override
+  RemoteAccessRequest createEmptyInstance() => RemoteAccessRequest._();
+  @$core.pragma('dart2js:noInline')
+  static RemoteAccessRequest getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<RemoteAccessRequest>(
+          RemoteAccessRequest.$_createMessage);
+  static RemoteAccessRequest? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.bool get enabled => $_getBF(0);
+  @$pb.TagNumber(1)
+  set enabled($core.bool value) => $_setBool(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasEnabled() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearEnabled() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.String get listen => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set listen($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasListen() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearListen() => $_clearField(2);
+}
+
+class RemoteStatus extends $pb.GeneratedMessage {
+  factory RemoteStatus({
+    $core.bool? enabled,
+    $core.String? listen,
+    $core.List<$core.int>? certificateFingerprint,
+    $core.List<$core.int>? certificate,
+    $core.int? pairedDevices,
+    $core.String? error,
+  }) {
+    final result = RemoteStatus._();
+    if (enabled != null) result.enabled = enabled;
+    if (listen != null) result.listen = listen;
+    if (certificateFingerprint != null)
+      result.certificateFingerprint = certificateFingerprint;
+    if (certificate != null) result.certificate = certificate;
+    if (pairedDevices != null) result.pairedDevices = pairedDevices;
+    if (error != null) result.error = error;
+    return result;
+  }
+
+  RemoteStatus._();
+
+  factory RemoteStatus.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      RemoteStatus()..mergeFromBuffer(data, registry);
+  factory RemoteStatus.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      RemoteStatus()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'RemoteStatus',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: RemoteStatus.$_createMessage)
+    ..aOB(1, _omitFieldNames ? '' : 'enabled')
+    ..aOS(2, _omitFieldNames ? '' : 'listen')
+    ..a<$core.List<$core.int>>(
+        3, _omitFieldNames ? '' : 'certificateFingerprint', $pb.PbFieldType.OY)
+    ..a<$core.List<$core.int>>(
+        4, _omitFieldNames ? '' : 'certificate', $pb.PbFieldType.OY)
+    ..aI(5, _omitFieldNames ? '' : 'pairedDevices',
+        fieldType: $pb.PbFieldType.OU3)
+    ..aOS(6, _omitFieldNames ? '' : 'error')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  RemoteStatus clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  RemoteStatus copyWith(void Function(RemoteStatus) updates) =>
+      super.copyWith((message) => updates(message as RemoteStatus))
+          as RemoteStatus;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use RemoteStatus() / RemoteStatus.new instead')
+  static RemoteStatus create() => RemoteStatus._();
+  static $pb.GeneratedMessage $_createMessage() => RemoteStatus._();
+  @$core.override
+  RemoteStatus createEmptyInstance() => RemoteStatus._();
+  @$core.pragma('dart2js:noInline')
+  static RemoteStatus getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<RemoteStatus>(
+          RemoteStatus.$_createMessage);
+  static RemoteStatus? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.bool get enabled => $_getBF(0);
+  @$pb.TagNumber(1)
+  set enabled($core.bool value) => $_setBool(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasEnabled() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearEnabled() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.String get listen => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set listen($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasListen() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearListen() => $_clearField(2);
+
+  @$pb.TagNumber(3)
+  $core.List<$core.int> get certificateFingerprint => $_getN(2);
+  @$pb.TagNumber(3)
+  set certificateFingerprint($core.List<$core.int> value) =>
+      $_setBytes(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasCertificateFingerprint() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearCertificateFingerprint() => $_clearField(3);
+
+  @$pb.TagNumber(4)
+  $core.List<$core.int> get certificate => $_getN(3);
+  @$pb.TagNumber(4)
+  set certificate($core.List<$core.int> value) => $_setBytes(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasCertificate() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearCertificate() => $_clearField(4);
+
+  @$pb.TagNumber(5)
+  $core.int get pairedDevices => $_getIZ(4);
+  @$pb.TagNumber(5)
+  set pairedDevices($core.int value) => $_setUnsignedInt32(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasPairedDevices() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearPairedDevices() => $_clearField(5);
+
+  @$pb.TagNumber(6)
+  $core.String get error => $_getSZ(5);
+  @$pb.TagNumber(6)
+  set error($core.String value) => $_setString(5, value);
+  @$pb.TagNumber(6)
+  $core.bool hasError() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearError() => $_clearField(6);
 }
 
 class Empty extends $pb.GeneratedMessage {

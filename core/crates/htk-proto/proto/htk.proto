@@ -639,6 +639,10 @@ service PairingService {
   rpc BeginPairing(BeginPairingRequest) returns (PairingOffer);
   rpc ClaimPairing(ClaimPairingRequest) returns (PairingResult);
   rpc RevokeDevice(RevokeDeviceRequest) returns (Empty);
+  // Companion management (desktop UI). Additive.
+  rpc ListDevices(Empty) returns (PairedDeviceList);
+  rpc GetRemoteStatus(Empty) returns (RemoteStatus);
+  rpc SetRemoteAccess(RemoteAccessRequest) returns (RemoteStatus);
 }
 
 message BeginPairingRequest {
@@ -650,6 +654,12 @@ message PairingOffer {
   string pairing_id = 1;
   string code = 2; // short code shown as QR / digits
   int64 expires_at_unix_ms = 3;
+  // Enough to build a QR/manual pairing form. Fingerprint is SHA-256 of the
+  // DER certificate; the companion pins it before claiming.
+  bytes host_certificate_fingerprint = 4;
+  string host = 5;
+  uint32 port = 6;
+  bytes host_certificate = 7;
 }
 
 message ClaimPairingRequest {
@@ -664,10 +674,37 @@ message PairingResult {
   string host = 3; // desktop address for the companion
   uint32 port = 4;
   bytes host_certificate_fingerprint = 5;
+  bytes host_certificate = 6;
 }
 
 message RevokeDeviceRequest {
   string device_id = 1;
+}
+
+message PairedDevice {
+  string id = 1;
+  string name = 2;
+  string kind = 3; // "android" | "ios" | "desktop"
+  int64 created_at_unix_ms = 4;
+  int64 last_seen_unix_ms = 5;
+}
+
+message PairedDeviceList {
+  repeated PairedDevice devices = 1;
+}
+
+message RemoteAccessRequest {
+  bool enabled = 1;
+  string listen = 2; // host:port, e.g. 0.0.0.0:8091
+}
+
+message RemoteStatus {
+  bool enabled = 1;
+  string listen = 2;
+  bytes certificate_fingerprint = 3;
+  bytes certificate = 4;
+  uint32 paired_devices = 5;
+  string error = 6;
 }
 
 message Empty {}

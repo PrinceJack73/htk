@@ -1553,13 +1553,26 @@ const PairingOffer$json = {
       '5': 3,
       '10': 'expiresAtUnixMs'
     },
+    {
+      '1': 'host_certificate_fingerprint',
+      '3': 4,
+      '4': 1,
+      '5': 12,
+      '10': 'hostCertificateFingerprint'
+    },
+    {'1': 'host', '3': 5, '4': 1, '5': 9, '10': 'host'},
+    {'1': 'port', '3': 6, '4': 1, '5': 13, '10': 'port'},
+    {'1': 'host_certificate', '3': 7, '4': 1, '5': 12, '10': 'hostCertificate'},
   ],
 };
 
 /// Descriptor for `PairingOffer`. Decode as a `google.protobuf.DescriptorProto`.
 final $typed_data.Uint8List pairingOfferDescriptor = $convert.base64Decode(
     'CgxQYWlyaW5nT2ZmZXISHQoKcGFpcmluZ19pZBgBIAEoCVIJcGFpcmluZ0lkEhIKBGNvZGUYAi'
-    'ABKAlSBGNvZGUSKwoSZXhwaXJlc19hdF91bml4X21zGAMgASgDUg9leHBpcmVzQXRVbml4TXM=');
+    'ABKAlSBGNvZGUSKwoSZXhwaXJlc19hdF91bml4X21zGAMgASgDUg9leHBpcmVzQXRVbml4TXMS'
+    'QAocaG9zdF9jZXJ0aWZpY2F0ZV9maW5nZXJwcmludBgEIAEoDFIaaG9zdENlcnRpZmljYXRlRm'
+    'luZ2VycHJpbnQSEgoEaG9zdBgFIAEoCVIEaG9zdBISCgRwb3J0GAYgASgNUgRwb3J0EikKEGhv'
+    'c3RfY2VydGlmaWNhdGUYByABKAxSD2hvc3RDZXJ0aWZpY2F0ZQ==');
 
 @$core.Deprecated('Use claimPairingRequestDescriptor instead')
 const ClaimPairingRequest$json = {
@@ -1592,6 +1605,7 @@ const PairingResult$json = {
       '5': 12,
       '10': 'hostCertificateFingerprint'
     },
+    {'1': 'host_certificate', '3': 6, '4': 1, '5': 12, '10': 'hostCertificate'},
   ],
 };
 
@@ -1600,7 +1614,8 @@ final $typed_data.Uint8List pairingResultDescriptor = $convert.base64Decode(
     'Cg1QYWlyaW5nUmVzdWx0EhsKCWRldmljZV9pZBgBIAEoCVIIZGV2aWNlSWQSIQoMYWNjZXNzX3'
     'Rva2VuGAIgASgJUgthY2Nlc3NUb2tlbhISCgRob3N0GAMgASgJUgRob3N0EhIKBHBvcnQYBCAB'
     'KA1SBHBvcnQSQAocaG9zdF9jZXJ0aWZpY2F0ZV9maW5nZXJwcmludBgFIAEoDFIaaG9zdENlcn'
-    'RpZmljYXRlRmluZ2VycHJpbnQ=');
+    'RpZmljYXRlRmluZ2VycHJpbnQSKQoQaG9zdF9jZXJ0aWZpY2F0ZRgGIAEoDFIPaG9zdENlcnRp'
+    'ZmljYXRl');
 
 @$core.Deprecated('Use revokeDeviceRequestDescriptor instead')
 const RevokeDeviceRequest$json = {
@@ -1614,6 +1629,90 @@ const RevokeDeviceRequest$json = {
 final $typed_data.Uint8List revokeDeviceRequestDescriptor =
     $convert.base64Decode(
         'ChNSZXZva2VEZXZpY2VSZXF1ZXN0EhsKCWRldmljZV9pZBgBIAEoCVIIZGV2aWNlSWQ=');
+
+@$core.Deprecated('Use pairedDeviceDescriptor instead')
+const PairedDevice$json = {
+  '1': 'PairedDevice',
+  '2': [
+    {'1': 'id', '3': 1, '4': 1, '5': 9, '10': 'id'},
+    {'1': 'name', '3': 2, '4': 1, '5': 9, '10': 'name'},
+    {'1': 'kind', '3': 3, '4': 1, '5': 9, '10': 'kind'},
+    {
+      '1': 'created_at_unix_ms',
+      '3': 4,
+      '4': 1,
+      '5': 3,
+      '10': 'createdAtUnixMs'
+    },
+    {'1': 'last_seen_unix_ms', '3': 5, '4': 1, '5': 3, '10': 'lastSeenUnixMs'},
+  ],
+};
+
+/// Descriptor for `PairedDevice`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List pairedDeviceDescriptor = $convert.base64Decode(
+    'CgxQYWlyZWREZXZpY2USDgoCaWQYASABKAlSAmlkEhIKBG5hbWUYAiABKAlSBG5hbWUSEgoEa2'
+    'luZBgDIAEoCVIEa2luZBIrChJjcmVhdGVkX2F0X3VuaXhfbXMYBCABKANSD2NyZWF0ZWRBdFVu'
+    'aXhNcxIpChFsYXN0X3NlZW5fdW5peF9tcxgFIAEoA1IObGFzdFNlZW5Vbml4TXM=');
+
+@$core.Deprecated('Use pairedDeviceListDescriptor instead')
+const PairedDeviceList$json = {
+  '1': 'PairedDeviceList',
+  '2': [
+    {
+      '1': 'devices',
+      '3': 1,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.PairedDevice',
+      '10': 'devices'
+    },
+  ],
+};
+
+/// Descriptor for `PairedDeviceList`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List pairedDeviceListDescriptor = $convert.base64Decode(
+    'ChBQYWlyZWREZXZpY2VMaXN0Ei4KB2RldmljZXMYASADKAsyFC5odGsudjEuUGFpcmVkRGV2aW'
+    'NlUgdkZXZpY2Vz');
+
+@$core.Deprecated('Use remoteAccessRequestDescriptor instead')
+const RemoteAccessRequest$json = {
+  '1': 'RemoteAccessRequest',
+  '2': [
+    {'1': 'enabled', '3': 1, '4': 1, '5': 8, '10': 'enabled'},
+    {'1': 'listen', '3': 2, '4': 1, '5': 9, '10': 'listen'},
+  ],
+};
+
+/// Descriptor for `RemoteAccessRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List remoteAccessRequestDescriptor = $convert.base64Decode(
+    'ChNSZW1vdGVBY2Nlc3NSZXF1ZXN0EhgKB2VuYWJsZWQYASABKAhSB2VuYWJsZWQSFgoGbGlzdG'
+    'VuGAIgASgJUgZsaXN0ZW4=');
+
+@$core.Deprecated('Use remoteStatusDescriptor instead')
+const RemoteStatus$json = {
+  '1': 'RemoteStatus',
+  '2': [
+    {'1': 'enabled', '3': 1, '4': 1, '5': 8, '10': 'enabled'},
+    {'1': 'listen', '3': 2, '4': 1, '5': 9, '10': 'listen'},
+    {
+      '1': 'certificate_fingerprint',
+      '3': 3,
+      '4': 1,
+      '5': 12,
+      '10': 'certificateFingerprint'
+    },
+    {'1': 'certificate', '3': 4, '4': 1, '5': 12, '10': 'certificate'},
+    {'1': 'paired_devices', '3': 5, '4': 1, '5': 13, '10': 'pairedDevices'},
+    {'1': 'error', '3': 6, '4': 1, '5': 9, '10': 'error'},
+  ],
+};
+
+/// Descriptor for `RemoteStatus`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List remoteStatusDescriptor = $convert.base64Decode(
+    'CgxSZW1vdGVTdGF0dXMSGAoHZW5hYmxlZBgBIAEoCFIHZW5hYmxlZBIWCgZsaXN0ZW4YAiABKA'
+    'lSBmxpc3RlbhI3ChdjZXJ0aWZpY2F0ZV9maW5nZXJwcmludBgDIAEoDFIWY2VydGlmaWNhdGVG'
+    'aW5nZXJwcmludBIgCgtjZXJ0aWZpY2F0ZRgEIAEoDFILY2VydGlmaWNhdGUSJQoOcGFpcmVkX2'
+    'RldmljZXMYBSABKA1SDXBhaXJlZERldmljZXMSFAoFZXJyb3IYBiABKAlSBWVycm9y');
 
 @$core.Deprecated('Use emptyDescriptor instead')
 const Empty$json = {
