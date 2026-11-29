@@ -42,6 +42,14 @@ fn default_h3_listen() -> String {
     "127.0.0.1:8443".to_string()
 }
 
+fn default_remote_listen() -> String {
+    "0.0.0.0:8091".to_string()
+}
+
+fn default_off() -> String {
+    "off".to_string()
+}
+
 fn default_on() -> String {
     "on".to_string()
 }
@@ -65,6 +73,25 @@ pub fn parse_switch(name: &str, raw: &str) -> Result<bool> {
         "off" | "false" | "0" | "disabled" => Ok(false),
         _ => bail!("{name} must be `on` or `off`, got {raw:?}"),
     }
+}
+
+/// Validate the advertised companion host: empty (auto), an IP literal, or a
+/// plain DNS name. Schemes, paths and ports belong in `remote_listen`.
+pub fn validate_remote_host(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    if value.is_empty() || value.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    if value.len() > 253
+        || value.starts_with('-')
+        || value.ends_with('-')
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
+    {
+        return Some(format!("must be an IP or host name, got {raw:?}"));
+    }
+    None
 }
 
 /// Daemon settings persisted as JSON.
@@ -97,6 +124,13 @@ pub struct AppSettings {
     pub upstream_cas: Vec<PathBuf>,
     /// Largest body buffered per exchange for rules and pauses.
     pub max_body_bytes: usize,
+    /// Remote companion listener (`on`/`off`; default `off`).
+    pub remote_access: String,
+    /// Address the remote TLS gRPC listener binds (`host:port`).
+    pub remote_listen: String,
+    /// Host name or IP advertised to companions. Empty selects the primary
+    /// non-loopback IPv4 address.
+    pub remote_host: String,
 }
 
 impl Default for AppSettings {
@@ -114,6 +148,9 @@ impl Default for AppSettings {
             h3_push: default_on(),
             upstream_cas: Vec::new(),
             max_body_bytes: default_max_body_bytes(),
+            remote_access: default_off(),
+            remote_listen: default_remote_listen(),
+            remote_host: String::new(),
         }
     }
 }
@@ -150,6 +187,16 @@ impl AppSettings {
         parse_switch("h3_svcb", &self.h3_svcb)?;
         parse_switch("h3_0rtt", &self.h3_0rtt)?;
         parse_switch("h3_push", &self.h3_push)?;
+        parse_switch("remote_access", &self.remote_access)?;
+        self.remote_listen.parse::<SocketAddr>().with_context(|| {
+            format!(
+                "remote_listen must be a socket address, got {:?}",
+                self.remote_listen
+            )
+        })?;
+        if let Some(problem) = validate_remote_host(&self.remote_host) {
+            bail!("remote_host {problem}");
+        }
         for path in &self.upstream_cas {
             if path.as_os_str().is_empty() {
                 bail!("upstream_cas entries must not be empty");
@@ -226,6 +273,22 @@ impl SettingsStore {
         *self.state.lock().expect("settings mutex") = settings;
         Ok(document)
     }
+
+    /// Persist `remote_access` (and optionally `remote_listen`) without
+    /// touching unrelated settings. Used by `SetRemoteAccess`, which also
+    /// starts or stops the listener immediately.
+    pub fn set_remote_access(&self, enabled: bool, listen: Option<&str>) -> Result<AppSettings> {
+        let mut state = self.state.lock().expect("settings mutex");
+        let mut next = state.clone();
+        next.remote_access = if enabled { "on" } else { "off" }.to_string();
+        if let Some(listen) = listen.map(str::trim).filter(|listen| !listen.is_empty()) {
+            next.remote_listen = listen.to_string();
+        }
+        next.validate()?;
+        write_document(&self.path, &next)?;
+        *state = next.clone();
+        Ok(next)
+    }
 }
 
 fn write_document(path: &Path, settings: &AppSettings) -> Result<()> {
@@ -264,6 +327,9 @@ mod tests {
         assert_eq!(settings.h3_0rtt, "on");
         assert_eq!(settings.h3_push, "on");
         assert_eq!(settings.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
+        assert_eq!(settings.remote_access, "off");
+        assert_eq!(settings.remote_listen, "0.0.0.0:8091");
+        assert_eq!(settings.remote_host, "");
         settings.validate().expect("defaults are valid");
     }
 
@@ -351,6 +417,53 @@ mod tests {
             ..Default::default()
         };
         assert!(settings.validate().is_err());
+
+        let settings = AppSettings {
+            remote_access: "maybe".to_string(),
+            ..Default::default()
+        };
+        assert!(settings.validate().is_err());
+        let settings = AppSettings {
+            remote_listen: "not-an-address".to_string(),
+            ..Default::default()
+        };
+        assert!(settings.validate().is_err());
+        let settings = AppSettings {
+            remote_host: "http://192.168.1.2:8091".to_string(),
+            ..Default::default()
+        };
+        assert!(settings.validate().is_err());
+        let settings = AppSettings {
+            remote_access: "on".to_string(),
+            remote_listen: "0.0.0.0:9091".to_string(),
+            remote_host: "192.168.1.2".to_string(),
+            ..Default::default()
+        };
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn remote_access_updates_are_persisted_without_clobbering_other_settings() {
+        let path = temp_path("remote");
+        let store = SettingsStore::open(&path).expect("store");
+        store
+            .replace_json(r#"{"max_sessions":7}"#)
+            .expect("base settings");
+        let updated = store
+            .set_remote_access(true, Some("0.0.0.0:9191"))
+            .expect("enable");
+        assert_eq!(updated.remote_access, "on");
+        assert_eq!(updated.remote_listen, "0.0.0.0:9191");
+        assert_eq!(updated.max_sessions, 7, "unrelated settings preserved");
+        assert_eq!(
+            AppSettings::from_file(&path).expect("file"),
+            updated,
+            "the runtime switch is durable"
+        );
+        let disabled = store.set_remote_access(false, None).expect("disable");
+        assert_eq!(disabled.remote_access, "off");
+        assert_eq!(disabled.remote_listen, "0.0.0.0:9191");
+        let _ = fs::remove_file(path);
     }
 
     #[test]

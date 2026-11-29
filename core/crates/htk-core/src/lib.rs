@@ -17,6 +17,7 @@ pub mod h3_server;
 pub mod h3_upstream;
 pub mod har;
 pub mod har_import;
+pub mod pairing;
 pub mod pause;
 pub mod proxy;
 pub mod replay;
@@ -48,6 +49,10 @@ pub use bench::{run as run_bench, BenchConfig, BenchReport, Stats};
 pub use ca::Ca;
 pub use capture::{CaptureBus, CaptureSink, Exchange, SseCapture, SseEventEnvelope};
 pub use har_import::{import as import_har, ImportOptions, ImportOutcome};
+pub use pairing::{
+    offer_host, ClaimError, DeviceInfo, DeviceStore, PairingBegin, PairingGrant, PairingSessions,
+    RemoteIdentity, MAX_ACTIVE_PAIRINGS, PAIRING_MAX_ATTEMPTS, PAIRING_TTL,
+};
 pub use pause::{
     PauseDecision, PauseDirection, PauseError, PauseOutcome, PauseStore, PausedRequest,
 };

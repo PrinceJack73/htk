@@ -16,28 +16,30 @@ use std::{
 use anyhow::{bail, Context, Result};
 use htk_core::{
     har, har_import, redact_api_url, redact_request_document, replay, ApiClient, ApiStore,
-    CaptureBus, CollectionDocument, Exchange, FrameLimits, HistoryInsert, ProxyConfig, RequestSpec,
-    SessionRow, Store,
+    CaptureBus, CollectionDocument, Exchange, FrameLimits, HistoryInsert, PairingSessions,
+    ProxyConfig, RequestSpec, SessionRow, Store,
 };
 use htk_proto::v1::{
     capture_event,
     capture_service_client::CaptureServiceClient,
     capture_service_server::{CaptureService, CaptureServiceServer},
+    pairing_service_server::{PairingService, PairingServiceServer},
     ApiCollectionDocument, ApiCollectionList, ApiDocumentId, ApiHistoryEntry, ApiHistoryRequest,
-    ApiHistoryResponse, ApiSendRequest, ApiSendResponse, BlobChunk, CaptureEvent, CaptureStats,
-    DaemonStatus, DeleteSessionRequest, Empty, ExchangeCompleted, ExchangeHeaders, ExchangeStarted,
-    ExportFormat, ExportSessionRequest, ExportSessionResponse, Filter, GetBlobRangeRequest,
-    GetRulesRequest, GetSettingsRequest, GetSseEventsRequest, GetSseEventsResponse,
-    Header as ProtoHeader, ImportHarRequest, ListPausedRequest, ListPausedResponse,
-    ListSessionsRequest, ListSessionsResponse, PauseAction, PauseDirection, PausedRequest,
-    RenameSessionRequest, ReplayExchangeRequest, ReplayResult, ResolvePausedRequest, RulesDocument,
-    SearchExchangesRequest, SearchExchangesResponse, SendWebSocketFrameRequest,
-    SendWebSocketFrameResponse, SendWebSocketFramesRequest, SendWebSocketFramesResponse, Session,
-    SessionControlRequest, SessionExchangesRequest, SessionExchangesResponse, SessionState,
-    SetRulesRequest, SetSettingsRequest, SettingsDocument, SseEvent as ProtoSseEvent,
-    StartSessionRequest, StopSessionRequest, StoredExchange, StreamEventsRequest, Timing,
-    UpdateFilterRequest, WebSocketDirection, WebSocketFrame, WebSocketFramesRequest,
-    WebSocketFramesResponse,
+    ApiHistoryResponse, ApiSendRequest, ApiSendResponse, BeginPairingRequest, BlobChunk,
+    CaptureEvent, CaptureStats, ClaimPairingRequest, DaemonStatus, DeleteSessionRequest, Empty,
+    ExchangeCompleted, ExchangeHeaders, ExchangeStarted, ExportFormat, ExportSessionRequest,
+    ExportSessionResponse, Filter, GetBlobRangeRequest, GetRulesRequest, GetSettingsRequest,
+    GetSseEventsRequest, GetSseEventsResponse, Header as ProtoHeader, ImportHarRequest,
+    ListPausedRequest, ListPausedResponse, ListSessionsRequest, ListSessionsResponse, PairedDevice,
+    PairedDeviceList, PairingOffer, PairingResult, PauseAction, PauseDirection, PausedRequest,
+    RemoteAccessRequest, RemoteStatus, RenameSessionRequest, ReplayExchangeRequest, ReplayResult,
+    ResolvePausedRequest, RevokeDeviceRequest, RulesDocument, SearchExchangesRequest,
+    SearchExchangesResponse, SendWebSocketFrameRequest, SendWebSocketFrameResponse,
+    SendWebSocketFramesRequest, SendWebSocketFramesResponse, Session, SessionControlRequest,
+    SessionExchangesRequest, SessionExchangesResponse, SessionState, SetRulesRequest,
+    SetSettingsRequest, SettingsDocument, SseEvent as ProtoSseEvent, StartSessionRequest,
+    StopSessionRequest, StoredExchange, StreamEventsRequest, Timing, UpdateFilterRequest,
+    WebSocketDirection, WebSocketFrame, WebSocketFramesRequest, WebSocketFramesResponse,
 };
 use tokio::net::TcpStream;
 use tokio_stream::{Stream, StreamExt};
@@ -46,7 +48,7 @@ use tonic::{
     Request, Response, Status,
 };
 
-use crate::settings::SettingsStore;
+use crate::{remote::PairingState, settings::SettingsStore};
 
 /// Where the control plane listens. UDS on Unix; TCP exists for Windows and
 /// for debugging with standard gRPC tools.
@@ -90,6 +92,12 @@ pub struct DaemonConfig {
     pub max_body_bytes: usize,
     /// WebSocket payload capture budgets (0 disables payload capture).
     pub frame_limits: FrameLimits,
+    /// Start the remote TLS gRPC listener for companion devices.
+    pub remote_access: bool,
+    /// Address the remote listener binds.
+    pub remote_listen: SocketAddr,
+    /// Host/IP advertised to companions (empty = primary LAN IPv4).
+    pub remote_host: Option<String>,
 }
 
 /// Replays are best-effort debugging calls; 30 s covers a slow origin without
@@ -168,6 +176,14 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let api = Arc::new(ApiStore::open(&api_root)?);
+    let pairing = PairingState::new(
+        api_root.join("devices.json"),
+        api_root.join("remote"),
+        config.remote_listen,
+        config.remote_host.clone(),
+        PairingSessions::new(),
+    )
+    .context("open companion pairing state")?;
     let api_client = ApiClient::new(Arc::clone(&pool), upstream_tls.clone())
         .with_max_response_bytes(config.max_body_bytes)
         .with_max_body_bytes(config.max_body_bytes)
@@ -233,6 +249,12 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         Transport::Uds(path) => println!("  control:  unix://{}", path.display()),
         Transport::Tcp(addr) => println!("  control:  http://{addr}"),
     }
+    println!(
+        "  remote:   {} ({}; fingerprint {})",
+        if config.remote_access { "on" } else { "off" },
+        config.remote_listen,
+        pairing.remote.identity().fingerprint_hex()
+    );
     println!("  CA:       {}", config.ca_dir.join("ca.pem").display());
     println!("  capture:  {}", config.capture.display());
     println!("  store:    {}", config.store_dir.display());
@@ -264,7 +286,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
     };
     println!("{tail_hint} --token-file {}", config.token_file.display());
 
-    let daemon = Daemon {
+    let daemon = Arc::new(Daemon {
         capture: capture.clone(),
         store,
         rules,
@@ -285,13 +307,46 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
             store_path: config.store_dir.display().to_string(),
             h3_address: h3_address.map(|addr| addr.to_string()).unwrap_or_default(),
         },
-    };
+        pairing,
+    });
+    daemon.pairing.remote.attach_daemon(Arc::downgrade(&daemon));
+
+    if config.remote_access {
+        let status = daemon
+            .pairing
+            .remote
+            .set_enabled(true, Some(config.remote_listen))
+            .await
+            .map_err(|error| anyhow::anyhow!("start remote listener: {error}"))?;
+        if status.enabled {
+            println!(
+                "  remote listener: https://{} (pin SHA-256 {})",
+                status.listen,
+                daemon.pairing.remote.identity().fingerprint_hex()
+            );
+        } else {
+            tracing::warn!(
+                listen = %status.listen,
+                error = %status.error,
+                "remote companion listener unavailable; local control is unaffected"
+            );
+            println!(
+                "  remote listener: unavailable ({})",
+                if status.error.is_empty() {
+                    "unknown error"
+                } else {
+                    status.error.as_str()
+                }
+            );
+        }
+    }
 
     let drain = capture.clone();
     tokio::select! {
-        result = serve(config.transport, daemon) => result,
+        result = serve(config.transport, (*daemon).clone()) => result,
         _ = shutdown_signal() => {
             tracing::info!("shutdown signal; draining capture queues");
+            daemon.pairing.remote.stop().await;
             let drained =
                 tokio::time::timeout(Duration::from_millis(500), drain.flush()).await;
             if drained.is_err() {
@@ -326,7 +381,10 @@ async fn serve(transport: Transport, daemon: Daemon) -> Result<()> {
     // `MAX_INJECT_PAYLOAD`).
     let decode_limit = MAX_HAR_IMPORT_BYTES.max(htk_core::MAX_INJECT_PAYLOAD) + 1024 * 1024;
     let router: Router = Server::builder()
-        .add_service(CaptureServiceServer::new(daemon).max_decoding_message_size(decode_limit));
+        .add_service(
+            CaptureServiceServer::new(daemon.clone()).max_decoding_message_size(decode_limit),
+        )
+        .add_service(PairingServiceServer::new(daemon).max_decoding_message_size(decode_limit));
 
     match transport {
         Transport::Tcp(addr) => router.serve(addr).await.context("serve gRPC over TCP"),
@@ -376,7 +434,8 @@ struct Retention {
     max_session_exchanges: usize,
 }
 
-struct Daemon {
+#[derive(Clone)]
+pub(crate) struct Daemon {
     capture: CaptureBus,
     store: Arc<Store>,
     rules: Arc<htk_core::RuleStore>,
@@ -388,9 +447,26 @@ struct Daemon {
     token: Arc<String>,
     sequence: Arc<AtomicU64>,
     status: DaemonStatus,
+    pairing: PairingState,
 }
 
 impl Daemon {
+    /// Local RPCs require the daemon token; remote RPCs were already
+    /// authenticated against the device store by `RemoteCapture`, which marks
+    /// the request with its own extension. Extensions are server-side only, so
+    /// a client cannot forge the marker.
+    #[allow(clippy::result_large_err)] // tonic::Status is the contract's error type
+    fn authorize<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        if request
+            .extensions()
+            .get::<crate::remote::RemoteAuthenticated>()
+            .is_some()
+        {
+            return Ok(());
+        }
+        authorize(request, &self.token)
+    }
+
     /// Turn an injected frame into the RPC response, attaching the payload blob
     /// so the client can fetch it immediately. The background writer stores the
     /// same content-addressed blob (and the row with it), so ids always agree.
@@ -643,7 +719,7 @@ impl CaptureService for Daemon {
         Pin<Box<dyn Stream<Item = Result<CaptureEvent, Status>> + Send + 'static>>;
 
     async fn get_status(&self, request: Request<Empty>) -> Result<Response<DaemonStatus>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         Ok(Response::new(self.status.clone()))
     }
 
@@ -651,7 +727,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<StartSessionRequest>,
     ) -> Result<Response<Session>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let name = request.into_inner().name;
         let name = if name.is_empty() {
             "session".to_string()
@@ -669,7 +745,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<SessionControlRequest>,
     ) -> Result<Response<Session>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let requested = request.into_inner().session_id;
         let active = self.capture.active_session();
         if !requested.is_empty()
@@ -693,7 +769,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<SessionControlRequest>,
     ) -> Result<Response<Session>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let requested = request.into_inner().session_id;
         let active = self.capture.active_session();
         if !requested.is_empty()
@@ -717,7 +793,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<StopSessionRequest>,
     ) -> Result<Response<Session>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let requested = request.into_inner().session_id;
         let active = self.capture.active_session();
         if !requested.is_empty()
@@ -749,7 +825,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<StreamEventsRequest>,
     ) -> Result<Response<Self::StreamEventsStream>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let request = request.into_inner();
 
         let session = if request.session_id.is_empty() {
@@ -811,7 +887,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<GetBlobRangeRequest>,
     ) -> Result<Response<BlobChunk>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let request = request.into_inner();
 
         if !self.capture.has_store() {
@@ -858,7 +934,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<ListSessionsRequest>,
     ) -> Result<Response<ListSessionsResponse>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let limit = request.into_inner().limit.clamp(1, 500) as usize;
         let sessions = self
             .capture
@@ -874,7 +950,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<SessionExchangesRequest>,
     ) -> Result<Response<SessionExchangesResponse>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let request = request.into_inner();
         if request.session_id.is_empty() {
             return Err(Status::invalid_argument("session_id is required"));
@@ -911,7 +987,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<GetRulesRequest>,
     ) -> Result<Response<RulesDocument>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         Ok(Response::new(RulesDocument {
             json: self.rules.document(),
         }))
@@ -921,7 +997,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<SetRulesRequest>,
     ) -> Result<Response<RulesDocument>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let document = self
             .rules
             .replace_json(&request.into_inner().json)
@@ -933,7 +1009,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<GetSettingsRequest>,
     ) -> Result<Response<SettingsDocument>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         Ok(Response::new(SettingsDocument {
             json: self.settings.document(),
         }))
@@ -943,7 +1019,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<SetSettingsRequest>,
     ) -> Result<Response<SettingsDocument>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let document = self
             .settings
             .replace_json(&request.into_inner().json)
@@ -955,7 +1031,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<ListPausedRequest>,
     ) -> Result<Response<ListPausedResponse>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let requests = self
             .pause
             .list()
@@ -985,7 +1061,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<ResolvePausedRequest>,
     ) -> Result<Response<Empty>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let request = request.into_inner();
         if request.id.is_empty() {
             return Err(Status::invalid_argument("id is required"));
@@ -1031,7 +1107,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<SearchExchangesRequest>,
     ) -> Result<Response<SearchExchangesResponse>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let request = request.into_inner();
         let method = request.method.trim().to_string();
         let host_contains = request.host_contains.trim().to_string();
@@ -1082,7 +1158,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<WebSocketFramesRequest>,
     ) -> Result<Response<WebSocketFramesResponse>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let request = request.into_inner();
         if request.exchange_id.is_empty() {
             return Err(Status::invalid_argument("exchange_id is required"));
@@ -1109,7 +1185,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<SendWebSocketFrameRequest>,
     ) -> Result<Response<SendWebSocketFrameResponse>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let request = request.into_inner();
         if request.exchange_id.is_empty() {
             return Err(Status::invalid_argument("exchange_id is required"));
@@ -1173,7 +1249,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<SendWebSocketFramesRequest>,
     ) -> Result<Response<SendWebSocketFramesResponse>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let request = request.into_inner();
         if request.exchange_id.is_empty() {
             return Err(Status::invalid_argument("exchange_id is required"));
@@ -1241,7 +1317,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<GetSseEventsRequest>,
     ) -> Result<Response<GetSseEventsResponse>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let request = request.into_inner();
         if request.exchange_id.is_empty() {
             return Err(Status::invalid_argument("exchange_id is required"));
@@ -1265,7 +1341,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<UpdateFilterRequest>,
     ) -> Result<Response<Filter>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         Ok(Response::new(Filter::default()))
     }
 
@@ -1273,7 +1349,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<ReplayExchangeRequest>,
     ) -> Result<Response<ReplayResult>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let request = request.into_inner();
 
         let body_override = match (&request.override_body_bytes, &request.override_body) {
@@ -1394,7 +1470,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<ExportSessionRequest>,
     ) -> Result<Response<ExportSessionResponse>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let request = request.into_inner();
         let format = ExportFormat::try_from(request.format).unwrap_or(ExportFormat::Unspecified);
         if !matches!(format, ExportFormat::Unspecified | ExportFormat::Har) {
@@ -1427,7 +1503,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<ImportHarRequest>,
     ) -> Result<Response<Session>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let request = request.into_inner();
         if request.json.is_empty() {
             return Err(Status::invalid_argument("HAR document is empty"));
@@ -1465,7 +1541,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<RenameSessionRequest>,
     ) -> Result<Response<Session>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let request = request.into_inner();
         if request.session_id.is_empty() {
             return Err(Status::invalid_argument("session_id is required"));
@@ -1491,7 +1567,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<DeleteSessionRequest>,
     ) -> Result<Response<Empty>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let session_id = request.into_inner().session_id;
         if session_id.is_empty() {
             return Err(Status::invalid_argument("session_id is required"));
@@ -1518,7 +1594,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<ApiSendRequest>,
     ) -> Result<Response<ApiSendResponse>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let document = request.into_inner().document;
         if document.trim().is_empty() {
             return Err(Status::invalid_argument("request document is required"));
@@ -1573,7 +1649,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<Empty>,
     ) -> Result<Response<ApiCollectionList>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let api = Arc::clone(&self.api);
         let collections = tokio::task::spawn_blocking(move || api.list_collections())
             .await
@@ -1588,7 +1664,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<ApiCollectionDocument>,
     ) -> Result<Response<ApiCollectionDocument>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let request = request.into_inner();
         if request.document.trim().is_empty() {
             return Err(Status::invalid_argument("collection document is required"));
@@ -1611,7 +1687,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<ApiDocumentId>,
     ) -> Result<Response<Empty>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let id = request.into_inner().id;
         if id.trim().is_empty() {
             return Err(Status::invalid_argument("collection id is required"));
@@ -1631,7 +1707,7 @@ impl CaptureService for Daemon {
         &self,
         request: Request<ApiHistoryRequest>,
     ) -> Result<Response<ApiHistoryResponse>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let request = request.into_inner();
         let api = Arc::clone(&self.api);
         let page =
@@ -1658,13 +1734,152 @@ impl CaptureService for Daemon {
     }
 
     async fn clear_api_history(&self, request: Request<Empty>) -> Result<Response<Empty>, Status> {
-        authorize(&request, &self.token)?;
+        self.authorize(&request)?;
         let api = Arc::clone(&self.api);
         tokio::task::spawn_blocking(move || api.clear_history())
             .await
             .map_err(|error| Status::internal(format!("history task failed: {error}")))?
             .map_err(api_store_status)?;
         Ok(Response::new(Empty {}))
+    }
+}
+
+#[tonic::async_trait]
+impl PairingService for Daemon {
+    async fn begin_pairing(
+        &self,
+        request: Request<BeginPairingRequest>,
+    ) -> Result<Response<PairingOffer>, Status> {
+        self.authorize(&request)?;
+        let status = self.pairing.remote.status().await;
+        if !status.enabled {
+            return Err(Status::failed_precondition(
+                "remote access is disabled; enable it (--remote on or SetRemoteAccess) before pairing",
+            ));
+        }
+        let Some((host, port)) = self.pairing.remote.offer_address().await else {
+            return Err(Status::failed_precondition(
+                "remote listener is not running; enable remote access before pairing",
+            ));
+        };
+        let request = request.into_inner();
+        let name = if request.device_name.trim().is_empty() {
+            "Companion".to_string()
+        } else {
+            request.device_name.trim().chars().take(64).collect()
+        };
+        let kind = if request.device_kind.trim().is_empty() {
+            "unknown".to_string()
+        } else {
+            request.device_kind.trim().chars().take(32).collect()
+        };
+        let begin = self
+            .pairing
+            .sessions
+            .begin(&name, &kind)
+            .map_err(|error| Status::resource_exhausted(error.to_string()))?;
+        let identity = self.pairing.remote.identity();
+        Ok(Response::new(PairingOffer {
+            pairing_id: begin.pairing_id,
+            code: begin.code,
+            expires_at_unix_ms: begin.expires_at_unix_ms,
+            host_certificate_fingerprint: identity.fingerprint().to_vec(),
+            host,
+            port,
+            host_certificate: identity.certificate_der().to_vec(),
+        }))
+    }
+
+    async fn claim_pairing(
+        &self,
+        request: Request<ClaimPairingRequest>,
+    ) -> Result<Response<PairingResult>, Status> {
+        self.authorize(&request)?;
+        Err(Status::failed_precondition(
+            "pairing must be claimed over the remote TLS listener",
+        ))
+    }
+
+    async fn revoke_device(
+        &self,
+        request: Request<RevokeDeviceRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        self.authorize(&request)?;
+        let device_id = request.into_inner().device_id;
+        if device_id.trim().is_empty() {
+            return Err(Status::invalid_argument("device_id is required"));
+        }
+        match self
+            .pairing
+            .devices
+            .revoke(device_id.trim())
+            .map_err(|error| Status::internal(error.to_string()))?
+        {
+            true => Ok(Response::new(Empty {})),
+            false => Err(Status::not_found("unknown device")),
+        }
+    }
+
+    async fn list_devices(
+        &self,
+        request: Request<Empty>,
+    ) -> Result<Response<PairedDeviceList>, Status> {
+        self.authorize(&request)?;
+        let devices = self
+            .pairing
+            .devices
+            .list()
+            .into_iter()
+            .map(|device| PairedDevice {
+                id: device.id,
+                name: device.name,
+                kind: device.kind,
+                created_at_unix_ms: device.created_at_unix_ms,
+                last_seen_unix_ms: device.last_seen_unix_ms,
+            })
+            .collect();
+        Ok(Response::new(PairedDeviceList { devices }))
+    }
+
+    async fn get_remote_status(
+        &self,
+        request: Request<Empty>,
+    ) -> Result<Response<RemoteStatus>, Status> {
+        self.authorize(&request)?;
+        Ok(Response::new(self.pairing.remote.status().await))
+    }
+
+    async fn set_remote_access(
+        &self,
+        request: Request<RemoteAccessRequest>,
+    ) -> Result<Response<RemoteStatus>, Status> {
+        self.authorize(&request)?;
+        let request = request.into_inner();
+        let listen = if request.listen.trim().is_empty() {
+            None
+        } else {
+            Some(
+                request
+                    .listen
+                    .trim()
+                    .parse::<SocketAddr>()
+                    .map_err(|error| {
+                        Status::invalid_argument(format!("listen must be host:port: {error}"))
+                    })?,
+            )
+        };
+        self.settings
+            .set_remote_access(
+                request.enabled,
+                listen.map(|addr| addr.to_string()).as_deref(),
+            )
+            .map_err(|error| Status::internal(format!("persist remote access: {error}")))?;
+        let status = self
+            .pairing
+            .remote
+            .set_enabled(request.enabled, listen)
+            .await?;
+        Ok(Response::new(status))
     }
 }
 
@@ -3654,7 +3869,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    fn test_daemon(name: &str) -> (Daemon, Arc<String>, PathBuf) {
+    fn test_daemon(name: &str) -> (Arc<Daemon>, Arc<String>, PathBuf) {
+        test_daemon_with(name, PairingSessions::new())
+    }
+
+    fn test_daemon_with(
+        name: &str,
+        sessions: PairingSessions,
+    ) -> (Arc<Daemon>, Arc<String>, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "htk-daemon-{name}-{}-{}",
             std::process::id(),
@@ -3671,7 +3893,15 @@ mod tests {
         let api_client = ApiClient::new(Arc::new(htk_core::UpstreamPool::default()), None)
             .with_max_response_bytes(32 * 1024 * 1024);
         let token = Arc::new("test-token".to_string());
-        let daemon = Daemon {
+        let pairing = PairingState::new(
+            dir.join("devices.json"),
+            dir.join("remote"),
+            "127.0.0.1:0".parse().expect("listen"),
+            None,
+            sessions,
+        )
+        .expect("pairing");
+        let daemon = Arc::new(Daemon {
             capture,
             store,
             rules,
@@ -3686,7 +3916,9 @@ mod tests {
             token: Arc::clone(&token),
             sequence: Arc::new(AtomicU64::new(0)),
             status: DaemonStatus::default(),
-        };
+            pairing,
+        });
+        daemon.pairing.remote.attach_daemon(Arc::downgrade(&daemon));
         (daemon, token, dir)
     }
 
@@ -3708,6 +3940,14 @@ mod tests {
         let api_client = ApiClient::new(Arc::new(htk_core::UpstreamPool::default()), None)
             .with_max_response_bytes(32 * 1024 * 1024);
         let token = Arc::new("test-token".to_string());
+        let pairing = PairingState::new(
+            dir.join("devices.json"),
+            dir.join("remote"),
+            "127.0.0.1:0".parse().expect("listen"),
+            None,
+            PairingSessions::new(),
+        )
+        .expect("pairing");
         let daemon = Daemon {
             capture,
             store,
@@ -3723,6 +3963,7 @@ mod tests {
             token: Arc::clone(&token),
             sequence: Arc::new(AtomicU64::new(0)),
             status: DaemonStatus::default(),
+            pairing,
         };
 
         let waiting = Arc::clone(&pause);
@@ -3841,6 +4082,510 @@ mod tests {
             }
             other => panic!("unexpected outcome {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn remote_pairing_claims_over_tls_and_scopes_capture_access() {
+        use htk_proto::v1::{pairing_service_client::PairingServiceClient, RemoteAccessRequest};
+        use tokio_stream::StreamExt;
+        use tonic::transport::{Certificate, Channel, ClientTlsConfig};
+
+        htk_core::init_crypto();
+        let (daemon, token, dir) = test_daemon("remote-pairing");
+        let started = daemon
+            .set_remote_access(
+                authorized(
+                    RemoteAccessRequest {
+                        enabled: true,
+                        listen: "127.0.0.1:0".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("start remote")
+            .into_inner();
+        assert!(started.enabled, "{:?}", started.error);
+        assert!(started.error.is_empty());
+        let port = started
+            .listen
+            .rsplit(':')
+            .next()
+            .and_then(|port| port.parse::<u16>().ok())
+            .expect("ephemeral port");
+
+        let offer = daemon
+            .begin_pairing(
+                authorized(
+                    BeginPairingRequest {
+                        device_name: "Pixel".to_string(),
+                        device_kind: "android".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("offer")
+            .into_inner();
+        assert_eq!(offer.port, port as u32);
+        assert_eq!(
+            offer.host_certificate_fingerprint,
+            daemon.pairing.remote.identity().fingerprint()
+        );
+        assert!(!offer.code.is_empty());
+        assert!(offer.expires_at_unix_ms > chrono::Utc::now().timestamp_millis());
+
+        let channel = {
+            let mut last = None;
+            let mut channel = None;
+            for _ in 0..100 {
+                let attempt = Channel::from_shared(format!("https://127.0.0.1:{port}"))
+                    .expect("uri")
+                    .tls_config(
+                        ClientTlsConfig::new()
+                            .ca_certificate(Certificate::from_pem(
+                                daemon.pairing.remote.identity().ca_pem().as_bytes(),
+                            ))
+                            .domain_name("localhost"),
+                    )
+                    .expect("tls")
+                    .connect()
+                    .await;
+                match attempt {
+                    Ok(value) => {
+                        channel = Some(value);
+                        break;
+                    }
+                    Err(error) => last = Some(error),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            channel.unwrap_or_else(|| panic!("connect remote listener: {last:?}"))
+        };
+        let mut pairing = PairingServiceClient::new(channel.clone());
+        let claimed = pairing
+            .claim_pairing(ClaimPairingRequest {
+                pairing_id: offer.pairing_id.clone(),
+                code: offer.code.clone(),
+                device_public_key: "not-used-in-v1".to_string(),
+            })
+            .await
+            .expect("claim over TLS")
+            .into_inner();
+        assert_eq!(claimed.port, port as u32);
+        assert_eq!(
+            claimed.host_certificate_fingerprint,
+            daemon.pairing.remote.identity().fingerprint()
+        );
+        assert!(!claimed.access_token.is_empty());
+
+        let claim_again = pairing
+            .claim_pairing(ClaimPairingRequest {
+                pairing_id: offer.pairing_id.clone(),
+                code: offer.code.clone(),
+                device_public_key: String::new(),
+            })
+            .await
+            .expect_err("single use");
+        assert_eq!(claim_again.code(), tonic::Code::NotFound);
+
+        let mut capture = CaptureServiceClient::new(channel.clone());
+        let status = capture
+            .get_status(authorized(Empty {}, &claimed.access_token).expect("authorized"))
+            .await
+            .expect("remote status");
+        assert_eq!(status.into_inner().proxy_port, daemon.status.proxy_port);
+
+        let wrong = capture
+            .get_status(authorized(Empty {}, "not-a-device-token").expect("authorized"))
+            .await
+            .expect_err("wrong token");
+        assert_eq!(wrong.code(), tonic::Code::Unauthenticated);
+
+        let missing = capture
+            .get_status(Request::new(Empty {}))
+            .await
+            .expect_err("missing token");
+        assert_eq!(missing.code(), tonic::Code::Unauthenticated);
+
+        let session = daemon
+            .start_session(
+                authorized(
+                    StartSessionRequest {
+                        name: "remote".to_string(),
+                        ..Default::default()
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("start session")
+            .into_inner();
+        let listed = capture
+            .list_sessions(
+                authorized(ListSessionsRequest { limit: 10 }, &claimed.access_token)
+                    .expect("authorized"),
+            )
+            .await
+            .expect("list sessions")
+            .into_inner();
+        assert!(listed.sessions.iter().any(|row| row.id == session.id));
+
+        let mut events = capture
+            .stream_events(
+                authorized(
+                    StreamEventsRequest {
+                        session_id: session.id.clone(),
+                        filter: None,
+                        ..Default::default()
+                    },
+                    &claimed.access_token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("stream")
+            .into_inner();
+        daemon
+            .capture
+            .record(&exchange("GET", "https://remote.test/a", 200));
+        let event = tokio::time::timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("event timeout")
+            .expect("stream ended")
+            .expect("event error");
+        assert!(matches!(
+            event.event,
+            Some(capture_event::Event::Started(_))
+        ));
+
+        // Local-only RPCs stay unavailable over the remote listener.
+        let rules = capture
+            .get_rules(authorized(GetRulesRequest {}, &claimed.access_token).expect("authorized"))
+            .await
+            .expect_err("rules are local-only");
+        assert_eq!(rules.code(), tonic::Code::Unimplemented);
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let _ = capture
+            .get_status(authorized(Empty {}, &claimed.access_token).expect("authorized"))
+            .await
+            .expect("refresh last seen");
+        let devices = daemon
+            .list_devices(authorized(Empty {}, &token).expect("authorized"))
+            .await
+            .expect("devices")
+            .into_inner();
+        assert_eq!(devices.devices.len(), 1);
+        assert_eq!(devices.devices[0].name, "Pixel");
+        assert_eq!(devices.devices[0].kind, "android");
+        assert!(
+            devices.devices[0].last_seen_unix_ms > devices.devices[0].created_at_unix_ms,
+            "last_seen must advance on authenticated remote calls"
+        );
+        assert_eq!(devices.devices[0].id, claimed.device_id);
+
+        let device_file = dir.join("devices.json");
+        let persisted = std::fs::read_to_string(&device_file).expect("device file");
+        assert!(!persisted.contains(&claimed.access_token));
+        assert!(persisted.contains("token_sha256"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&device_file)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0, "device mode {mode:o}");
+        }
+
+        daemon
+            .revoke_device(
+                authorized(
+                    RevokeDeviceRequest {
+                        device_id: claimed.device_id.clone(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("revoke");
+        let revoked = capture
+            .get_status(authorized(Empty {}, &claimed.access_token).expect("authorized"))
+            .await
+            .expect_err("revoked token");
+        assert_eq!(revoked.code(), tonic::Code::Unauthenticated);
+
+        let stopped = daemon
+            .set_remote_access(
+                authorized(
+                    RemoteAccessRequest {
+                        enabled: false,
+                        listen: String::new(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("stop remote")
+            .into_inner();
+        assert!(!stopped.enabled);
+
+        let begin_disabled = daemon
+            .begin_pairing(
+                authorized(
+                    BeginPairingRequest {
+                        device_name: "Phone".to_string(),
+                        device_kind: "ios".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect_err("remote off");
+        assert_eq!(begin_disabled.code(), tonic::Code::FailedPrecondition);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn remote_pairing_rejects_wrong_and_exhausted_codes_then_expires() {
+        use htk_proto::v1::{pairing_service_client::PairingServiceClient, RemoteAccessRequest};
+        use tonic::transport::{Certificate, Channel, ClientTlsConfig};
+
+        htk_core::init_crypto();
+        let (daemon, token, dir) = test_daemon_with(
+            "remote-limits",
+            PairingSessions::with_limits(Duration::from_millis(150), 3),
+        );
+        let started = daemon
+            .set_remote_access(
+                authorized(
+                    RemoteAccessRequest {
+                        enabled: true,
+                        listen: "127.0.0.1:0".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("start")
+            .into_inner();
+        let port = started
+            .listen
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let channel = Channel::from_shared(format!("https://127.0.0.1:{port}"))
+            .unwrap()
+            .tls_config(
+                ClientTlsConfig::new()
+                    .ca_certificate(Certificate::from_pem(
+                        daemon.pairing.remote.identity().ca_pem().as_bytes(),
+                    ))
+                    .domain_name("localhost"),
+            )
+            .unwrap()
+            .connect()
+            .await
+            .expect("connect");
+        let mut pairing = PairingServiceClient::new(channel);
+
+        let begin = |name: &'static str| {
+            let daemon = Arc::clone(&daemon);
+            let token = Arc::clone(&token);
+            async move {
+                daemon
+                    .begin_pairing(
+                        authorized(
+                            BeginPairingRequest {
+                                device_name: name.to_string(),
+                                device_kind: "android".to_string(),
+                            },
+                            &token,
+                        )
+                        .expect("authorized"),
+                    )
+                    .await
+                    .expect("offer")
+                    .into_inner()
+            }
+        };
+
+        let offer = begin("Phone").await;
+        let wrong = pairing
+            .claim_pairing(ClaimPairingRequest {
+                pairing_id: offer.pairing_id.clone(),
+                code: "000000".to_string(),
+                device_public_key: String::new(),
+            })
+            .await
+            .expect_err("wrong code");
+        assert_eq!(wrong.code(), tonic::Code::Unauthenticated);
+        let _ = pairing
+            .claim_pairing(ClaimPairingRequest {
+                pairing_id: offer.pairing_id.clone(),
+                code: "111111".to_string(),
+                device_public_key: String::new(),
+            })
+            .await;
+        let exhausted = pairing
+            .claim_pairing(ClaimPairingRequest {
+                pairing_id: offer.pairing_id.clone(),
+                code: "222222".to_string(),
+                device_public_key: String::new(),
+            })
+            .await
+            .expect_err("exhausted");
+        assert_eq!(exhausted.code(), tonic::Code::ResourceExhausted);
+        let correct_after_exhaustion = pairing
+            .claim_pairing(ClaimPairingRequest {
+                pairing_id: offer.pairing_id.clone(),
+                code: offer.code.clone(),
+                device_public_key: String::new(),
+            })
+            .await
+            .expect_err("session gone");
+        assert_eq!(correct_after_exhaustion.code(), tonic::Code::NotFound);
+
+        let expired = begin("Old phone").await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let expired = pairing
+            .claim_pairing(ClaimPairingRequest {
+                pairing_id: expired.pairing_id.clone(),
+                code: expired.code.clone(),
+                device_public_key: String::new(),
+            })
+            .await
+            .expect_err("expired");
+        assert_eq!(expired.code(), tonic::Code::DeadlineExceeded);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn remote_listener_reports_bind_errors_and_survives_restarts() {
+        use htk_proto::v1::RemoteAccessRequest;
+
+        let (daemon, token, dir) = test_daemon("remote-bind");
+        let wildcard = daemon
+            .set_remote_access(
+                authorized(
+                    RemoteAccessRequest {
+                        enabled: true,
+                        listen: "0.0.0.0:0".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("start wildcard")
+            .into_inner();
+        assert!(wildcard.enabled);
+        assert!(
+            wildcard.listen.starts_with("0.0.0.0:"),
+            "{}",
+            wildcard.listen
+        );
+        assert!(wildcard.error.is_empty());
+
+        let invalid = daemon
+            .set_remote_access(
+                authorized(
+                    RemoteAccessRequest {
+                        enabled: true,
+                        listen: "not-an-address".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect_err("invalid listen");
+        assert_eq!(invalid.code(), tonic::Code::InvalidArgument);
+
+        // Occupied ports report the bind failure in the status document rather
+        // than silently claiming the listener is up.
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy");
+        let occupied_addr = occupied.local_addr().expect("addr");
+        let blocked = daemon
+            .set_remote_access(
+                authorized(
+                    RemoteAccessRequest {
+                        enabled: true,
+                        listen: occupied_addr.to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("bind result")
+            .into_inner();
+        assert!(!blocked.enabled);
+        assert!(blocked.error.contains("bind"), "{}", blocked.error);
+        drop(occupied);
+
+        let restarted = daemon
+            .set_remote_access(
+                authorized(
+                    RemoteAccessRequest {
+                        enabled: true,
+                        listen: "127.0.0.1:0".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("restart")
+            .into_inner();
+        assert!(restarted.enabled, "{}", restarted.error);
+
+        let stopped = daemon
+            .set_remote_access(
+                authorized(
+                    RemoteAccessRequest {
+                        enabled: false,
+                        listen: String::new(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("stop")
+            .into_inner();
+        assert!(!stopped.enabled);
+
+        let status = daemon
+            .get_remote_status(authorized(Empty {}, &token).expect("authorized"))
+            .await
+            .expect("status")
+            .into_inner();
+        assert!(!status.enabled);
+        assert_eq!(
+            status.certificate_fingerprint,
+            daemon.pairing.remote.identity().fingerprint()
+        );
+        assert!(!status.certificate.is_empty());
+
+        let saved =
+            crate::settings::AppSettings::from_file(&dir.join("config.json")).expect("settings");
+        assert_eq!(saved.remote_access, "off");
+        assert_eq!(saved.remote_listen, "127.0.0.1:0");
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }
