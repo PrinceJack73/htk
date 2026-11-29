@@ -3,7 +3,26 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.6.3] — 2026-11-29
+
+### Hardening
+
+- Headless `htk api run` resolves secret variables from
+  `HTK_SECRET_<NAME>`, `--secrets-file`, and (on macOS) the login Keychain
+  (`--secrets env|keychain|auto`), without leaking values into reports.
+- API history redacts sensitive keys inside JSON bodies recursively (in
+  addition to headers, auth, query values and urlencoded forms).
+- Runner paths expand `~` for collections/environments/globals/data/report
+  files; overwriting an existing report prints a warning.
+- Added an h2 SSE integration test (live events, final body, stored rows).
+- Added `docs/qa/desktop-0.6-checklist.md` — a manual QA script covering
+  capture, proxy/CA, rules, breakpoints, replay/HAR, sessions, WebSockets, SSE,
+  h3, appearance/a11y/palette, API client and the macOS shell.
+- Refreshed phase-1/2/3 docs and root README to match the shipped 0.6 surface
+  and the declarative-assertions-only scripting decision.
+
 ## [0.6.2] — 2026-11-29
+
 
 - The onboarding panel now shows a **Connecting** state with a small signal
   spinner during the first automatic reconnect after a cold start, instead of

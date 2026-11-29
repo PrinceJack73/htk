@@ -1,6 +1,6 @@
 # Desktop 0.6 — manual QA checklist
 
-Run against the packaged `htk-0.6.0-7-macos-universal.dmg` (or a release build of
+Run against the packaged `htk-0.6.3-10-macos-universal.dmg` (or a release build of
 `apps/desktop` with the bundled daemon). Tick a box only when the expected result
 is observed; leave it unticked and record the failure otherwise. Use a disposable
 `~/.htk` or back it up first, because several checks create sessions, collections
