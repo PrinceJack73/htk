@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import 'design/brand.dart';
 import 'design/tokens.dart';
+import 'pairing/deep_link.dart';
 import 'screens/home_screen.dart';
 import 'screens/pair_screen.dart';
 import 'state/companion_controller.dart';
@@ -60,10 +63,14 @@ class HtkCompanionApp extends StatefulWidget {
     super.key,
     this.controller,
     this.startController = true,
+    this.linkSource,
   });
 
   final CompanionController? controller;
   final bool startController;
+
+  /// External `htk://pair` link delivery. Defaults to the platform channel.
+  final PairingLinkSource? linkSource;
 
   @override
   State<HtkCompanionApp> createState() => _HtkCompanionAppState();
@@ -73,6 +80,8 @@ class _HtkCompanionAppState extends State<HtkCompanionApp>
     with WidgetsBindingObserver {
   late final CompanionController _controller;
   late final bool _ownsController;
+  late final PairingLinkSource _links;
+  String? _pendingPairLink;
 
   @override
   void initState() {
@@ -81,15 +90,23 @@ class _HtkCompanionAppState extends State<HtkCompanionApp>
     _controller =
         widget.controller ??
         CompanionController(store: SecureCompanionStore());
+    _links = widget.linkSource ?? PlatformPairingLinkSource();
     WidgetsBinding.instance.addObserver(this);
+    unawaited(_links.start(_onPairLink));
     if (widget.startController) {
       _controller.start();
     }
   }
 
+  void _onPairLink(String link) {
+    if (!mounted) return;
+    setState(() => _pendingPairLink = link);
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    unawaited(_links.dispose());
     if (_ownsController) _controller.dispose();
     super.dispose();
   }
@@ -127,6 +144,7 @@ class _HtkCompanionAppState extends State<HtkCompanionApp>
                 CompanionStatus.revoked ||
                 CompanionStatus.pairing => PairScreen(
                   controller: _controller,
+                  initialLink: _pendingPairLink,
                 ),
                 CompanionStatus.connecting ||
                 CompanionStatus.connected ||

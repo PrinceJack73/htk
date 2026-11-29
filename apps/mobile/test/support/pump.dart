@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:htk_companion/src/app.dart';
 import 'package:htk_companion/src/design/tokens.dart';
+import 'package:htk_companion/src/pairing/deep_link.dart';
 import 'package:htk_companion/src/state/companion_controller.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -26,10 +27,15 @@ Future<void> pumpScreen(
 /// Pumps the real app shell around an already-started controller.
 Future<void> pumpApp(
   WidgetTester tester,
-  CompanionController controller,
-) async {
+  CompanionController controller, {
+  PairingLinkSource? linkSource,
+}) async {
   await tester.pumpWidget(
-    HtkCompanionApp(controller: controller, startController: false),
+    HtkCompanionApp(
+      controller: controller,
+      startController: false,
+      linkSource: linkSource,
+    ),
   );
   await tester.pump();
 }

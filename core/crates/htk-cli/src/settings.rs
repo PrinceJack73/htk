@@ -77,9 +77,24 @@ pub fn parse_switch(name: &str, raw: &str) -> Result<bool> {
 
 /// Validate the advertised companion host: empty (auto), an IP literal, or a
 /// plain DNS name. Schemes, paths and ports belong in `remote_listen`.
+///
+/// Wildcard, broadcast and multicast literals are rejected: they are bind or
+/// discovery addresses, so a phone that dialed them could never connect. The
+/// daemon also normalises them defensively at offer time.
 pub fn validate_remote_host(raw: &str) -> Option<String> {
     let value = raw.trim();
-    if value.is_empty() || value.parse::<std::net::IpAddr>().is_ok() {
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(addr) = value.parse::<std::net::IpAddr>() {
+        let unreachable = addr.is_unspecified()
+            || addr.is_multicast()
+            || matches!(addr, std::net::IpAddr::V4(v4) if v4.is_broadcast());
+        if unreachable {
+            return Some(format!(
+                "must be an address the phone can dial, got {raw:?}"
+            ));
+        }
         return None;
     }
     if value.len() > 253

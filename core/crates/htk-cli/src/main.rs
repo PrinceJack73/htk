@@ -2242,6 +2242,11 @@ mod tests {
         assert!(settings::validate_remote_host("http://host").is_some());
         assert!(settings::validate_remote_host("host.local").is_none());
         assert!(settings::validate_remote_host("192.168.1.2").is_none());
+        assert!(settings::validate_remote_host("0.0.0.0").is_some());
+        assert!(settings::validate_remote_host("::").is_some());
+        assert!(settings::validate_remote_host("255.255.255.255").is_some());
+        assert!(settings::validate_remote_host("224.0.0.1").is_some());
+        assert!(settings::validate_remote_host("127.0.0.1").is_none());
     }
 
     #[test]

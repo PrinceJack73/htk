@@ -8,9 +8,17 @@ import '../pairing/pairing_link.dart';
 import '../state/companion_controller.dart';
 
 class PairScreen extends StatefulWidget {
-  const PairScreen({super.key, required this.controller});
+  const PairScreen({
+    super.key,
+    required this.controller,
+    this.initialLink,
+  });
 
   final CompanionController controller;
+
+  /// A `htk://pair?...` link opened from outside the app. Prefills the paste
+  /// form but never submits automatically: the user still confirms.
+  final String? initialLink;
 
   @override
   State<PairScreen> createState() => _PairScreenState();
@@ -27,6 +35,32 @@ class _PairScreenState extends State<PairScreen> {
   int _mode = 0;
   String? _localError;
   Map<String, String> _fieldErrors = const {};
+  String? _appliedLink;
+
+  @override
+  void initState() {
+    super.initState();
+    _applyLink(widget.initialLink);
+  }
+
+  @override
+  void didUpdateWidget(covariant PairScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.initialLink != oldWidget.initialLink) {
+      _applyLink(widget.initialLink);
+    }
+  }
+
+  void _applyLink(String? link) {
+    final value = link?.trim();
+    if (value == null || value.isEmpty || value == _appliedLink) return;
+    _appliedLink = value;
+    _mode = 0;
+    _link.text = value;
+    _localError = null;
+    _fieldErrors = const {};
+    if (mounted) setState(() {});
+  }
 
   @override
   void dispose() {

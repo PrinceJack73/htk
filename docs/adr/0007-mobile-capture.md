@@ -102,3 +102,57 @@ The companions must eventually capture traffic on-device. Both platforms restric
 ## Consequences if rejected
 
 If both spikes fail, mobile remains remote-only and Phase 5 is replaced by desktop depth (HTTP/3, gRPC, plugins). This is an acceptable outcome and must not delay the desktop GA.
+
+## Real pairing E2E verification (2026-11-30, 0.8.0)
+
+`apps/mobile/tool/pairing_e2e.dart` runs the companion's real pinned TLS stack
+(`PinnedPairingGateway`, `GrpcCompanionClient`, `CompanionStore`) against a
+throwaway `htk daemon` started on loopback with `--remote on`. The checked run
+passed 50/50 checks:
+
+- offer host/port/fingerprint are reachable and agree with `RemoteStatus`; the
+  pin is the SHA-256 of the leaf DER certificate (verified different from the
+  CA), and the certificate returned by `ClaimPairing` is stored as PEM
+- wrong fingerprint aborts as `pinMismatch` without creating a device; wrong
+  code is a rejected pairing; replaying a claimed session is rejected
+- successful claim, secure-store round trip, and only the token hash in
+  `devices.json`
+- authenticated `ListSessions`, `GetSessionExchanges`, `StreamEvents`,
+  `GetBlobRange` over real proxy traffic, pause/resume, and a rejected invalid
+  request
+- stopping the listener ends a live stream promptly; restarting on the same
+  port plus a fresh client reconnects with the stored token
+- revoke makes capture RPCs and new streams `UNAUTHENTICATED`
+
+Defects found and fixed by this pass:
+
+- **Claim certificate encoding:** the daemon sends leaf DER bytes, the companion
+  decoded them as UTF-8/PEM, so a real claim failed. The app now converts DER to
+  PEM (and still accepts old PEM responses); the pin is re-verified against the
+  stored PEM.
+- **Wrong-code messaging:** `ClaimPairing` answers `UNAUTHENTICATED` for a bad
+  code and `DEADLINE_EXCEEDED` for expiry, which the generic classifier rendered
+  as "device revoked". Claim errors now map to a rejected pairing with an
+  actionable message.
+- **Host advertisement:** a wildcard `--remote-host`/setting could put `0.0.0.0`
+  in the QR. The daemon now rejects wildcard/broadcast/multicast overrides,
+  normalises them defensively, advertises the listener's own specific bound
+  address, and falls back to LAN/loopback only for wildcard binds. The app also
+  refuses to store an advertised wildcard host.
+- **Listener stop hung on live streams:** tonic graceful shutdown waited for
+  infinite `StreamEvents` streams; the listener task was aborted after a 2 s
+  timeout while connection tasks survived, so clients never saw the drop. The
+  remote capture now ends event streams via a watch channel on stop, with a Rust
+  regression test.
+
+Verified limits from this pass:
+
+- iOS simulator build/install/launch and pairing screen render work; the `htk`
+  scheme is registered (iOS 27 shows *Open in HTK Companion?*). Headless QA
+  cannot accept that system alert, so URL prefilling is covered by widget tests
+  and the alert is the OS-level proof.
+- Android debug APK builds; no emulator/device was attached, so install and
+  intent-prefill were not exercised.
+- `ProxyTunnel` and `GetCaCertificate` remain contract-only: the v1 daemon
+  answers `UNIMPLEMENTED` (this build also added those stubs so the proto
+  compiles).
