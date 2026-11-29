@@ -3,7 +3,17 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.6.2] — 2026-11-29
+
+- The onboarding panel now shows a **Connecting** state with a small signal
+  spinner during the first automatic reconnect after a cold start, instead of
+  flashing the transient gRPC error. The error appears only if the retry also
+  fails (or the supervisor has permanently failed).
+- A missing bundled daemon now explains that development builds do not bundle
+  `Contents/Resources/bin/htk` and logs the failure to `~/.htk/app.log`.
+
 ## [0.6.1] — 2026-11-29
+
 
 ### Reliability
 
