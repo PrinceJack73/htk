@@ -6930,6 +6930,132 @@ class ApiHistoryResponse extends $pb.GeneratedMessage {
   void clearTotal() => $_clearField(2);
 }
 
+class TunnelData extends $pb.GeneratedMessage {
+  factory TunnelData({
+    $core.List<$core.int>? data,
+  }) {
+    final result = TunnelData._();
+    if (data != null) result.data = data;
+    return result;
+  }
+
+  TunnelData._();
+
+  factory TunnelData.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      TunnelData()..mergeFromBuffer(data, registry);
+  factory TunnelData.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      TunnelData()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'TunnelData',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: TunnelData.$_createMessage)
+    ..a<$core.List<$core.int>>(
+        1, _omitFieldNames ? '' : 'data', $pb.PbFieldType.OY)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  TunnelData clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  TunnelData copyWith(void Function(TunnelData) updates) =>
+      super.copyWith((message) => updates(message as TunnelData)) as TunnelData;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use TunnelData() / TunnelData.new instead')
+  static TunnelData create() => TunnelData._();
+  static $pb.GeneratedMessage $_createMessage() => TunnelData._();
+  @$core.override
+  TunnelData createEmptyInstance() => TunnelData._();
+  @$core.pragma('dart2js:noInline')
+  static TunnelData getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<TunnelData>(TunnelData.$_createMessage);
+  static TunnelData? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.List<$core.int> get data => $_getN(0);
+  @$pb.TagNumber(1)
+  set data($core.List<$core.int> value) => $_setBytes(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasData() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearData() => $_clearField(1);
+}
+
+class CaCertificate extends $pb.GeneratedMessage {
+  factory CaCertificate({
+    $core.List<$core.int>? pem,
+    $core.String? path,
+  }) {
+    final result = CaCertificate._();
+    if (pem != null) result.pem = pem;
+    if (path != null) result.path = path;
+    return result;
+  }
+
+  CaCertificate._();
+
+  factory CaCertificate.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      CaCertificate()..mergeFromBuffer(data, registry);
+  factory CaCertificate.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      CaCertificate()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'CaCertificate',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: CaCertificate.$_createMessage)
+    ..a<$core.List<$core.int>>(
+        1, _omitFieldNames ? '' : 'pem', $pb.PbFieldType.OY)
+    ..aOS(2, _omitFieldNames ? '' : 'path')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  CaCertificate clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  CaCertificate copyWith(void Function(CaCertificate) updates) =>
+      super.copyWith((message) => updates(message as CaCertificate))
+          as CaCertificate;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use CaCertificate() / CaCertificate.new instead')
+  static CaCertificate create() => CaCertificate._();
+  static $pb.GeneratedMessage $_createMessage() => CaCertificate._();
+  @$core.override
+  CaCertificate createEmptyInstance() => CaCertificate._();
+  @$core.pragma('dart2js:noInline')
+  static CaCertificate getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<CaCertificate>(
+          CaCertificate.$_createMessage);
+  static CaCertificate? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.List<$core.int> get pem => $_getN(0);
+  @$pb.TagNumber(1)
+  set pem($core.List<$core.int> value) => $_setBytes(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasPem() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearPem() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.String get path => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set path($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasPath() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearPath() => $_clearField(2);
+}
+
 const $core.bool _omitFieldNames =
     $core.bool.fromEnvironment('protobuf.omit_field_names');
 const $core.bool _omitMessageNames =

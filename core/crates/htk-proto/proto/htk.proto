@@ -212,6 +212,11 @@ service CaptureService {
   rpc DeleteApiCollection(ApiDocumentId) returns (Empty);
   rpc ListApiHistory(ApiHistoryRequest) returns (ApiHistoryResponse);
   rpc ClearApiHistory(Empty) returns (Empty);
+  // Mobile on-device capture: raw proxy bytes tunnelled over the authenticated
+  // TLS gRPC connection. Additive.
+  rpc ProxyTunnel(stream TunnelData) returns (stream TunnelData);
+  // CA certificate for on-device trust installation. Additive.
+  rpc GetCaCertificate(Empty) returns (CaCertificate);
 }
 
 message StartSessionRequest {
@@ -768,4 +773,16 @@ message ApiHistoryEntry {
 message ApiHistoryResponse {
   repeated ApiHistoryEntry entries = 1;
   uint32 total = 2;
+}
+
+
+// ---------------------------------------------------------------- mobile tunnel
+
+message TunnelData {
+  bytes data = 1;
+}
+
+message CaCertificate {
+  bytes pem = 1;
+  string path = 2;
 }
