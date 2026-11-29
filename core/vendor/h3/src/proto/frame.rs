@@ -163,7 +163,9 @@ where
                 buf.write_var(f.len() as u64);
             }
             Frame::Settings(f) => f.encode(buf),
-            Frame::PushPromise(f) => f.encode(buf),
+            // Write only the header here; `payload()` yields `f.encoded`, so
+            // `WriteBuf` appends the QPACK block exactly once.
+            Frame::PushPromise(f) => f.encode_header(buf),
             Frame::CancelPush(id) => simple_frame_encode(FrameType::CANCEL_PUSH, (*id).into(), buf),
             Frame::Goaway(id) => simple_frame_encode(FrameType::GOAWAY, *id, buf),
             Frame::MaxPushId(id) => simple_frame_encode(FrameType::MAX_PUSH_ID, (*id).into(), buf),
@@ -218,6 +220,7 @@ where
                 }
             }
             Frame::Headers(b) => buf.put_slice(b),
+            Frame::PushPromise(f) => buf.put_slice(&f.encoded),
             _ => (),
         }
     }
@@ -367,6 +370,21 @@ impl FrameHeader for PushPromise {
 }
 
 impl PushPromise {
+    /// Create a PUSH_PROMISE for an encoded request header block.
+    pub fn new(id: u64, encoded: Bytes) -> Self {
+        Self { id, encoded }
+    }
+
+    /// The promised push ID.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The QPACK-encoded promised request headers.
+    pub fn encoded(&self) -> &Bytes {
+        &self.encoded
+    }
+
     fn decode<B: Buf>(buf: &mut B) -> Result<Self, UnexpectedEnd> {
         Ok(PushPromise {
             id: buf.get_var()?,

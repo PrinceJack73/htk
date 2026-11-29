@@ -24,8 +24,11 @@
 
 use std::{
     collections::HashMap,
-    net::SocketAddr,
-    sync::{Arc, Mutex},
+    net::{IpAddr, SocketAddr},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -34,10 +37,13 @@ use bytes::{Buf, Bytes};
 use h3::client::RequestStream;
 use h3_quinn::BidiStream;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request};
-use quinn::{Endpoint, TransportConfig};
+use quinn::{Endpoint, TransportConfig, ZeroRttAccepted};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use crate::upstream::UpstreamKey;
+use crate::{
+    h3_discovery::{self, CacheLookup, DiscoveryCache, HttpsResolver, SvcTarget},
+    upstream::UpstreamKey,
+};
 
 /// Headers that must not cross an HTTP/3 boundary. `content-length` is
 /// recomputed from the buffered body and `host` becomes `:authority`.
@@ -72,12 +78,60 @@ struct AltSvcEntry {
     expires: Instant,
 }
 
+/// Where a selected h3 target came from. Eviction is per source so a failed
+/// SVCB endpoint does not also throw away a fresh Alt-Svc advertisement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetSource {
+    Svcb,
+    AltSvc,
+}
+
 /// A resolved alternate service for one origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AltSvcTarget {
+pub struct H3Target {
     pub host: String,
     pub port: u16,
     pub max_age: Duration,
+    /// `ipv4hint`/`ipv6hint` addresses from SVCB; empty for Alt-Svc.
+    pub addresses: Vec<IpAddr>,
+    pub source: TargetSource,
+}
+
+/// Kept for the existing Alt-Svc API and call sites.
+pub type AltSvcTarget = H3Target;
+
+/// HTTP/3 transport options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H3Options {
+    /// Query HTTPS/SVCB records for fresh origins (default: enabled).
+    pub svcb: bool,
+    /// Allow 0-RTT for idempotent (GET/HEAD) upstream requests.
+    pub zero_rtt: bool,
+}
+
+impl Default for H3Options {
+    fn default() -> Self {
+        Self {
+            svcb: true,
+            zero_rtt: true,
+        }
+    }
+}
+
+impl H3Options {
+    pub fn svcb(enabled: bool) -> Self {
+        Self {
+            svcb: enabled,
+            ..Self::default()
+        }
+    }
+
+    pub fn zero_rtt(enabled: bool) -> Self {
+        Self {
+            zero_rtt: enabled,
+            ..Self::default()
+        }
+    }
 }
 
 /// Everything needed to send one upstream request over h3.
@@ -91,6 +145,8 @@ pub struct H3Request<'a> {
     pub connect_host: &'a str,
     /// UDP port of the alternate service.
     pub connect_port: u16,
+    /// SVCB address hints; empty means resolve `connect_host` normally.
+    pub connect_addresses: &'a [IpAddr],
     pub path: &'a str,
     pub headers: &'a [(String, String)],
     pub body: &'a [u8],
@@ -108,6 +164,7 @@ pub struct H3StreamRequest<'a> {
     pub port: u16,
     pub connect_host: &'a str,
     pub connect_port: u16,
+    pub connect_addresses: &'a [IpAddr],
     pub path: &'a str,
     pub headers: &'a [(String, String)],
     pub content_length: Option<usize>,
@@ -131,6 +188,7 @@ pub struct H3WebSocketRequest<'a> {
     pub port: u16,
     pub connect_host: &'a str,
     pub connect_port: u16,
+    pub connect_addresses: &'a [IpAddr],
     pub path: &'a str,
     pub headers: &'a [(String, String)],
     pub timeout: Duration,
@@ -154,12 +212,91 @@ pub struct H3Pool {
     connections: Mutex<HashMap<UpstreamKey, PooledConnection>>,
     endpoints: Mutex<HashMap<bool, Endpoint>>,
     alt_svc: Mutex<HashMap<(String, u16), AltSvcEntry>>,
+    svcb: DiscoveryCache,
+    resolver: Mutex<Option<Arc<dyn HttpsResolver>>>,
+    options: Mutex<H3Options>,
+    zero_rtt_attempts: AtomicUsize,
+    zero_rtt_accepted: AtomicUsize,
 }
 
 impl H3Pool {
+    /// Replace the transport options. Safe to call through a shared `Arc`
+    /// before traffic starts.
+    pub fn configure(&self, options: H3Options) {
+        *self.options.lock().expect("h3 options mutex") = options;
+    }
+
+    pub fn options(&self) -> H3Options {
+        *self.options.lock().expect("h3 options mutex")
+    }
+
+    /// Inject a resolver (tests, or a custom enterprise resolver).
+    pub fn set_resolver(&self, resolver: Arc<dyn HttpsResolver>) {
+        *self.resolver.lock().expect("h3 resolver mutex") = Some(resolver);
+    }
+
+    /// `(attempts, accepted)` for 0-RTT requests that actually opened streams
+    /// before the handshake completed.
+    pub fn zero_rtt_stats(&self) -> (usize, usize) {
+        (
+            self.zero_rtt_attempts.load(Ordering::Relaxed),
+            self.zero_rtt_accepted.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Candidate h3 targets for a fresh origin, in preference order: a cached
+    /// or DNS-discovered SVCB/HTTPS target first, then a fresh Alt-Svc entry.
+    pub async fn targets(&self, host: &str, port: u16) -> Vec<H3Target> {
+        let mut targets = Vec::new();
+        if self.options().svcb {
+            if let Some(target) = self.discover(host, port).await {
+                targets.push(target);
+            }
+        }
+        if let Some(target) = self.fresh_target(host, port) {
+            if !targets.iter().any(|existing| {
+                existing.host.eq_ignore_ascii_case(&target.host) && existing.port == target.port
+            }) {
+                targets.push(target);
+            }
+        }
+        targets
+    }
+
+    /// DNS discovery through HTTPS/SVCB, with the per-origin TTL cache.
+    async fn discover(&self, host: &str, port: u16) -> Option<H3Target> {
+        match self.svcb.lookup(host, port) {
+            CacheLookup::Hit(target) => return Some(to_h3_target(target, TargetSource::Svcb)),
+            CacheLookup::Negative => return None,
+            CacheLookup::Miss => {}
+        }
+
+        let resolver = self.resolver()?;
+        let target = h3_discovery::discover_h3(resolver.as_ref(), &self.svcb, host, port).await?;
+        Some(to_h3_target(target, TargetSource::Svcb))
+    }
+
+    fn resolver(&self) -> Option<Arc<dyn HttpsResolver>> {
+        let mut slot = self.resolver.lock().expect("h3 resolver mutex");
+        if let Some(resolver) = slot.as_ref() {
+            return Some(Arc::clone(resolver));
+        }
+        match h3_discovery::HickoryResolver::system() {
+            Ok(resolver) => {
+                let resolver: Arc<dyn HttpsResolver> = Arc::new(resolver);
+                *slot = Some(Arc::clone(&resolver));
+                Some(resolver)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "system DNS resolver unavailable; SVCB discovery disabled");
+                None
+            }
+        }
+    }
+
     /// The fresh h3 target for an origin, if an unexpired `Alt-Svc` entry
     /// exists. Expired entries are dropped on inspection.
-    pub fn fresh_target(&self, host: &str, port: u16) -> Option<AltSvcTarget> {
+    pub fn fresh_target(&self, host: &str, port: u16) -> Option<H3Target> {
         let key = (host.to_ascii_lowercase(), port);
         let mut entries = self.alt_svc.lock().expect("alt-svc mutex");
         let entry = entries.get(&key)?;
@@ -167,10 +304,12 @@ impl H3Pool {
             entries.remove(&key);
             return None;
         }
-        Some(AltSvcTarget {
+        Some(H3Target {
             host: entry.host.clone(),
             port: entry.port,
             max_age: entry.expires.saturating_duration_since(Instant::now()),
+            addresses: Vec::new(),
+            source: TargetSource::AltSvc,
         })
     }
 
@@ -199,13 +338,28 @@ impl H3Pool {
         );
     }
 
-    /// Forget an origin's advertisement after an h3 attempt failed before the
-    /// request was sent.
+    /// Forget every h3 target for an origin after an h3 attempt failed.
     pub fn evict_origin(&self, host: &str, port: u16) {
         self.alt_svc
             .lock()
             .expect("alt-svc mutex")
             .remove(&(host.to_ascii_lowercase(), port));
+        self.svcb.evict(host, port);
+    }
+
+    /// Forget the target that failed, leaving other discovery sources intact.
+    /// A failed SVCB endpoint is briefly negative-cached so a broken DNS
+    /// advertisement does not force a query + QUIC attempt on every request.
+    pub fn evict_target(&self, origin_host: &str, origin_port: u16, target: &H3Target) {
+        match target.source {
+            TargetSource::Svcb => self.svcb.mark_failed(origin_host, origin_port),
+            TargetSource::AltSvc => {
+                self.alt_svc
+                    .lock()
+                    .expect("alt-svc mutex")
+                    .remove(&(origin_host.to_ascii_lowercase(), origin_port));
+            }
+        }
     }
 
     fn evict_connection(&self, key: &UpstreamKey) {
@@ -215,9 +369,9 @@ impl H3Pool {
     /// Send one request over a pooled (or freshly opened) h3 connection.
     ///
     /// `Ok(None)` means the connection could not be used before the request
-    /// HEADERS went out. The caller may retry once over h1/h2 and should drop
-    /// the Alt-Svc entry. Errors after the request was sent are returned as
-    /// `Err` so a POST is never replayed.
+    /// HEADERS went out. The caller may retry over h1/h2 and should drop the
+    /// target. Errors after the request was sent are returned as `Err` so a
+    /// POST is never replayed.
     pub async fn send_request(
         &self,
         origin_tls: &rustls::ClientConfig,
@@ -229,6 +383,7 @@ impl H3Pool {
             port,
             connect_host,
             connect_port,
+            connect_addresses,
             path,
             headers,
             body,
@@ -236,13 +391,35 @@ impl H3Pool {
             timeout,
         } = request;
         let content_length = (!body.is_empty()).then_some(body.len());
-        let request = build_request(method, host, port, path, headers, content_length)?;
+        // 0-RTT is only safe for idempotent, bodyless requests: a replayed
+        // POST could be executed twice if the server accepts early data after
+        // a client-side retry.
+        let mut allow_0rtt =
+            self.options().zero_rtt && is_idempotent(method) && content_length.is_none();
 
-        let Some(mut stream) = self
-            .open_stream(origin_tls, connect_host, connect_port, timeout, request)
-            .await?
-        else {
-            return Ok(None);
+        let mut stream = loop {
+            let request = build_request(method, host, port, path, headers, content_length)?;
+            match self
+                .open_stream(
+                    origin_tls,
+                    connect_host,
+                    connect_port,
+                    connect_addresses,
+                    allow_0rtt,
+                    timeout,
+                    request,
+                )
+                .await?
+            {
+                OpenStream::Sent(stream) => break *stream,
+                OpenStream::Unavailable => return Ok(None),
+                OpenStream::ZeroRttRejected => {
+                    // The server discarded the early-data request, so nothing
+                    // was processed: retry exactly once at 1-RTT.
+                    tracing::debug!(host = %connect_host, "0-RTT rejected; retrying at 1-RTT");
+                    allow_0rtt = false;
+                }
+            }
         };
 
         if !body.is_empty() {
@@ -271,7 +448,7 @@ impl H3Pool {
         let response = tokio::time::timeout(timeout, stream.recv_response())
             .await
             .map_err(|_| anyhow!("h3 response timed out"))?
-            .context("read h3 response headers")?;
+            .map_err(|error| anyhow!("read h3 response headers: {error}"))?;
         Ok(Some(pending_response(response, stream)))
     }
 
@@ -290,16 +467,38 @@ impl H3Pool {
             port,
             connect_host,
             connect_port,
+            connect_addresses,
             path,
             headers,
             content_length,
             timeout,
         } = request;
-        let request = build_request(method, host, port, path, headers, content_length)?;
-        Ok(self
-            .open_stream(origin_tls, connect_host, connect_port, timeout, request)
-            .await?
-            .map(|stream| StreamingRequest { stream }))
+        let mut allow_0rtt =
+            self.options().zero_rtt && is_idempotent(method) && content_length.unwrap_or(0) == 0;
+
+        let stream = loop {
+            let request = build_request(method, host, port, path, headers, content_length)?;
+            match self
+                .open_stream(
+                    origin_tls,
+                    connect_host,
+                    connect_port,
+                    connect_addresses,
+                    allow_0rtt,
+                    timeout,
+                    request,
+                )
+                .await?
+            {
+                OpenStream::Sent(stream) => break *stream,
+                OpenStream::Unavailable => return Ok(None),
+                OpenStream::ZeroRttRejected => {
+                    tracing::debug!(host = %connect_host, "0-RTT rejected; retrying at 1-RTT");
+                    allow_0rtt = false;
+                }
+            }
+        };
+        Ok(Some(StreamingRequest { stream }))
     }
 
     /// Open an RFC 9220 WebSocket extended CONNECT to an h3 origin.
@@ -317,6 +516,7 @@ impl H3Pool {
             port,
             connect_host,
             connect_port,
+            connect_addresses,
             path,
             headers,
             timeout,
@@ -340,11 +540,21 @@ impl H3Pool {
             .extensions_mut()
             .insert(h3::ext::Protocol::WEBSOCKET);
 
-        let Some(mut stream) = self
-            .open_stream(origin_tls, connect_host, connect_port, timeout, request)
+        // A CONNECT tunnel is never idempotent, so it never uses 0-RTT.
+        let mut stream = match self
+            .open_stream(
+                origin_tls,
+                connect_host,
+                connect_port,
+                connect_addresses,
+                false,
+                timeout,
+                request,
+            )
             .await?
-        else {
-            return Ok(None);
+        {
+            OpenStream::Sent(stream) => *stream,
+            OpenStream::Unavailable | OpenStream::ZeroRttRejected => return Ok(None),
         };
 
         // The send side stays open: RFC 9220 uses it for the WebSocket handshake
@@ -372,14 +582,17 @@ impl H3Pool {
     }
 
     /// Pool lookup/connect then send the request HEADERS.
+    #[allow(clippy::too_many_arguments)]
     async fn open_stream(
         &self,
         origin_tls: &rustls::ClientConfig,
         connect_host: &str,
         connect_port: u16,
+        connect_addresses: &[IpAddr],
+        allow_0rtt: bool,
         timeout: Duration,
         request: Request<()>,
-    ) -> Result<Option<H3Stream>> {
+    ) -> Result<OpenStream> {
         let key = UpstreamKey {
             tls: true,
             host: connect_host.to_ascii_lowercase(),
@@ -399,19 +612,26 @@ impl H3Pool {
             pooled = None;
         }
 
-        let (sender, _connection) = match pooled {
-            Some(pooled) => pooled,
+        let (sender, zero_rtt) = match pooled {
+            Some((sender, _connection)) => (sender, None),
             None => {
                 let client_config = quic_client_config(origin_tls)?;
-                let connection = match self
-                    .connect(&client_config, connect_host, connect_port, timeout)
+                let (connection, zero_rtt) = match self
+                    .connect(
+                        &client_config,
+                        connect_host,
+                        connect_port,
+                        connect_addresses,
+                        allow_0rtt,
+                        timeout,
+                    )
                     .await
                 {
                     Ok(connection) => connection,
                     Err(error) => {
                         tracing::debug!(%error, host = %connect_host, port = connect_port,
                             "h3 connection unavailable");
-                        return Ok(None);
+                        return Ok(OpenStream::Unavailable);
                     }
                 };
                 self.connections
@@ -421,38 +641,75 @@ impl H3Pool {
                     .or_insert(connection);
                 let pooled = self.connections.lock().expect("h3 pool mutex");
                 let Some(connection) = pooled.get(&key) else {
-                    return Ok(None);
+                    return Ok(OpenStream::Unavailable);
                 };
-                (connection.sender.clone(), connection.connection.clone())
+                (connection.sender.clone(), zero_rtt)
             }
         };
 
         let mut sender = sender;
-        match tokio::time::timeout(timeout, sender.send_request(request)).await {
-            Ok(Ok(stream)) => Ok(Some(stream)),
+        let sent = tokio::time::timeout(timeout, sender.send_request(request)).await;
+        match sent {
+            Ok(Ok(stream)) => {
+                if let Some(accepted) = zero_rtt {
+                    self.zero_rtt_attempts.fetch_add(1, Ordering::Relaxed);
+                    match tokio::time::timeout(timeout, accepted).await {
+                        Ok(true) => {
+                            self.zero_rtt_accepted.fetch_add(1, Ordering::Relaxed);
+                            Ok(OpenStream::Sent(Box::new(stream)))
+                        }
+                        Ok(false) | Err(_) => {
+                            self.evict_connection(&key);
+                            Ok(OpenStream::ZeroRttRejected)
+                        }
+                    }
+                } else {
+                    Ok(OpenStream::Sent(Box::new(stream)))
+                }
+            }
             Ok(Err(error)) => {
                 tracing::debug!(%error, "h3 request could not be sent");
+                let rejected = match zero_rtt {
+                    Some(accepted) => {
+                        !matches!(tokio::time::timeout(timeout, accepted).await, Ok(true))
+                    }
+                    None => false,
+                };
                 self.evict_connection(&key);
-                Ok(None)
+                if rejected {
+                    Ok(OpenStream::ZeroRttRejected)
+                } else {
+                    Ok(OpenStream::Unavailable)
+                }
             }
             Err(_) => {
                 self.evict_connection(&key);
-                Ok(None)
+                Ok(OpenStream::Unavailable)
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn connect(
         &self,
         client_config: &quinn::ClientConfig,
         host: &str,
         port: u16,
+        addresses: &[IpAddr],
+        allow_0rtt: bool,
         timeout: Duration,
-    ) -> Result<PooledConnection> {
-        let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-            .await
-            .with_context(|| format!("resolve h3 origin {host}:{port}"))?
-            .collect();
+    ) -> Result<(PooledConnection, Option<ZeroRttAccepted>)> {
+        let addresses: Vec<SocketAddr> = if addresses.is_empty() {
+            tokio::net::lookup_host((host, port))
+                .await
+                .with_context(|| format!("resolve h3 origin {host}:{port}"))?
+                .collect()
+        } else {
+            addresses
+                .iter()
+                .map(|address| SocketAddr::new(*address, port))
+                .collect()
+        };
         if addresses.is_empty() {
             return Err(anyhow!("no addresses for h3 origin {host}:{port}"));
         }
@@ -468,15 +725,34 @@ impl H3Pool {
                         continue;
                     }
                 };
-            let connection = match tokio::time::timeout(timeout, connecting).await {
-                Ok(Ok(connection)) => connection,
-                Ok(Err(error)) => {
-                    last_error = Some(anyhow!("QUIC handshake with {host}:{port}: {error}"));
-                    continue;
+            let (connection, zero_rtt) = if allow_0rtt {
+                match connecting.into_0rtt() {
+                    Ok((connection, accepted)) => (connection, Some(accepted)),
+                    Err(connecting) => match tokio::time::timeout(timeout, connecting).await {
+                        Ok(Ok(connection)) => (connection, None),
+                        Ok(Err(error)) => {
+                            last_error =
+                                Some(anyhow!("QUIC handshake with {host}:{port}: {error}"));
+                            continue;
+                        }
+                        Err(_) => {
+                            last_error =
+                                Some(anyhow!("QUIC handshake with {host}:{port} timed out"));
+                            continue;
+                        }
+                    },
                 }
-                Err(_) => {
-                    last_error = Some(anyhow!("QUIC handshake with {host}:{port} timed out"));
-                    continue;
+            } else {
+                match tokio::time::timeout(timeout, connecting).await {
+                    Ok(Ok(connection)) => (connection, None),
+                    Ok(Err(error)) => {
+                        last_error = Some(anyhow!("QUIC handshake with {host}:{port}: {error}"));
+                        continue;
+                    }
+                    Err(_) => {
+                        last_error = Some(anyhow!("QUIC handshake with {host}:{port} timed out"));
+                        continue;
+                    }
                 }
             };
 
@@ -494,7 +770,7 @@ impl H3Pool {
             tokio::spawn(async move {
                 let _ = driver.wait_idle().await;
             });
-            return Ok(PooledConnection { sender, connection });
+            return Ok((PooledConnection { sender, connection }, zero_rtt));
         }
 
         Err(last_error.unwrap_or_else(|| anyhow!("no QUIC endpoint for {host}:{port}")))
@@ -522,6 +798,27 @@ impl H3Pool {
 /// client body arrives.
 pub struct StreamingRequest {
     stream: H3Stream,
+}
+
+enum OpenStream {
+    Sent(Box<H3Stream>),
+    Unavailable,
+    /// The server rejected the 0-RTT attempt; no request bytes were processed.
+    ZeroRttRejected,
+}
+
+fn is_idempotent(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
+}
+
+fn to_h3_target(target: SvcTarget, source: TargetSource) -> H3Target {
+    H3Target {
+        host: target.host,
+        port: target.port,
+        max_age: target.ttl,
+        addresses: target.addresses,
+        source,
+    }
 }
 
 impl StreamingRequest {
@@ -620,7 +917,11 @@ fn quic_client_config(origin: &rustls::ClientConfig) -> Result<quinn::ClientConf
     crate::init_crypto();
     let mut config = origin.clone();
     config.alpn_protocols = vec![b"h3".to_vec()];
-    config.enable_early_data = false;
+    // TLS 1.3 early data. The rustls resumption store is shared through the
+    // cloned `Arc`, so a ticket from an earlier connection can be reused by
+    // `into_0rtt()`. Only idempotent, bodyless requests opt in at the call
+    // site; everything else waits for the 1-RTT handshake.
+    config.enable_early_data = true;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(config)
         .map_err(|error| anyhow!("build QUIC TLS config: {error}"))?;
     let mut client = quinn::ClientConfig::new(Arc::new(crypto));
@@ -791,10 +1092,12 @@ fn parse_alt_svc(
                 }
             }
             found = Some((
-                AltSvcTarget {
+                H3Target {
                     host,
                     port,
                     max_age,
+                    addresses: Vec::new(),
+                    source: TargetSource::AltSvc,
                 },
                 max_age,
             ));

@@ -161,6 +161,20 @@ where
         self.inner.send_data(buf).await
     }
 
+    /// Promise a server-pushed request on this request stream.
+    ///
+    /// The caller must follow with the matching push stream from
+    /// [`super::PushSender::push`] and must only use an ID the client allowed
+    /// through MAX_PUSH_ID.
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    pub async fn send_push_promise(
+        &mut self,
+        push_id: u64,
+        request: http::Request<()>,
+    ) -> Result<(), StreamError> {
+        self.inner.send_push_promise(push_id, request).await
+    }
+
     /// Stop a stream with an error code
     ///
     /// The code can be [`Code::H3_NO_ERROR`].

@@ -193,14 +193,14 @@ async fn handle_stream(
             }
             _ => StreamingFraming::chunked(),
         };
-        let h3_target = if tls && !rules_block_h3(&matched) {
-            config.pool.h3().fresh_target(&host, port)
+        let h3_targets = if tls && !rules_block_h3(&matched) {
+            config.pool.h3().targets(&host, port).await
         } else {
-            None
+            Vec::new()
         };
 
         let mut sink = match open_streaming(
-            config, &method, &host, port, tls, &path, &headers, framing, h3_target,
+            config, &method, &host, port, tls, &path, &headers, framing, h3_targets,
         )
         .await
         {
@@ -1476,7 +1476,7 @@ pub(crate) async fn fetch_with_h3(
     config: &ProxyConfig,
 ) -> Result<Fetched> {
     if tls {
-        if let Some(target) = config.pool.h3().fresh_target(host, port) {
+        for target in config.pool.h3().targets(host, port).await {
             let origin_tls = config.origin_tls()?;
             match config
                 .pool
@@ -1489,6 +1489,7 @@ pub(crate) async fn fetch_with_h3(
                         port,
                         connect_host: &target.host,
                         connect_port: target.port,
+                        connect_addresses: &target.addresses,
                         path,
                         headers,
                         body,
@@ -1510,10 +1511,10 @@ pub(crate) async fn fetch_with_h3(
                         protocol: "h3",
                     });
                 }
-                // Nothing was sent: forget the advertisement and use h1/h2 once.
+                // Nothing was sent: forget this target and try the next one.
                 Ok(None) => {
-                    config.pool.h3().evict_origin(host, port);
-                    debug!(host, port, "h3 unavailable; falling back to h1/h2");
+                    config.pool.h3().evict_target(host, port, &target);
+                    debug!(host, port, "h3 target unavailable; trying the next path");
                 }
                 Err(error) => return Err(error),
             }

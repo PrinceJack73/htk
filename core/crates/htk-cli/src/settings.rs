@@ -42,6 +42,10 @@ fn default_h3_listen() -> String {
     "127.0.0.1:8443".to_string()
 }
 
+fn default_on() -> String {
+    "on".to_string()
+}
+
 fn default_max_body_bytes() -> usize {
     DEFAULT_MAX_BODY_BYTES
 }
@@ -52,6 +56,15 @@ fn default_pause_timeout_secs() -> u64 {
 
 fn default_pause_body_limit_bytes() -> usize {
     PAUSE_BODY_LIMIT
+}
+
+/// Parse an `on`/`off` (or true/false) setting.
+pub fn parse_switch(name: &str, raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "enabled" => Ok(true),
+        "off" | "false" | "0" | "disabled" => Ok(false),
+        _ => bail!("{name} must be `on` or `off`, got {raw:?}"),
+    }
 }
 
 /// Daemon settings persisted as JSON.
@@ -73,6 +86,10 @@ pub struct AppSettings {
     pub pause_body_limit_bytes: usize,
     /// Direct HTTP/3 listen address, or `off` to disable the listener.
     pub h3_listen: String,
+    /// Discover upstream HTTP/3 through HTTPS/SVCB DNS records (`on`/`off`).
+    pub h3_svcb: String,
+    /// Allow 0-RTT for idempotent upstream HTTP/3 requests (`on`/`off`).
+    pub h3_0rtt: String,
     /// Extra PEM roots trusted for upstream TLS.
     pub upstream_cas: Vec<PathBuf>,
     /// Largest body buffered per exchange for rules and pauses.
@@ -89,6 +106,8 @@ impl Default for AppSettings {
             pause_timeout_secs: default_pause_timeout_secs(),
             pause_body_limit_bytes: default_pause_body_limit_bytes(),
             h3_listen: default_h3_listen(),
+            h3_svcb: default_on(),
+            h3_0rtt: default_on(),
             upstream_cas: Vec::new(),
             max_body_bytes: default_max_body_bytes(),
         }
@@ -124,6 +143,8 @@ impl AppSettings {
                 )
             })?;
         }
+        parse_switch("h3_svcb", &self.h3_svcb)?;
+        parse_switch("h3_0rtt", &self.h3_0rtt)?;
         for path in &self.upstream_cas {
             if path.as_os_str().is_empty() {
                 bail!("upstream_cas entries must not be empty");
@@ -234,6 +255,8 @@ mod tests {
         assert_eq!(settings.pause_timeout_secs, DEFAULT_PAUSE_TIMEOUT_SECS);
         assert_eq!(settings.pause_body_limit_bytes, PAUSE_BODY_LIMIT);
         assert_eq!(settings.h3_listen, "127.0.0.1:8443");
+        assert_eq!(settings.h3_svcb, "on");
+        assert_eq!(settings.h3_0rtt, "on");
         assert_eq!(settings.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
         settings.validate().expect("defaults are valid");
     }
@@ -280,6 +303,16 @@ mod tests {
         assert!(settings.validate().is_err());
         let settings = AppSettings {
             h3_listen: "off".to_string(),
+            ..Default::default()
+        };
+        assert!(settings.validate().is_ok());
+        let settings = AppSettings {
+            h3_svcb: "maybe".to_string(),
+            ..Default::default()
+        };
+        assert!(settings.validate().is_err());
+        let settings = AppSettings {
+            h3_0rtt: "off".to_string(),
             ..Default::default()
         };
         assert!(settings.validate().is_ok());

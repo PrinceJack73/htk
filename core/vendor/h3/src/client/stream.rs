@@ -97,18 +97,26 @@ where
     /// [`recv_data()`]: #method.recv_data
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn recv_response(&mut self) -> Result<Response<()>, StreamError> {
-        let mut frame = future::poll_fn(|cx| self.inner.stream.poll_next(cx))
-            .await
-            .map_err(|e| self.handle_frame_stream_error_on_request_stream(e))?
-            .ok_or_else(|| {
-                //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
-                //# Receipt of an invalid sequence of frames MUST be treated as a
-                //# connection error of type H3_FRAME_UNEXPECTED.
-                self.handle_connection_error_on_stream(InternalConnectionError::new(
-                    Code::H3_FRAME_UNEXPECTED,
-                    "Stream finished without receiving response headers".to_string(),
-                ))
-            })?;
+        let mut frame = loop {
+            let frame = future::poll_fn(|cx| self.inner.stream.poll_next(cx))
+                .await
+                .map_err(|e| self.handle_frame_stream_error_on_request_stream(e))?
+                .ok_or_else(|| {
+                    //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+                    //# Receipt of an invalid sequence of frames MUST be treated as a
+                    //# connection error of type H3_FRAME_UNEXPECTED.
+                    self.handle_connection_error_on_stream(InternalConnectionError::new(
+                        Code::H3_FRAME_UNEXPECTED,
+                        "Stream finished without receiving response headers".to_string(),
+                    ))
+                })?;
+            // A PUSH_PROMISE may precede the response HEADERS. This client does
+            // not surface server push; skip it instead of failing the exchange.
+            if matches!(frame, Frame::PushPromise(_)) {
+                continue;
+            }
+            break frame;
+        };
 
         //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5
         //= type=TODO

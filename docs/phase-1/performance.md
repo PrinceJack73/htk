@@ -116,33 +116,37 @@ run in the background during the drain windows). The caller still pays hashing
 and a copy; it no longer pays compression, file I/O or the SQLite commit, and
 its tail is no longer coupled to disk latency.
 
-## HTTP/3 upstream (Alt-Svc)
+## HTTP/3 upstream (SVCB/HTTPS + Alt-Svc, 0-RTT)
 
-Upstream h3 does not add a discovery probe to the request path. The first
-request to an origin is unchanged (h1 or h2 over TCP); only when its response
-carries `alt-svc: h3=…` does the next request to that origin use QUIC. The
-advertisement is cached per origin and honoured until `ma=` expires, so a
-warm origin pays one QUIC + h3 handshake and then reuses the pooled connection
-(one per alternate authority, one UDP endpoint per address family).
+The first request to a fresh origin may pay one asynchronous DNS query
+(`HTTPS`, then `SVCB` if HTTPS has no answer). A usable `h3` record goes
+straight to QUIC; otherwise the response's `alt-svc: h3=…` seeds the cache for
+the next request. Answers are cached per origin for the record TTL, empty
+answers for 60 s, and a failed h3 endpoint is suppressed for 30 s. Warm origins
+reuse one pooled h3 connection per alternate authority (one UDP endpoint per
+address family).
 
 | Path | Behaviour |
 |---|---|
-| First request | h1/h2 over TCP, exactly as before; response headers are scanned for `alt-svc` (including bracketed IPv6 authorities) |
+| Discovery | SVCB/HTTPS first (default `--h3-svcb on`), then a fresh Alt-Svc entry, then h1/h2. `alpn` must include `h3`; lowest usable priority wins; alias mode follows up to 3 hops; `port`, `ipv4hint`, `ipv6hint` and `no-default-alpn` are honoured; IP-literal origins skip DNS. The resolver is async and injectable; tests never query real DNS |
+| Cache | Positive answers use the record TTL (capped at 24 h), empty/error answers 60 s of negative caching, and a failed target 30 s of suppression before it is rediscovered |
+| First request (no DNS h3) | h1/h2 over TCP, exactly as before; response headers are scanned for `alt-svc` (including bracketed IPv6 authorities) |
 | Later requests | pooled h3 connection; request HEADERS, then DATA as it arrives |
+| 0-RTT | bodyless `GET`/`HEAD` only (default `--h3-0rtt on`): HEADERS are sent on `Connecting::into_0rtt()` when a ticket exists. The client waits for the handshake result; rejection discards the early data and retries once at 1-RTT. POST/PUT/DELETE, CONNECT/WebSockets and bodies never use 0-RTT, so nothing non-idempotent is replayed |
 | Request body | **streamed** on all three client paths; `h3_upstream::StreamingRequest` sends QUIC DATA and trailers, and the buffered `send_request` remains for rules that need the whole body. A `BodyTee` retains at most `max_body_bytes` for capture while the stream itself is uncapped |
 | Response body | streamed back to the h1/h2/h3 client as DATA arrives; no buffering |
 | Response trailers | h3 trailers become h1 chunked trailers (h3 client: h3 trailers); a Content-Length response keeps them in the capture only |
-| Capture | `protocol="h3"`, real `request_body_bytes`/`response_body_bytes`; the capture tee drops bodies over `max_body_bytes`, as elsewhere |
-| Failure before HEADERS | connection and Alt-Svc entry evicted, one h1/h2 retry |
+| Capture | `protocol="h3"`, real `request_body_bytes`/`response_body_bytes`; the capture tee drops bodies over `max_body_bytes`, as elsewhere. Pushed responses are not captured |
+| Failure before HEADERS | the failed target (SVCB or Alt-Svc) is evicted; the next target is tried, then h1/h2 |
 | Failure after HEADERS | error returned; the request is not replayed |
-| Rule matches | only `mock`/`mock_websocket` stay local; body rewrites, pause_request/pause_response and response status/body overrides all work over h3 (buffered up to the 10 MiB override cap). WebSocket upgrades use h3 when Alt-Svc is fresh (RFC 9220 extended CONNECT) and otherwise fall back to the h1 upgrade |
-| Discovery | Alt-Svc only; SVCB/DNS discovery is deliberately out of scope |
+| Rule matches | only `mock`/`mock_websocket` stay local; body rewrites, pause_request/pause_response and response status/body overrides all work over h3 (buffered up to the 10 MiB override cap). WebSocket upgrades use h3 when a target is fresh (RFC 9220 extended CONNECT) and otherwise fall back to the h1 upgrade |
+| Server push | not surfaced. `MAX_PUSH_ID` is never advertised; a non-compliant PUSH_PROMISE is ignored and its push stream dropped, so the main response is unaffected |
 
 The loopback benchmark origin is TCP-only, so these numbers do not include an
-h3 variant; the test evidence is functional (discovery, reuse, trailers,
-3 MiB streaming upload, large response, expiry, fallback, overrides,
-breakpoints) rather than a throughput comparison. Request bodies no longer add
-a memory cost relative to h2 on the h3 path.
+h3 variant; the test evidence is functional (discovery/cache/TTL, reuse,
+trailers, 3 MiB streaming upload, large response, fallback, overrides,
+breakpoints, 0-RTT acceptance/opt-out) rather than a throughput comparison.
+Request bodies no longer add a memory cost relative to h2 on the h3 path.
 
 ## HTTP/3 client side (direct QUIC endpoint)
 
@@ -157,13 +161,13 @@ never routes h3 through `CONNECT`.
 | TLS | 1.3 only, ALPN `h3`, MITM CA leaf per SNI (bound-address fallback for IP/no-SNI clients), no client auth, 0-RTT off |
 | Request target | absolute `https://host/path` or origin-form with `:authority`; `http` scheme selects a plaintext h1 upstream |
 | Request body/trailers | **streamed** after a one-frame peek; bodyless requests keep the buffered path; captured only up to `max_body_bytes`, forwarded in full; trailers forwarded (h2/h3 upstreams at finish, h1 when the client used chunked framing) |
-| Upstream | h1/h2 through the shared forwarder, or the pooled h3 transport when Alt-Svc has a fresh entry; captured as `protocol=h3` when h3 carried it |
+| Upstream | h1/h2 through the shared forwarder, or the pooled h3 transport when SVCB/Alt-Svc has a fresh entry; captured as `protocol=h3` when h3 carried it |
 | Response | headers stream immediately, DATA is flow-controlled, h3 trailers are relayed as h3 trailers |
 | Response overrides | buffered up to the existing 10 MiB cap; a larger body relays untouched (same warning as h1/h2) |
 | Breakpoints | `pause_request`/`pause_response` at the h1/h2 points: CONTINUE may replace headers/body (and status for responses), ABORT answers 403/502 and is captured as `protocol=aborted`. Bodies buffered for the panel use `pause_body_limit_bytes` for both directions; capture storage stays at `max_body_bytes` |
 | Rules | same matching/order as the other client paths; delay, header set/remove, redirect, HTTP mock, request-body rewrite and response status/body overrides apply |
-| WebSockets | RFC 9220 extended CONNECT (`CONNECT` + `:protocol=websocket`): 200 plus `sec-websocket-protocol`, DATA relayed both ways with the normal frame capture, `mock_websocket` answers locally. Origin over h3 when Alt-Svc is fresh, else the h1 upgrade. Plain CONNECT/other `:protocol`/`Upgrade: websocket` answer 501 |
-| Not supported | upstream h3 without Alt-Svc, DNS/SVCB discovery |
+| WebSockets | RFC 9220 extended CONNECT (`CONNECT` + `:protocol=websocket`): 200 plus `sec-websocket-protocol`, DATA relayed both ways with the normal frame capture, `mock_websocket` answers locally. Origin over h3 when SVCB/Alt-Svc is fresh, else the h1 upgrade. Plain CONNECT/other `:protocol`/`Upgrade: websocket` answer 501 |
+| Not supported | downstream 0-RTT (the listener has no early-data tickets) and server push (promises are safely ignored, not captured or relayed) |
 | Failure | listener bind failure only warns; the TCP proxy and daemon continue |
 
 `DaemonStatus.h3_address` reports the configured UDP endpoint (empty when
@@ -279,10 +283,15 @@ Reading the numbers:
   `spawn_blocking`.
 - Shutdown drains are best effort: a commit that exceeds 500 ms (for example a
   full disk) is abandoned rather than delaying process exit.
-- HTTP/3 requires an Alt-Svc advertisement (no DNS/SVCB or manual endpoint),
-  ignores `clear` (a known service is kept until `ma=` expires) and disables
-  0-RTT. Request bodies stream; only `mock`/`mock_websocket` stay local.
-  WebSockets over h3 use RFC 9220 extended CONNECT on a vendored `h3` 0.0.8
-  fork (`core/vendor/h3/PATCHES.md`) whose only change is
-  `Protocol::WEBSOCKET`; upstream h3 WebSockets still require Alt-Svc and
-  fall back to the h1 upgrade otherwise.
+- HTTP/3 discovery is SVCB/HTTPS then Alt-Svc; Alt-Svc `clear` is still
+  ignored (a known service is kept until `ma=` expires). Request bodies
+  stream; only `mock`/`mock_websocket` stay local.
+- Upstream 0-RTT is limited to bodyless GET/HEAD and can be disabled with
+  `--h3-0rtt off`; the direct client listener does not accept 0-RTT.
+- Server push is deliberately safe-but-unsurfaced: the client never
+  advertises `MAX_PUSH_ID`, ignores PUSH_PROMISE and drops push streams. No
+  child exchange is captured or relayed.
+- WebSockets over h3 use RFC 9220 extended CONNECT on a vendored `h3` 0.0.8
+  fork (`core/vendor/h3/PATCHES.md`) that also adds minimal push plumbing
+  (and fixes PUSH_PROMISE double-encoding); upstream h3 WebSockets require a
+  discovered target and fall back to the h1 upgrade otherwise.

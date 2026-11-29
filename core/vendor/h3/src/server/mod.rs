@@ -54,6 +54,6 @@ mod stream;
 
 pub use builder::builder;
 pub use builder::Builder;
-pub use connection::Connection;
+pub use connection::{Connection, PushSender};
 pub use request::RequestResolver;
 pub use stream::RequestStream;

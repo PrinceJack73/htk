@@ -467,6 +467,15 @@ where
             }
         }
 
+        // Accept (and currently discard) server-initiated unidirectional
+        // streams, including push streams, so they cannot pile up in QUIC.
+        // This client does not advertise MAX_PUSH_ID, so a compliant server
+        // never sends one; a non-compliant PUSH_PROMISE is ignored on the
+        // request stream and the pushed response is dropped here.
+        if let Err(connection_error) = self.inner.poll_accept_recv(cx) {
+            return Poll::Ready(connection_error);
+        }
+
         //= https://www.rfc-editor.org/rfc/rfc9114#section-6.1
         //# Clients MUST treat
         //# receipt of a server-initiated bidirectional stream as a connection

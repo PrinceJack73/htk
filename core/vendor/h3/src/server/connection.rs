@@ -5,27 +5,30 @@
 use std::{
     collections::HashSet,
     future::poll_fn,
+    marker::PhantomData,
     option::Option,
     result::Result,
     task::{ready, Context, Poll},
 };
 
-use bytes::Buf;
+use bytes::{Buf, BytesMut};
 use quic::RecvStream;
 use quic::StreamId;
 use tokio::sync::mpsc;
 
 use crate::{
     connection::ConnectionInner,
-    error::{internal_error::InternalConnectionError, Code, ConnectionError},
+    error::{internal_error::InternalConnectionError, Code, ConnectionError, StreamError},
     frame::FrameStream,
     proto::{
         frame::{Frame, PayloadLen},
+        headers::Header,
         push::PushId,
     },
+    qpack,
     quic::{self, SendStream as _},
     shared_state::{ConnectionState, SharedState},
-    stream::BufRecvStream,
+    stream::{self, BufRecvStream, UniStreamHeader},
 };
 
 #[cfg(feature = "tracing")]
@@ -84,6 +87,18 @@ where
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn new(conn: C) -> Result<Self, ConnectionError> {
         super::builder::builder().build(conn).await
+    }
+
+    /// A cloneable handle for opening push streams.
+    ///
+    /// The server must first send a matching PUSH_PROMISE with
+    /// [`crate::server::RequestStream::send_push_promise`] and must only use an
+    /// ID the client advertised with MAX_PUSH_ID.
+    pub fn push_sender(&self) -> PushSender<C::OpenStreams, B> {
+        PushSender {
+            open: self.inner.conn.opener(),
+            _buf: PhantomData,
+        }
     }
 }
 
@@ -328,4 +343,89 @@ where
 pub(super) struct RequestEnd {
     pub(super) request_end: mpsc::UnboundedSender<StreamId>,
     pub(super) stream_id: StreamId,
+}
+
+/// Opens server-push unidirectional streams.
+pub struct PushSender<O, B>
+where
+    O: quic::OpenStreams<B>,
+    B: Buf,
+{
+    open: O,
+    _buf: PhantomData<fn(B)>,
+}
+
+impl<O, B> Clone for PushSender<O, B>
+where
+    O: quic::OpenStreams<B> + Clone,
+    B: Buf,
+{
+    fn clone(&self) -> Self {
+        Self {
+            open: self.open.clone(),
+            _buf: PhantomData,
+        }
+    }
+}
+
+impl<O, B> PushSender<O, B>
+where
+    O: quic::OpenStreams<B>,
+    B: Buf,
+{
+    /// Open a push stream for `push_id` and send the response HEADERS and body.
+    pub async fn push(
+        &mut self,
+        push_id: u64,
+        response: http::Response<()>,
+        body: B,
+    ) -> Result<(), StreamError> {
+        let (parts, _) = response.into_parts();
+        let header = Header::response(parts.status, parts.headers);
+        let mut block = BytesMut::new();
+        qpack::encode_stateless(&mut block, header).map_err(|_| StreamError::StreamError {
+            code: Code::H3_INTERNAL_ERROR,
+            reason: "failed to encode push response headers".to_string(),
+        })?;
+
+        let push_id = PushId::try_from(push_id).map_err(|_| StreamError::StreamError {
+            code: Code::H3_ID_ERROR,
+            reason: "invalid push id".to_string(),
+        })?;
+
+        let mut send = poll_fn(|cx| self.open.poll_open_send(cx))
+            .await
+            .map_err(|error| StreamError::StreamError {
+                code: Code::H3_INTERNAL_ERROR,
+                reason: format!("open push stream: {error}"),
+            })?;
+
+        stream::write(&mut send, UniStreamHeader::Push(push_id))
+            .await
+            .map_err(|error| StreamError::StreamError {
+                code: Code::H3_INTERNAL_ERROR,
+                reason: format!("write push stream header: {error}"),
+            })?;
+        stream::write(&mut send, Frame::Headers(block.freeze()))
+            .await
+            .map_err(|error| StreamError::StreamError {
+                code: Code::H3_INTERNAL_ERROR,
+                reason: format!("write push headers: {error}"),
+            })?;
+        if body.has_remaining() {
+            stream::write(&mut send, Frame::Data(body))
+                .await
+                .map_err(|error| StreamError::StreamError {
+                    code: Code::H3_INTERNAL_ERROR,
+                    reason: format!("write push body: {error}"),
+                })?;
+        }
+        poll_fn(|cx| send.poll_finish(cx))
+            .await
+            .map_err(|error| StreamError::StreamError {
+                code: Code::H3_INTERNAL_ERROR,
+                reason: format!("finish push stream: {error}"),
+            })?;
+        Ok(())
+    }
 }

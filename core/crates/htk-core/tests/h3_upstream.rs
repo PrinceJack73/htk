@@ -3,8 +3,10 @@
 //! `protocol="h3"`. Rule matches that need buffering stay on h1/h2.
 
 use std::{
+    future::Future,
     net::SocketAddr,
     path::Path,
+    pin::Pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -15,6 +17,8 @@ use std::{
 use base64::Engine;
 use bytes::Bytes;
 use htk_core::{
+    h3_discovery::{DiscoveryError, DnsRecords, HttpsResolver, RecordKind, SvcRecord},
+    h3_upstream::{H3Options, H3Pool, H3Request},
     init_crypto, Ca, CaptureBus, PauseDecision, PauseStore, ProxyConfig, RuleStore, Store,
     UpstreamPool,
 };
@@ -53,6 +57,53 @@ impl State {
     fn h3_seen(&self) -> Vec<Seen> {
         self.h3.lock().expect("h3").clone()
     }
+}
+
+/// Canned DNS answers; every lookup is counted so tests can prove negative
+/// caching and fallback ordering without touching a real resolver.
+struct FakeResolver {
+    https: Vec<SvcRecord>,
+    svcb: Vec<SvcRecord>,
+    calls: AtomicUsize,
+}
+
+impl FakeResolver {
+    fn new(https: Vec<SvcRecord>, svcb: Vec<SvcRecord>) -> Arc<Self> {
+        Arc::new(Self {
+            https,
+            svcb,
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
+}
+
+impl HttpsResolver for FakeResolver {
+    fn lookup<'a>(
+        &'a self,
+        _name: &'a str,
+        kind: RecordKind,
+    ) -> Pin<Box<dyn Future<Output = Result<DnsRecords, DiscoveryError>> + Send + 'a>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let records = match kind {
+            RecordKind::Https => self.https.clone(),
+            RecordKind::Svcb => self.svcb.clone(),
+        };
+        Box::pin(async move { Ok(DnsRecords::new(records)) })
+    }
+}
+
+fn svcb_record(target: &str, port: u16, hints: &[&str]) -> SvcRecord {
+    let mut record = SvcRecord::h3(target, port, Duration::from_secs(120));
+    for hint in hints {
+        if let Ok(address) = hint.parse() {
+            record.ipv4_hints.push(address);
+        }
+    }
+    record
 }
 
 #[tokio::test]
@@ -364,32 +415,484 @@ async fn h3_upstream_response_breakpoint_overrides_the_response() {
     assert_eq!(exchange.status, 202);
 }
 
+#[tokio::test]
+async fn svcb_discovery_routes_the_first_request_over_h3() {
+    init_crypto();
+    let dir = temp_dir("h3-svcb");
+    // The TCP fallback is `localhost`; the QUIC certificate covers the SVCB
+    // target name and the hint supplies the address, so no A/AAAA query runs.
+    let (origin, state) = start_origins_split(&dir, 60, "localhost", "svc.invalid").await;
+    let resolver = FakeResolver::new(
+        vec![svcb_record("svc.invalid", origin.quic_port, &["127.0.0.1"])],
+        Vec::new(),
+    );
+    let proxy = start_proxy_with_resolver(
+        &dir,
+        trust_origin(&origin.ca),
+        resolver.clone(),
+        H3Options::default(),
+    )
+    .await;
+
+    let response = request_to(
+        proxy,
+        "localhost",
+        origin.tcp.port(),
+        "GET",
+        "/svcb",
+        &[],
+        b"",
+    )
+    .await;
+    assert!(response.ends_with("h3 /svcb"), "{response}");
+    assert_eq!(state.h3_hits(), 1, "the first request must use SVCB h3");
+    assert_eq!(state.tcp_hits(), 0, "h1/h2 must be bypassed");
+    assert_eq!(resolver.calls(), 1, "HTTPS is queried once, not SVCB");
+    let seen = state.h3_seen();
+    assert_eq!(
+        seen[0].authority,
+        format!("localhost:{}", origin.tcp.port()),
+        "the request authority stays the origin, not the SVCB target"
+    );
+    assert_eq!(
+        captured_protocol(&dir, "/svcb").await.as_deref(),
+        Some("h3")
+    );
+}
+
+#[tokio::test]
+async fn svcb_is_preferred_over_a_fresh_alt_svc() {
+    init_crypto();
+    let dir = temp_dir("h3-svcb-priority");
+    let ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let (live_quic, live_state) = start_quic(&ca, "localhost");
+    // The TCP origin advertises a dead UDP port; only SVCB points at the live
+    // QUIC endpoint.
+    let dead_port = unused_udp_port().await;
+    let tcp = start_h2(
+        &ca,
+        "localhost",
+        Some((dead_port, Some(60))),
+        Arc::new(State::default()),
+    )
+    .await;
+    let resolver = FakeResolver::new(
+        vec![svcb_record("localhost", live_quic, &["127.0.0.1"])],
+        Vec::new(),
+    );
+    let proxy = start_proxy_with_resolver(
+        &dir,
+        trust_origin(&ca),
+        resolver.clone(),
+        H3Options::default(),
+    )
+    .await;
+
+    let response = request_to(proxy, "localhost", tcp.port(), "GET", "/prefer", &[], b"").await;
+    assert!(response.ends_with("h3 /prefer"), "{response}");
+    assert_eq!(live_state.h3_hits(), 1);
+    assert_eq!(resolver.calls(), 1);
+}
+
+#[tokio::test]
+async fn svcb_miss_falls_back_to_alt_svc_and_caches_the_negative_answer() {
+    init_crypto();
+    let dir = temp_dir("h3-svcb-miss");
+    let (origin, state) = start_origins_named(&dir, 60, "localhost").await;
+    let resolver = FakeResolver::new(Vec::new(), Vec::new());
+    let proxy = start_proxy_with_resolver(
+        &dir,
+        trust_origin(&origin.ca),
+        resolver.clone(),
+        H3Options::default(),
+    )
+    .await;
+
+    let first = request_to(
+        proxy,
+        "localhost",
+        origin.tcp.port(),
+        "GET",
+        "/one",
+        &[],
+        b"",
+    )
+    .await;
+    assert!(first.ends_with("h2 /one"), "{first}");
+    let second = request_to(
+        proxy,
+        "localhost",
+        origin.tcp.port(),
+        "GET",
+        "/two",
+        &[],
+        b"",
+    )
+    .await;
+    assert!(second.ends_with("h3 /two"), "{second}");
+    assert_eq!(state.tcp_hits(), 1);
+    assert_eq!(state.h3_hits(), 1);
+    // HTTPS + SVCB for the first origin, then the negative cache suppresses
+    // further lookups.
+    assert_eq!(resolver.calls(), 2);
+}
+
+#[tokio::test]
+async fn failed_svcb_target_evicts_and_uses_alt_svc_next_time() {
+    init_crypto();
+    let dir = temp_dir("h3-svcb-failure");
+    let (origin, state) = start_origins_named(&dir, 60, "localhost").await;
+    let dead_port = unused_udp_port().await;
+    let resolver = FakeResolver::new(
+        vec![svcb_record("localhost", dead_port, &["127.0.0.1"])],
+        Vec::new(),
+    );
+    let proxy = start_proxy_with_resolver(
+        &dir,
+        trust_origin(&origin.ca),
+        resolver.clone(),
+        H3Options::default(),
+    )
+    .await;
+
+    let first = request_to(
+        proxy,
+        "localhost",
+        origin.tcp.port(),
+        "GET",
+        "/dead",
+        &[],
+        b"",
+    )
+    .await;
+    assert!(first.ends_with("h2 /dead"), "fallback failed:\n{first}");
+    assert_eq!(state.h3_hits(), 0);
+
+    // The dead SVCB target is negative-cached, so the fresh Alt-Svc entry from
+    // the h1/h2 response wins without another DNS query.
+    let second = request_to(
+        proxy,
+        "localhost",
+        origin.tcp.port(),
+        "GET",
+        "/alive",
+        &[],
+        b"",
+    )
+    .await;
+    assert!(second.ends_with("h3 /alive"), "{second}");
+    assert_eq!(state.h3_hits(), 1);
+    assert_eq!(resolver.calls(), 1, "failure suppression skips DNS");
+}
+
+#[tokio::test]
+async fn svcb_answers_expire_after_their_ttl() {
+    init_crypto();
+    let dir = temp_dir("h3-svcb-ttl");
+    let (origin, _state) = start_origins_split(&dir, 60, "localhost", "svc.invalid").await;
+    let mut record = svcb_record("svc.invalid", origin.quic_port, &["127.0.0.1"]);
+    record.ttl = Duration::from_millis(50);
+    let resolver = FakeResolver::new(vec![record], Vec::new());
+    let proxy = start_proxy_with_resolver(
+        &dir,
+        trust_origin(&origin.ca),
+        resolver.clone(),
+        H3Options::default(),
+    )
+    .await;
+
+    let first = request_to(
+        proxy,
+        "localhost",
+        origin.tcp.port(),
+        "GET",
+        "/ttl1",
+        &[],
+        b"",
+    )
+    .await;
+    assert!(first.ends_with("h3 /ttl1"), "{first}");
+    assert_eq!(resolver.calls(), 1);
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let second = request_to(
+        proxy,
+        "localhost",
+        origin.tcp.port(),
+        "GET",
+        "/ttl2",
+        &[],
+        b"",
+    )
+    .await;
+    assert!(second.ends_with("h3 /ttl2"), "{second}");
+    assert_eq!(
+        resolver.calls(),
+        2,
+        "the expired positive entry is requeried"
+    );
+}
+
+#[tokio::test]
+async fn svcb_switch_off_uses_alt_svc_only() {
+    init_crypto();
+    let dir = temp_dir("h3-svcb-off");
+    let (origin, state) = start_origins_named(&dir, 60, "localhost").await;
+    let resolver = FakeResolver::new(
+        vec![svcb_record("localhost", origin.quic_port, &["127.0.0.1"])],
+        Vec::new(),
+    );
+    let proxy = start_proxy_with_resolver(
+        &dir,
+        trust_origin(&origin.ca),
+        resolver.clone(),
+        H3Options {
+            svcb: false,
+            zero_rtt: true,
+        },
+    )
+    .await;
+
+    let first = request_to(
+        proxy,
+        "localhost",
+        origin.tcp.port(),
+        "GET",
+        "/off1",
+        &[],
+        b"",
+    )
+    .await;
+    assert!(first.ends_with("h2 /off1"), "{first}");
+    let second = request_to(
+        proxy,
+        "localhost",
+        origin.tcp.port(),
+        "GET",
+        "/off2",
+        &[],
+        b"",
+    )
+    .await;
+    assert!(second.ends_with("h3 /off2"), "{second}");
+    assert_eq!(resolver.calls(), 0, "SVCB is disabled");
+    assert_eq!(state.tcp_hits(), 1);
+}
+
+#[tokio::test]
+async fn unsolicited_push_promise_cannot_corrupt_the_main_response() {
+    init_crypto();
+    let dir = temp_dir("h3-push");
+    let (origin, state) = start_origins(&dir, 60).await;
+    let proxy = start_proxy(&dir, trust_origin(&origin.ca), None).await;
+
+    request(proxy, origin.tcp, "GET", "/warm", &[], b"").await;
+
+    let pushed = request(proxy, origin.tcp, "GET", "/push", &[], b"").await;
+    assert!(pushed.starts_with("HTTP/1.1 200"), "{pushed}");
+    assert!(
+        pushed.ends_with("h3 /push"),
+        "the push stream must not corrupt the main body:\n{pushed}"
+    );
+
+    // The connection survives the ignored PUSH_PROMISE and remains pooled.
+    let after = request(proxy, origin.tcp, "GET", "/after-push", &[], b"").await;
+    assert!(after.ends_with("h3 /after-push"), "{after}");
+    assert_eq!(state.h3_connections.load(Ordering::Relaxed), 1);
+    // /warm was the h1/h2 discovery request; /push and /after-push used h3.
+    assert_eq!(state.tcp_hits(), 1);
+    assert_eq!(state.h3_hits(), 2);
+
+    // Server push is not surfaced as a capture exchange (documented limit):
+    // only the three proxied requests are stored.
+    let store = Store::open(&dir.join("store")).expect("store");
+    let recent = store.recent(20).expect("recent");
+    assert!(
+        recent
+            .iter()
+            .all(|exchange| !exchange.url.contains("asset.js")),
+        "no push exchange is recorded yet"
+    );
+}
+
+#[tokio::test]
+async fn zero_rtt_leftover_ticket_resumes_the_next_connection() {
+    init_crypto();
+    let dir = temp_dir("h3-0rtt");
+    let (origin, state) = start_origins(&dir, 60).await;
+    let tls = trust_origin(&origin.ca);
+
+    // The first pool has no ticket: it handshakes at 1-RTT and stores one.
+    let first = H3Pool::default();
+    let pending = first
+        .send_request(
+            &tls,
+            H3Request {
+                method: "GET",
+                host: "127.0.0.1",
+                port: origin.quic_port,
+                connect_host: "127.0.0.1",
+                connect_port: origin.quic_port,
+                connect_addresses: &[],
+                path: "/first",
+                headers: &[],
+                body: b"",
+                trailers: &[],
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .await
+        .expect("first request")
+        .expect("first stream");
+    assert_eq!(first.zero_rtt_stats(), (0, 0), "no ticket yet");
+    drop(pending);
+    drop(first);
+
+    // Give the QUIC close and the session-ticket store a moment to settle.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let second = H3Pool::default();
+    let pending = second
+        .send_request(
+            &tls,
+            H3Request {
+                method: "GET",
+                host: "127.0.0.1",
+                port: origin.quic_port,
+                connect_host: "127.0.0.1",
+                connect_port: origin.quic_port,
+                connect_addresses: &[],
+                path: "/second",
+                headers: &[],
+                body: b"",
+                trailers: &[],
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .await
+        .expect("second request")
+        .expect("second stream");
+    assert_eq!(
+        second.zero_rtt_stats(),
+        (1, 1),
+        "the resumption ticket must produce an accepted 0-RTT request"
+    );
+    drop(pending);
+    drop(second);
+    assert_eq!(state.h3_hits(), 2);
+}
+
+#[tokio::test]
+async fn zero_rtt_is_never_used_for_non_idempotent_requests() {
+    init_crypto();
+    let dir = temp_dir("h3-0rtt-post");
+    let (origin, _state) = start_origins(&dir, 60).await;
+    let tls = trust_origin(&origin.ca);
+
+    let first = H3Pool::default();
+    let _ = first
+        .send_request(
+            &tls,
+            H3Request {
+                method: "GET",
+                host: "127.0.0.1",
+                port: origin.quic_port,
+                connect_host: "127.0.0.1",
+                connect_port: origin.quic_port,
+                connect_addresses: &[],
+                path: "/ticket",
+                headers: &[],
+                body: b"",
+                trailers: &[],
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .await
+        .expect("ticket request")
+        .expect("ticket stream");
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let second = H3Pool::default();
+    let pending = second
+        .send_request(
+            &tls,
+            H3Request {
+                method: "POST",
+                host: "127.0.0.1",
+                port: origin.quic_port,
+                connect_host: "127.0.0.1",
+                connect_port: origin.quic_port,
+                connect_addresses: &[],
+                path: "/post",
+                headers: &[],
+                body: b"payload",
+                trailers: &[],
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .await
+        .expect("post request")
+        .expect("post stream");
+    assert_eq!(second.zero_rtt_stats(), (0, 0));
+    drop(pending);
+}
+
 // --- origin harness -------------------------------------------------------
 
 struct Origin {
     ca: Arc<Ca>,
     tcp: SocketAddr,
+    quic_port: u16,
 }
 
 /// Start an h2 TCP origin that advertises `h3=":quic_port"` with `max_age`,
 /// plus a QUIC/h3 origin on that port.
 async fn start_origins(dir: &Path, max_age: u64) -> (Origin, Arc<State>) {
+    start_origins_named(dir, max_age, "127.0.0.1").await
+}
+
+/// Like [`start_origins`], with a DNS name whose certificate covers `name`
+/// (used by SVCB tests that request `https://localhost/…`).
+async fn start_origins_named(dir: &Path, max_age: u64, name: &str) -> (Origin, Arc<State>) {
+    start_origins_split(dir, max_age, name, name).await
+}
+
+/// h1/h2 origin addressed by `tcp_name` whose QUIC endpoint certificate covers
+/// `quic_name`; SVCB tests use different names so the h3 hint path is distinct
+/// from the TCP fallback.
+async fn start_origins_split(
+    dir: &Path,
+    max_age: u64,
+    tcp_name: &str,
+    quic_name: &str,
+) -> (Origin, Arc<State>) {
     let ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let (quic_port, state) = start_quic(&ca, quic_name);
+    let tcp = start_h2(
+        &ca,
+        tcp_name,
+        Some((quic_port, Some(max_age))),
+        Arc::clone(&state),
+    )
+    .await;
+    (Origin { ca, tcp, quic_port }, state)
+}
+
+/// Start a standalone QUIC/h3 origin and return its UDP port.
+fn start_quic(ca: &Arc<Ca>, name: &str) -> (u16, Arc<State>) {
     let endpoint = Endpoint::server(
-        quic_server_config(&ca),
+        quic_server_config(ca, name),
         "127.0.0.1:0".parse().expect("bind"),
     )
     .expect("QUIC endpoint");
     let quic_port = endpoint.local_addr().expect("quic addr").port();
     let state = Arc::new(State::default());
-
     let h3_state = Arc::clone(&state);
     tokio::spawn(async move {
         accept_h3(endpoint, h3_state).await;
     });
-
-    let tcp = start_h2(&ca, Some((quic_port, Some(max_age))), Arc::clone(&state)).await;
-    (Origin { ca, tcp }, state)
+    (quic_port, state)
 }
 
 /// Start only the h2 TCP origin, advertising an arbitrary (dead) UDP port.
@@ -400,18 +903,32 @@ async fn start_tcp_origin(
 ) -> (Origin, Arc<State>) {
     let ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
     let state = Arc::new(State::default());
-    let tcp = start_h2(&ca, Some((advertised_port, max_age)), Arc::clone(&state)).await;
-    (Origin { ca, tcp }, state)
+    let tcp = start_h2(
+        &ca,
+        "127.0.0.1",
+        Some((advertised_port, max_age)),
+        Arc::clone(&state),
+    )
+    .await;
+    (
+        Origin {
+            ca,
+            tcp,
+            quic_port: advertised_port,
+        },
+        state,
+    )
 }
 
 async fn start_h2(
     ca: &Arc<Ca>,
+    name: &str,
     advert: Option<(u16, Option<u64>)>,
     state: Arc<State>,
 ) -> SocketAddr {
     // IP-literal clients send no SNI, so resolve the leaf from the fallback.
     let acceptor = ca
-        .acceptor_for_alpn(Some("127.0.0.1"), &[b"h2"])
+        .acceptor_for_alpn(Some(name), &[b"h2"])
         .expect("h2 acceptor");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind h2");
     let addr = listener.local_addr().expect("h2 addr");
@@ -509,13 +1026,15 @@ async fn read_h2_request(request: http::Request<h2::RecvStream>) -> Seen {
     }
 }
 
-fn quic_server_config(ca: &Ca) -> quinn::ServerConfig {
-    let (certificate, key) = ca.issue_leaf("127.0.0.1").expect("leaf");
+fn quic_server_config(ca: &Ca, name: &str) -> quinn::ServerConfig {
+    let (certificate, key) = ca.issue_leaf(name).expect("leaf");
     let mut tls = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(vec![certificate], PrivateKeyDer::Pkcs8(key))
         .expect("server cert");
     tls.alpn_protocols = vec![b"h3".to_vec()];
+    // QUIC requires 0 or u32::MAX; this lets the proxy exercise 0-RTT.
+    tls.max_early_data_size = u32::MAX;
     let crypto =
         quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("QUIC server config");
     quinn::ServerConfig::with_crypto(Arc::new(crypto))
@@ -534,15 +1053,17 @@ async fn accept_h3(endpoint: Endpoint, state: Arc<State>) {
             else {
                 return;
             };
+            let push = connection.push_sender();
             loop {
                 match connection.accept().await {
                     Ok(Some(resolver)) => {
                         let state = Arc::clone(&state);
+                        let push = push.clone();
                         tokio::spawn(async move {
                             let Ok((request, stream)) = resolver.resolve_request().await else {
                                 return;
                             };
-                            serve_h3(request, stream, state).await;
+                            serve_h3(request, stream, state, push).await;
                         });
                     }
                     Ok(None) => return,
@@ -557,6 +1078,7 @@ async fn serve_h3(
     request: http::Request<()>,
     mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     state: Arc<State>,
+    mut push: h3::server::PushSender<h3_quinn::OpenStreams, Bytes>,
 ) {
     use bytes::Buf;
 
@@ -593,6 +1115,42 @@ async fn serve_h3(
         headers,
         body: body.clone(),
     });
+
+    if path == "/push" {
+        // A non-compliant push: the proxy never advertises MAX_PUSH_ID. The
+        // client must ignore PUSH_PROMISE + the push stream without disturbing
+        // the main response.
+        let promised = http::Request::builder()
+            .method("GET")
+            .uri(format!("https://127.0.0.1{path}/asset.js"))
+            .header("x-pushed", "1")
+            .body(())
+            .expect("promised request");
+        let _ = stream.send_push_promise(0, promised).await;
+
+        let payload = Bytes::from_static(b"h3 /push");
+        let response = http::Response::builder()
+            .status(200)
+            .header("x-origin", "h3")
+            .header("content-length", payload.len())
+            .body(())
+            .expect("response");
+        if stream.send_response(response).await.is_err() {
+            return;
+        }
+        let _ = stream.send_data(payload).await;
+        let _ = stream.finish().await;
+
+        let push_response = http::Response::builder()
+            .status(200)
+            .header("content-type", "text/javascript")
+            .body(())
+            .expect("push response");
+        let _ = push
+            .push(0, push_response, Bytes::from_static(b"pushed asset"))
+            .await;
+        return;
+    }
 
     if path == "/echo" {
         let payload = Bytes::from(format!("h3 body:{}", body.len()));
@@ -642,13 +1200,41 @@ async fn start_proxy(
     upstream_tls: Arc<rustls::ClientConfig>,
     rules: Option<Arc<RuleStore>>,
 ) -> SocketAddr {
-    start_proxy_with_timeout(dir, upstream_tls, rules, 10).await
+    start_proxy_with(dir, upstream_tls, rules, None, H3Options::default(), 10).await
 }
 
 async fn start_proxy_with_timeout(
     dir: &Path,
     upstream_tls: Arc<rustls::ClientConfig>,
     rules: Option<Arc<RuleStore>>,
+    timeout_secs: u64,
+) -> SocketAddr {
+    start_proxy_with(
+        dir,
+        upstream_tls,
+        rules,
+        None,
+        H3Options::default(),
+        timeout_secs,
+    )
+    .await
+}
+
+async fn start_proxy_with_resolver(
+    dir: &Path,
+    upstream_tls: Arc<rustls::ClientConfig>,
+    resolver: Arc<dyn HttpsResolver>,
+    options: H3Options,
+) -> SocketAddr {
+    start_proxy_with(dir, upstream_tls, None, Some(resolver), options, 10).await
+}
+
+async fn start_proxy_with(
+    dir: &Path,
+    upstream_tls: Arc<rustls::ClientConfig>,
+    rules: Option<Arc<RuleStore>>,
+    resolver: Option<Arc<dyn HttpsResolver>>,
+    options: H3Options,
     timeout_secs: u64,
 ) -> SocketAddr {
     let probe = TcpListener::bind("127.0.0.1:0")
@@ -660,6 +1246,11 @@ async fn start_proxy_with_timeout(
     let ca = Arc::new(Ca::load_or_create(&dir.join("mitm-ca")).expect("MITM CA"));
     let capture = CaptureBus::open_with_store(&dir.join("capture.jsonl"), &dir.join("store"))
         .expect("capture");
+    let pool = Arc::new(UpstreamPool::default());
+    pool.h3().configure(options);
+    if let Some(resolver) = resolver {
+        pool.h3().set_resolver(resolver);
+    }
 
     tokio::spawn(async move {
         let _ = htk_core::run(ProxyConfig {
@@ -668,7 +1259,7 @@ async fn start_proxy_with_timeout(
             capture,
             timeout: Duration::from_secs(timeout_secs),
             max_body_bytes: 2 * 1024 * 1024,
-            pool: Arc::new(UpstreamPool::default()),
+            pool,
             upstream_tls: Some(upstream_tls),
             rules,
             pause: None,
@@ -760,6 +1351,27 @@ async fn request(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> String {
+    request_to(
+        proxy,
+        "127.0.0.1",
+        origin.port(),
+        method,
+        path,
+        headers,
+        body,
+    )
+    .await
+}
+
+async fn request_to(
+    proxy: SocketAddr,
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> String {
     let mut extra = String::new();
     for (name, value) in headers {
         extra.push_str(&format!("{name}: {value}\r\n"));
@@ -768,9 +1380,8 @@ async fn request(
         extra.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     let request = format!(
-        "{method} https://127.0.0.1:{}{path} HTTP/1.1\r\n\
-         Host: 127.0.0.1\r\n{extra}Connection: close\r\n\r\n",
-        origin.port()
+        "{method} https://{host}:{port}{path} HTTP/1.1\r\n\
+         Host: {host}\r\n{extra}Connection: close\r\n\r\n",
     );
     let mut wire = request.into_bytes();
     wire.extend_from_slice(body);

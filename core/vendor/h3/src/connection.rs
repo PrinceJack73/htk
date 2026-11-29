@@ -24,7 +24,7 @@ use crate::{
     },
     frame::{FrameStream, FrameStreamError},
     proto::{
-        frame::{self, Frame, PayloadLen},
+        frame::{self, Frame, PayloadLen, PushPromise},
         headers::Header,
         stream::StreamType,
         varint::VarInt,
@@ -856,51 +856,58 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<impl Buf>, StreamError>> {
         if !self.stream.has_data() {
-            match ready!(self.stream.poll_next(cx)) {
-                Err(frame_stream_error) => {
-                    return Poll::Ready(Err(
-                        self.handle_frame_stream_error_on_request_stream(frame_stream_error)
-                    ))
+            loop {
+                match ready!(self.stream.poll_next(cx)) {
+                    Err(frame_stream_error) => {
+                        return Poll::Ready(Err(
+                            self.handle_frame_stream_error_on_request_stream(frame_stream_error)
+                        ))
+                    }
+                    Ok(None) => return Poll::Ready(Ok(None)),
+                    Ok(Some(Frame::Headers(encoded))) => {
+                        self.trailers = Some(encoded);
+                        // Received trailers, no more data expected
+                        return Poll::Ready(Ok(None));
+                    }
+                    // PUSH_PROMISE is valid on a request stream. This client does
+                    // not surface server push, so ignore the promise and keep
+                    // reading the main response instead of failing the connection.
+                    Ok(Some(Frame::PushPromise(_))) => continue,
+                    // Stop at the DATA header; `poll_data` below consumes the body.
+                    Ok(Some(Frame::Data { .. })) => break,
+                    Ok(Some(other_frame)) => {
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+                        //# Receipt of an invalid sequence of frames MUST be treated as a
+                        //# connection error of type H3_FRAME_UNEXPECTED.
+
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
+                        //# Receiving a
+                        //# CANCEL_PUSH frame on a stream other than the control stream MUST be
+                        //# treated as a connection error of type H3_FRAME_UNEXPECTED.
+
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
+                        //# If an endpoint receives a SETTINGS frame on a different
+                        //# stream, the endpoint MUST respond with a connection error of type
+                        //# H3_FRAME_UNEXPECTED.
+
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.6
+                        //# A client MUST treat a GOAWAY frame on a stream other than
+                        //# the control stream as a connection error of type H3_FRAME_UNEXPECTED.
+
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
+                        //# The MAX_PUSH_ID frame is always sent on the control stream.  Receipt
+                        //# of a MAX_PUSH_ID frame on any other stream MUST be treated as a
+                        //# connection error of type H3_FRAME_UNEXPECTED.
+
+                        return Poll::Ready(Err(self.handle_connection_error_on_stream(
+                            InternalConnectionError::new(
+                                Code::H3_FRAME_UNEXPECTED,
+                                format!("unexpected frame: {:?}", other_frame),
+                            ),
+                        )));
+                    }
                 }
-                Ok(None) => return Poll::Ready(Ok(None)),
-                Ok(Some(Frame::Headers(encoded))) => {
-                    self.trailers = Some(encoded);
-                    // Received trailers, no more data expected
-                    return Poll::Ready(Ok(None));
-                }
-                Ok(Some(Frame::Data { .. })) => (),
-                Ok(Some(other_frame)) => {
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
-                    //# Receipt of an invalid sequence of frames MUST be treated as a
-                    //# connection error of type H3_FRAME_UNEXPECTED.
-
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
-                    //# Receiving a
-                    //# CANCEL_PUSH frame on a stream other than the control stream MUST be
-                    //# treated as a connection error of type H3_FRAME_UNEXPECTED.
-
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
-                    //# If an endpoint receives a SETTINGS frame on a different
-                    //# stream, the endpoint MUST respond with a connection error of type
-                    //# H3_FRAME_UNEXPECTED.
-
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.6
-                    //# A client MUST treat a GOAWAY frame on a stream other than
-                    //# the control stream as a connection error of type H3_FRAME_UNEXPECTED.
-
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
-                    //# The MAX_PUSH_ID frame is always sent on the control stream.  Receipt
-                    //# of a MAX_PUSH_ID frame on any other stream MUST be treated as a
-                    //# connection error of type H3_FRAME_UNEXPECTED.
-
-                    return Poll::Ready(Err(self.handle_connection_error_on_stream(
-                        InternalConnectionError::new(
-                            Code::H3_FRAME_UNEXPECTED,
-                            format!("unexpected frame: {:?}", other_frame),
-                        ),
-                    )));
-                }
-            };
+            }
         }
 
         self.stream
@@ -917,43 +924,46 @@ where
         let mut trailers = if let Some(encoded) = self.trailers.take() {
             encoded
         } else {
-            match ready!(self.stream.poll_next(cx)) {
-                Err(frame_stream_error) => {
-                    return Poll::Ready(Err(
-                        self.handle_frame_stream_error_on_request_stream(frame_stream_error)
-                    ))
-                }
-                Ok(None) => return Poll::Ready(Ok(None)),
-                Ok(Some(Frame::Headers(encoded))) => encoded,
-                Ok(Some(other_frame)) => {
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
-                    //# Receipt of an invalid sequence of frames MUST be treated as a
-                    //# connection error of type H3_FRAME_UNEXPECTED.
+            loop {
+                match ready!(self.stream.poll_next(cx)) {
+                    Err(frame_stream_error) => {
+                        return Poll::Ready(Err(
+                            self.handle_frame_stream_error_on_request_stream(frame_stream_error)
+                        ))
+                    }
+                    Ok(None) => return Poll::Ready(Ok(None)),
+                    Ok(Some(Frame::Headers(encoded))) => break encoded,
+                    Ok(Some(Frame::PushPromise(_))) => continue,
+                    Ok(Some(other_frame)) => {
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+                        //# Receipt of an invalid sequence of frames MUST be treated as a
+                        //# connection error of type H3_FRAME_UNEXPECTED.
 
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
-                    //# Receiving a
-                    //# CANCEL_PUSH frame on a stream other than the control stream MUST be
-                    //# treated as a connection error of type H3_FRAME_UNEXPECTED.
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
+                        //# Receiving a
+                        //# CANCEL_PUSH frame on a stream other than the control stream MUST be
+                        //# treated as a connection error of type H3_FRAME_UNEXPECTED.
 
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
-                    //# If an endpoint receives a SETTINGS frame on a different
-                    //# stream, the endpoint MUST respond with a connection error of type
-                    //# H3_FRAME_UNEXPECTED.
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
+                        //# If an endpoint receives a SETTINGS frame on a different
+                        //# stream, the endpoint MUST respond with a connection error of type
+                        //# H3_FRAME_UNEXPECTED.
 
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.6
-                    //# A client MUST treat a GOAWAY frame on a stream other than
-                    //# the control stream as a connection error of type H3_FRAME_UNEXPECTED.
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.6
+                        //# A client MUST treat a GOAWAY frame on a stream other than
+                        //# the control stream as a connection error of type H3_FRAME_UNEXPECTED.
 
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
-                    //# The MAX_PUSH_ID frame is always sent on the control stream.  Receipt
-                    //# of a MAX_PUSH_ID frame on any other stream MUST be treated as a
-                    //# connection error of type H3_FRAME_UNEXPECTED.
-                    return Poll::Ready(Err(self.handle_connection_error_on_stream(
-                        InternalConnectionError::new(
-                            Code::H3_FRAME_UNEXPECTED,
-                            format!("unexpected frame: {:?}", other_frame),
-                        ),
-                    )));
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
+                        //# The MAX_PUSH_ID frame is always sent on the control stream.  Receipt
+                        //# of a MAX_PUSH_ID frame on any other stream MUST be treated as a
+                        //# connection error of type H3_FRAME_UNEXPECTED.
+                        return Poll::Ready(Err(self.handle_connection_error_on_stream(
+                            InternalConnectionError::new(
+                                Code::H3_FRAME_UNEXPECTED,
+                                format!("unexpected frame: {:?}", other_frame),
+                            ),
+                        )));
+                    }
                 }
             }
         };
@@ -1087,6 +1097,38 @@ where
             .await
             .map_err(|e| self.handle_quic_stream_error(e))?;
 
+        Ok(())
+    }
+
+    /// Send a PUSH_PROMISE frame for `push_id` on this request stream.
+    ///
+    /// The caller is responsible for opening the matching push stream and for
+    /// having advertised a sufficient MAX_PUSH_ID.
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    pub async fn send_push_promise(
+        &mut self,
+        push_id: u64,
+        request: http::Request<()>,
+    ) -> Result<(), StreamError> {
+        let (parts, _) = request.into_parts();
+        let header = Header::request(parts.method, parts.uri, parts.headers, parts.extensions)
+            .map_err(|_| StreamError::StreamError {
+                code: Code::H3_INTERNAL_ERROR,
+                reason: "invalid push promise headers".to_string(),
+            })?;
+
+        let mut block = BytesMut::new();
+        qpack::encode_stateless(&mut block, header).map_err(|_| StreamError::StreamError {
+            code: Code::H3_INTERNAL_ERROR,
+            reason: "failed to encode push promise headers".to_string(),
+        })?;
+
+        stream::write(
+            &mut self.stream,
+            Frame::PushPromise(PushPromise::new(push_id, block.freeze())),
+        )
+        .await
+        .map_err(|e| self.handle_quic_stream_error(e))?;
         Ok(())
     }
 

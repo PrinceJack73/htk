@@ -297,15 +297,15 @@ where
         };
 
         // Connect first: the origin sees the request head while the body is
-        // still arriving from the client. A fresh Alt-Svc entry opens an h3
-        // stream instead of h1/h2; a failure before HEADERS falls back once.
-        let h3_target = if tls && !rules_block_h3(&matched) {
-            config.pool.h3().fresh_target(&host, port)
+        // still arriving from the client. A fresh SVCB/Alt-Svc target opens an
+        // h3 stream instead of h1/h2; a failure before HEADERS falls back once.
+        let h3_targets = if tls && !rules_block_h3(&matched) {
+            config.pool.h3().targets(&host, port).await
         } else {
-            None
+            Vec::new()
         };
         let mut sink = match open_streaming(
-            config, &method, &host, port, tls, &path, &headers, framing, h3_target,
+            config, &method, &host, port, tls, &path, &headers, framing, h3_targets,
         )
         .await
         {
@@ -585,15 +585,16 @@ where
 
         let origin_tls = config.origin_tls()?;
 
-        // An origin with a fresh Alt-Svc advertisement is reached over QUIC.
-        // Rules that need a buffered request/response stay on h1/h2 (as do
-        // upgrades), but their Alt-Svc headers were still recorded above.
-        let h3_target = if tls && !is_upgrade && !rules_block_h3(&matched) {
-            config.pool.h3().fresh_target(&host, port)
+        // An origin with a fresh SVCB record or Alt-Svc advertisement is
+        // reached over QUIC. Rules that need a buffered request/response stay
+        // on h1/h2 (as do upgrades), but their Alt-Svc headers were still
+        // recorded above.
+        let h3_targets = if tls && !is_upgrade && !rules_block_h3(&matched) {
+            config.pool.h3().targets(&host, port).await
         } else {
-            None
+            Vec::new()
         };
-        if let Some(target) = h3_target {
+        for target in h3_targets {
             match config
                 .pool
                 .h3()
@@ -605,6 +606,7 @@ where
                         port,
                         connect_host: &target.host,
                         connect_port: target.port,
+                        connect_addresses: &target.addresses,
                         path: &path,
                         headers: &meta.headers,
                         body: &body,
@@ -630,10 +632,11 @@ where
                     )
                     .await;
                 }
-                // Nothing was sent: forget the advertisement and use h1/h2 once.
+                // Nothing was sent: forget this target and try the next one
+                // (SVCB then Alt-Svc), finally h1/h2.
                 Ok(None) => {
-                    config.pool.h3().evict_origin(&host, port);
-                    debug!(url = %meta.url, "h3 unavailable; falling back to h1/h2");
+                    config.pool.h3().evict_target(&host, port, &target);
+                    debug!(url = %meta.url, "h3 target unavailable; trying the next path");
                 }
                 Err(error) => return fail_upstream(client, error).await,
             }
@@ -2852,8 +2855,8 @@ impl StreamingBody {
 }
 
 /// Connect to the origin and write the request head, ready for streamed body
-/// chunks. A fresh Alt-Svc target wins (h3), then HTTP/2 is preferred for TLS
-/// origins, as on the buffered path.
+/// chunks. Fresh SVCB/Alt-Svc targets win (h3, in priority order), then HTTP/2
+/// is preferred for TLS origins, as on the buffered path.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn open_streaming(
     config: &ProxyConfig,
@@ -2864,7 +2867,7 @@ pub(crate) async fn open_streaming(
     path: &str,
     headers: &[(String, String)],
     framing: StreamingFraming,
-    h3_target: Option<h3_upstream::AltSvcTarget>,
+    h3_targets: Vec<h3_upstream::H3Target>,
 ) -> Result<StreamingBody> {
     let key = UpstreamKey {
         tls,
@@ -2875,7 +2878,7 @@ pub(crate) async fn open_streaming(
     let body_length = framing.length;
     let h1_chunked = framing.h1_chunked;
 
-    if let Some(target) = h3_target {
+    for target in h3_targets {
         match config
             .pool
             .h3()
@@ -2887,6 +2890,7 @@ pub(crate) async fn open_streaming(
                     port,
                     connect_host: &target.host,
                     connect_port: target.port,
+                    connect_addresses: &target.addresses,
                     path,
                     headers,
                     content_length: body_length,
@@ -2896,10 +2900,10 @@ pub(crate) async fn open_streaming(
             .await
         {
             Ok(Some(request)) => return Ok(StreamingBody::H3(Box::new(request))),
-            // Nothing was sent: forget the advertisement and use h2/h1.
+            // Nothing was sent: forget this target and try the next one.
             Ok(None) => {
-                config.pool.h3().evict_origin(host, port);
-                debug!(host, port, "h3 unavailable; falling back to h1/h2");
+                config.pool.h3().evict_target(host, port, &target);
+                debug!(host, port, "h3 target unavailable; trying the next path");
             }
             Err(error) => return Err(error),
         }
