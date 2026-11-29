@@ -663,6 +663,24 @@ class ApiWorkspaceController extends ChangeNotifier {
     _notify();
   }
 
+  /// Add an imported collection as a new server-side document.
+  Future<bool> saveImportedCollection(ApiCollection collection) async {
+    collection.id = '';
+    collections = [...collections, collection];
+    selectedCollectionId = collection.id;
+    selectedRequestId = null;
+    selectedFolderId = null;
+    _savedJson.remove(collection.id);
+    _notify();
+    if (!connected) {
+      importWarnings = [
+        'Offline: the imported collection is local until the daemon reconnects.',
+      ];
+      return false;
+    }
+    return saveCollection(collection);
+  }
+
   Future<ApiCollection> createCollection(String name) async {
     final collection = ApiCollection(
       name: name.trim().isEmpty ? 'New collection' : name.trim(),

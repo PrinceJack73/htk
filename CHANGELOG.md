@@ -3,7 +3,33 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.6.0] — 2026-11-29
+
+### API testing client (Phase 3)
+
+- **In-app collection runner**: Runner tab targets a collection or folder, runs
+  saved requests in order with iterations, CSV/JSON data-file variables,
+  stop-on-failure and Stop, live per-request progress, assertion results and a
+  `N passed / M failed` summary; the JSON run report is written to Downloads
+  with secrets redacted.
+- **Chained variables**: per-request `extract` rules (`json`, `header` or
+  `status`) feed later requests in the same iteration; extraction resets each
+  iteration and never mutates the saved collection.
+- **Headless runner**: `htk api run <collection|path>` with `--environment`,
+  `--globals`, `--data`, `--iterations`, `--fail-fast`, timeout/HTTP-version,
+  cookie-jar switches, `--report json:<path>` and `--report junit:<path>`;
+  exit codes `0` all passed, `1` request/assertion failure, `2` usage/config.
+  Reports are secret-free and URLs are query-redacted.
+- **OpenAPI 3 import**: JSON 3.0/3.1 documents become collections with
+  tag/folder grouping, `servers[0].url` as `baseUrl`, path/query/header
+  parameters, JSON/urlencoded/multipart/raw/binary bodies, Basic/Bearer/API-key
+  auth, local `$ref` resolution with cycle guards, warning list and caps. The
+  import panel is mounted from the API page’s collection toolbar.
+- Scripting remains **Option A**: declarative assertions only; sandboxed
+  JavaScript `pm.*` compatibility is a future option.
+
 ## [0.5.0] — 2026-11-29
+
 
 ### API testing client (Phase 2)
 

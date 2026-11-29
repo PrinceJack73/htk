@@ -22,6 +22,7 @@ import '../src/body/body_content.dart';
 import '../src/editor/monaco_pane.dart';
 import 'api_environment_panel.dart';
 import 'api_runner_view.dart';
+import 'openapi_import_page.dart';
 import 'api_tests_view.dart';
 import 'body_inspector_view.dart';
 
@@ -83,6 +84,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
   String? _confirmDeleteId;
 
   bool _importOpen = false;
+  bool _openApiOpen = false;
   bool _importBusy = false;
   String? _importError;
   final TextEditingController _importSource = TextEditingController();
@@ -514,6 +516,24 @@ class _ApiClientPageState extends State<ApiClientPage> {
             },
           ),
           if (_importOpen) _buildImportOverlay(c),
+          if (_openApiOpen)
+            Positioned.fill(
+              child: OpenApiImportPage(
+                key: const ValueKey('api-openapi-page'),
+                onImport: (source, name) => importOpenApiSource(
+                  source,
+                  name: name.trim().isEmpty ? null : name.trim(),
+                ),
+                onImported: (collection) {
+                  unawaited(() async {
+                    await widget.controller.saveImportedCollection(collection);
+                    if (!mounted) return;
+                    setState(() => _openApiOpen = false);
+                  }());
+                },
+                onClose: () => setState(() => _openApiOpen = false),
+              ),
+            ),
           if (_exportOpen) _buildExportOverlay(c),
           if (_environmentPanelOpen)
             ApiEnvironmentPanel(
@@ -727,6 +747,13 @@ class _ApiClientPageState extends State<ApiClientPage> {
                 onPressed: () => setState(() {
                   _importOpen = true;
                   _importError = null;
+                }),
+              ),
+              HtkButton(
+                key: const ValueKey('api-import-openapi'),
+                label: 'OpenAPI',
+                onPressed: () => setState(() {
+                  _openApiOpen = true;
                 }),
               ),
               HtkButton(

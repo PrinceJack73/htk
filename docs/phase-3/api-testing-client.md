@@ -5,7 +5,7 @@ environments, tests and collection runs, alongside HTK's capture/proxy tooling.
 
 | | |
 |---|---|
-| **Status** | Phase 3 complete — in-app and headless runners, iterations/extraction, OpenAPI import; host wiring and `0.6.0` build pending |
+| **Status** | Phase 3 complete and shipping in `0.6.0`; Phase 4 (collaboration/sync) optional |
 | **Baseline** | `b4a9077`, app `0.5.0+6` |
 | **Baseline** | `fd560a0`, app `0.4.0+5` |
 | **Baseline** | `c90b8aa` (RPC contract), app `0.3.1+4` |
@@ -379,8 +379,8 @@ runner with data-driven iterations.
 - [x] Standalone OpenAPI import panel. (`lib/screens/openapi_import_page.dart`:
       paste JSON or a path, optional collection name, busy/error/warnings with
       counts, `onImported`/`onClose`; hosts may use `importOpenApiSource`.)
-- [ ] Host wiring: mount the OpenAPI import panel on the API page/collection
-      menu and save the returned `ApiCollection`.
+- [x] Host wiring: the OpenAPI panel is mounted from the API collection
+      toolbar and saves the imported collection through the daemon.
 - [x] Core/CLI tests: runner ordering/failure/reporting, data iteration,
       extraction, OAuth, assertion parity and secret-free reports.
       (`core/crates/htk-core/tests/api_runner.rs`.)
@@ -464,6 +464,7 @@ weeks; Phase 3 scripting remains the largest single risk.
 | 2026-11-29 | 1 (UI) | `api-ui`: desktop API rail, collections/builder/response/history, captured→draft and Postman v2.1 round-trip, merged with the core contract |
 | 2026-11-29 | 1 (verify) | End-to-end against the installed daemon: GET, JSON POST, collection save/list/delete and history; full gates green |
 | 2026-11-29 | 2 | Environments/variables/Keychain secrets, auth incl. OAuth2 and Digest, multipart/GraphQL, cookies, assertions Tests tab, history redaction; merged and gated |
+| 2026-11-29 | 3 | In-app and headless runners, data iterations, extraction, JUnit/JSON reports, OpenAPI 3 import wired into the API page; merged and gated |
 | 2026-11-29 | 3 (core/CLI) | `api3-core`: headless `htk api run` (`core/crates/htk-core/src/api_runner.rs`): folder-ordered execution, desktop variable precedence/escaping/depth limits, environments/globals, Basic/Bearer/API-key/Digest/OAuth2 (client-credentials + password, in-memory cache), the full assertion engine with caps, `extract` chained variables (JSON/header/status), CSV/JSON iterations, `--fail-fast`, timeout/HTTP-version overrides, JSON + JUnit reports, exit codes 0/1/2 and secret-scrubbed output. Tests: local-origin runner integration (ordering, variables, data, extraction, fail-fast, assertion parity, OAuth, reports, config errors) and CLI report/exit-code coverage |
 | 2026-11-29 | 2 (core) | `api2-core`: additive `RequestSpec` fields `body.mode:"multipart"` (text + file fields, generated boundary, per-file 32 MiB / total 64 MiB or `max_body_bytes` when smaller, sanitized filenames and extension-inferred content types, `Content-Length` by the transport), `body.mode:"graphql"` (validated JSON object, `application/json`), `auth:{"type":"digest"}` (RFC 7616 MD5/SHA-256, `qop=auth` + legacy no-qop, one retry, clear failures), and a persistent per-`context_id` cookie jar at `~/.htk/api-cookies.json` (0600, 2000 cookies/context, 4 KiB/cookie, domain/path/secure/expiry matching, Set-Cookie from redirects). Tests cover local-origin multipart/GraphQL, cookie set/send/redirect/scope/expiry/context/persistence, Digest MD5+SHA-256/legacy/failure/non-Digest 401, and no secret values in errors |
 | 2026-11-29 | 3 (openapi) | `api3-openapi`: standalone OpenAPI 3.0/3.1 JSON importer (tags→folders, baseUrl, path/query/header params, JSON/form/multipart/raw/base64 bodies, security schemes, local `$ref` guards, caps) plus the standalone import panel; host wiring remains pending |

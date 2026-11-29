@@ -410,6 +410,47 @@ void main() {
     expect(find.byKey(const ValueKey('api-export-status')), findsOneWidget);
   });
 
+  testWidgets('OpenAPI import creates and saves a collection', (tester) async {
+    final client = _FakeApiClient();
+    final controller = await _controller(tester, client);
+    await _pump(tester, _page(controller));
+
+    await _tap(tester, find.byKey(const ValueKey('api-import-openapi')));
+    expect(find.byKey(const ValueKey('api-openapi-page')), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('openapi-import-source')),
+      jsonEncode({
+        'openapi': '3.1.0',
+        'info': {'title': 'Pets', 'version': '1'},
+        'servers': [
+          {'url': 'https://api.test'},
+        ],
+        'paths': {
+          '/pets': {
+            'get': {
+              'summary': 'List pets',
+              'responses': {
+                '200': {'description': 'ok'},
+              },
+            },
+          },
+        },
+      }),
+    );
+    await _tap(tester, find.byKey(const ValueKey('openapi-import-submit')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('api-openapi-page')), findsNothing);
+    expect(client.saved, isNotEmpty);
+    final document = jsonDecode(client.saved.last.document) as Map;
+    expect(document['name'], 'Pets');
+    final request = (document['items'] as List).single as Map;
+    expect(request['name'], 'List pets');
+    expect(request['url'], '{{baseUrl}}/pets');
+  });
+
   testWidgets('offline state is visible and network actions are disabled', (
     tester,
   ) async {
