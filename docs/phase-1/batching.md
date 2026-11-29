@@ -160,11 +160,13 @@ scheduling, not capture.
 - Bodies still take the synchronous path: `put_body` writes a blob file and a
   SQLite metadata row inline from `proxy.rs`. Moving blobs to the batch writer
   is the next follow-up; that path can still block on the store mutex during a
-  batch commit.
+  batch commit. WebSocket frame payloads no longer do this: they use the
+  separate frame writer described in `performance.md`.
 - Session counters can lag by up to 50 ms; `stop_session` flushes to avoid a
   stale `htk stop`, but `htk sessions` while recording can trail.
-- No graceful signal handling in `main.rs`/`daemon.rs` yet, so process
-  termination relies on per-batch flush (≤ 50 ms at risk).
+- The daemon now selects on SIGINT/SIGTERM and drains both writers (≤ 500 ms,
+  best effort) before returning. Other embeddings still rely on the writer
+  handle's `Drop` flush or per-batch flush (≤ 50 ms at risk).
 - The benchmark numbers above need a rerun on an idle host (or CI runner) to
   compare honestly with `docs/phase-0/benchmark.md`; that document was not
   modified.

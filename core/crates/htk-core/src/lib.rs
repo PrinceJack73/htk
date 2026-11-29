@@ -26,7 +26,10 @@ pub use proxy::{run, ProxyConfig};
 pub use rules::{Rule, RuleSet, RuleStore};
 pub use store::{BlobRef, SessionRow, Store, WsFrameRow};
 pub use upstream::{Upstream, UpstreamKey, UpstreamPool};
-pub use ws::{CapturedFrame, FrameObserver, FrameParser, MAX_EXCHANGE_PAYLOAD, MAX_FRAME_PAYLOAD};
+pub use ws::{
+    CapturedFrame, FrameLimits, FrameObserver, FrameParser, MAX_EXCHANGE_PAYLOAD,
+    MAX_EXCHANGE_PAYLOAD_CEILING, MAX_FRAME_PAYLOAD, MAX_FRAME_PAYLOAD_CEILING,
+};
 
 /// Install the process-wide rustls crypto provider exactly once.
 pub fn init_crypto() {

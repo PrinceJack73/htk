@@ -1,15 +1,20 @@
 //! Append-only JSONL capture sink plus durable storage fan-out.
 //!
-//! `CaptureBus::record` only enqueues onto a bounded channel. A background
-//! writer task owns the JSONL file and the SQLite write path, commits batches
-//! (up to 256 events or 50 ms, whichever comes first) and updates per-session
-//! counters in the same transaction as the exchange rows.
+//! `CaptureBus::record` and `CaptureBus::record_frames` only enqueue onto a
+//! bounded channel. Two background writer tasks own the JSONL file, the SQLite
+//! write path and the frame blob store: the exchange writer commits batches (up
+//! to 256 events or 50 ms, whichever comes first) and advances per-session
+//! counters in the same transaction as the exchange rows, while the frame
+//! writer compresses frame payloads and inserts frame rows in coalesced
+//! blocking commits.
 //!
-//! The request path never waits on the file or the database. If the queue is
-//! full the event is dropped, counted and logged at most once per second. Call
-//! [`CaptureBus::flush`] before reading what was just recorded, and rely on the
-//! batch writer's per-batch flush for crash safety (at most one batch is at
-//! risk). See `docs/phase-1/batching.md` for the design and measurements.
+//! The request path never waits on the file or the database. If a queue is
+//! full the event or frame batch is dropped, counted and logged at most once
+//! per second. Call [`CaptureBus::flush`] before reading what was just
+//! recorded, and rely on the batch writer's per-batch flush for crash safety
+//! (at most one batch is at risk). See `docs/phase-1/batching.md` for the
+//! design and `docs/phase-1/performance.md` for the frame-writer details and
+//! measurements.
 
 use std::{
     fs::File,
@@ -27,7 +32,7 @@ use serde::Serialize;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::store::{BlobRef, SessionRow, Store, WsFrameRow};
-use crate::ws::CapturedFrame;
+use crate::ws::{CapturedFrame, FrameLimits};
 
 /// Events buffered between the request path and the writer task.
 const QUEUE_CAPACITY: usize = 8192;
@@ -37,6 +42,11 @@ const BATCH_MAX: usize = 256;
 const BATCH_INTERVAL: Duration = Duration::from_millis(50);
 /// Best-effort flush budget when the last handle is dropped.
 const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
+/// Frame batches buffered between the proxy path and the frame writer. Each
+/// batch is at most one flush window (200 frames) for one exchange.
+const FRAME_QUEUE_CAPACITY: usize = 512;
+/// Frame batches coalesced into one blocking commit.
+const FRAME_BATCH_MAX: usize = 32;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Exchange {
@@ -156,28 +166,29 @@ impl FlushAck {
     }
 }
 
-/// Shared queue handle. Dropping the last one asks the writer to commit the
-/// backlog, then closes the channel.
-struct WriterHandle {
-    sender: mpsc::Sender<Command>,
+/// Dropped-item counter with a once-per-second warning budget, so a stalled
+/// sink cannot flood the log from the request path.
+struct DropCounter {
     dropped: AtomicU64,
     last_warn_ms: AtomicU64,
-    /// Kept so tests can stop the writer; dropping a `JoinHandle` detaches.
-    _task: tokio::task::JoinHandle<()>,
+    message: &'static str,
 }
 
-impl WriterHandle {
-    fn enqueue(&self, exchange: Exchange) {
-        match self.sender.try_send(Command::Event(Box::new(exchange))) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => self.note_drop("capture queue full"),
-            Err(mpsc::error::TrySendError::Closed(_)) => self.note_drop("capture writer stopped"),
+impl DropCounter {
+    fn new(message: &'static str) -> Self {
+        Self {
+            dropped: AtomicU64::new(0),
+            last_warn_ms: AtomicU64::new(0),
+            message,
         }
     }
 
-    /// Count every drop; log at most one warning per second so a stalled sink
-    /// cannot flood the log on the request path.
-    fn note_drop(&self, reason: &'static str) {
+    fn count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Count every drop; log at most one warning per second.
+    fn note(&self, reason: &'static str) {
         let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
         let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
         let last = self.last_warn_ms.load(Ordering::Relaxed);
@@ -187,32 +198,31 @@ impl WriterHandle {
                 .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
-            tracing::warn!(dropped = total, reason, "capture event dropped");
+            tracing::warn!(dropped = total, reason, "{}", self.message);
+        }
+    }
+}
+
+/// Shared queue handle. Dropping the last one asks the writer to commit the
+/// backlog, then closes the channel.
+struct WriterHandle {
+    sender: mpsc::Sender<Command>,
+    drops: DropCounter,
+    /// Kept so tests can stop the writer; dropping a `JoinHandle` detaches.
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl WriterHandle {
+    fn enqueue(&self, exchange: Exchange) {
+        match self.sender.try_send(Command::Event(Box::new(exchange))) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => self.drops.note("capture queue full"),
+            Err(mpsc::error::TrySendError::Closed(_)) => self.drops.note("capture writer stopped"),
         }
     }
 
     fn flush_blocking(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let (ack, wait) = std::sync::mpsc::channel();
-            match self
-                .sender
-                .try_send(Command::Flush(FlushAck::Blocking(ack)))
-            {
-                Ok(()) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    return wait.recv_timeout(remaining).is_ok();
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return false;
-                    }
-                    std::thread::sleep(remaining.min(Duration::from_millis(1)));
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => return false,
-            }
-        }
+        flush_blocking(&self.sender, timeout, Command::Flush)
     }
 }
 
@@ -221,6 +231,76 @@ impl Drop for WriterHandle {
         // Blocking a current-thread runtime would stop the writer itself.
         if can_block_for_flush() {
             self.flush_blocking(SHUTDOWN_FLUSH_TIMEOUT);
+        }
+    }
+}
+
+/// One flush window of parsed frames for a single exchange. The payload bytes
+/// travel with the batch: the proxy task never touches the blob store.
+struct FrameBatch {
+    exchange_id: String,
+    frames: Vec<CapturedFrame>,
+}
+
+/// Message sent to the frame writer.
+enum FrameCommand {
+    Frames(FrameBatch),
+    Flush(FlushAck),
+}
+
+/// Same contract as [`WriterHandle`], for WebSocket frame batches.
+struct FrameWriter {
+    sender: mpsc::Sender<FrameCommand>,
+    drops: DropCounter,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl FrameWriter {
+    fn enqueue(&self, batch: FrameBatch) {
+        match self.sender.try_send(FrameCommand::Frames(batch)) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => self.drops.note("frame queue full"),
+            Err(mpsc::error::TrySendError::Closed(_)) => self.drops.note("frame writer stopped"),
+        }
+    }
+
+    fn flush_blocking(&self, timeout: Duration) -> bool {
+        flush_blocking(&self.sender, timeout, FrameCommand::Flush)
+    }
+}
+
+impl Drop for FrameWriter {
+    fn drop(&mut self) {
+        if can_block_for_flush() {
+            self.flush_blocking(SHUTDOWN_FLUSH_TIMEOUT);
+        }
+    }
+}
+
+/// Send a `Flush` marker after every earlier command and wait (blocking) for
+/// the writer to acknowledge it. Retries while the queue is momentarily full
+/// and gives up at `timeout`.
+fn flush_blocking<T>(
+    sender: &mpsc::Sender<T>,
+    timeout: Duration,
+    wrap: impl Fn(FlushAck) -> T,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let (ack, wait) = std::sync::mpsc::channel();
+        match sender.try_send(wrap(FlushAck::Blocking(ack))) {
+            Ok(()) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                return wait.recv_timeout(remaining).is_ok();
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
         }
     }
 }
@@ -234,32 +314,54 @@ pub struct CaptureBus {
     active: Arc<Mutex<Option<SessionRow>>>,
     recording: Arc<AtomicBool>,
     writer: Option<Arc<WriterHandle>>,
+    frame_writer: Option<Arc<FrameWriter>>,
+    frame_limits: FrameLimits,
 }
 
 impl CaptureBus {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_inner(path, None, QUEUE_CAPACITY)
+        Self::open_inner(path, None, QUEUE_CAPACITY, FrameLimits::default())
     }
 
     /// JSONL + durable storage. Bodies go through [`CaptureBus::put_body`].
     pub fn open_with_store(jsonl: &Path, store_dir: &Path) -> Result<Self> {
+        Self::open_with_store_and_limits(jsonl, store_dir, FrameLimits::default())
+    }
+
+    /// JSONL + durable storage with explicit WebSocket payload budgets. The
+    /// limits are read by the proxy when it creates a [`crate::ws::FrameObserver`].
+    pub fn open_with_store_and_limits(
+        jsonl: &Path,
+        store_dir: &Path,
+        frame_limits: FrameLimits,
+    ) -> Result<Self> {
+        frame_limits.validate()?;
         let store = Arc::new(Store::open(store_dir)?);
-        Self::open_inner(jsonl, Some(store), QUEUE_CAPACITY)
+        Self::open_inner(jsonl, Some(store), QUEUE_CAPACITY, frame_limits)
     }
 
     pub fn from_sink(sink: CaptureSink) -> Self {
-        Self::from_sink_inner(sink, None, QUEUE_CAPACITY)
+        Self::from_sink_inner(sink, None, QUEUE_CAPACITY, FrameLimits::default())
     }
 
-    fn open_inner(path: &Path, store: Option<Arc<Store>>, capacity: usize) -> Result<Self> {
-        Ok(Self::from_sink_inner(
-            CaptureSink::open(path)?,
-            store,
-            capacity,
-        ))
+    fn open_inner(
+        path: &Path,
+        store: Option<Arc<Store>>,
+        capacity: usize,
+        frame_limits: FrameLimits,
+    ) -> Result<Self> {
+        let mut bus =
+            Self::from_sink_inner(CaptureSink::open(path)?, store, capacity, frame_limits);
+        bus.start_frame_writer();
+        Ok(bus)
     }
 
-    fn from_sink_inner(sink: CaptureSink, store: Option<Arc<Store>>, capacity: usize) -> Self {
+    fn from_sink_inner(
+        sink: CaptureSink,
+        store: Option<Arc<Store>>,
+        capacity: usize,
+        frame_limits: FrameLimits,
+    ) -> Self {
         let (sender, _) = broadcast::channel(1024);
 
         // Without a runtime there is nothing to drive the writer task, so fall
@@ -269,8 +371,7 @@ impl CaptureBus {
             let task = handle.spawn(writer_loop(receiver, sink.clone(), store.clone()));
             Arc::new(WriterHandle {
                 sender: queue,
-                dropped: AtomicU64::new(0),
-                last_warn_ms: AtomicU64::new(0),
+                drops: DropCounter::new("capture event dropped"),
                 _task: task,
             })
         });
@@ -282,7 +383,32 @@ impl CaptureBus {
             active: Arc::new(Mutex::new(None)),
             recording: Arc::new(AtomicBool::new(true)),
             writer,
+            frame_writer: None,
+            frame_limits,
         }
+    }
+
+    /// Spawn the frame writer once a store and a Tokio runtime exist. Kept out
+    /// of the constructors so `from_sink` stays infallible.
+    fn start_frame_writer(&mut self) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (queue, receiver) = mpsc::channel(FRAME_QUEUE_CAPACITY);
+        let task = handle.spawn(frame_writer_loop(receiver, store));
+        self.frame_writer = Some(Arc::new(FrameWriter {
+            sender: queue,
+            drops: DropCounter::new("capture frame batch dropped"),
+            _task: task,
+        }));
+    }
+
+    /// Payload budgets the proxy applies when it parses WebSocket frames.
+    pub fn frame_limits(&self) -> FrameLimits {
+        self.frame_limits
     }
 
     /// True while a session is recording (always true without a store).
@@ -383,43 +509,49 @@ impl CaptureBus {
         Ok(renamed)
     }
 
-    /// Persist WebSocket frames for a captured upgrade. Payloads go through
-    /// the content-addressed blob store first (deduplicated and compressed
-    /// there); rows carry only the blob id, stored size and truncation flag.
-    pub fn record_frames(&self, exchange_id: &str, frames: &[CapturedFrame]) {
+    /// Hand captured WebSocket frames to the background writer.
+    ///
+    /// The caller's buffer is always emptied (payload bytes move into the
+    /// queue), so the proxy task retains nothing after this returns. Ordering
+    /// per exchange follows enqueue order: one writer consumes the queue
+    /// sequentially. When the queue is full the whole batch is dropped, the
+    /// frame drop counter is incremented, and the call still returns
+    /// immediately.
+    pub fn record_frames(&self, exchange_id: &str, frames: &mut Vec<CapturedFrame>) {
+        if frames.is_empty() {
+            return;
+        }
         let Some(store) = &self.store else {
+            frames.clear();
             return;
         };
-        let rows: Vec<WsFrameRow> = frames
-            .iter()
-            .map(|frame| {
-                let mut row = frame.row.clone();
-                if frame.payload.is_empty() {
-                    return row;
-                }
-                match store.put_blob(&frame.payload) {
-                    Ok(blob) => {
-                        row.payload_blob = Some(blob.id);
-                        row.payload_size = blob.size;
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "store websocket frame payload failed");
-                        // Keep metadata and preview; the payload is unavailable.
-                        row.payload_truncated = true;
-                        row.payload_size = 0;
-                    }
-                }
-                row
-            })
-            .collect();
-        if let Err(error) = store.insert_ws_frames(exchange_id, &rows) {
-            tracing::warn!(%error, "store websocket frames failed");
+
+        let batch = FrameBatch {
+            exchange_id: exchange_id.to_string(),
+            frames: std::mem::take(frames),
+        };
+        match &self.frame_writer {
+            Some(writer) => writer.enqueue(batch),
+            // No Tokio runtime: embedders get the old synchronous behavior.
+            None => commit_frames_now(store, vec![batch]),
         }
     }
 
     pub fn session_exchanges(&self, session_id: &str) -> anyhow::Result<Vec<Exchange>> {
         match &self.store {
             Some(store) => store.session_exchanges(session_id),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Newest `limit` exchanges of a session, oldest first (UI page path).
+    pub fn session_exchanges_limited(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<Exchange>> {
+        match &self.store {
+            Some(store) => store.session_exchanges_limited(session_id, limit),
             None => Ok(Vec::new()),
         }
     }
@@ -469,35 +601,60 @@ impl CaptureBus {
     pub fn dropped(&self) -> u64 {
         self.writer
             .as_ref()
-            .map_or(0, |writer| writer.dropped.load(Ordering::Relaxed))
+            .map_or(0, |writer| writer.drops.count())
     }
 
-    /// Wait until every event enqueued before this call has been written to
-    /// JSONL and committed to SQLite (if configured). Safe to call repeatedly.
+    /// Frame batches dropped for the same reasons. Reported separately so a
+    /// frame burst cannot be confused with lost exchanges.
+    pub fn dropped_frames(&self) -> u64 {
+        self.frame_writer
+            .as_ref()
+            .map_or(0, |writer| writer.drops.count())
+    }
+}
+
+impl CaptureBus {
+    /// Wait until every event and frame batch enqueued before this call has
+    /// been written to JSONL and committed to SQLite (if configured). Safe to
+    /// call repeatedly.
     pub async fn flush(&self) {
-        let Some(writer) = &self.writer else {
-            return;
-        };
-        let (ack, wait) = oneshot::channel();
-        if writer
-            .sender
-            .send(Command::Flush(FlushAck::Async(ack)))
-            .await
-            .is_err()
-        {
-            return;
+        if let Some(writer) = &self.writer {
+            let (ack, wait) = oneshot::channel();
+            if writer
+                .sender
+                .send(Command::Flush(FlushAck::Async(ack)))
+                .await
+                .is_ok()
+            {
+                let _ = wait.await;
+            }
         }
-        let _ = wait.await;
+        if let Some(writer) = &self.frame_writer {
+            let (ack, wait) = oneshot::channel();
+            if writer
+                .sender
+                .send(FrameCommand::Flush(FlushAck::Async(ack)))
+                .await
+                .is_ok()
+            {
+                let _ = wait.await;
+            }
+        }
     }
 
-    /// Blocking [`CaptureBus::flush`] for shutdown paths. Returns `false` if
-    /// the writer did not acknowledge within `timeout` (for example because it
+    /// Blocking [`CaptureBus::flush`] for shutdown paths. Returns `false` if a
+    /// writer did not acknowledge within `timeout` (for example because it
     /// already exited). Must not be called from a current-thread runtime.
     pub fn flush_blocking(&self, timeout: Duration) -> bool {
-        match &self.writer {
+        let events = match &self.writer {
             Some(writer) => writer.flush_blocking(timeout),
             None => true,
-        }
+        };
+        let frames = match &self.frame_writer {
+            Some(writer) => writer.flush_blocking(timeout),
+            None => true,
+        };
+        events && frames
     }
 
     pub fn record(&self, exchange: &Exchange) {
@@ -591,6 +748,90 @@ async fn commit(batch: &mut Vec<Exchange>, sink: &CaptureSink, store: Option<Arc
     }
 }
 
+/// Frame writer task: coalesce queued batches (no timer — a batch is already a
+/// flush window) and commit them on the blocking pool. Payload compression,
+/// blob writes and the frame-row transaction all happen there, never on a
+/// proxy worker.
+async fn frame_writer_loop(mut queue: mpsc::Receiver<FrameCommand>, store: Arc<Store>) {
+    let mut batches: Vec<FrameBatch> = Vec::with_capacity(FRAME_BATCH_MAX);
+
+    loop {
+        let Some(first) = queue.recv().await else {
+            break;
+        };
+
+        match first {
+            FrameCommand::Frames(batch) => batches.push(batch),
+            FrameCommand::Flush(ack) => {
+                commit_frames(&mut batches, &store).await;
+                ack.complete();
+                continue;
+            }
+        }
+
+        while batches.len() < FRAME_BATCH_MAX {
+            match queue.try_recv() {
+                Ok(FrameCommand::Frames(batch)) => batches.push(batch),
+                Ok(FrameCommand::Flush(ack)) => {
+                    commit_frames(&mut batches, &store).await;
+                    ack.complete();
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        commit_frames(&mut batches, &store).await;
+    }
+
+    commit_frames(&mut batches, &store).await;
+}
+
+async fn commit_frames(batches: &mut Vec<FrameBatch>, store: &Arc<Store>) {
+    if batches.is_empty() {
+        return;
+    }
+    let batches = std::mem::take(batches);
+    let store = Arc::clone(store);
+    let result = tokio::task::spawn_blocking(move || commit_frames_now(&store, batches)).await;
+    if let Err(error) = result {
+        tracing::warn!(%error, "frame commit task failed");
+    }
+}
+
+/// Synchronous frame commit: payload blobs first (deduplicated and compressed
+/// by the store), then one transaction for every row batch.
+fn commit_frames_now(store: &Store, batches: Vec<FrameBatch>) {
+    let mut rows: Vec<(String, Vec<WsFrameRow>)> = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let mut frame_rows = Vec::with_capacity(batch.frames.len());
+        for frame in batch.frames {
+            let mut row = frame.row;
+            if frame.payload.is_empty() {
+                frame_rows.push(row);
+                continue;
+            }
+            match store.put_blob(&frame.payload) {
+                Ok(blob) => {
+                    row.payload_blob = Some(blob.id);
+                    row.payload_size = blob.size;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "store websocket frame payload failed");
+                    // Keep metadata and preview; the payload is unavailable.
+                    row.payload_truncated = true;
+                    row.payload_size = 0;
+                }
+            }
+            frame_rows.push(row);
+        }
+        rows.push((batch.exchange_id, frame_rows));
+    }
+
+    if let Err(error) = store.insert_ws_frames_batch(&rows) {
+        tracing::warn!(%error, exchanges = rows.len(), "store websocket frames failed");
+    }
+}
+
 /// Blocking the only worker of a current-thread runtime would starve the
 /// writer task we are waiting on.
 fn can_block_for_flush() -> bool {
@@ -668,7 +909,9 @@ mod tests {
     #[tokio::test]
     async fn full_queue_drops_instead_of_blocking() {
         let dir = temp_dir("full");
-        let bus = CaptureBus::open_inner(&dir.join("capture.jsonl"), None, 8).expect("bus");
+        let bus =
+            CaptureBus::open_inner(&dir.join("capture.jsonl"), None, 8, FrameLimits::default())
+                .expect("bus");
 
         // No await between records: on a current-thread runtime the writer
         // cannot drain, so the queue deterministically fills.
@@ -685,7 +928,9 @@ mod tests {
     #[tokio::test]
     async fn closed_writer_drops_instead_of_panicking() {
         let dir = temp_dir("closed");
-        let bus = CaptureBus::open_inner(&dir.join("capture.jsonl"), None, 8).expect("bus");
+        let bus =
+            CaptureBus::open_inner(&dir.join("capture.jsonl"), None, 8, FrameLimits::default())
+                .expect("bus");
 
         bus.writer.as_ref().expect("writer")._task.abort();
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -695,5 +940,122 @@ mod tests {
         assert_eq!(bus.dropped(), 2);
         // A flush after the writer has gone must return, not hang or panic.
         bus.flush().await;
+    }
+
+    fn captured_frame(sequence: u64, client_to_server: bool, payload: &[u8]) -> CapturedFrame {
+        CapturedFrame {
+            row: WsFrameRow {
+                sequence,
+                client_to_server,
+                opcode: 1,
+                length: payload.len() as u64,
+                timestamp_ms: sequence as i64,
+                preview: payload[..payload.len().min(256)].to_vec(),
+                truncated: payload.len() > 256,
+                payload_blob: None,
+                payload_truncated: false,
+                payload_size: payload.len() as u64,
+            },
+            payload: payload.to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn frames_are_written_asynchronously_and_drained_by_flush() {
+        let dir = temp_dir("frames-async");
+        let bus = CaptureBus::open_with_store(&dir.join("capture.jsonl"), &dir.join("store"))
+            .expect("bus");
+
+        let mut frames = vec![
+            captured_frame(0, true, b"ping"),
+            captured_frame(1, false, b"hello"),
+        ];
+        bus.record_frames("ex_ws", &mut frames);
+        // The payloads moved into the queue; nothing is retained by the caller.
+        assert!(frames.is_empty(), "enqueue must empty the caller buffer");
+        assert_eq!(bus.dropped_frames(), 0);
+
+        bus.flush().await;
+
+        let store = Store::open(&dir.join("store")).expect("store");
+        let rows = store.ws_frames("ex_ws", 10).expect("frames");
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].client_to_server);
+        assert_eq!(rows[0].preview, b"ping");
+        assert_eq!(rows[1].preview, b"hello");
+        let client_blob = rows[0].payload_blob.as_deref().expect("client blob");
+        let server_blob = rows[1].payload_blob.as_deref().expect("server blob");
+        assert_eq!(
+            store.get_blob(client_blob).expect("client payload"),
+            Some(b"ping".to_vec())
+        );
+        assert_eq!(
+            store.get_blob(server_blob).expect("server payload"),
+            Some(b"hello".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn full_frame_queue_drops_batches_without_blocking() {
+        let dir = temp_dir("frames-full");
+        let bus = CaptureBus::open_with_store(&dir.join("capture.jsonl"), &dir.join("store"))
+            .expect("bus");
+
+        // No await between enqueues: on a current-thread runtime the frame
+        // writer cannot drain, so the bounded queue fills deterministically.
+        let total = FRAME_QUEUE_CAPACITY + 16;
+        for sequence in 0..total {
+            let mut frames = vec![captured_frame(sequence as u64, true, b"x")];
+            bus.record_frames("ex_ws", &mut frames);
+        }
+        assert_eq!(bus.dropped_frames(), 16);
+
+        // Dropped batches are lost, not reordered or duplicated.
+        bus.flush().await;
+        let store = Store::open(&dir.join("store")).expect("store");
+        let rows = store.ws_frames("ex_ws", total + 10).expect("frames");
+        assert_eq!(rows.len(), FRAME_QUEUE_CAPACITY);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_bus_drains_pending_frames() {
+        let dir = temp_dir("frames-shutdown");
+        let store_dir = dir.join("store");
+        {
+            let bus =
+                CaptureBus::open_with_store(&dir.join("capture.jsonl"), &store_dir).expect("bus");
+            let mut frames = vec![captured_frame(0, true, b"bye")];
+            bus.record_frames("ex_shutdown", &mut frames);
+        }
+
+        // The writer handle's best-effort Drop flush committed the batch.
+        let store = Store::open(&store_dir).expect("store");
+        let rows = store.ws_frames("ex_shutdown", 10).expect("frames");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].preview, b"bye");
+    }
+
+    #[test]
+    fn frame_limits_are_validated_and_exposed() {
+        let dir = temp_dir("frame-limits");
+        let limits = FrameLimits::new(0, 0);
+        let bus = CaptureBus::open_with_store_and_limits(
+            &dir.join("capture.jsonl"),
+            &dir.join("store"),
+            limits,
+        )
+        .expect("bus");
+        assert_eq!(bus.frame_limits(), limits);
+
+        let invalid = FrameLimits::new(usize::MAX, 0);
+        assert!(
+            CaptureBus::open_with_store_and_limits(
+                &dir.join("invalid.jsonl"),
+                &dir.join("invalid-store"),
+                invalid,
+            )
+            .is_err(),
+            "out-of-range budgets are rejected"
+        );
     }
 }
