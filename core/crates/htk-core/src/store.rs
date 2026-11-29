@@ -302,13 +302,51 @@ impl Store {
                 data_bytes INTEGER NOT NULL DEFAULT 0,
                 truncated INTEGER NOT NULL DEFAULT 0,
                 timestamp_ms INTEGER NOT NULL,
-                PRIMARY KEY (exchange_id, sequence),
-                FOREIGN KEY (exchange_id) REFERENCES exchanges(id) ON DELETE CASCADE
+                PRIMARY KEY (exchange_id, sequence)
             );
             CREATE INDEX IF NOT EXISTS sse_events_exchange
                 ON sse_events(exchange_id, sequence);
             "#,
         )?;
+
+        // SSE events can be flushed before the exchange row is committed (they
+        // are written by the frame writer while the exchange is still open), so
+        // do not constrain them to an existing exchange. Earlier builds added a
+        // FOREIGN KEY; rebuild those stores once without it. Explicit deletes
+        // and prune already remove SSE rows with their exchange.
+        let sse_has_foreign_key = {
+            let mut statement = db.prepare("PRAGMA foreign_key_list(sse_events)")?;
+            let mut rows = statement.query([])?;
+            rows.next()?.is_some()
+        };
+        if sse_has_foreign_key {
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE sse_events RENAME TO sse_events_foreign_key;
+                 CREATE TABLE sse_events (
+                    exchange_id TEXT NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    event TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    retry INTEGER,
+                    preview BLOB NOT NULL,
+                    data_blob TEXT,
+                    data_size INTEGER NOT NULL DEFAULT 0,
+                    data_bytes INTEGER NOT NULL DEFAULT 0,
+                    truncated INTEGER NOT NULL DEFAULT 0,
+                    timestamp_ms INTEGER NOT NULL,
+                    PRIMARY KEY (exchange_id, sequence)
+                 );
+                 INSERT INTO sse_events
+                    SELECT exchange_id, sequence, event, id, retry, preview,
+                           data_blob, data_size, data_bytes, truncated, timestamp_ms
+                    FROM sse_events_foreign_key;
+                 DROP TABLE sse_events_foreign_key;
+                 CREATE INDEX IF NOT EXISTS sse_events_exchange
+                    ON sse_events(exchange_id, sequence);
+                 COMMIT;",
+            )?;
+        }
 
         // Phase 1 migration: exchanges gained a session reference.
         let has_session = {
@@ -3034,6 +3072,30 @@ mod tests {
         store.delete_session(&session.id).expect("delete");
         assert!(store.sse_events("ex_sse", 0, 10).expect("gone").total == 0);
         assert!(store.get_blob(&blob.id).expect("blob").is_none());
+    }
+
+    #[test]
+    fn accepts_sse_events_before_the_exchange_row() {
+        let store = temp_store("sse-before-exchange");
+        let blob = store.put_blob(b"early").expect("blob");
+        let row = SseEventRow {
+            sequence: 0,
+            event: "message".to_string(),
+            id: String::new(),
+            retry: None,
+            preview: b"early".to_vec(),
+            data_blob: Some(blob.id.clone()),
+            data_size: 5,
+            data_bytes: 5,
+            truncated: false,
+            timestamp_ms: 1,
+        };
+        // The frame writer can flush while the exchange is still recording.
+        store
+            .insert_sse_events("ex_late", &[row])
+            .expect("early insert");
+        store.insert(&exchange("ex_late")).expect("exchange");
+        assert_eq!(store.sse_events("ex_late", 0, 10).expect("page").total, 1);
     }
 
     #[test]
