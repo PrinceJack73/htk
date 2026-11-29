@@ -1,0 +1,232 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:htk_desktop/src/api/api_history.dart';
+import 'package:htk_desktop/src/api/api_models.dart';
+import 'package:htk_desktop/src/api/api_oauth.dart';
+
+ApiResponseView _jsonResponse(Object? value, {int status = 200}) =>
+    ApiResponseView(
+      status: status,
+      headers: [ApiKeyValue(key: 'content-type', value: 'application/json')],
+      body: Uint8List.fromList(utf8.encode(jsonEncode(value))),
+    );
+
+void main() {
+  group('auth header generation', () {
+    test('basic and bearer become Authorization headers', () {
+      final basic = ApiRequest(
+        auth: ApiAuth(type: ApiAuthType.basic, username: 'u', password: 'p'),
+      ).toSendJson();
+      final headers = (basic['headers'] as List).cast<Map>();
+      expect(
+        headers.singleWhere((h) => h['name'] == 'Authorization')['value'],
+        'Basic ${base64Encode(utf8.encode('u:p'))}',
+      );
+
+      final bearer = ApiRequest(
+        auth: ApiAuth(type: ApiAuthType.bearer, token: 'tok'),
+      ).toSendJson();
+      expect(
+        ((bearer['headers'] as List).cast<Map>()).singleWhere(
+          (h) => h['name'] == 'Authorization',
+        )['value'],
+        'Bearer tok',
+      );
+    });
+
+    test('API key can be a header or a query parameter', () {
+      final header = ApiRequest(
+        auth: ApiAuth(
+          type: ApiAuthType.apiKey,
+          apiKeyName: 'X-Key',
+          apiKeyValue: 'v',
+        ),
+      ).toSendJson();
+      expect(
+        ((header['headers'] as List).cast<Map>()).singleWhere(
+          (h) => h['name'] == 'X-Key',
+        )['value'],
+        'v',
+      );
+
+      final query = ApiRequest(
+        spec: ApiRequestSpec(url: 'https://api.test/v1'),
+        params: [ApiKeyValue(key: 'q', value: 'a b')],
+        auth: ApiAuth(
+          type: ApiAuthType.apiKey,
+          apiKeyName: 'api_key',
+          apiKeyValue: 'v v',
+          apiKeyInHeader: false,
+        ),
+      ).toSendJson();
+      expect(query['url'], 'https://api.test/v1?q=a+b&api_key=v+v');
+    });
+
+    test('digest is passed through in auth, not as a header', () {
+      final json = ApiRequest(
+        auth: ApiAuth(type: ApiAuthType.digest, username: 'u', password: 'p'),
+      ).toSendJson();
+      expect(json['auth'], {
+        'type': 'digest',
+        'username': 'u',
+        'password': 'p',
+      });
+      expect(
+        (json['headers'] as List).cast<Map>().any(
+          (header) => header['name'] == 'Authorization',
+        ),
+        isFalse,
+      );
+    });
+
+    test('inherit takes the collection auth; none disables it', () {
+      final collection = ApiCollection(
+        id: 'col_1',
+        auth: ApiAuth(type: ApiAuthType.bearer, token: 'collection'),
+      );
+      final inherited = ApiRequest().toSendJson(collection: collection);
+      expect(
+        ((inherited['headers'] as List).cast<Map>()).singleWhere(
+          (h) => h['name'] == 'Authorization',
+        )['value'],
+        'Bearer collection',
+      );
+
+      final disabled = ApiRequest(auth: ApiAuth(type: ApiAuthType.none))
+          .toSendJson(collection: collection);
+      expect(
+        (disabled['headers'] as List).cast<Map>().any(
+          (h) => h['name'] == 'Authorization',
+        ),
+        isFalse,
+      );
+    });
+
+    test('an explicit request auth overrides the collection', () {
+      final collection = ApiCollection(
+        id: 'col_1',
+        auth: ApiAuth(type: ApiAuthType.bearer, token: 'collection'),
+      );
+      final request = ApiRequest(
+        auth: ApiAuth(type: ApiAuthType.bearer, token: 'request'),
+      );
+      final json = request.toSendJson(collection: collection);
+      expect(
+        ((json['headers'] as List).cast<Map>()).singleWhere(
+          (h) => h['name'] == 'Authorization',
+        )['value'],
+        'Bearer request',
+      );
+    });
+  });
+
+  group('OAuth 2.0', () {
+    test('client credentials exchange, cache and expiry', () async {
+      var now = DateTime.utc(2026, 1, 1);
+      final documents = <Map<String, dynamic>>[];
+      final provider = OAuth2TokenProvider(
+        clock: () => now,
+        send: (document) async {
+          documents.add(jsonDecode(document) as Map<String, dynamic>);
+          return _jsonResponse({
+            'access_token': 'token-${documents.length}',
+            'token_type': 'Bearer',
+            'expires_in': 3600,
+          });
+        },
+      );
+      final auth = ApiAuth(
+        type: ApiAuthType.oauth2,
+        oauthTokenUrl: 'https://auth.test/token',
+        oauthClientId: 'client',
+        oauthClientSecret: 'secret',
+        oauthScope: 'read write',
+      );
+      expect(await provider.obtain(auth), 'Bearer token-1');
+      expect(await provider.obtain(auth), 'Bearer token-1');
+      expect(provider.requestCount, 1);
+      expect(documents.length, 1);
+
+      final sent = documents.single;
+      expect(sent['method'], 'POST');
+      expect(sent['url'], 'https://auth.test/token');
+      final body = sent['body'] as Map;
+      expect(body['text'], contains('grant_type=client_credentials'));
+      expect(body['text'], contains('client_id=client'));
+      expect(body['text'], contains('client_secret=secret'));
+      expect(body['text'], contains('scope=read+write'));
+
+      now = now.add(const Duration(hours: 2));
+      expect(await provider.obtain(auth), 'Bearer token-2');
+      expect(provider.requestCount, 2);
+    });
+
+    test('password grant includes resource credentials', () async {
+      final documents = <Map<String, dynamic>>[];
+      final provider = OAuth2TokenProvider(
+        send: (document) async {
+          documents.add(jsonDecode(document) as Map<String, dynamic>);
+          return _jsonResponse({'access_token': 'abc', 'expires_in': 60});
+        },
+      );
+      final auth = ApiAuth(
+        type: ApiAuthType.oauth2,
+        oauthTokenUrl: 'https://auth.test/token',
+        oauthClientId: 'client',
+        oauthGrant: ApiOAuth2Grant.password,
+        username: 'user',
+        password: 'pass',
+      );
+      expect(await provider.obtain(auth), 'Bearer abc');
+      final body = (documents.single['body'] as Map)['text'] as String;
+      expect(body, contains('grant_type=password'));
+      expect(body, contains('username=user'));
+      expect(body, contains('password=pass'));
+    });
+
+    test(
+      'a failed token response is a clear exception and is not cached',
+      () async {
+        final provider = OAuth2TokenProvider(
+          send: (_) async =>
+              _jsonResponse({'error': 'invalid_client'}, status: 401),
+        );
+        final auth = ApiAuth(
+          type: ApiAuthType.oauth2,
+          oauthTokenUrl: 'https://auth.test/token',
+          oauthClientId: 'client',
+        );
+        await expectLater(
+          provider.obtain(auth),
+          throwsA(
+            isA<OAuth2Exception>().having(
+              (error) => error.message,
+              'message',
+              contains('invalid_client'),
+            ),
+          ),
+        );
+        expect(provider.requestCount, 1);
+      },
+    );
+
+    test('OAuth is applied as a bearer header by the request', () {
+      final request = ApiRequest(
+        auth: ApiAuth(
+          type: ApiAuthType.oauth2,
+          oauthTokenUrl: 'https://auth.test/token',
+          oauthClientId: 'client',
+        ),
+      );
+      final json = request.toSendJson(oauthToken: 'Bearer resolved');
+      expect(
+        ((json['headers'] as List).cast<Map>()).singleWhere(
+          (h) => h['name'] == 'Authorization',
+        )['value'],
+        'Bearer resolved',
+      );
+    });
+  });
+}

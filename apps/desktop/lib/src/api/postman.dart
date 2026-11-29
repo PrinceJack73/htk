@@ -273,70 +273,57 @@ ApiBody _parseBody(
         for (final field in _list(map['formdata']))
           if (_map(field).isNotEmpty) _map(field),
       ];
-      const boundary = 'htk-postman-boundary';
-      final buffer = StringBuffer();
-      var files = 0;
+      final multipart = <ApiMultipartField>[];
       for (final field in fields) {
-        if (_bool(field['disabled'], false)) continue;
         final key = _string(field['key']);
         if (key.isEmpty) continue;
         final type = _string(field['type'], 'text');
         if (type == 'file') {
-          files++;
-          buffer
-            ..write('--$boundary\r\n')
-            ..write(
-              'Content-Disposition: form-data; name="$key"; '
-              'filename="${_string(field['src'], 'file')}"\r\n',
-            )
-            ..write('Content-Type: application/octet-stream\r\n\r\n')
-            ..write('\r\n');
+          final src = field['src'];
+          final path = src is List
+              ? (src.isEmpty ? '' : _string(src.first))
+              : _string(src);
+          multipart.add(
+            ApiMultipartField(
+              name: key,
+              path: path,
+              filename: _string(field['filename']),
+              contentType: _string(field['contentType']),
+              isFile: true,
+              enabled: !_bool(field['disabled'], false),
+            ),
+          );
         } else {
-          buffer
-            ..write('--$boundary\r\n')
-            ..write('Content-Disposition: form-data; name="$key"\r\n\r\n')
-            ..write(_string(field['value']))
-            ..write('\r\n');
+          multipart.add(
+            ApiMultipartField(
+              name: key,
+              value: _string(field['value']),
+              contentType: _string(field['contentType']),
+              enabled: !_bool(field['disabled'], false),
+            ),
+          );
         }
       }
-      buffer.write('--$boundary--\r\n');
-      if (files > 0) {
-        warnings.add(
-          'Imported $files form-data file reference(s) without their bytes; '
-          'the text fields round-trip, file contents do not.',
-        );
-      }
-      if (!_hasHeader(headers, 'content-type')) {
-        headers.add(
-          ApiKeyValue(
-            key: 'Content-Type',
-            value: 'multipart/form-data; boundary=$boundary',
-          ),
-        );
-      }
-      return ApiBody(mode: ApiBodyMode.raw, text: buffer.toString());
+      return ApiBody(mode: ApiBodyMode.multipart, multipart: multipart);
     case 'graphql':
       final graphql = _map(map['graphql']);
       final query = _string(graphql['query']);
       final variables = graphql['variables'];
-      final text = jsonEncode({
-        'query': query,
-        'variables': variables is String
-            ? (() {
-                try {
-                  return jsonDecode(variables);
-                } catch (_) {
-                  return variables;
-                }
-              })()
-            : (variables ?? const <String, dynamic>{}),
-      });
+      final variablesText = variables is String
+          ? variables
+          : (variables == null
+                ? ''
+                : const JsonEncoder.withIndent('  ').convert(variables));
       if (!_hasHeader(headers, 'content-type')) {
         headers.add(
           ApiKeyValue(key: 'Content-Type', value: 'application/json'),
         );
       }
-      return ApiBody(mode: ApiBodyMode.json, text: text);
+      return ApiBody(
+        mode: ApiBodyMode.graphql,
+        text: query,
+        graphqlVariables: variablesText,
+      );
     case 'file':
       warnings.add(
         'Skipped a binary file body: Postman stores only a local path and the '
@@ -387,7 +374,8 @@ Map<String, dynamic> exportPostmanCollection(ApiCollection collection) => {
           if (!variable.enabled) 'disabled': true,
         },
     ],
-  if (collection.auth.type != ApiAuthType.none)
+  if (collection.auth.type != ApiAuthType.none &&
+      collection.auth.type != ApiAuthType.inherit)
     'auth': _exportAuth(collection.auth),
   'item': [for (final item in collection.items) _exportItem(item)],
 };
@@ -439,7 +427,8 @@ Map<String, dynamic> _exportRequest(ApiRequest request) {
     'url': url,
   };
   if (body != null) result['body'] = body;
-  if (request.auth.type != ApiAuthType.none) {
+  if (request.auth.type != ApiAuthType.none &&
+      request.auth.type != ApiAuthType.inherit) {
     result['auth'] = _exportAuth(request.auth);
   }
   return result;
@@ -464,6 +453,44 @@ Map<String, dynamic>? _exportBody(ApiRequest request) {
         'options': {
           'raw': {'language': 'text'},
         },
+      };
+    case ApiBodyMode.multipart:
+      return {
+        'mode': 'formdata',
+        'formdata': [
+          for (final field in body.multipart)
+            if (field.name.isNotEmpty)
+              if (field.isFile)
+                {
+                  'key': field.name,
+                  'type': 'file',
+                  'src': field.path,
+                  if (field.filename.isNotEmpty) 'filename': field.filename,
+                  if (field.contentType.isNotEmpty)
+                    'contentType': field.contentType,
+                  if (!field.enabled) 'disabled': true,
+                }
+              else
+                {
+                  'key': field.name,
+                  'value': field.value,
+                  'type': 'text',
+                  if (field.contentType.isNotEmpty)
+                    'contentType': field.contentType,
+                  if (!field.enabled) 'disabled': true,
+                },
+        ],
+      };
+    case ApiBodyMode.graphql:
+      Object? variables;
+      try {
+        variables = jsonDecode(body.graphqlVariables);
+      } catch (_) {
+        variables = const <String, dynamic>{};
+      }
+      return {
+        'mode': 'graphql',
+        'graphql': {'query': body.text, 'variables': variables},
       };
     case ApiBodyMode.raw:
       final contentType = _headerValue(
@@ -553,6 +580,50 @@ Map<String, dynamic> _exportAuth(ApiAuth auth) => switch (auth.type) {
       {'key': 'token', 'value': auth.token, 'type': 'string'},
     ],
   },
+  ApiAuthType.apiKey => {
+    'type': 'apikey',
+    'apikey': [
+      {'key': 'key', 'value': auth.apiKeyName, 'type': 'string'},
+      {'key': 'value', 'value': auth.apiKeyValue, 'type': 'string'},
+      {
+        'key': 'in',
+        'value': auth.apiKeyInHeader ? 'header' : 'query',
+        'type': 'string',
+      },
+    ],
+  },
+  ApiAuthType.oauth2 => {
+    'type': 'oauth2',
+    'oauth2': [
+      {'key': 'accessTokenUrl', 'value': auth.oauthTokenUrl, 'type': 'string'},
+      {'key': 'clientId', 'value': auth.oauthClientId, 'type': 'string'},
+      {
+        'key': 'clientSecret',
+        'value': auth.oauthClientSecret,
+        'type': 'string',
+      },
+      {'key': 'scope', 'value': auth.oauthScope, 'type': 'string'},
+      {
+        'key': 'grant_type',
+        'value': auth.oauthGrant == ApiOAuth2Grant.password
+            ? 'password'
+            : 'client_credentials',
+        'type': 'string',
+      },
+      if (auth.oauthGrant == ApiOAuth2Grant.password) ...{
+        {'key': 'username', 'value': auth.username, 'type': 'string'},
+        {'key': 'password', 'value': auth.password, 'type': 'string'},
+      },
+    ],
+  },
+  ApiAuthType.digest => {
+    'type': 'digest',
+    'digest': [
+      {'key': 'username', 'value': auth.username, 'type': 'string'},
+      {'key': 'password', 'value': auth.password, 'type': 'string'},
+    ],
+  },
+  ApiAuthType.inherit => {'type': 'noauth'},
   ApiAuthType.none => {'type': 'noauth'},
 };
 

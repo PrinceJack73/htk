@@ -1,5 +1,6 @@
 import Cocoa
 import FlutterMacOS
+import Security
 import ServiceManagement
 
 @main
@@ -150,6 +151,29 @@ final class ShellBridge: NSObject {
         NSApp.appearance = nil
       }
       result(nil)
+    case "secretGet":
+      let account = (call.arguments as? [String: Any])?["account"] as? String ?? ""
+      if account.isEmpty {
+        result(FlutterError(code: "bad-account", message: "account is required", details: nil))
+        return
+      }
+      result(readSecret(account: account))
+    case "secretSet":
+      let args = call.arguments as? [String: Any]
+      let account = args?["account"] as? String ?? ""
+      let value = args?["value"] as? String ?? ""
+      if account.isEmpty {
+        result(FlutterError(code: "bad-account", message: "account is required", details: nil))
+        return
+      }
+      result(writeSecret(account: account, value: value))
+    case "secretDelete":
+      let account = (call.arguments as? [String: Any])?["account"] as? String ?? ""
+      if account.isEmpty {
+        result(FlutterError(code: "bad-account", message: "account is required", details: nil))
+        return
+      }
+      result(deleteSecret(account: account))
     case "openWindow":
       showWindow()
       result(nil)
@@ -159,6 +183,50 @@ final class ShellBridge: NSObject {
     default:
       result(FlutterMethodNotImplemented)
     }
+  }
+
+  // MARK: - Keychain secrets
+
+  private var keychainService: String {
+    Bundle.main.bundleIdentifier ?? "tools.htk.htkDesktop"
+  }
+
+  private func keychainQuery(account: String) -> [String: Any] {
+    [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: keychainService,
+      kSecAttrAccount as String: account,
+    ]
+  }
+
+  private func readSecret(account: String) -> String? {
+    var query = keychainQuery(account: account)
+    query[kSecReturnData as String] = true
+    query[kSecMatchLimit as String] = kSecMatchLimitOne
+    var item: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &item)
+    guard status == errSecSuccess,
+          let data = item as? Data,
+          let value = String(data: data, encoding: .utf8) else {
+      return nil
+    }
+    return value
+  }
+
+  /// Add or replace one secret without touching unrelated items. A delete
+  /// before add keeps a single item per account.
+  private func writeSecret(account: String, value: String) -> Bool {
+    let query = keychainQuery(account: account)
+    SecItemDelete(query as CFDictionary)
+    var item = query
+    item[kSecValueData as String] = Data(value.utf8)
+    item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+    return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+  }
+
+  private func deleteSecret(account: String) -> Bool {
+    let status = SecItemDelete(keychainQuery(account: account) as CFDictionary)
+    return status == errSecSuccess || status == errSecItemNotFound
   }
 
   private var stateMap: [String: Any] {

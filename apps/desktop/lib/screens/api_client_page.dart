@@ -6,6 +6,7 @@
 library;
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -19,6 +20,7 @@ import '../src/api/api_models.dart';
 import '../src/api/api_workspace.dart';
 import '../src/body/body_content.dart';
 import '../src/editor/monaco_pane.dart';
+import 'api_environment_panel.dart';
 import 'body_inspector_view.dart';
 
 enum _SidebarTab { collections, history }
@@ -50,10 +52,18 @@ class _ApiClientPageState extends State<ApiClientPage> {
   final TextEditingController _username = TextEditingController();
   final TextEditingController _password = TextEditingController();
   final TextEditingController _token = TextEditingController();
+  final TextEditingController _apiKeyName = TextEditingController();
+  final TextEditingController _apiKeyValue = TextEditingController();
+  final TextEditingController _oauthTokenUrl = TextEditingController();
+  final TextEditingController _oauthClientId = TextEditingController();
+  final TextEditingController _oauthClientSecret = TextEditingController();
+  final TextEditingController _oauthScope = TextEditingController();
+  final TextEditingController _graphqlVariables = TextEditingController();
   final TextEditingController _timeout = TextEditingController();
   final TextEditingController _maxRedirects = TextEditingController();
   final TextEditingController _prompt = TextEditingController();
   final MonacoController _monaco = MonacoController();
+  final MonacoController _graphqlMonaco = MonacoController();
 
   _SidebarTab _sidebarTab = _SidebarTab.collections;
   _BuilderTab _builderTab = _BuilderTab.params;
@@ -75,6 +85,9 @@ class _ApiClientPageState extends State<ApiClientPage> {
   String? _importError;
   final TextEditingController _importSource = TextEditingController();
   final TextEditingController _importName = TextEditingController();
+
+  bool _environmentPanelOpen = false;
+  bool _graphqlMonacoReady = false;
 
   bool _exportOpen = false;
   bool _exportBusy = false;
@@ -110,6 +123,13 @@ class _ApiClientPageState extends State<ApiClientPage> {
     _username.dispose();
     _password.dispose();
     _token.dispose();
+    _apiKeyName.dispose();
+    _apiKeyValue.dispose();
+    _oauthTokenUrl.dispose();
+    _oauthClientId.dispose();
+    _oauthClientSecret.dispose();
+    _oauthScope.dispose();
+    _graphqlVariables.dispose();
     _timeout.dispose();
     _maxRedirects.dispose();
     _prompt.dispose();
@@ -134,12 +154,20 @@ class _ApiClientPageState extends State<ApiClientPage> {
       _controlledRequestId = draft.id;
       _methodMenuOpen = false;
       _monacoReady = false;
+      _graphqlMonacoReady = false;
       _monacoKeySuffix = null;
       _url.text = draft.spec.url;
       _bodyText.text = draft.spec.body.text;
       _username.text = draft.auth.username;
       _password.text = draft.auth.password;
       _token.text = draft.auth.token;
+      _apiKeyName.text = draft.auth.apiKeyName;
+      _apiKeyValue.text = draft.auth.apiKeyValue;
+      _oauthTokenUrl.text = draft.auth.oauthTokenUrl;
+      _oauthClientId.text = draft.auth.oauthClientId;
+      _oauthClientSecret.text = draft.auth.oauthClientSecret;
+      _oauthScope.text = draft.auth.oauthScope;
+      _graphqlVariables.text = draft.spec.body.graphqlVariables;
       _timeout.text = '${draft.spec.settings.timeoutMs}';
       _maxRedirects.text = '${draft.spec.settings.maxRedirects}';
     }
@@ -164,18 +192,29 @@ class _ApiClientPageState extends State<ApiClientPage> {
   Future<void> _flushBody() async {
     final draft = widget.controller.selectedDraft;
     if (draft == null) return;
-    if (!_usesMonaco(draft) || !_monacoReady) return;
-    final text = await _monaco.getValue();
-    if (text != draft.spec.body.text) {
-      draft.spec.body.text = text;
-      widget.controller.updateDraft(draft);
+    if (_usesMonaco(draft) && _monacoReady) {
+      final text = await _monaco.getValue();
+      if (text != draft.spec.body.text) {
+        draft.spec.body.text = text;
+        widget.controller.updateDraft(draft);
+      }
+    }
+    if (draft.spec.body.mode == ApiBodyMode.graphql &&
+        widget.monacoEnabled &&
+        _graphqlMonacoReady) {
+      final variables = await _graphqlMonaco.getValue();
+      if (variables != draft.spec.body.graphqlVariables) {
+        draft.spec.body.graphqlVariables = variables;
+        widget.controller.updateDraft(draft);
+      }
     }
   }
 
   bool _usesMonaco(ApiRequest draft) =>
       widget.monacoEnabled &&
       (draft.spec.body.mode == ApiBodyMode.raw ||
-          draft.spec.body.mode == ApiBodyMode.json);
+          draft.spec.body.mode == ApiBodyMode.json ||
+          draft.spec.body.mode == ApiBodyMode.graphql);
 
   void _onUrlChanged(String value) {
     _mutate((draft) => draft.spec.url = value);
@@ -201,7 +240,9 @@ class _ApiClientPageState extends State<ApiClientPage> {
     unawaited(_flushBody());
     _mutate((draft) => draft.spec.body.mode = mode);
     _bodyText.text = draft.spec.body.text;
+    _graphqlVariables.text = draft.spec.body.graphqlVariables;
     _monacoReady = false;
+    _graphqlMonacoReady = false;
     _monacoKeySuffix = mode.name;
     setState(() {});
   }
@@ -469,6 +510,11 @@ class _ApiClientPageState extends State<ApiClientPage> {
           ),
           if (_importOpen) _buildImportOverlay(c),
           if (_exportOpen) _buildExportOverlay(c),
+          if (_environmentPanelOpen)
+            ApiEnvironmentPanel(
+              controller: widget.controller,
+              onClose: () => setState(() => _environmentPanelOpen = false),
+            ),
           if (_promptTitle != null) _buildPromptOverlay(c),
         ],
       ),
@@ -511,6 +557,58 @@ class _ApiClientPageState extends State<ApiClientPage> {
                   ),
                 ),
               ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+              HtkSpace.x2,
+              0,
+              HtkSpace.x2,
+              HtkSpace.x1,
+            ),
+            child: GestureDetector(
+              key: const ValueKey('api-environment-selector'),
+              behavior: HitTestBehavior.opaque,
+              onTap: () => setState(() => _environmentPanelOpen = true),
+              child: Container(
+                height: 28,
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                decoration: BoxDecoration(
+                  color: c.canvas,
+                  border: Border.all(color: c.hairline),
+                  borderRadius: const BorderRadius.all(HtkRadius.control),
+                ),
+                child: Row(
+                  children: [
+                    HtkGlyph(HtkIcon.globe, size: 12, color: c.textTertiary),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        controller.activeEnvironment?.name ?? 'No environment',
+                        key: const ValueKey('api-environment-name'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: HtkType.bodyMedium.copyWith(
+                          color: controller.activeEnvironment == null
+                              ? c.textTertiary
+                              : c.textPrimary,
+                        ),
+                      ),
+                    ),
+                    if (controller.activeEnvironment != null)
+                      Text(
+                        '${controller.activeEnvironment!.variables.length}',
+                        style: HtkType.numeric.copyWith(color: c.textTertiary),
+                      ),
+                    const SizedBox(width: 4),
+                    HtkGlyph(
+                      HtkIcon.chevronRight,
+                      size: 10,
+                      color: c.textTertiary,
+                    ),
+                  ],
+                ),
+              ),
             ),
           ),
           Padding(
@@ -1058,7 +1156,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    entry.url,
+                    widget.controller.redactSecret(entry.url),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: HtkType.dataStyle.copyWith(color: c.textPrimary),
@@ -1221,6 +1319,12 @@ class _ApiClientPageState extends State<ApiClientPage> {
               ],
             ),
           ),
+          if (widget.controller.variableWarnings.isNotEmpty)
+            _InlineNotice(
+              key: const ValueKey('api-variable-warnings'),
+              color: c.warn,
+              text: widget.controller.variableWarnings.join('\n'),
+            ),
           const Hairline(),
           Container(
             color: c.surface,
@@ -1344,9 +1448,11 @@ class _ApiClientPageState extends State<ApiClientPage> {
             horizontal: HtkSpace.x3,
             vertical: HtkSpace.x1,
           ),
-          child: Row(
+          child: Wrap(
+            spacing: 4,
+            runSpacing: 4,
             children: [
-              for (final mode in ApiBodyMode.values) ...[
+              for (final mode in ApiBodyMode.values)
                 HtkButton(
                   key: ValueKey('api-body-mode-${mode.name}'),
                   label: _bodyModeLabel(mode),
@@ -1355,59 +1461,162 @@ class _ApiClientPageState extends State<ApiClientPage> {
                       : HtkButtonKind.quiet,
                   onPressed: () => _setBodyMode(mode),
                 ),
-                const SizedBox(width: 4),
-              ],
             ],
           ),
         ),
         const Hairline(),
         Expanded(
-          child: body.mode == ApiBodyMode.none
-              ? const _EmptyPane(
-                  title: 'No request body',
-                  detail: 'Choose Raw, JSON or Base64 to add one.',
-                )
-              : _usesMonaco(draft)
+          child: switch (body.mode) {
+            ApiBodyMode.none => const _EmptyPane(
+              title: 'No request body',
+              detail: 'Choose Raw, JSON, Base64, Multipart or GraphQL.',
+            ),
+            ApiBodyMode.multipart => _MultipartEditor(
+              key: ValueKey('api-multipart-${draft.id}'),
+              fields: body.multipart,
+              onChanged: (fields) =>
+                  _mutate((draft) => draft.spec.body.multipart = fields),
+            ),
+            ApiBodyMode.graphql => _buildGraphqlBody(draft, c),
+            _ => _buildTextBody(draft, c),
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget _buildTextBody(ApiRequest draft, HtkPalette c) {
+    final body = draft.spec.body;
+    if (_usesMonaco(draft)) {
+      return MonacoPane(
+        key: ValueKey(
+          'api-monaco-${draft.id}-${body.mode.name}-'
+          '${_monacoKeySuffix ?? '0'}',
+        ),
+        text: body.text,
+        language: body.mode == ApiBodyMode.json ? 'json' : 'plaintext',
+        controller: _monaco,
+        onReady: () => _monacoReady = true,
+        onChanged: () => unawaited(_flushBody()),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      child: Container(
+        decoration: BoxDecoration(
+          color: c.canvas,
+          border: Border.all(color: c.hairline),
+          borderRadius: const BorderRadius.all(HtkRadius.control),
+        ),
+        padding: const EdgeInsets.symmetric(
+          horizontal: HtkSpace.x2,
+          vertical: HtkSpace.x1,
+        ),
+        child: HtkTextField(
+          key: const ValueKey('api-body-editor'),
+          controller: _bodyText,
+          placeholder: body.mode == ApiBodyMode.base64
+              ? 'Base64 encoded bytes'
+              : body.mode == ApiBodyMode.json
+              ? '{\n  "key": "value"\n}'
+              : 'Request body',
+          maxLines: 20,
+          minHeight: 240,
+          style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+          onChanged: _onBodyTextChanged,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildGraphqlBody(ApiRequest draft, HtkPalette c) {
+    final body = draft.spec.body;
+    return ListView(
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      children: [
+        const HtkLabel('Query'),
+        const SizedBox(height: HtkSpace.x1),
+        Container(
+          height: 220,
+          decoration: BoxDecoration(
+            color: c.canvas,
+            border: Border.all(color: c.hairline),
+            borderRadius: const BorderRadius.all(HtkRadius.control),
+          ),
+          child: _usesMonaco(draft)
               ? MonacoPane(
-                  key: ValueKey(
-                    'api-monaco-${draft.id}-${body.mode.name}-'
-                    '${_monacoKeySuffix ?? '0'}',
-                  ),
+                  key: ValueKey('api-graphql-query-${draft.id}'),
                   text: body.text,
-                  language: body.mode == ApiBodyMode.json
-                      ? 'json'
-                      : 'plaintext',
+                  language: 'graphql',
                   controller: _monaco,
                   onReady: () => _monacoReady = true,
                   onChanged: () => unawaited(_flushBody()),
                 )
               : Padding(
-                  padding: const EdgeInsets.all(HtkSpace.x3),
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: c.canvas,
-                      border: Border.all(color: c.hairline),
-                      borderRadius: const BorderRadius.all(HtkRadius.control),
-                    ),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: HtkSpace.x2,
-                      vertical: HtkSpace.x1,
-                    ),
-                    child: HtkTextField(
-                      key: const ValueKey('api-body-editor'),
-                      controller: _bodyText,
-                      placeholder: body.mode == ApiBodyMode.base64
-                          ? 'Base64 encoded bytes'
-                          : body.mode == ApiBodyMode.json
-                          ? '{\n  "key": "value"\n}'
-                          : 'Request body',
-                      maxLines: 20,
-                      minHeight: 240,
-                      style: HtkType.dataStyle.copyWith(color: c.textPrimary),
-                      onChanged: _onBodyTextChanged,
+                  padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x1),
+                  child: HtkTextField(
+                    key: const ValueKey('api-graphql-query'),
+                    controller: _bodyText,
+                    placeholder: 'query { viewer { id } }',
+                    maxLines: 20,
+                    minHeight: 200,
+                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                    onChanged: _onBodyTextChanged,
+                  ),
+                ),
+        ),
+        const SizedBox(height: HtkSpace.x2),
+        Row(
+          children: [
+            const HtkLabel('Variables (JSON)'),
+            const Spacer(),
+            if (body.hasInvalidGraphqlVariables)
+              Text(
+                'Invalid JSON — {} will be sent',
+                key: const ValueKey('api-graphql-variables-invalid'),
+                style: HtkType.body.copyWith(color: c.warn, fontSize: 11),
+              ),
+          ],
+        ),
+        const SizedBox(height: HtkSpace.x1),
+        Container(
+          height: 140,
+          decoration: BoxDecoration(
+            color: c.canvas,
+            border: Border.all(
+              color: body.hasInvalidGraphqlVariables ? c.warn : c.hairline,
+            ),
+            borderRadius: const BorderRadius.all(HtkRadius.control),
+          ),
+          child: _usesMonaco(draft)
+              ? MonacoPane(
+                  key: ValueKey('api-graphql-vars-${draft.id}'),
+                  text: body.graphqlVariables,
+                  language: 'json',
+                  controller: _graphqlMonaco,
+                  onReady: () => _graphqlMonacoReady = true,
+                  onChanged: () => unawaited(_flushBody()),
+                )
+              : Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x1),
+                  child: HtkTextField(
+                    key: const ValueKey('api-graphql-variables'),
+                    controller: _graphqlVariables,
+                    placeholder: '{\n  "id": 1\n}',
+                    maxLines: 10,
+                    minHeight: 120,
+                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                    onChanged: (value) => _mutate(
+                      (draft) => draft.spec.body.graphqlVariables = value,
                     ),
                   ),
                 ),
+        ),
+        const SizedBox(height: HtkSpace.x1),
+        Text(
+          'Sent as {"query": …, "variables": …} with '
+          'application/json.',
+          style: HtkType.body.copyWith(color: c.textTertiary, fontSize: 11),
         ),
       ],
     );
@@ -1418,17 +1627,23 @@ class _ApiClientPageState extends State<ApiClientPage> {
     ApiBodyMode.raw => 'Raw',
     ApiBodyMode.json => 'JSON',
     ApiBodyMode.base64 => 'Base64',
+    ApiBodyMode.multipart => 'Multipart',
+    ApiBodyMode.graphql => 'GraphQL',
   };
 
   Widget _buildAuthTab(ApiRequest draft, HtkPalette c) {
+    final collection = widget.controller.selectedCollection;
+    final inherited = collection?.auth;
     return ListView(
       padding: const EdgeInsets.all(HtkSpace.x3),
       children: [
         const HtkLabel('Auth type'),
         const SizedBox(height: HtkSpace.x1),
-        Row(
+        Wrap(
+          spacing: 4,
+          runSpacing: 4,
           children: [
-            for (final type in ApiAuthType.values) ...[
+            for (final type in ApiAuthType.values)
               HtkButton(
                 key: ValueKey('api-auth-${type.name}'),
                 label: _authLabel(type),
@@ -1437,12 +1652,28 @@ class _ApiClientPageState extends State<ApiClientPage> {
                     : HtkButtonKind.quiet,
                 onPressed: () => _setAuthType(type),
               ),
-              const SizedBox(width: 4),
-            ],
           ],
         ),
         const SizedBox(height: HtkSpace.x3),
-        if (draft.auth.type == ApiAuthType.basic) ...[
+        if (draft.auth.type == ApiAuthType.inherit) ...[
+          Text(
+            inherited == null || inherited.type == ApiAuthType.inherit
+                ? 'No collection-level auth is configured; no Authorization '
+                      'header is sent.'
+                : 'Inherits the collection auth: ${_authLabel(inherited.type)}.',
+            key: const ValueKey('api-auth-inherit-note'),
+            style: HtkType.body.copyWith(color: c.textSecondary),
+          ),
+        ],
+        if (draft.auth.type == ApiAuthType.none)
+          Text(
+            'No authorization header is added, even when the collection has '
+            'auth. Choose Inherit to use the collection auth.',
+            key: const ValueKey('api-auth-none-note'),
+            style: HtkType.body.copyWith(color: c.textSecondary),
+          ),
+        if (draft.auth.type == ApiAuthType.basic ||
+            draft.auth.type == ApiAuthType.digest) ...[
           _labelledField(
             'Username',
             key: const ValueKey('api-auth-username'),
@@ -1457,6 +1688,13 @@ class _ApiClientPageState extends State<ApiClientPage> {
             onChanged: (value) =>
                 _mutate((draft) => draft.auth.password = value),
           ),
+          if (draft.auth.type == ApiAuthType.digest)
+            Text(
+              'Digest credentials are sent in the RequestSpec auth object; '
+              'the daemon computes the challenge response.',
+              key: const ValueKey('api-auth-digest-note'),
+              style: HtkType.body.copyWith(color: c.textTertiary),
+            ),
         ],
         if (draft.auth.type == ApiAuthType.bearer)
           _labelledField(
@@ -1465,20 +1703,140 @@ class _ApiClientPageState extends State<ApiClientPage> {
             controller: _token,
             onChanged: (value) => _mutate((draft) => draft.auth.token = value),
           ),
-        if (draft.auth.type == ApiAuthType.none)
-          Text(
-            'No authorization header is added. A collection-level auth '
-            'applies when this request has none.',
-            style: HtkType.body.copyWith(color: c.textSecondary),
+        if (draft.auth.type == ApiAuthType.apiKey) ...[
+          _labelledField(
+            'Key name',
+            key: const ValueKey('api-auth-apikey-name'),
+            controller: _apiKeyName,
+            onChanged: (value) =>
+                _mutate((draft) => draft.auth.apiKeyName = value),
           ),
+          _labelledField(
+            'Key value',
+            key: const ValueKey('api-auth-apikey-value'),
+            controller: _apiKeyValue,
+            onChanged: (value) =>
+                _mutate((draft) => draft.auth.apiKeyValue = value),
+          ),
+          const HtkLabel('Add to'),
+          const SizedBox(height: HtkSpace.x1),
+          Row(
+            children: [
+              HtkButton(
+                key: const ValueKey('api-auth-apikey-header'),
+                label: 'Header',
+                kind: draft.auth.apiKeyInHeader
+                    ? HtkButtonKind.outline
+                    : HtkButtonKind.quiet,
+                onPressed: () =>
+                    _mutate((draft) => draft.auth.apiKeyInHeader = true),
+              ),
+              const SizedBox(width: 4),
+              HtkButton(
+                key: const ValueKey('api-auth-apikey-query'),
+                label: 'Query',
+                kind: draft.auth.apiKeyInHeader
+                    ? HtkButtonKind.quiet
+                    : HtkButtonKind.outline,
+                onPressed: () =>
+                    _mutate((draft) => draft.auth.apiKeyInHeader = false),
+              ),
+            ],
+          ),
+          const SizedBox(height: HtkSpace.x3),
+        ],
+        if (draft.auth.type == ApiAuthType.oauth2) ...[
+          _labelledField(
+            'Token URL',
+            key: const ValueKey('api-auth-oauth-url'),
+            controller: _oauthTokenUrl,
+            onChanged: (value) =>
+                _mutate((draft) => draft.auth.oauthTokenUrl = value),
+          ),
+          _labelledField(
+            'Client ID',
+            key: const ValueKey('api-auth-oauth-client-id'),
+            controller: _oauthClientId,
+            onChanged: (value) =>
+                _mutate((draft) => draft.auth.oauthClientId = value),
+          ),
+          _labelledField(
+            'Client secret',
+            key: const ValueKey('api-auth-oauth-client-secret'),
+            controller: _oauthClientSecret,
+            onChanged: (value) =>
+                _mutate((draft) => draft.auth.oauthClientSecret = value),
+          ),
+          _labelledField(
+            'Scope',
+            key: const ValueKey('api-auth-oauth-scope'),
+            controller: _oauthScope,
+            onChanged: (value) =>
+                _mutate((draft) => draft.auth.oauthScope = value),
+          ),
+          const HtkLabel('Grant'),
+          const SizedBox(height: HtkSpace.x1),
+          Row(
+            children: [
+              HtkButton(
+                key: const ValueKey('api-auth-oauth-client-credentials'),
+                label: 'Client credentials',
+                kind: draft.auth.oauthGrant == ApiOAuth2Grant.clientCredentials
+                    ? HtkButtonKind.outline
+                    : HtkButtonKind.quiet,
+                onPressed: () => _mutate(
+                  (draft) =>
+                      draft.auth.oauthGrant = ApiOAuth2Grant.clientCredentials,
+                ),
+              ),
+              const SizedBox(width: 4),
+              HtkButton(
+                key: const ValueKey('api-auth-oauth-password'),
+                label: 'Password',
+                kind: draft.auth.oauthGrant == ApiOAuth2Grant.password
+                    ? HtkButtonKind.outline
+                    : HtkButtonKind.quiet,
+                onPressed: () => _mutate(
+                  (draft) => draft.auth.oauthGrant = ApiOAuth2Grant.password,
+                ),
+              ),
+            ],
+          ),
+          if (draft.auth.oauthGrant == ApiOAuth2Grant.password) ...[
+            const SizedBox(height: HtkSpace.x2),
+            _labelledField(
+              'Resource username',
+              key: const ValueKey('api-auth-oauth-username'),
+              controller: _username,
+              onChanged: (value) =>
+                  _mutate((draft) => draft.auth.username = value),
+            ),
+            _labelledField(
+              'Resource password',
+              key: const ValueKey('api-auth-oauth-password-value'),
+              controller: _password,
+              onChanged: (value) =>
+                  _mutate((draft) => draft.auth.password = value),
+            ),
+          ],
+          Text(
+            'The token is requested on Send with the form-urlencoded '
+            'RequestSpec and cached in memory until expires_in.',
+            style: HtkType.body.copyWith(color: c.textTertiary),
+          ),
+        ],
       ],
     );
   }
 
   static String _authLabel(ApiAuthType type) => switch (type) {
+    ApiAuthType.inherit => 'Inherit',
     ApiAuthType.none => 'None',
     ApiAuthType.basic => 'Basic',
     ApiAuthType.bearer => 'Bearer',
+    ApiAuthType.apiKey => 'API key',
+    ApiAuthType.oauth2 => 'OAuth 2.0',
+    ApiAuthType.digest => 'Digest',
   };
 
   Widget _buildSettingsTab(ApiRequest draft, HtkPalette c) {
@@ -1522,6 +1880,32 @@ class _ApiClientPageState extends State<ApiClientPage> {
           value: settings.verifyTls,
           onChanged: (value) =>
               _mutate((draft) => draft.spec.settings.verifyTls = value),
+        ),
+        _toggleRow(
+          key: const ValueKey('api-cookies'),
+          label: 'Cookie jar (per collection)',
+          value: settings.cookies,
+          onChanged: (value) =>
+              _mutate((draft) => draft.spec.settings.cookies = value),
+        ),
+        const SizedBox(height: HtkSpace.x1),
+        Row(
+          children: [
+            const HtkLabel('Cookie context'),
+            const SizedBox(width: HtkSpace.x2),
+            Expanded(
+              child: Text(
+                widget.controller.selectedCollection?.id ?? '—',
+                key: const ValueKey('api-context-id'),
+                style: HtkType.numeric.copyWith(color: c.textSecondary),
+              ),
+            ),
+          ],
+        ),
+        Text(
+          'context_id travels in the RequestSpec so the daemon can keep a '
+          'cookie jar per collection.',
+          style: HtkType.body.copyWith(color: c.textTertiary, fontSize: 11),
         ),
         const SizedBox(height: HtkSpace.x2),
         const HtkLabel('HTTP version'),
@@ -2335,6 +2719,363 @@ class _KeyValueControllers {
   void dispose() {
     name.dispose();
     value.dispose();
+  }
+}
+
+class _MultipartEditor extends StatefulWidget {
+  const _MultipartEditor({
+    super.key,
+    required this.fields,
+    required this.onChanged,
+  });
+
+  final List<ApiMultipartField> fields;
+  final ValueChanged<List<ApiMultipartField>> onChanged;
+
+  @override
+  State<_MultipartEditor> createState() => _MultipartEditorState();
+}
+
+class _MultipartEditorState extends State<_MultipartEditor> {
+  final Map<String, _MultipartControllers> _controllers = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _syncControllers();
+  }
+
+  @override
+  void didUpdateWidget(_MultipartEditor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncControllers();
+  }
+
+  void _syncControllers() {
+    final ids = {for (final field in widget.fields) field.id};
+    for (final id in _controllers.keys.toList()) {
+      if (!ids.contains(id)) _controllers.remove(id)?.dispose();
+    }
+    for (final field in widget.fields) {
+      final controllers = _controllers.putIfAbsent(
+        field.id,
+        () => _MultipartControllers(field),
+      );
+      controllers.sync(field);
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final controllers in _controllers.values) {
+      controllers.dispose();
+    }
+    super.dispose();
+  }
+
+  List<ApiMultipartField> _copy() => [
+    for (final field in widget.fields) field.copy(),
+  ];
+
+  void _update(int index, void Function(ApiMultipartField field) change) {
+    final fields = _copy();
+    change(fields[index]);
+    widget.onChanged(fields);
+  }
+
+  void _move(int index, int delta) {
+    final target = index + delta;
+    if (target < 0 || target >= widget.fields.length) return;
+    final fields = _copy();
+    final field = fields.removeAt(index);
+    fields.insert(target, field);
+    widget.onChanged(fields);
+  }
+
+  void _add({required bool file}) {
+    final fields = _copy()
+      ..add(ApiMultipartField(name: '', isFile: file, value: '', path: ''));
+    widget.onChanged(fields);
+  }
+
+  void _remove(int index) {
+    final fields = _copy()..removeAt(index);
+    _controllers.remove(widget.fields[index].id)?.dispose();
+    widget.onChanged(fields);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Expanded(
+          child: ListView(
+            key: const ValueKey('api-multipart-list'),
+            padding: const EdgeInsets.symmetric(
+              horizontal: HtkSpace.x3,
+              vertical: HtkSpace.x1,
+            ),
+            children: [
+              for (var index = 0; index < widget.fields.length; index++)
+                _row(c, index),
+              if (widget.fields.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: HtkSpace.x3),
+                  child: Text(
+                    'No fields yet. Add text or file rows.',
+                    style: HtkType.body.copyWith(color: c.textTertiary),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        const Hairline(),
+        Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: HtkSpace.x3,
+            vertical: HtkSpace.x1,
+          ),
+          child: Row(
+            children: [
+              HtkButton(
+                key: const ValueKey('api-multipart-add-text'),
+                label: 'Add text',
+                onPressed: () => _add(file: false),
+              ),
+              const SizedBox(width: 4),
+              HtkButton(
+                key: const ValueKey('api-multipart-add-file'),
+                label: 'Add file',
+                onPressed: () => _add(file: true),
+              ),
+              const Spacer(),
+              Text(
+                'multipart/form-data',
+                style: HtkType.pill.copyWith(color: c.textTertiary),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _row(HtkPalette c, int index) {
+    final field = widget.fields[index];
+    final controllers = _controllers[field.id]!;
+    final missing =
+        field.isFile &&
+        field.enabled &&
+        field.name.isNotEmpty &&
+        field.path.trim().isNotEmpty &&
+        !field.path.trim().startsWith('~') &&
+        !File(field.path.trim()).existsSync();
+    return Container(
+      key: ValueKey('api-multipart-field-${field.id}'),
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: c.hairline)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              HtkToggle(
+                key: ValueKey('api-multipart-enabled-${field.id}'),
+                value: field.enabled,
+                semanticLabel: field.enabled ? 'Disable row' : 'Enable row',
+                onChanged: (value) =>
+                    _update(index, (field) => field.enabled = value),
+              ),
+              const SizedBox(width: 4),
+              GestureDetector(
+                key: ValueKey('api-multipart-type-${field.id}'),
+                behavior: HitTestBehavior.opaque,
+                onTap: () => _update(index, (field) {
+                  field.isFile = !field.isFile;
+                  if (field.isFile) field.value = '';
+                }),
+                child: Container(
+                  width: 46,
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  decoration: BoxDecoration(
+                    color: field.isFile
+                        ? c.info.withValues(alpha: 0.12)
+                        : const Color(0x00000000),
+                    border: Border.all(
+                      color: field.isFile ? c.info : c.hairline,
+                    ),
+                    borderRadius: const BorderRadius.all(HtkRadius.control),
+                  ),
+                  child: Text(
+                    field.isFile ? 'file' : 'text',
+                    textAlign: TextAlign.center,
+                    style: HtkType.pill.copyWith(
+                      color: field.isFile ? c.info : c.textTertiary,
+                      fontSize: 9,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 4),
+              SizedBox(
+                width: 150,
+                child: HtkTextField(
+                  key: ValueKey('api-multipart-name-${field.id}'),
+                  controller: controllers.name,
+                  placeholder: 'field name',
+                  onChanged: (value) =>
+                      _update(index, (field) => field.name = value),
+                ),
+              ),
+              const SizedBox(width: 4),
+              Expanded(
+                child: HtkTextField(
+                  key: ValueKey('api-multipart-value-${field.id}'),
+                  controller: field.isFile
+                      ? controllers.path
+                      : controllers.value,
+                  placeholder: field.isFile ? '/tmp/a.txt' : 'value',
+                  onChanged: (value) => _update(
+                    index,
+                    (field) =>
+                        field.isFile ? field.path = value : field.value = value,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 2),
+              _iconButton(
+                key: ValueKey('api-multipart-up-${field.id}'),
+                icon: HtkIcon.chevronRight,
+                rotate: -1.5707963267948966,
+                color: index == 0 ? c.textTertiary : c.textSecondary,
+                onTap: index == 0 ? null : () => _move(index, -1),
+              ),
+              _iconButton(
+                key: ValueKey('api-multipart-down-${field.id}'),
+                icon: HtkIcon.chevronRight,
+                rotate: 1.5707963267948966,
+                color: index == widget.fields.length - 1
+                    ? c.textTertiary
+                    : c.textSecondary,
+                onTap: index == widget.fields.length - 1
+                    ? null
+                    : () => _move(index, 1),
+              ),
+              GestureDetector(
+                key: ValueKey('api-multipart-remove-${field.id}'),
+                behavior: HitTestBehavior.opaque,
+                onTap: () => _remove(index),
+                child: Padding(
+                  padding: const EdgeInsets.all(HtkSpace.x1),
+                  child: HtkGlyph(
+                    HtkIcon.close,
+                    size: 12,
+                    color: c.textTertiary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (field.isFile)
+            Padding(
+              padding: const EdgeInsets.only(left: 52, top: 3),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 150,
+                    child: HtkTextField(
+                      key: ValueKey('api-multipart-filename-${field.id}'),
+                      controller: controllers.filename,
+                      placeholder: 'filename override',
+                      onChanged: (value) =>
+                          _update(index, (field) => field.filename = value),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  SizedBox(
+                    width: 170,
+                    child: HtkTextField(
+                      key: ValueKey('api-multipart-content-type-${field.id}'),
+                      controller: controllers.contentType,
+                      placeholder: 'content type',
+                      onChanged: (value) =>
+                          _update(index, (field) => field.contentType = value),
+                    ),
+                  ),
+                  const SizedBox(width: HtkSpace.x2),
+                  if (missing)
+                    Text(
+                      'File not found',
+                      key: ValueKey('api-multipart-missing-${field.id}'),
+                      style: HtkType.body.copyWith(
+                        color: c.danger,
+                        fontSize: 11,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _iconButton({
+    required Key key,
+    required HtkIcon icon,
+    required double rotate,
+    required Color color,
+    required VoidCallback? onTap,
+  }) {
+    return GestureDetector(
+      key: key,
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.all(3),
+        child: Transform.rotate(
+          angle: rotate,
+          child: HtkGlyph(icon, size: 11, color: color),
+        ),
+      ),
+    );
+  }
+}
+
+class _MultipartControllers {
+  _MultipartControllers(ApiMultipartField field)
+    : name = TextEditingController(text: field.name),
+      value = TextEditingController(text: field.value),
+      path = TextEditingController(text: field.path),
+      filename = TextEditingController(text: field.filename),
+      contentType = TextEditingController(text: field.contentType);
+
+  final TextEditingController name;
+  final TextEditingController value;
+  final TextEditingController path;
+  final TextEditingController filename;
+  final TextEditingController contentType;
+
+  void sync(ApiMultipartField field) {
+    if (name.text != field.name) name.text = field.name;
+    if (value.text != field.value) value.text = field.value;
+    if (path.text != field.path) path.text = field.path;
+    if (filename.text != field.filename) filename.text = field.filename;
+    if (contentType.text != field.contentType) {
+      contentType.text = field.contentType;
+    }
+  }
+
+  void dispose() {
+    name.dispose();
+    value.dispose();
+    path.dispose();
+    filename.dispose();
+    contentType.dispose();
   }
 }
 

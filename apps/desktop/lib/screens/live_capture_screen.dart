@@ -20,6 +20,7 @@ import '../design/tokens.dart';
 import '../design/tooltip.dart';
 import '../src/app_version.dart';
 import '../src/api/api_models.dart';
+import '../src/api/api_secrets.dart';
 import '../src/api/api_workspace.dart';
 import '../src/daemon/daemon_launcher.dart';
 import '../src/daemon/daemon_supervisor.dart';
@@ -122,8 +123,13 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   _Section _section = _Section.capture;
 
   /// Collections, drafts, the last send and history. Owned here so switching
-  /// rail sections does not discard a half-written request.
-  late final ApiWorkspaceController _api = ApiWorkspaceController();
+  /// rail sections does not discard a half-written request. Secrets go to the
+  /// macOS Keychain through the shell channel.
+  late final ApiWorkspaceController _api = ApiWorkspaceController(
+    secretStore: _shell.canStoreSecrets
+        ? KeychainSecretStore(_shell)
+        : MemorySecretStore(),
+  );
 
   /// Scroll offset of the capture list when the rail leaves Capture, restored
   /// when it returns so navigation does not jump to the top.

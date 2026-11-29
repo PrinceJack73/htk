@@ -5,9 +5,9 @@ environments, tests and collection runs, alongside HTK's capture/proxy tooling.
 
 | | |
 |---|---|
-| **Status** | Phase 1 complete — core + API page merged, verified against the installed daemon; shipping in `0.4.0`. Phase 2 core transport (multipart/GraphQL, cookie jar, Digest) landed on `api2-core` |
+| **Status** | Phase 2 core/UI/assertions merged — host wiring, secret redaction and the `0.5.0` build pending |
+| **Baseline** | `fd560a0`, app `0.4.0+5` |
 | **Baseline** | `c90b8aa` (RPC contract), app `0.3.1+4` |
-| **Last updated** | 2026-11-29 |
 | **Owner** | TBD |
 | **Last updated** | 2026-11-29 |
 | **Related** | [`PLAN.md`](../../PLAN.md), [`docs/phase-1`](../phase-1/README.md), [`docs/phase-2`](../phase-2/README.md), [`docs/design/ui-direction.md`](../design/ui-direction.md) |
@@ -190,34 +190,82 @@ request for h1/h2/h3; round-trip a Postman collection.
 **Estimate:** ~2 engineer-weeks · **Exit:** a realistic multi-environment
 collection can be run with secrets and tests, without scripts.
 
-- [ ] Variable resolution with precedence: request → environment → collection →
+- [x] Variable resolution with precedence: request → environment → collection →
       globals; `{{var}}` in URL/params/headers/body/auth; unresolved-variable
-      warnings.
-- [ ] Environment editor and selector; per-environment secret values in the
+      warnings. (`lib/src/api/api_variables.dart`; unresolved names stay
+      literal and are listed in the builder; `\{{name}}` escapes a literal.)
+- [x] Environment editor and selector; per-environment secret values in the
       macOS Keychain; masked display and no secret logging.
-- [ ] Auth: Basic, Bearer, API key (header/query), OAuth 2.0 client
+      (`~/.htk/api-environments/<id>.json`, globals in
+      `~/.htk/api-globals.json`; `htk/shell` `secretSet/secretGet/secretDelete`
+      with service = bundle id; Postman Environment import/export.)
+- [x] Auth: Basic, Bearer, API key (header/query), OAuth 2.0 client
       credentials/password, Digest; inherit from folder/collection.
-      **Core Digest is done** (`auth:{"type":"digest","username","password"}`,
-      RFC 7616 MD5/SHA-256, `qop=auth` and legacy no-qop); the desktop auth
-      editor and inheritance remain.
-- [ ] Cookie jar per collection/environment; redirect policy; per-request TLS
-      verification and proxy-bypass override. **Core jar is done**
-      (`settings.cookies`, `context_id`, `~/.htk/api-cookies.json`); the UI
-      selector and proxy-bypass toggle remain.
-- [ ] Body modes: multipart/form-data (files), binary base64, GraphQL.
+      (Basic/Bearer/API-key resolve to headers/query rows in the desktop;
+      OAuth exchanges a token through `SendApiRequest` and caches it in memory
+      until `expires_in`; Digest travels as `auth` in the RequestSpec and the
+      core computes the RFC 7616 MD5/SHA-256 response with one retry.)
+- [x] Cookie jar per collection/environment; redirect policy; per-request TLS
+      verification. (`settings.cookies` + `context_id` are sent by the desktop;
+      the core persists `~/.htk/api-cookies.json` with domain/path/secure/expiry
+      rules. A proxy-bypass toggle is not needed because API requests are direct.)
+- [x] Body modes: multipart/form-data (files), binary base64, GraphQL.
+      (Multipart fields carry path/filename/content-type; GraphQL serializes
+      `{query, variables}` into `body.text`.)
 - [x] Declarative assertions core and standalone Tests view: status
       (equals/range/class/one-of), response time (less than/at most), header
       (exists/equals/contains), body (text contains/structural JSON equality/
       JSON-path exists/equals/contains) and content type; pass/fail with
       expected/actual and a passed/failed summary. (`lib/src/api/assertions.dart`,
-      `lib/screens/api_tests_view.dart`.) **Host wiring into the API page and
-      persistence of request assertions remain pending.**
-- [x] Multipart and GraphQL core bodies (`body.mode:"multipart"` with text/file
-      fields, `body.mode:"graphql"`); the desktop body editor lands with the
-      environments/auth UI work.
-- [ ] Postman import for environments and common auth/test shapes.
-- [ ] Tests for variable precedence, secret storage, each auth flow against a
+      `lib/screens/api_tests_view.dart`.)
+- [ ] Host wiring: mount the Tests tab, persist assertions in the request
+      document, and run them after each send.
+- [x] Postman import for environments and common auth/body shapes.
+      (Environment documents import secret flags; collection import maps
+      API-key/OAuth 2.0/Digest auth and multipart/GraphQL bodies. Postman
+      JavaScript tests are not imported.)
+- [ ] Secret redaction: the daemon history must never persist resolved
+      Authorization/Cookie values, Digest passwords or OAuth tokens.
+- [x] Tests for variable precedence, secret storage, each auth flow against a
+
       local origin, assertions and component tests.
+      (Unit/widget coverage for precedence, masking/export omission, Keychain
+      shell calls, API-key/basic/bearer/digest headers, OAuth token
+      cache/expiry/failure, environment store round-trips, multipart/GraphQL
+      serialization and the exact RequestSpec including `context_id`,
+      `cookies` and `auth`; live-origin auth tests remain with the core agent.)
+
+#### Phase 2 desktop semantics (implemented)
+
+- **Variable precedence** is request → environment → collection → globals.
+  Every string in method, URL, params, headers, body (including multipart rows
+  and GraphQL), auth and settings is substituted once before send. Unknown
+  names stay as literal `{{name}}` and are listed in the builder; `\{{name}}`
+  produces a literal `{{name}}`.
+- **Secrets** live only in the macOS Keychain (`htk/shell` `secretSet/Get/Delete`,
+  service = bundle id, account `api.environment.<envId>.<key>`,
+  `api.globals.<key>` or `api.request.<requestId>.<key>`). Environment and
+  globals JSON, Postman exports, and the UI after Save only ever contain the
+  empty value + `secret: true`; the editor shows `••••`. A secret requested by
+  a send is read at send time and discarded from the resolved document.
+- **Auth inheritance** is explicit: `Inherit` uses the collection auth, `None`
+  disables auth even when the collection has one. Basic/Bearer/API-key become
+  Authorization/header/query rows in the UI; OAuth 2.0 exchanges its token with
+  a form-urlencoded `SendApiRequest` and caches it in memory until
+  `expires_in`; Digest is the only type passed through as `auth`.
+- **Body modes**: Multipart rows carry text or file (`path`, optional
+  `filename` and `content_type`); GraphQL sends
+  `body: {"mode":"graphql","text":"{\"query\":…,\"variables\":…}"}`.
+- **Settings/context**: the desktop sends `settings.cookies` (default true) and
+  top-level `context_id` = collection id.
+
+Known caveats: the installed daemon built from the current core only parses
+`none/raw/json/base64` bodies and ignores `context_id`/`cookies`/`auth`; a send
+of a multipart/GraphQL request needs the Phase 2 core sender. The daemon also
+records the exact resolved RequestSpec in API history, so a secret that was
+resolved for a send is present in the daemon-side history document (the UI
+masks values it knows about in history rows). Redaction belongs to the core
+history writer.
 
 ### Phase 3 — Collection runner and scripts
 

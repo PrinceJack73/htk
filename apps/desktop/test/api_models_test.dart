@@ -59,12 +59,33 @@ void main() {
       expect(request.spec.headers.last.enabled, isFalse);
     });
 
+    test('v1 documents migrate auth none to inherit', () {
+      final collection = ApiCollection.fromJson({
+        'version': 1,
+        'auth': {'type': 'bearer', 'token': 'tok'},
+        'items': [
+          {
+            'type': 'request',
+            'name': 'Old',
+            'method': 'GET',
+            'url': 'https://api.test',
+            'auth': {'type': 'none'},
+          },
+        ],
+      });
+      expect(collection.requests.single.auth.type, ApiAuthType.inherit);
+      expect(
+        collection.requests.single.toSendJson(collection: collection),
+        isA<Map>(),
+      );
+    });
+
     test('tolerates a bad item and unknown enum values with warnings', () {
       final warnings = <String>[];
       final collection = ApiCollection.fromJson({
         'version': 99,
         'name': 'Mixed',
-        'auth': {'type': 'oauth2'},
+        'auth': {'type': 'hawk'},
         'items': [
           'not an object',
           {'type': 'request', 'name': 'Good', 'method': 'GET'},
@@ -72,7 +93,7 @@ void main() {
             'type': 'request',
             'name': 'Bad body',
             'method': 'POST',
-            'body': {'mode': 'graphql', 'text': '{}'},
+            'body': {'mode': 'csv', 'text': 'a,b'},
           },
         ],
       }, warnings: warnings);
@@ -89,6 +110,7 @@ void main() {
   group('RequestSpec', () {
     test('serializes the daemon contract exactly', () {
       final collection = ApiCollection(
+        id: 'col_1',
         auth: ApiAuth(type: ApiAuthType.bearer, token: 'tok'),
       );
       final request = ApiRequest(
@@ -124,7 +146,9 @@ void main() {
           'max_redirects': 5,
           'http_version': 'auto',
           'verify_tls': true,
+          'cookies': true,
         },
+        'context_id': 'col_1',
       });
     });
 
