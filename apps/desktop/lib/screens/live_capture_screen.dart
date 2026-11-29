@@ -232,12 +232,19 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         source.dispose();
         return;
       }
+      final previous = _source;
       source.addListener(_onSourceChanged);
       setState(() {
         _source = source;
         _connecting = false;
+        _error = null;
         _bodyExchangeId = source.selectedId;
       });
+      if (previous != null && !identical(previous, source)) {
+        previous.removeListener(_onSourceChanged);
+        previous.dispose();
+      }
+      _supervisorRetried = false;
       _lastRowCount = source.rows.length;
       _syncPausePolling();
       unawaited(_syncShell());
@@ -349,12 +356,23 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     await _shell.terminateApp();
   }
 
+  /// True while the bundled daemon is still coming up. The first connect can
+  /// race the supervisor, and the resulting gRPC error would flash before the
+  /// automatic retry; show the starting state instead.
+  bool get _daemonStarting =>
+      _supervisor.starting ||
+      _supervisor.phase == DaemonSupervisorPhase.starting;
+
   void _onSupervisorChanged() {
     if (!mounted) return;
+    // The phase drives the onboarding copy (starting vs failed), so rebuild
+    // when it changes even if no retry is needed.
+    setState(() {});
     unawaited(_syncShell());
-    final supervised = _supervisor.running || _supervisor.owned;
-    if (!supervised) {
-      _supervisorRetried = false;
+    if (!_supervisor.running) {
+      // Wait for readiness: retrying while the daemon is still binding would
+      // spend the one automatic retry on another failure.
+      if (!_supervisor.owned) _supervisorRetried = false;
       return;
     }
     final source = _source;
@@ -1438,18 +1456,22 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
 
     if (needsOnboarding) {
       final connected = source?.connected ?? false;
+      // A cold start races the supervisor: the first connect fails while the
+      // bundled daemon is still binding. Present that as "starting" rather
+      // than flashing the gRPC error before the automatic retry.
+      final daemonStarting = _daemonStarting && !connected;
       return DaemonConnectPanel(
         connected: connected,
-        reconnecting: source?.reconnecting ?? false,
-        busy: _connecting || _startingDaemon || _setupBusy,
-        starting: _startingDaemon,
+        reconnecting: (source?.reconnecting ?? false) && !daemonStarting,
+        busy: _connecting || _startingDaemon || daemonStarting || _setupBusy,
+        starting: _startingDaemon || daemonStarting,
         trusted: _trusted,
         proxyEnabled: proxyOn,
         service: _service,
         daemonLabel: daemon == null
             ? '127.0.0.1:8090'
             : '${daemon.proxyHost}:${daemon.proxyPort}',
-        error: _error ?? source?.error,
+        error: daemonStarting ? null : (_error ?? source?.error),
         onStartDaemon: () => unawaited(_startDaemon()),
         onRetry: source != null ? () => unawaited(source.reconnect()) : _retry,
         onTrust: connected ? () => unawaited(_toggleTrust()) : null,

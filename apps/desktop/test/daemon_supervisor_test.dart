@@ -170,7 +170,10 @@ void main() {
       );
       addTearDown(supervisor.dispose);
 
-      final result = await supervisor.ensureRunning(port: 8091);
+      final pending = supervisor.ensureRunning(port: 8091);
+      expect(supervisor.starting, isTrue);
+      final result = await pending;
+      expect(supervisor.starting, isFalse);
 
       expect(result.started, isTrue);
       expect(result.owned, isTrue);

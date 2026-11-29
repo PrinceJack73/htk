@@ -12,6 +12,7 @@ import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/capture_row.dart';
 import 'package:htk_desktop/screens/live_capture_screen.dart';
 import 'package:htk_desktop/src/daemon/daemon_launcher.dart';
+import 'package:htk_desktop/src/daemon/daemon_supervisor.dart';
 import 'package:htk_desktop/screens/paused_overlay.dart';
 import 'package:htk_desktop/screens/rules_overlay.dart';
 import 'package:htk_desktop/src/daemon/htk_client.dart';
@@ -523,6 +524,8 @@ Widget _liveScreen(
   String? viewsPath,
   MonacoController? bodyController,
   AppShell? appShell,
+  DaemonSupervisor? supervisor,
+  Future<LiveCaptureSource> Function()? connect,
 }) => HtkThemeScope(
   brightness: Brightness.dark,
   child: Directionality(
@@ -530,16 +533,49 @@ Widget _liveScreen(
     child: MediaQuery(
       data: const MediaQueryData(size: Size(1440, 900)),
       child: LiveCaptureScreen(
-        connect: () async => source,
+        connect: connect ?? () async => source,
         system: system ?? _FakeSystem(),
         monacoEnabled: false,
         bodyController: bodyController,
         viewsPath: viewsPath,
         appShell: appShell,
+        daemonSupervisor: supervisor,
       ),
     ),
   ),
 );
+
+class _FakeSink implements IOSink {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+/// Daemon process stand-in for the cold-start supervisor test.
+class _FakeDaemonProcess implements Process {
+  _FakeDaemonProcess(this.pid);
+
+  @override
+  final int pid;
+  final Completer<int> _exit = Completer<int>();
+
+  @override
+  Stream<List<int>> get stdout => const Stream<List<int>>.empty();
+
+  @override
+  Stream<List<int>> get stderr => const Stream<List<int>>.empty();
+
+  @override
+  IOSink get stdin => _FakeSink();
+
+  @override
+  Future<int> get exitCode => _exit.future;
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    if (!_exit.isCompleted) _exit.complete(0);
+    return true;
+  }
+}
 
 /// Editable Monaco controller stand-in: the WebView is unavailable in widget
 /// tests, but replay still reads the same controller interface.
@@ -4089,6 +4125,83 @@ void main() {
     final calls = client.statusCalls;
     await tester.pump(const Duration(seconds: 60));
     expect(client.statusCalls, calls, reason: 'no retries after dispose');
+  });
+
+  testWidgets('cold start shows Starting, not the first connect gRPC error', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final dir = Directory.systemTemp.createTempSync('htk-cold-start-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final bundle = '${dir.path}/HTK.app';
+    File('$bundle/Contents/Resources/bin/htk').createSync(recursive: true);
+    var probes = 0;
+    final ready = Completer<bool>();
+    final supervisor = DaemonSupervisor(
+      resolvedExecutable: '$bundle/Contents/MacOS/htk_desktop',
+      environment: {'HOME': dir.path},
+      home: dir.path,
+      startProcess: (executable, arguments) async => _FakeDaemonProcess(4242),
+      probePort: (host, port) async {
+        probes++;
+        // First probe: nothing is listening yet. Readiness then waits for the
+        // test, keeping the supervisor in its starting state.
+        return probes == 1 ? false : ready.future;
+      },
+      runProcess: (executable, arguments) async =>
+          ProcessResult(0, 0, 'htk 0.1.0\n', ''),
+      logPath: '${dir.path}/daemon.managed.log',
+      readinessPollInterval: const Duration(milliseconds: 1),
+    );
+    addTearDown(supervisor.dispose);
+
+    // The first connect races the daemon and fails; the second succeeds.
+    final offlineClient = _FakeClient()..statusFailures = 100;
+    final offline = LiveCaptureSource(offlineClient);
+    final client = _FakeClient();
+    final online = LiveCaptureSource(client);
+    await online.start();
+    var calls = 0;
+
+    // Match the app: the supervisor begins its attempt before the first frame.
+    final starting = supervisor.ensureRunning();
+    await tester.pumpWidget(
+      _liveScreen(
+        online,
+        supervisor: supervisor,
+        connect: () async {
+          calls++;
+          if (calls == 1) {
+            await offline.start();
+            return offline;
+          }
+          return online;
+        },
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    // The failed first attempt must not flash its gRPC error.
+    expect(find.textContaining('daemon offline'), findsNothing);
+    expect(find.textContaining('Starting htk daemon'), findsOneWidget);
+
+    // The bundled daemon becomes ready and the screen retries once.
+    ready.complete(true);
+    await starting;
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+
+    expect(calls, 2);
+    expect(find.textContaining('daemon offline'), findsNothing);
+    expect(find.textContaining('Starting htk daemon'), findsNothing);
+    expect(find.textContaining('capture'), findsWidgets);
+    expect(online.connected, isTrue);
   });
 
   testWidgets('settings toggles drive the native app shell', (tester) async {

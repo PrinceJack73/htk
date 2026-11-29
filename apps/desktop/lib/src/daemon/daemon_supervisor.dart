@@ -167,6 +167,10 @@ class DaemonSupervisor extends ChangeNotifier {
       _phase == DaemonSupervisorPhase.runningOwned ||
       _phase == DaemonSupervisorPhase.runningExternal;
 
+  /// True while an [ensureRunning] attempt is still in flight, including the
+  /// initial probe before the phase moves to `starting`.
+  bool get starting => _inFlight != null;
+
   /// True when this supervisor started the current daemon process.
   bool get owned => _process != null;
 

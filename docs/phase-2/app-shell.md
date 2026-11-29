@@ -22,7 +22,10 @@ missing (plain `flutter run`, tests) it falls back, in order, to `HTK_BIN`,
 
 `main()` calls `ensureRunning()` once at startup, in the background. The capture
 screen retries its first connect when the supervisor reports a daemon ready, so
-a cold start lands on capture instead of the first-run panel.
+a cold start lands on capture instead of the first-run panel. While that attempt
+is in flight (`DaemonSupervisor.starting`) the onboarding panel shows
+**Starting htk daemon…** and suppresses the first connect's transient gRPC
+error, which otherwise flashes for about a second before the retry succeeds.
 
 ### Ownership rules
 
