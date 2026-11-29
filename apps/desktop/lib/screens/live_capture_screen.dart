@@ -31,6 +31,7 @@ import 'body_inspector_view.dart';
 import 'capture_filter_bar.dart';
 import 'capture_row.dart';
 import 'daemon_connect_panel.dart';
+import 'har_import_page.dart';
 import 'frame_list.dart';
 import 'rules_overlay.dart';
 import 'paused_overlay.dart';
@@ -46,7 +47,7 @@ enum _BodyMode { view, edit }
 
 /// Top-level content selected by the rail. Capture keeps the list + inspector;
 /// every other section replaces the content area with a page (no modal scrim).
-enum _Section { capture, rules, paused, system, devices, settings }
+enum _Section { capture, rules, paused, system, devices, settings, harImport }
 
 class LiveCaptureScreen extends StatefulWidget {
   const LiveCaptureScreen({
@@ -474,11 +475,25 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       case _Section.rules:
       case _Section.devices:
       case _Section.settings:
+      case _Section.harImport:
         break;
     }
   }
 
   void _showCapture() => _selectSection(_Section.capture);
+
+  Future<void> _selectImportedSession(
+    LiveCaptureSource source,
+    String sessionId,
+  ) async {
+    try {
+      await source.refreshSessions();
+      await source.selectSession(sessionId);
+    } catch (exception) {
+      if (!mounted) return;
+      setState(() => _error = '$exception');
+    }
+  }
 
   /// Open the System page (formerly the setup modal) and refresh its status.
   Future<void> _openSystem() async {
@@ -1153,6 +1168,12 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                     setState(() => _sessionsOpen = false);
                   },
                   onClose: () => setState(() => _sessionsOpen = false),
+                  onImportHar: () {
+                    setState(() {
+                      _sessionsOpen = false;
+                      _section = _Section.harImport;
+                    });
+                  },
                 ),
               ),
             if (_viewsOpen && _section == _Section.capture)
@@ -1193,6 +1214,23 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           client: source.client,
           embedded: true,
           onClose: _showCapture,
+        );
+      case _Section.harImport:
+        if (source == null) {
+          return const _EmptyState(
+            title: 'Import unavailable',
+            detail: 'Connect to the daemon to import a HAR.',
+          );
+        }
+        return HarImportPage(
+          key: const ValueKey('har-import-page'),
+          onImport: (request) => importHarWithClient(source.client, request),
+          onImported: (outcome) {
+            // Leave the import page immediately; the new session loads in the
+            // background so a slow refresh cannot strand the user here.
+            setState(() => _section = _Section.capture);
+            unawaited(_selectImportedSession(source, outcome.sessionId));
+          },
         );
       case _Section.paused:
         if (source == null) {
@@ -3829,11 +3867,13 @@ class _SessionsOverlay extends StatefulWidget {
     required this.source,
     required this.onSelect,
     required this.onClose,
+    required this.onImportHar,
   });
 
   final LiveCaptureSource? source;
   final ValueChanged<String> onSelect;
   final VoidCallback onClose;
+  final VoidCallback onImportHar;
 
   @override
   State<_SessionsOverlay> createState() => _SessionsOverlayState();
@@ -3956,6 +3996,13 @@ class _SessionsOverlayState extends State<_SessionsOverlay> {
                   children: [
                     const HtkLabel('Sessions'),
                     const Spacer(),
+                    HtkButton(
+                      label: 'Import HAR',
+                      key: const ValueKey('session-import-har'),
+                      kind: HtkButtonKind.quiet,
+                      onPressed: widget.onImportHar,
+                    ),
+                    const SizedBox(width: HtkSpace.x2),
                     RailButton(icon: HtkIcon.close, onTap: widget.onClose),
                   ],
                 ),

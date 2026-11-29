@@ -3610,6 +3610,48 @@ void main() {
     source.dispose();
   });
 
+  testWidgets('imports a HAR from the session picker', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.text('test'));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('session-import-har')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('har-import-page')), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('har-import-source')),
+      '{"log":{"version":"1.2","entries":[]}}',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('har-import-name')),
+      'Imported',
+    );
+    await tester.tap(find.byKey(const ValueKey('har-import-submit')));
+    await tester.pumpAndSettle();
+    await tester.pump();
+
+    expect(client.lastImportedHar, contains('"log"'));
+    expect(client.lastImportedName, 'Imported');
+    // The imported session is selected and the capture view is restored.
+    expect(find.byKey(const ValueKey('har-import-page')), findsNothing);
+    expect(find.textContaining('requests'), findsWidgets);
+  });
+
   testWidgets('session history offers Load older at the top of the list', (
     tester,
   ) async {
