@@ -54,7 +54,7 @@ pub struct ProxyConfig {
 }
 
 impl ProxyConfig {
-    fn origin_tls(&self) -> Result<Arc<rustls::ClientConfig>> {
+    pub(crate) fn origin_tls(&self) -> Result<Arc<rustls::ClientConfig>> {
         match &self.upstream_tls {
             Some(config) => Ok(Arc::clone(config)),
             None => Ok(Arc::new(client_config()?)),
@@ -1139,6 +1139,55 @@ pub(crate) fn rules_block_h3(matched: &[Rule]) -> bool {
         .any(|rule| rule.mock.is_some() || rule.mock_websocket.is_some())
 }
 
+pub(crate) fn websocket_handshake(
+    path: &str,
+    host: &str,
+    port: u16,
+    tls: bool,
+    headers: &[(String, String)],
+) -> String {
+    let default_port = if tls { 443 } else { 80 };
+    let authority = host_authority(host, port, default_port);
+    let mut out = format!(
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\n         Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: {}\r\n",
+        websocket_key()
+    );
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "connection"
+                | "upgrade"
+                | "content-length"
+                | "transfer-encoding"
+                | "sec-websocket-key"
+                | "sec-websocket-version"
+                | "sec-websocket-accept"
+        ) {
+            continue;
+        }
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(value);
+        out.push_str("\r\n");
+    }
+    out.push_str("\r\n");
+    out
+}
+
+fn websocket_key() -> String {
+    let mut bytes = [0u8; 16];
+    let random = std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut bytes));
+    if random.is_err() {
+        let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        bytes.copy_from_slice(&now.to_be_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
 /// RFC 6455 accept value: base64(SHA-1(key + GUID)).
 fn websocket_accept(key: &str) -> String {
     use sha1::{Digest, Sha1};
@@ -1149,7 +1198,7 @@ fn websocket_accept(key: &str) -> String {
 }
 
 /// One unmasked server-to-client frame (FIN set).
-fn encode_server_websocket_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_server_websocket_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 10);
     out.push(0x80 | (opcode & 0x0f));
     match payload.len() {
@@ -1167,7 +1216,7 @@ fn encode_server_websocket_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn set_or_replace_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
+pub(crate) fn set_or_replace_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
     headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
     headers.push((name.to_string(), value.to_string()));
 }
@@ -2461,7 +2510,7 @@ where
     Ok(total)
 }
 
-async fn write_request<U>(
+pub(crate) async fn write_request<U>(
     upstream: &mut U,
     request: &[u8],
     body: &[u8],
@@ -2957,14 +3006,14 @@ where
 }
 
 /// A newly created upstream connection, after ALPN negotiation.
-enum Negotiated {
+pub(crate) enum Negotiated {
     H1(Upstream),
     H2(h2::client::SendRequest<bytes::Bytes>),
 }
 
 /// Connect, offering h2 when allowed. Origins that decline ALPN (or upgrades,
 /// which need HTTP/1.1) return an [`Upstream`] instead.
-async fn connect_negotiated(
+pub(crate) async fn connect_negotiated(
     host: &str,
     port: u16,
     tls: bool,

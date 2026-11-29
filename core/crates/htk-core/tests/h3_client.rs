@@ -39,6 +39,9 @@ struct H3Reply {
     trailers: Vec<(String, String)>,
 }
 
+/// An RFC 9220 WebSocket tunnel stream (request send side + response recv side).
+type WsStream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+
 impl H3Client {
     async fn connect(addr: SocketAddr, ca_pem: &str) -> Self {
         init_crypto();
@@ -66,7 +69,10 @@ impl H3Client {
             .expect("start h3 connection")
             .await
             .expect("h3 handshake with the proxy");
-        let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(connection))
+        let mut builder = h3::client::builder();
+        builder.enable_extended_connect(true);
+        let (mut driver, sender) = builder
+            .build(h3_quinn::Connection::new(connection))
             .await
             .expect("h3 client handshake");
         tokio::spawn(async move {
@@ -76,6 +82,45 @@ impl H3Client {
             sender,
             _endpoint: endpoint,
         }
+    }
+
+    /// Open an RFC 9220 extended CONNECT for a WebSocket. The returned stream's
+    /// send side carries client frames and its receive side server frames.
+    async fn connect_websocket(
+        &mut self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> (u16, Vec<(String, String)>, WsStream) {
+        let mut builder = http::Request::builder().method("CONNECT").uri(url);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let mut request = builder.body(()).expect("h3 websocket request");
+        request
+            .extensions_mut()
+            .insert(h3::ext::Protocol::WEBSOCKET);
+        let mut stream = self
+            .sender
+            .send_request(request)
+            .await
+            .expect("send h3 websocket CONNECT");
+        // Do not finish: the request send side is the client half of the tunnel.
+        let response = stream
+            .recv_response()
+            .await
+            .expect("h3 websocket response headers");
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        (status, headers, stream)
     }
 
     async fn get(&mut self, url: &str) -> H3Reply {
@@ -696,7 +741,7 @@ async fn h3_client_response_breakpoints_override_and_abort() {
 }
 
 #[tokio::test]
-async fn h3_client_rejects_connect_and_websocket_upgrades() {
+async fn h3_client_rejects_plain_connect_unknown_protocols_and_upgrade_tokens() {
     init_crypto();
     let dir = temp_dir("h3-websocket");
     let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
@@ -705,16 +750,15 @@ async fn h3_client_rejects_connect_and_websocket_upgrades() {
     let mut client = H3Client::connect(proxy.h3, proxy.ca_pem()).await;
     let base = format!("https://127.0.0.1:{}", origin.port());
 
-    // A plain CONNECT is rejected with a clear message.
+    // A plain CONNECT has no `:protocol`; HTTP/3 tunnels are not offered.
     let reply = client
         .request("CONNECT", &format!("{base}/socket"), &[], b"", &[])
         .await;
     assert_eq!(reply.status, 501);
-    assert!(String::from_utf8_lossy(&reply.body).contains("extended CONNECT"));
+    assert!(String::from_utf8_lossy(&reply.body).contains("CONNECT tunnels"));
 
-    // RFC 9220 needs `:protocol=websocket`, which h3 0.0.8 cannot represent; a
-    // CONNECT with a protocol the crate *can* represent is still rejected, so
-    // the limitation is reported and never half-implemented.
+    // Only `:protocol=websocket` is implemented; other extended protocols are
+    // reported rather than half-implemented.
     let reply = client
         .request_with_protocol(
             "CONNECT",
@@ -726,8 +770,14 @@ async fn h3_client_rejects_connect_and_websocket_upgrades() {
         )
         .await;
     assert_eq!(reply.status, 501);
+    assert!(
+        String::from_utf8_lossy(&reply.body).contains(":protocol=webtransport"),
+        "{:?}",
+        String::from_utf8_lossy(&reply.body)
+    );
 
-    // An ordinary h3 request that asks to upgrade is rejected too.
+    // Upgrade/Connection tokens are not valid in HTTP/3; the client must use
+    // extended CONNECT instead.
     let reply = client
         .request(
             "GET",
@@ -738,7 +788,227 @@ async fn h3_client_rejects_connect_and_websocket_upgrades() {
         )
         .await;
     assert_eq!(reply.status, 501);
-    assert!(String::from_utf8_lossy(&reply.body).contains("WebSocket"));
+    assert!(String::from_utf8_lossy(&reply.body).contains("extended CONNECT"));
+}
+
+#[tokio::test]
+async fn h3_client_extended_connect_tunnels_websocket_and_captures_frames() {
+    init_crypto();
+    let dir = temp_dir("h3-client-ws");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let origin = start_h1_websocket_origin(Arc::clone(&origin_ca), Some("chat")).await;
+    let proxy = start_h3_proxy(&dir, trust(origin_ca.ca_pem()), None).await;
+    let mut client = H3Client::connect(proxy.h3, proxy.ca_pem()).await;
+    let base = format!("https://127.0.0.1:{}", origin.port());
+
+    let (status, headers, mut stream) = client
+        .connect_websocket(
+            &format!("{base}/socket"),
+            &[
+                ("sec-websocket-protocol", "chat"),
+                ("origin", "https://app.test"),
+            ],
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(header(&headers, "sec-websocket-protocol"), Some("chat"));
+    assert!(
+        header(&headers, "sec-websocket-accept").is_none(),
+        "RFC 9220 never carries Sec-WebSocket-Accept"
+    );
+
+    // Server greeting arrives as WebSocket frame bytes in a DATA frame.
+    let mut buffered = Vec::new();
+    let (opcode, payload) = read_ws_frame(&mut stream, &mut buffered).await;
+    assert_eq!(opcode, 1);
+    assert_eq!(payload, b"hello ws");
+
+    // Client frame is forwarded to the h1 origin, echoed, and relayed back.
+    stream
+        .send_data(Bytes::from(ws_client_frame(1, b"ping")))
+        .await
+        .expect("send client frame");
+    let (opcode, payload) = read_ws_frame(&mut stream, &mut buffered).await;
+    assert_eq!(opcode, 1);
+    assert_eq!(payload, b"ping");
+
+    // Closing the client half is an orderly stream FIN; the origin replies with
+    // its close frame, which is relayed before the response stream ends.
+    stream
+        .send_data(Bytes::from(ws_client_frame(8, &1000u16.to_be_bytes())))
+        .await
+        .expect("send close");
+    stream.finish().await.expect("finish client half");
+    let (opcode, payload) = read_ws_frame(&mut stream, &mut buffered).await;
+    assert_eq!(opcode, 8);
+    assert_eq!(payload, 1000u16.to_be_bytes());
+
+    let store = Store::open(&dir.join("store")).expect("store");
+    let exchange = wait_for_exchange(&store, "/socket").await;
+    assert_eq!(exchange.status, 101);
+    assert_eq!(exchange.protocol, "http/1.1");
+    assert_eq!(exchange.method, "GET");
+    assert!(
+        exchange.response_headers.iter().any(|(name, value)| name
+            .eq_ignore_ascii_case("sec-websocket-protocol")
+            && value == "chat"),
+        "{:?}",
+        exchange.response_headers
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let frames = store.ws_frames(&exchange.id, 20).expect("frames");
+        if frames.len() >= 3 {
+            assert!(!frames[0].client_to_server);
+            assert_eq!(frames[0].preview, b"hello ws");
+            assert_eq!(frames[1].preview, b"ping");
+            assert!(frames[1].client_to_server);
+            assert!(frames.iter().any(|frame| frame.opcode == 8));
+            // Payloads flow through the normal blob store.
+            let ping = frames[1].payload_blob.as_deref().expect("ping blob");
+            assert_eq!(store.get_blob(ping).expect("blob"), Some(b"ping".to_vec()));
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "websocket frames not captured: {:?}",
+            store.ws_frames(&exchange.id, 20).expect("frames")
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn h3_client_extended_connect_websocket_mock() {
+    init_crypto();
+    let dir = temp_dir("h3-client-ws-mock");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let rules = Arc::new(RuleStore::open(&dir.join("rules.json")).expect("rules"));
+    rules
+        .replace_json(
+            &serde_json::json!({
+                "rules": [{
+                    "name": "ws-mock",
+                    "host": "mockws.test",
+                    "path_regex": "^/socket$",
+                    "mock_websocket": {
+                        "subprotocol": "chat",
+                        "frames": [{"text": "hello"}, {"binary_base64": "AAEC"}]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .expect("save rules");
+    let proxy = start_h3_proxy(&dir, trust(origin_ca.ca_pem()), Some(rules)).await;
+    let mut client = H3Client::connect(proxy.h3, proxy.ca_pem()).await;
+
+    let (status, headers, mut stream) = client
+        .connect_websocket("https://mockws.test/socket", &[])
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(header(&headers, "sec-websocket-protocol"), Some("chat"));
+
+    let mut data = Vec::new();
+    let mut buffered = Vec::new();
+    loop {
+        let Some((opcode, payload)) = read_ws_frame_or_end(&mut stream, &mut buffered).await else {
+            break;
+        };
+        data.extend_from_slice(&ws_server_frame(opcode, &payload));
+        if opcode == 8 {
+            break;
+        }
+    }
+    assert_eq!(
+        data,
+        [
+            ws_server_frame(1, b"hello"),
+            ws_server_frame(2, &[0x00, 0x01, 0x02]),
+            ws_server_frame(8, &1000u16.to_be_bytes())
+        ]
+        .concat(),
+        "scripted frames plus close"
+    );
+
+    let store = Store::open(&dir.join("store")).expect("store");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let recent = store.recent(20).expect("recent");
+        if let Some(exchange) = recent
+            .iter()
+            .find(|exchange| exchange.url.ends_with("/socket"))
+        {
+            assert_eq!(exchange.status, 101);
+            assert_eq!(exchange.protocol, "mock");
+            assert!(exchange
+                .response_headers
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case("upgrade") && value == "websocket"));
+            let frames = store.ws_frames(&exchange.id, 10).expect("frames");
+            if frames.len() >= 3 {
+                assert!(frames.iter().all(|frame| !frame.client_to_server));
+                assert_eq!(frames[0].preview, b"hello");
+                assert_eq!(frames[1].opcode, 2);
+                assert_eq!(frames[1].preview, &[0x00, 0x01, 0x02]);
+                assert_eq!(frames[2].opcode, 8);
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "mock websocket not captured");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn h3_client_websocket_uses_alt_svc_upstream_h3_origin() {
+    init_crypto();
+    let dir = temp_dir("h3-client-ws-upstream");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let (h3_origin, hits) = start_h3_origin(Arc::clone(&origin_ca)).await;
+    let h1_origin = start_h2_origin(Arc::clone(&origin_ca), Some(h3_origin.port())).await;
+    let proxy = start_h3_proxy(&dir, trust(origin_ca.ca_pem()), None).await;
+    let mut client = H3Client::connect(proxy.h3, proxy.ca_pem()).await;
+    let base = format!("https://127.0.0.1:{}", h1_origin.port());
+
+    // Warm the Alt-Svc cache over TCP first.
+    let reply = client.get(&format!("{base}/hello")).await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+    let (status, headers, mut stream) = client
+        .connect_websocket(
+            &format!("{base}/socket"),
+            &[("sec-websocket-protocol", "chat")],
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(header(&headers, "sec-websocket-protocol"), Some("chat"));
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        1,
+        "the WebSocket CONNECT must reach the h3 origin over QUIC"
+    );
+
+    let mut buffered = Vec::new();
+    let (opcode, payload) = read_ws_frame(&mut stream, &mut buffered).await;
+    assert_eq!(opcode, 1);
+    assert_eq!(payload, b"hello h3 ws");
+
+    stream
+        .send_data(Bytes::from(ws_client_frame(1, b"ping")))
+        .await
+        .expect("send client frame");
+    let (opcode, payload) = read_ws_frame(&mut stream, &mut buffered).await;
+    assert_eq!(opcode, 1);
+    assert_eq!(payload, b"ping");
+
+    stream.finish().await.expect("finish client half");
+    let store = Store::open(&dir.join("store")).expect("store");
+    let exchange = wait_for_exchange(&store, "/socket").await;
+    assert_eq!(exchange.status, 101);
+    assert_eq!(exchange.protocol, "h3");
 }
 
 #[tokio::test]
@@ -776,12 +1046,12 @@ async fn h3_client_relays_large_bodies_and_reports_errors_without_panicking() {
     let reply = client.get("https://unknown.invalid/anything").await;
     assert_eq!(reply.status, 502);
 
-    // WebSockets over h3 are explicitly out of scope for v1.
+    // A plain CONNECT (no `:protocol=websocket`) is still a clear 501.
     let reply = client
         .request("CONNECT", &format!("{base}/socket"), &[], b"", &[])
         .await;
     assert_eq!(reply.status, 501);
-    assert!(String::from_utf8_lossy(&reply.body).contains("WebSocket"));
+    assert!(String::from_utf8_lossy(&reply.body).contains("CONNECT"));
 
     // The same h3 connection still works after those failures.
     let reply = client.get(&format!("{base}/hello")).await;
@@ -989,6 +1259,201 @@ async fn start_h1_origin(ca: Arc<Ca>, advertised_h3: Option<u16>) -> SocketAddr 
     addr
 }
 
+/// Start a TLS h1 WebSocket origin: accepts the upgrade, greets, then echoes
+/// every client frame (including a close frame, which is echoed verbatim).
+async fn start_h1_websocket_origin(ca: Arc<Ca>, subprotocol: Option<&'static str>) -> SocketAddr {
+    let acceptor = ca
+        .acceptor_for_alpn(Some("127.0.0.1"), &[b"http/1.1"])
+        .expect("h1 ws acceptor");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind h1 ws");
+    let addr = listener.local_addr().expect("h1 ws addr");
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(socket).await else {
+                    return;
+                };
+                let head = read_head(&mut tls).await;
+                let lower = head.to_ascii_lowercase();
+                if !lower.contains("upgrade: websocket") || !lower.contains("sec-websocket-key:") {
+                    return;
+                }
+                if !head.starts_with("GET /socket HTTP/1.1") {
+                    return;
+                }
+                if !lower.contains("origin: https://app.test") {
+                    return;
+                }
+                let mut response = String::from(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                     Connection: Upgrade\r\nSec-WebSocket-Accept: htk-test-accept\r\n",
+                );
+                if let Some(subprotocol) = subprotocol {
+                    response.push_str(&format!("Sec-WebSocket-Protocol: {subprotocol}\r\n"));
+                }
+                response.push_str("\r\n");
+                if tls.write_all(response.as_bytes()).await.is_err()
+                    || tls
+                        .write_all(&ws_server_frame(1, b"hello ws"))
+                        .await
+                        .is_err()
+                    || tls.flush().await.is_err()
+                {
+                    return;
+                }
+
+                let mut buffered = Vec::new();
+                while let Some((opcode, payload)) = read_ws_frame_io(&mut tls, &mut buffered).await
+                {
+                    if tls
+                        .write_all(&ws_server_frame(opcode, &payload))
+                        .await
+                        .is_err()
+                        || tls.flush().await.is_err()
+                    {
+                        return;
+                    }
+                    if opcode == 8 {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// One unmasked frame, as an origin or mock sends it.
+fn ws_server_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x80 | (opcode & 0x0f)];
+    match payload.len() {
+        length @ 0..=125 => out.push(length as u8),
+        length @ 126..=65_535 => {
+            out.push(126);
+            out.extend_from_slice(&(length as u16).to_be_bytes());
+        }
+        length => {
+            out.push(127);
+            out.extend_from_slice(&(length as u64).to_be_bytes());
+        }
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+/// One masked client frame.
+fn ws_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mask = [1u8, 2, 3, 4];
+    let mut out = vec![0x80 | (opcode & 0x0f)];
+    match payload.len() {
+        length @ 0..=125 => out.push(0x80 | length as u8),
+        length @ 126..=65_535 => {
+            out.push(0x80 | 126);
+            out.extend_from_slice(&(length as u16).to_be_bytes());
+        }
+        length => {
+            out.push(0x80 | 127);
+            out.extend_from_slice(&(length as u64).to_be_bytes());
+        }
+    }
+    out.extend_from_slice(&mask);
+    for (index, byte) in payload.iter().enumerate() {
+        out.push(byte ^ mask[index % 4]);
+    }
+    out
+}
+
+/// Remove one complete frame from `buffer`, unmasking client frames.
+fn take_ws_frame(buffer: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
+    if buffer.len() < 2 {
+        return None;
+    }
+    let masked = buffer[1] & 0x80 != 0;
+    let len7 = buffer[1] & 0x7f;
+    let extended = match len7 {
+        126 => 2,
+        127 => 8,
+        _ => 0,
+    };
+    let header_len = 2 + extended + if masked { 4 } else { 0 };
+    if buffer.len() < header_len {
+        return None;
+    }
+    let length = match len7 {
+        126 => u16::from_be_bytes([buffer[2], buffer[3]]) as usize,
+        127 => {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&buffer[2..10]);
+            u64::from_be_bytes(raw) as usize
+        }
+        other => other as usize,
+    };
+    if buffer.len() < header_len + length {
+        return None;
+    }
+    let opcode = buffer[0] & 0x0f;
+    let mut payload = buffer[header_len..header_len + length].to_vec();
+    if masked {
+        let start = 2 + extended;
+        let mask = [
+            buffer[start],
+            buffer[start + 1],
+            buffer[start + 2],
+            buffer[start + 3],
+        ];
+        for (index, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[index % 4];
+        }
+    }
+    buffer.drain(..header_len + length);
+    Some((opcode, payload))
+}
+
+async fn read_ws_frame_io<R>(read: &mut R, buffer: &mut Vec<u8>) -> Option<(u8, Vec<u8>)>
+where
+    R: AsyncRead + Unpin,
+{
+    loop {
+        if let Some(frame) = take_ws_frame(buffer) {
+            return Some(frame);
+        }
+        let mut chunk = [0u8; 4096];
+        match read.read(&mut chunk).await {
+            Ok(0) | Err(_) => return None,
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+        }
+    }
+}
+
+/// Read one frame from an h3 WebSocket stream, panicking if it ends.
+async fn read_ws_frame(stream: &mut WsStream, buffer: &mut Vec<u8>) -> (u8, Vec<u8>) {
+    loop {
+        if let Some(frame) = take_ws_frame(buffer) {
+            return frame;
+        }
+        let Some(mut chunk) = stream.recv_data().await.expect("h3 websocket data") else {
+            panic!("h3 websocket stream ended before a complete frame");
+        };
+        let length = chunk.remaining();
+        buffer.extend_from_slice(&chunk.copy_to_bytes(length));
+    }
+}
+
+async fn read_ws_frame_or_end(
+    stream: &mut WsStream,
+    buffer: &mut Vec<u8>,
+) -> Option<(u8, Vec<u8>)> {
+    loop {
+        if let Some(frame) = take_ws_frame(buffer) {
+            return Some(frame);
+        }
+        let mut chunk = stream.recv_data().await.ok()??;
+        let length = chunk.remaining();
+        buffer.extend_from_slice(&chunk.copy_to_bytes(length));
+    }
+}
+
 /// Start a TLS h2 origin. `advertised_h3` adds an Alt-Svc header.
 async fn start_h2_origin(ca: Arc<Ca>, advertised_h3: Option<u16>) -> SocketAddr {
     let acceptor = ca
@@ -1166,8 +1631,9 @@ async fn start_h3_origin(ca: Arc<Ca>) -> (SocketAddr, Arc<AtomicUsize>) {
                 let Ok(connection) = incoming.await else {
                     return;
                 };
-                let Ok(mut connection) =
-                    h3::server::Connection::new(h3_quinn::Connection::new(connection)).await
+                let mut builder = h3::server::builder();
+                builder.enable_extended_connect(true);
+                let Ok(mut connection) = builder.build(h3_quinn::Connection::new(connection)).await
                 else {
                     return;
                 };
@@ -1183,6 +1649,49 @@ async fn start_h3_origin(ca: Arc<Ca>) -> (SocketAddr, Arc<AtomicUsize>) {
                             .path_and_query()
                             .map(|value| value.as_str().to_string())
                             .unwrap_or_default();
+
+                        // RFC 9220: echo WebSocket DATA instead of an HTTP body.
+                        if request.method() == http::Method::CONNECT
+                            && request.extensions().get::<h3::ext::Protocol>()
+                                == Some(&h3::ext::Protocol::WEBSOCKET)
+                        {
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("sec-websocket-protocol", "chat")
+                                .body(())
+                                .expect("ws response");
+                            if stream.send_response(response).await.is_err() {
+                                return;
+                            }
+                            if stream
+                                .send_data(Bytes::from(ws_server_frame(1, b"hello h3 ws")))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            let mut buffered = Vec::new();
+                            while let Ok(Some(mut chunk)) = stream.recv_data().await {
+                                let length = chunk.remaining();
+                                buffered.extend_from_slice(&chunk.copy_to_bytes(length));
+                                while let Some((opcode, payload)) = take_ws_frame(&mut buffered) {
+                                    if stream
+                                        .send_data(Bytes::from(ws_server_frame(opcode, &payload)))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                    if opcode == 8 {
+                                        let _ = stream.finish().await;
+                                        return;
+                                    }
+                                }
+                            }
+                            let _ = stream.finish().await;
+                            return;
+                        }
+
                         let mut body = Vec::new();
                         while let Ok(Some(mut chunk)) = stream.recv_data().await {
                             let length = chunk.remaining();

@@ -67,17 +67,61 @@ Recorded measurements and findings. Update after every spike run.
 - **Discovery polish.** Alt-Svc authorities may be bracketed IPv6 literals (`h3="[::1]:443"`); the host
   is stored unbracketed, bracketed again for URIs and used unbracketed for SNI. `ma=0` still evicts,
   `clear` stays ignored. DNS/SVCB discovery remains out of scope.
-- **WebSockets over h3.** `h3` 0.0.8 cannot represent `:protocol=websocket`: its `Protocol` type parses
-  only `webtransport`/`connect-udp`, so an RFC 9220 extended CONNECT is rejected at the header layer
-  (stream reset) before the listener sees it, and the client cannot construct one either. The listener
-  answers every `CONNECT` and every `Upgrade: websocket` request with a clear 501 and the limitation is
-  tested; no protocol hack was added. h1/h2 WebSockets are unchanged.
+- **WebSockets over h3 (superseded by S1af).** At the time, `h3` 0.0.8 could not represent
+  `:protocol=websocket`: its `Protocol` type parsed only `webtransport`/`connect-udp`, so an RFC 9220
+  extended CONNECT was rejected at the header layer (stream reset) before the listener saw it, and the
+  client could not construct one either. The listener answered every `CONNECT` and every
+  `Upgrade: websocket` request with a clear 501; no protocol hack was added. h1/h2 WebSockets were
+  unchanged. S1af now implements this through a one-change vendored `h3` fork.
 - Verified: `tests/h3_client.rs` (3 MiB POST to h1/h2/h3 with a 64 KiB cap, trailers to h1/h3, request
   pause continue/abort, response pause override/abort, CONNECT/extended CONNECT/upgrade 501s),
   `tests/h3_upstream.rs` (h1 client streaming 3 MiB to h3, h3 response breakpoint + override, updated
   rule boundary), `h3_upstream` IPv6 parse/cache/expiry unit tests. `cargo fmt --check`,
   `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` are clean; the
   ignored scale run was executed once.
+
+## S1af — HTTP/3 WebSockets (RFC 9220, vendored `h3` patch): **PASS**
+
+- **Vendored patch.** `h3` 0.0.8 is the latest release and its `Protocol` enum has no `websocket`
+  value, so `core/vendor/h3` is a byte-for-byte copy of the crate with one change in `src/ext.rs`:
+  `Protocol::WEBSOCKET`, `as_str() == "websocket"` and `from_str("websocket")`. Everything else the
+  RFC needs already exists upstream: `enable_extended_connect(true)` emits
+  `SETTINGS_ENABLE_CONNECT_PROTOCOL`, `Pseudo::request` copies a `Protocol` extension into
+  `:protocol` for `CONNECT`, and the server parses `:protocol` back into the request extensions. The
+  fork is wired through `[patch.crates-io] h3 = { path = "vendor/h3" }` in `core/Cargo.toml` and
+  excluded from workspace membership; `h3-quinn` 0.0.10 is untouched. `vendor/h3/PATCHES.md`
+  documents the exact diff and the removal condition. Remove the fork when upstream releases an
+  equivalent `Protocol::WEBSOCKET`.
+- **Client listener.** The h3 server builder enables extended CONNECT. `CONNECT` with
+  `:protocol=websocket` is handled as a WebSocket: rules match as a `GET` upgrade (delay, request
+  header edits, redirect, `mock`, `mock_websocket`), the downstream stream is answered `200` (plus the
+  negotiated `sec-websocket-protocol`, never `Sec-WebSocket-Accept`), and DATA is relayed in both
+  directions through the normal `FrameObserver`, so frames/blobs/capture behave exactly like h1/h2.
+  The capture is a `101` exchange whose `protocol` is `http/1.1` or `h3` depending on the origin,
+  or `mock`. Close is a WebSocket close frame followed by a stream FIN, and the tunnel waits for both
+  halves so the close frame is captured before the exchange ends.
+- **Upstream h3.** A fresh Alt-Svc entry opens `CONNECT` + `:protocol=websocket` with
+  `H3Pool::open_websocket`; the request send side is intentionally never finished (it is the client
+  half of the tunnel), `sec-websocket-key`/`sec-websocket-accept` are stripped per RFC 8441, and
+  `origin`, `sec-websocket-version`, `sec-websocket-protocol` and `sec-websocket-extensions` carry
+  over. `200` is the accepted upgrade; other statuses are relayed as an ordinary h3 response. A QUIC
+  failure before HEADERS evicts the Alt-Svc entry and falls back once to the h1 upgrade; errors after
+  HEADERS are never replayed. If no Alt-Svc entry exists, upstream WebSockets stay on the existing
+  h1 upgrade (no h2 RFC 8441 origin path).
+- **Rejections.** A plain `CONNECT`, an extended CONNECT with any other `:protocol`
+  (`webtransport`, `connect-udp`), and an ordinary h3 request carrying `Upgrade: websocket` all
+  answer `501` with a message naming the supported mechanism.
+- Verified: `tests/h3_client.rs` (extended CONNECT to a local h1 origin echoing frames with greeting,
+  client frame, close frame and capture/blobs; `mock_websocket` over h3 with subprotocol, text/binary
+  frames and close; Alt-Svc warm-up followed by an upstream h3 extended CONNECT to a local QUIC echo
+  origin; plain CONNECT/webtransport/upgrade-token 501s; all pre-existing h3 client tests). h1/h2
+  WebSocket suites are unchanged and green. `cargo fmt --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` are clean
+  (215 passed, 1 ignored); the ignored scale run was executed once: 50k exchanges 3.1 s, page 7.4 ms,
+  FTS 213 ms, 10k frame rows 67 ms.
+- Caveats: `Sec-WebSocket-Extensions` is forwarded but the proxy does not negotiate extensions; there
+  is no WebSocket-over-h2 origin path (upstream stays h1 or h3); upstream h3 still requires Alt-Svc;
+  the vendored `h3` fork must be removed once upstream exposes the protocol value.
 
 ## S1v — Async HTTP body blobs and h1 request trailers: **PASS**
 
