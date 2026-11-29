@@ -37,6 +37,24 @@ class DaemonStartResult {
   final String message;
 }
 
+/// Result of [DaemonSupervisor.restart].
+///
+/// [external] is true when a daemon this app does not own is already listening:
+/// restart never kills it, and the message explains how to recover.
+class DaemonRestartResult {
+  const DaemonRestartResult({
+    required this.restarted,
+    required this.message,
+    this.owned = false,
+    this.external = false,
+  });
+
+  final bool restarted;
+  final bool owned;
+  final bool external;
+  final String message;
+}
+
 enum DaemonOwnership { none, external, owned }
 
 enum DaemonSupervisorPhase {
@@ -423,6 +441,66 @@ class DaemonSupervisor extends ChangeNotifier {
     _phase = DaemonSupervisorPhase.stopped;
     _notify();
     return stopped;
+  }
+
+  /// Restart the daemon only when this app owns it.
+  ///
+  /// A user-started (external) daemon is never signalled: the result has
+  /// [DaemonRestartResult.external] set and a message telling the user to restart
+  /// it themselves. A pending start attempt is awaited first so a manual restart
+  /// cannot race the cold-start path into spawning two processes.
+  Future<DaemonRestartResult> restart({String? host, int? port}) async {
+    final pending = _inFlight;
+    if (pending != null) await pending;
+    if (_disposed) {
+      return const DaemonRestartResult(
+        restarted: false,
+        message: 'The daemon supervisor is shut down.',
+      );
+    }
+
+    final target =
+        '${host ?? _host ?? _environment['HTK_DAEMON_HOST'] ?? '127.0.0.1'}:'
+        '${port ?? _port ?? int.tryParse(_environment['HTK_DAEMON_PORT'] ?? '') ?? 8090}';
+    final ownership = this.ownership;
+    if (ownership == DaemonOwnership.external) {
+      return DaemonRestartResult(
+        restarted: false,
+        external: true,
+        message:
+            'The daemon at $target was started outside HTK. HTK does not '
+            'stop external daemons; quit it from its own terminal or app, then '
+            'use Retry.',
+      );
+    }
+
+    // A crash restart may be queued with no live process; a manual restart
+    // takes over that responsibility instead of racing a second timer.
+    _restartTimer?.cancel();
+    _restartTimer = null;
+
+    if (ownership == DaemonOwnership.owned) {
+      final pid = _pid;
+      final stopped = await stopOwned();
+      if (!stopped) {
+        return DaemonRestartResult(
+          restarted: false,
+          message:
+              'The managed daemon${pid == null ? '' : ' (pid $pid)'} did not '
+              'exit after SIGTERM/SIGKILL. Check $target and $_logPath, then '
+              'try again.',
+        );
+      }
+      // A deliberate restart starts with a fresh crash budget.
+      _restartCount = 0;
+    }
+
+    final result = await ensureRunning(host: host, port: port);
+    return DaemonRestartResult(
+      restarted: result.started,
+      owned: result.owned,
+      message: result.message,
+    );
   }
 
   /// SIGTERM, then SIGKILL after [stopTimeout]. Best effort; true when the

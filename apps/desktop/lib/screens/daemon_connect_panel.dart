@@ -183,10 +183,11 @@ class DaemonConnectPanel extends StatelessWidget {
               Row(
                 children: [
                   HtkButton(
+                    key: const ValueKey('daemon-open-setup'),
                     label: 'System settings',
                     icon: HtkIcon.settings,
                     kind: HtkButtonKind.quiet,
-                    onPressed: connected ? onOpenSetup : null,
+                    onPressed: onOpenSetup,
                   ),
                   const Spacer(),
                   HtkButton(

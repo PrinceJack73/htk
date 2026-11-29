@@ -644,6 +644,8 @@ Widget _liveScreen(
   LiveCaptureSource source, {
   _FakeSystem? system,
   String? viewsPath,
+  String? diagnosticsDirectory,
+  String? appLogPath,
   MonacoController? bodyController,
   AppShell? appShell,
   DaemonSupervisor? supervisor,
@@ -661,6 +663,8 @@ Widget _liveScreen(
         monacoEnabled: false,
         bodyController: bodyController,
         viewsPath: viewsPath,
+        diagnosticsDirectory: diagnosticsDirectory,
+        appLogPath: appLogPath,
         appShell: appShell,
         daemonSupervisor: supervisor,
         appearance: appearance,
@@ -699,6 +703,48 @@ class _FakeDaemonProcess implements Process {
     if (!_exit.isCompleted) _exit.complete(0);
     return true;
   }
+}
+
+/// Supervisor stand-in for the restart action: records calls and can hold a
+/// restart open so the busy state is observable.
+class _FakeSupervisor extends DaemonSupervisor {
+  _FakeSupervisor({
+    required String logPath,
+    this.result = const DaemonRestartResult(
+      restarted: true,
+      owned: true,
+      message: 'Daemon restarted.',
+    ),
+  }) : super(
+         environment: const {'HOME': '/tmp/htk-fake'},
+         home: '/tmp/htk-fake',
+         logPath: logPath,
+       );
+
+  DaemonRestartResult result;
+  Completer<DaemonRestartResult>? pending;
+  int restarts = 0;
+  String? version = '0.6.3';
+
+  @override
+  bool get owned => true;
+
+  @override
+  int? get pid => 4242;
+
+  @override
+  DaemonOwnership get ownership => DaemonOwnership.owned;
+
+  @override
+  Future<DaemonRestartResult> restart({String? host, int? port}) {
+    restarts++;
+    final pending = this.pending;
+    if (pending != null) return pending.future;
+    return Future<DaemonRestartResult>.value(result);
+  }
+
+  @override
+  Future<String?> daemonVersion() async => version;
 }
 
 /// Editable Monaco controller stand-in: the WebView is unavailable in widget
@@ -3215,6 +3261,50 @@ void main() {
     expect(find.text('Waiting for traffic'), findsOneWidget);
   });
 
+  testWidgets('skip reverses to an Open setup strip in the empty capture', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    // The connect panel's System settings action is available even before the
+    // CA/proxy are finished.
+    expect(find.text('Finish setting up'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('daemon-open-setup')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('system-page')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('system-back')));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.text('Skip'));
+    await tester.pump();
+    await tester.pump();
+
+    // Dismissed with setup still incomplete: a compact guidance strip, not a
+    // bare "Waiting for traffic" dead end.
+    expect(find.byKey(const ValueKey('capture-ready-strip')), findsOneWidget);
+    expect(find.text('Capture is ready'), findsOneWidget);
+    expect(find.text('Waiting for traffic'), findsNothing);
+    expect(find.textContaining('Trust the CA'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('empty-open-setup')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('system-page')), findsOneWidget);
+  });
+
   testWidgets('warns and recovers when the proxy outlives the daemon', (
     tester,
   ) async {
@@ -4580,6 +4670,264 @@ void main() {
     await tester.pump();
     expect(client.lastSettingsJson, writes);
     expect(find.byKey(const ValueKey('settings-error')), findsOneWidget);
+  });
+
+  testWidgets('diagnostics copy and export redact secrets and paths', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final root = Directory.systemTemp.createTempSync('htk-diag-widget');
+    addTearDown(() => root.deleteSync(recursive: true));
+    final appLog = File('${root.path}/app.log')
+      ..writeAsStringSync('boot ok\ndaemon token=app-secret\n');
+    final daemonLog = File('${root.path}/daemon.managed.log')
+      ..writeAsStringSync(
+        'proxy listening\nAuthorization: Bearer daemon-secret\n',
+      );
+
+    final clipboardCalls = <MethodCall>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') clipboardCalls.add(call);
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+
+    final client = _FakeClient()
+      ..settingsJson =
+          '{"max_sessions":50,"daemon_token":"settings-secret",'
+          '"upstream_cas":["/Users/tester/.htk/ca.pem"]}';
+    final source = LiveCaptureSource(client);
+    await source.start();
+    final supervisor = _FakeSupervisor(logPath: daemonLog.path);
+
+    await tester.pumpWidget(
+      _liveScreen(
+        source,
+        supervisor: supervisor,
+        diagnosticsDirectory: '${root.path}/Downloads',
+        appLogPath: appLog.path,
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('rail-settings')));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('settings-copy-diagnostics')),
+    );
+    // File I/O needs the real event loop, so drive the action inside runAsync.
+    await tester.runAsync(() async {
+      await tester.tap(find.byKey(const ValueKey('settings-copy-diagnostics')));
+      for (var i = 0; i < 100 && clipboardCalls.isEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
+    await tester.pump();
+
+    expect(clipboardCalls, hasLength(1));
+    final copied = (clipboardCalls.single.arguments as Map)['text'] as String;
+    expect(copied, contains('HTK diagnostics'));
+    expect(copied, contains('App: $htkAppVersion (build $htkAppBuildNumber)'));
+    expect(copied, contains('Daemon state: Managed by HTK'));
+    expect(copied, contains('App log: ${appLog.path}'));
+    expect(copied, contains('Daemon log: ${daemonLog.path}'));
+    expect(copied, contains('boot ok'));
+    expect(copied, contains('proxy listening'));
+    expect(copied, contains('"max_sessions": 50'));
+    expect(copied, contains('[redacted]'));
+    expect(copied, isNot(contains('app-secret')));
+    expect(copied, isNot(contains('daemon-secret')));
+    expect(copied, isNot(contains('settings-secret')));
+    expect(
+      find.byKey(const ValueKey('settings-diagnostics-status')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('copied to the clipboard'), findsOneWidget);
+
+    final downloads = Directory('${root.path}/Downloads');
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('settings-export-diagnostics')),
+    );
+    await tester.runAsync(() async {
+      await tester.tap(
+        find.byKey(const ValueKey('settings-export-diagnostics')),
+      );
+      for (var i = 0; i < 100; i++) {
+        if (downloads.existsSync() &&
+            downloads.listSync().whereType<File>().isNotEmpty) {
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
+    await tester.pump();
+
+    final files = downloads.listSync().whereType<File>().toList();
+    expect(files, hasLength(1));
+    expect(
+      files.single.path,
+      matches(RegExp(r'htk-diagnostics-\d{8}T\d{6}Z\.txt$')),
+    );
+    final exported = files.single.readAsStringSync();
+    expect(exported, contains('HTK diagnostics'));
+    expect(exported, isNot(contains('daemon-secret')));
+    expect(exported, isNot(contains('settings-secret')));
+    expect(find.textContaining('Saved ${files.single.path}'), findsOneWidget);
+  });
+
+  testWidgets('restart daemon shows busy then reconnects', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final first = LiveCaptureSource(client);
+    await first.start();
+    var connects = 0;
+    final supervisor = _FakeSupervisor(
+      logPath: '${Directory.systemTemp.path}/htk-restart-widget.log',
+    )..pending = Completer<DaemonRestartResult>();
+
+    await tester.pumpWidget(
+      _liveScreen(
+        first,
+        supervisor: supervisor,
+        connect: () async {
+          connects++;
+          if (connects == 1) return first;
+          final next = LiveCaptureSource(_FakeClient());
+          await next.start();
+          return next;
+        },
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(connects, 1);
+
+    await tester.tap(find.byKey(const ValueKey('rail-settings')));
+    await tester.pump();
+    await tester.pump();
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('settings-restart-daemon')),
+    );
+    await tester.tap(find.byKey(const ValueKey('settings-restart-daemon')));
+    await tester.pump();
+
+    expect(supervisor.restarts, 1);
+    expect(
+      find.byKey(const ValueKey('settings-restart-spinner')),
+      findsOneWidget,
+    );
+
+    supervisor.pending!.complete(
+      const DaemonRestartResult(
+        restarted: true,
+        owned: true,
+        message: 'Started bundled daemon htk on 127.0.0.1:8090.',
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+
+    expect(
+      find.byKey(const ValueKey('settings-restart-spinner')),
+      findsNothing,
+    );
+    expect(find.textContaining('Started bundled daemon'), findsOneWidget);
+    expect(connects, 2);
+  });
+
+  testWidgets('external daemon restart is refused in Settings and System', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    var connects = 0;
+    final supervisor = _FakeSupervisor(
+      logPath: '${Directory.systemTemp.path}/htk-external-widget.log',
+      result: const DaemonRestartResult(
+        restarted: false,
+        external: true,
+        message:
+            'The daemon at 127.0.0.1:8090 was started outside HTK. HTK does '
+            'not stop external daemons; quit it from its own terminal or app, '
+            'then use Retry.',
+      ),
+    );
+
+    await tester.pumpWidget(
+      _liveScreen(
+        source,
+        supervisor: supervisor,
+        connect: () async {
+          connects++;
+          return source;
+        },
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(connects, 1);
+
+    await tester.tap(find.byKey(const ValueKey('rail-settings')));
+    await tester.pump();
+    await tester.pump();
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('settings-restart-daemon')),
+    );
+    await tester.tap(find.byKey(const ValueKey('settings-restart-daemon')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(supervisor.restarts, 1);
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('settings-restart-status')))
+          .data,
+      contains('outside HTK'),
+    );
+    // An external daemon must not trigger a reconnect/kill cycle.
+    expect(connects, 1);
+
+    await tester.tap(find.byKey(const ValueKey('rail-system')));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('system-restart-daemon')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(supervisor.restarts, 2);
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('system-restart-status')))
+          .data,
+      contains('outside HTK'),
+    );
+    expect(connects, 1);
   });
 
   testWidgets('shows a connecting indicator instead of the first gRPC error', (
