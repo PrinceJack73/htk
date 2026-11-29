@@ -5750,7 +5750,15 @@ class _SessionsOverlayState extends State<_SessionsOverlay> {
                     }),
                   )
                 else
-                  const SizedBox(width: HtkSize.hitTarget),
+                  HtkTooltip(
+                    message: 'The active session cannot be deleted',
+                    child: HtkCheckbox(
+                      key: ValueKey('session-select-${session.id}'),
+                      value: false,
+                      semanticLabel: 'Active session cannot be selected',
+                      onChanged: null,
+                    ),
+                  ),
                 StatusDot(color: color),
                 const SizedBox(width: 8),
                 Expanded(

@@ -1229,7 +1229,11 @@ void main() {
     await tester.pump();
     expect(find.text('sess_old'), findsOneWidget);
 
-    // The active session offers no rename/delete actions.
+    // The active session shows a disabled checkbox and no destructive actions.
+    final activeBox = tester.widget<HtkCheckbox>(
+      find.byKey(const ValueKey('session-select-sess_test')),
+    );
+    expect(activeBox.onChanged, isNull);
     expect(
       find.byKey(const ValueKey('session-delete-sess_test')),
       findsNothing,
