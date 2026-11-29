@@ -940,6 +940,37 @@ void main() {
     expect(find.text('h2'), findsOneWidget);
   });
 
+  testWidgets('marks an HTTP/3 upstream exchange', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started(
+        'ex_h3',
+        'GET',
+        'https://api.example.com/items',
+        httpVersion: 'h3',
+      ),
+    );
+    client.controller.add(_headers('ex_h3', 200));
+    client.controller.add(_completed('ex_h3', 200, 16, 'blob_h3'));
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.textContaining('api.example.com').last);
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('H3'), findsOneWidget);
+  });
+
   testWidgets('shows response trailers on the Headers tab', (tester) async {
     tester.view.physicalSize = const Size(1440, 900);
     tester.view.devicePixelRatio = 1.0;

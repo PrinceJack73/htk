@@ -812,6 +812,11 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     return protocol == 'h2' || protocol.startsWith('http/2');
   }
 
+  static bool _isHttp3(CapturedExchange exchange) {
+    final protocol = exchange.protocol.toLowerCase();
+    return protocol == 'h3' || protocol.startsWith('http/3');
+  }
+
   static bool _isWebSocket(CapturedExchange exchange) =>
       exchange.status == 101 ||
       exchange.responseHeaders['upgrade']?.toLowerCase() == 'websocket';
@@ -1441,6 +1446,26 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                         child: Text(
                           'H2',
                           style: HtkType.pill.copyWith(color: c.signal),
+                        ),
+                      ),
+                    ],
+                    if (_isHttp3(exchange)) ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.info.withValues(alpha: 0.10),
+                          borderRadius: const BorderRadius.all(HtkRadius.pill),
+                          border: Border.all(
+                            color: c.info.withValues(alpha: 0.25),
+                          ),
+                        ),
+                        child: Text(
+                          'H3',
+                          style: HtkType.pill.copyWith(color: c.info),
                         ),
                       ),
                     ],

@@ -56,7 +56,7 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | Replay follow-ups | HTTPS verified manually against a public origin (h2-capable, forced to HTTP/1.1); redirect policy still open |
 | HAR follow-ups | `Content-Encoding` (gzip/br) decoding; `serverIPAddress`/`connection` from connect events |
 | Replay request trailers | replay still sends a Content-Length body and drops request trailers |
-| HTTP/3 / QUIC | upstream h3 via Alt-Svc is done (S1w); client-facing h3, QPACK and h3 server push remain |
+| HTTP/3 follow-ups | upstream h3 via Alt-Svc and a direct client endpoint are done; h3 request streaming, DNS/SVCB discovery, IPv6 Alt-Svc authorities, server push and 0-RTT remain |
 | Upstream proxy chaining | CONNECT through a corporate proxy for origin connections |
 
 ## Gate reminders
