@@ -48,7 +48,7 @@ Future<DaemonLaunchResult> launchDaemon({
   host ??= environment['HTK_DAEMON_HOST'] ?? '127.0.0.1';
   port ??= int.tryParse(environment['HTK_DAEMON_PORT'] ?? '') ?? 8090;
 
-  if (await _portOpen(host, port)) {
+  if (await daemonPortOpen(host, port)) {
     return DaemonLaunchResult(
       started: true,
       message: 'A daemon is already listening on $host:$port.',
@@ -81,7 +81,7 @@ Future<DaemonLaunchResult> launchDaemon({
 
   final deadline = DateTime.now().add(timeout);
   while (DateTime.now().isBefore(deadline)) {
-    if (await _portOpen(host, port)) {
+    if (await daemonPortOpen(host, port)) {
       return DaemonLaunchResult(
         started: true,
         message: 'Daemon started on $host:$port.',
@@ -97,7 +97,7 @@ Future<DaemonLaunchResult> launchDaemon({
   );
 }
 
-Future<bool> _portOpen(String host, int port) async {
+Future<bool> daemonPortOpen(String host, int port) async {
   try {
     final socket = await Socket.connect(
       host,

@@ -17,6 +17,7 @@ import 'package:htk_desktop/screens/rules_overlay.dart';
 import 'package:htk_desktop/src/daemon/htk_client.dart';
 import 'package:htk_desktop/src/daemon/live_capture.dart';
 import 'package:htk_desktop/src/editor/monaco_pane.dart';
+import 'package:htk_desktop/src/platform/app_shell.dart';
 import 'package:htk_desktop/src/platform/macos_system.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart';
 import 'package:htk_desktop/src/ui/capture_filter.dart';
@@ -330,6 +331,55 @@ class _FakeClient implements CaptureClient {
   }
 }
 
+/// Shell transport that records Dart→native calls and can inject menu actions.
+class _FakeShellTransport implements AppShellTransport {
+  final List<String> calls = [];
+  final List<Object?> arguments = [];
+  Future<Object?> Function(MethodCall call)? handler;
+  bool launchAtLogin = false;
+  bool menuBarMode = false;
+  bool closeToTray = false;
+
+  @override
+  Future<Object?> invokeMethod(String method, [Object? arguments]) async {
+    calls.add(method);
+    this.arguments.add(arguments);
+    final enabled = arguments is Map ? arguments['enabled'] : null;
+    if (method == 'setLaunchAtLogin' && enabled is bool) {
+      launchAtLogin = enabled;
+    }
+    if (method == 'setMenuBarMode' && enabled is bool) menuBarMode = enabled;
+    if (method == 'setCloseToTray' && enabled is bool) {
+      closeToTray = enabled;
+    }
+    if (method == 'init' || method.startsWith('set')) {
+      return {
+        'available': true,
+        'launchAtLogin': launchAtLogin,
+        'launchAtLoginSupported': true,
+        'menuBarMode': menuBarMode,
+        'closeToTray': closeToTray,
+        // Native starts with no capture state; Dart mirrors it after connect.
+        'recording': false,
+        'paused': 0,
+        'systemProxy': false,
+      };
+    }
+    return null;
+  }
+
+  @override
+  void setMethodCallHandler(
+    Future<Object?> Function(MethodCall call)? handler,
+  ) {
+    this.handler = handler;
+  }
+
+  Future<void> emit(String action) async {
+    await handler?.call(MethodCall('action', action));
+  }
+}
+
 class _FakeSystem implements SystemIntegration {
   bool proxyEnabled = false;
   bool trusted = false;
@@ -472,6 +522,7 @@ Widget _liveScreen(
   _FakeSystem? system,
   String? viewsPath,
   MonacoController? bodyController,
+  AppShell? appShell,
 }) => HtkThemeScope(
   brightness: Brightness.dark,
   child: Directionality(
@@ -484,6 +535,7 @@ Widget _liveScreen(
         monacoEnabled: false,
         bodyController: bodyController,
         viewsPath: viewsPath,
+        appShell: appShell,
       ),
     ),
   ),
@@ -4037,5 +4089,103 @@ void main() {
     final calls = client.statusCalls;
     await tester.pump(const Duration(seconds: 60));
     expect(client.statusCalls, calls, reason: 'no retries after dispose');
+  });
+
+  testWidgets('settings toggles drive the native app shell', (tester) async {
+    tester.view.physicalSize = const Size(1440, 1200);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final transport = _FakeShellTransport();
+    final shell = AppShell(transport: transport, isMacOS: true);
+    addTearDown(shell.dispose);
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source, appShell: shell));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('rail-settings')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('0.1.0 (1)'), findsOneWidget);
+
+    Future<void> toggle(String key) async {
+      final finder = find.descendant(
+        of: find.byKey(ValueKey(key)),
+        matching: find.byType(HtkToggle),
+      );
+      await tester.ensureVisible(finder);
+      await tester.pump();
+      await tester.tap(finder);
+      await tester.pump();
+      await tester.pump();
+    }
+
+    await toggle('settings-menu-bar-mode');
+    expect(transport.calls, contains('setMenuBarMode'));
+    expect(transport.arguments.last, {'enabled': true});
+    expect(shell.state.menuBarMode, isTrue);
+
+    await toggle('settings-close-to-tray');
+    expect(transport.calls, contains('setCloseToTray'));
+    expect(transport.arguments.last, {'enabled': true});
+    expect(shell.state.closeToTray, isTrue);
+
+    await toggle('settings-launch-at-login');
+    expect(transport.calls, contains('setLaunchAtLogin'));
+    expect(transport.arguments.last, {'enabled': true});
+    expect(shell.state.launchAtLogin, isTrue);
+  });
+
+  testWidgets('native menu actions route to pause, proxy and quit', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final transport = _FakeShellTransport();
+    final shell = AppShell(transport: transport, isMacOS: true);
+    addTearDown(shell.dispose);
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    final system = _FakeSystem();
+
+    await tester.pumpWidget(
+      _liveScreen(source, system: system, appShell: shell),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    // The screen mirrored its capture state into the menu.
+    expect(transport.calls, contains('updateStatus'));
+
+    await transport.emit('pause');
+    await tester.pump();
+    await tester.pump();
+    expect(client.paused, isTrue);
+    expect(source.recording, isFalse);
+
+    await transport.emit('resume');
+    await tester.pump();
+    await tester.pump();
+    expect(client.paused, isFalse);
+    expect(source.recording, isTrue);
+
+    await transport.emit('toggleProxy');
+    await tester.pump();
+    await tester.pump();
+    expect(system.proxyEnabled, isTrue);
+
+    await transport.emit('quit');
+    await tester.pump();
+    await tester.pump();
+    expect(transport.calls, contains('quit'));
   });
 }
