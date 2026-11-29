@@ -15,36 +15,60 @@
 //! captured as `h3`.
 //!
 //! v1 limitations, deliberately shared with the upstream h3 path:
-//! * WebSocket upgrades (RFC 9220 extended CONNECT) are not supported: `h3`
-//!   0.0.8 cannot represent `:protocol=websocket`, so a plain `CONNECT` and
-//!   `Upgrade: websocket` are answered `501` and an extended CONNECT stream is
-//!   reset by the crate before this listener sees it;
 //! * upstream h3 is only selected through Alt-Svc (no DNS/SVCB or manual).
+//!
+//! WebSockets use RFC 9220 extended CONNECT (`CONNECT` + `:protocol=websocket`).
+//! The client-facing stream is the WebSocket byte stream; the origin is reached
+//! over an h3 extended CONNECT when Alt-Svc has a fresh entry, otherwise over
+//! the ordinary HTTP/1.1 upgrade (and h2 RFC 8441 for the h1/h2 client paths).
+//! `mock_websocket` answers locally for all three paths, and frames flow through
+//! the same capture parser. Plain `CONNECT` and other `:protocol` values answer
+//! `501`, as do HTTP/3 requests that try to use `Upgrade: websocket`.
+//!
+//! `h3` 0.0.8 has no `websocket` value in its `Protocol` extension, so this
+//! workspace vendors a one-change fork under `core/vendor/h3` (see
+//! `vendor/h3/PATCHES.md`); drop the fork when upstream ships it.
 //!
 //! Response bodies stream back to the client. Response overrides and response
 //! breakpoints buffer up to the same 10 MiB cap as the h1/h2 paths.
 
-use std::{net::SocketAddr, sync::Arc, time::Instant};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{anyhow, Context, Result};
 use bytes::{Buf, Bytes};
+use h3::ext::Protocol;
 use h3_quinn::BidiStream;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use quinn::Endpoint;
-use tokio::time::timeout;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::timeout,
+};
 use tracing::{debug, info, warn};
 
 use crate::{
+    h3_upstream::{H3WebSocketRequest, H3WebSocketResponse},
     proxy::h2_server::{fetch_with_h3, Body, Fetched, H1Body},
     proxy::{
-        apply_response_decision, capture_streamed_body, decode_content_encoding, format_url,
-        header, is_multipart, open_streaming, parse_status_line, pause_response, record_exchange,
+        apply_response_decision, capture_streamed_body, connect_negotiated,
+        decode_content_encoding, encode_server_websocket_frame, format_url, header, is_multipart,
+        open_streaming, parse_status_line, pause_response, read_head, record_exchange,
         replace_multipart_content_type, request_body_needs_buffer, response_framing,
-        rewrite_response_for_rules, rules_block_h3, split_host_port, BodyTee, ExchangeMeta,
-        Framing, ProxyConfig, RecordedResponse, RewrittenBody, StreamingFraming, UpstreamResponse,
+        rewrite_response_for_rules, rules_block_h3, set_or_replace_header, split_host_port,
+        websocket_handshake, write_request, BodyTee, ExchangeMeta, Framing, Negotiated,
+        ProxyConfig, RecordedResponse, RewrittenBody, StreamingFraming, UpstreamResponse,
         MAX_OVERRIDE_BODY,
     },
-    rules::{apply_request_body_rewrite, apply_request_rules, MockResponse, RuleActions},
+    rules::{
+        apply_request_body_rewrite, apply_request_rules, apply_request_rules_for, MockResponse,
+        MockWebSocket, Rule, RuleActions,
+    },
+    upstream::Upstream,
+    ws::{CapturedFrame, FrameObserver},
 };
 
 /// Hop-by-hop headers that cannot appear in an HTTP/3 response.
@@ -105,7 +129,12 @@ async fn serve_connection(
     peer: SocketAddr,
     config: Arc<ProxyConfig>,
 ) -> Result<()> {
-    let mut connection = h3::server::Connection::new(h3_quinn::Connection::new(connection))
+    let mut builder = h3::server::builder();
+    // RFC 9220: advertise SETTINGS_ENABLE_CONNECT_PROTOCOL so clients may send
+    // `CONNECT` with `:protocol=websocket`.
+    builder.enable_extended_connect(true);
+    let mut connection = builder
+        .build(h3_quinn::Connection::new(connection))
         .await
         .context("h3 server handshake")?;
     loop {
@@ -144,16 +173,19 @@ async fn handle_request(
     debug!(method = %method, uri = %request.uri(), "h3 client request");
 
     if method.eq_ignore_ascii_case("CONNECT") {
-        // RFC 9220 needs `:protocol=websocket`, which h3 0.0.8 cannot encode or
-        // decode (it only understands webtransport/connect-udp), so extended
-        // CONNECT never reaches this handler intact. Answer any CONNECT that
-        // does with a clear 501 instead of half-implementing the upgrade.
-        return respond_error(
-            &mut stream,
-            501,
-            "HTTP/3 extended CONNECT and WebSocket upgrades are not supported by this proxy yet; use HTTP/2 or HTTP/1.1",
-        )
-        .await;
+        let protocol = request.extensions().get::<Protocol>().copied();
+        if protocol == Some(Protocol::WEBSOCKET) {
+            return handle_websocket(request, stream, peer, config).await;
+        }
+        let message = match protocol {
+            Some(protocol) => format!(
+                "HTTP/3 extended CONNECT with :protocol={} is not supported by this proxy; only :protocol=websocket is",
+                protocol.as_str()
+            ),
+            None => "HTTP/3 CONNECT tunnels are not supported by this proxy; use HTTP/2 or HTTP/1.1"
+                .to_string(),
+        };
+        return respond_error(&mut stream, 501, &message).await;
     }
 
     let mut path = request
@@ -199,7 +231,7 @@ async fn handle_request(
         return respond_error(
             &mut stream,
             501,
-            "WebSocket upgrades are not supported over HTTP/3 yet; use HTTP/2 or HTTP/1.1",
+            "WebSocket upgrades over HTTP/3 must use extended CONNECT (:protocol=websocket); Upgrade and Connection are not valid in HTTP/3",
         )
         .await;
     }
@@ -537,6 +569,571 @@ async fn handle_request(
     }
 
     relay_response(stream, fetched, &method, &matched, &actions, &meta, config).await
+}
+
+/// RFC 9220: `CONNECT` with `:protocol=websocket`.
+///
+/// The client-facing stream is the WebSocket byte stream. The origin is
+/// reached over an h3 extended CONNECT when Alt-Svc has a fresh entry, and
+/// otherwise through the ordinary HTTP/1.1 upgrade (the same tunnel h1/h2
+/// clients use). Rules match it as a `GET` upgrade; `mock` wins over
+/// `mock_websocket`, and both answer the stream with `200` plus scripted DATA
+/// without contacting an origin.
+async fn handle_websocket(
+    request: http::Request<()>,
+    mut stream: RequestStream,
+    peer: SocketAddr,
+    config: &ProxyConfig,
+) -> Result<()> {
+    let started_at = chrono::Local::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
+        .to_string();
+    let started = Instant::now();
+    let mut path = request
+        .uri()
+        .path_and_query()
+        .map(|value| value.as_str().to_string())
+        .filter(|path| path.starts_with('/'))
+        .unwrap_or_else(|| "/".to_string());
+    let scheme = request.uri().scheme_str().unwrap_or("https");
+    let mut tls = !scheme.eq_ignore_ascii_case("http");
+    let authority = request
+        .uri()
+        .authority()
+        .map(|authority| authority.as_str().to_string())
+        .or_else(|| {
+            request
+                .headers()
+                .get(http::header::HOST)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+        });
+    let Some(authority) = authority else {
+        return respond_error(
+            &mut stream,
+            400,
+            "HTTP/3 WebSocket request has no :authority",
+        )
+        .await;
+    };
+    let (mut host, mut port) = split_host_port(&authority, if tls { 443 } else { 80 });
+    if host.is_empty() {
+        return respond_error(
+            &mut stream,
+            400,
+            "HTTP/3 WebSocket request has an empty :authority",
+        )
+        .await;
+    }
+    let mut headers: Vec<(String, String)> = request
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+
+    // RFC 8441/9220 replaces the GET upgrade: rules match it as one, and
+    // request header edits, redirects and delays behave exactly like h2.
+    let matched = config
+        .rules
+        .as_ref()
+        .map(|store| store.matching_rules("GET", &host, &path))
+        .unwrap_or_default();
+    let actions = match apply_request_rules_for(
+        &matched,
+        true,
+        &mut host,
+        &mut port,
+        &mut tls,
+        &mut path,
+        &mut headers,
+    ) {
+        Ok(actions) => actions,
+        Err(error) => {
+            let _ = respond_error(&mut stream, 502, "invalid interception rule").await;
+            return Err(error);
+        }
+    };
+    if !actions.delay.is_zero() {
+        tokio::time::sleep(actions.delay).await;
+    }
+
+    let url = format_url(&host, port, tls, &path);
+    let exchange_id = format!(
+        "ex_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let meta = ExchangeMeta {
+        id: exchange_id,
+        started_at,
+        started,
+        method: "GET".to_string(),
+        url,
+        tls,
+        peer,
+        headers: headers.clone(),
+        request_body: None,
+        request_body_len: 0,
+        request_trailers: Vec::new(),
+    };
+
+    // An HTTP mock on the same rule wins over its WebSocket mock, as on h1/h2.
+    if let Some(mock) = actions.mock.clone() {
+        return respond_mock(&mut stream, mock, &meta, config).await;
+    }
+    if let Some(mock) = actions.mock_websocket.clone() {
+        return respond_websocket_mock(stream, mock, &matched, &actions, &meta, config).await;
+    }
+
+    // A fresh Alt-Svc entry means the origin speaks h3: open an extended CONNECT
+    // directly. `Ok(None)` falls back to the h1 upgrade, as for ordinary
+    // requests; errors after HEADERS are never retried.
+    if tls && !rules_block_h3(&matched) {
+        if let Some(target) = config.pool.h3().fresh_target(&host, port) {
+            let origin_tls = config.origin_tls()?;
+            let attempt = config
+                .pool
+                .h3()
+                .open_websocket(
+                    &origin_tls,
+                    H3WebSocketRequest {
+                        host: &host,
+                        port,
+                        connect_host: &target.host,
+                        connect_port: target.port,
+                        path: &path,
+                        headers: &headers,
+                        timeout: config.timeout,
+                    },
+                )
+                .await;
+            match attempt {
+                Ok(Some(H3WebSocketResponse {
+                    status,
+                    headers: mut response_headers,
+                    stream: mut upstream,
+                })) => {
+                    config
+                        .pool
+                        .h3()
+                        .observe_alt_svc(&host, port, &response_headers);
+                    if status != 200 {
+                        // The origin refused the upgrade; relay its response as
+                        // a normal h3 exchange. Ending our send side lets the
+                        // origin finish its (possibly length-framed) body.
+                        let _ = upstream.finish().await;
+                        let fetched = Fetched {
+                            status,
+                            headers: response_headers,
+                            body: Body::H3(Box::new(upstream)),
+                            protocol: "h3",
+                        };
+                        return relay_response(
+                            stream, fetched, "GET", &matched, &actions, &meta, config,
+                        )
+                        .await;
+                    }
+                    actions.apply_response_headers(&matched, &mut response_headers);
+                    let response = websocket_accept_response(&response_headers);
+                    stream
+                        .send_response(response)
+                        .await
+                        .context("send h3 websocket response")?;
+                    record_websocket_exchange(&meta, &response_headers, "h3", config);
+                    return tunnel_websocket_h3(stream, upstream, &meta.id, config).await;
+                }
+                Ok(None) => {
+                    config.pool.h3().evict_origin(&host, port);
+                    debug!(url = %meta.url, "h3 unavailable for websocket; falling back to h1");
+                }
+                Err(error) => {
+                    let _ =
+                        respond_error(&mut stream, 502, &format!("HTK2 upstream error: {error}"))
+                            .await;
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    let origin_tls = config.origin_tls()?;
+    let upstream = match timeout(
+        config.timeout,
+        connect_negotiated(&host, port, tls, false, &origin_tls),
+    )
+    .await
+    {
+        Ok(Ok(Negotiated::H1(upstream))) => upstream,
+        Ok(Ok(Negotiated::H2(_))) => {
+            let _ = respond_error(&mut stream, 502, "websocket origin negotiated h2").await;
+            return Err(anyhow!("websocket origin negotiated h2"));
+        }
+        Ok(Err(error)) => {
+            let _ = respond_error(&mut stream, 502, &format!("HTK2 upstream error: {error}")).await;
+            return Err(error);
+        }
+        Err(_) => {
+            let _ = respond_error(&mut stream, 504, "HTK2 upstream timeout").await;
+            return Err(anyhow!("websocket origin timed out"));
+        }
+    };
+    let mut upstream = upstream;
+    let handshake = websocket_handshake(&path, &host, port, tls, &headers);
+    if let Err(error) = write_request(
+        &mut upstream,
+        handshake.as_bytes(),
+        &[],
+        &[],
+        config.timeout,
+    )
+    .await
+    {
+        let _ = respond_error(&mut stream, 502, &format!("HTK2 upstream error: {error}")).await;
+        return Err(error);
+    }
+    let (head, leftover) = match timeout(config.timeout, read_head(&mut upstream)).await {
+        Ok(Ok(head)) => head,
+        Ok(Err(error)) => {
+            let _ = respond_error(&mut stream, 502, &format!("HTK2 upstream error: {error}")).await;
+            return Err(error);
+        }
+        Err(_) => {
+            let _ = respond_error(&mut stream, 504, "HTK2 upstream timeout").await;
+            return Err(anyhow!("websocket origin timed out"));
+        }
+    };
+    let (status, mut response_headers) = parse_status_line(&head)?;
+    if status != 101 {
+        // The origin refused the upgrade: relay its response like any request.
+        let framing = response_framing("GET", status, &response_headers);
+        let fetched = Fetched {
+            status,
+            headers: response_headers,
+            body: Body::H1(H1Body::new(upstream, leftover, framing)),
+            protocol: "http/1.1",
+        };
+        return relay_response(stream, fetched, "GET", &matched, &actions, &meta, config).await;
+    }
+
+    actions.apply_response_headers(&matched, &mut response_headers);
+    let response = websocket_accept_response(&response_headers);
+    stream
+        .send_response(response)
+        .await
+        .context("send h3 websocket response")?;
+    record_websocket_exchange(&meta, &response_headers, "http/1.1", config);
+    tunnel_websocket_h1(stream, upstream, &meta.id, config, leftover).await
+}
+
+/// The downstream `200` for an accepted extended CONNECT. RFC 8441/9220 only
+/// carries the negotiated subprotocol (and never `Sec-WebSocket-Accept`).
+fn websocket_accept_response(headers: &[(String, String)]) -> http::Response<()> {
+    let mut response = http::Response::builder().status(200);
+    if let Some(protocol) = header(headers, "sec-websocket-protocol") {
+        if let Ok(value) = HeaderValue::from_str(&protocol) {
+            response = response.header("sec-websocket-protocol", value);
+        }
+    }
+    response.body(()).expect("valid h3 websocket response")
+}
+
+/// Capture an accepted upgrade as a `101` exchange, exactly like the h1/h2
+/// paths, so the Frames tab treats it as a WebSocket.
+fn record_websocket_exchange(
+    meta: &ExchangeMeta,
+    headers: &[(String, String)],
+    protocol: &'static str,
+    config: &ProxyConfig,
+) {
+    record_exchange(
+        meta,
+        RecordedResponse {
+            status: 101,
+            headers,
+            body_bytes: 0,
+            body: None,
+            trailers: &[],
+            protocol,
+        },
+        config,
+    );
+}
+
+/// Answer an RFC 9220 WebSocket CONNECT locally: `200` on the stream, then the
+/// rule's frames as DATA. Captured with status 101 and an `upgrade` header so
+/// the UI treats it exactly like a tunnelled WebSocket.
+async fn respond_websocket_mock(
+    mut stream: RequestStream,
+    mock: MockWebSocket,
+    matched: &[Rule],
+    actions: &RuleActions,
+    meta: &ExchangeMeta,
+    config: &ProxyConfig,
+) -> Result<()> {
+    let mut headers = vec![("upgrade".to_string(), "websocket".to_string())];
+    if let Some(subprotocol) = &mock.subprotocol {
+        headers.push(("sec-websocket-protocol".to_string(), subprotocol.clone()));
+    }
+    actions.apply_response_headers(matched, &mut headers);
+    set_or_replace_header(&mut headers, "upgrade", "websocket");
+
+    let mut wire = Vec::new();
+    for frame in &mock.frames {
+        if let Some((opcode, payload)) = frame.encode()? {
+            wire.extend_from_slice(&encode_server_websocket_frame(opcode, &payload));
+        }
+    }
+    if mock.close_after {
+        wire.extend_from_slice(&encode_server_websocket_frame(0x8, &1000u16.to_be_bytes()));
+    }
+
+    stream
+        .send_response(websocket_accept_response(&headers))
+        .await
+        .context("send h3 websocket mock response")?;
+    if !wire.is_empty() {
+        stream
+            .send_data(Bytes::from(wire.clone()))
+            .await
+            .context("send h3 websocket mock frames")?;
+    }
+
+    // Reuse the tunnel parser so mock frames are stored exactly like real ones.
+    let observer = FrameObserver::with_limits(config.capture.frame_limits());
+    let mut parser = observer.parser(false);
+    let mut frames: Vec<CapturedFrame> = Vec::new();
+    parser.push(&wire, &mut frames);
+    record_websocket_exchange(meta, &headers, "mock", config);
+    if !frames.is_empty() {
+        config.capture.record_frames(&meta.id, &mut frames);
+    }
+
+    if mock.close_after {
+        stream.finish().await.context("finish h3 mock websocket")?;
+        return Ok(());
+    }
+
+    // Keep the stream open, discarding client frames until the peer ends it.
+    let (send, mut recv) = stream.split();
+    loop {
+        match timeout(Duration::from_millis(500), recv.recv_data()).await {
+            Err(_) => continue,
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => return Err(error).context("read h3 websocket frame"),
+            Ok(Ok(Some(_))) => {}
+        }
+    }
+    let mut send = send;
+    send.finish().await.context("finish h3 mock websocket")?;
+    Ok(())
+}
+
+/// One readable side of a WebSocket tunnel: the client's h3 request stream, an
+/// h3 origin's response stream, or a plain h1 origin connection.
+enum WsRead {
+    ClientH3(h3::server::RequestStream<h3_quinn::RecvStream, Bytes>),
+    UpstreamH3(h3::client::RequestStream<h3_quinn::RecvStream, Bytes>),
+    H1 {
+        read: tokio::io::ReadHalf<Upstream>,
+        buffer: Vec<u8>,
+    },
+}
+
+impl WsRead {
+    async fn next(&mut self) -> Result<Option<Bytes>> {
+        match self {
+            WsRead::ClientH3(stream) => Ok(stream
+                .recv_data()
+                .await
+                .context("read h3 websocket frame")?
+                .map(|mut chunk| {
+                    let length = chunk.remaining();
+                    chunk.copy_to_bytes(length)
+                })),
+            WsRead::UpstreamH3(stream) => Ok(stream
+                .recv_data()
+                .await
+                .context("read h3 websocket frame")?
+                .map(|mut chunk| {
+                    let length = chunk.remaining();
+                    chunk.copy_to_bytes(length)
+                })),
+            // A TLS peer that closes without `close_notify` surfaces as an
+            // error, exactly like the h1 tunnel; both mean the stream ended.
+            WsRead::H1 { read, buffer } => match read.read(buffer).await {
+                Ok(0) | Err(_) => Ok(None),
+                Ok(read) => Ok(Some(Bytes::copy_from_slice(&buffer[..read]))),
+            },
+        }
+    }
+}
+
+/// One writable side of a WebSocket tunnel.
+enum WsWrite {
+    ClientH3(h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>),
+    UpstreamH3(h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>),
+    H1(tokio::io::WriteHalf<Upstream>),
+}
+
+impl WsWrite {
+    async fn send(&mut self, data: Bytes) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        match self {
+            WsWrite::ClientH3(stream) => stream
+                .send_data(data)
+                .await
+                .context("send h3 websocket frame"),
+            WsWrite::UpstreamH3(stream) => stream
+                .send_data(data)
+                .await
+                .context("send h3 websocket frame"),
+            WsWrite::H1(write) => write
+                .write_all(&data)
+                .await
+                .context("send h1 websocket frame"),
+        }
+    }
+
+    async fn finish(&mut self) -> Result<()> {
+        match self {
+            WsWrite::ClientH3(stream) => stream.finish().await.context("finish h3 websocket"),
+            WsWrite::UpstreamH3(stream) => stream.finish().await.context("finish h3 websocket"),
+            WsWrite::H1(write) => write.shutdown().await.context("close h1 websocket"),
+        }
+    }
+}
+
+/// Relay both directions of a WebSocket while observing frames. Flushes frames
+/// about twice a second so the UI can show them before the socket closes.
+async fn pump_websocket(
+    mut from: WsRead,
+    mut to: WsWrite,
+    client_to_server: bool,
+    exchange_id: &str,
+    config: &ProxyConfig,
+    observer: &FrameObserver,
+    initial: Vec<u8>,
+) -> Result<u64> {
+    let mut parser = observer.parser(client_to_server);
+    let mut pending: Vec<CapturedFrame> = Vec::new();
+    let mut total = 0u64;
+
+    // Bytes that arrived with the h1 101 head were not sent yet.
+    if !initial.is_empty() {
+        to.send(Bytes::from(initial.clone())).await?;
+        parser.push(&initial, &mut pending);
+    }
+
+    loop {
+        match timeout(Duration::from_millis(500), from.next()).await {
+            Err(_) => flush_frames(config, exchange_id, &mut pending),
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => return Err(error),
+            Ok(Ok(Some(data))) => {
+                total += data.len() as u64;
+                to.send(data.clone()).await?;
+                parser.push(&data, &mut pending);
+                if pending.len() >= 200 {
+                    flush_frames(config, exchange_id, &mut pending);
+                }
+            }
+        }
+    }
+
+    flush_frames(config, exchange_id, &mut pending);
+    let _ = to.finish().await;
+    Ok(total)
+}
+
+async fn tunnel_websocket_h1(
+    stream: RequestStream,
+    upstream: Upstream,
+    exchange_id: &str,
+    config: &ProxyConfig,
+    initial_server_bytes: Vec<u8>,
+) -> Result<()> {
+    let (client_send, client_recv) = stream.split();
+    let (upstream_read, upstream_write) = tokio::io::split(upstream);
+    let observer = FrameObserver::with_limits(config.capture.frame_limits());
+
+    let to_upstream = pump_websocket(
+        WsRead::ClientH3(client_recv),
+        WsWrite::H1(upstream_write),
+        true,
+        exchange_id,
+        config,
+        &observer,
+        Vec::new(),
+    );
+    let to_client = pump_websocket(
+        WsRead::H1 {
+            read: upstream_read,
+            buffer: vec![0u8; 16 * 1024],
+        },
+        WsWrite::ClientH3(client_send),
+        false,
+        exchange_id,
+        config,
+        &observer,
+        initial_server_bytes,
+    );
+
+    // Wait for both halves: a client FIN half-closes the origin, the origin
+    // then sends its close frame and FIN, and both pumps end. This mirrors the
+    // h1 tunnel and lets a close frame cross before the exchange ends.
+    let (sent, received) = tokio::join!(to_upstream, to_client);
+    sent?;
+    received?;
+    Ok(())
+}
+
+async fn tunnel_websocket_h3(
+    stream: RequestStream,
+    upstream: crate::h3_upstream::H3Stream,
+    exchange_id: &str,
+    config: &ProxyConfig,
+) -> Result<()> {
+    let (client_send, client_recv) = stream.split();
+    let (upstream_send, upstream_recv) = upstream.split();
+    let observer = FrameObserver::with_limits(config.capture.frame_limits());
+
+    let to_upstream = pump_websocket(
+        WsRead::ClientH3(client_recv),
+        WsWrite::UpstreamH3(upstream_send),
+        true,
+        exchange_id,
+        config,
+        &observer,
+        Vec::new(),
+    );
+    let to_client = pump_websocket(
+        WsRead::UpstreamH3(upstream_recv),
+        WsWrite::ClientH3(client_send),
+        false,
+        exchange_id,
+        config,
+        &observer,
+        Vec::new(),
+    );
+
+    // Both h3 streams half-close independently, so wait for both directions.
+    let (sent, received) = tokio::join!(to_upstream, to_client);
+    sent?;
+    received?;
+    Ok(())
+}
+
+fn flush_frames(config: &ProxyConfig, exchange_id: &str, frames: &mut Vec<CapturedFrame>) {
+    if !frames.is_empty() {
+        config.capture.record_frames(exchange_id, frames);
+        frames.clear();
+    }
 }
 
 /// Read the request trailer HEADERS block after the DATA stream.

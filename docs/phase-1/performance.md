@@ -135,7 +135,7 @@ warm origin pays one QUIC + h3 handshake and then reuses the pooled connection
 | Capture | `protocol="h3"`, real `request_body_bytes`/`response_body_bytes`; the capture tee drops bodies over `max_body_bytes`, as elsewhere |
 | Failure before HEADERS | connection and Alt-Svc entry evicted, one h1/h2 retry |
 | Failure after HEADERS | error returned; the request is not replayed |
-| Rule matches | only `mock`/`mock_websocket` and WebSocket upgrades stay on h1/h2; body rewrites, pause_request/pause_response and response status/body overrides all work over h3 (buffered up to the 10 MiB override cap) |
+| Rule matches | only `mock`/`mock_websocket` stay local; body rewrites, pause_request/pause_response and response status/body overrides all work over h3 (buffered up to the 10 MiB override cap). WebSocket upgrades use h3 when Alt-Svc is fresh (RFC 9220 extended CONNECT) and otherwise fall back to the h1 upgrade |
 | Discovery | Alt-Svc only; SVCB/DNS discovery is deliberately out of scope |
 
 The loopback benchmark origin is TCP-only, so these numbers do not include an
@@ -162,7 +162,7 @@ never routes h3 through `CONNECT`.
 | Response overrides | buffered up to the existing 10 MiB cap; a larger body relays untouched (same warning as h1/h2) |
 | Breakpoints | `pause_request`/`pause_response` at the h1/h2 points: CONTINUE may replace headers/body (and status for responses), ABORT answers 403/502 and is captured as `protocol=aborted`. Bodies buffered for the panel use `pause_body_limit_bytes` for both directions; capture storage stays at `max_body_bytes` |
 | Rules | same matching/order as the other client paths; delay, header set/remove, redirect, HTTP mock, request-body rewrite and response status/body overrides apply |
-| WebSockets | **not supported**: `h3` 0.0.8 cannot represent `:protocol=websocket`, so CONNECT/upgrade requests answer 501 (tested); h1/h2 WebSockets are unchanged |
+| WebSockets | RFC 9220 extended CONNECT (`CONNECT` + `:protocol=websocket`): 200 plus `sec-websocket-protocol`, DATA relayed both ways with the normal frame capture, `mock_websocket` answers locally. Origin over h3 when Alt-Svc is fresh, else the h1 upgrade. Plain CONNECT/other `:protocol`/`Upgrade: websocket` answer 501 |
 | Not supported | upstream h3 without Alt-Svc, DNS/SVCB discovery |
 | Failure | listener bind failure only warns; the TCP proxy and daemon continue |
 
@@ -281,7 +281,8 @@ Reading the numbers:
   full disk) is abandoned rather than delaying process exit.
 - HTTP/3 requires an Alt-Svc advertisement (no DNS/SVCB or manual endpoint),
   ignores `clear` (a known service is kept until `ma=` expires) and disables
-  0-RTT. Request bodies stream; only `mock`/`mock_websocket` and WebSocket
-  upgrades stay on h1/h2. `h3` 0.0.8's extended-CONNECT support covers
-  `webtransport`/`connect-udp` only, which is why WebSockets over h3 answer
-  501 rather than being half-implemented.
+  0-RTT. Request bodies stream; only `mock`/`mock_websocket` stay local.
+  WebSockets over h3 use RFC 9220 extended CONNECT on a vendored `h3` 0.0.8
+  fork (`core/vendor/h3/PATCHES.md`) whose only change is
+  `Protocol::WEBSOCKET`; upstream h3 WebSockets still require Alt-Svc and
+  fall back to the h1 upgrade otherwise.

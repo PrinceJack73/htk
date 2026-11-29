@@ -892,55 +892,6 @@ async fn handle_websocket(
     Ok(())
 }
 
-fn websocket_handshake(
-    path: &str,
-    host: &str,
-    port: u16,
-    tls: bool,
-    headers: &[(String, String)],
-) -> String {
-    let default_port = if tls { 443 } else { 80 };
-    let authority = host_authority(host, port, default_port);
-    let mut out = format!(
-        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\n         Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
-         Sec-WebSocket-Key: {}\r\n",
-        websocket_key()
-    );
-    for (name, value) in headers {
-        let lower = name.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host"
-                | "connection"
-                | "upgrade"
-                | "content-length"
-                | "transfer-encoding"
-                | "sec-websocket-key"
-                | "sec-websocket-version"
-                | "sec-websocket-accept"
-        ) {
-            continue;
-        }
-        out.push_str(name);
-        out.push_str(": ");
-        out.push_str(value);
-        out.push_str("\r\n");
-    }
-    out.push_str("\r\n");
-    out
-}
-
-fn websocket_key() -> String {
-    let mut bytes = [0u8; 16];
-    let random = std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut bytes));
-    if random.is_err() {
-        let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        bytes.copy_from_slice(&now.to_be_bytes());
-    }
-    base64::engine::general_purpose::STANDARD.encode(bytes)
-}
-
 async fn tunnel_websocket(
     mut client_body: RecvStream,
     send: &mut SendStream<Bytes>,

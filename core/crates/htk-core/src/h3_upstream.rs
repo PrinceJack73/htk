@@ -16,6 +16,11 @@
 //! The buffered [`H3Pool::send_request`] entry point remains for rule/mock cases
 //! that need the whole body in hand. Response bodies stream back to the client
 //! as they arrive.
+//!
+//! WebSocket upgrades use RFC 9220 extended CONNECT: [`H3Pool::open_websocket`]
+//! sends `CONNECT` with `:protocol=websocket`, never finishes the send side, and
+//! hands the still-open stream back as the client half of the tunnel. The
+//! connection advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL` for it.
 
 use std::{
     collections::HashMap,
@@ -114,6 +119,30 @@ pub struct PendingResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: H3Stream,
+}
+
+/// Everything needed to open one RFC 9220 WebSocket extended CONNECT.
+///
+/// The client-facing request stream carries WebSocket bytes, so unlike
+/// [`H3Request`] there is no body or trailer: HEADERS go out and the stream
+/// stays open for DATA in both directions.
+pub struct H3WebSocketRequest<'a> {
+    pub host: &'a str,
+    pub port: u16,
+    pub connect_host: &'a str,
+    pub connect_port: u16,
+    pub path: &'a str,
+    pub headers: &'a [(String, String)],
+    pub timeout: Duration,
+}
+
+/// An extended CONNECT response. `status == 200` means the origin accepted the
+/// upgrade and `stream` carries WebSocket DATA; any other status is a refusal
+/// whose body (if any) is still on the stream.
+pub struct H3WebSocketResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub stream: H3Stream,
 }
 
 /// QUIC endpoints, h3 connections and Alt-Svc advertisements.
@@ -273,6 +302,75 @@ impl H3Pool {
             .map(|stream| StreamingRequest { stream }))
     }
 
+    /// Open an RFC 9220 WebSocket extended CONNECT to an h3 origin.
+    ///
+    /// `Ok(None)` means the pooled connection could not be used or opened and
+    /// nothing was sent, so the caller may fall back to an h1 upgrade. Anything
+    /// after the request HEADERS is an error (a tunnel is never replayed).
+    pub async fn open_websocket(
+        &self,
+        origin_tls: &rustls::ClientConfig,
+        request: H3WebSocketRequest<'_>,
+    ) -> Result<Option<H3WebSocketResponse>> {
+        let H3WebSocketRequest {
+            host,
+            port,
+            connect_host,
+            connect_port,
+            path,
+            headers,
+            timeout,
+        } = request;
+
+        // RFC 8441/9220: the GET upgrade headers and the RFC 6455 key are not
+        // used; `origin`, `sec-websocket-version`, `sec-websocket-protocol` and
+        // `sec-websocket-extensions` do carry over.
+        let filtered: Vec<(String, String)> = headers
+            .iter()
+            .filter(|(name, _)| {
+                !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "sec-websocket-key" | "sec-websocket-accept"
+                )
+            })
+            .cloned()
+            .collect();
+        let mut request = build_request("CONNECT", host, port, path, &filtered, None)?;
+        request
+            .extensions_mut()
+            .insert(h3::ext::Protocol::WEBSOCKET);
+
+        let Some(mut stream) = self
+            .open_stream(origin_tls, connect_host, connect_port, timeout, request)
+            .await?
+        else {
+            return Ok(None);
+        };
+
+        // The send side stays open: RFC 9220 uses it for the WebSocket handshake
+        // data, so `finish()` is deliberately not called here.
+        let response = tokio::time::timeout(timeout, stream.recv_response())
+            .await
+            .map_err(|_| anyhow!("h3 websocket response timed out"))?
+            .context("read h3 websocket response headers")?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        Ok(Some(H3WebSocketResponse {
+            status,
+            headers,
+            stream,
+        }))
+    }
+
     /// Pool lookup/connect then send the request HEADERS.
     async fn open_stream(
         &self,
@@ -382,10 +480,15 @@ impl H3Pool {
                 }
             };
 
-            let (mut driver, sender) =
-                h3::client::new(h3_quinn::Connection::new(connection.clone()))
+            let (mut driver, sender) = {
+                let mut builder = h3::client::builder();
+                // RFC 9220 needs the extended CONNECT setting on the connection.
+                builder.enable_extended_connect(true);
+                builder
+                    .build(h3_quinn::Connection::new(connection.clone()))
                     .await
-                    .context("h3 client handshake")?;
+                    .context("h3 client handshake")?
+            };
             // The h3 driver maintains control streams and QPACK state; it must
             // be polled for the lifetime of the connection.
             tokio::spawn(async move {
