@@ -15,6 +15,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 
+import '../diagnostics/app_log.dart';
 import 'daemon_launcher.dart';
 
 /// Where the bundled daemon lives inside a macOS app bundle, relative to the
@@ -261,8 +262,11 @@ class DaemonSupervisor extends ChangeNotifier {
     if (binary == null) {
       _phase = DaemonSupervisorPhase.failed;
       _lastError =
-          'Could not find the htk binary. Set HTK_BIN, install htk, or start '
-          '`htk daemon --grpc $host:$port` yourself.';
+          'Could not find the htk binary. This build may be a development '
+          'build without Contents/Resources/bin/htk (use the packaged app in '
+          '/Applications), or the bundled file was removed. Set HTK_BIN, '
+          'install htk, or start `htk daemon --grpc $host:$port` yourself.';
+      appendAppLog(_lastError!);
       _notify();
       return DaemonStartResult(started: false, message: _lastError!);
     }
@@ -280,6 +284,7 @@ class DaemonSupervisor extends ChangeNotifier {
     } catch (exception) {
       _phase = DaemonSupervisorPhase.failed;
       _lastError = 'Could not start $binary: $exception';
+      appendAppLog(_lastError!);
       _notify();
       return DaemonStartResult(started: false, message: _lastError!);
     }
