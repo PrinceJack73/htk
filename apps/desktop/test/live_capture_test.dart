@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:htk_desktop/design/primitives.dart';
 import 'package:htk_desktop/design/text_field.dart';
 import 'package:htk_desktop/design/tokens.dart';
+import 'package:htk_desktop/main.dart';
 import 'package:htk_desktop/screens/capture_row.dart';
 import 'package:htk_desktop/screens/live_capture_screen.dart';
 import 'package:htk_desktop/src/daemon/daemon_launcher.dart';
@@ -4257,6 +4258,47 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('settings-theme-light')));
     await tester.pump();
     expect(appearance.mode, AppThemeMode.light);
+  });
+
+  testWidgets('tooltips attach inside the real HtkApp shell', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final dir = Directory.systemTemp.createTempSync('htk-app-shell-tip-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final source = LiveCaptureSource(_FakeClient());
+    await source.start();
+    final appearance = AppearanceController();
+    addTearDown(appearance.dispose);
+
+    // HtkApp mounts content inside the Navigator route, where Overlay exists.
+    await tester.pumpWidget(
+      HtkApp(
+        appearance: appearance,
+        home: LiveCaptureScreen(
+          connect: () async => source,
+          system: _FakeSystem(),
+          monacoEnabled: false,
+          viewsPath: '${dir.path}/views.json',
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.addPointer(location: Offset.zero);
+    await tester.pump();
+    await gesture.moveTo(
+      tester.getCenter(find.byKey(const ValueKey('rail-pause'))),
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump();
+
+    expect(find.text('Paused exchanges'), findsOneWidget);
+    await gesture.removePointer();
   });
 
   testWidgets('rail buttons explain themselves on hover', (tester) async {

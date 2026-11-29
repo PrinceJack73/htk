@@ -44,6 +44,7 @@ class HtkApp extends StatefulWidget {
     this.appShell,
     this.daemonSupervisor,
     this.appearance,
+    this.home,
   });
 
   final AppShell? appShell;
@@ -52,6 +53,11 @@ class HtkApp extends StatefulWidget {
   /// Appearance preference. A default (system) controller is created when
   /// omitted, which keeps tests and tooling free of `~/.htk` file access.
   final AppearanceController? appearance;
+
+  /// Overrides the routed content (tests/embedding). Production mounts the
+  /// capture screen inside the Navigator so overlays (tooltips, pickers) have
+  /// an Overlay ancestor; [WidgetsApp.builder] would sit above it instead.
+  final Widget? home;
 
   @override
   State<HtkApp> createState() => _HtkAppState();
@@ -79,16 +85,19 @@ class _HtkAppState extends State<HtkApp> {
           title: 'HTK',
           color: palette.canvas,
           debugShowCheckedModeBanner: false,
-          builder: (context, child) {
-            return HtkThemeHost(
+          onGenerateRoute: (settings) => PageRouteBuilder<void>(
+            settings: settings,
+            pageBuilder: (context, _, _) => HtkThemeHost(
               appearance: _appearance,
-              child: LiveCaptureScreen(
-                appShell: widget.appShell,
-                daemonSupervisor: widget.daemonSupervisor,
-                appearance: _appearance,
-              ),
-            );
-          },
+              child:
+                  widget.home ??
+                  LiveCaptureScreen(
+                    appShell: widget.appShell,
+                    daemonSupervisor: widget.daemonSupervisor,
+                    appearance: _appearance,
+                  ),
+            ),
+          ),
         );
       },
     );
