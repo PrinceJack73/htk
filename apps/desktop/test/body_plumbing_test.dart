@@ -117,6 +117,13 @@ class _FakeClient implements CaptureClient {
   }) => throw UnimplementedError();
 
   @override
+  Future<WsFramePage> searchWsFrames(
+    String exchangeId,
+    String query, {
+    int limit = 1000,
+  }) => throw UnimplementedError();
+
+  @override
   Future<String> getRules() => throw UnimplementedError();
 
   @override

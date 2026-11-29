@@ -721,3 +721,42 @@ form, because a sub-millisecond denominator makes percentages meaningless.
 | Release lib size (Android) | 590 KB (`libhtk_core.so`) |
 | Proxy overhead @ 20 ms RTT | +3.8% p50 (+0.86 ms) |
 | Proxy throughput (loopback, JSONL) | ~22k req/s |
+
+## W1 — WebSocket payload search + breakpoint polish: **PASS**
+
+Follow-on to the WebSocket inspector and breakpoint slices, validating two risky edges before the
+next parity wave.
+
+**Search/index design.** Text-frame payloads (opcode 1, valid UTF-8) are copied into
+`ws_frames.payload_text` by the frame writer when the batch is stored; the bytes still live in the
+content-addressed payload blob and `ws_frames()` never reads either. A dedicated external-content FTS5
+table (`ws_frame_search(payload_text)`, `content='ws_frames'`, `content_rowid='rowid'`) is maintained by
+INSERT/DELETE/UPDATE triggers under the existing `recursive_triggers` setting, so `INSERT OR REPLACE`,
+session deletes and retention cascade all keep it consistent. `ws_fts_version` rebuilds the index once
+on upgrade. Binary and continuation frames are excluded at bind time (and again by `opcode = 1` in the
+query). Frames captured before the column existed have `payload_text IS NULL` and are deliberately not
+backfilled — no query scans payload blobs. `GetWebSocketFramesRequest` gained additive `query` (empty =
+no filter); `GetWebSocketFramesResponse` gained `matched` and `total`. FTS token prefixes are
+case-insensitive; a SQLite build without FTS5 falls back to `instr(lower(payload_text))`.
+
+**Frames tab.** The search scope toggle switches Preview (local, 256 B) vs Full payload (daemon,
+per-exchange). Full mode debounces 250 ms, calls the daemon, and shows "N of total matching"; direction
+and kind filters stay local and compose with the result page. The selected sequence (and a last-known
+frame snapshot) survive refreshes and payload searches. Preview search is unchanged.
+
+**Breakpoints.** The rail badge now polls `ListPaused` every 1 s (previously 2 s); opening the Paused page
+and resolving a breakpoint already refresh immediately, so the documented remaining bound is one tick for
+a pause that arrives while another page is open. `pause_body_limit_bytes` joins the settings JSON
+(default 10 MiB, 256 MiB ceiling, `0` keeps no body) and is applied to `PauseStore` at daemon startup.
+The paused panel shows the cap in its truncation note. Continue without edits sends no body override, so
+the proxy reuses the already-buffered response instead of re-buffering/replacing the preview. The
+existing breakpoint integration (`tests/pause.rs`) proves a 5 B cap truncates the panel copy while
+Continue still writes the full 13 B body.
+
+**Evidence.** `store.rs` tests (text/prefix matches, binary excluded, REPLACE index maintenance, legacy
+store migration), daemon RPC test (`query` + counts + preserved fields), `tests/websocket.rs` end-to-end
+index, `tests/pause.rs` cap/continue, settings round-trip/default/bounds, and desktop widget tests
+(payload-mode debounce/counts/filter composition/selection, 1 s badge poll, truncation note, no
+unchanged override). `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+`cargo test --workspace` + the ignored scale test, `flutter analyze` and the full `flutter test` suite
+are green.

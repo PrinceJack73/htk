@@ -383,6 +383,81 @@ fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+#[tokio::test]
+async fn response_pause_buffers_only_the_configured_limit() {
+    init_crypto();
+    let dir = temp_dir("pause-body-limit");
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = origin.local_addr().expect("origin addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = origin.accept().await {
+            tokio::spawn(async move {
+                let _ = read_head(&mut socket).await;
+                let body = b"original body";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+                let _ = socket.flush().await;
+            });
+        }
+    });
+
+    let rules = RuleStore::open(&dir.join("rules.json")).expect("rules");
+    rules
+        .replace_json(
+            &serde_json::json!({
+                "rules": [{
+                    "name": "resp-cap",
+                    "host": "127.0.0.1",
+                    "path_contains": "/cap",
+                    "pause_response": true
+                }]
+            })
+            .to_string(),
+        )
+        .expect("save rules");
+    // A 5 B cap buffers only "origi" of the 13 B response body.
+    let pause = Arc::new(PauseStore::with_body_limit(Duration::from_millis(300), 5));
+    let proxy_addr = start_proxy(&dir, Arc::new(rules), Arc::clone(&pause)).await;
+
+    let task = tokio::spawn(request_raw(
+        proxy_addr,
+        format!(
+            "GET http://127.0.0.1:{}/cap HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Connection: close\r\n\r\n",
+            origin_addr.port()
+        ),
+    ));
+    let paused = wait_for_pause(&pause, "resp-cap").await;
+    assert_eq!(paused.body, b"origi");
+    assert_eq!(paused.body_len, b"original body".len());
+    assert!(paused.body_truncated, "the panel sees a truncated prefix");
+    assert_eq!(pause.body_limit(), 5);
+
+    // Continue without an override releases the already-buffered full body,
+    // not the truncated copy the panel displayed.
+    pause
+        .resolve(
+            &paused.id,
+            htk_core::PauseDecision {
+                continue_request: true,
+                ..Default::default()
+            },
+        )
+        .expect("resolve");
+    let response = task.await.expect("task");
+    assert!(
+        response.ends_with(b"original body"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
 async fn wait_for_pause(pause: &PauseStore, rule: &str) -> htk_core::PausedRequest {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

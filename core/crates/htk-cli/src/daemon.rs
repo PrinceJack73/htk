@@ -72,6 +72,8 @@ pub struct DaemonConfig {
     /// How long a breakpoint waits for a client decision before continuing the
     /// exchange unchanged.
     pub pause_timeout_secs: u64,
+    /// Largest response body buffered for a paused exchange.
+    pub pause_body_limit_bytes: usize,
     /// Largest body buffered per exchange for rules and pauses.
     pub max_body_bytes: usize,
     /// WebSocket payload capture budgets (0 disables payload capture).
@@ -93,6 +95,12 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         .frame_limits
         .validate()
         .context("invalid WebSocket payload budgets")?;
+    anyhow::ensure!(
+        config.pause_body_limit_bytes <= htk_core::pause::MAX_PAUSE_BODY_LIMIT,
+        "pause-body-limit-bytes must be <= {} (got {})",
+        htk_core::pause::MAX_PAUSE_BODY_LIMIT,
+        config.pause_body_limit_bytes
+    );
     let token = load_or_create_token(&config.token_file)?;
     let capture = CaptureBus::open_with_store_and_limits(
         &config.capture,
@@ -131,9 +139,10 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
     };
     let rules = Arc::new(htk_core::RuleStore::open(&config.rules)?);
     let settings = Arc::new(SettingsStore::open(&config.settings)?);
-    let pause = Arc::new(htk_core::PauseStore::new(Duration::from_secs(
-        config.pause_timeout_secs,
-    )));
+    let pause = Arc::new(htk_core::PauseStore::with_body_limit(
+        Duration::from_secs(config.pause_timeout_secs),
+        config.pause_body_limit_bytes,
+    ));
     let proxy_config = ProxyConfig {
         listen: config.proxy,
         ca,
@@ -201,6 +210,10 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
     println!(
         "  pause:    {} s breakpoint timeout",
         config.pause_timeout_secs
+    );
+    println!(
+        "  pause buffer: {} B per response",
+        config.pause_body_limit_bytes
     );
     println!(
         "  ws frames: {} B/frame, {} B/exchange payload budget{}",
@@ -811,6 +824,7 @@ impl CaptureService for Daemon {
                     htk_core::pause::PauseDirection::Response => PauseDirection::Response as i32,
                 },
                 status: paused.status.map(u32::from).unwrap_or(0),
+                body_limit_bytes: self.pause.body_limit() as u64,
             })
             .collect();
         Ok(Response::new(ListPausedResponse { requests }))
@@ -923,13 +937,14 @@ impl CaptureService for Daemon {
             return Err(Status::invalid_argument("exchange_id is required"));
         }
         let limit = request.limit.clamp(1, 10_000) as usize;
-        let frames = self
+        let page = self
             .store
-            .ws_frames(&request.exchange_id, limit)
+            .search_ws_frames(&request.exchange_id, &request.query, limit)
             .map_err(|error| Status::internal(error.to_string()))?;
 
         Ok(Response::new(WebSocketFramesResponse {
-            frames: frames
+            frames: page
+                .frames
                 .iter()
                 .map(|frame| WebSocketFrame {
                     sequence: frame.sequence,
@@ -944,6 +959,8 @@ impl CaptureService for Daemon {
                     payload_size: frame.payload_size,
                 })
                 .collect(),
+            matched: page.matched,
+            total: page.total,
         }))
     }
 
@@ -2234,7 +2251,7 @@ mod tests {
             .set_settings(
                 authorized(
                     SetSettingsRequest {
-                        json: r#"{"max_sessions":7,"h3_listen":"off","max_body_bytes":4096}"#
+                        json: r#"{"max_sessions":7,"h3_listen":"off","max_body_bytes":4096,"pause_body_limit_bytes":2048}"#
                             .to_string(),
                     },
                     &token,
@@ -2248,6 +2265,7 @@ mod tests {
         assert_eq!(parsed.max_sessions, 7);
         assert_eq!(parsed.h3_listen, "off");
         assert_eq!(parsed.max_body_bytes, 4096);
+        assert_eq!(parsed.pause_body_limit_bytes, 2048);
         assert!(dir.join("config.json").exists());
 
         let invalid = daemon
@@ -2276,6 +2294,97 @@ mod tests {
             parsed,
             "rejected saves leave the document untouched"
         );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn get_web_socket_frames_filters_indexed_payload_text() {
+        let (daemon, token, dir) = test_daemon("ws-frame-rpc-search");
+        let frame = |sequence: u64, opcode: u8, text: Option<&str>| htk_core::store::WsFrameRow {
+            sequence,
+            client_to_server: sequence.is_multiple_of(2),
+            opcode,
+            length: 12,
+            timestamp_ms: sequence as i64,
+            preview: b"preview".to_vec(),
+            truncated: false,
+            payload_blob: None,
+            payload_truncated: false,
+            payload_size: 12,
+            payload_text: text.map(str::to_string),
+        };
+        daemon
+            .store
+            .insert_ws_frames(
+                "ex_ws_search",
+                &[
+                    frame(0, 1, Some("greeting hello frame")),
+                    frame(1, 2, Some("hello binary payload")),
+                    frame(2, 1, Some("goodbye frame")),
+                ],
+            )
+            .expect("frames");
+
+        let filtered = daemon
+            .get_web_socket_frames(
+                authorized(
+                    WebSocketFramesRequest {
+                        exchange_id: "ex_ws_search".to_string(),
+                        limit: 100,
+                        query: "HELLO".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("filtered")
+            .into_inner();
+        assert_eq!(filtered.matched, 1);
+        assert_eq!(filtered.total, 3);
+        assert_eq!(filtered.frames.len(), 1);
+        assert_eq!(filtered.frames[0].sequence, 0);
+        // Metadata, preview and payload fields survive the filter.
+        assert_eq!(filtered.frames[0].preview, b"preview");
+        assert_eq!(filtered.frames[0].payload_size, 12);
+        assert!(!filtered.frames[0].payload_truncated);
+
+        let binary = daemon
+            .get_web_socket_frames(
+                authorized(
+                    WebSocketFramesRequest {
+                        exchange_id: "ex_ws_search".to_string(),
+                        limit: 100,
+                        query: "binary".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("binary")
+            .into_inner();
+        assert_eq!(binary.matched, 0, "binary frames are not indexed");
+
+        let all = daemon
+            .get_web_socket_frames(
+                authorized(
+                    WebSocketFramesRequest {
+                        exchange_id: "ex_ws_search".to_string(),
+                        limit: 100,
+                        query: String::new(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("all")
+            .into_inner();
+        assert_eq!(all.matched, 3);
+        assert_eq!(all.total, 3);
+        assert_eq!(all.frames.len(), 3);
 
         let _ = std::fs::remove_dir_all(dir);
     }

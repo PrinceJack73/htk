@@ -305,6 +305,7 @@ impl FrameParser {
                 // fewer than its declared length (cap, budget, or both).
                 payload_truncated: pending.length > payload_size,
                 payload_size,
+                payload_text: None,
             },
             payload: pending.payload,
         });

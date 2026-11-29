@@ -16,7 +16,10 @@ use std::{
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use htk_core::{FrameLimits, MAX_EXCHANGE_PAYLOAD, MAX_FRAME_PAYLOAD};
+use htk_core::{
+    pause::MAX_PAUSE_BODY_LIMIT, pause::PAUSE_BODY_LIMIT, FrameLimits, MAX_EXCHANGE_PAYLOAD,
+    MAX_FRAME_PAYLOAD,
+};
 
 use crate::DEFAULT_PAUSE_TIMEOUT_SECS;
 
@@ -47,6 +50,10 @@ fn default_pause_timeout_secs() -> u64 {
     DEFAULT_PAUSE_TIMEOUT_SECS
 }
 
+fn default_pause_body_limit_bytes() -> usize {
+    PAUSE_BODY_LIMIT
+}
+
 /// Daemon settings persisted as JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -61,6 +68,9 @@ pub struct AppSettings {
     pub max_exchange_payload_bytes: u64,
     /// Breakpoint wait before continuing unchanged.
     pub pause_timeout_secs: u64,
+    /// Largest response body buffered for a paused exchange (bytes; `0` keeps
+    /// no body).
+    pub pause_body_limit_bytes: usize,
     /// Direct HTTP/3 listen address, or `off` to disable the listener.
     pub h3_listen: String,
     /// Extra PEM roots trusted for upstream TLS.
@@ -77,6 +87,7 @@ impl Default for AppSettings {
             max_frame_payload_bytes: MAX_FRAME_PAYLOAD,
             max_exchange_payload_bytes: MAX_EXCHANGE_PAYLOAD,
             pause_timeout_secs: default_pause_timeout_secs(),
+            pause_body_limit_bytes: default_pause_body_limit_bytes(),
             h3_listen: default_h3_listen(),
             upstream_cas: Vec::new(),
             max_body_bytes: default_max_body_bytes(),
@@ -98,6 +109,9 @@ impl AppSettings {
         }
         if self.pause_timeout_secs > MAX_PAUSE_TIMEOUT_SECS {
             bail!("pause_timeout_secs must be <= {MAX_PAUSE_TIMEOUT_SECS}");
+        }
+        if self.pause_body_limit_bytes > MAX_PAUSE_BODY_LIMIT {
+            bail!("pause_body_limit_bytes must be <= {MAX_PAUSE_BODY_LIMIT}");
         }
         if self.max_body_bytes > MAX_BODY_BYTES_CEILING {
             bail!("max_body_bytes must be <= {MAX_BODY_BYTES_CEILING}");
@@ -218,6 +232,7 @@ mod tests {
         assert_eq!(settings.max_frame_payload_bytes, MAX_FRAME_PAYLOAD);
         assert_eq!(settings.max_exchange_payload_bytes, MAX_EXCHANGE_PAYLOAD);
         assert_eq!(settings.pause_timeout_secs, DEFAULT_PAUSE_TIMEOUT_SECS);
+        assert_eq!(settings.pause_body_limit_bytes, PAUSE_BODY_LIMIT);
         assert_eq!(settings.h3_listen, "127.0.0.1:8443");
         assert_eq!(settings.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
         settings.validate().expect("defaults are valid");
@@ -246,6 +261,17 @@ mod tests {
             ..Default::default()
         };
         assert!(settings.validate().is_err());
+
+        let settings = AppSettings {
+            pause_body_limit_bytes: MAX_PAUSE_BODY_LIMIT + 1,
+            ..Default::default()
+        };
+        assert!(settings.validate().is_err());
+        let settings = AppSettings {
+            pause_body_limit_bytes: 0,
+            ..Default::default()
+        };
+        assert!(settings.validate().is_ok());
 
         let settings = AppSettings {
             h3_listen: "not-an-address".to_string(),
@@ -299,10 +325,17 @@ mod tests {
         let saved = AppSettings::from_json(&document).expect("canonical");
         assert_eq!(saved.max_sessions, 7);
         assert_eq!(saved.h3_listen, "off");
+        assert_eq!(saved.pause_body_limit_bytes, PAUSE_BODY_LIMIT);
+
+        let document = store
+            .replace_json(r#"{"pause_body_limit_bytes":4096}"#)
+            .expect("replace pause limit");
+        let saved = AppSettings::from_json(&document).expect("canonical");
+        assert_eq!(saved.pause_body_limit_bytes, 4096);
         assert_eq!(
             AppSettings::from_file(&path).expect("file"),
             saved,
-            "the file and returned document agree"
+            "the pause limit round-trips through the file"
         );
 
         // The running state reflects the saved document for GetSettings.

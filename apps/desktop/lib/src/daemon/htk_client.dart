@@ -40,6 +40,20 @@ class SessionExchangePage {
   final int total;
 }
 
+/// WebSocket frames for one exchange plus the counts the Frames tab shows as
+/// "N of total". `matched` equals `total` when no payload query was sent.
+class WsFramePage {
+  const WsFramePage({
+    required this.frames,
+    required this.total,
+    required this.matched,
+  });
+
+  final List<WebSocketFrame> frames;
+  final int total;
+  final int matched;
+}
+
 /// Token file written by `htk daemon` (0600).
 const _defaultTokenRelativePath = '.htk/daemon-token';
 
@@ -69,6 +83,14 @@ abstract class CaptureClient {
     int limit,
   });
   Future<List<WebSocketFrame>> wsFrames(String exchangeId, {int limit});
+
+  /// Frames of one exchange filtered by indexed text-payload search. An empty
+  /// [query] returns every frame (same as [wsFrames]).
+  Future<WsFramePage> searchWsFrames(
+    String exchangeId,
+    String query, {
+    int limit,
+  });
   Future<String> getRules();
   Future<String> setRules(String json);
   Future<String> getSettings();
@@ -317,6 +339,27 @@ class HtkClient implements CaptureClient {
       options: _options,
     );
     return response.frames;
+  }
+
+  @override
+  Future<WsFramePage> searchWsFrames(
+    String exchangeId,
+    String query, {
+    int limit = 1000,
+  }) async {
+    final response = await _stub.getWebSocketFrames(
+      WebSocketFramesRequest(
+        exchangeId: exchangeId,
+        limit: limit,
+        query: query,
+      ),
+      options: _options,
+    );
+    return WsFramePage(
+      frames: response.frames,
+      total: response.total.toInt(),
+      matched: response.matched.toInt(),
+    );
   }
 
   @override

@@ -759,6 +759,7 @@ const PausedRequest$json = {
       '10': 'direction'
     },
     {'1': 'status', '3': 11, '4': 1, '5': 13, '10': 'status'},
+    {'1': 'body_limit_bytes', '3': 12, '4': 1, '5': 4, '10': 'bodyLimitBytes'},
   ],
 };
 
@@ -770,7 +771,8 @@ final $typed_data.Uint8List pausedRequestDescriptor = $convert.base64Decode(
     'IlCg5ib2R5X3RydW5jYXRlZBgHIAEoCFINYm9keVRydW5jYXRlZBIbCglydWxlX25hbWUYCCAB'
     'KAlSCHJ1bGVOYW1lEikKEXBhdXNlZF9hdF91bml4X21zGAkgASgDUg5wYXVzZWRBdFVuaXhNcx'
     'I0CglkaXJlY3Rpb24YCiABKA4yFi5odGsudjEuUGF1c2VEaXJlY3Rpb25SCWRpcmVjdGlvbhIW'
-    'CgZzdGF0dXMYCyABKA1SBnN0YXR1cw==');
+    'CgZzdGF0dXMYCyABKA1SBnN0YXR1cxIoChBib2R5X2xpbWl0X2J5dGVzGAwgASgEUg5ib2R5TG'
+    'ltaXRCeXRlcw==');
 
 @$core.Deprecated('Use listPausedRequestDescriptor instead')
 const ListPausedRequest$json = {
@@ -861,6 +863,7 @@ const WebSocketFramesRequest$json = {
   '2': [
     {'1': 'exchange_id', '3': 1, '4': 1, '5': 9, '10': 'exchangeId'},
     {'1': 'limit', '3': 2, '4': 1, '5': 13, '10': 'limit'},
+    {'1': 'query', '3': 3, '4': 1, '5': 9, '10': 'query'},
   ],
 };
 
@@ -868,7 +871,7 @@ const WebSocketFramesRequest$json = {
 final $typed_data.Uint8List webSocketFramesRequestDescriptor =
     $convert.base64Decode(
         'ChZXZWJTb2NrZXRGcmFtZXNSZXF1ZXN0Eh8KC2V4Y2hhbmdlX2lkGAEgASgJUgpleGNoYW5nZU'
-        'lkEhQKBWxpbWl0GAIgASgNUgVsaW1pdA==');
+        'lkEhQKBWxpbWl0GAIgASgNUgVsaW1pdBIUCgVxdWVyeRgDIAEoCVIFcXVlcnk=');
 
 @$core.Deprecated('Use webSocketFrameDescriptor instead')
 const WebSocketFrame$json = {
@@ -915,14 +918,16 @@ const WebSocketFramesResponse$json = {
       '6': '.htk.v1.WebSocketFrame',
       '10': 'frames'
     },
+    {'1': 'matched', '3': 2, '4': 1, '5': 4, '10': 'matched'},
+    {'1': 'total', '3': 3, '4': 1, '5': 4, '10': 'total'},
   ],
 };
 
 /// Descriptor for `WebSocketFramesResponse`. Decode as a `google.protobuf.DescriptorProto`.
-final $typed_data.Uint8List webSocketFramesResponseDescriptor =
-    $convert.base64Decode(
-        'ChdXZWJTb2NrZXRGcmFtZXNSZXNwb25zZRIuCgZmcmFtZXMYASADKAsyFi5odGsudjEuV2ViU2'
-        '9ja2V0RnJhbWVSBmZyYW1lcw==');
+final $typed_data.Uint8List webSocketFramesResponseDescriptor = $convert.base64Decode(
+    'ChdXZWJTb2NrZXRGcmFtZXNSZXNwb25zZRIuCgZmcmFtZXMYASADKAsyFi5odGsudjEuV2ViU2'
+    '9ja2V0RnJhbWVSBmZyYW1lcxIYCgdtYXRjaGVkGAIgASgEUgdtYXRjaGVkEhQKBXRvdGFsGAMg'
+    'ASgEUgV0b3RhbA==');
 
 @$core.Deprecated('Use storedExchangeDescriptor instead')
 const StoredExchange$json = {

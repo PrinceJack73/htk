@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:htk_desktop/data/capture_sample.dart';
 import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/frame_list.dart';
+import 'package:htk_desktop/src/daemon/htk_client.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart';
 import 'package:htk_desktop/src/ui/capture_filter.dart';
 
@@ -58,6 +59,8 @@ Widget _frameList({
             loadedBlob(blobId);
             return Uint8List.fromList(utf8.encode('payload'));
           },
+          searchPayload: (exchangeId, query) async =>
+              const WsFramePage(frames: [], total: 0, matched: 0),
         ),
       ),
     ),
@@ -82,10 +85,7 @@ void main() {
     expect(visible.first.index, 4);
     expect(visible.last.index, 49996);
     expect(visible.every((entry) => entry.index % 4 == 0), isTrue);
-    expect(
-      visible.every((entry) => filter.matches(entry.exchange)),
-      isTrue,
-    );
+    expect(visible.every((entry) => filter.matches(entry.exchange)), isTrue);
     expect(visible.length, 8333);
     expect(stopwatch.elapsed, lessThan(const Duration(seconds: 2)));
   });

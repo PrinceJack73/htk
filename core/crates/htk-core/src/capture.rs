@@ -1130,7 +1130,15 @@ fn commit_frames_now(store: &Store, batches: Vec<FrameBatch>) {
     for batch in batches {
         let mut frame_rows = Vec::with_capacity(batch.frames.len());
         for frame in batch.frames {
+            // Only text payloads are searchable; binary frames keep the blob
+            // but never reach the FTS index.
+            let payload_text = if frame.row.opcode == 1 && !frame.payload.is_empty() {
+                std::str::from_utf8(&frame.payload).ok().map(str::to_owned)
+            } else {
+                None
+            };
             let mut row = frame.row;
+            row.payload_text = payload_text;
             if frame.payload.is_empty() {
                 frame_rows.push(row);
                 continue;
@@ -1410,6 +1418,7 @@ mod tests {
                 payload_blob: None,
                 payload_truncated: false,
                 payload_size: payload.len() as u64,
+                payload_text: None,
             },
             payload: payload.to_vec(),
         }

@@ -14,6 +14,7 @@ class AppSettings {
     required this.maxFramePayloadBytes,
     required this.maxExchangePayloadBytes,
     required this.pauseTimeoutSecs,
+    this.pauseBodyLimitBytes = 10 * 1024 * 1024,
     required this.h3Listen,
     required this.upstreamCas,
     required this.maxBodyBytes,
@@ -24,6 +25,7 @@ class AppSettings {
   final int maxFramePayloadBytes;
   final int maxExchangePayloadBytes;
   final int pauseTimeoutSecs;
+  final int pauseBodyLimitBytes;
   final String h3Listen;
   final List<String> upstreamCas;
   final int maxBodyBytes;
@@ -34,6 +36,7 @@ class AppSettings {
     maxFramePayloadBytes: 1048576,
     maxExchangePayloadBytes: 33554432,
     pauseTimeoutSecs: 120,
+    pauseBodyLimitBytes: 10 * 1024 * 1024,
     h3Listen: '127.0.0.1:8443',
     upstreamCas: [],
     maxBodyBytes: 1048576,
@@ -68,6 +71,10 @@ class AppSettings {
         json['pause_timeout_secs'],
         fallback.pauseTimeoutSecs,
       ),
+      pauseBodyLimitBytes: _int(
+        json['pause_body_limit_bytes'],
+        fallback.pauseBodyLimitBytes,
+      ),
       h3Listen: json['h3_listen'] is String
           ? json['h3_listen'] as String
           : fallback.h3Listen,
@@ -97,6 +104,7 @@ class AppSettings {
     'max_frame_payload_bytes': maxFramePayloadBytes,
     'max_exchange_payload_bytes': maxExchangePayloadBytes,
     'pause_timeout_secs': pauseTimeoutSecs,
+    'pause_body_limit_bytes': pauseBodyLimitBytes,
     'h3_listen': h3Listen,
     'upstream_cas': upstreamCas,
     'max_body_bytes': maxBodyBytes,
@@ -110,6 +118,7 @@ class AppSettings {
     int? maxFramePayloadBytes,
     int? maxExchangePayloadBytes,
     int? pauseTimeoutSecs,
+    int? pauseBodyLimitBytes,
     String? h3Listen,
     List<String>? upstreamCas,
     int? maxBodyBytes,
@@ -120,6 +129,7 @@ class AppSettings {
     maxExchangePayloadBytes:
         maxExchangePayloadBytes ?? this.maxExchangePayloadBytes,
     pauseTimeoutSecs: pauseTimeoutSecs ?? this.pauseTimeoutSecs,
+    pauseBodyLimitBytes: pauseBodyLimitBytes ?? this.pauseBodyLimitBytes,
     h3Listen: h3Listen ?? this.h3Listen,
     upstreamCas: upstreamCas ?? this.upstreamCas,
     maxBodyBytes: maxBodyBytes ?? this.maxBodyBytes,
@@ -136,6 +146,9 @@ class AppSettings {
       return 'Pause timeout must be between 1 and 3600 seconds';
     }
     if (maxBodyBytes < 0) return 'Body budget must be 0 or more';
+    if (pauseBodyLimitBytes < 0) {
+      return 'Paused response buffer must be 0 or more';
+    }
     final h3 = h3Listen.trim();
     if (h3.isNotEmpty && h3 != 'off') {
       final parsed = Uri.tryParse('http://$h3');
@@ -160,6 +173,7 @@ class AppSettings {
       other.maxFramePayloadBytes == maxFramePayloadBytes &&
       other.maxExchangePayloadBytes == maxExchangePayloadBytes &&
       other.pauseTimeoutSecs == pauseTimeoutSecs &&
+      other.pauseBodyLimitBytes == pauseBodyLimitBytes &&
       other.h3Listen == h3Listen &&
       other.maxBodyBytes == maxBodyBytes &&
       other.upstreamCas.length == upstreamCas.length &&
@@ -175,6 +189,7 @@ class AppSettings {
     maxFramePayloadBytes,
     maxExchangePayloadBytes,
     pauseTimeoutSecs,
+    pauseBodyLimitBytes,
     h3Listen,
     maxBodyBytes,
     Object.hashAll(upstreamCas),

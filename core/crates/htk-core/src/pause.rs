@@ -17,6 +17,14 @@ use tokio::sync::Notify;
 /// Default time an exchange waits for a decision before continuing unchanged.
 pub const PAUSE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Default bytes buffered for a paused response body (10 MiB). A response
+/// larger than this is still paused, but the panel sees a truncated prefix and
+/// Continue sends the original bytes unchanged unless the body was edited.
+pub const PAUSE_BODY_LIMIT: usize = 10 * 1024 * 1024;
+
+/// Upper bound accepted for a configurable paused-response buffer.
+pub const MAX_PAUSE_BODY_LIMIT: usize = 256 * 1024 * 1024;
+
 /// Which side of the exchange a breakpoint holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PauseDirection {
@@ -42,7 +50,7 @@ pub struct PausedRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     /// Body preview for requests; the full buffered body for responses (up to
-    /// the proxy's 10 MiB breakpoint cap).
+    /// the daemon's configured `pause_body_limit_bytes`, 10 MiB by default).
     pub body: Vec<u8>,
     /// Original body length, even when `body` was truncated.
     pub body_len: usize,
@@ -89,6 +97,7 @@ struct Pending {
 pub struct PauseStore {
     pending: Mutex<HashMap<String, Pending>>,
     timeout: Duration,
+    body_limit: usize,
 }
 
 impl Default for PauseStore {
@@ -99,15 +108,26 @@ impl Default for PauseStore {
 
 impl PauseStore {
     pub fn new(timeout: Duration) -> Self {
+        Self::with_body_limit(timeout, PAUSE_BODY_LIMIT)
+    }
+
+    /// Pause store with a configurable response-body budget (0 keeps no body).
+    pub fn with_body_limit(timeout: Duration, body_limit: usize) -> Self {
         Self {
             pending: Mutex::new(HashMap::new()),
             timeout,
+            body_limit,
         }
     }
 
     /// How long an exchange waits before continuing unchanged.
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    /// Bytes of a paused response body the proxy buffers for the panel.
+    pub fn body_limit(&self) -> usize {
+        self.body_limit
     }
 
     /// Register an exchange and wait for its decision. Always removes the entry.
@@ -311,6 +331,20 @@ mod tests {
     fn default_uses_the_shared_pause_timeout() {
         assert_eq!(PauseStore::default().timeout(), PAUSE_TIMEOUT);
         assert_eq!(PAUSE_TIMEOUT, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn body_limit_defaults_to_ten_mebibytes_and_is_configurable() {
+        assert_eq!(PauseStore::default().body_limit(), PAUSE_BODY_LIMIT);
+        assert_eq!(PAUSE_BODY_LIMIT, 10 * 1024 * 1024);
+        assert_eq!(
+            PauseStore::with_body_limit(Duration::from_secs(1), 0).body_limit(),
+            0
+        );
+        assert_eq!(
+            PauseStore::with_body_limit(Duration::from_secs(1), 4096).body_limit(),
+            4096
+        );
     }
 
     #[test]

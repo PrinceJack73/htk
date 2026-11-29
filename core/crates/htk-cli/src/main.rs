@@ -516,6 +516,7 @@ async fn main() -> Result<()> {
                 rules: expand(rules),
                 settings: config_path,
                 pause_timeout_secs,
+                pause_body_limit_bytes: settings.pause_body_limit_bytes,
                 max_body_bytes: max_body_bytes.unwrap_or(settings.max_body_bytes),
                 frame_limits,
             })

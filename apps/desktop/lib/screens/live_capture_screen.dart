@@ -182,8 +182,11 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   /// How close to the bottom still counts as "at the bottom" when following.
   static const double _followThreshold = 2;
 
-  /// Breakpoint badge polling cadence.
-  static const Duration _pausePollInterval = Duration(seconds: 2);
+  /// Breakpoint badge polling cadence. One second keeps the rail badge close
+  /// to the daemon; opening the Paused page or resolving a breakpoint refreshes
+  /// immediately, so the remaining bound is one poll tick (~1 s) for a pause
+  /// that arrives while another section is showing.
+  static const Duration _pausePollInterval = Duration(seconds: 1);
 
   @override
   void initState() {
@@ -1654,6 +1657,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       error: _framesError,
       onRefresh: () => unawaited(_loadFrames()),
       loadPayload: source.client.blob,
+      searchPayload: source.searchFrames,
     );
   }
 

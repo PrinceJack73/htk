@@ -2530,6 +2530,7 @@ class PausedRequest extends $pb.GeneratedMessage {
     $fixnum.Int64? pausedAtUnixMs,
     PauseDirection? direction,
     $core.int? status,
+    $fixnum.Int64? bodyLimitBytes,
   }) {
     final result = PausedRequest._();
     if (id != null) result.id = id;
@@ -2543,6 +2544,7 @@ class PausedRequest extends $pb.GeneratedMessage {
     if (pausedAtUnixMs != null) result.pausedAtUnixMs = pausedAtUnixMs;
     if (direction != null) result.direction = direction;
     if (status != null) result.status = status;
+    if (bodyLimitBytes != null) result.bodyLimitBytes = bodyLimitBytes;
     return result;
   }
 
@@ -2575,6 +2577,9 @@ class PausedRequest extends $pb.GeneratedMessage {
     ..aE<PauseDirection>(10, _omitFieldNames ? '' : 'direction',
         enumValues: PauseDirection.values)
     ..aI(11, _omitFieldNames ? '' : 'status', fieldType: $pb.PbFieldType.OU3)
+    ..a<$fixnum.Int64>(
+        12, _omitFieldNames ? '' : 'bodyLimitBytes', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -2694,6 +2699,17 @@ class PausedRequest extends $pb.GeneratedMessage {
   $core.bool hasStatus() => $_has(10);
   @$pb.TagNumber(11)
   void clearStatus() => $_clearField(11);
+
+  /// Configured pause body cap in bytes (response pauses buffer up to this).
+  /// Additive.
+  @$pb.TagNumber(12)
+  $fixnum.Int64 get bodyLimitBytes => $_getI64(11);
+  @$pb.TagNumber(12)
+  set bodyLimitBytes($fixnum.Int64 value) => $_setInt64(11, value);
+  @$pb.TagNumber(12)
+  $core.bool hasBodyLimitBytes() => $_has(11);
+  @$pb.TagNumber(12)
+  void clearBodyLimitBytes() => $_clearField(12);
 }
 
 class ListPausedRequest extends $pb.GeneratedMessage {
@@ -2900,10 +2916,12 @@ class WebSocketFramesRequest extends $pb.GeneratedMessage {
   factory WebSocketFramesRequest({
     $core.String? exchangeId,
     $core.int? limit,
+    $core.String? query,
   }) {
     final result = WebSocketFramesRequest._();
     if (exchangeId != null) result.exchangeId = exchangeId;
     if (limit != null) result.limit = limit;
+    if (query != null) result.query = query;
     return result;
   }
 
@@ -2922,6 +2940,7 @@ class WebSocketFramesRequest extends $pb.GeneratedMessage {
       createEmptyInstance: WebSocketFramesRequest.$_createMessage)
     ..aOS(1, _omitFieldNames ? '' : 'exchangeId')
     ..aI(2, _omitFieldNames ? '' : 'limit', fieldType: $pb.PbFieldType.OU3)
+    ..aOS(3, _omitFieldNames ? '' : 'query')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -2965,6 +2984,17 @@ class WebSocketFramesRequest extends $pb.GeneratedMessage {
   $core.bool hasLimit() => $_has(1);
   @$pb.TagNumber(2)
   void clearLimit() => $_clearField(2);
+
+  /// Case-insensitive search over indexed text-frame payloads. Empty keeps the
+  /// ordinary frame list (metadata + preview only).
+  @$pb.TagNumber(3)
+  $core.String get query => $_getSZ(2);
+  @$pb.TagNumber(3)
+  set query($core.String value) => $_setString(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasQuery() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearQuery() => $_clearField(3);
 }
 
 class WebSocketFrame extends $pb.GeneratedMessage {
@@ -3144,9 +3174,13 @@ class WebSocketFrame extends $pb.GeneratedMessage {
 class WebSocketFramesResponse extends $pb.GeneratedMessage {
   factory WebSocketFramesResponse({
     $core.Iterable<WebSocketFrame>? frames,
+    $fixnum.Int64? matched,
+    $fixnum.Int64? total,
   }) {
     final result = WebSocketFramesResponse._();
     if (frames != null) result.frames.addAll(frames);
+    if (matched != null) result.matched = matched;
+    if (total != null) result.total = total;
     return result;
   }
 
@@ -3165,6 +3199,10 @@ class WebSocketFramesResponse extends $pb.GeneratedMessage {
       createEmptyInstance: WebSocketFramesResponse.$_createMessage)
     ..pPM<WebSocketFrame>(1, _omitFieldNames ? '' : 'frames',
         subBuilder: WebSocketFrame.$_createMessage)
+    ..a<$fixnum.Int64>(2, _omitFieldNames ? '' : 'matched', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..a<$fixnum.Int64>(3, _omitFieldNames ? '' : 'total', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -3193,6 +3231,28 @@ class WebSocketFramesResponse extends $pb.GeneratedMessage {
 
   @$pb.TagNumber(1)
   $pb.PbList<WebSocketFrame> get frames => $_getList(0);
+
+  /// Frames of the exchange that matched the query (== total for an empty
+  /// query). Additive.
+  @$pb.TagNumber(2)
+  $fixnum.Int64 get matched => $_getI64(1);
+  @$pb.TagNumber(2)
+  set matched($fixnum.Int64 value) => $_setInt64(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasMatched() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearMatched() => $_clearField(2);
+
+  /// Every frame captured for the exchange, independent of the query/limit.
+  /// Additive.
+  @$pb.TagNumber(3)
+  $fixnum.Int64 get total => $_getI64(2);
+  @$pb.TagNumber(3)
+  set total($fixnum.Int64 value) => $_setInt64(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasTotal() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearTotal() => $_clearField(3);
 }
 
 /// A captured exchange read back from the store (no live-only fields).

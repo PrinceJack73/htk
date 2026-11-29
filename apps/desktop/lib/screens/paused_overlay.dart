@@ -170,11 +170,12 @@ class _PausedOverlayState extends State<PausedOverlay> {
       _error = null;
     });
     try {
-      // An unedited truncated preview must not replace the real body with the
-      // preview: send no body override in that case.
+      // The daemon already holds the paused body. Send an override only when
+      // the user actually edited it, so an unchanged (or truncated preview)
+      // body is not re-buffered/replaced on Continue.
       final bodyChanged = _body.text != _loadedBody;
       final Uint8List? body;
-      if (!continueRequest || (request.bodyTruncated && !bodyChanged)) {
+      if (!continueRequest || !bodyChanged) {
         body = null;
       } else if (_bodyBase64) {
         body = Uint8List.fromList(base64Decode(_body.text.trim()));
@@ -398,14 +399,20 @@ class _PausedOverlayState extends State<PausedOverlay> {
           const SizedBox(height: 2),
           Text(
             response
-                ? 'Response breakpoint · rule ${request.ruleName} · '
-                      'status ${request.status} · ${request.bodyBytes} B body'
+                ? request.bodyTruncated
+                      ? 'Response breakpoint · rule ${request.ruleName} · '
+                            'status ${request.status} · body truncated to '
+                            '${request.body.length} of ${request.bodyBytes} B'
+                            '${request.bodyLimitBytes > 0 ? ' (pause_body_limit_bytes ${request.bodyLimitBytes})' : ''}'
+                      : 'Response breakpoint · rule ${request.ruleName} · '
+                            'status ${request.status} · ${request.bodyBytes} B body'
                 : request.bodyTruncated
                 ? 'Request breakpoint · rule ${request.ruleName} · body '
                       'preview truncated to ${request.body.length} of '
                       '${request.bodyBytes} B'
                 : 'Request breakpoint · rule ${request.ruleName} · '
                       '${request.bodyBytes} B body',
+            key: const ValueKey('pause-body-note'),
             style: HtkType.numeric.copyWith(color: c.textTertiary),
           ),
           if (response) ...[

@@ -20,7 +20,7 @@ below are follow-ups rather than missing core flows.
 | Replay from the inspector | button sends the stored request; replays are recorded into the active session and appear as rows |
 | Editable request headers | the Headers tab edits values, adds/removes rows, resets one header or all; edits are per-row UI state and only travel with the next replay (removals are sent as `remove_headers`; response headers stay read-only) |
 | Body override | Monaco edits are sent with Replay only after Edit was opened for that exchange; viewing a body, or an unchanged editor, sends no override |
-| WebSocket Frames tab | virtualised list for a 101 exchange with sequence / direction / opcode / payload size / preview columns and Refresh (frames flush ~2/s); direction (All, Client→Server, Server→Client) and kind (All, Text, Binary, Control) filters plus a case-insensitive search over the **preview**, a visible/total count, a filter-specific empty state with Clear, and row selection that survives Refresh and clears on exchange change. Selecting a frame opens the payload detail below |
+| WebSocket Frames tab | virtualised list for a 101 exchange with sequence / direction / opcode / payload size / preview columns and Refresh (frames flush ~2/s); direction (All, Client→Server, Server→Client) and kind (All, Text, Binary, Control) filters plus a text search with two scopes: **Preview** filters the 256 B preview locally, **Full payload** debounces (250 ms) and asks the daemon to search the indexed text-frame payloads, showing "N of total matching". Direction/kind filters stay local and compose with either scope; the list has a filter-specific empty state with Clear, and row selection survives Refresh and clears on exchange change. Selecting a frame opens the payload detail below |
 | WebSocket frame detail | `FrameDetailPane` (`lib/screens/frame_detail_pane.dart`): header facts, lazy payload blob loading with retry, Text/JSON/Hex views (JSON only for objects/arrays), inline Copy/Save (`ws-frame-<sequence>.txt\|json\|bin`, Downloads by default), 256 KiB hex/JSON caps, and preview-only notes for uncaptured or truncated frames |
 | Search | command-bar search over stored captures (method, URL, host, status, headers) backed by SQLite FTS5; the active method/status/host filter dimensions are forwarded to the daemon with the query and the first page is 100 results. A **Load more** bar appends the next page (newest results stay at the bottom), the banner and command bar show `N of total`, duplicates are suppressed, the selection follows its row, and Clear reloads the session |
 | Session history paging | a session loads its newest 500 exchanges as before; when the daemon reports more, a **Load older** bar above the list prepends the next 500 while preserving order, selection, filters and live follow for the active session |
@@ -36,7 +36,7 @@ below are follow-ups rather than missing core flows.
 | First-run / offline panel | when the daemon is missing or the CA/proxy are not set up, the list pane shows numbered steps with **Start daemon** (probes `HTK_BIN`, `~/.cargo/bin/htk`, `/opt/homebrew/bin`, `/usr/local/bin`), Retry, Trust certificate and Enable proxy; once traffic arrives or both steps are done it gives way to the capture list |
 | Rail navigation | the 48 px rail selects the main content: Capture (list + inspector), Rules, Paused, System, Devices and Settings. A rail click replaces the content pane, keeps the capture state (rows/selection/search/filters and scroll offset), shows the selected indicator, and never opens a scrim/modal. Cmd/Ctrl+F, Up/Down and the search/follow controls act only in Capture. The command-bar session picker remains an overlay because it is not a rail option |
 | Rules screen | the rail's rules button switches the content pane to the full-pane rules editor: match on exact/`*.suffix`/`*` host, `host_regex`, method, `path_contains`, `path_regex` and delay; request actions (header set/remove, redirect, UTF-8/**base64** body replacement with an explicit base64 toggle, pause breakpoint); mock responses (status/body); scripted **WebSocket mocks** (subprotocol, ordered text/base64 frames, close-after); and response actions (header set/remove, status, UTF-8/base64 body replacement, response pause). The list has position numbers and move up/down (saved array order is evaluation order), **Export** copies the full document to the clipboard, and **Import** validates a pasted document before replacing the list in memory. Save persists via `SetRules`; nothing is written until Save. A **Match tester** panel evaluates method/host/path with the daemon's semantics and lists matching rules in order with their actions (first mock stops later rules) |
-| Breakpoints | the rail's pause button switches to the full-pane Paused page listing paused requests **and responses** (`ListPaused`) with direction, status (responses), editable headers/body (base64 toggle for binary response bodies) and Continue/Abort (`ResolvePaused`). While connected the screen polls `ListPaused` every 2 s: the rail shows a count badge, a new breakpoint while Capture is selected switches to Paused, on any other section it only updates the badge, and leaving the page keeps it closed until another breakpoint arrives. A resolve refreshes the page and updates the badge immediately. The daemon continues an exchange unchanged after the configured pause timeout (`--pause-timeout-secs`, default 120 s) |
+| Breakpoints | the rail's pause button switches to the full-pane Paused page listing paused requests **and responses** (`ListPaused`) with direction, status (responses), editable headers/body (base64 toggle for binary response bodies) and Continue/Abort (`ResolvePaused`). While connected the screen polls `ListPaused` every 1 s: the rail shows a count badge, a new breakpoint while Capture is selected switches to Paused, on any other section it only updates the badge, and leaving the page keeps it closed until another breakpoint arrives. Opening the page and resolving a breakpoint refresh immediately. A truncated response shows the configured `pause_body_limit_bytes` cap, and Continue without edits sends no body override (the proxy keeps the already-buffered body). The daemon continues an exchange unchanged after the configured pause timeout (`--pause-timeout-secs`, default 120 s) |
 | Devices / Settings pages | the rail's device button shows a design-system empty state (“No devices connected yet”; no companion transport yet) and the settings button opens the editable settings page described above (daemon proxy, HTTP/3 endpoint, store/CA/views paths plus persisted daemon settings) |
 | Reconnect | when the event stream or an RPC drops, the source marks itself `reconnecting`, retries with exponential backoff (1 s → 2 s → 4 s … capped at 30 s), reattaches to the active session, and keeps the subscription single-instance; the command bar/status bar show **RECONNECTING** and the connection panel explains the retry. Manual **Retry** remains, and dispose cancels the pending timer |
 | Upstream protocol | the inspector shows an `H2` badge for HTTP/2 origin exchanges and an Overview `Protocol` row (`h2` / `http/1.1`); the value travels with live events and stored rows |
@@ -116,7 +116,8 @@ The live screen is tuned for long sessions without changing visible behaviour:
   (plus cache) is built.
 - **Frames at 10k.** Direction/kind/preview filtering is a single pass with the search term prepared once,
   selected-frame lookup uses a sequence map instead of scanning all frames on every rebuild, and the detail
-  pane still fetches a payload only for the selected frame.
+  pane still fetches a payload only for the selected frame. Full-payload search runs in the daemon over the
+  FTS index (`N of total matching`); the local direction/kind pass still applies to its result page.
 
 Measured in widget tests (debug, 1440×900): 50k live rows load, filter and select in **0.8 s**, a 50k-row
 filter pass takes **1.1 s**, and 10k frames render, filter and select in **1.5 s**. Tests assert fewer than
@@ -184,12 +185,16 @@ always re-check inside the built `.app`.
 - Navigation is a single rail selecting content pages (Capture, Rules, Paused, System, Devices,
   Settings) plus the sessions overlay; there is still no separate onboarding route or certificate
   wizard beyond System, and Devices has no transport yet.
-- Breakpoint badge polls `ListPaused` every 2 s, so the count can lag a resolve by one tick (the panel
-  updates immediately). Response overrides are UTF-8 or base64 and skip bodies larger than 10 MiB;
-  paused responses buffer up to 10 MiB and cannot stream while paused.
-- WebSocket payloads are bounded (1 MiB/frame, 32 MiB/exchange); the Frames text filter searches only the
-  256 B preview, and frames flush about twice a second. WebSocket mocks are scripted (text/base64 frames,
-  `close_after`); with `close_after=false` an h1 mock socket stays open until the peer closes or 60 s idle.
+- Breakpoint badge polls `ListPaused` every 1 s, so a pause that arrives while another page is open can
+  lag by one tick; opening Paused and resolving a breakpoint refresh immediately. Paused responses
+  buffer up to `pause_body_limit_bytes` (10 MiB default, 256 MiB ceiling, set in `~/.htk/config.json`);
+  response overrides are UTF-8 or base64 and cannot stream while paused.
+- WebSocket payloads are bounded (1 MiB/frame, 32 MiB/exchange). The Frames tab searches the 256 B
+  preview locally or, in **Full payload** mode, asks the daemon to search the indexed text-frame
+  payloads (debounced 250 ms, `N of total matching`); binary frames are never indexed, and frames
+  captured before the index existed have no searchable text. Frames flush about twice a second.
+  WebSocket mocks are scripted (text/base64 frames, `close_after`); with `close_after=false` an h1 mock
+  socket stays open until the peer closes or 60 s idle.
 - Captured duplicate header names are already collapsed by the model (last wins); added names are matched
   case-insensitively by the daemon.
 - Session history loads up to 500 exchanges per session; no pagination yet. Historical sessions can be

@@ -286,6 +286,9 @@ message PausedRequest {
   PauseDirection direction = 10;
   // Upstream status for response pauses; 0 for requests.
   uint32 status = 11;
+  // Configured pause body cap in bytes (response pauses buffer up to this).
+  // Additive.
+  uint64 body_limit_bytes = 12;
 }
 
 enum PauseDirection {
@@ -320,6 +323,9 @@ message ResolvePausedRequest {
 message WebSocketFramesRequest {
   string exchange_id = 1;
   uint32 limit = 2;
+  // Case-insensitive search over indexed text-frame payloads. Empty keeps the
+  // ordinary frame list (metadata + preview only).
+  string query = 3;
 }
 
 message WebSocketFrame {
@@ -340,6 +346,12 @@ message WebSocketFrame {
 
 message WebSocketFramesResponse {
   repeated WebSocketFrame frames = 1;
+  // Frames of the exchange that matched the query (== total for an empty
+  // query). Additive.
+  uint64 matched = 2;
+  // Every frame captured for the exchange, independent of the query/limit.
+  // Additive.
+  uint64 total = 3;
 }
 
 // A captured exchange read back from the store (no live-only fields).

@@ -1929,7 +1929,8 @@ async fn pause_response(
     headers: &[(String, String)],
     body: &[u8],
 ) -> crate::pause::PauseOutcome {
-    let preview_len = body.len().min(MAX_OVERRIDE_BODY);
+    let limit = pause.body_limit();
+    let preview_len = if limit == 0 { 0 } else { body.len().min(limit) };
     pause
         .pause(crate::pause::PausedRequest {
             id: meta.id.clone(),

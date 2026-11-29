@@ -49,6 +49,13 @@ pub struct WsFrameRow {
     /// Uncompressed payload bytes actually stored (0 when there is no blob).
     #[serde(default)]
     pub payload_size: u64,
+    /// UTF-8 text of a stored text frame, kept for full-payload search.
+    ///
+    /// Populated at storage time for opcode 1 frames only; binary frames and
+    /// frames written before payload search existed leave this `None`. Never
+    /// read back through [`Store::ws_frames`].
+    #[serde(default)]
+    pub payload_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +74,9 @@ pub struct Store {
     /// Whether the FTS5 search index is available; otherwise `search` scans
     /// with LIKE.
     fts: bool,
+    /// Whether the WebSocket payload index is available; otherwise payload
+    /// search scans the indexed text column with `instr`.
+    ws_fts: bool,
 }
 
 /// What a retention pass removed.
@@ -102,6 +112,17 @@ pub struct SearchFilter {
 pub struct SearchPage {
     pub exchanges: Vec<Exchange>,
     pub total: u64,
+}
+
+/// WebSocket frames for one exchange plus the frame counts the Frames tab
+/// needs for "N of total". `total` counts every frame of the exchange;
+/// `matched` counts frames whose indexed payload text matched (equal to
+/// `total` when no query was given).
+#[derive(Debug, Default, Clone)]
+pub struct WsFramePage {
+    pub frames: Vec<WsFrameRow>,
+    pub total: u64,
+    pub matched: u64,
 }
 
 /// One page of session history plus the total number of exchanges.
@@ -169,6 +190,7 @@ impl Store {
                 payload_blob TEXT,
                 payload_truncated INTEGER NOT NULL DEFAULT 0,
                 payload_size INTEGER NOT NULL DEFAULT 0,
+                payload_text TEXT,
                 PRIMARY KEY (exchange_id, sequence)
             );
 
@@ -269,6 +291,11 @@ impl Store {
                 "ALTER TABLE ws_frames ADD COLUMN payload_size INTEGER NOT NULL DEFAULT 0",
             )?;
         }
+        // Full-payload search migration: frames captured before this column
+        // existed have no indexed text (the payload blobs are not scanned).
+        if !ws_columns.iter().any(|name| name == "payload_text") {
+            db.execute_batch("ALTER TABLE ws_frames ADD COLUMN payload_text TEXT")?;
+        }
 
         // REPLACE on an existing exchange must fire the search index's delete
         // trigger, which needs recursive triggers.
@@ -288,11 +315,22 @@ impl Store {
                 false
             }
         };
+        let ws_fts = match setup_ws_search_index(&db) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "FTS5 unavailable for WebSocket payloads; payload search falls back to instr"
+                );
+                false
+            }
+        };
 
         Ok(Self {
             db: Mutex::new(db),
             blobs,
             fts,
+            ws_fts,
         })
     }
 
@@ -453,26 +491,82 @@ impl Store {
     /// payload blobs: callers fetch those with [`Store::get_blob`].
     pub fn ws_frames(&self, exchange_id: &str, limit: usize) -> Result<Vec<WsFrameRow>> {
         let connection = self.db.lock().expect("store mutex");
-        let mut statement = connection.prepare(
-            "SELECT sequence, client_to_server, opcode, length, timestamp_ms, preview,
-                    truncated, payload_blob, payload_truncated, payload_size
-             FROM ws_frames WHERE exchange_id = ?1 ORDER BY sequence ASC LIMIT ?2",
+        ws_frame_rows(&connection, exchange_id, limit)
+    }
+
+    /// Search the stored text payloads of one exchange, oldest frame first.
+    ///
+    /// Only text frames (opcode 1) are indexed at storage time; binary frames
+    /// and frames captured before the index existed have no payload text and
+    /// never match. An empty query returns the ordinary frame list with
+    /// `matched == total`. FTS5 token-prefix matching is used when available,
+    /// otherwise a case-insensitive `instr` scan of the indexed text column
+    /// (never the payload blobs).
+    pub fn search_ws_frames(
+        &self,
+        exchange_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<WsFramePage> {
+        let query = query.trim();
+        let connection = self.db.lock().expect("store mutex");
+        let total = connection.query_row(
+            "SELECT COUNT(*) FROM ws_frames WHERE exchange_id = ?1",
+            params![exchange_id],
+            |row| row.get::<_, i64>(0),
+        )? as u64;
+        if query.is_empty() {
+            return Ok(WsFramePage {
+                frames: ws_frame_rows(&connection, exchange_id, limit)?,
+                total,
+                matched: total,
+            });
+        }
+
+        let fts_query = if self.ws_fts {
+            fts_match_query(query)
+        } else {
+            None
+        };
+        let (from, predicate, value): (&str, &str, rusqlite::types::Value) = match fts_query {
+            Some(match_query) => (
+                "ws_frame_search f JOIN ws_frames w ON w.rowid = f.rowid",
+                "ws_frame_search MATCH ?",
+                rusqlite::types::Value::Text(match_query),
+            ),
+            None => (
+                "ws_frames w",
+                "instr(lower(w.payload_text), lower(?)) > 0",
+                rusqlite::types::Value::Text(query.to_string()),
+            ),
+        };
+        let matched: i64 = connection.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM {from}
+                 WHERE {predicate} AND w.exchange_id = ? AND w.opcode = 1"
+            ),
+            params![value, exchange_id],
+            |row| row.get(0),
         )?;
-        let rows = statement.query_map(params![exchange_id, limit as i64], |row| {
-            Ok(WsFrameRow {
-                sequence: row.get::<_, i64>(0)? as u64,
-                client_to_server: row.get::<_, i64>(1)? != 0,
-                opcode: row.get::<_, i64>(2)? as u8,
-                length: row.get::<_, i64>(3)? as u64,
-                timestamp_ms: row.get(4)?,
-                preview: row.get(5)?,
-                truncated: row.get::<_, i64>(6)? != 0,
-                payload_blob: row.get(7)?,
-                payload_truncated: row.get::<_, i64>(8)? != 0,
-                payload_size: row.get::<_, i64>(9)? as u64,
-            })
-        })?;
-        Ok(rows.filter_map(Result::ok).collect())
+
+        let frames = if limit == 0 {
+            Vec::new()
+        } else {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {WS_FRAME_COLUMNS}
+                 FROM {from}
+                 WHERE {predicate} AND w.exchange_id = ? AND w.opcode = 1
+                 ORDER BY w.sequence ASC LIMIT ?"
+            ))?;
+            let rows =
+                statement.query_map(params![value, exchange_id, limit as i64], row_to_ws_frame)?;
+            rows.filter_map(Result::ok).collect()
+        };
+        Ok(WsFramePage {
+            frames,
+            total,
+            matched: matched as u64,
+        })
     }
 
     pub fn insert(&self, exchange: &Exchange) -> Result<()> {
@@ -1081,10 +1175,17 @@ fn insert_ws_frame_rows(
     let mut statement = connection.prepare(
         "INSERT OR REPLACE INTO ws_frames
          (exchange_id, sequence, client_to_server, opcode, length, timestamp_ms,
-          preview, truncated, payload_blob, payload_truncated, payload_size)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+          preview, truncated, payload_blob, payload_truncated, payload_size,
+          payload_text)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
     )?;
     for frame in frames {
+        // Only text frames are searchable. Binding `None` for every other
+        // opcode keeps binary payloads out of the index even if a caller sets
+        // `payload_text` by mistake.
+        let payload_text = (frame.opcode == 1)
+            .then_some(frame.payload_text.as_deref())
+            .flatten();
         statement.execute(params![
             exchange_id,
             frame.sequence as i64,
@@ -1097,9 +1198,45 @@ fn insert_ws_frame_rows(
             frame.payload_blob,
             frame.payload_truncated as i64,
             frame.payload_size as i64,
+            payload_text,
         ])?;
     }
     Ok(())
+}
+
+const WS_FRAME_COLUMNS: &str = "w.sequence, w.client_to_server, w.opcode, w.length,
+        w.timestamp_ms, w.preview, w.truncated, w.payload_blob,
+        w.payload_truncated, w.payload_size";
+
+/// Frame metadata for one exchange, oldest first (no payload blobs).
+fn ws_frame_rows(
+    connection: &Connection,
+    exchange_id: &str,
+    limit: usize,
+) -> Result<Vec<WsFrameRow>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {WS_FRAME_COLUMNS}
+         FROM ws_frames w WHERE w.exchange_id = ?1
+         ORDER BY w.sequence ASC LIMIT ?2"
+    ))?;
+    let rows = statement.query_map(params![exchange_id, limit as i64], row_to_ws_frame)?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
+fn row_to_ws_frame(row: &rusqlite::Row<'_>) -> rusqlite::Result<WsFrameRow> {
+    Ok(WsFrameRow {
+        sequence: row.get::<_, i64>(0)? as u64,
+        client_to_server: row.get::<_, i64>(1)? != 0,
+        opcode: row.get::<_, i64>(2)? as u8,
+        length: row.get::<_, i64>(3)? as u64,
+        timestamp_ms: row.get(4)?,
+        preview: row.get(5)?,
+        truncated: row.get::<_, i64>(6)? != 0,
+        payload_blob: row.get(7)?,
+        payload_truncated: row.get::<_, i64>(8)? != 0,
+        payload_size: row.get::<_, i64>(9)? as u64,
+        payload_text: None,
+    })
 }
 
 /// Delete blob metadata rows no exchange or WebSocket frame references any
@@ -1210,6 +1347,64 @@ fn setup_search_index(db: &Connection) -> Result<()> {
         db.execute_batch(
             "INSERT INTO exchange_search(exchange_search) VALUES('rebuild');
              INSERT OR REPLACE INTO meta(key, value) VALUES ('fts_version', '2');",
+        )?;
+    }
+    Ok(())
+}
+
+/// (Re)build the WebSocket payload index. External-content FTS5 over the
+/// `payload_text` column keeps the index in step with frame rows (including
+/// REPLACE/delete via triggers). `ws_fts_version` changes when the indexed
+/// shape does; older stores rebuild once, which indexes whatever text frames
+/// were captured after the column existed (older frames stay `NULL`).
+fn setup_ws_search_index(db: &Connection) -> Result<()> {
+    let version: Option<String> = db
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'ws_fts_version'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let upgrade = version.as_deref() != Some("1");
+    if upgrade {
+        db.execute_batch(
+            "DROP TRIGGER IF EXISTS ws_frames_search_insert;
+             DROP TRIGGER IF EXISTS ws_frames_search_delete;
+             DROP TRIGGER IF EXISTS ws_frames_search_update;
+             DROP TABLE IF EXISTS ws_frame_search;",
+        )?;
+    }
+
+    db.execute_batch(
+        r#"
+        CREATE VIRTUAL TABLE IF NOT EXISTS ws_frame_search USING fts5(
+            payload_text,
+            content='ws_frames', content_rowid='rowid'
+        );
+        CREATE TRIGGER IF NOT EXISTS ws_frames_search_insert
+        AFTER INSERT ON ws_frames BEGIN
+            INSERT INTO ws_frame_search(rowid, payload_text)
+            VALUES (new.rowid, new.payload_text);
+        END;
+        CREATE TRIGGER IF NOT EXISTS ws_frames_search_delete
+        AFTER DELETE ON ws_frames BEGIN
+            INSERT INTO ws_frame_search(ws_frame_search, rowid, payload_text)
+            VALUES ('delete', old.rowid, old.payload_text);
+        END;
+        CREATE TRIGGER IF NOT EXISTS ws_frames_search_update
+        AFTER UPDATE ON ws_frames BEGIN
+            INSERT INTO ws_frame_search(ws_frame_search, rowid, payload_text)
+            VALUES ('delete', old.rowid, old.payload_text);
+            INSERT INTO ws_frame_search(rowid, payload_text)
+            VALUES (new.rowid, new.payload_text);
+        END;
+        "#,
+    )?;
+
+    if upgrade {
+        db.execute_batch(
+            "INSERT INTO ws_frame_search(ws_frame_search) VALUES('rebuild');
+             INSERT OR REPLACE INTO meta(key, value) VALUES ('ws_fts_version', '1');",
         )?;
     }
     Ok(())
@@ -1327,6 +1522,7 @@ mod tests {
             payload_blob: payload.map(|blob| blob.id.clone()),
             payload_truncated,
             payload_size: payload.map_or(0, |blob| blob.size),
+            payload_text: None,
         }
     }
 
@@ -1787,6 +1983,7 @@ mod tests {
             payload_blob: None,
             payload_truncated: false,
             payload_size: 0,
+            payload_text: None,
         }];
         store
             .insert_ws_frames("ex_gone_a", &frames)
@@ -1840,6 +2037,7 @@ mod tests {
                 payload_blob: None,
                 payload_truncated: false,
                 payload_size: 0,
+                payload_text: None,
             },
             WsFrameRow {
                 sequence: 1,
@@ -1852,6 +2050,7 @@ mod tests {
                 payload_blob: None,
                 payload_truncated: false,
                 payload_size: 0,
+                payload_text: None,
             },
         ];
         store
@@ -1925,6 +2124,175 @@ mod tests {
         store
             .insert_ws_frames_batch(&[("ex_c".to_string(), Vec::new())])
             .expect("empty batch");
+    }
+
+    #[test]
+    fn indexes_only_text_frame_payloads_for_search() {
+        let store = temp_store("ws-frame-search");
+        let mut frames = vec![
+            frame_row(0, None, false),
+            frame_row(1, None, false),
+            frame_row(2, None, false),
+        ];
+        frames[0].payload_text = Some("Hello WebSocket world".to_string());
+        frames[1].opcode = 2;
+        // Even if a caller supplies text on a binary frame, it must not be
+        // indexed.
+        frames[1].payload_text = Some("secret binary payload".to_string());
+        frames[2].payload_text = None;
+        store
+            .insert_ws_frames("ex_search", &frames)
+            .expect("insert frames");
+
+        let hit = store
+            .search_ws_frames("ex_search", "WEBSOCKET", 10)
+            .expect("search");
+        assert_eq!(hit.matched, 1);
+        assert_eq!(hit.total, 3);
+        assert_eq!(hit.frames.len(), 1);
+        assert_eq!(hit.frames[0].sequence, 0);
+
+        assert_eq!(
+            store
+                .search_ws_frames("ex_search", "secret", 10)
+                .expect("binary")
+                .matched,
+            0,
+            "binary payloads are never indexed"
+        );
+        assert_eq!(
+            store
+                .search_ws_frames("ex_search", "nothing-here", 10)
+                .expect("miss")
+                .matched,
+            0
+        );
+
+        // A prefix token matches too, which is how the FTS query is built.
+        assert_eq!(
+            store
+                .search_ws_frames("ex_search", "webso", 10)
+                .expect("prefix")
+                .matched,
+            1
+        );
+
+        // The limit bounds the returned frames, not the reported match count.
+        let limited = store
+            .search_ws_frames("ex_search", "world", 1)
+            .expect("limited");
+        assert_eq!(limited.frames.len(), 1);
+        assert_eq!(limited.matched, 1);
+
+        // Empty query is the ordinary frame list.
+        let all = store.search_ws_frames("ex_search", "  ", 10).expect("all");
+        assert_eq!(all.total, 3);
+        assert_eq!(all.matched, 3);
+        assert_eq!(all.frames.len(), 3);
+
+        // Search is scoped to the exchange.
+        assert_eq!(
+            store
+                .search_ws_frames("ex_other", "hello", 10)
+                .expect("other")
+                .matched,
+            0
+        );
+    }
+
+    #[test]
+    fn replacing_a_frame_refreshes_the_payload_index() {
+        let store = temp_store("ws-frame-search-replace");
+        let mut first = frame_row(0, None, false);
+        first.payload_text = Some("first payload".to_string());
+        store
+            .insert_ws_frames("ex_replace", &[first])
+            .expect("first");
+        assert_eq!(
+            store
+                .search_ws_frames("ex_replace", "first", 10)
+                .expect("first search")
+                .matched,
+            1
+        );
+
+        let mut second = frame_row(0, None, false);
+        second.payload_text = Some("second payload".to_string());
+        store
+            .insert_ws_frames("ex_replace", &[second])
+            .expect("replace");
+        assert_eq!(
+            store
+                .search_ws_frames("ex_replace", "first", 10)
+                .expect("old search")
+                .matched,
+            0,
+            "REPLACE deletes the old index entry"
+        );
+        assert_eq!(
+            store
+                .search_ws_frames("ex_replace", "second", 10)
+                .expect("new search")
+                .matched,
+            1
+        );
+    }
+
+    #[test]
+    fn payload_search_migrates_stores_without_indexed_text() {
+        let dir = temp_dir("ws-frame-search-migrate");
+        std::fs::create_dir_all(&dir).expect("dir");
+        {
+            let db = Connection::open(dir.join("htk.db")).expect("legacy db");
+            db.execute_batch(
+                "CREATE TABLE ws_frames (
+                    exchange_id TEXT NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    client_to_server INTEGER NOT NULL,
+                    opcode INTEGER NOT NULL,
+                    length INTEGER NOT NULL,
+                    timestamp_ms INTEGER NOT NULL,
+                    preview BLOB NOT NULL,
+                    truncated INTEGER NOT NULL,
+                    payload_blob TEXT,
+                    payload_truncated INTEGER NOT NULL DEFAULT 0,
+                    payload_size INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (exchange_id, sequence)
+                );
+                INSERT INTO ws_frames
+                    (exchange_id, sequence, client_to_server, opcode, length,
+                     timestamp_ms, preview, truncated)
+                VALUES ('ex_old', 0, 1, 1, 5, 1, x'6f6c64', 0);",
+            )
+            .expect("legacy schema");
+        }
+
+        let store = Store::open(&dir).expect("open migrated store");
+        let frames = store.ws_frames("ex_old", 10).expect("old frames");
+        assert_eq!(frames.len(), 1, "legacy metadata survives");
+        assert_eq!(frames[0].preview, b"old");
+        assert_eq!(
+            store
+                .search_ws_frames("ex_old", "old", 10)
+                .expect("old search")
+                .matched,
+            0,
+            "legacy frames have no indexed payload text and blobs are not scanned"
+        );
+
+        let mut fresh = frame_row(0, None, false);
+        fresh.payload_text = Some("newly indexed text".to_string());
+        store
+            .insert_ws_frames("ex_new", &[fresh])
+            .expect("new frame");
+        assert_eq!(
+            store
+                .search_ws_frames("ex_new", "indexed", 10)
+                .expect("new search")
+                .matched,
+            1
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

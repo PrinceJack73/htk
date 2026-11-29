@@ -579,6 +579,11 @@ class LiveCaptureSource extends ChangeNotifier {
   Future<List<WebSocketFrame>> frames(String exchangeId) =>
       client.wsFrames(exchangeId);
 
+  /// Frames of one exchange filtered by full text-payload search. The daemon
+  /// searches the indexed text frames; `total`/`matched` drive "N of total".
+  Future<WsFramePage> searchFrames(String exchangeId, String query) =>
+      client.searchWsFrames(exchangeId, query);
+
   /// Replay a stored exchange; edits are sent as a body override.
   Future<ReplayResult> replay(
     String exchangeId, {

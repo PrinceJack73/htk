@@ -1,12 +1,12 @@
 /// WebSocket Frames tab: a virtualised, filterable frame list with selection.
 ///
-/// Built from product primitives only (no Material chrome). Filters are
-/// client-side over the frames most recently returned by `GetWebSocketFrames`:
-/// direction, kind and a case-insensitive text query over the **preview**.
-/// Full payload bytes are not fetched for filtering — the preview is capped at
-/// 256 B by the daemon, so a search never sees beyond that window.
+/// Built from product primitives only (no Material chrome). Direction and kind
+/// filters are always local. Text search has two scopes: **Preview** filters
+/// the 256 B preview locally, **Full payload** debounces and asks the daemon to
+/// search the indexed text-frame payloads for the exchange.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -16,6 +16,7 @@ import '../design/icons.dart';
 import '../design/primitives.dart';
 import '../design/text_field.dart';
 import '../design/tokens.dart';
+import '../src/daemon/htk_client.dart';
 import '../src/proto/htk.pb.dart';
 import 'frame_detail_pane.dart';
 
@@ -67,6 +68,19 @@ enum FrameKindFilter {
           frame.opcode == 9 ||
           frame.opcode == 10,
   };
+}
+
+/// Where the Frames tab text query runs.
+enum FrameSearchScope {
+  /// Local, case-insensitive match over the 256 B preview (no RPC).
+  preview('Preview'),
+
+  /// Daemon-side search over indexed text-frame payloads (debounced).
+  payload('Full payload');
+
+  const FrameSearchScope(this.label);
+
+  final String label;
 }
 
 /// Case-insensitive preview search; `null`/blank matches everything.
@@ -123,6 +137,7 @@ class FrameList extends StatefulWidget {
     required this.error,
     required this.onRefresh,
     required this.loadPayload,
+    required this.searchPayload,
     this.saveDirectory,
   });
 
@@ -135,6 +150,11 @@ class FrameList extends StatefulWidget {
   /// Passed through to the future detail pane so it can fetch a frame payload.
   final Future<Uint8List> Function(String blobId) loadPayload;
 
+  /// Daemon-side full-payload search for this exchange. Returns the matching
+  /// frames plus the exchange's total and matched frame counts.
+  final Future<WsFramePage> Function(String exchangeId, String query)
+  searchPayload;
+
   /// Optional directory for the future detail pane's "save payload" action.
   final String? saveDirectory;
 
@@ -143,17 +163,38 @@ class FrameList extends StatefulWidget {
 }
 
 class _FrameListState extends State<FrameList> {
+  /// Debounce for the daemon-side payload search (matches the capture search).
+  static const Duration _payloadSearchDebounce = Duration(milliseconds: 250);
+
   FrameDirectionFilter _direction = FrameDirectionFilter.all;
   FrameKindFilter _kind = FrameKindFilter.all;
+  FrameSearchScope _scope = FrameSearchScope.preview;
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocus = FocusNode(debugLabel: 'frame-search');
   String _search = '';
 
+  /// The query whose daemon result is in [_payloadFrames]; empty means the
+  /// list is unfiltered. Updated only when a search actually runs.
+  String _payloadQuery = '';
+  List<WebSocketFrame> _payloadFrames = const [];
+  int _payloadMatched = 0;
+  int _payloadTotal = 0;
+  bool _payloadLoading = false;
+  String? _payloadError;
+  Timer? _payloadDebounce;
+
+  /// Monotonic token so a slow earlier search cannot overwrite a newer one.
+  int _payloadGeneration = 0;
+
   /// Stable across refreshes: frames are replaced, their sequences are not.
   int? _selectedSequence;
 
+  /// Last frame object selected. Keeps the detail pane populated when a
+  /// refresh or payload search momentarily drops the row from the list.
+  WebSocketFrame? _selectedSnapshot;
+
   /// Lazy sequence lookup so the detail slot does not scan 10k frames on every
-  /// rebuild. Invalidated when a Refresh replaces the frame list.
+  /// rebuild. Invalidated when the displayed frames change.
   Map<int, WebSocketFrame>? _frameBySequence;
 
   @override
@@ -164,33 +205,50 @@ class _FrameListState extends State<FrameList> {
     }
     if (oldWidget.exchangeId != widget.exchangeId) {
       _selectedSequence = null;
+      _selectedSnapshot = null;
+      _resetPayloadResults();
     }
   }
 
   @override
   void dispose() {
+    _payloadDebounce?.cancel();
     _searchController.dispose();
     _searchFocus.dispose();
     super.dispose();
   }
 
+  bool get _payloadMode => _scope == FrameSearchScope.payload;
+
+  /// True when the daemon result is what the list currently shows.
+  bool get _serverSearchActive => _payloadMode && _payloadQuery.isNotEmpty;
+
+  /// Frames before local direction/kind filtering.
+  List<WebSocketFrame> get _sourceFrames =>
+      _serverSearchActive ? _payloadFrames : widget.frames;
+
+  bool get _textFilterActive => _search.trim().isNotEmpty;
+
   bool get _filterActive =>
       _direction != FrameDirectionFilter.all ||
       _kind != FrameKindFilter.all ||
-      _search.trim().isNotEmpty;
+      _textFilterActive;
 
-  /// Single pass over the frames with the search term prepared once.
+  /// Single pass over the frames with the search term prepared once. In full
+  /// payload mode the daemon already applied the text query, so only the
+  /// local direction/kind filters run here.
   List<WebSocketFrame> get _visible {
-    if (!_filterActive) return widget.frames;
+    final source = _sourceFrames;
+    if (!_filterActive) return source;
     final direction = _direction;
     final kind = _kind;
-    final needle = _search.trim().toLowerCase();
-    final searching = needle.isNotEmpty;
+    final needle = _serverSearchActive ? '' : _search.trim().toLowerCase();
     final result = <WebSocketFrame>[];
-    for (final frame in widget.frames) {
+    for (final frame in source) {
       if (!direction.matches(frame)) continue;
       if (!kind.matches(frame)) continue;
-      if (searching && !framePreview(frame).toLowerCase().contains(needle)) {
+      if (needle.isNotEmpty &&
+          !framePreview(frame).toLowerCase().contains(needle)) {
         continue;
       }
       result.add(frame);
@@ -201,19 +259,108 @@ class _FrameListState extends State<FrameList> {
   WebSocketFrame? get _selectedFrame {
     final sequence = _selectedSequence;
     if (sequence == null) return null;
-    final bySequence =
-        _frameBySequence ??= {
-          for (final frame in widget.frames) frame.sequence.toInt(): frame,
-        };
-    return bySequence[sequence];
+    final bySequence = _frameBySequence ??= {
+      for (final frame in _sourceFrames) frame.sequence.toInt(): frame,
+    };
+    final frame = bySequence[sequence];
+    if (frame != null) return frame;
+    final snapshot = _selectedSnapshot;
+    return snapshot != null && snapshot.sequence.toInt() == sequence
+        ? snapshot
+        : null;
+  }
+
+  void _resetPayloadResults() {
+    _payloadGeneration++;
+    _payloadQuery = '';
+    _payloadFrames = const [];
+    _payloadMatched = 0;
+    _payloadTotal = 0;
+    _payloadLoading = false;
+    _payloadError = null;
+    _frameBySequence = null;
+  }
+
+  void _onSearchChanged(String value) {
+    setState(() => _search = value);
+    if (!_payloadMode) return;
+    _payloadDebounce?.cancel();
+    final query = value.trim();
+    if (query.isEmpty) {
+      setState(_resetPayloadResults);
+      return;
+    }
+    _payloadDebounce = Timer(
+      _payloadSearchDebounce,
+      () => unawaited(_runPayloadSearch(query)),
+    );
+  }
+
+  Future<void> _runPayloadSearch(String query) async {
+    final exchangeId = widget.exchangeId;
+    final generation = ++_payloadGeneration;
+    setState(() {
+      _payloadQuery = query;
+      _payloadLoading = true;
+      _payloadError = null;
+      _frameBySequence = null;
+    });
+    try {
+      final page = await widget.searchPayload(exchangeId, query);
+      if (!mounted ||
+          generation != _payloadGeneration ||
+          exchangeId != widget.exchangeId) {
+        return;
+      }
+      setState(() {
+        _payloadFrames = page.frames;
+        _payloadMatched = page.matched;
+        _payloadTotal = page.total;
+        _payloadLoading = false;
+        _frameBySequence = null;
+      });
+    } catch (exception) {
+      if (!mounted || generation != _payloadGeneration) return;
+      setState(() {
+        _payloadError = '$exception';
+        _payloadFrames = const [];
+        _payloadMatched = 0;
+        _payloadTotal = 0;
+        _payloadLoading = false;
+        _frameBySequence = null;
+      });
+    }
+  }
+
+  void _setScope(FrameSearchScope scope) {
+    if (scope == _scope) return;
+    _payloadDebounce?.cancel();
+    setState(() => _scope = scope);
+    if (scope == FrameSearchScope.payload) {
+      final query = _search.trim();
+      if (query.isEmpty) {
+        setState(_resetPayloadResults);
+      } else {
+        unawaited(_runPayloadSearch(query));
+      }
+    }
+  }
+
+  void _refresh() {
+    widget.onRefresh();
+    if (_serverSearchActive) {
+      unawaited(_runPayloadSearch(_payloadQuery));
+    }
   }
 
   void _clearFilters() {
+    _payloadDebounce?.cancel();
     _searchController.clear();
     setState(() {
       _direction = FrameDirectionFilter.all;
       _kind = FrameKindFilter.all;
       _search = '';
+      _resetPayloadResults();
     });
   }
 
@@ -228,14 +375,32 @@ class _FrameListState extends State<FrameList> {
         _FrameFilterBar(
           direction: _direction,
           kind: _kind,
+          scope: _scope,
           active: _filterActive,
           searchController: _searchController,
           searchFocus: _searchFocus,
           onDirection: (next) => setState(() => _direction = next),
           onKind: (next) => setState(() => _kind = next),
-          onSearch: (value) => setState(() => _search = value),
+          onScope: _setScope,
+          onSearch: _onSearchChanged,
           onClear: _clearFilters,
         ),
+        if (_payloadError != null)
+          Container(
+            key: const ValueKey('frame-payload-error'),
+            height: 20,
+            padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+            color: c.surface,
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                'Payload search failed: $_payloadError',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: HtkType.numeric.copyWith(color: c.danger),
+              ),
+            ),
+          ),
         if (widget.error != null && widget.frames.isNotEmpty)
           Container(
             key: const ValueKey('frame-refresh-error'),
@@ -266,32 +431,60 @@ class _FrameListState extends State<FrameList> {
   }
 
   Widget _buildHeader(HtkPalette c, int visibleCount) {
+    final sourceCount = _sourceFrames.length;
+    final localFilter =
+        _direction != FrameDirectionFilter.all || _kind != FrameKindFilter.all;
+    final showVisible =
+        localFilter || (!_serverSearchActive && _textFilterActive);
     return Container(
       height: 32,
       padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
       color: c.surface,
       child: Row(
         children: [
-          Text(
-            '${widget.frames.length} frames',
-            key: const ValueKey('frame-count'),
-            style: HtkType.numeric.copyWith(color: c.textSecondary),
-          ),
-          if (_filterActive) ...[
-            const SizedBox(width: HtkSpace.x2),
-            Text(
-              '$visibleCount of ${widget.frames.length} visible',
-              key: const ValueKey('frame-visible-count'),
-              style: HtkType.numeric.copyWith(color: c.textTertiary),
+          Expanded(
+            child: Row(
+              children: [
+                Text(
+                  '${widget.frames.length} frames',
+                  key: const ValueKey('frame-count'),
+                  style: HtkType.numeric.copyWith(color: c.textSecondary),
+                ),
+                if (_serverSearchActive) ...[
+                  const SizedBox(width: HtkSpace.x2),
+                  Flexible(
+                    child: Text(
+                      _payloadLoading
+                          ? '$_payloadMatched of $_payloadTotal matching…'
+                          : '$_payloadMatched of $_payloadTotal matching',
+                      key: const ValueKey('frame-payload-count'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: HtkType.numeric.copyWith(color: c.textTertiary),
+                    ),
+                  ),
+                ],
+                if (showVisible) ...[
+                  const SizedBox(width: HtkSpace.x2),
+                  Flexible(
+                    child: Text(
+                      '$visibleCount of $sourceCount visible',
+                      key: const ValueKey('frame-visible-count'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: HtkType.numeric.copyWith(color: c.textTertiary),
+                    ),
+                  ),
+                ],
+              ],
             ),
-          ],
-          const Spacer(),
+          ),
           HtkButton(
             key: const ValueKey('frame-refresh'),
             label: 'Refresh',
             icon: HtkIcon.replay,
             kind: HtkButtonKind.quiet,
-            onPressed: widget.onRefresh,
+            onPressed: _refresh,
           ),
         ],
       ),
@@ -299,7 +492,7 @@ class _FrameListState extends State<FrameList> {
   }
 
   Widget _buildList(HtkPalette c, List<WebSocketFrame> visible) {
-    if (widget.frames.isEmpty) {
+    if (widget.frames.isEmpty && _payloadFrames.isEmpty) {
       if (widget.loading) {
         return const _FrameEmptyState(title: 'Loading frames', detail: '');
       }
@@ -317,7 +510,10 @@ class _FrameListState extends State<FrameList> {
     if (visible.isEmpty) {
       return _FrameEmptyState(
         title: 'No frames match the filters',
-        detail: 'Text search covers the preview only.',
+        detail: _payloadMode
+            ? 'Full-payload search covers indexed text frames; binary frames '
+                  'are not searched.'
+            : 'Text search covers the preview only.',
         action: HtkButton(
           key: const ValueKey('frame-empty-clear'),
           label: 'Clear',
@@ -341,7 +537,10 @@ class _FrameListState extends State<FrameList> {
           key: ValueKey('frame-row-$sequence'),
           frame: frame,
           selected: sequence == _selectedSequence,
-          onTap: () => setState(() => _selectedSequence = sequence),
+          onTap: () => setState(() {
+            _selectedSequence = sequence;
+            _selectedSnapshot = frame;
+          }),
         );
       },
     );
@@ -352,22 +551,26 @@ class _FrameFilterBar extends StatelessWidget {
   const _FrameFilterBar({
     required this.direction,
     required this.kind,
+    required this.scope,
     required this.active,
     required this.searchController,
     required this.searchFocus,
     required this.onDirection,
     required this.onKind,
+    required this.onScope,
     required this.onSearch,
     required this.onClear,
   });
 
   final FrameDirectionFilter direction;
   final FrameKindFilter kind;
+  final FrameSearchScope scope;
   final bool active;
   final TextEditingController searchController;
   final FocusNode searchFocus;
   final ValueChanged<FrameDirectionFilter> onDirection;
   final ValueChanged<FrameKindFilter> onKind;
+  final ValueChanged<FrameSearchScope> onScope;
   final ValueChanged<String> onSearch;
   final VoidCallback onClear;
 
@@ -448,9 +651,35 @@ class _FrameFilterBar extends StatelessWidget {
                 ),
                 const SizedBox(width: HtkSpace.x1),
                 Text(
-                  'preview only',
+                  scope == FrameSearchScope.preview ? 'local' : 'daemon search',
+                  key: const ValueKey('frame-search-scope-note'),
                   style: HtkType.numeric.copyWith(color: c.textTertiary),
                 ),
+              ],
+            ),
+          ),
+          const SizedBox(height: HtkSpace.x1),
+          SizedBox(
+            height: 20,
+            child: Row(
+              children: [
+                HtkGlyph(HtkIcon.search, size: 12, color: c.textTertiary),
+                const SizedBox(width: 6),
+                Text(
+                  'Search',
+                  style: HtkType.numeric.copyWith(color: c.textTertiary),
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                for (final value in FrameSearchScope.values)
+                  Padding(
+                    padding: const EdgeInsets.only(right: HtkSpace.x1),
+                    child: _FrameFilterChip(
+                      key: ValueKey('frame-scope-${value.name}'),
+                      label: value.label,
+                      selected: scope == value,
+                      onTap: () => onScope(value),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -460,6 +689,7 @@ class _FrameFilterBar extends StatelessWidget {
             child: _FrameSearchField(
               controller: searchController,
               focusNode: searchFocus,
+              payload: scope == FrameSearchScope.payload,
               onChanged: onSearch,
             ),
           ),
@@ -527,11 +757,13 @@ class _FrameSearchField extends StatelessWidget {
   const _FrameSearchField({
     required this.controller,
     required this.focusNode,
+    required this.payload,
     required this.onChanged,
   });
 
   final TextEditingController controller;
   final FocusNode focusNode;
+  final bool payload;
   final ValueChanged<String> onChanged;
 
   @override
@@ -556,7 +788,9 @@ class _FrameSearchField extends StatelessWidget {
                 key: const ValueKey('frame-search'),
                 controller: controller,
                 focusNode: focusNode,
-                placeholder: 'search preview…',
+                placeholder: payload
+                    ? 'search full payload…'
+                    : 'search preview…',
                 style: HtkType.dataStyle.copyWith(color: c.textPrimary),
                 padding: EdgeInsets.zero,
                 minHeight: 20,

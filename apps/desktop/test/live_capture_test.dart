@@ -59,6 +59,9 @@ class _FakeClient implements CaptureClient {
   Object? settingsError;
   Object? searchError;
   List<WebSocketFrame> wsFramesResult = const [];
+  List<WebSocketFrame> wsSearchResult = const [];
+  String? lastWsSearchQuery;
+  int wsSearchCalls = 0;
   String rulesJson = '{"rules": []}';
   String? lastRulesJson;
   List<PausedRequest> pausedRequests = const [];
@@ -232,6 +235,21 @@ class _FakeClient implements CaptureClient {
     String exchangeId, {
     int limit = 1000,
   }) async => wsFramesResult;
+
+  @override
+  Future<WsFramePage> searchWsFrames(
+    String exchangeId,
+    String query, {
+    int limit = 1000,
+  }) async {
+    lastWsSearchQuery = query;
+    wsSearchCalls++;
+    return WsFramePage(
+      frames: wsSearchResult,
+      total: wsFramesResult.length,
+      matched: wsSearchResult.length,
+    );
+  }
 
   @override
   Future<Session> pauseSession() async {
@@ -1761,6 +1779,146 @@ void main() {
     expect(find.text('tail'), findsOneWidget);
   });
 
+  testWidgets(
+    'WebSocket full-payload search debounces and reports N of total',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final client = _FakeClient()
+        ..wsFramesResult = [
+          _wsFrame(
+            0,
+            clientToServer: true,
+            opcode: 1,
+            preview: utf8.encode('alpha'),
+          ),
+          _wsFrame(
+            1,
+            clientToServer: false,
+            opcode: 1,
+            preview: utf8.encode('hello'),
+          ),
+          _wsFrame(2, clientToServer: true, opcode: 2, preview: [0x01, 0x02]),
+          _wsFrame(
+            3,
+            clientToServer: false,
+            opcode: 9,
+            preview: utf8.encode('hb'),
+          ),
+          _wsFrame(
+            4,
+            clientToServer: true,
+            opcode: 0,
+            preview: utf8.encode('tail'),
+          ),
+        ]
+        ..wsSearchResult = [
+          _wsFrame(
+            1,
+            clientToServer: false,
+            opcode: 1,
+            preview: utf8.encode('hello'),
+          ),
+        ];
+      final source = LiveCaptureSource(client);
+      await source.start();
+      _addWsExchange(client, 'ws_1', 'https://api.example.com/socket');
+
+      await tester.pumpWidget(_liveScreen(source));
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.textContaining('api.example.com/socket').last);
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.text('Frames'));
+      await tester.pump();
+      await tester.pump();
+
+      // Preview stays local until the scope is switched.
+      await tester.enterText(
+        find.byKey(const ValueKey('frame-search')),
+        'needle',
+      );
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(client.wsSearchCalls, 0);
+
+      await tester.tap(find.byKey(const ValueKey('frame-scope-payload')));
+      await tester.pump();
+      await tester.pump();
+      expect(client.lastWsSearchQuery, 'needle');
+      expect(client.wsSearchCalls, 1);
+      expect(find.byKey(const ValueKey('frame-payload-count')), findsOneWidget);
+      expect(find.text('1 of 5 matching'), findsOneWidget);
+      expect(find.text('hello'), findsOneWidget);
+      expect(find.text('alpha'), findsNothing);
+
+      // Changing the query debounces; no RPC before the timer fires.
+      client.wsSearchResult = [
+        _wsFrame(
+          1,
+          clientToServer: false,
+          opcode: 1,
+          preview: utf8.encode('hello'),
+        ),
+        _wsFrame(
+          3,
+          clientToServer: false,
+          opcode: 9,
+          preview: utf8.encode('hb'),
+        ),
+      ];
+      await tester.enterText(
+        find.byKey(const ValueKey('frame-search')),
+        'frame-body',
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(client.wsSearchCalls, 1);
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pump();
+      expect(client.wsSearchCalls, 2);
+      expect(client.lastWsSearchQuery, 'frame-body');
+      expect(find.text('2 of 5 matching'), findsOneWidget);
+
+      // Direction filters stay local and compose with the daemon result.
+      await tester.tap(
+        find.byKey(const ValueKey('frame-filter-direction-serverToClient')),
+      );
+      await tester.pump();
+      expect(find.text('2 of 2 visible'), findsOneWidget);
+      await tester.tap(
+        find.byKey(const ValueKey('frame-filter-direction-clientToServer')),
+      );
+      await tester.pump();
+      expect(find.text('No frames match the filters'), findsOneWidget);
+
+      // Selection survives a refreshed payload search.
+      await tester.tap(
+        find.byKey(const ValueKey('frame-filter-direction-all')),
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('frame-row-1')));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('frame-preview-note')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('frame-refresh')));
+      await tester.pump();
+      await tester.pump();
+      expect(client.wsSearchCalls, 3);
+      expect(find.byKey(const ValueKey('frame-preview-note')), findsOneWidget);
+
+      // Switching back to Preview restores the local filter over all frames.
+      await tester.tap(find.byKey(const ValueKey('frame-scope-preview')));
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('frame-filter-clear')));
+      await tester.pump();
+      expect(find.text('5 frames'), findsOneWidget);
+      expect(find.text('alpha'), findsOneWidget);
+      expect(find.byKey(const ValueKey('frame-payload-count')), findsNothing);
+    },
+  );
+
   testWidgets('WebSocket frame filters show a no-matches state with Clear', (
     tester,
   ) async {
@@ -2336,6 +2494,65 @@ void main() {
     expect(client.lastResolveBody, [9, 8, 7]);
   });
 
+  testWidgets(
+    'paused response shows the configured limit and reuses its body',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final client = _FakeClient()
+        ..pausedRequests = [
+          PausedRequest(
+            id: 'ex_truncated',
+            method: 'GET',
+            url: 'https://api.test/large',
+            body: Uint8List.fromList(utf8.encode('origi')),
+            bodyBytes: Int64(100),
+            bodyTruncated: true,
+            bodyLimitBytes: Int64(4096),
+            ruleName: 'pause-response',
+            direction: PauseDirection.PAUSE_DIRECTION_RESPONSE,
+            status: 200,
+          ),
+        ];
+      await tester.pumpWidget(
+        HtkThemeScope(
+          brightness: Brightness.dark,
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            child: MediaQuery(
+              data: const MediaQueryData(size: Size(1440, 900)),
+              child: Stack(
+                children: [PausedOverlay(client: client, onClose: () {})],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(
+        find.textContaining('body truncated to 5 of 100 B'),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('pause_body_limit_bytes 4096'),
+        findsOneWidget,
+      );
+
+      // Continue without edits sends no body override: the proxy keeps the
+      // already-buffered full response instead of re-buffering the preview.
+      await tester.tap(find.text('Continue'));
+      await tester.pump();
+      await tester.pump();
+      expect(client.lastResolvedPauseId, 'ex_truncated');
+      expect(client.lastResolveBody, isNull);
+    },
+  );
+
   testWidgets('offers to start the daemon when offline', (tester) async {
     tester.view.physicalSize = const Size(1440, 900);
     tester.view.devicePixelRatio = 1.0;
@@ -2873,6 +3090,27 @@ void main() {
       tester.widget<PausedOverlay>(find.byType(PausedOverlay)).embedded,
       isTrue,
     );
+  });
+
+  testWidgets('pause badge polls once a second', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+    final calls = client.listPausedCalls;
+
+    // The badge is at most one (1 s) tick behind the daemon.
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    expect(client.listPausedCalls, greaterThan(calls));
   });
 
   testWidgets('paused polling stops when the screen is disposed', (

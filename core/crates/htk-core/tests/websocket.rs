@@ -106,6 +106,13 @@ async fn websocket_upgrade_tunnels_frames_and_captures_them() {
                 store.get_blob(server_blob).expect("server blob"),
                 Some(b"hello".to_vec())
             );
+            // Text payloads are indexed for full-payload search.
+            let hits = store
+                .search_ws_frames(&exchange_id, "HELLO", 10)
+                .expect("payload search");
+            assert_eq!(hits.total, 2);
+            assert_eq!(hits.matched, 1);
+            assert_eq!(hits.frames[0].sequence, server_frame.sequence);
             return;
         }
         if Instant::now() >= deadline {
