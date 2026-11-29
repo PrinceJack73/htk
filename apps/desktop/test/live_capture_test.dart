@@ -457,6 +457,45 @@ class _FakeClient implements CaptureClient {
   }
 
   @override
+  Future<PairingOffer> beginPairing({
+    String deviceName = '',
+    String deviceKind = '',
+  }) async {
+    beginPairingCalls++;
+    return PairingOffer(
+      pairingId: 'pair_test',
+      code: '123456',
+      host: '127.0.0.1',
+      port: 8091,
+    );
+  }
+
+  @override
+  Future<List<PairedDevice>> listDevices() async => const [];
+
+  @override
+  Future<void> revokeDevice(String deviceId) async {}
+
+  @override
+  Future<RemoteStatus> getRemoteStatus() async => remoteStatus;
+
+  @override
+  Future<RemoteStatus> setRemoteAccess({
+    required bool enabled,
+    String listen = '0.0.0.0:8091',
+  }) async {
+    remoteStatus = RemoteStatus(
+      enabled: enabled,
+      listen: listen,
+      certificateFingerprint: remoteStatus.certificateFingerprint,
+    );
+    return remoteStatus;
+  }
+
+  int beginPairingCalls = 0;
+  RemoteStatus remoteStatus = RemoteStatus(listen: '0.0.0.0:8091');
+
+  @override
   Future<void> close() async {
     await controller.close();
   }
@@ -3989,7 +4028,8 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('rail-devices')));
     await tester.pump();
     expect(find.byKey(const ValueKey('devices-page')), findsOneWidget);
-    expect(find.text('No devices connected yet'), findsOneWidget);
+    expect(find.text('Remote access'), findsOneWidget);
+    expect(find.text('Pair a phone'), findsOneWidget);
     expect(rail('rail-devices').selected, isTrue);
 
     await tester.tap(find.byKey(const ValueKey('rail-settings')));
@@ -5500,6 +5540,39 @@ void main() {
     expect(find.byKey(const ValueKey('command-palette')), findsOneWidget);
     await sendCommand(tester, LogicalKeyboardKey.keyK);
     expect(find.byKey(const ValueKey('command-palette')), findsNothing);
+  });
+
+  testWidgets('palette Pair a phone opens Devices and starts an offer', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..remoteStatus = RemoteStatus(enabled: true, listen: '0.0.0.0:8091');
+    final system = _FakeSystem();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    await tester.pumpWidget(_liveScreen(source, system: system));
+    await tester.pump();
+    await tester.pump();
+
+    await sendCommand(tester, LogicalKeyboardKey.keyK);
+    final search = find.byKey(const ValueKey('command-palette-search'));
+    await tester.enterText(search, 'pair a phone');
+    await tester.pump();
+    expect(find.text('Pair a phone'), findsOneWidget);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('command-palette')), findsNothing);
+    expect(find.byKey(const ValueKey('devices-page')), findsOneWidget);
+    expect(find.byKey(const ValueKey('pairing-offer')), findsOneWidget);
+    expect(find.text('123456'), findsOneWidget);
+    expect(client.beginPairingCalls, 1);
   });
 
   testWidgets('palette arrows skip disabled actions and run the highlight', (

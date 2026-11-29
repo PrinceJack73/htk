@@ -80,6 +80,33 @@ class _FakeClient implements CaptureClient {
   }
 
   @override
+  Future<PairingOffer> beginPairing({
+    String deviceName = '',
+    String deviceKind = '',
+  }) async => PairingOffer(
+    pairingId: 'pair_test',
+    code: '123456',
+    host: '127.0.0.1',
+    port: 8091,
+  );
+
+  @override
+  Future<List<PairedDevice>> listDevices() async => const [];
+
+  @override
+  Future<void> revokeDevice(String deviceId) async {}
+
+  @override
+  Future<RemoteStatus> getRemoteStatus() async =>
+      RemoteStatus(listen: '0.0.0.0:8091');
+
+  @override
+  Future<RemoteStatus> setRemoteAccess({
+    required bool enabled,
+    String listen = '0.0.0.0:8091',
+  }) async => RemoteStatus(enabled: enabled, listen: listen);
+
+  @override
   Future<void> close() async {
     await _events.close();
   }

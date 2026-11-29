@@ -43,6 +43,7 @@ import 'capture_filter_bar.dart';
 import 'capture_row.dart';
 import 'command_palette.dart';
 import 'daemon_connect_panel.dart';
+import 'devices_page.dart';
 import 'har_import_page.dart';
 import 'frame_list.dart';
 import 'sse_event_list.dart';
@@ -261,6 +262,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     debugLabel: 'live-capture',
   );
   final FocusNode _searchFocus = FocusNode(debugLabel: 'capture-search');
+
+  /// Devices page key so the command palette can start pairing after it
+  /// switches to the Devices section.
+  final GlobalKey<DevicesPageState> _devicesKey = GlobalKey<DevicesPageState>();
 
   /// ⌘K palette and `?` shortcut reference. Both render on the app's own
   /// Overlay (no second Navigator); the screen Stack is a fallback for widget
@@ -930,6 +935,19 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         shortcut: '⌘5',
         icon: HtkIcon.device,
         onInvoke: () => _selectSection(_Section.devices),
+      ),
+      PaletteAction(
+        id: 'pair-phone',
+        label: 'Pair a phone',
+        group: 'Devices',
+        icon: HtkIcon.device,
+        enabled: connected,
+        onInvoke: () {
+          _selectSection(_Section.devices);
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _devicesKey.currentState?.requestPairing();
+          });
+        },
       ),
       PaletteAction(
         id: 'section-settings',
@@ -2110,7 +2128,11 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           onRestartDaemon: () => unawaited(_restartDaemon()),
         );
       case _Section.devices:
-        return const _DevicesPage();
+        return DevicesPage(
+          key: _devicesKey,
+          client: source?.client,
+          connected: source?.connected ?? false,
+        );
       case _Section.settings:
         return _SettingsPage(
           proxyHost: source?.daemon?.proxyHost,
@@ -4400,59 +4422,6 @@ class _SectionHeader extends StatelessWidget {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: HtkType.numeric.copyWith(color: c.textTertiary),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// Devices page: no companion transport is wired yet, so it is an honest
-/// empty state rather than a fake device list.
-class _DevicesPage extends StatelessWidget {
-  const _DevicesPage();
-
-  @override
-  Widget build(BuildContext context) {
-    final c = HtkTheme.of(context).c;
-    return ColoredBox(
-      key: const ValueKey('devices-page'),
-      color: c.canvas,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          const _SectionHeader(
-            title: 'Devices',
-            subtitle: 'Phones, simulators and other apps routed through HTK',
-            icon: HtkIcon.device,
-          ),
-          const Hairline(),
-          Expanded(
-            child: Center(
-              child: Padding(
-                padding: const EdgeInsets.all(HtkSpace.x5),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    HtkGlyph(HtkIcon.device, size: 28, color: c.textTertiary),
-                    const SizedBox(height: HtkSpace.x3),
-                    Text(
-                      'No devices connected yet',
-                      style: HtkType.title.copyWith(color: c.textPrimary),
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: HtkSpace.x2),
-                    Text(
-                      'Devices appear here once a phone or emulator is pointed '
-                      'at the HTK proxy. Until then, traffic from this Mac is '
-                      'captured in the Capture section.',
-                      style: HtkType.dataStyle.copyWith(color: c.textTertiary),
-                      textAlign: TextAlign.center,
-                    ),
-                  ],
-                ),
-              ),
             ),
           ),
         ],
