@@ -1,0 +1,2378 @@
+/// API testing client: collections, request builder, response and history.
+///
+/// The page is a view over [ApiWorkspaceController]; the shell owns the
+/// controller so drafts survive rail switches. Design primitives only, no
+/// Material widgets and no new packages.
+library;
+
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+
+import '../design/icons.dart';
+import '../design/primitives.dart';
+import '../design/text_field.dart';
+import '../design/tokens.dart';
+import '../src/api/api_history.dart';
+import '../src/api/api_models.dart';
+import '../src/api/api_workspace.dart';
+import '../src/body/body_content.dart';
+import '../src/editor/monaco_pane.dart';
+import 'body_inspector_view.dart';
+
+enum _SidebarTab { collections, history }
+
+enum _BuilderTab { params, headers, body, auth, settings }
+
+enum _ResponseTab { body, headers, trailers }
+
+class ApiClientPage extends StatefulWidget {
+  const ApiClientPage({
+    super.key,
+    required this.controller,
+    this.monacoEnabled = true,
+  });
+
+  final ApiWorkspaceController controller;
+
+  /// Tests disable the WebView-hosted JSON editor.
+  final bool monacoEnabled;
+
+  @override
+  State<ApiClientPage> createState() => _ApiClientPageState();
+}
+
+class _ApiClientPageState extends State<ApiClientPage> {
+  final TextEditingController _search = TextEditingController();
+  final TextEditingController _url = TextEditingController();
+  final TextEditingController _bodyText = TextEditingController();
+  final TextEditingController _username = TextEditingController();
+  final TextEditingController _password = TextEditingController();
+  final TextEditingController _token = TextEditingController();
+  final TextEditingController _timeout = TextEditingController();
+  final TextEditingController _maxRedirects = TextEditingController();
+  final TextEditingController _prompt = TextEditingController();
+  final MonacoController _monaco = MonacoController();
+
+  _SidebarTab _sidebarTab = _SidebarTab.collections;
+  _BuilderTab _builderTab = _BuilderTab.params;
+  _ResponseTab _responseTab = _ResponseTab.body;
+
+  final Set<String> _expanded = {};
+  String? _controlledRequestId;
+  String? _monacoKeySuffix;
+  bool _monacoReady = false;
+  bool _methodMenuOpen = false;
+
+  String? _promptTitle;
+  String? _promptApplyLabel;
+  void Function(String value)? _promptApply;
+  String? _confirmDeleteId;
+
+  bool _importOpen = false;
+  bool _importBusy = false;
+  String? _importError;
+  final TextEditingController _importSource = TextEditingController();
+  final TextEditingController _importName = TextEditingController();
+
+  bool _exportOpen = false;
+  bool _exportBusy = false;
+  String? _exportStatus;
+  String? _exportError;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_onWorkspaceChanged);
+    unawaited(widget.controller.ensureLoaded());
+    _syncFromDraft();
+  }
+
+  @override
+  void didUpdateWidget(ApiClientPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onWorkspaceChanged);
+      widget.controller.addListener(_onWorkspaceChanged);
+      _controlledRequestId = null;
+      unawaited(widget.controller.ensureLoaded());
+      _syncFromDraft();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onWorkspaceChanged);
+    _search.dispose();
+    _url.dispose();
+    _bodyText.dispose();
+    _username.dispose();
+    _password.dispose();
+    _token.dispose();
+    _timeout.dispose();
+    _maxRedirects.dispose();
+    _prompt.dispose();
+    _importSource.dispose();
+    _importName.dispose();
+    super.dispose();
+  }
+
+  void _onWorkspaceChanged() {
+    if (!mounted) return;
+    _syncFromDraft();
+    setState(() {});
+  }
+
+  void _syncFromDraft() {
+    final draft = widget.controller.selectedDraft;
+    if (draft == null) {
+      _controlledRequestId = null;
+      return;
+    }
+    if (draft.id != _controlledRequestId) {
+      _controlledRequestId = draft.id;
+      _methodMenuOpen = false;
+      _monacoReady = false;
+      _monacoKeySuffix = null;
+      _url.text = draft.spec.url;
+      _bodyText.text = draft.spec.body.text;
+      _username.text = draft.auth.username;
+      _password.text = draft.auth.password;
+      _token.text = draft.auth.token;
+      _timeout.text = '${draft.spec.settings.timeoutMs}';
+      _maxRedirects.text = '${draft.spec.settings.maxRedirects}';
+    }
+    if (widget.controller.collections.isNotEmpty &&
+        _expanded.isEmpty &&
+        widget.controller.selectedCollection != null) {
+      _expanded.add(widget.controller.selectedCollection!.id);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Draft mutation
+  // -------------------------------------------------------------------------
+
+  void _mutate(void Function(ApiRequest draft) change) {
+    final draft = widget.controller.selectedDraft;
+    if (draft == null) return;
+    change(draft);
+    widget.controller.updateDraft(draft);
+  }
+
+  Future<void> _flushBody() async {
+    final draft = widget.controller.selectedDraft;
+    if (draft == null) return;
+    if (!_usesMonaco(draft) || !_monacoReady) return;
+    final text = await _monaco.getValue();
+    if (text != draft.spec.body.text) {
+      draft.spec.body.text = text;
+      widget.controller.updateDraft(draft);
+    }
+  }
+
+  bool _usesMonaco(ApiRequest draft) =>
+      widget.monacoEnabled &&
+      (draft.spec.body.mode == ApiBodyMode.raw ||
+          draft.spec.body.mode == ApiBodyMode.json);
+
+  void _onUrlChanged(String value) {
+    _mutate((draft) => draft.spec.url = value);
+  }
+
+  void _onUrlSubmitted(String value) {
+    final (base, params) = splitUrlQuery(value);
+    if (params.isEmpty) {
+      _onUrlChanged(value);
+      return;
+    }
+    _mutate((draft) {
+      draft.spec.url = base;
+      draft.params = params;
+    });
+    _url.text = base;
+    setState(() => _builderTab = _BuilderTab.params);
+  }
+
+  void _setBodyMode(ApiBodyMode mode) {
+    final draft = widget.controller.selectedDraft;
+    if (draft == null) return;
+    unawaited(_flushBody());
+    _mutate((draft) => draft.spec.body.mode = mode);
+    _bodyText.text = draft.spec.body.text;
+    _monacoReady = false;
+    _monacoKeySuffix = mode.name;
+    setState(() {});
+  }
+
+  void _onBodyTextChanged(String value) {
+    _mutate((draft) {
+      draft.spec.body.mode = draft.spec.body.mode == ApiBodyMode.none
+          ? ApiBodyMode.raw
+          : draft.spec.body.mode;
+      draft.spec.body.text = value;
+    });
+  }
+
+  void _setAuthType(ApiAuthType type) {
+    _mutate((draft) => draft.auth.type = type);
+    setState(() {});
+  }
+
+  void _setHttpVersion(String version) {
+    _mutate((draft) => draft.spec.settings.httpVersion = version);
+    setState(() {});
+  }
+
+  void _onTimeoutChanged(String value) {
+    final parsed = int.tryParse(value.trim());
+    if (parsed == null) return;
+    _mutate((draft) => draft.spec.settings.timeoutMs = parsed.clamp(1, 600000));
+  }
+
+  void _onMaxRedirectsChanged(String value) {
+    final parsed = int.tryParse(value.trim());
+    if (parsed == null) return;
+    _mutate((draft) => draft.spec.settings.maxRedirects = parsed.clamp(0, 50));
+  }
+
+  Future<void> _saveRequest() async {
+    final draft = widget.controller.selectedDraft;
+    if (draft == null) return;
+    await _flushBody();
+    if (!mounted) return;
+    await widget.controller.saveRequest(draft);
+  }
+
+  Future<void> _sendRequest() async {
+    final draft = widget.controller.selectedDraft;
+    final collection = widget.controller.selectedCollection;
+    if (draft == null || collection == null) return;
+    await _flushBody();
+    if (!mounted) return;
+    await widget.controller.send(draft, collection);
+  }
+
+  // -------------------------------------------------------------------------
+  // Prompt / delete / import / export actions
+  // -------------------------------------------------------------------------
+
+  void _openPrompt({
+    required String title,
+    required String initial,
+    required String applyLabel,
+    required void Function(String value) onApply,
+  }) {
+    _prompt
+      ..text = initial
+      ..selection = TextSelection.collapsed(offset: initial.length);
+    setState(() {
+      _promptTitle = title;
+      _promptApplyLabel = applyLabel;
+      _promptApply = onApply;
+    });
+  }
+
+  void _closePrompt() {
+    setState(() {
+      _promptTitle = null;
+      _promptApply = null;
+      _promptApplyLabel = null;
+    });
+  }
+
+  void _applyPrompt() {
+    final apply = _promptApply;
+    final value = _prompt.text.trim();
+    if (apply == null || value.isEmpty) return;
+    _closePrompt();
+    apply(value);
+  }
+
+  void _newCollection() {
+    _openPrompt(
+      title: 'New collection',
+      initial: 'Collection',
+      applyLabel: 'Create',
+      onApply: (name) => unawaited(widget.controller.createCollection(name)),
+    );
+  }
+
+  Future<void> _addRequest() async {
+    final request = await widget.controller.addRequest(name: 'New request');
+    _openPrompt(
+      title: 'Request name',
+      initial: request.name,
+      applyLabel: 'Rename',
+      onApply: (name) => unawaited(widget.controller.renameItem(request, name)),
+    );
+  }
+
+  Future<void> _addFolder() async {
+    final folder = await widget.controller.addFolder(name: 'New folder');
+    _openPrompt(
+      title: 'Folder name',
+      initial: folder.name,
+      applyLabel: 'Rename',
+      onApply: (name) => unawaited(widget.controller.renameItem(folder, name)),
+    );
+  }
+
+  void _renameSelection() {
+    final controller = widget.controller;
+    final collection = controller.selectedCollection;
+    if (collection == null) return;
+    final item = controller.selectedNode;
+    final request = controller.selectedStoredRequest;
+    final target = item ?? request;
+    _openPrompt(
+      title: target == null ? 'Rename collection' : 'Rename',
+      initial: target?.name ?? collection.name,
+      applyLabel: 'Rename',
+      onApply: (name) {
+        if (target == null) {
+          unawaited(controller.renameCollection(collection, name));
+        } else {
+          unawaited(controller.renameItem(target, name));
+        }
+      },
+    );
+  }
+
+  void _deleteSelection() {
+    final controller = widget.controller;
+    final collection = controller.selectedCollection;
+    if (collection == null) return;
+    final item = controller.selectedNode ?? controller.selectedStoredRequest;
+    final id = item?.id ?? collection.id;
+    if (_confirmDeleteId != id) {
+      setState(() => _confirmDeleteId = id);
+      return;
+    }
+    setState(() => _confirmDeleteId = null);
+    if (item == null) {
+      unawaited(controller.deleteCollection(collection));
+    } else {
+      unawaited(controller.deleteItem(item));
+    }
+  }
+
+  Future<void> _runImport() async {
+    setState(() {
+      _importBusy = true;
+      _importError = null;
+    });
+    try {
+      await widget.controller.importPostman(
+        _importSource.text,
+        name: _importName.text,
+      );
+      if (!mounted) return;
+      setState(() {
+        _importBusy = false;
+        _importOpen = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _importBusy = false;
+        _importError = _describe(error);
+      });
+    }
+  }
+
+  Future<void> _runExport() async {
+    final collection = widget.controller.selectedCollection;
+    if (collection == null) return;
+    setState(() {
+      _exportBusy = true;
+      _exportError = null;
+      _exportStatus = null;
+    });
+    try {
+      final path = await widget.controller.exportPostman(collection);
+      if (!mounted) return;
+      setState(() {
+        _exportBusy = false;
+        _exportOpen = false;
+        _exportStatus = 'Exported to $path';
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _exportBusy = false;
+        _exportError = _describe(error);
+      });
+    }
+  }
+
+  static String _describe(Object error) {
+    final text = error.toString();
+    return text.startsWith('Exception: ') ? text.substring(11) : text;
+  }
+
+  void _toggleExpanded(String id) {
+    setState(() {
+      if (!_expanded.add(id)) _expanded.remove(id);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Build
+  // -------------------------------------------------------------------------
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return ColoredBox(
+      color: c.canvas,
+      child: Stack(
+        children: [
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final sidebarWidth = constraints.maxWidth >= 1100 ? 248.0 : 220.0;
+              final sidebar = SizedBox(
+                width: sidebarWidth,
+                child: _buildSidebar(c),
+              );
+              if (constraints.maxWidth >= 1100) {
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    sidebar,
+                    const Hairline(axis: Axis.vertical),
+                    Expanded(flex: 6, child: _buildBuilder(c)),
+                    const Hairline(axis: Axis.vertical),
+                    Expanded(flex: 5, child: _buildResponse(c)),
+                  ],
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        sidebar,
+                        const Hairline(axis: Axis.vertical),
+                        Expanded(child: _buildBuilder(c)),
+                      ],
+                    ),
+                  ),
+                  const Hairline(),
+                  Expanded(child: _buildResponse(c)),
+                ],
+              );
+            },
+          ),
+          if (_importOpen) _buildImportOverlay(c),
+          if (_exportOpen) _buildExportOverlay(c),
+          if (_promptTitle != null) _buildPromptOverlay(c),
+        ],
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Sidebar
+  // -------------------------------------------------------------------------
+
+  Widget _buildSidebar(HtkPalette c) {
+    final controller = widget.controller;
+    return Container(
+      color: c.surface,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+              HtkSpace.x3,
+              HtkSpace.x2,
+              HtkSpace.x3,
+              HtkSpace.x1,
+            ),
+            child: Row(
+              children: [
+                const HtkLabel('API'),
+                const SizedBox(width: HtkSpace.x2),
+                StatusDot(
+                  color: controller.connected ? c.signal : c.textTertiary,
+                ),
+                const SizedBox(width: 5),
+                Text(
+                  controller.connected ? 'connected' : 'offline',
+                  key: const ValueKey('api-connection'),
+                  style: HtkType.numeric.copyWith(
+                    color: controller.connected
+                        ? c.textSecondary
+                        : c.textTertiary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  HtkTab(
+                    key: const ValueKey('api-sidebar-collections'),
+                    label: 'Collections',
+                    selected: _sidebarTab == _SidebarTab.collections,
+                    onTap: () =>
+                        setState(() => _sidebarTab = _SidebarTab.collections),
+                  ),
+                  const SizedBox(width: HtkSpace.x4),
+                  HtkTab(
+                    key: const ValueKey('api-sidebar-history'),
+                    label: 'History',
+                    count: controller.historyTotal == 0
+                        ? null
+                        : controller.historyTotal,
+                    selected: _sidebarTab == _SidebarTab.history,
+                    onTap: () {
+                      setState(() => _sidebarTab = _SidebarTab.history);
+                      unawaited(controller.loadHistory());
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const Hairline(),
+          if (!controller.connected)
+            _InlineNotice(
+              key: const ValueKey('api-offline'),
+              color: c.warn,
+              text:
+                  'Offline — connect to the daemon to load and save '
+                  'collections. Drafts stay local.',
+            ),
+          Expanded(
+            child: _sidebarTab == _SidebarTab.collections
+                ? _buildCollections(c)
+                : _buildHistory(c),
+          ),
+          if (controller.importWarnings.isNotEmpty)
+            _InlineNotice(
+              key: const ValueKey('api-import-warnings'),
+              color: c.warn,
+              text: controller.importWarnings.join('\n'),
+            ),
+          if (_exportStatus != null)
+            _InlineNotice(
+              key: const ValueKey('api-export-status'),
+              color: c.signal,
+              text: _exportStatus!,
+            ),
+          if (_exportError != null)
+            _InlineNotice(
+              key: const ValueKey('api-export-error'),
+              color: c.danger,
+              text: _exportError!,
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCollections(HtkPalette c) {
+    final controller = widget.controller;
+    final collection = controller.selectedCollection;
+    final item = controller.selectedNode ?? controller.selectedStoredRequest;
+    final deleteArmed =
+        _confirmDeleteId != null &&
+        _confirmDeleteId == (item?.id ?? collection?.id);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+            HtkSpace.x2,
+            HtkSpace.x2,
+            HtkSpace.x2,
+            HtkSpace.x1,
+          ),
+          child: Wrap(
+            spacing: HtkSpace.x1,
+            runSpacing: HtkSpace.x1,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              HtkButton(
+                key: const ValueKey('api-new-collection'),
+                label: 'New',
+                icon: HtkIcon.folder,
+                onPressed: _newCollection,
+              ),
+              HtkButton(
+                key: const ValueKey('api-import-postman'),
+                label: 'Import',
+                onPressed: () => setState(() {
+                  _importOpen = true;
+                  _importError = null;
+                }),
+              ),
+              HtkButton(
+                key: const ValueKey('api-export-postman'),
+                label: 'Export',
+                onPressed: collection == null
+                    ? null
+                    : () => setState(() {
+                        _exportOpen = true;
+                        _exportError = null;
+                        _exportStatus = null;
+                      }),
+              ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
+          child: Container(
+            height: 28,
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            decoration: BoxDecoration(
+              color: c.canvas,
+              border: Border.all(color: c.hairline),
+              borderRadius: const BorderRadius.all(HtkRadius.control),
+            ),
+            child: Row(
+              children: [
+                HtkGlyph(HtkIcon.search, size: 12, color: c.textTertiary),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: HtkTextField(
+                    key: const ValueKey('api-search'),
+                    controller: _search,
+                    placeholder: 'Search collections…',
+                    padding: EdgeInsets.zero,
+                    minHeight: 22,
+                    onChanged: (_) => setState(() {}),
+                  ),
+                ),
+                if (_search.text.isNotEmpty)
+                  GestureDetector(
+                    key: const ValueKey('api-search-clear'),
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      _search.clear();
+                      setState(() {});
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: HtkGlyph(
+                        HtkIcon.close,
+                        size: 11,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: HtkSpace.x1),
+        if (collection != null)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
+            child: Wrap(
+              spacing: 4,
+              runSpacing: 2,
+              children: [
+                HtkButton(
+                  key: const ValueKey('api-add-request'),
+                  label: 'Request',
+                  icon: HtkIcon.send,
+                  onPressed: () => unawaited(_addRequest()),
+                ),
+                HtkButton(
+                  key: const ValueKey('api-add-folder'),
+                  label: 'Folder',
+                  icon: HtkIcon.folder,
+                  onPressed: () => unawaited(_addFolder()),
+                ),
+                HtkButton(
+                  key: const ValueKey('api-rename'),
+                  label: 'Rename',
+                  onPressed: _renameSelection,
+                ),
+                HtkButton(
+                  key: deleteArmed
+                      ? const ValueKey('api-confirm-delete')
+                      : const ValueKey('api-delete'),
+                  label: deleteArmed ? 'Confirm delete' : 'Delete',
+                  onPressed: _deleteSelection,
+                ),
+              ],
+            ),
+          ),
+        const SizedBox(height: HtkSpace.x1),
+        const Hairline(),
+        Expanded(
+          child: controller.loadingCollections && controller.collections.isEmpty
+              ? Center(
+                  child: Text(
+                    'Loading collections…',
+                    style: HtkType.body.copyWith(color: c.textSecondary),
+                  ),
+                )
+              : controller.collections.isEmpty
+              ? _EmptyPane(
+                  title: controller.connected
+                      ? 'No collections yet'
+                      : 'No collections loaded',
+                  detail: controller.connected
+                      ? 'Create a collection or import a Postman document.'
+                      : 'Reconnect to load your saved collections.',
+                  action: controller.connected
+                      ? HtkButton(
+                          key: const ValueKey('api-empty-new'),
+                          label: 'New collection',
+                          icon: HtkIcon.folder,
+                          kind: HtkButtonKind.outline,
+                          onPressed: _newCollection,
+                        )
+                      : null,
+                )
+              : ListView(
+                  key: const ValueKey('api-collection-tree'),
+                  padding: const EdgeInsets.symmetric(vertical: HtkSpace.x1),
+                  children: [
+                    for (final entry in controller.collections)
+                      if (_collectionVisible(entry))
+                        ..._buildCollectionRows(entry, c),
+                    if (controller.collectionsError != null)
+                      _InlineNotice(
+                        key: const ValueKey('api-collections-error'),
+                        color: c.danger,
+                        text: controller.collectionsError!,
+                      ),
+                  ],
+                ),
+        ),
+      ],
+    );
+  }
+
+  bool _collectionVisible(ApiCollection collection) {
+    final query = _search.text.trim().toLowerCase();
+    if (query.isEmpty) return true;
+    if (collection.name.toLowerCase().contains(query)) return true;
+    return collection.items.any((item) => _itemVisible(item, query));
+  }
+
+  bool _itemVisible(ApiItem item, String query) {
+    if (item.name.toLowerCase().contains(query)) return true;
+    if (item is ApiRequest) {
+      final method = item.spec.method.toLowerCase();
+      final url = mergeUrlParams(item.spec.url, item.params).toLowerCase();
+      if (method.contains(query) || url.contains(query)) return true;
+    }
+    if (item is ApiFolder) {
+      return item.items.any((child) => _itemVisible(child, query));
+    }
+    return false;
+  }
+
+  List<Widget> _buildCollectionRows(ApiCollection collection, HtkPalette c) {
+    final query = _search.text.trim().toLowerCase();
+    final nameMatches =
+        query.isEmpty || collection.name.toLowerCase().contains(query);
+    final expanded = query.isNotEmpty && !nameMatches
+        ? true
+        : _expanded.contains(collection.id);
+    return [
+      _treeRow(
+        key: ValueKey('api-collection-${collection.id}'),
+        selected:
+            widget.controller.selectedCollectionId == collection.id &&
+            widget.controller.selectedRequestId == null &&
+            widget.controller.selectedFolderId == null,
+        depth: 0,
+        onTap: () {
+          widget.controller.selectCollection(collection);
+          _toggleExpanded(collection.id);
+        },
+        leading: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Transform.rotate(
+              angle: expanded ? 1.5707963267948966 : 0,
+              child: HtkGlyph(
+                HtkIcon.chevronRight,
+                size: 12,
+                color: c.textTertiary,
+              ),
+            ),
+            const SizedBox(width: 2),
+            HtkGlyph(HtkIcon.folder, size: 14, color: c.textSecondary),
+          ],
+        ),
+        label: collection.name,
+        trailing: Text(
+          '${collection.requests.length}',
+          style: HtkType.numeric.copyWith(color: c.textTertiary),
+        ),
+      ),
+      if (expanded)
+        for (final item in collection.items)
+          if (query.isEmpty || nameMatches || _itemVisible(item, query))
+            ..._buildItemRows(collection, item, 1, c, query, nameMatches),
+    ];
+  }
+
+  List<Widget> _buildItemRows(
+    ApiCollection collection,
+    ApiItem item,
+    int depth,
+    HtkPalette c,
+    String query,
+    bool nameMatches,
+  ) {
+    final controller = widget.controller;
+    if (item is ApiFolder) {
+      final expanded =
+          query.isNotEmpty &&
+              !nameMatches &&
+              !item.name.toLowerCase().contains(query)
+          ? true
+          : _expanded.contains(item.id);
+      return [
+        _treeRow(
+          key: ValueKey('api-folder-${item.id}'),
+          selected:
+              controller.selectedFolderId == item.id &&
+              controller.selectedRequestId == null,
+          depth: depth,
+          onTap: () {
+            controller.selectFolder(item);
+            _toggleExpanded(item.id);
+          },
+          leading: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Transform.rotate(
+                angle: expanded ? 1.5707963267948966 : 0,
+                child: HtkGlyph(
+                  HtkIcon.chevronRight,
+                  size: 12,
+                  color: c.textTertiary,
+                ),
+              ),
+              const SizedBox(width: 2),
+              HtkGlyph(HtkIcon.folder, size: 14, color: c.textSecondary),
+            ],
+          ),
+          label: item.name,
+          trailing: Text(
+            '${item.items.length}',
+            style: HtkType.numeric.copyWith(color: c.textTertiary),
+          ),
+        ),
+        if (expanded)
+          for (final child in item.items)
+            if (query.isEmpty ||
+                nameMatches ||
+                item.name.toLowerCase().contains(query) ||
+                _itemVisible(child, query))
+              ..._buildItemRows(
+                collection,
+                child,
+                depth + 1,
+                c,
+                query,
+                nameMatches,
+              ),
+      ];
+    }
+    final request = item as ApiRequest;
+    final draft = controller.draftFor(request);
+    final dirty = controller.isRequestDirty(draft);
+    return [
+      _treeRow(
+        key: ValueKey('api-request-${request.id}'),
+        selected: controller.selectedRequestId == request.id,
+        depth: depth,
+        onTap: () => controller.selectRequest(request),
+        leading: MethodPill(request.spec.method),
+        label: request.name,
+        trailing: dirty
+            ? Container(
+                key: ValueKey('api-unsaved-${request.id}'),
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  color: c.warn,
+                  shape: BoxShape.circle,
+                ),
+              )
+            : null,
+      ),
+    ];
+  }
+
+  Widget _treeRow({
+    required Key key,
+    required int depth,
+    required VoidCallback onTap,
+    required Widget leading,
+    required String label,
+    required bool selected,
+    Widget? trailing,
+  }) {
+    final c = HtkTheme.of(context).c;
+    return GestureDetector(
+      key: key,
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        height: HtkSize.row,
+        padding: EdgeInsets.only(
+          left: HtkSpace.x2 + depth * 12,
+          right: HtkSpace.x2,
+        ),
+        color: selected ? c.signalDim : const Color(0x00000000),
+        child: Row(
+          children: [
+            leading,
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: HtkType.bodyMedium.copyWith(
+                  color: selected ? c.textPrimary : c.textSecondary,
+                ),
+              ),
+            ),
+            if (trailing != null) ...[
+              const SizedBox(width: HtkSpace.x1),
+              trailing,
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHistory(HtkPalette c) {
+    final controller = widget.controller;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+            HtkSpace.x3,
+            HtkSpace.x2,
+            HtkSpace.x2,
+            HtkSpace.x1,
+          ),
+          child: Row(
+            children: [
+              const Expanded(child: HtkLabel('Recent sends')),
+              HtkButton(
+                key: const ValueKey('api-clear-history'),
+                label: 'Clear',
+                onPressed: controller.history.isEmpty
+                    ? null
+                    : () => unawaited(controller.clearHistory()),
+              ),
+            ],
+          ),
+        ),
+        const Hairline(),
+        if (controller.historyError != null)
+          _InlineNotice(
+            key: const ValueKey('api-history-error'),
+            color: c.danger,
+            text: controller.historyError!,
+          ),
+        Expanded(
+          child: controller.history.isEmpty
+              ? const _EmptyPane(
+                  title: 'No history yet',
+                  detail: 'Sent requests appear here with status and timing.',
+                )
+              : ListView(
+                  key: const ValueKey('api-history-list'),
+                  children: [
+                    for (final entry in controller.history)
+                      _historyRow(entry, c),
+                    if (controller.history.length < controller.historyTotal)
+                      Padding(
+                        padding: const EdgeInsets.all(HtkSpace.x2),
+                        child: HtkButton(
+                          key: const ValueKey('api-history-more'),
+                          label: 'Load more',
+                          onPressed: controller.historyLoading
+                              ? null
+                              : () => unawaited(
+                                  controller.loadHistory(append: true),
+                                ),
+                        ),
+                      ),
+                  ],
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _historyRow(ApiHistoryEntry entry, HtkPalette c) {
+    final time = DateTime.fromMillisecondsSinceEpoch(entry.startedAtUnixMs)
+        .toLocal();
+    final stamp =
+        '${time.hour.toString().padLeft(2, '0')}:'
+        '${time.minute.toString().padLeft(2, '0')}:'
+        '${time.second.toString().padLeft(2, '0')}';
+    return GestureDetector(
+      key: ValueKey('api-history-${entry.id}'),
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        widget.controller.reopenHistory(entry);
+        _controlledRequestId = null;
+        setState(() {
+          _sidebarTab = _SidebarTab.collections;
+          _builderTab = _BuilderTab.params;
+        });
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(
+          horizontal: HtkSpace.x3,
+          vertical: HtkSpace.x1,
+        ),
+        decoration: BoxDecoration(
+          border: Border(bottom: BorderSide(color: c.hairline)),
+        ),
+        child: Row(
+          children: [
+            MethodPill(entry.method),
+            const SizedBox(width: HtkSpace.x1),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    entry.url,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                  ),
+                  Text(
+                    '$stamp · ${entry.durationMs} ms',
+                    style: HtkType.numeric.copyWith(color: c.textTertiary),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: HtkSpace.x1),
+            entry.status == 0
+                ? Text(
+                    '—',
+                    style: HtkType.numeric.copyWith(color: c.textTertiary),
+                  )
+                : StatusCode(entry.status),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Builder
+  // -------------------------------------------------------------------------
+
+  Widget _buildBuilder(HtkPalette c) {
+    final draft = widget.controller.selectedDraft;
+    if (draft == null) {
+      return _EmptyPane(
+        key: const ValueKey('api-builder-empty'),
+        title: 'No request open',
+        detail: 'Pick a request in the collection tree, or create one.',
+        action: HtkButton(
+          key: const ValueKey('api-builder-new'),
+          label: 'New request',
+          icon: HtkIcon.send,
+          kind: HtkButtonKind.outline,
+          onPressed: widget.controller.selectedCollection == null
+              ? null
+              : () => unawaited(_addRequest()),
+        ),
+      );
+    }
+    final collection = widget.controller.selectedCollection;
+    final dirty = widget.controller.isRequestDirty(draft);
+    return Container(
+      key: const ValueKey('api-builder'),
+      color: c.canvas,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            color: c.surface,
+            padding: const EdgeInsets.fromLTRB(
+              HtkSpace.x3,
+              HtkSpace.x2,
+              HtkSpace.x3,
+              HtkSpace.x2,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    _methodButton(draft, c),
+                    const SizedBox(width: HtkSpace.x1),
+                    Expanded(
+                      child: Container(
+                        height: 32,
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        decoration: BoxDecoration(
+                          color: c.canvas,
+                          border: Border.all(color: c.borderStrong),
+                          borderRadius: const BorderRadius.all(
+                            HtkRadius.control,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            Text(
+                              (collection?.name ?? '').toUpperCase(),
+                              style: HtkType.pill.copyWith(
+                                color: c.textTertiary,
+                              ),
+                            ),
+                            const SizedBox(width: HtkSpace.x2),
+                            Expanded(
+                              child: HtkTextField(
+                                key: const ValueKey('api-url'),
+                                controller: _url,
+                                placeholder: 'https://api.example.com/v1/…',
+                                padding: EdgeInsets.zero,
+                                minHeight: 28,
+                                onChanged: _onUrlChanged,
+                                onSubmitted: _onUrlSubmitted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: HtkSpace.x1),
+                    HtkButton(
+                      key: const ValueKey('api-save'),
+                      label: 'Save',
+                      onPressed: (!widget.controller.connected || !dirty)
+                          ? null
+                          : () => unawaited(_saveRequest()),
+                    ),
+                    const SizedBox(width: HtkSpace.x1),
+                    HtkButton(
+                      key: const ValueKey('api-send'),
+                      label: 'Send',
+                      icon: HtkIcon.send,
+                      kind: HtkButtonKind.signal,
+                      onPressed:
+                          (!widget.controller.connected ||
+                              widget.controller.sending)
+                          ? null
+                          : () => unawaited(_sendRequest()),
+                    ),
+                    if (dirty) ...[
+                      const SizedBox(width: HtkSpace.x1),
+                      Container(
+                        key: const ValueKey('api-dirty'),
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          color: c.warn,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                if (_methodMenuOpen)
+                  Padding(
+                    padding: const EdgeInsets.only(top: HtkSpace.x1),
+                    child: Wrap(
+                      spacing: 4,
+                      children: [
+                        for (final method in apiMethods)
+                          HtkButton(
+                            key: ValueKey('api-method-option-$method'),
+                            label: method,
+                            kind: draft.spec.method == method
+                                ? HtkButtonKind.outline
+                                : HtkButtonKind.quiet,
+                            onPressed: () {
+                              _mutate((draft) => draft.spec.method = method);
+                              setState(() => _methodMenuOpen = false);
+                            },
+                          ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          const Hairline(),
+          Container(
+            color: c.surface,
+            padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+            child: Row(
+              children: [
+                HtkTab(
+                  key: const ValueKey('api-tab-params'),
+                  label: 'Params',
+                  count: draft.params.length,
+                  selected: _builderTab == _BuilderTab.params,
+                  onTap: () => setState(() => _builderTab = _BuilderTab.params),
+                ),
+                const SizedBox(width: HtkSpace.x3),
+                HtkTab(
+                  key: const ValueKey('api-tab-headers'),
+                  label: 'Headers',
+                  count: draft.spec.headers.length,
+                  selected: _builderTab == _BuilderTab.headers,
+                  onTap: () =>
+                      setState(() => _builderTab = _BuilderTab.headers),
+                ),
+                const SizedBox(width: HtkSpace.x3),
+                HtkTab(
+                  key: const ValueKey('api-tab-body'),
+                  label: 'Body',
+                  selected: _builderTab == _BuilderTab.body,
+                  onTap: () => setState(() => _builderTab = _BuilderTab.body),
+                ),
+                const SizedBox(width: HtkSpace.x3),
+                HtkTab(
+                  key: const ValueKey('api-tab-auth'),
+                  label: 'Auth',
+                  selected: _builderTab == _BuilderTab.auth,
+                  onTap: () => setState(() => _builderTab = _BuilderTab.auth),
+                ),
+                const SizedBox(width: HtkSpace.x3),
+                HtkTab(
+                  key: const ValueKey('api-tab-settings'),
+                  label: 'Settings',
+                  selected: _builderTab == _BuilderTab.settings,
+                  onTap: () =>
+                      setState(() => _builderTab = _BuilderTab.settings),
+                ),
+              ],
+            ),
+          ),
+          const Hairline(),
+          Expanded(child: _buildBuilderTab(draft, c)),
+        ],
+      ),
+    );
+  }
+
+  Widget _methodButton(ApiRequest draft, HtkPalette c) {
+    final color = c.forMethod(draft.spec.method);
+    return GestureDetector(
+      key: const ValueKey('api-method-picker'),
+      behavior: HitTestBehavior.opaque,
+      onTap: () => setState(() => _methodMenuOpen = !_methodMenuOpen),
+      child: Container(
+        height: 32,
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.10),
+          border: Border.all(color: color.withValues(alpha: 0.35)),
+          borderRadius: const BorderRadius.all(HtkRadius.control),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              draft.spec.method.toUpperCase(),
+              style: HtkType.pill.copyWith(color: color, fontSize: 11),
+            ),
+            const SizedBox(width: 4),
+            HtkGlyph(HtkIcon.chevronRight, size: 10, color: color),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBuilderTab(ApiRequest draft, HtkPalette c) {
+    switch (_builderTab) {
+      case _BuilderTab.params:
+        return _KeyValueEditor(
+          key: ValueKey('api-params-${draft.id}'),
+          prefix: 'param',
+          rows: draft.params,
+          namePlaceholder: 'query key',
+          valuePlaceholder: 'value',
+          onChanged: (rows) => _mutate((draft) => draft.params = rows),
+        );
+      case _BuilderTab.headers:
+        return _KeyValueEditor(
+          key: ValueKey('api-headers-${draft.id}'),
+          prefix: 'header',
+          rows: draft.spec.headers,
+          namePlaceholder: 'Header-Name',
+          valuePlaceholder: 'value',
+          onChanged: (rows) => _mutate((draft) => draft.spec.headers = rows),
+        );
+      case _BuilderTab.body:
+        return _buildBodyTab(draft, c);
+      case _BuilderTab.auth:
+        return _buildAuthTab(draft, c);
+      case _BuilderTab.settings:
+        return _buildSettingsTab(draft, c);
+    }
+  }
+
+  Widget _buildBodyTab(ApiRequest draft, HtkPalette c) {
+    final body = draft.spec.body;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          color: c.surface,
+          padding: const EdgeInsets.symmetric(
+            horizontal: HtkSpace.x3,
+            vertical: HtkSpace.x1,
+          ),
+          child: Row(
+            children: [
+              for (final mode in ApiBodyMode.values) ...[
+                HtkButton(
+                  key: ValueKey('api-body-mode-${mode.name}'),
+                  label: _bodyModeLabel(mode),
+                  kind: body.mode == mode
+                      ? HtkButtonKind.outline
+                      : HtkButtonKind.quiet,
+                  onPressed: () => _setBodyMode(mode),
+                ),
+                const SizedBox(width: 4),
+              ],
+            ],
+          ),
+        ),
+        const Hairline(),
+        Expanded(
+          child: body.mode == ApiBodyMode.none
+              ? const _EmptyPane(
+                  title: 'No request body',
+                  detail: 'Choose Raw, JSON or Base64 to add one.',
+                )
+              : _usesMonaco(draft)
+              ? MonacoPane(
+                  key: ValueKey(
+                    'api-monaco-${draft.id}-${body.mode.name}-'
+                    '${_monacoKeySuffix ?? '0'}',
+                  ),
+                  text: body.text,
+                  language: body.mode == ApiBodyMode.json
+                      ? 'json'
+                      : 'plaintext',
+                  controller: _monaco,
+                  onReady: () => _monacoReady = true,
+                  onChanged: () => unawaited(_flushBody()),
+                )
+              : Padding(
+                  padding: const EdgeInsets.all(HtkSpace.x3),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: c.canvas,
+                      border: Border.all(color: c.hairline),
+                      borderRadius: const BorderRadius.all(HtkRadius.control),
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: HtkSpace.x2,
+                      vertical: HtkSpace.x1,
+                    ),
+                    child: HtkTextField(
+                      key: const ValueKey('api-body-editor'),
+                      controller: _bodyText,
+                      placeholder: body.mode == ApiBodyMode.base64
+                          ? 'Base64 encoded bytes'
+                          : body.mode == ApiBodyMode.json
+                          ? '{\n  "key": "value"\n}'
+                          : 'Request body',
+                      maxLines: 20,
+                      minHeight: 240,
+                      style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                      onChanged: _onBodyTextChanged,
+                    ),
+                  ),
+                ),
+        ),
+      ],
+    );
+  }
+
+  static String _bodyModeLabel(ApiBodyMode mode) => switch (mode) {
+    ApiBodyMode.none => 'None',
+    ApiBodyMode.raw => 'Raw',
+    ApiBodyMode.json => 'JSON',
+    ApiBodyMode.base64 => 'Base64',
+  };
+
+  Widget _buildAuthTab(ApiRequest draft, HtkPalette c) {
+    return ListView(
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      children: [
+        const HtkLabel('Auth type'),
+        const SizedBox(height: HtkSpace.x1),
+        Row(
+          children: [
+            for (final type in ApiAuthType.values) ...[
+              HtkButton(
+                key: ValueKey('api-auth-${type.name}'),
+                label: _authLabel(type),
+                kind: draft.auth.type == type
+                    ? HtkButtonKind.outline
+                    : HtkButtonKind.quiet,
+                onPressed: () => _setAuthType(type),
+              ),
+              const SizedBox(width: 4),
+            ],
+          ],
+        ),
+        const SizedBox(height: HtkSpace.x3),
+        if (draft.auth.type == ApiAuthType.basic) ...[
+          _labelledField(
+            'Username',
+            key: const ValueKey('api-auth-username'),
+            controller: _username,
+            onChanged: (value) =>
+                _mutate((draft) => draft.auth.username = value),
+          ),
+          _labelledField(
+            'Password',
+            key: const ValueKey('api-auth-password'),
+            controller: _password,
+            onChanged: (value) =>
+                _mutate((draft) => draft.auth.password = value),
+          ),
+        ],
+        if (draft.auth.type == ApiAuthType.bearer)
+          _labelledField(
+            'Bearer token',
+            key: const ValueKey('api-auth-token'),
+            controller: _token,
+            onChanged: (value) => _mutate((draft) => draft.auth.token = value),
+          ),
+        if (draft.auth.type == ApiAuthType.none)
+          Text(
+            'No authorization header is added. A collection-level auth '
+            'applies when this request has none.',
+            style: HtkType.body.copyWith(color: c.textSecondary),
+          ),
+      ],
+    );
+  }
+
+  static String _authLabel(ApiAuthType type) => switch (type) {
+    ApiAuthType.none => 'None',
+    ApiAuthType.basic => 'Basic',
+    ApiAuthType.bearer => 'Bearer',
+  };
+
+  Widget _buildSettingsTab(ApiRequest draft, HtkPalette c) {
+    final settings = draft.spec.settings;
+    return ListView(
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: _labelledField(
+                'Timeout (ms)',
+                key: const ValueKey('api-timeout'),
+                controller: _timeout,
+                onChanged: _onTimeoutChanged,
+              ),
+            ),
+            const SizedBox(width: HtkSpace.x3),
+            Expanded(
+              child: _labelledField(
+                'Max redirects',
+                key: const ValueKey('api-max-redirects'),
+                controller: _maxRedirects,
+                onChanged: _onMaxRedirectsChanged,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: HtkSpace.x2),
+        _toggleRow(
+          key: const ValueKey('api-follow-redirects'),
+          label: 'Follow redirects',
+          value: settings.followRedirects,
+          onChanged: (value) =>
+              _mutate((draft) => draft.spec.settings.followRedirects = value),
+        ),
+        _toggleRow(
+          key: const ValueKey('api-verify-tls'),
+          label: 'Verify TLS certificates',
+          value: settings.verifyTls,
+          onChanged: (value) =>
+              _mutate((draft) => draft.spec.settings.verifyTls = value),
+        ),
+        const SizedBox(height: HtkSpace.x2),
+        const HtkLabel('HTTP version'),
+        const SizedBox(height: HtkSpace.x1),
+        Wrap(
+          spacing: 4,
+          children: [
+            for (final version in apiHttpVersions)
+              HtkButton(
+                key: ValueKey('api-http-version-$version'),
+                label: version,
+                kind: settings.httpVersion == version
+                    ? HtkButtonKind.outline
+                    : HtkButtonKind.quiet,
+                onPressed: () => _setHttpVersion(version),
+              ),
+          ],
+        ),
+        const SizedBox(height: HtkSpace.x3),
+        Text(
+          'Settings travel in the RequestSpec. Timeout 1–600000 ms, '
+          'redirects 0–50.',
+          style: HtkType.body.copyWith(color: c.textTertiary),
+        ),
+      ],
+    );
+  }
+
+  Widget _labelledField(
+    String label, {
+    required Key key,
+    required TextEditingController controller,
+    required ValueChanged<String> onChanged,
+  }) {
+    final c = HtkTheme.of(context).c;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        HtkLabel(label),
+        const SizedBox(height: HtkSpace.x1),
+        Container(
+          decoration: BoxDecoration(
+            color: c.canvas,
+            border: Border.all(color: c.hairline),
+            borderRadius: const BorderRadius.all(HtkRadius.control),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
+          child: HtkTextField(
+            key: key,
+            controller: controller,
+            onChanged: onChanged,
+          ),
+        ),
+        const SizedBox(height: HtkSpace.x3),
+      ],
+    );
+  }
+
+  Widget _toggleRow({
+    required Key key,
+    required String label,
+    required bool value,
+    required ValueChanged<bool> onChanged,
+  }) {
+    final c = HtkTheme.of(context).c;
+    return SizedBox(
+      height: 34,
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              style: HtkType.body.copyWith(color: c.textSecondary),
+            ),
+          ),
+          HtkToggle(
+            key: key,
+            value: value,
+            semanticLabel: label,
+            onChanged: onChanged,
+          ),
+        ],
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Response
+  // -------------------------------------------------------------------------
+
+  Widget _buildResponse(HtkPalette c) {
+    final controller = widget.controller;
+    final response = controller.response;
+    return Container(
+      key: const ValueKey('api-response'),
+      color: c.surface,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            height: 36,
+            padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+            color: c.surface,
+            child: Row(
+              children: [
+                const HtkLabel('Response'),
+                if (response != null) ...[
+                  const SizedBox(width: HtkSpace.x2),
+                  StatusCode(response.status),
+                  const SizedBox(width: HtkSpace.x2),
+                  Text(
+                    '${response.durationMs} ms',
+                    style: HtkType.numeric.copyWith(color: c.textTertiary),
+                  ),
+                  const SizedBox(width: HtkSpace.x2),
+                  Text(
+                    describeBytes(response.body.length),
+                    style: HtkType.numeric.copyWith(color: c.textTertiary),
+                  ),
+                  if (response.protocol.isNotEmpty) ...[
+                    const SizedBox(width: HtkSpace.x2),
+                    Text(
+                      response.protocol.toUpperCase(),
+                      style: HtkType.pill.copyWith(color: c.info),
+                    ),
+                  ],
+                  if (response.redirectCount > 0) ...[
+                    const SizedBox(width: HtkSpace.x2),
+                    Text(
+                      '${response.redirectCount} redirects',
+                      style: HtkType.numeric.copyWith(color: c.textTertiary),
+                    ),
+                  ],
+                ],
+                const Spacer(),
+                if (response != null) ...[
+                  HtkButton(
+                    key: const ValueKey('api-response-copy-url'),
+                    label: 'Copy URL',
+                    icon: HtkIcon.copy,
+                    onPressed: () => unawaited(
+                      Clipboard.setData(
+                        ClipboardData(
+                          text: response.finalUrl.isEmpty
+                              ? ''
+                              : response.finalUrl,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const Hairline(),
+          if (controller.sending)
+            Expanded(
+              child: Center(
+                child: Text(
+                  'Sending…',
+                  key: const ValueKey('api-sending'),
+                  style: HtkType.body.copyWith(color: c.textSecondary),
+                ),
+              ),
+            )
+          else if (controller.sendError != null)
+            Expanded(
+              child: _ResponseError(
+                key: const ValueKey('api-response-error'),
+                message: controller.sendError!,
+              ),
+            )
+          else if (response == null)
+            const Expanded(
+              child: _EmptyPane(
+                key: ValueKey('api-response-empty'),
+                title: 'No response yet',
+                detail: 'Send the request to see status, headers and body.',
+              ),
+            )
+          else ...[
+            if (response.error.isNotEmpty)
+              _InlineNotice(
+                key: const ValueKey('api-response-transport-error'),
+                color: c.danger,
+                text: response.error,
+              ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+              child: Row(
+                children: [
+                  HtkTab(
+                    key: const ValueKey('api-response-tab-body'),
+                    label: 'Body',
+                    selected: _responseTab == _ResponseTab.body,
+                    onTap: () =>
+                        setState(() => _responseTab = _ResponseTab.body),
+                  ),
+                  const SizedBox(width: HtkSpace.x4),
+                  HtkTab(
+                    key: const ValueKey('api-response-tab-headers'),
+                    label: 'Headers',
+                    count: response.headers.length,
+                    selected: _responseTab == _ResponseTab.headers,
+                    onTap: () =>
+                        setState(() => _responseTab = _ResponseTab.headers),
+                  ),
+                  const SizedBox(width: HtkSpace.x4),
+                  HtkTab(
+                    key: const ValueKey('api-response-tab-trailers'),
+                    label: 'Trailers',
+                    count: response.trailers.length,
+                    selected: _responseTab == _ResponseTab.trailers,
+                    onTap: () =>
+                        setState(() => _responseTab = _ResponseTab.trailers),
+                  ),
+                ],
+              ),
+            ),
+            const Hairline(),
+            Expanded(
+              child: switch (_responseTab) {
+                _ResponseTab.body => BodyInspectorView(
+                  key: const ValueKey('api-response-body'),
+                  bytes: response.body,
+                  contentType: response.headerValue('content-type'),
+                  saveDirectory: controller.downloadDirectory,
+                ),
+                _ResponseTab.headers => _HeaderTable(
+                  key: const ValueKey('api-response-headers'),
+                  headers: response.headers,
+                ),
+                _ResponseTab.trailers =>
+                  response.trailers.isEmpty
+                      ? const _EmptyPane(
+                          title: 'No trailers',
+                          detail: 'The response ended without HTTP trailers.',
+                        )
+                      : _HeaderTable(
+                          key: const ValueKey('api-response-trailers'),
+                          headers: response.trailers,
+                        ),
+              },
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Overlays
+  // -------------------------------------------------------------------------
+
+  Widget _buildPromptOverlay(HtkPalette c) {
+    return Positioned.fill(
+      child: ColoredBox(
+        color: c.canvas.withValues(alpha: 0.72),
+        child: Center(
+          child: Container(
+            key: const ValueKey('api-prompt'),
+            width: 380,
+            padding: const EdgeInsets.all(HtkSpace.x4),
+            decoration: BoxDecoration(
+              color: c.surface,
+              border: Border.all(color: c.borderStrong),
+              borderRadius: const BorderRadius.all(HtkRadius.panel),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  _promptTitle!,
+                  style: HtkType.title.copyWith(color: c.textPrimary),
+                ),
+                const SizedBox(height: HtkSpace.x3),
+                Container(
+                  decoration: BoxDecoration(
+                    color: c.canvas,
+                    border: Border.all(color: c.hairline),
+                    borderRadius: const BorderRadius.all(HtkRadius.control),
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
+                  child: HtkTextField(
+                    key: const ValueKey('api-prompt-input'),
+                    controller: _prompt,
+                    autofocus: true,
+                    onSubmitted: (_) => _applyPrompt(),
+                    onCancel: _closePrompt,
+                  ),
+                ),
+                const SizedBox(height: HtkSpace.x3),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    HtkButton(
+                      key: const ValueKey('api-prompt-cancel'),
+                      label: 'Cancel',
+                      onPressed: _closePrompt,
+                    ),
+                    const SizedBox(width: HtkSpace.x1),
+                    HtkButton(
+                      key: const ValueKey('api-prompt-save'),
+                      label: _promptApplyLabel ?? 'Save',
+                      kind: HtkButtonKind.signal,
+                      onPressed: _applyPrompt,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildImportOverlay(HtkPalette c) {
+    return Positioned.fill(
+      child: ColoredBox(
+        color: c.canvas.withValues(alpha: 0.72),
+        child: Center(
+          child: Container(
+            key: const ValueKey('api-postman-panel'),
+            width: 640,
+            padding: const EdgeInsets.all(HtkSpace.x4),
+            decoration: BoxDecoration(
+              color: c.surface,
+              border: Border.all(color: c.borderStrong),
+              borderRadius: const BorderRadius.all(HtkRadius.panel),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    HtkGlyph(HtkIcon.send, size: 18, color: c.signal),
+                    const SizedBox(width: HtkSpace.x2),
+                    Text(
+                      'Import Postman collection',
+                      style: HtkType.title.copyWith(color: c.textPrimary),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Paste a Collection v2.1 document or enter a path. Folders, '
+                  'requests, query rows, headers, raw/urlencoded/formdata/JSON '
+                  'bodies, basic/bearer auth and collection variables import; '
+                  'unsupported fields are reported, never fatal.',
+                  style: HtkType.body.copyWith(color: c.textSecondary),
+                ),
+                const SizedBox(height: HtkSpace.x3),
+                const HtkLabel('Collection document or path'),
+                const SizedBox(height: HtkSpace.x1),
+                Container(
+                  decoration: BoxDecoration(
+                    color: c.canvas,
+                    border: Border.all(color: c.hairline),
+                    borderRadius: const BorderRadius.all(HtkRadius.control),
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: HtkSpace.x2,
+                    vertical: HtkSpace.x1,
+                  ),
+                  child: HtkTextField(
+                    key: const ValueKey('api-postman-source'),
+                    controller: _importSource,
+                    placeholder:
+                        'Paste {"info": …} or /Users/me/Downloads/x.json',
+                    maxLines: 8,
+                    minHeight: 168,
+                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                  ),
+                ),
+                const SizedBox(height: HtkSpace.x3),
+                const HtkLabel('Name (optional)'),
+                const SizedBox(height: HtkSpace.x1),
+                Container(
+                  decoration: BoxDecoration(
+                    color: c.canvas,
+                    border: Border.all(color: c.hairline),
+                    borderRadius: const BorderRadius.all(HtkRadius.control),
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
+                  child: HtkTextField(
+                    key: const ValueKey('api-postman-name'),
+                    controller: _importName,
+                    placeholder: 'Imported collection',
+                  ),
+                ),
+                const SizedBox(height: HtkSpace.x4),
+                Row(
+                  children: [
+                    HtkButton(
+                      key: const ValueKey('api-postman-import'),
+                      label: _importBusy ? 'Importing…' : 'Import',
+                      icon: HtkIcon.chevronRight,
+                      kind: HtkButtonKind.signal,
+                      onPressed: _importBusy
+                          ? null
+                          : () => unawaited(_runImport()),
+                    ),
+                    const SizedBox(width: HtkSpace.x1),
+                    HtkButton(
+                      key: const ValueKey('api-postman-cancel'),
+                      label: 'Cancel',
+                      onPressed: _importBusy
+                          ? null
+                          : () => setState(() => _importOpen = false),
+                    ),
+                  ],
+                ),
+                if (_importError != null) ...[
+                  const SizedBox(height: HtkSpace.x2),
+                  Text(
+                    _importError!,
+                    key: const ValueKey('api-postman-error'),
+                    style: HtkType.body.copyWith(color: c.danger),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildExportOverlay(HtkPalette c) {
+    final collection = widget.controller.selectedCollection;
+    return Positioned.fill(
+      child: ColoredBox(
+        color: c.canvas.withValues(alpha: 0.72),
+        child: Center(
+          child: Container(
+            key: const ValueKey('api-export-panel'),
+            width: 460,
+            padding: const EdgeInsets.all(HtkSpace.x4),
+            decoration: BoxDecoration(
+              color: c.surface,
+              border: Border.all(color: c.borderStrong),
+              borderRadius: const BorderRadius.all(HtkRadius.panel),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'Export collection',
+                  style: HtkType.title.copyWith(color: c.textPrimary),
+                ),
+                const SizedBox(height: HtkSpace.x2),
+                Text(
+                  collection == null
+                      ? 'Select a collection first.'
+                      : 'Write "${collection.name}" as a Postman v2.1 document '
+                            'to ${_exportDirectoryLabel(c)} as '
+                            '${apiPostmanFileName(collection.name)}?',
+                  style: HtkType.body.copyWith(color: c.textSecondary),
+                ),
+                const SizedBox(height: HtkSpace.x4),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    HtkButton(
+                      key: const ValueKey('api-export-cancel'),
+                      label: 'Cancel',
+                      onPressed: _exportBusy
+                          ? null
+                          : () => setState(() => _exportOpen = false),
+                    ),
+                    const SizedBox(width: HtkSpace.x1),
+                    HtkButton(
+                      key: const ValueKey('api-export-confirm'),
+                      label: _exportBusy ? 'Exporting…' : 'Export',
+                      icon: HtkIcon.chevronRight,
+                      kind: HtkButtonKind.signal,
+                      onPressed: collection == null || _exportBusy
+                          ? null
+                          : () => unawaited(_runExport()),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  String _exportDirectoryLabel(HtkPalette c) =>
+      widget.controller.downloadDirectory ?? '~/Downloads';
+}
+
+// ---------------------------------------------------------------------------
+// Reusable rows and editors
+// ---------------------------------------------------------------------------
+
+class _InlineNotice extends StatelessWidget {
+  const _InlineNotice({super.key, required this.color, required this.text});
+
+  final Color color;
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(
+        horizontal: HtkSpace.x3,
+        vertical: HtkSpace.x1,
+      ),
+      color: color.withValues(alpha: 0.10),
+      child: Text(
+        text,
+        style: HtkType.body.copyWith(color: color, fontSize: 12),
+      ),
+    );
+  }
+}
+
+class _EmptyPane extends StatelessWidget {
+  const _EmptyPane({
+    super.key,
+    required this.title,
+    required this.detail,
+    this.action,
+  });
+
+  final String title;
+  final String detail;
+  final Widget? action;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return LayoutBuilder(
+      builder: (context, constraints) => SingleChildScrollView(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: constraints.maxHeight),
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(HtkSpace.x5),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    title,
+                    textAlign: TextAlign.center,
+                    style: HtkType.title.copyWith(color: c.textPrimary),
+                  ),
+                  const SizedBox(height: HtkSpace.x1),
+                  Text(
+                    detail,
+                    textAlign: TextAlign.center,
+                    style: HtkType.body.copyWith(color: c.textSecondary),
+                  ),
+                  if (action != null) ...[
+                    const SizedBox(height: HtkSpace.x3),
+                    action!,
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ResponseError extends StatelessWidget {
+  const _ResponseError({super.key, required this.message});
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(HtkSpace.x4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Request failed',
+            style: HtkType.title.copyWith(color: c.danger),
+          ),
+          const SizedBox(height: HtkSpace.x1),
+          Text(
+            message,
+            style: HtkType.dataStyle.copyWith(color: c.textSecondary),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Editable rows with enable/disable and add/remove.
+class _KeyValueEditor extends StatefulWidget {
+  const _KeyValueEditor({
+    super.key,
+    required this.prefix,
+    required this.rows,
+    required this.namePlaceholder,
+    required this.valuePlaceholder,
+    required this.onChanged,
+  });
+
+  final String prefix;
+  final List<ApiKeyValue> rows;
+  final String namePlaceholder;
+  final String valuePlaceholder;
+  final ValueChanged<List<ApiKeyValue>> onChanged;
+
+  @override
+  State<_KeyValueEditor> createState() => _KeyValueEditorState();
+}
+
+class _KeyValueEditorState extends State<_KeyValueEditor> {
+  final Map<String, _KeyValueControllers> _controllers = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _syncControllers();
+  }
+
+  @override
+  void didUpdateWidget(_KeyValueEditor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncControllers();
+  }
+
+  void _syncControllers() {
+    final ids = {for (final row in widget.rows) row.id};
+    for (final id in _controllers.keys.toList()) {
+      if (!ids.contains(id)) {
+        _controllers.remove(id)?.dispose();
+      }
+    }
+    for (final row in widget.rows) {
+      final controllers = _controllers.putIfAbsent(
+        row.id,
+        () => _KeyValueControllers(row.key, row.value),
+      );
+      if (controllers.name.text != row.key) {
+        controllers.name.text = row.key;
+      }
+      if (controllers.value.text != row.value) {
+        controllers.value.text = row.value;
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final controllers in _controllers.values) {
+      controllers.dispose();
+    }
+    super.dispose();
+  }
+
+  void _update(int index, {bool? enabled, String? key, String? value}) {
+    final rows = [
+      for (final row in widget.rows)
+        ApiKeyValue(
+          id: row.id,
+          key: row.key,
+          value: row.value,
+          enabled: row.enabled,
+        ),
+    ];
+    final row = rows[index];
+    if (enabled != null) row.enabled = enabled;
+    if (key != null) row.key = key;
+    if (value != null) row.value = value;
+    widget.onChanged(rows);
+  }
+
+  void _add() {
+    widget.onChanged([
+      ...widget.rows,
+      ApiKeyValue(key: '', value: '', enabled: true),
+    ]);
+  }
+
+  void _remove(int index) {
+    final rows = [
+      for (var i = 0; i < widget.rows.length; i++)
+        if (i != index)
+          ApiKeyValue(
+            id: widget.rows[i].id,
+            key: widget.rows[i].key,
+            value: widget.rows[i].value,
+            enabled: widget.rows[i].enabled,
+          ),
+    ];
+    _controllers.remove(widget.rows[index].id)?.dispose();
+    widget.onChanged(rows);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.symmetric(
+              horizontal: HtkSpace.x3,
+              vertical: HtkSpace.x1,
+            ),
+            children: [
+              for (var index = 0; index < widget.rows.length; index++)
+                _row(context, c, index),
+              if (widget.rows.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: HtkSpace.x3),
+                  child: Text(
+                    'No rows yet.',
+                    style: HtkType.body.copyWith(color: c.textTertiary),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        const Hairline(),
+        Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: HtkSpace.x3,
+            vertical: HtkSpace.x1,
+          ),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: HtkButton(
+              key: ValueKey('api-${widget.prefix}-add'),
+              label: 'Add row',
+              onPressed: _add,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _row(BuildContext context, HtkPalette c, int index) {
+    final row = widget.rows[index];
+    final controllers = _controllers[row.id]!;
+    return Container(
+      height: 36,
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: c.hairline)),
+      ),
+      child: Row(
+        children: [
+          HtkToggle(
+            key: ValueKey('api-${widget.prefix}-toggle-${row.id}'),
+            value: row.enabled,
+            semanticLabel: row.enabled ? 'Disable row' : 'Enable row',
+            onChanged: (value) => _update(index, enabled: value),
+          ),
+          SizedBox(
+            width: 170,
+            child: HtkTextField(
+              key: ValueKey('api-${widget.prefix}-name-${row.id}'),
+              controller: controllers.name,
+              placeholder: widget.namePlaceholder,
+              onChanged: (value) => _update(index, key: value),
+            ),
+          ),
+          const SizedBox(width: HtkSpace.x1),
+          Expanded(
+            child: HtkTextField(
+              key: ValueKey('api-${widget.prefix}-value-${row.id}'),
+              controller: controllers.value,
+              placeholder: widget.valuePlaceholder,
+              onChanged: (value) => _update(index, value: value),
+            ),
+          ),
+          const SizedBox(width: HtkSpace.x1),
+          GestureDetector(
+            key: ValueKey('api-${widget.prefix}-remove-${row.id}'),
+            behavior: HitTestBehavior.opaque,
+            onTap: () => _remove(index),
+            child: Padding(
+              padding: const EdgeInsets.all(HtkSpace.x1),
+              child: HtkGlyph(HtkIcon.close, size: 13, color: c.textTertiary),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _KeyValueControllers {
+  _KeyValueControllers(String key, String value)
+    : name = TextEditingController(text: key),
+      value = TextEditingController(text: value);
+
+  final TextEditingController name;
+  final TextEditingController value;
+
+  void dispose() {
+    name.dispose();
+    value.dispose();
+  }
+}
+
+class _HeaderTable extends StatelessWidget {
+  const _HeaderTable({super.key, required this.headers});
+
+  final List<ApiKeyValue> headers;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return ListView(
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      children: [
+        for (final header in headers)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 3),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SizedBox(
+                  width: 180,
+                  child: Text(
+                    header.key,
+                    style: HtkType.dataStyle.copyWith(color: c.textSecondary),
+                  ),
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                Expanded(
+                  child: Text(
+                    header.value,
+                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+}

@@ -5,8 +5,9 @@ environments, tests and collection runs, alongside HTK's capture/proxy tooling.
 
 | | |
 |---|---|
-| **Status** | Core in progress — request engine, collections/history storage and daemon RPCs landed on `api-core`; UI pending |
-| **Baseline** | `d25f24c` (app `0.2.0+2`, desktop v1 feature-complete) |
+| **Status** | Phase 1 complete — core and API page merged; end-to-end verification and the `0.4` build pending |
+| **Baseline** | `c90b8aa` (RPC contract), app `0.3.1+4` |
+| **Last updated** | 2026-11-29 |
 | **Owner** | TBD |
 | **Last updated** | 2026-11-29 |
 | **Related** | [`PLAN.md`](../../PLAN.md), [`docs/phase-1`](../phase-1/README.md), [`docs/phase-2`](../phase-2/README.md), [`docs/design/ui-direction.md`](../design/ui-direction.md) |
@@ -137,24 +138,25 @@ request for h1/h2/h3; round-trip a Postman collection.
 
 - [x] Extract a generic `RequestSpec`/`ApiResponse` sender from replay; h1/h2/h3
       selection, redirects, timeouts, TLS trust store, proxy-bypass option.
-      (`core/crates/htk-core/src/api_client.rs`; proxy bypass is the default and
-      only path — direct-to-origin, never through the MITM proxy.)
-- [x] Add `SendApiRequest` RPC and daemon wiring (CLI `htk api send` still
+      (`core/crates/htk-core/src/api_client.rs`; direct-to-origin, never through
+      the MITM proxy — no proxy-bypass toggle needed in Phase 1.)
+- [x] Add `SendApiRequest` RPC and daemon wiring (CLI `htk api send` remains
       pending).
 - [x] Collection/folder/request JSON store with validation and atomic writes.
       (`core/crates/htk-core/src/api_store.rs`; one file per collection under
       `~/.htk/collections`, history in `~/.htk/api-history.db`.)
-- [ ] **API** rail page: collections tree, request builder
+- [x] **API** rail page: collections tree, request builder
       (method/URL/params/headers/body/auth), Save, Send.
-- [ ] Response pane reusing the body inspector (Pretty/Raw/Hex, copy/save),
+- [x] Response pane reusing the body inspector (Pretty/Raw/Hex, copy/save),
       status/time/size, response headers and trailers.
-- [ ] History list (method, URL, status, time) with reopen/replay.
-- [ ] “Send captured exchange to API client” from the inspector.
-- [ ] Postman Collection v2.1 import/export (paths, params, headers,
+- [x] History list (method, URL, status, time) with reopen/replay.
+- [x] “Send captured exchange to API client” from the inspector.
+- [x] Postman Collection v2.1 import/export (paths, params, headers,
       raw/urlencoded/formdata/JSON bodies, basic/bearer auth, folders).
 - [x] Tests: core request/redirect/body/auth cases, store round-trips,
-      RPC integration (core; widget tests for the builder/tree/history pending).
-- [ ] Update docs and design entries for the new rail page.
+      RPC integration, and desktop model/import-export/controller/widget tests
+      for the builder, tree and history.
+- [x] Update docs and design entries for the new rail page.
 
 **Not in Phase 1:** variables, environments, assertions, scripts, runner.
 
@@ -267,4 +269,5 @@ weeks; Phase 3 scripting remains the largest single risk.
 | Date | Phase | Change |
 |---|---|---|
 | 2026-11-29 | — | Document created; scope, architecture and four-phase plan agreed |
-| 2026-11-29 | 1 (core) | `api-core` branch: generic request engine (h1/h2/h3, redirects, timeouts, TLS verify-off, content decoding, trailers), collection JSON + history SQLite storage, and the six `CaptureService` RPCs with daemon wiring and core tests |
+| 2026-11-29 | 1 (core) | `api-core`: generic request engine (h1/h2/h3, redirects, timeouts, TLS verify-off, content decoding, trailers), collection JSON + history SQLite storage, and the six `CaptureService` RPCs with daemon wiring and core tests |
+| 2026-11-29 | 1 (UI) | `api-ui`: desktop API rail, collections/builder/response/history, captured→draft and Postman v2.1 round-trip, merged with the core contract |

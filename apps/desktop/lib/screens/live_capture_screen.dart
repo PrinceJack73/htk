@@ -19,6 +19,8 @@ import '../design/text_field.dart';
 import '../design/tokens.dart';
 import '../design/tooltip.dart';
 import '../src/app_version.dart';
+import '../src/api/api_models.dart';
+import '../src/api/api_workspace.dart';
 import '../src/daemon/daemon_launcher.dart';
 import '../src/daemon/daemon_supervisor.dart';
 import '../src/daemon/live_capture.dart';
@@ -33,6 +35,7 @@ import '../src/ui/capture_filter.dart';
 import '../src/ui/saved_views.dart';
 import '../src/daemon/htk_client.dart';
 import 'body_inspector_view.dart';
+import 'api_client_page.dart';
 import 'capture_filter_bar.dart';
 import 'capture_row.dart';
 import 'command_palette.dart';
@@ -54,7 +57,16 @@ enum _BodyMode { view, edit }
 
 /// Top-level content selected by the rail. Capture keeps the list + inspector;
 /// every other section replaces the content area with a page (no modal scrim).
-enum _Section { capture, rules, paused, system, devices, settings, harImport }
+enum _Section {
+  capture,
+  api,
+  rules,
+  paused,
+  system,
+  devices,
+  settings,
+  harImport,
+}
 
 class LiveCaptureScreen extends StatefulWidget {
   const LiveCaptureScreen({
@@ -108,6 +120,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool _connecting = true;
   late final SystemIntegration _system = widget.system ?? MacosSystem();
   _Section _section = _Section.capture;
+
+  /// Collections, drafts, the last send and history. Owned here so switching
+  /// rail sections does not discard a half-written request.
+  late final ApiWorkspaceController _api = ApiWorkspaceController();
 
   /// Scroll offset of the capture list when the rail leaves Capture, restored
   /// when it returns so navigation does not jump to the top.
@@ -277,6 +293,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         _error = null;
         _bodyExchangeId = source.selectedId;
       });
+      _api.setClient(source.client, connected: source.connected);
       if (previous != null && !identical(previous, source)) {
         previous.removeListener(_onSourceChanged);
         previous.dispose();
@@ -450,6 +467,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
 
   void _onSourceChanged() {
     if (!mounted) return;
+    _api.setClient(_source?.client, connected: _source?.connected ?? false);
+    if (_section == _Section.api) unawaited(_api.ensureLoaded());
     _syncBodyExchange();
     if (_source?.connected == false) {
       unawaited(_checkOrphanProxy());
@@ -643,6 +662,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           final max = _scroll.position.maxScrollExtent;
           _scroll.jumpTo(_captureOffset.clamp(0, max));
         });
+      case _Section.api:
+        unawaited(_api.ensureLoaded());
       case _Section.paused:
         unawaited(_refreshPaused());
       case _Section.system:
@@ -661,7 +682,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   // Command palette, shortcut reference and their shortcuts.
   // ---------------------------------------------------------------------------
 
-  /// ⌘1…⌘7 map to the rail sections (plus HAR import, which has no rail icon
+  /// ⌘1…⌘8 map to the rail sections (plus HAR import, which has no rail icon
   /// but is a real destination in the Sessions group).
   static final Map<LogicalKeyboardKey, _Section> _sectionShortcuts = {
     LogicalKeyboardKey.digit1: _Section.capture,
@@ -671,13 +692,14 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     LogicalKeyboardKey.digit5: _Section.devices,
     LogicalKeyboardKey.digit6: _Section.settings,
     LogicalKeyboardKey.digit7: _Section.harImport,
+    LogicalKeyboardKey.digit8: _Section.api,
   };
 
   static const List<(String, String)> _shortcutReference = [
     ('⌘K', 'Open the command palette'),
     (
-      '⌘1 … ⌘7',
-      'Capture, Rules, Paused, System, Devices, Settings, Import HAR',
+      '⌘1 … ⌘8',
+      'Capture, Rules, Paused, System, Devices, Settings, Import HAR, API',
     ),
     ('⌘F', 'Focus the capture search'),
     ('↑ / ↓', 'Previous / next capture row'),
@@ -784,6 +806,36 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         group: 'Capture',
         enabled: onCapture,
         onInvoke: _toggleFollow,
+      ),
+      PaletteAction(
+        id: 'section-api',
+        label: 'Go to API',
+        group: 'API',
+        shortcut: '⌘8',
+        icon: HtkIcon.send,
+        onInvoke: () => _selectSection(_Section.api),
+      ),
+      PaletteAction(
+        id: 'api-new-request',
+        label: 'New API request',
+        group: 'API',
+        icon: HtkIcon.send,
+        enabled: source?.connected == true,
+        onInvoke: () {
+          _selectSection(_Section.api);
+          unawaited(_api.addRequest());
+        },
+      ),
+      PaletteAction(
+        id: 'api-open-history',
+        label: 'API request history',
+        group: 'API',
+        icon: HtkIcon.replay,
+        enabled: source?.connected == true,
+        onInvoke: () {
+          _selectSection(_Section.api);
+          unawaited(_api.loadHistory());
+        },
       ),
       PaletteAction(
         id: 'section-rules',
@@ -1078,6 +1130,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _supervisor.removeListener(_onSupervisorChanged);
     if (_ownsSupervisor) _supervisor.dispose();
     _headerDraft?.dispose();
+    _api.dispose();
     _source?.removeListener(_onSourceChanged);
     _source?.dispose();
     _scroll.removeListener(_onScrollChanged);
@@ -1529,6 +1582,36 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         : (const [], const []);
   }
 
+  /// Open the selected captured exchange as a draft on the API page. The
+  /// request body blob is fetched when the daemon stored one, so the draft gets
+  /// the exact bytes the client sent; failures leave the draft bodyless.
+  Future<void> _sendCapturedToApi() async {
+    final source = _source;
+    final exchange = source?.selectedExchange;
+    if (source == null || exchange == null) return;
+    if (source.selectedHasRequestBody &&
+        source.selectedRequestBodyBytes == null) {
+      try {
+        await source.loadRequestBody();
+      } catch (_) {
+        // The draft still carries method/URL/headers.
+      }
+    }
+    final request = ApiRequest.fromCaptured(
+      method: exchange.method,
+      url: capturedUrl(
+        host: exchange.host,
+        path: exchange.path,
+        scheme: exchange.scheme.isEmpty ? null : exchange.scheme,
+      ),
+      headers: exchange.requestHeaders,
+      bodyBytes: source.selectedRequestBodyBytes,
+    );
+    await _api.openDraft(request);
+    if (!mounted) return;
+    setState(() => _section = _Section.api);
+  }
+
   Future<void> _replay() async {
     final source = _source;
     final id = source?.selectedId;
@@ -1815,6 +1898,12 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     switch (_section) {
       case _Section.capture:
         return _buildCapture();
+      case _Section.api:
+        return ApiClientPage(
+          key: const ValueKey('api-page'),
+          controller: _api,
+          monacoEnabled: widget.monacoEnabled,
+        );
       case _Section.rules:
         if (source == null) {
           return const _EmptyState(
@@ -2270,7 +2359,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   Widget _buildTab(LiveCaptureSource source, CapturedExchange exchange) {
     switch (_tab) {
       case _InspectorTab.overview:
-        return _OverviewTab(exchange: exchange);
+        return _OverviewTab(
+          exchange: exchange,
+          onSendToApi: () => unawaited(_sendCapturedToApi()),
+        );
       case _InspectorTab.headers:
         return _buildHeaders(source, exchange);
       case _InspectorTab.body:
@@ -2439,6 +2531,14 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
             icon: HtkIcon.play,
             kind: HtkButtonKind.outline,
             onPressed: _replayBusy ? null : _replay,
+          ),
+          const SizedBox(width: HtkSpace.x2),
+          HtkButton(
+            key: const ValueKey('api-send-captured'),
+            label: 'Send to API',
+            icon: HtkIcon.send,
+            kind: HtkButtonKind.quiet,
+            onPressed: () => unawaited(_sendCapturedToApi()),
           ),
           const SizedBox(width: HtkSpace.x2),
           if (_replayBusy)
@@ -3301,6 +3401,14 @@ class _Rail extends StatelessWidget {
             shortcut: '⌘1',
           ),
           RailButton(
+            key: const ValueKey('rail-api'),
+            icon: HtkIcon.send,
+            selected: selected == _Section.api,
+            onTap: () => select(_Section.api),
+            tooltip: 'API',
+            shortcut: '⌘8',
+          ),
+          RailButton(
             key: const ValueKey('rail-rules'),
             icon: HtkIcon.rules,
             selected: selected == _Section.rules,
@@ -3470,9 +3578,10 @@ class _HeaderTable extends StatelessWidget {
 ///
 /// Copy confirms inline with a small "Copied" tag for ~1.5 s; no snackbars.
 class _OverviewTab extends StatefulWidget {
-  const _OverviewTab({required this.exchange});
+  const _OverviewTab({required this.exchange, this.onSendToApi});
 
   final CapturedExchange exchange;
+  final VoidCallback? onSendToApi;
 
   @override
   State<_OverviewTab> createState() => _OverviewTabState();
@@ -3517,34 +3626,45 @@ class _OverviewTabState extends State<_OverviewTab> {
           height: 36,
           padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
           color: c.surface,
-          child: Row(
-            children: [
-              HtkButton(
-                key: const ValueKey('copy-url'),
-                label: 'Copy URL',
-                icon: HtkIcon.copy,
-                kind: HtkButtonKind.quiet,
-                onPressed: () => unawaited(_copy(_url)),
-              ),
-              const SizedBox(width: HtkSpace.x2),
-              HtkButton(
-                key: const ValueKey('copy-curl'),
-                label: 'Copy as cURL',
-                icon: HtkIcon.copy,
-                kind: HtkButtonKind.quiet,
-                onPressed: () => unawaited(
-                  _copy(
-                    buildCurlCommand(
-                      method: exchange.method,
-                      url: _url,
-                      headers: exchange.requestHeaders,
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                HtkButton(
+                  key: const ValueKey('copy-url'),
+                  label: 'Copy URL',
+                  icon: HtkIcon.copy,
+                  kind: HtkButtonKind.quiet,
+                  onPressed: () => unawaited(_copy(_url)),
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                HtkButton(
+                  key: const ValueKey('copy-curl'),
+                  label: 'Copy as cURL',
+                  icon: HtkIcon.copy,
+                  kind: HtkButtonKind.quiet,
+                  onPressed: () => unawaited(
+                    _copy(
+                      buildCurlCommand(
+                        method: exchange.method,
+                        url: _url,
+                        headers: exchange.requestHeaders,
+                      ),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: HtkSpace.x2),
-              if (_copied) _HeaderTag(label: 'Copied', color: c.signal),
-            ],
+                const SizedBox(width: HtkSpace.x2),
+                HtkButton(
+                  key: const ValueKey('api-send-captured'),
+                  label: 'Send to API',
+                  icon: HtkIcon.send,
+                  kind: HtkButtonKind.quiet,
+                  onPressed: widget.onSendToApi,
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                if (_copied) _HeaderTag(label: 'Copied', color: c.signal),
+              ],
+            ),
           ),
         ),
         const Hairline(),

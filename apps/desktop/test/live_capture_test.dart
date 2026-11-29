@@ -77,6 +77,10 @@ class _FakeClient implements CaptureClient {
   int wsMaxPayloadBytes = defaultMaxFramePayloadBytes;
   String rulesJson = '{"rules": []}';
   String? lastRulesJson;
+  List<ApiCollectionDocument> apiCollections = const [];
+  String? lastApiSendDocument;
+  ApiSendResponse apiSendResponse = ApiSendResponse(status: 200);
+  List<ApiHistoryEntry> apiHistoryEntries = const [];
   List<PausedRequest> pausedRequests = const [];
   int listPausedCalls = 0;
   String? lastResolvedPauseId;
@@ -370,6 +374,50 @@ class _FakeClient implements CaptureClient {
       state: SessionState.SESSION_STATE_CLOSED,
       requestCount: Int64(1),
     );
+  }
+
+  @override
+  Future<ApiSendResponse> sendApiRequest(String document) async {
+    lastApiSendDocument = document;
+    return apiSendResponse;
+  }
+
+  @override
+  Future<List<ApiCollectionDocument>> listApiCollections() async =>
+      apiCollections;
+
+  @override
+  Future<ApiCollectionDocument> saveApiCollection(
+    ApiCollectionDocument document,
+  ) async {
+    final next = [...apiCollections];
+    final index = next.indexWhere((item) => item.id == document.id);
+    if (index < 0) {
+      next.add(document);
+    } else {
+      next[index] = document;
+    }
+    apiCollections = next;
+    return document;
+  }
+
+  @override
+  Future<void> deleteApiCollection(String id) async {
+    apiCollections = apiCollections.where((item) => item.id != id).toList();
+  }
+
+  @override
+  Future<ApiHistoryResponse> listApiHistory({
+    int offset = 0,
+    int limit = 100,
+  }) async => ApiHistoryResponse(
+    entries: apiHistoryEntries.skip(offset).take(limit).toList(),
+    total: apiHistoryEntries.length,
+  );
+
+  @override
+  Future<void> clearApiHistory() async {
+    apiHistoryEntries = const [];
   }
 
   @override
@@ -5130,5 +5178,98 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(client.paused, isTrue);
+  });
+
+  testWidgets('Cmd+8 and the rail open the API page', (tester) async {
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    await _pumpLive(tester, source);
+
+    await sendCommand(tester, LogicalKeyboardKey.digit8);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('api-page')), findsOneWidget);
+    expect(find.byKey(const ValueKey('rail-api')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('rail-capture')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('api-page')), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('rail-api')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('api-page')), findsOneWidget);
+
+    // The palette exposes the same destination.
+    await sendCommand(tester, LogicalKeyboardKey.keyK);
+    await tester.enterText(
+      find.byKey(const ValueKey('command-palette-search')),
+      'go to api',
+    );
+    await tester.pump();
+    expect(find.text('Go to API'), findsOneWidget);
+  });
+
+  testWidgets('a captured exchange opens as an API draft with its body', (
+    tester,
+  ) async {
+    final client = _FakeClient();
+    client.blobs['req_api'] = Uint8List.fromList(utf8.encode('{"x":1}'));
+    client.blobs['res_api'] = Uint8List.fromList(utf8.encode('{}'));
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    client.controller.add(
+      _started('ex_api', 'POST', 'https://api.example.com/test'),
+    );
+    client.controller.add(
+      CaptureEvent(
+        sessionId: 'sess_test',
+        sequence: Int64(2),
+        headers: ExchangeHeaders(
+          exchangeId: 'ex_api',
+          statusCode: 200,
+          requestHeaders: [
+            Header(name: 'content-type', value: 'application/json'),
+            Header(name: 'x-test', value: '1'),
+            Header(name: 'host', value: 'api.example.com'),
+          ],
+          responseHeaders: [
+            Header(name: 'content-type', value: 'application/json'),
+          ],
+        ),
+      ),
+    );
+    client.controller.add(
+      _completed('ex_api', 200, 2, 'res_api', requestBlobId: 'req_api'),
+    );
+    await _pumpLive(tester, source);
+    await _openRow(tester);
+
+    await tester.tap(find.byKey(const ValueKey('api-send-captured')));
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('api-page')), findsOneWidget);
+    expect(find.byKey(const ValueKey('api-builder')), findsOneWidget);
+    final url = tester.widget<EditableText>(
+      find.descendant(
+        of: find.byKey(const ValueKey('api-url')),
+        matching: find.byType(EditableText),
+      ),
+    );
+    expect(url.controller.text, 'https://api.example.com/test');
+
+    await tester.tap(find.byKey(const ValueKey('api-tab-body')));
+    await tester.pump();
+    final body = tester.widget<EditableText>(
+      find.descendant(
+        of: find.byKey(const ValueKey('api-body-editor')),
+        matching: find.byType(EditableText),
+      ),
+    );
+    expect(body.controller.text, '{"x":1}');
+    expect(find.text('JSON'), findsWidgets);
   });
 }

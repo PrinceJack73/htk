@@ -182,6 +182,30 @@ class _FakeClient implements CaptureClient {
   @override
   Future<Session> importHar(String json, {String name = ''}) =>
       throw UnimplementedError();
+
+  @override
+  Future<ApiSendResponse> sendApiRequest(String document) async =>
+      ApiSendResponse(status: 200, error: '');
+
+  @override
+  Future<List<ApiCollectionDocument>> listApiCollections() async => const [];
+
+  @override
+  Future<ApiCollectionDocument> saveApiCollection(
+    ApiCollectionDocument document,
+  ) async => document;
+
+  @override
+  Future<void> deleteApiCollection(String id) async {}
+
+  @override
+  Future<ApiHistoryResponse> listApiHistory({
+    int offset = 0,
+    int limit = 100,
+  }) async => ApiHistoryResponse();
+
+  @override
+  Future<void> clearApiHistory() async {}
 }
 
 StoredExchange _stored(
