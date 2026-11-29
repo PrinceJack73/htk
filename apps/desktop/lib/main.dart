@@ -1,15 +1,19 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 
 import 'design/tokens.dart';
 import 'screens/live_capture_screen.dart';
 import 'src/daemon/daemon_supervisor.dart';
+import 'src/diagnostics/app_log.dart';
 import 'src/platform/app_shell.dart';
 import 'src/ui/appearance.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  installStartupDiagnostics();
+  appendAppLog('app start (${Platform.resolvedExecutable})');
 
   // Native menu-bar shell: no-op on non-macOS or when the Runner side is
   // missing, so the app still runs in tests and dev builds.
@@ -31,6 +35,10 @@ Future<void> main() async {
       appearance: appearance,
     ),
   );
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    appendAppLog('first frame rendered');
+    unawaited(shell.appReady());
+  });
 }
 
 /// Live app root: reads traffic from the daemon.

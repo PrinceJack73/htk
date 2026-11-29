@@ -90,6 +90,7 @@ final class ShellBridge: NSObject {
     installStatusItem()
     applyMenuBarMode(menuBarMode)
     refreshMenu()
+    startReadyWatchdog()
   }
 
   /// The red close button hides the window when either mode wants the app to
@@ -106,7 +107,51 @@ final class ShellBridge: NSObject {
     } else {
       NSApp.activate(ignoringOtherApps: true)
     }
-    window?.makeKeyAndOrderFront(nil)
+    forceRedraw()
+  }
+
+  /// First-frame watchdog: a packaged Flutter app can occasionally present a
+  /// window whose Metal surface was never presented (blank window). If Dart has
+  /// not reported its first frame after five seconds, force layout/display and
+  /// leave evidence in ~/.htk/app.log for diagnosis.
+  private var readyWatchdog: DispatchWorkItem?
+
+  private func startReadyWatchdog() {
+    readyWatchdog?.cancel()
+    let item = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.logNative("no first-frame callback after 5s; forcing window redraw")
+      self.forceRedraw()
+    }
+    readyWatchdog = item
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: item)
+  }
+
+  private func forceRedraw() {
+    guard let window else { return }
+    window.makeKeyAndOrderFront(nil)
+    window.contentView?.needsLayout = true
+    window.contentView?.needsDisplay = true
+    window.displayIfNeeded()
+    window.invalidateShadow()
+  }
+
+  private func logNative(_ message: String) {
+    let directory = NSHomeDirectory() + "/.htk"
+    let path = directory + "/app.log"
+    let stamp = ISO8601DateFormatter().string(from: Date())
+    let line = "\(stamp) native: \(message)\n"
+    try? FileManager.default.createDirectory(
+      atPath: directory,
+      withIntermediateDirectories: true
+    )
+    if let handle = FileHandle(forWritingAtPath: path) {
+      handle.seekToEndOfFile()
+      handle.write(Data(line.utf8))
+      handle.closeFile()
+    } else {
+      try? line.write(toFile: path, atomically: true, encoding: .utf8)
+    }
   }
 
   // MARK: - Flutter channel
@@ -174,6 +219,10 @@ final class ShellBridge: NSObject {
         return
       }
       result(deleteSecret(account: account))
+    case "appReady":
+      readyWatchdog?.cancel()
+      readyWatchdog = nil
+      result(nil)
     case "openWindow":
       showWindow()
       result(nil)

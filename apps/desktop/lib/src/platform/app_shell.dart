@@ -267,6 +267,13 @@ class AppShell extends ChangeNotifier {
     await _invokeQuietly('setAppearance', {'appearance': appearance});
   }
 
+  /// Tell the native first-frame watchdog that Flutter rendered its first
+  /// frame, so it does not force a redraw.
+  Future<void> appReady() async {
+    if (!_isMacOS) return;
+    await _invokeQuietly('appReady');
+  }
+
   Future<void> openWindow() async {
     if (!_isMacOS) return;
     await _invokeQuietly('openWindow');
