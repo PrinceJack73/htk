@@ -3,7 +3,29 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.4.0] — 2026-11-29
+
+### API testing client (Phase 1 MVP)
+
+- New **API** rail page (⌘8) with collections/folders/requests, request builder
+  (Params/Headers/Body/Auth/Settings), Send, and a response viewer reusing the
+  Pretty/Raw/Hex body inspector with status, time, protocol, headers and trailers.
+- Direct h1/h2/h3 request execution (not through the MITM proxy), with redirects,
+  timeouts, TLS verification override, raw/JSON/base64 bodies and content decoding.
+- Collections persist as one JSON file each under `~/.htk/collections`; request
+  history lives in `~/.htk/api-history.db` (newest first, capped, clearable).
+- Six daemon RPCs: send, list/save/delete collection, list/clear history.
+- “Send captured exchange to API client” creates a draft with headers, query and
+  body (when stored).
+- Postman Collection v2.1 import/export (paste/path, folders, auth, variables,
+  raw/urlencoded/formdata/JSON bodies).
+- New contract is additive; API traffic is not mixed into the capture store.
+
+Phase 2 (environments, variables, auth, assertions) remains planned in
+`docs/phase-3/api-testing-client.md`.
+
 ## [0.3.1] — 2026-11-29
+
 
 Completes HTTP/3 server push capture.
 
