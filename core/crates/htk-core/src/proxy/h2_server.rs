@@ -43,7 +43,7 @@ pub(super) async fn serve<S>(
     stream: S,
     peer: SocketAddr,
     config: StdArc<ProxyConfig>,
-    tunnel_host: String,
+    tunnel_host: (String, u16),
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -82,7 +82,7 @@ where
 async fn handle_stream(
     request: http::Request<RecvStream>,
     mut respond: SendResponse<Bytes>,
-    tunnel_host: &str,
+    tunnel_host: &(String, u16),
     peer: SocketAddr,
     config: &ProxyConfig,
 ) -> Result<()> {
@@ -118,7 +118,7 @@ async fn handle_stream(
         .unwrap_or_else(|| "/".to_string());
     let (mut host, mut port) = match request.uri().authority() {
         Some(authority) => split_host_port(authority.as_str(), 443),
-        None => (tunnel_host.to_string(), 443),
+        None => (tunnel_host.0.clone(), tunnel_host.1),
     };
     let mut headers: Vec<(String, String)> = request
         .headers()
@@ -714,7 +714,7 @@ async fn handle_stream(
 async fn handle_websocket(
     request: http::Request<RecvStream>,
     mut respond: SendResponse<Bytes>,
-    tunnel_host: &str,
+    tunnel_host: &(String, u16),
     peer: SocketAddr,
     config: &ProxyConfig,
 ) -> Result<()> {
@@ -730,7 +730,7 @@ async fn handle_websocket(
         .unwrap_or_else(|| "/".to_string());
     let (mut host, mut port) = match request.uri().authority() {
         Some(authority) => split_host_port(authority.as_str(), 443),
-        None => (tunnel_host.to_string(), 443),
+        None => (tunnel_host.0.clone(), tunnel_host.1),
     };
     let mut headers: Vec<(String, String)> = request
         .headers()
