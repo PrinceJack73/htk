@@ -29,9 +29,9 @@
 - Browser extension and Linux ARM packages (v1.1).
 - Windows ARM64 (v1.2) unless demanded by beta users.
 
-### Licensing decision (Phase 0, blocking)
+### Licensing decision (resolved for v0.2.0)
 
-The reference product is AGPL-3.0. Reusing its code forces AGPL on HTK2. Plan is **clean-room implementation**: behaviour specified by HAR fixtures, public docs and black-box observation; no source copied. Legal review signs off before Phase 1 code lands.
+The reference product is AGPL-3.0. Reusing its code would force AGPL on HTK2; the plan is a **clean-room implementation**: behaviour specified by HAR fixtures, public docs and black-box observation, no source copied. HTK2 now ships under **AGPL-3.0-or-later** (`LICENSE`), matching `core/Cargo.toml`; the ADR-0006 provenance process and pre-release legal review still apply.
 
 ---
 

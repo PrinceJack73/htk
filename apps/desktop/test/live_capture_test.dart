@@ -13,6 +13,7 @@ import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/main.dart';
 import 'package:htk_desktop/screens/capture_row.dart';
 import 'package:htk_desktop/screens/live_capture_screen.dart';
+import 'package:htk_desktop/src/app_version.dart';
 import 'package:htk_desktop/src/daemon/daemon_launcher.dart';
 import 'package:htk_desktop/src/daemon/daemon_supervisor.dart';
 import 'package:htk_desktop/screens/paused_overlay.dart';
@@ -4355,7 +4356,7 @@ void main() {
     await tester.pump();
     await tester.pump();
 
-    expect(find.text('0.1.0 (1)'), findsOneWidget);
+    expect(find.text('$htkAppVersion ($htkAppBuildNumber)'), findsOneWidget);
 
     Future<void> toggle(String key) async {
       final finder = find.descendant(

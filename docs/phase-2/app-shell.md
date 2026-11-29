@@ -10,7 +10,7 @@ registration, Dock visibility).
 Packaging contract: the release `.app` ships the CLI at
 
 ```
-HTK.app/Contents/Resources/bin/htk
+htk_desktop.app/Contents/Resources/bin/htk
 ```
 
 `DaemonSupervisor` (`apps/desktop/lib/src/daemon/daemon_supervisor.dart`)
@@ -122,11 +122,11 @@ Settings now has an **Application** block:
   managed by this app (with pid) or external.
 
 The app version is the constant `htkAppVersion` / `htkAppBuildNumber` in
-`apps/desktop/lib/src/app_version.dart` (`0.1.0` / `1`). `test/app_version_test.dart`
-fails if it drifts from `pubspec.yaml`. **Packaging must stamp the same
-`FLUTTER_BUILD_NAME`/`FLUTTER_BUILD_NUMBER`** (already derived from
-`pubspec.yaml` by `flutter build`) so Finder's Get Info, the Settings page and
-the bundle agree.
+`apps/desktop/lib/src/app_version.dart` (`0.2.0` / `2`). `test/app_version_test.dart`
+fails if it drifts from `pubspec.yaml`; packaging keeps `AppInfo.xcconfig` in
+sync. **Packaging must stamp the same `FLUTTER_BUILD_NAME`/`FLUTTER_BUILD_NUMBER`**
+(already derived from `pubspec.yaml` by `flutter build`) so Finder's Get Info,
+the Settings page and the bundle agree.
 
 ## Manual verification
 
@@ -164,8 +164,13 @@ open build/macos/Build/Products/Debug/htk_desktop.app
    Settings → General → Login Items. Disable and confirm it is removed. On an
    unsigned debug build registration may fail by design; the toggle must snap
    back and not report success.
-8. **Version.** Settings → Application shows `0.1.0 (1)`; the daemon version
+8. **Version.** Settings → Application shows `0.2.0 (2)`; the daemon version
    matches `htk --version`. Finder Get Info shows the same stamped version.
+9. **Window frame.** Resize and move the window, quit and reopen: the frame is
+   restored. Unplug an external display (or change resolution) and reopen: the
+   window is clamped back on-screen, never smaller than 960×600.
+10. **Status glyph.** The menu-bar item uses the HTK hexagon/diamond template
+    glyph and tints correctly in light and dark menu bars (no colour baked in).
 
 Caveats:
 

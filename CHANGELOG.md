@@ -1,0 +1,70 @@
+# Changelog
+
+All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
+(`<marketing>+<build>`), which is also stamped into the macOS bundle.
+
+## [0.2.0] — 2026-11-29
+
+First packaged desktop release: a macOS app with the daemon inside the bundle.
+
+### Capture and inspection
+
+- Live capture over gRPC with reconnect/backoff, pause/resume, follow and request counts.
+- Virtualised capture list and inspector with Overview, Headers, request/response trailers
+  and a content-aware Pretty/Raw/Hex body viewer (JSON tree, images, multipart, gRPC,
+  gRPC-Web and schema-less protobuf wire trees).
+- Request/response editing with the bundled offline Monaco editor, replay with header
+  and body overrides, and copy-as-`curl`/copy-URL actions.
+- Search over stored captures (SQLite FTS5) with paged **Load more**, plus session
+  history paging via **Load older**.
+- Method/status/host filters, saved views, keyboard navigation and command-bar search.
+
+### Rules, breakpoints and sessions
+
+- Rules editor for host/method/path matching, request rewrites, redirects, mocks,
+  scripted WebSocket mocks, response rewriting and delays; export/import and a match tester.
+- Paused requests **and** responses with editable headers/body, continue/abort, a rail
+  badge and a configurable pause timeout/body cap.
+- Session picker with rename, delete and HAR export; HAR 1.2 import page; retention and
+  configurable daemon settings persisted in `~/.htk/config.json`.
+- WebSocket frames list and detail pane with direction/kind filters, full-payload search,
+  text/JSON/hex views and copy/save.
+- HTTP/3 direct QUIC endpoint (not a system-proxy hop) with Alt-Svc upstream support.
+
+### macOS integration
+
+- Bundled daemon supervisor: uses the daemon inside the app, adopts a user-started one,
+  restarts only daemons it owns, and stops it on quit.
+- Menu-bar status item (new brand template glyph), menu-bar mode, close-to-tray and
+  `SMAppService` launch-at-login, all persisted in `UserDefaults`.
+- System proxy and CA trust/removal from the app, with recovery warnings when the daemon
+  is unreachable; the app disables a proxy it enabled on quit.
+- System/Dark/Light appearance, persisted in `~/.htk/ui.json` and mirrored by native chrome.
+- The main window now remembers its size and position, clamps itself on-screen after
+  display changes, defaults to 1280×820 and enforces a 960×600 minimum.
+
+### Packaging and distribution
+
+- Universal daemon: `package_macos.sh` builds `aarch64-apple-darwin` and
+  `x86_64-apple-darwin` and `lipo`s them into `Contents/Resources/bin/htk`; the Flutter
+  app is universal too. `DAEMON_ARCHS=host` remains an escape hatch.
+- Styled DMG with a dark background (1×/2×), fixed Finder window bounds, app and
+  `/Applications` icon positions, a hidden `.background` folder, volume name, checksum
+  and `hdiutil verify`. Headless CI falls back to a valid unstyled image.
+- New app icon generated from the Obsidian & Signal design tokens (hexagon + diamond,
+  signal lime on the dark canvas) with a reproducible checked-in generator
+  (`make brand-assets`), plus a menu-bar template glyph.
+- Ad-hoc signing remains the default; Developer ID signing and notarization hooks are
+  unchanged. The DMG now includes drag-to-Applications presentation.
+
+### Known limits
+
+- Builds are ad-hoc signed by default; notarized Developer ID builds require the
+  documented secrets. There is no auto-update/Sparkle feed and no Mac App Store path.
+- The app is macOS-only for now; Windows/Linux and the mobile companions are later work.
+- See [`docs/phase-2/README.md`](docs/phase-2/README.md#gaps) for remaining product gaps.
+
+## [0.1.0] — Phase 0/1 development
+
+- Initial Rust proxy/daemon, protobuf contract, capture store, replay/HAR export and the
+  Flutter desktop design spike that became the live UI.

@@ -247,9 +247,17 @@ final class ShellBridge: NSObject {
   }
 
   private func statusImage() -> NSImage? {
-    let symbol = recording ? "record.circle" : "pause.circle"
-    let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "HTK")
-    return image ?? NSImage(systemSymbolName: "network", accessibilityDescription: "HTK")
+    // The brand mark ships as a template-rendering asset, so macOS tints it
+    // for the current menu-bar appearance (and for the inactive/selected
+    // states) instead of us baking in a colour.
+    if let image = NSImage(named: "StatusIcon") {
+      image.size = NSSize(width: 16, height: 16)
+      image.isTemplate = true
+      return image
+    }
+    // Fallback for a build without the asset catalog (e.g. a bare Swift test
+    // harness): keep a discernible system glyph rather than an empty item.
+    return NSImage(systemSymbolName: "network", accessibilityDescription: "HTK")
   }
 
   // MARK: - Menu actions
