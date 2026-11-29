@@ -28,6 +28,123 @@ async fn h2_client_to_h2_origin() {
 }
 
 #[tokio::test]
+async fn h2_client_streams_large_uploads() {
+    large_upload(OriginKind::H1).await;
+    large_upload(OriginKind::H2).await;
+}
+
+async fn large_upload(kind: OriginKind) {
+    init_crypto();
+    let dir = temp_dir(match kind {
+        OriginKind::H1 => "h2-client-stream-h1",
+        OriginKind::H2 => "h2-client-stream-h2",
+    });
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let origin_addr = start_origin(kind, Arc::clone(&origin_ca)).await;
+
+    let proxy_ca = Arc::new(Ca::load_or_create(&dir.join("mitm-ca")).expect("MITM CA"));
+    let origin_tls = trust(origin_ca.ca_pem(), &[b"h2", b"http/1.1"]);
+    let proxy_addr = start_proxy(&dir, Arc::clone(&proxy_ca), origin_tls, None, None).await;
+
+    let mut tcp = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    tcp.write_all(
+        format!(
+            "CONNECT localhost:{} HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        )
+        .as_bytes(),
+    )
+    .await
+    .expect("CONNECT");
+    tcp.flush().await.expect("flush");
+    assert!(read_head(&mut tcp).await.starts_with("HTTP/1.1 200"));
+
+    let client_tls = trust(proxy_ca.ca_pem(), &[b"h2"]);
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+    let tls = TlsConnector::from(client_tls)
+        .connect(name, tcp)
+        .await
+        .expect("TLS to proxy");
+    let (sender, connection) = h2::client::handshake(tls).await.expect("h2 handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    const LEN: usize = 3 * 1024 * 1024;
+    let body = vec![b'u'; LEN];
+    let url = format!("https://localhost:{}/post", origin_addr.port());
+    let (status, echoed) = request_with_large_body(&sender, &url, &body).await;
+    assert_eq!(status, 200);
+    assert_eq!(echoed.len(), LEN, "origin did not echo the whole upload");
+
+    let store = Store::open(&dir.join("store")).expect("store");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(exchange) = store
+            .recent(10)
+            .expect("recent")
+            .into_iter()
+            .find(|exchange| exchange.method == "POST")
+        {
+            assert_eq!(exchange.request_body_bytes, LEN);
+            assert!(
+                exchange.request_body.is_none(),
+                "a body over max_body_bytes must not be stored"
+            );
+            return;
+        }
+        assert!(Instant::now() < deadline, "upload not captured");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Send a large h2 upload with flow-control capacity waits, then read the echo.
+async fn request_with_large_body(
+    sender: &h2::client::SendRequest<Bytes>,
+    url: &str,
+    body: &[u8],
+) -> (u16, Vec<u8>) {
+    let request = http::Request::builder()
+        .method("POST")
+        .uri(url)
+        .body(())
+        .expect("request");
+    let mut ready = sender.clone().ready().await.expect("h2 ready");
+    let (response, mut stream) = ready.send_request(request, false).expect("send");
+
+    let mut offset = 0;
+    while offset < body.len() {
+        let available = stream.capacity();
+        if available == 0 {
+            stream.reserve_capacity(64 * 1024);
+            std::future::poll_fn(|cx| stream.poll_capacity(cx))
+                .await
+                .expect("capacity")
+                .expect("capacity");
+            continue;
+        }
+        let take = available.min(body.len() - offset);
+        let last = offset + take == body.len();
+        stream
+            .send_data(Bytes::copy_from_slice(&body[offset..offset + take]), last)
+            .expect("body chunk");
+        offset += take;
+    }
+
+    let response = response.await.expect("response");
+    let status = response.status().as_u16();
+    let mut recv = response.into_body();
+    let mut echoed = Vec::new();
+    while let Some(chunk) = recv.data().await {
+        let chunk = chunk.expect("echo chunk");
+        echoed.extend_from_slice(&chunk);
+        let _ = recv.flow_control().release_capacity(chunk.len());
+    }
+    (status, echoed)
+}
+
+#[tokio::test]
 async fn h2_client_to_h1_origin() {
     run(OriginKind::H1, "http/1.1").await;
 }
@@ -790,14 +907,39 @@ async fn start_origin(kind: OriginKind, ca: Arc<Ca>) -> SocketAddr {
                             let mut lines = head.lines();
                             let line = lines.next().unwrap_or_default();
                             let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
-                            let length = lines
-                                .filter_map(|line| line.split_once(':'))
-                                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                                .and_then(|(_, value)| value.trim().parse().ok())
-                                .unwrap_or(0);
-                            let mut body = vec![0u8; length];
-                            if length > 0 {
-                                tls.read_exact(&mut body).await.expect("origin body");
+                            let lower = head.to_ascii_lowercase();
+                            let mut body = Vec::new();
+                            if lower.contains("transfer-encoding: chunked") {
+                                loop {
+                                    let line = read_crlf_line(&mut tls).await;
+                                    let size = usize::from_str_radix(
+                                        line.trim().split(';').next().unwrap_or(""),
+                                        16,
+                                    )
+                                    .unwrap_or(0);
+                                    if size == 0 {
+                                        loop {
+                                            if read_crlf_line(&mut tls).await.trim().is_empty() {
+                                                break;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    let mut chunk = vec![0u8; size + 2];
+                                    tls.read_exact(&mut chunk).await.expect("origin chunk");
+                                    chunk.truncate(size);
+                                    body.extend_from_slice(&chunk);
+                                }
+                            } else {
+                                let length = lines
+                                    .filter_map(|line| line.split_once(':'))
+                                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                                    .and_then(|(_, value)| value.trim().parse().ok())
+                                    .unwrap_or(0);
+                                body = vec![0u8; length];
+                                if length > 0 {
+                                    tls.read_exact(&mut body).await.expect("origin body");
+                                }
                             }
                             if path == "/trailers" {
                                 if tls
@@ -991,6 +1133,24 @@ where
         }
     }
     String::from_utf8_lossy(&head).into_owned()
+}
+
+/// Read one CRLF-terminated line (including the CRLF) from a test stream.
+async fn read_crlf_line<S>(stream: &mut S) -> String
+where
+    S: AsyncRead + Unpin,
+{
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let read = stream.read(&mut byte).await.expect("read line");
+        assert!(read > 0, "EOF in line");
+        line.push(byte[0]);
+        if line.ends_with(b"\r\n") {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&line).into_owned()
 }
 
 fn temp_dir(name: &str) -> std::path::PathBuf {

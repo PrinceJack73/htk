@@ -5,6 +5,7 @@
 //! covered by `scripts/spike-s1.sh`.
 
 use std::{
+    collections::VecDeque,
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -221,6 +222,84 @@ async fn start_proxy() -> SocketAddr {
     panic!("proxy did not start");
 }
 
+/// Drain the request body so the origin can reply after the whole upload has
+/// arrived. `head` may already contain body bytes read past the header block.
+async fn drain_request_body(stream: &mut TcpStream, head: &[u8]) -> anyhow::Result<()> {
+    let split = head
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap_or(head.len());
+    let head_text = String::from_utf8_lossy(&head[..split]).to_ascii_lowercase();
+    let mut buffered = VecDeque::from(head[(split + 4).min(head.len())..].to_vec());
+
+    if head_text.contains("transfer-encoding: chunked") {
+        loop {
+            let line = read_test_line(stream, &mut buffered).await?;
+            let size = usize::from_str_radix(
+                String::from_utf8_lossy(&line)
+                    .trim()
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim(),
+                16,
+            )?;
+            if size == 0 {
+                loop {
+                    if read_test_line(stream, &mut buffered).await? == b"\r\n" {
+                        break;
+                    }
+                }
+                return Ok(());
+            }
+            for _ in 0..size {
+                read_test_byte(stream, &mut buffered).await?;
+            }
+            // Trailing CRLF after the chunk data.
+            read_test_line(stream, &mut buffered).await?;
+        }
+    }
+
+    let length = head_text
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut remaining = length.saturating_sub(buffered.len());
+    let mut chunk = [0u8; 1024];
+    while remaining > 0 {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            anyhow::bail!("origin saw EOF before the request body completed");
+        }
+        remaining = remaining.saturating_sub(read);
+    }
+    Ok(())
+}
+
+async fn read_test_byte(stream: &mut TcpStream, buffered: &mut VecDeque<u8>) -> anyhow::Result<u8> {
+    if let Some(byte) = buffered.pop_front() {
+        return Ok(byte);
+    }
+    let mut one = [0u8; 1];
+    let read = stream.read(&mut one).await?;
+    anyhow::ensure!(read > 0, "origin saw EOF in the request body");
+    Ok(one[0])
+}
+
+async fn read_test_line(
+    stream: &mut TcpStream,
+    buffered: &mut VecDeque<u8>,
+) -> anyhow::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    loop {
+        line.push(read_test_byte(stream, buffered).await?);
+        if line.ends_with(b"\r\n") {
+            return Ok(line);
+        }
+    }
+}
+
 async fn start_origin(
     fixture: &Fixture,
 ) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
@@ -262,6 +341,13 @@ async fn start_origin(
                 let mut response = format!("HTTP/1.1 {status} {reason}\r\n");
                 for (name, value) in &headers {
                     response.push_str(&format!("{name}: {value}\r\n"));
+                }
+
+                // A real origin consumes the request body before answering; the
+                // proxy now streams it, so respond only once it has arrived.
+                if let Err(error) = drain_request_body(&mut stream, &head).await {
+                    eprintln!("conformance origin failed to read request body: {error}");
+                    return;
                 }
 
                 match framing {

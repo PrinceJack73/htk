@@ -132,186 +132,308 @@ async fn handle_stream(
         .collect();
 
     let mut incoming = request.into_body();
-    let mut body = Vec::new();
-    while let Some(chunk) = incoming
-        .data()
-        .await
-        .transpose()
-        .context("read h2 request body")?
-    {
-        body.extend_from_slice(&chunk);
-        incoming
-            .flow_control()
-            .release_capacity(chunk.len())
-            .context("release h2 request capacity")?;
-    }
-    let mut request_trailers: Vec<(String, String)> = incoming
-        .trailers()
-        .await
-        .context("read h2 request trailers")?
-        .map(|headers| {
-            headers
-                .iter()
-                .map(|(name, value)| {
-                    (
-                        name.as_str().to_string(),
-                        String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
 
     let matched = config
         .rules
         .as_ref()
         .map(|store| store.matching_rules(&method, &host, &path))
         .unwrap_or_default();
-    let mut tls = true;
-    let actions = crate::rules::apply_request_rules(
-        &matched,
-        &mut host,
-        &mut port,
-        &mut tls,
-        &mut path,
-        &mut headers,
-    )?;
-    if !actions.delay.is_zero() {
-        tokio::time::sleep(actions.delay).await;
+    let needs_buffer = request_body_needs_buffer(&matched, false);
+
+    // Peek at the first DATA frame: a bodyless request keeps the buffered path
+    // (and its connection-retry semantics), while any body streams upstream as
+    // it arrives. The held frame stays under h2's per-stream window.
+    let mut first_chunk = None;
+    if !needs_buffer {
+        match incoming.data().await {
+            Some(Ok(chunk)) => first_chunk = Some(chunk.to_vec()),
+            Some(Err(error)) => return Err(error).context("read h2 request body"),
+            None => {}
+        }
     }
 
-    // Request-body rewrites replace the bytes read above, before capture and
-    // before anything goes upstream.
-    if let Some(replacement) = &actions.request_body_bytes {
-        crate::rules::apply_request_body_rewrite(
-            &mut headers,
-            &mut body,
-            &mut request_trailers,
-            replacement,
-        );
-    }
-
-    let url = format_url(&host, port, tls, &path);
     let exchange_id = format!(
         "ex_{}",
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
     );
+    let meta: ExchangeMeta;
+    let actions: RuleActions;
+    let fetched: Fetched;
 
-    if let (Some(rule_name), Some(pause)) = (&actions.pause, config.pause.as_ref()) {
-        if actions.mock.is_none() {
-            let limit = config.max_body_bytes;
-            let preview_len = if limit == 0 { 0 } else { body.len().min(limit) };
-            let outcome = pause
-                .pause(crate::pause::PausedRequest {
-                    id: exchange_id.clone(),
-                    direction: crate::pause::PauseDirection::Request,
-                    method: method.clone(),
-                    url: url.clone(),
-                    headers: headers.clone(),
-                    body: body[..preview_len].to_vec(),
-                    body_len: body.len(),
-                    body_truncated: preview_len < body.len(),
-                    rule_name: rule_name.clone(),
-                    paused_at_unix_ms: chrono::Utc::now().timestamp_millis(),
-                    status: None,
-                })
-                .await;
-            match outcome {
-                crate::pause::PauseOutcome::Continue(decision) => {
-                    if let Some(new_headers) = decision.headers {
-                        headers = new_headers;
-                    }
-                    if let Some(new_body) = decision.body {
-                        body = new_body;
-                        request_trailers.clear();
-                    }
+    if let Some(first) = first_chunk.take() {
+        let mut tls = true;
+        let applied = crate::rules::apply_request_rules(
+            &matched,
+            &mut host,
+            &mut port,
+            &mut tls,
+            &mut path,
+            &mut headers,
+        )?;
+        if !applied.delay.is_zero() {
+            tokio::time::sleep(applied.delay).await;
+        }
+        actions = applied;
+
+        let url = format_url(&host, port, tls, &path);
+        let content_length =
+            header(&headers, "content-length").and_then(|value| value.trim().parse::<usize>().ok());
+        let framing = match content_length {
+            Some(length) if length > 0 => StreamingFraming::Length(length),
+            _ => StreamingFraming::Chunked,
+        };
+
+        let mut sink =
+            match open_streaming(config, &method, &host, port, tls, &path, &headers, framing).await
+            {
+                Ok(sink) => sink,
+                Err(error) => {
+                    reject(&mut respond, 502);
+                    return Err(error);
                 }
-                crate::pause::PauseOutcome::Abort(_) => {
-                    let meta = ExchangeMeta {
-                        id: exchange_id,
-                        started_at,
-                        started,
+            };
+
+        let mut tee = BodyTee::new(config.max_body_bytes);
+        if let Err(error) = sink.send(&first, config.timeout).await {
+            reject(&mut respond, 502);
+            return Err(error);
+        }
+        tee.push(&first);
+        incoming
+            .flow_control()
+            .release_capacity(first.len())
+            .context("release h2 request capacity")?;
+
+        let request_trailers =
+            match stream_h2_body(&mut incoming, &mut sink, &mut tee, config.timeout).await {
+                Ok(trailers) => trailers,
+                Err(error) => {
+                    reject(&mut respond, 502);
+                    return Err(error);
+                }
+            };
+        let request_body_len = tee.total();
+        let request_body = capture_streamed_body(tee, config);
+        let pending = match sink.finish(&request_trailers, config.timeout).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                reject(&mut respond, 502);
+                return Err(error);
+            }
+        };
+
+        meta = ExchangeMeta {
+            id: exchange_id,
+            started_at,
+            started,
+            method: method.clone(),
+            url,
+            tls,
+            peer,
+            headers,
+            request_body,
+            request_body_len,
+            request_trailers,
+        };
+
+        fetched = match pending {
+            UpstreamResponse::H2(pending) => Fetched {
+                status: pending.status,
+                headers: pending.headers,
+                body: Body::H2(pending.body),
+                protocol: "h2",
+            },
+            UpstreamResponse::H1 {
+                upstream,
+                head,
+                leftover,
+            } => {
+                let (status, response_headers) = parse_status_line(&head)?;
+                let framing = response_framing(&method, status, &response_headers);
+                Fetched {
+                    status,
+                    headers: response_headers,
+                    body: Body::H1(H1Body::new(upstream, leftover, framing)),
+                    protocol: "http/1.1",
+                }
+            }
+        };
+    } else {
+        let mut body = Vec::new();
+        while let Some(chunk) = incoming
+            .data()
+            .await
+            .transpose()
+            .context("read h2 request body")?
+        {
+            body.extend_from_slice(&chunk);
+            incoming
+                .flow_control()
+                .release_capacity(chunk.len())
+                .context("release h2 request capacity")?;
+        }
+        let mut request_trailers: Vec<(String, String)> = incoming
+            .trailers()
+            .await
+            .context("read h2 request trailers")?
+            .map(|headers| {
+                headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.as_str().to_string(),
+                            String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut tls = true;
+        let applied = crate::rules::apply_request_rules(
+            &matched,
+            &mut host,
+            &mut port,
+            &mut tls,
+            &mut path,
+            &mut headers,
+        )?;
+        if !applied.delay.is_zero() {
+            tokio::time::sleep(applied.delay).await;
+        }
+        actions = applied;
+
+        // Request-body rewrites replace the bytes read above, before capture and
+        // before anything goes upstream.
+        if let Some(replacement) = &actions.request_body_bytes {
+            crate::rules::apply_request_body_rewrite(
+                &mut headers,
+                &mut body,
+                &mut request_trailers,
+                replacement,
+            );
+        }
+
+        let url = format_url(&host, port, tls, &path);
+
+        if let (Some(rule_name), Some(pause)) = (&actions.pause, config.pause.as_ref()) {
+            if actions.mock.is_none() {
+                let limit = config.max_body_bytes;
+                let preview_len = if limit == 0 { 0 } else { body.len().min(limit) };
+                let outcome = pause
+                    .pause(crate::pause::PausedRequest {
+                        id: exchange_id.clone(),
+                        direction: crate::pause::PauseDirection::Request,
                         method: method.clone(),
-                        url,
-                        tls,
-                        peer,
-                        headers,
-                        request_body: None,
-                        request_body_len: body.len(),
-                        request_trailers,
-                    };
-                    record_exchange(
-                        &meta,
-                        RecordedResponse {
-                            status: 403,
-                            headers: &[],
-                            body_bytes: 0,
-                            body: None,
-                            trailers: &[],
-                            protocol: "aborted",
-                        },
-                        config,
-                    );
-                    reject(&mut respond, 403);
-                    return Ok(());
+                        url: url.clone(),
+                        headers: headers.clone(),
+                        body: body[..preview_len].to_vec(),
+                        body_len: body.len(),
+                        body_truncated: preview_len < body.len(),
+                        rule_name: rule_name.clone(),
+                        paused_at_unix_ms: chrono::Utc::now().timestamp_millis(),
+                        status: None,
+                    })
+                    .await;
+                match outcome {
+                    crate::pause::PauseOutcome::Continue(decision) => {
+                        if let Some(new_headers) = decision.headers {
+                            headers = new_headers;
+                        }
+                        if let Some(new_body) = decision.body {
+                            body = new_body;
+                            request_trailers.clear();
+                        }
+                    }
+                    crate::pause::PauseOutcome::Abort(_) => {
+                        let meta = ExchangeMeta {
+                            id: exchange_id,
+                            started_at,
+                            started,
+                            method: method.clone(),
+                            url,
+                            tls,
+                            peer,
+                            headers,
+                            request_body: None,
+                            request_body_len: body.len(),
+                            request_trailers,
+                        };
+                        record_exchange(
+                            &meta,
+                            RecordedResponse {
+                                status: 403,
+                                headers: &[],
+                                body_bytes: 0,
+                                body: None,
+                                trailers: &[],
+                                protocol: "aborted",
+                            },
+                            config,
+                        );
+                        reject(&mut respond, 403);
+                        return Ok(());
+                    }
+                    crate::pause::PauseOutcome::Timeout => {}
                 }
-                crate::pause::PauseOutcome::Timeout => {}
             }
         }
-    }
 
-    let request_body =
-        if body.is_empty() || config.max_body_bytes == 0 || body.len() > config.max_body_bytes {
+        let request_body = if body.is_empty()
+            || config.max_body_bytes == 0
+            || body.len() > config.max_body_bytes
+        {
             None
         } else {
             config.capture.put_body(&body)
         };
 
-    let meta = ExchangeMeta {
-        id: exchange_id,
-        started_at,
-        started,
-        method: method.clone(),
-        url,
-        tls,
-        peer,
-        headers,
-        request_body,
-        request_body_len: body.len(),
-        request_trailers,
-    };
-
-    if let Some(mock) = actions.mock.clone() {
-        respond_mock_h2(&mut respond, mock, &meta, config).await?;
-        return Ok(());
-    }
-
-    let fetched = match tokio::time::timeout(
-        config.timeout,
-        fetch(
-            &host,
-            port,
+        meta = ExchangeMeta {
+            id: exchange_id,
+            started_at,
+            started,
+            method: method.clone(),
+            url,
             tls,
-            &path,
-            &method,
-            &meta.headers,
-            &body,
-            &meta.request_trailers,
-            config,
-        ),
-    )
-    .await
-    {
-        Ok(Ok(fetched)) => fetched,
-        Ok(Err(error)) => {
-            reject(&mut respond, 502);
-            return Err(error);
+            peer,
+            headers,
+            request_body,
+            request_body_len: body.len(),
+            request_trailers,
+        };
+
+        if let Some(mock) = actions.mock.clone() {
+            respond_mock_h2(&mut respond, mock, &meta, config).await?;
+            return Ok(());
         }
-        Err(_) => {
-            reject(&mut respond, 504);
-            return Err(anyhow!("upstream timed out"));
-        }
-    };
+
+        fetched = match tokio::time::timeout(
+            config.timeout,
+            fetch(
+                &host,
+                port,
+                tls,
+                &path,
+                &method,
+                &meta.headers,
+                &body,
+                &meta.request_trailers,
+                config,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(fetched)) => fetched,
+            Ok(Err(error)) => {
+                reject(&mut respond, 502);
+                return Err(error);
+            }
+            Err(_) => {
+                reject(&mut respond, 504);
+                return Err(anyhow!("upstream timed out"));
+            }
+        };
+    }
 
     let mut fetched = fetched;
     let original_content_type = header(&fetched.headers, "content-type");
@@ -1114,6 +1236,47 @@ async fn send_chunk(send: &mut SendStream<Bytes>, mut data: Bytes) -> Result<()>
         send.send_data(part, false).context("send h2 client data")?;
     }
     Ok(())
+}
+
+/// Forward the remaining h2 request DATA frames upstream as they arrive, teeing
+/// a bounded copy for capture, then return any request trailers.
+async fn stream_h2_body(
+    incoming: &mut RecvStream,
+    sink: &mut StreamingBody,
+    tee: &mut BodyTee,
+    timeout: Duration,
+) -> Result<Vec<(String, String)>> {
+    while let Some(chunk) = incoming
+        .data()
+        .await
+        .transpose()
+        .context("read h2 request body")?
+    {
+        if !chunk.is_empty() {
+            sink.send(&chunk, timeout).await?;
+            tee.push(&chunk);
+        }
+        incoming
+            .flow_control()
+            .release_capacity(chunk.len())
+            .context("release h2 request capacity")?;
+    }
+    Ok(incoming
+        .trailers()
+        .await
+        .context("read h2 request trailers")?
+        .map(|headers| {
+            headers
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        name.as_str().to_string(),
+                        String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 struct Fetched {
