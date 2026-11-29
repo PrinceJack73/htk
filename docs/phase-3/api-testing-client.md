@@ -5,7 +5,7 @@ environments, tests and collection runs, alongside HTK's capture/proxy tooling.
 
 | | |
 |---|---|
-| **Status** | Phase 1 complete — core + API page merged, verified against the installed daemon; shipping in `0.4.0` |
+| **Status** | Phase 1 complete — core + API page merged, verified against the installed daemon; shipping in `0.4.0`. Phase 2 core transport (multipart/GraphQL, cookie jar, Digest) landed on `api2-core` |
 | **Baseline** | `c90b8aa` (RPC contract), app `0.3.1+4` |
 | **Last updated** | 2026-11-29 |
 | **Owner** | TBD |
@@ -79,6 +79,31 @@ RequestSpec { method, url, headers, body, auth, settings }
     -> h1 | h2 | h3 upstream
     -> ApiResponse { status, headers, trailers, body, timings, redirects }
 ```
+
+Phase 2 core transport is additive on the same JSON document:
+
+```json
+{"method":"POST","url":"https://api.example.test/upload",
+ "headers":[{"name":"Accept","value":"application/json"}],
+ "body":{"mode":"multipart","multipart":{"fields":[
+   {"name":"title","value":"hello"},
+   {"name":"file","path":"/tmp/a.txt","filename":"a.txt","content_type":"text/plain"}]}},
+ "auth":{"type":"digest","username":"u","password":"p"},
+ "context_id":"col_example",
+ "settings":{"cookies":true,"timeout_ms":30000,"http_version":"auto"}}
+```
+
+- `body.mode:"graphql"` sends `text` (a JSON object with `query`/`variables`)
+  as `application/json` unless a content type is set.
+- Multipart buffers text/file fields, generates a boundary, sanitizes
+  filenames, infers file content types and caps 32 MiB per file / 64 MiB total
+  (or the daemon's `max_body_bytes` when smaller).
+- `settings.cookies` defaults to true; the jar is keyed by `context_id`
+  (default `"default"`) in `~/.htk/api-cookies.json` (0600), 2000 cookies per
+  context at 4 KiB each.
+- `auth.type:"digest"` is the only auth the transport performs; Basic, Bearer
+  and API keys arrive as headers. Digest is MD5/SHA-256, `qop=auth` or legacy
+  no-qop, with one authenticated retry.
 
 ### Storage
 
@@ -172,8 +197,13 @@ collection can be run with secrets and tests, without scripts.
       macOS Keychain; masked display and no secret logging.
 - [ ] Auth: Basic, Bearer, API key (header/query), OAuth 2.0 client
       credentials/password, Digest; inherit from folder/collection.
+      **Core Digest is done** (`auth:{"type":"digest","username","password"}`,
+      RFC 7616 MD5/SHA-256, `qop=auth` and legacy no-qop); the desktop auth
+      editor and inheritance remain.
 - [ ] Cookie jar per collection/environment; redirect policy; per-request TLS
-      verification and proxy-bypass override.
+      verification and proxy-bypass override. **Core jar is done**
+      (`settings.cookies`, `context_id`, `~/.htk/api-cookies.json`); the UI
+      selector and proxy-bypass toggle remain.
 - [ ] Body modes: multipart/form-data (files), binary base64, GraphQL.
 - [x] Declarative assertions core and standalone Tests view: status
       (equals/range/class/one-of), response time (less than/at most), header
@@ -182,6 +212,9 @@ collection can be run with secrets and tests, without scripts.
       expected/actual and a passed/failed summary. (`lib/src/api/assertions.dart`,
       `lib/screens/api_tests_view.dart`.) **Host wiring into the API page and
       persistence of request assertions remain pending.**
+- [x] Multipart and GraphQL core bodies (`body.mode:"multipart"` with text/file
+      fields, `body.mode:"graphql"`); the desktop body editor lands with the
+      environments/auth UI work.
 - [ ] Postman import for environments and common auth/test shapes.
 - [ ] Tests for variable precedence, secret storage, each auth flow against a
       local origin, assertions and component tests.
@@ -277,3 +310,4 @@ weeks; Phase 3 scripting remains the largest single risk.
 | 2026-11-29 | 1 (core) | `api-core`: generic request engine (h1/h2/h3, redirects, timeouts, TLS verify-off, content decoding, trailers), collection JSON + history SQLite storage, and the six `CaptureService` RPCs with daemon wiring and core tests |
 | 2026-11-29 | 1 (UI) | `api-ui`: desktop API rail, collections/builder/response/history, captured→draft and Postman v2.1 round-trip, merged with the core contract |
 | 2026-11-29 | 1 (verify) | End-to-end against the installed daemon: GET, JSON POST, collection save/list/delete and history; full gates green |
+| 2026-11-29 | 2 (core) | `api2-core`: additive `RequestSpec` fields `body.mode:"multipart"` (text + file fields, generated boundary, per-file 32 MiB / total 64 MiB or `max_body_bytes` when smaller, sanitized filenames and extension-inferred content types, `Content-Length` by the transport), `body.mode:"graphql"` (validated JSON object, `application/json`), `auth:{"type":"digest"}` (RFC 7616 MD5/SHA-256, `qop=auth` + legacy no-qop, one retry, clear failures), and a persistent per-`context_id` cookie jar at `~/.htk/api-cookies.json` (0600, 2000 cookies/context, 4 KiB/cookie, domain/path/secure/expiry matching, Set-Cookie from redirects). Tests cover local-origin multipart/GraphQL, cookie set/send/redirect/scope/expiry/context/persistence, Digest MD5+SHA-256/legacy/failure/non-Digest 401, and no secret values in errors |

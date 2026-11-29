@@ -771,3 +771,676 @@ async fn sends_an_http3_request_when_alt_svc_is_known() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// --- Phase 2: multipart, GraphQL, cookies, digest -------------------------
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "htk-api-{name}-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+#[tokio::test]
+async fn multipart_sends_text_and_file_fields_with_a_safe_boundary() {
+    let (addr, seen) = start_h1_origin(|_| response("200 OK", &[], b"ok"));
+    let dir = temp_dir("multipart");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, b"file body\n").expect("write file");
+
+    let result = send(
+        &client(),
+        &format!(
+            r#"{{"method":"POST","url":"http://{addr}/upload","body":{{"mode":"multipart","multipart":{{"fields":[
+                {{"name":"title","value":"hello"}},
+                {{"name":"tag","value":"one"}},
+                {{"name":"tag","value":"two"}},
+                {{"name":"file","path":"{path}","filename":"a.txt"}}
+            ]}}}}}}"#,
+            path = file.display()
+        ),
+    )
+    .await;
+    assert_eq!(result.status, 200, "{:?}", result.error);
+
+    let request = seen.lock().expect("seen")[0].clone();
+    let content_type = request.header("content-type").expect("content type");
+    assert!(
+        content_type.starts_with("multipart/form-data; boundary="),
+        "{content_type}"
+    );
+    let boundary = content_type
+        .split_once("boundary=")
+        .map(|(_, boundary)| boundary)
+        .expect("boundary");
+    assert!(boundary.starts_with("----HTKFormBoundary"));
+    let expected = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\none\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\ntwo\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\
+         Content-Type: text/plain\r\n\r\nfile body\n\r\n--{boundary}--\r\n"
+    );
+    assert_eq!(request.body, expected.as_bytes());
+    assert_eq!(
+        request
+            .header("content-length")
+            .and_then(|value| value.parse::<usize>().ok()),
+        Some(request.body.len())
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn multipart_sanitizes_filenames_and_infers_content_types() {
+    let (addr, seen) = start_h1_origin(|_| response("200 OK", &[], b"ok"));
+    let dir = temp_dir("multipart-names");
+    let file = dir.join("data.weird");
+    std::fs::write(&file, b"x").expect("write file");
+
+    let spec_json = format!(
+        r#"{{"method":"POST","url":"http://{addr}/upload","body":{{"mode":"multipart","multipart":{{"fields":[
+            {{"name":"f","path":"{path}","filename":"../evil\r\nname.weird"}},
+            {{"name":"typed","path":"{path}","filename":"data.bin","content_type":"application/x-custom"}}
+        ]}}}}}}"#,
+        path = file.display()
+    );
+    let result = send(&client(), &spec_json).await;
+    assert_eq!(result.status, 200, "{:?}", result.error);
+
+    let request = seen.lock().expect("seen")[0].clone();
+    let body = String::from_utf8_lossy(&request.body).to_string();
+    assert!(body.contains("filename=\"evil__name.weird\""), "{body}");
+    assert!(!body.contains("\r\nname.weird"), "{body}");
+    assert!(
+        body.contains("filename=\"data.bin\"\r\nContent-Type: application/x-custom"),
+        "{body}"
+    );
+    assert!(
+        body.contains("Content-Type: application/octet-stream"),
+        "{body}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn multipart_rejects_missing_oversized_and_escaping_files() {
+    let dir = temp_dir("multipart-errors");
+    let file = dir.join("big.bin");
+    std::fs::write(&file, vec![b'x'; 64]).expect("write file");
+    let missing = dir.join("missing.bin");
+    let url = "http://127.0.0.1:1/upload";
+
+    let missing_spec = format!(
+        r#"{{"method":"POST","url":"{url}","body":{{"mode":"multipart","multipart":{{"fields":[{{"name":"f","path":"{path}"}}]}}}}}}"#,
+        path = missing.display()
+    );
+    let error = RequestSpec::parse(&missing_spec).expect_err("missing file");
+    assert!(
+        format!("{error:#}").contains("missing or unreadable"),
+        "{error:#}"
+    );
+
+    let oversized_spec = format!(
+        r#"{{"method":"POST","url":"{url}","body":{{"mode":"multipart","multipart":{{"fields":[{{"name":"f","path":"{path}"}}]}}}}}}"#,
+        path = file.display()
+    );
+    let error = RequestSpec::parse_with_limits(&oversized_spec, 16).expect_err("oversized");
+    assert!(
+        format!("{error:#}").contains("limit is 16 bytes"),
+        "{error:#}"
+    );
+
+    // Text fields count towards the same total cap.
+    let text_spec = format!(
+        r#"{{"method":"POST","url":"{url}","body":{{"mode":"multipart","multipart":{{"fields":[{{"name":"t","value":"more-than-sixteen-bytes"}}]}}}}}}"#
+    );
+    let error = RequestSpec::parse_with_limits(&text_spec, 16).expect_err("text cap");
+    assert!(format!("{error:#}").contains("limit"), "{error:#}");
+
+    #[cfg(unix)]
+    {
+        let link = dir.join("link.bin");
+        std::os::unix::fs::symlink(&file, &link).expect("symlink");
+        let link_spec = format!(
+            r#"{{"method":"POST","url":"{url}","body":{{"mode":"multipart","multipart":{{"fields":[{{"name":"f","path":"{path}"}}]}}}}}}"#,
+            path = link.display()
+        );
+        let error = RequestSpec::parse_with_limits(&link_spec, 16).expect_err("symlink cap");
+        assert!(
+            format!("{error:#}").contains("limit is 16 bytes"),
+            "{error:#}"
+        );
+    }
+
+    let directory_spec = format!(
+        r#"{{"method":"POST","url":"{url}","body":{{"mode":"multipart","multipart":{{"fields":[{{"name":"f","path":"{path}"}}]}}}}}}"#,
+        path = dir.display()
+    );
+    let error = RequestSpec::parse(&directory_spec).expect_err("directory");
+    assert!(
+        format!("{error:#}").contains("not a regular file"),
+        "{error:#}"
+    );
+
+    let empty_path_spec = format!(
+        r#"{{"method":"POST","url":"{url}","body":{{"mode":"multipart","multipart":{{"fields":[{{"name":"f","path":""}}]}}}}}}"#
+    );
+    let error = RequestSpec::parse(&empty_path_spec).expect_err("empty path");
+    assert!(
+        format!("{error:#}").contains("empty file path"),
+        "{error:#}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn graphql_bodies_are_json_with_a_content_type() {
+    let (addr, seen) = start_h1_origin(|_| response("200 OK", &[], b"{}"));
+    let result = send(
+        &client(),
+        &format!(
+            r#"{{"method":"POST","url":"http://{addr}/graphql","body":{{"mode":"graphql","text":"{{\"query\":\"{{ me }}\",\"variables\":{{\"id\":1}}}}"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(result.status, 200, "{:?}", result.error);
+
+    let request = seen.lock().expect("seen")[0].clone();
+    assert_eq!(request.header("content-type"), Some("application/json"));
+    assert_eq!(
+        request.body,
+        b"{\"query\":\"{ me }\",\"variables\":{\"id\":1}}"
+    );
+
+    // An explicit content type is preserved.
+    let result = send(
+        &client(),
+        &format!(
+            r#"{{"method":"POST","url":"http://{addr}/graphql","headers":[{{"name":"Content-Type","value":"application/graphql+json"}}],"body":{{"mode":"graphql","text":"{{\"query\":\"{{ me }}\"}}"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(result.status, 200);
+    assert_eq!(
+        seen.lock().expect("seen")[1].header("content-type"),
+        Some("application/graphql+json")
+    );
+
+    let error = RequestSpec::parse(
+        r#"{"method":"POST","url":"https://example.test/graphql","body":{"mode":"graphql","text":"{oops"}}"#,
+    )
+    .expect_err("invalid graphql");
+    assert!(
+        format!("{error:#}").contains("graphql body text is not valid JSON"),
+        "{error:#}"
+    );
+    let error = RequestSpec::parse(
+        r#"{"method":"POST","url":"https://example.test/graphql","body":{"mode":"graphql","text":"[]"}}"#,
+    )
+    .expect_err("non-object graphql");
+    assert!(format!("{error:#}").contains("JSON object"), "{error:#}");
+}
+
+fn cookie_client(dir: &std::path::Path) -> ApiClient {
+    let jar = Arc::new(htk_core::CookieJar::open(dir.join("api-cookies.json")));
+    client().with_cookie_jar(jar)
+}
+
+async fn cookie_echo(client: &ApiClient, url: String, context: &str) -> String {
+    let result = send(
+        client,
+        &format!(r#"{{"method":"GET","url":"{url}","context_id":"{context}"}}"#),
+    )
+    .await;
+    assert_eq!(result.status, 200, "{:?}", result.error);
+    String::from_utf8(result.body).expect("cookie echo")
+}
+
+#[tokio::test]
+async fn cookie_jar_sets_sends_redirects_scopes_and_isolates_contexts() {
+    let (addr, _seen) = start_h1_origin(|request| {
+        let cookie = request.header("cookie").unwrap_or("");
+        match request.path.as_str() {
+            "/set" => response(
+                "200 OK",
+                &[("Set-Cookie", "sid=secret-value; Path=/; HttpOnly")],
+                b"set",
+            ),
+            "/redirect-set" => response(
+                "302 Found",
+                &[("Location", "/echo"), ("Set-Cookie", "hop=1; Path=/")],
+                b"redirect",
+            ),
+            "/api/set" => response("200 OK", &[("Set-Cookie", "scoped=1; Path=/api")], b"set"),
+            "/secure-set" => response("200 OK", &[("Set-Cookie", "sec=1; Secure; Path=/")], b"set"),
+            "/expire" => response(
+                "200 OK",
+                &[("Set-Cookie", "old=1; Max-Age=0; Path=/")],
+                b"set",
+            ),
+            "/delete-sid" => response(
+                "200 OK",
+                &[(
+                    "Set-Cookie",
+                    "sid=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/",
+                )],
+                b"set",
+            ),
+            "/echo" | "/other" | "/api/check" => {
+                response("200 OK", &[("x-cookie-echo", "1")], cookie.as_bytes())
+            }
+            _ => response("404 Not Found", &[], b""),
+        }
+    });
+    let dir = temp_dir("cookies");
+    let client = cookie_client(&dir);
+    let url = |path: &str| format!("http://{addr}{path}");
+
+    // Set + send in one context.
+    cookie_echo(&client, url("/set"), "ctx-a").await;
+    assert_eq!(
+        cookie_echo(&client, url("/echo"), "ctx-a").await,
+        "sid=secret-value"
+    );
+
+    // A redirect stores its Set-Cookie and re-evaluates the jar for the target.
+    let result = send(
+        &client,
+        &format!(
+            r#"{{"method":"GET","url":"{}","context_id":"ctx-a"}}"#,
+            url("/redirect-set")
+        ),
+    )
+    .await;
+    assert_eq!(result.status, 200);
+    assert_eq!(result.redirect_count, 1);
+    assert_eq!(
+        String::from_utf8(result.body).unwrap(),
+        "sid=secret-value; hop=1"
+    );
+
+    // Path scoping: `/api` cookie is not sent to `/other`.
+    cookie_echo(&client, url("/api/set"), "ctx-a").await;
+    let api_cookies = cookie_echo(&client, url("/api/check"), "ctx-a").await;
+    assert!(api_cookies.contains("scoped=1"), "{api_cookies}");
+    let other = cookie_echo(&client, url("/other"), "ctx-a").await;
+    assert!(!other.contains("scoped=1"), "{other}");
+
+    // Secure cookies are never sent over plain http.
+    cookie_echo(&client, url("/secure-set"), "ctx-a").await;
+    assert!(!cookie_echo(&client, url("/echo"), "ctx-a")
+        .await
+        .contains("sec=1"));
+
+    // Expired / deleted cookies disappear.
+    cookie_echo(&client, url("/expire"), "ctx-a").await;
+    cookie_echo(&client, url("/set"), "ctx-a").await;
+    cookie_echo(&client, url("/delete-sid"), "ctx-a").await;
+    assert!(!cookie_echo(&client, url("/echo"), "ctx-a")
+        .await
+        .contains("sid="));
+
+    // Contexts are isolated.
+    assert_eq!(cookie_echo(&client, url("/echo"), "ctx-b").await, "");
+
+    // `settings.cookies:false` neither sends nor stores.
+    let result = send(
+        &client,
+        &format!(
+            r#"{{"method":"GET","url":"{}","context_id":"ctx-a","settings":{{"cookies":false}}}}"#,
+            url("/echo")
+        ),
+    )
+    .await;
+    assert_eq!(result.body, b"");
+    send(
+        &client,
+        &format!(
+            r#"{{"method":"GET","url":"{}","context_id":"ctx-b","settings":{{"cookies":false}}}}"#,
+            url("/set")
+        ),
+    )
+    .await;
+    assert_eq!(cookie_echo(&client, url("/echo"), "ctx-b").await, "");
+
+    // An explicit Cookie header is kept and merged without duplicating names.
+    cookie_echo(&client, url("/set"), "ctx-a").await;
+    let result = send(
+        &client,
+        &format!(
+            r#"{{"method":"GET","url":"{}","context_id":"ctx-a","headers":[{{"name":"Cookie","value":"manual=1; sid=explicit"}}]}}"#,
+            url("/echo")
+        ),
+    )
+    .await;
+    assert_eq!(
+        String::from_utf8(result.body).unwrap(),
+        "manual=1; sid=explicit; hop=1"
+    );
+
+    // Persistence: a fresh client + jar sees the same cookies.
+    let reopened = cookie_client(&dir);
+    let result = send(
+        &reopened,
+        &format!(
+            r#"{{"method":"GET","url":"{}","context_id":"ctx-a"}}"#,
+            url("/echo")
+        ),
+    )
+    .await;
+    assert!(String::from_utf8(result.body)
+        .unwrap()
+        .contains("sid=secret-value"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join("api-cookies.json"))
+            .expect("cookie jar file")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // A transport failure never echoes a cookie value.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let dead = listener.local_addr().expect("addr");
+    drop(listener);
+    let result = send(
+        &client,
+        &format!(r#"{{"method":"GET","url":"http://{dead}/x","context_id":"ctx-a"}}"#),
+    )
+    .await;
+    assert_eq!(result.status, 0);
+    let error = result.error.expect("connect error");
+    assert!(!error.contains("secret-value"), "{error}");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// --- Digest auth ----------------------------------------------------------
+
+fn hash_hex(algorithm: &str, data: &[u8]) -> String {
+    use md5::{Digest as _, Md5};
+    use sha2::Sha256;
+    let bytes = match algorithm {
+        "SHA-256" => Sha256::digest(data).to_vec(),
+        _ => Md5::digest(data).to_vec(),
+    };
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn auth_params(header: &str) -> std::collections::BTreeMap<String, String> {
+    let rest = header
+        .strip_prefix("Digest ")
+        .or_else(|| header.strip_prefix("digest "))
+        .expect("digest header");
+    let mut params = std::collections::BTreeMap::new();
+    let mut key = String::new();
+    let mut value = String::new();
+    let mut quoted = false;
+    let mut escape = false;
+    let mut in_key = true;
+    for character in rest.chars() {
+        if escape {
+            value.push(character);
+            escape = false;
+        } else if quoted && character == '\\' {
+            escape = true;
+        } else if character == '"' {
+            quoted = !quoted;
+        } else if !quoted && character == '=' && in_key {
+            in_key = false;
+        } else if !quoted && character == ',' {
+            params.insert(key.trim().to_string(), value.trim().to_string());
+            key.clear();
+            value.clear();
+            in_key = true;
+        } else if in_key {
+            key.push(character);
+        } else {
+            value.push(character);
+        }
+    }
+    if !key.trim().is_empty() {
+        params.insert(key.trim().to_string(), value.trim().to_string());
+    }
+    params
+}
+
+fn verify_digest(
+    header: &str,
+    password: &str,
+    method: &str,
+    uri: &str,
+    algorithm: &str,
+    qop: bool,
+) -> bool {
+    let params = auth_params(header);
+    let Some(response) = params.get("response") else {
+        return false;
+    };
+    let username = params.get("username").cloned().unwrap_or_default();
+    let realm = params.get("realm").cloned().unwrap_or_default();
+    let nonce = params.get("nonce").cloned().unwrap_or_default();
+    let ha1 = hash_hex(
+        algorithm,
+        format!("{username}:{realm}:{password}").as_bytes(),
+    );
+    let ha2 = hash_hex(algorithm, format!("{method}:{uri}").as_bytes());
+    let expected = if qop {
+        let Some(nc) = params.get("nc") else {
+            return false;
+        };
+        let Some(cnonce) = params.get("cnonce") else {
+            return false;
+        };
+        assert_eq!(params.get("qop").map(String::as_str), Some("auth"));
+        hash_hex(
+            algorithm,
+            format!("{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}").as_bytes(),
+        )
+    } else {
+        hash_hex(algorithm, format!("{ha1}:{nonce}:{ha2}").as_bytes())
+    };
+    &expected == response
+}
+
+fn digest_challenge(algorithm: &str, qop: bool) -> String {
+    if qop {
+        format!(r#"Digest realm="test", nonce="abcdef0123", qop="auth", algorithm={algorithm}"#)
+    } else {
+        format!(r#"Digest realm="test", nonce="abcdef0123", algorithm={algorithm}"#)
+    }
+}
+
+#[tokio::test]
+async fn digest_auth_succeeds_with_md5_sha256_and_legacy_no_qop() {
+    let (addr, seen) = start_h1_origin(|request| {
+        let (algorithm, qop) = match request.path.as_str() {
+            "/sha" => ("SHA-256", true),
+            "/legacy" => ("MD5", false),
+            _ => ("MD5", true),
+        };
+        let challenge = digest_challenge(algorithm, qop);
+        match request.header("authorization") {
+            Some(header)
+                if verify_digest(
+                    header,
+                    "p@ss",
+                    &request.method,
+                    &request.path,
+                    algorithm,
+                    qop,
+                ) =>
+            {
+                response("200 OK", &[("x-authenticated", "digest")], b"welcome")
+            }
+            _ => response(
+                "401 Unauthorized",
+                &[("WWW-Authenticate", &challenge)],
+                b"auth required",
+            ),
+        }
+    });
+
+    for path in ["/md5", "/sha", "/legacy"] {
+        let result = send(
+            &client(),
+            &format!(
+                r#"{{"method":"POST","url":"http://{addr}{path}","body":{{"mode":"raw","text":"payload"}},"auth":{{"type":"digest","username":"u","password":"p@ss"}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(result.status, 200, "{path}: {:?}", result.error);
+        assert!(result.error.is_none(), "{path}: {:?}", result.error);
+        assert_eq!(result.body, b"welcome");
+    }
+
+    let seen = seen.lock().expect("seen").clone();
+    assert_eq!(seen.len(), 6, "one challenge plus one retry per request");
+    assert!(seen
+        .iter()
+        .step_by(2)
+        .all(|request| request.header("authorization").is_none()));
+    assert!(seen.iter().skip(1).step_by(2).all(|request| request
+        .header("authorization")
+        .is_some_and(|value| value.starts_with("Digest "))));
+}
+
+#[tokio::test]
+async fn digest_auth_failures_are_clear_and_do_not_leak_secrets() {
+    // Wrong password: the origin rejects the authenticated retry.
+    let (addr, seen) = start_h1_origin(|request| {
+        let challenge = digest_challenge("MD5", true);
+        match request.header("authorization") {
+            Some(header)
+                if verify_digest(
+                    header,
+                    "right-password",
+                    &request.method,
+                    &request.path,
+                    "MD5",
+                    true,
+                ) =>
+            {
+                response("200 OK", &[], b"ok")
+            }
+            _ => response(
+                "401 Unauthorized",
+                &[("WWW-Authenticate", &challenge)],
+                b"auth required",
+            ),
+        }
+    });
+    let result = send(
+        &client(),
+        &format!(
+            r#"{{"method":"GET","url":"http://{addr}/wrong","auth":{{"type":"digest","username":"u","password":"wrong-password"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(result.status, 401);
+    let error = result.error.expect("digest failure");
+    assert!(error.contains("digest authentication failed"), "{error}");
+    assert!(!error.contains("wrong-password"), "{error}");
+    assert_eq!(seen.lock().expect("seen").len(), 2);
+
+    // Unsupported algorithm: fail after the first challenge, without retrying.
+    let (addr, seen) = start_h1_origin(|_| {
+        response(
+            "401 Unauthorized",
+            &[(
+                "WWW-Authenticate",
+                r#"Digest realm="t", nonce="n", algorithm=SHA-512-256"#,
+            )],
+            b"",
+        )
+    });
+    let result = send(
+        &client(),
+        &format!(
+            r#"{{"method":"GET","url":"http://{addr}/unsupported","auth":{{"type":"digest","username":"u","password":"p"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(result.status, 401);
+    assert!(result
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("unsupported digest algorithm")));
+    assert_eq!(seen.lock().expect("seen").len(), 1);
+
+    // A non-Digest 401 is surfaced as-is and never retried.
+    let (addr, seen) = start_h1_origin(|_| {
+        response(
+            "401 Unauthorized",
+            &[("WWW-Authenticate", r#"Basic realm="t""#)],
+            b"basic only",
+        )
+    });
+    let result = send(
+        &client(),
+        &format!(
+            r#"{{"method":"GET","url":"http://{addr}/basic","auth":{{"type":"digest","username":"u","password":"p"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(result.status, 401);
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(result.body, b"basic only");
+    assert_eq!(seen.lock().expect("seen").len(), 1);
+}
+
+#[test]
+fn parses_phase_two_spec_fields_and_redacts_credentials() {
+    let parsed = RequestSpec::parse(
+        r#"{"method":"POST","url":"https://example.test/x","context_id":"col_abc","auth":{"type":"digest","username":"u","password":"top-secret"},"settings":{"cookies":false}}"#,
+    )
+    .expect("parse");
+    assert_eq!(parsed.context_id, "col_abc");
+    assert!(!parsed.settings.cookies);
+    assert_eq!(
+        parsed.auth,
+        htk_core::RequestAuth::Digest {
+            username: "u".to_string(),
+            password: "top-secret".to_string()
+        }
+    );
+    let debug = format!("{:?}", parsed);
+    assert!(!debug.contains("top-secret"), "{debug}");
+    assert!(debug.contains("[redacted]"), "{debug}");
+
+    // Basic/Bearer/API-key remain header-only and are accepted.
+    for kind in ["basic", "bearer", "api-key"] {
+        assert!(RequestSpec::parse(&format!(
+            r#"{{"method":"GET","url":"https://example.test/x","auth":{{"type":"{kind}"}}}}"#
+        ))
+        .is_ok());
+    }
+    assert!(RequestSpec::parse(
+        r#"{"method":"GET","url":"https://example.test/x","auth":{"type":"oauth2"}}"#
+    )
+    .is_err());
+    assert!(RequestSpec::parse(
+        r#"{"method":"GET","url":"https://example.test/x","auth":{"type":"digest","password":"p"}}"#
+    )
+    .is_err());
+    assert!(RequestSpec::parse(
+        r#"{"method":"GET","url":"https://example.test/x","context_id":"has space"}"#
+    )
+    .is_err());
+
+    let defaults =
+        RequestSpec::parse(r#"{"method":"GET","url":"https://example.test/"}"#).expect("defaults");
+    assert_eq!(defaults.context_id, "default");
+    assert!(defaults.settings.cookies);
+}

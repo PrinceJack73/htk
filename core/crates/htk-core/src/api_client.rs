@@ -15,6 +15,7 @@
 
 use std::{
     collections::BTreeMap,
+    io::Read as _,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -31,7 +32,8 @@ use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWriteExt};
 
 use crate::{
-    ca, h2_upstream, h3_upstream,
+    api_cookie::CookieJar,
+    api_digest, ca, h2_upstream, h3_upstream,
     proxy::{self, Negotiated},
     replay,
     upstream::{FramedReader, Upstream, UpstreamKey, UpstreamPool},
@@ -39,6 +41,11 @@ use crate::{
 
 /// Hard ceiling on a response body returned to the API client.
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+/// Largest single file accepted by a multipart body.
+pub const MAX_MULTIPART_FILE_BYTES: usize = 32 * 1024 * 1024;
+/// Largest assembled multipart body (further clamped by the daemon's
+/// `max_body_bytes`).
+pub const MAX_MULTIPART_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Default per-request timeout (`settings.timeout_ms`).
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 /// Longest `timeout_ms` accepted from a spec.
@@ -66,6 +73,10 @@ pub struct ApiClient {
     /// webpki roots. `verify_tls=false` overrides this per request.
     origin_tls: Option<Arc<rustls::ClientConfig>>,
     max_response_bytes: usize,
+    /// Largest multipart body accepted while parsing a spec.
+    max_body_bytes: usize,
+    /// Persistent per-context cookie jar; `None` disables cookie handling.
+    cookie_jar: Option<Arc<CookieJar>>,
 }
 
 impl ApiClient {
@@ -74,6 +85,8 @@ impl ApiClient {
             pool,
             origin_tls,
             max_response_bytes: MAX_RESPONSE_BYTES,
+            max_body_bytes: MAX_MULTIPART_BODY_BYTES,
+            cookie_jar: None,
         }
     }
 
@@ -92,6 +105,27 @@ impl ApiClient {
         self.max_response_bytes
     }
 
+    /// Replace the multipart request-body cap. `0` means
+    /// [`MAX_MULTIPART_BODY_BYTES`]; values above it are clamped.
+    pub fn with_max_body_bytes(mut self, bytes: usize) -> Self {
+        self.max_body_bytes = if bytes == 0 {
+            MAX_MULTIPART_BODY_BYTES
+        } else {
+            bytes.min(MAX_MULTIPART_BODY_BYTES)
+        };
+        self
+    }
+
+    pub fn max_body_bytes(&self) -> usize {
+        self.max_body_bytes
+    }
+
+    /// Attach the persistent cookie jar used for `settings.cookies: true`.
+    pub fn with_cookie_jar(mut self, jar: impl Into<Arc<CookieJar>>) -> Self {
+        self.cookie_jar = Some(jar.into());
+        self
+    }
+
     /// Execute one parsed request.
     ///
     /// Malformed specs are rejected by [`RequestSpec::parse`]; failures here
@@ -103,6 +137,8 @@ impl ApiClient {
         let deadline = started + spec.settings.timeout();
         let mut hop = Hop::from_spec(spec);
         let mut redirects = 0u32;
+        let mut digest_header: Option<String> = None;
+        let mut digest_retried = false;
 
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -114,10 +150,27 @@ impl ApiClient {
                     anyhow!("request timed out after {} ms", spec.settings.timeout_ms),
                 );
             }
+
+            // Headers are recomputed for every hop: the cookie jar is
+            // re-evaluated for the (possibly redirected) origin, and a Digest
+            // Authorization header only exists after a challenge.
+            let mut headers = hop.headers.clone();
+            if let Some(authorization) = &digest_header {
+                set_header(&mut headers, "authorization", authorization.clone());
+            }
+            if spec.settings.cookies {
+                if let Some(jar) = &self.cookie_jar {
+                    if let Some(cookie) = jar.cookie_header(&spec.context_id, &hop.url) {
+                        merge_cookie_header(&mut headers, &cookie);
+                    }
+                }
+            }
+
             let sent = match tokio::time::timeout(
                 remaining,
                 self.send_once(
                     &hop,
+                    &headers,
                     spec.settings.timeout(),
                     &spec.settings.http_version,
                     spec.settings.verify_tls,
@@ -138,6 +191,43 @@ impl ApiClient {
                     );
                 }
             };
+
+            // Record cookies from every response, including redirects and
+            // failed authentication challenges.
+            if spec.settings.cookies {
+                if let Some(jar) = &self.cookie_jar {
+                    jar.store_response(&spec.context_id, &hop.url, &sent.headers);
+                }
+            }
+
+            if sent.status == 401 {
+                if let RequestAuth::Digest { username, password } = &spec.auth {
+                    if digest_retried {
+                        let mut response = self.success(sent, hop.url, redirects, started);
+                        response.error = Some(
+                            "digest authentication failed: the origin returned 401 after the \
+                             authenticated retry; check the username and password"
+                                .to_string(),
+                        );
+                        return response;
+                    }
+                    match digest_retry_header(&hop, &sent.headers, username, password) {
+                        Ok(Some(authorization)) => {
+                            digest_header = Some(authorization);
+                            digest_retried = true;
+                            continue;
+                        }
+                        // No Digest challenge: leave the 401 as the final
+                        // response without retrying.
+                        Ok(None) => {}
+                        Err(error) => {
+                            let mut response = self.success(sent, hop.url, redirects, started);
+                            response.error = Some(format!("digest authentication failed: {error}"));
+                            return response;
+                        }
+                    }
+                }
+            }
 
             let Some(location) = redirect_location(&sent) else {
                 return self.success(sent, hop.url, redirects, started);
@@ -164,6 +254,9 @@ impl ApiClient {
                 // final response, like replay.
                 return self.success(sent, hop.url, redirects, started);
             }
+            // A new origin needs its own challenge/response.
+            digest_header = None;
+            digest_retried = false;
             redirects += 1;
         }
     }
@@ -217,6 +310,7 @@ impl ApiClient {
     async fn send_once(
         &self,
         hop: &Hop,
+        headers: &[(String, String)],
         timeout: Duration,
         http_version: &str,
         verify_tls: bool,
@@ -228,15 +322,32 @@ impl ApiClient {
 
         match http_version {
             "h1" => {
-                self.send_tcp(hop, &target, timeout, TimeoutTarget::H1, verify_tls)
-                    .await
+                self.send_tcp(
+                    hop,
+                    headers,
+                    &target,
+                    timeout,
+                    TimeoutTarget::H1,
+                    verify_tls,
+                )
+                .await
             }
             "h2" => {
-                self.send_tcp(hop, &target, timeout, TimeoutTarget::H2, verify_tls)
-                    .await
+                self.send_tcp(
+                    hop,
+                    headers,
+                    &target,
+                    timeout,
+                    TimeoutTarget::H2,
+                    verify_tls,
+                )
+                .await
             }
             "h3" => {
-                let Some(response) = self.try_h3(hop, &target, timeout, verify_tls).await? else {
+                let Some(response) = self
+                    .try_h3(hop, headers, &target, timeout, verify_tls)
+                    .await?
+                else {
                     bail!(
                         "no HTTP/3 target available for {}:{} (no SVCB/Alt-Svc advertisement)",
                         target.host,
@@ -247,12 +358,22 @@ impl ApiClient {
             }
             _ => {
                 if target.tls {
-                    if let Some(response) = self.try_h3(hop, &target, timeout, verify_tls).await? {
+                    if let Some(response) = self
+                        .try_h3(hop, headers, &target, timeout, verify_tls)
+                        .await?
+                    {
                         return Ok(response);
                     }
                 }
-                self.send_tcp(hop, &target, timeout, TimeoutTarget::Auto, verify_tls)
-                    .await
+                self.send_tcp(
+                    hop,
+                    headers,
+                    &target,
+                    timeout,
+                    TimeoutTarget::Auto,
+                    verify_tls,
+                )
+                .await
             }
         }
     }
@@ -261,6 +382,7 @@ impl ApiClient {
     async fn send_tcp(
         &self,
         hop: &Hop,
+        headers: &[(String, String)],
         target: &Target,
         timeout: Duration,
         mode: TimeoutTarget,
@@ -281,7 +403,7 @@ impl ApiClient {
 
         if target.tls && allow_h2 {
             if let Some(sender) = self.pool.h2(&key) {
-                match self.send_h2(&sender, hop, target, timeout).await? {
+                match self.send_h2(&sender, hop, headers, target, timeout).await? {
                     Some(response) => return Ok(response),
                     // Nothing was sent; the pooled connection died while idle.
                     None => self.pool.evict_h2(&key),
@@ -299,7 +421,7 @@ impl ApiClient {
         match negotiated {
             Negotiated::H2(sender) => {
                 self.pool.put_h2(key, sender.clone());
-                self.send_h2(&sender, hop, target, timeout)
+                self.send_h2(&sender, hop, headers, target, timeout)
                     .await?
                     .ok_or_else(|| anyhow!("h2 connection unavailable"))
             }
@@ -311,7 +433,7 @@ impl ApiClient {
                         target.port
                     );
                 }
-                self.send_h1(upstream, hop, target, timeout).await
+                self.send_h1(upstream, hop, headers, target, timeout).await
             }
         }
     }
@@ -320,6 +442,7 @@ impl ApiClient {
         &self,
         sender: &h2::client::SendRequest<Bytes>,
         hop: &Hop,
+        headers: &[(String, String)],
         target: &Target,
         timeout: Duration,
     ) -> Result<Option<SentResponse>> {
@@ -330,7 +453,7 @@ impl ApiClient {
                 host: &target.host,
                 port: target.port,
                 path: &target.path,
-                headers: &hop.headers,
+                headers,
                 body: &hop.body,
                 trailers: &[],
                 timeout,
@@ -347,10 +470,11 @@ impl ApiClient {
         &self,
         upstream: Upstream,
         hop: &Hop,
+        headers: &[(String, String)],
         target: &Target,
         timeout: Duration,
     ) -> Result<SentResponse> {
-        let head = build_h1_head(hop, target);
+        let head = build_h1_head(hop, headers, target);
         let mut stream = upstream;
         tokio::time::timeout(timeout, async {
             stream.write_all(head.as_bytes()).await?;
@@ -377,6 +501,7 @@ impl ApiClient {
     async fn try_h3(
         &self,
         hop: &Hop,
+        headers: &[(String, String)],
         target: &Target,
         timeout: Duration,
         verify_tls: bool,
@@ -406,7 +531,7 @@ impl ApiClient {
                         connect_port: candidate.port,
                         connect_addresses: &candidate.addresses,
                         path: &target.path,
-                        headers: &hop.headers,
+                        headers,
                         body: &hop.body,
                         trailers: &[],
                         timeout,
@@ -563,14 +688,79 @@ enum TimeoutTarget {
 }
 
 /// A parsed and validated API request.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RequestSpec {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    /// Request body bytes after `raw`/`json`/`base64` decoding.
+    /// Request body bytes after `raw`/`json`/`base64`/`graphql` decoding or
+    /// multipart assembly.
     pub body: Vec<u8>,
+    /// Resolved auth. Basic/Bearer/API-key arrive as headers; only Digest is
+    /// interpreted here.
+    pub auth: RequestAuth,
+    /// Cookie-jar namespace (collection or environment id).
+    pub context_id: String,
     pub settings: RequestSettings,
+}
+
+// Redact credential-bearing headers and the Digest password so a stray debug
+// log can never print a secret.
+impl std::fmt::Debug for RequestSpec {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RequestSpec")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("headers", &RedactedHeaders(&self.headers))
+            .field("body_len", &self.body.len())
+            .field("auth", &self.auth)
+            .field("context_id", &self.context_id)
+            .field("settings", &self.settings)
+            .finish()
+    }
+}
+
+struct RedactedHeaders<'a>(&'a [(String, String)]);
+
+impl std::fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut list = formatter.debug_list();
+        for (name, value) in self.0 {
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+            ) {
+                list.entry(&format!("{name}: [redacted]"));
+            } else {
+                list.entry(&format!("{name}: {value}"));
+            }
+        }
+        list.finish()
+    }
+}
+
+/// Authentication that the transport itself must perform.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub enum RequestAuth {
+    #[default]
+    None,
+    /// RFC 7616 Digest; retried once on a matching 401.
+    Digest { username: String, password: String },
+}
+
+// Never render the password, even through `{:?}` of a whole RequestSpec.
+impl std::fmt::Debug for RequestAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => formatter.write_str("None"),
+            Self::Digest { username, .. } => formatter
+                .debug_struct("Digest")
+                .field("username", username)
+                .field("password", &"[redacted]")
+                .finish(),
+        }
+    }
 }
 
 /// Per-request execution settings.
@@ -582,6 +772,8 @@ pub struct RequestSettings {
     /// `auto`, `h1`, `h2` or `h3`.
     pub http_version: String,
     pub verify_tls: bool,
+    /// Apply and persist cookies in the configured jar (default true).
+    pub cookies: bool,
 }
 
 impl Default for RequestSettings {
@@ -592,6 +784,7 @@ impl Default for RequestSettings {
             max_redirects: MAX_REDIRECTS,
             http_version: "auto".to_string(),
             verify_tls: true,
+            cookies: true,
         }
     }
 }
@@ -631,6 +824,10 @@ struct RawSpec {
     #[serde(default)]
     body: Option<RawBody>,
     #[serde(default)]
+    auth: Option<RawAuth>,
+    #[serde(default)]
+    context_id: Option<String>,
+    #[serde(default)]
     settings: Option<RawSettings>,
 }
 
@@ -653,6 +850,34 @@ struct RawBody {
     mode: String,
     text: String,
     base64: String,
+    multipart: Option<RawMultipart>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawMultipart {
+    fields: Vec<RawMultipartField>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawMultipartField {
+    name: String,
+    value: Option<String>,
+    path: Option<String>,
+    filename: Option<String>,
+    #[serde(alias = "contentType")]
+    content_type: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawAuth {
+    #[serde(rename = "type")]
+    kind: String,
+    username: String,
+    password: String,
+    token: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -668,17 +893,26 @@ struct RawSettings {
     http_version: Option<String>,
     #[serde(alias = "verifyTls")]
     verify_tls: Option<bool>,
+    cookies: Option<bool>,
 }
 
 impl RequestSpec {
-    /// Parse a JSON RequestSpec. Every malformed field is reported as a clear
-    /// error so the daemon can answer `INVALID_ARGUMENT`.
+    /// Parse a JSON RequestSpec with the default multipart body cap.
+    ///
+    /// Every malformed field is reported as a clear error so the daemon can
+    /// answer `INVALID_ARGUMENT`.
     pub fn parse(json: &str) -> Result<Self> {
-        let raw: RawSpec = serde_json::from_str(json).context("parse request spec JSON")?;
-        Self::from_raw(raw)
+        Self::parse_with_limits(json, MAX_MULTIPART_BODY_BYTES)
     }
 
-    fn from_raw(raw: RawSpec) -> Result<Self> {
+    /// Parse a JSON RequestSpec, clamping multipart bodies to `max_body_bytes`
+    /// (the daemon's `max_body_bytes`; `0` means the hard 64 MiB ceiling).
+    pub fn parse_with_limits(json: &str, max_body_bytes: usize) -> Result<Self> {
+        let raw: RawSpec = serde_json::from_str(json).context("parse request spec JSON")?;
+        Self::from_raw(raw, max_body_bytes)
+    }
+
+    fn from_raw(raw: RawSpec, max_body_bytes: usize) -> Result<Self> {
         let method = raw.method.trim();
         if method.is_empty() {
             bail!("request method is required");
@@ -716,18 +950,75 @@ impl RequestSpec {
         let body_bytes = match mode.as_str() {
             "" | "none" => Vec::new(),
             "raw" | "json" => {
-                if mode == "json"
-                    && !headers
-                        .iter()
-                        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-                {
+                if mode == "json" && !has_header(&headers, "content-type") {
                     headers.push(("content-type".to_string(), "application/json".to_string()));
                 }
                 body.text.into_bytes()
             }
             "base64" => decode_base64(&body.base64)?,
-            other => bail!("unsupported body mode {other:?} (expected none, raw, json or base64)"),
+            "graphql" => {
+                let value: serde_json::Value = serde_json::from_str(&body.text)
+                    .context("graphql body text is not valid JSON")?;
+                if !value.is_object() {
+                    bail!("graphql body text must be a JSON object such as {{\"query\":\"...\"}}");
+                }
+                if !has_header(&headers, "content-type") {
+                    headers.push(("content-type".to_string(), "application/json".to_string()));
+                }
+                body.text.into_bytes()
+            }
+            "multipart" => {
+                let multipart = body
+                    .multipart
+                    .ok_or_else(|| anyhow!("multipart body requires a `multipart.fields` list"))?;
+                let (bytes, content_type) = build_multipart(multipart, max_body_bytes)?;
+                set_header(&mut headers, "content-type", content_type);
+                bytes
+            }
+            other => bail!(
+                "unsupported body mode {other:?} (expected none, raw, json, base64, graphql or multipart)"
+            ),
         };
+
+        let auth = match raw.auth {
+            None => RequestAuth::None,
+            Some(auth) => {
+                let kind = auth.kind.trim().to_ascii_lowercase();
+                match kind.as_str() {
+                    "" | "none" => RequestAuth::None,
+                    // Resolved into headers by the desktop client; nothing for
+                    // the transport to do.
+                    "basic" | "bearer" | "api-key" | "apikey" => RequestAuth::None,
+                    "digest" => {
+                        if auth.username.trim().is_empty() {
+                            bail!("digest auth requires a username");
+                        }
+                        RequestAuth::Digest {
+                            username: auth.username,
+                            password: auth.password,
+                        }
+                    }
+                    other => bail!(
+                        "unsupported auth type {other:?} (expected none, basic, bearer, api-key or digest)"
+                    ),
+                }
+            }
+        };
+
+        let context_id = raw
+            .context_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        if context_id.len() > 128
+            || !context_id
+                .chars()
+                .all(|character| character.is_ascii_graphic())
+        {
+            bail!("context_id must be at most 128 printable ASCII characters");
+        }
 
         let settings = raw.settings.unwrap_or_default();
         let mut timeout_ms = settings.timeout_ms;
@@ -750,6 +1041,8 @@ impl RequestSpec {
             url: url.to_string(),
             headers,
             body: body_bytes,
+            auth,
+            context_id,
             settings: RequestSettings {
                 timeout_ms,
                 follow_redirects: settings.follow_redirects.unwrap_or(true),
@@ -759,9 +1052,72 @@ impl RequestSpec {
                     .min(MAX_REDIRECTS),
                 http_version,
                 verify_tls: settings.verify_tls.unwrap_or(true),
+                cookies: settings.cookies.unwrap_or(true),
             },
         })
     }
+}
+
+fn has_header(headers: &[(String, String)], name: &str) -> bool {
+    headers
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case(name))
+}
+
+fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
+    headers.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+    headers.push((name.to_string(), value));
+}
+
+/// Merge jar cookies into an existing user `Cookie` header without duplicating
+/// a name the caller set explicitly.
+fn merge_cookie_header(headers: &mut Vec<(String, String)>, jar_cookie: &str) {
+    if let Some((_, value)) = headers
+        .iter_mut()
+        .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+    {
+        let existing: Vec<String> = value
+            .split(';')
+            .filter_map(|pair| pair.split('=').next())
+            .map(|name| name.trim().to_string())
+            .collect();
+        for pair in jar_cookie.split("; ") {
+            let name = pair.split('=').next().unwrap_or_default().trim();
+            if name.is_empty() || existing.iter().any(|existing| existing == name) {
+                continue;
+            }
+            if !value.trim().is_empty() {
+                value.push_str("; ");
+            }
+            value.push_str(pair);
+        }
+    } else {
+        headers.push(("cookie".to_string(), jar_cookie.to_string()));
+    }
+}
+
+/// Build the Digest `Authorization` value for a 401, or `None` when the
+/// challenge is not Digest (never retry those).
+fn digest_retry_header(
+    hop: &Hop,
+    response_headers: &[(String, String)],
+    username: &str,
+    password: &str,
+) -> Result<Option<String>> {
+    let Some(challenge) =
+        api_digest::find_challenge(response_headers).map_err(|message| anyhow!("{message}"))?
+    else {
+        return Ok(None);
+    };
+    let target = split_target(&hop.url)?;
+    Ok(Some(api_digest::authorization(
+        &challenge,
+        username,
+        password,
+        &hop.method,
+        &target.path,
+        &api_digest::new_cnonce(),
+    )))
 }
 
 fn validate_header(name: &str, value: &str) -> Result<(String, String)> {
@@ -787,17 +1143,258 @@ fn decode_base64(encoded: &str) -> Result<Vec<u8>> {
         .context("body.base64 is not valid base64")
 }
 
+struct MultipartPart {
+    name: String,
+    filename: Option<String>,
+    content_type: Option<String>,
+    data: Vec<u8>,
+}
+
+/// Assemble a `multipart/form-data` body from inline values and files.
+///
+/// Files are read eagerly (bounded by [`MAX_MULTIPART_FILE_BYTES`] and the
+/// body cap) so the existing transports can send one buffered body.
+fn build_multipart(raw: RawMultipart, max_body_bytes: usize) -> Result<(Vec<u8>, String)> {
+    let total_cap = if max_body_bytes == 0 {
+        MAX_MULTIPART_BODY_BYTES
+    } else {
+        max_body_bytes.min(MAX_MULTIPART_BODY_BYTES)
+    };
+    let file_cap = MAX_MULTIPART_FILE_BYTES.min(total_cap);
+    let mut payload_bytes = 0usize;
+    let mut parts = Vec::with_capacity(raw.fields.len());
+
+    for (index, field) in raw.fields.into_iter().enumerate() {
+        let name = sanitize_part_value(field.name.trim());
+        if name.is_empty() {
+            bail!("multipart field {index} has no name");
+        }
+        let remaining = total_cap.saturating_sub(payload_bytes);
+        let (data, filename, content_type) = match field.path.as_deref() {
+            Some(path) if path.trim().is_empty() => {
+                bail!("multipart field {name:?} has an empty file path");
+            }
+            Some(path) => {
+                let path = path.trim();
+                let data = read_multipart_file(path, file_cap.min(remaining))?;
+                let filename = sanitize_filename(
+                    field
+                        .filename
+                        .as_deref()
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            std::path::Path::new(path)
+                                .file_name()
+                                .and_then(std::ffi::OsStr::to_str)
+                                .unwrap_or("file")
+                        }),
+                );
+                let content_type = match field.content_type {
+                    Some(content_type) => validate_content_type(&content_type)?,
+                    None => infer_content_type(&filename).to_string(),
+                };
+                (data, Some(filename), Some(content_type))
+            }
+            None => {
+                let value = field.value.unwrap_or_default();
+                let content_type = field
+                    .content_type
+                    .as_deref()
+                    .map(validate_content_type)
+                    .transpose()?;
+                (value.into_bytes(), None, content_type)
+            }
+        };
+        payload_bytes = payload_bytes.saturating_add(data.len());
+        if payload_bytes > total_cap {
+            bail!(
+                "multipart body exceeds the {total_cap} byte limit (field {name:?} is {} bytes)",
+                data.len()
+            );
+        }
+        parts.push(MultipartPart {
+            name,
+            filename,
+            content_type,
+            data,
+        });
+    }
+
+    // A random boundary that cannot occur in any field payload.
+    for _ in 0..8 {
+        let boundary = format!("----HTKFormBoundary{}", api_digest::new_cnonce());
+        let marker = format!("--{boundary}");
+        if parts
+            .iter()
+            .any(|part| contains_subslice(&part.data, marker.as_bytes()))
+        {
+            continue;
+        }
+        let body = assemble_multipart(&boundary, &parts);
+        if body.len() > total_cap {
+            bail!(
+                "multipart body is {} bytes; limit is {total_cap}",
+                body.len()
+            );
+        }
+        return Ok((body, format!("multipart/form-data; boundary={boundary}")));
+    }
+    bail!("could not generate a multipart boundary absent from the field payloads")
+}
+
+fn assemble_multipart(boundary: &str, parts: &[MultipartPart]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for part in parts {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(b"Content-Disposition: form-data; name=\"");
+        body.extend_from_slice(part.name.as_bytes());
+        body.push(b'"');
+        if let Some(filename) = &part.filename {
+            body.extend_from_slice(b"; filename=\"");
+            body.extend_from_slice(filename.as_bytes());
+            body.push(b'"');
+        }
+        body.extend_from_slice(b"\r\n");
+        if let Some(content_type) = &part.content_type {
+            body.extend_from_slice(b"Content-Type: ");
+            body.extend_from_slice(content_type.as_bytes());
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(&part.data);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+fn read_multipart_file(path: &str, cap: usize) -> Result<Vec<u8>> {
+    let path_ref = std::path::Path::new(path);
+    let metadata = std::fs::symlink_metadata(path_ref)
+        .with_context(|| format!("multipart file {path:?} is missing or unreadable"))?;
+    let declared_len = if metadata.file_type().is_symlink() {
+        // Follow symlinks but require a regular file whose target respects the
+        // same cap; the bounded read below guards a changing target.
+        let resolved = std::fs::canonicalize(path_ref)
+            .with_context(|| format!("multipart symlink {path:?} cannot be resolved"))?;
+        let target = std::fs::metadata(&resolved)
+            .with_context(|| format!("multipart symlink {path:?} is unreadable"))?;
+        if !target.is_file() {
+            bail!("multipart file {path:?} does not point to a regular file");
+        }
+        target.len()
+    } else {
+        if !metadata.is_file() {
+            bail!("multipart file {path:?} is not a regular file");
+        }
+        metadata.len()
+    };
+    if declared_len > cap as u64 {
+        bail!("multipart file {path:?} is {declared_len} bytes; the limit is {cap} bytes");
+    }
+    let file = std::fs::File::open(path_ref)
+        .with_context(|| format!("multipart file {path:?} is unreadable"))?;
+    let mut data = Vec::with_capacity(declared_len as usize);
+    file.take(cap as u64 + 1)
+        .read_to_end(&mut data)
+        .with_context(|| format!("read multipart file {path:?}"))?;
+    if data.len() > cap {
+        bail!("multipart file {path:?} grew beyond the {cap} byte limit while being read");
+    }
+    Ok(data)
+}
+
+/// Strip path components and characters that would break the
+/// `Content-Disposition` header or a saved filename.
+fn sanitize_filename(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let mut cleaned: String = base
+        .chars()
+        .map(|character| match character {
+            '"' | '\\' => '_',
+            character if character.is_control() => '_',
+            character => character,
+        })
+        .collect();
+    cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        return "file".to_string();
+    }
+    cleaned.chars().take(255).collect()
+}
+
+fn sanitize_part_value(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| match character {
+            '"' | '\\' => '_',
+            character if character.is_control() => '_',
+            character => character,
+        })
+        .collect()
+}
+
+fn validate_content_type(value: &str) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        bail!("multipart content_type must not be empty");
+    }
+    http::header::HeaderValue::from_str(value)
+        .with_context(|| format!("invalid multipart content_type {value:?}"))?;
+    Ok(value.to_string())
+}
+
+fn infer_content_type(filename: &str) -> &'static str {
+    let extension = filename
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "txt" | "log" => "text/plain",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "csv" => "text/csv",
+        "md" => "text/markdown",
+        "yaml" | "yml" => "application/yaml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "mp4" => "video/mp4",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
 #[derive(Debug, Clone)]
-struct Target {
-    tls: bool,
-    host: String,
-    port: u16,
+pub(crate) struct Target {
+    pub(crate) tls: bool,
+    pub(crate) host: String,
+    pub(crate) port: u16,
     /// Origin-form target including the query, e.g. `/a?b=1`.
-    path: String,
+    pub(crate) path: String,
 }
 
 /// Split an `http(s)://` URL into connection parameters and request target.
-fn split_target(url: &str) -> Result<Target> {
+pub(crate) fn split_target(url: &str) -> Result<Target> {
     let (tls, rest) = if let Some(rest) = url.strip_prefix("http://") {
         (false, rest)
     } else if let Some(rest) = url.strip_prefix("https://") {
@@ -890,7 +1487,7 @@ fn redirect_location(response: &SentResponse) -> Option<String> {
         .filter(|location| !location.is_empty())
 }
 
-fn build_h1_head(hop: &Hop, target: &Target) -> String {
+fn build_h1_head(hop: &Hop, headers: &[(String, String)], target: &Target) -> String {
     let default_port = if target.tls { 443 } else { 80 };
     let host = if target.host.contains(':') && !target.host.starts_with('[') {
         format!("[{}]", target.host)
@@ -903,7 +1500,7 @@ fn build_h1_head(hop: &Hop, target: &Target) -> String {
     } else {
         out.push_str(&format!("Host: {host}:{}\r\n", target.port));
     }
-    for (name, value) in &hop.headers {
+    for (name, value) in headers {
         out.push_str(name);
         out.push_str(": ");
         out.push_str(value);

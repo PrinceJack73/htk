@@ -167,7 +167,11 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         .unwrap_or_else(|| PathBuf::from("."));
     let api = Arc::new(ApiStore::open(&api_root)?);
     let api_client = ApiClient::new(Arc::clone(&pool), upstream_tls.clone())
-        .with_max_response_bytes(config.max_body_bytes);
+        .with_max_response_bytes(config.max_body_bytes)
+        .with_max_body_bytes(config.max_body_bytes)
+        .with_cookie_jar(Arc::new(htk_core::CookieJar::open(
+            api_root.join("api-cookies.json"),
+        )));
     let proxy_config = ProxyConfig {
         listen: config.proxy,
         ca,
@@ -1432,9 +1436,14 @@ impl CaptureService for Daemon {
         if document.trim().is_empty() {
             return Err(Status::invalid_argument("request document is required"));
         }
-        let spec = RequestSpec::parse(&document).map_err(|error| {
-            Status::invalid_argument(format!("invalid request spec: {error:#}"))
-        })?;
+        let parse_document = document.clone();
+        let max_body_bytes = self.api_client.max_body_bytes();
+        let spec = tokio::task::spawn_blocking(move || {
+            RequestSpec::parse_with_limits(&parse_document, max_body_bytes)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("request parse task failed: {error}")))?
+        .map_err(|error| Status::invalid_argument(format!("invalid request spec: {error:#}")))?;
 
         let started_at_unix_ms = chrono::Utc::now().timestamp_millis();
         let response = self.api_client.send(&spec).await;
