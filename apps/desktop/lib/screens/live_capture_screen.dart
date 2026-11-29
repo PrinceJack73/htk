@@ -3372,6 +3372,7 @@ class _SettingsPageState extends State<_SettingsPage> {
   final _maxFramePayloadBytes = TextEditingController();
   final _maxExchangePayloadBytes = TextEditingController();
   final _pauseTimeoutSecs = TextEditingController();
+  final _pauseBodyLimitBytes = TextEditingController();
   final _h3Listen = TextEditingController();
   final _upstreamCas = TextEditingController();
   final _maxBodyBytes = TextEditingController();
@@ -3395,6 +3396,7 @@ class _SettingsPageState extends State<_SettingsPage> {
       _maxFramePayloadBytes,
       _maxExchangePayloadBytes,
       _pauseTimeoutSecs,
+      _pauseBodyLimitBytes,
       _h3Listen,
       _upstreamCas,
       _maxBodyBytes,
@@ -3410,6 +3412,7 @@ class _SettingsPageState extends State<_SettingsPage> {
     _maxFramePayloadBytes.text = '${settings.maxFramePayloadBytes}';
     _maxExchangePayloadBytes.text = '${settings.maxExchangePayloadBytes}';
     _pauseTimeoutSecs.text = '${settings.pauseTimeoutSecs}';
+    _pauseBodyLimitBytes.text = '${settings.pauseBodyLimitBytes}';
     _h3Listen.text = settings.h3Listen;
     _upstreamCas.text = settings.upstreamCas.join('\n');
     _maxBodyBytes.text = '${settings.maxBodyBytes}';
@@ -3450,12 +3453,14 @@ class _SettingsPageState extends State<_SettingsPage> {
     final maxFramePayloadBytes = read(_maxFramePayloadBytes);
     final maxExchangePayloadBytes = read(_maxExchangePayloadBytes);
     final pauseTimeoutSecs = read(_pauseTimeoutSecs);
+    final pauseBodyLimitBytes = read(_pauseBodyLimitBytes);
     final maxBodyBytes = read(_maxBodyBytes);
     if (maxSessions == null ||
         maxSessionExchanges == null ||
         maxFramePayloadBytes == null ||
         maxExchangePayloadBytes == null ||
         pauseTimeoutSecs == null ||
+        pauseBodyLimitBytes == null ||
         maxBodyBytes == null) {
       setState(() {
         _error = 'Every numeric setting must be a whole number';
@@ -3470,6 +3475,7 @@ class _SettingsPageState extends State<_SettingsPage> {
       maxFramePayloadBytes: maxFramePayloadBytes,
       maxExchangePayloadBytes: maxExchangePayloadBytes,
       pauseTimeoutSecs: pauseTimeoutSecs,
+      pauseBodyLimitBytes: pauseBodyLimitBytes,
       h3Listen: _h3Listen.text.trim(),
       upstreamCas: [
         for (final line in _upstreamCas.text.split(RegExp(r'[\n,]')))
@@ -3632,6 +3638,13 @@ class _SettingsPageState extends State<_SettingsPage> {
                         label: 'Breakpoint timeout (s)',
                         hint: '1-3600',
                         controller: _pauseTimeoutSecs,
+                        enabled: editable && !_saving,
+                      ),
+                      _SettingsField(
+                        key: const ValueKey('settings-pause-body-limit'),
+                        label: 'Breakpoint body bytes',
+                        hint: 'buffered response body cap; 0 keeps none',
+                        controller: _pauseBodyLimitBytes,
                         enabled: editable && !_saving,
                       ),
                       _SettingsField(

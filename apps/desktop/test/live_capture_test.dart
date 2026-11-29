@@ -3972,6 +3972,7 @@ void main() {
       ),
       '127.0.0.1:9443',
     );
+    await tester.ensureVisible(find.byKey(const ValueKey('settings-save')));
     await tester.tap(find.byKey(const ValueKey('settings-save')));
     await tester.pump();
     await tester.pump();
