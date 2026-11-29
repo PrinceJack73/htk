@@ -1,7 +1,8 @@
 # Phase 2 — desktop UI on the daemon
 
-Status: **spike complete** — the Flutter app reads live traffic from the daemon; the rest of
-the capture UI still needs to be built out.
+Status: **desktop v1 feature-complete** — live capture, inspection, search, filters, replay,
+rules/mocks, breakpoints, sessions/export and WebSocket/body tooling are wired; the remaining items
+below are follow-ups rather than missing core flows.
 
 ## What is connected
 
@@ -155,18 +156,16 @@ always re-check inside the built `.app`.
 
 ## Gaps
 
-- Only two screens: live list and inspector. Onboarding, cert wizard and replay/export UI are not wired.
-- Breakpoints: the rail badge polls `ListPaused` every 2 s, so the count can lag a resolve by up to one
-  tick (the panel itself updates immediately after resolving). Paused exchanges continue unchanged after
-  the configured timeout (`--pause-timeout-secs`, default 120 s). Response body overrides are UTF-8 text
-  and skip bodies larger than 10 MiB.
-- WebSocket rules apply delay/header/redirect actions to the h1 handshake; mocks are ignored for WebSockets.
-- WebSocket frames are captured with bounded payload blobs (1 MiB/frame, 32 MiB/exchange). The Frames tab
-  lists metadata + previews, filters by direction/kind/preview (full-payload search is not included), and
-  shows what has been flushed (~2/s); payload details are wired through `frame_detail_pane.dart`.
+- Navigation is still the single capture screen plus overlays (first-run panel, System, Sessions,
+  Rules, Paused): there is no separate onboarding route or certificate wizard beyond System.
+- Breakpoint badge polls `ListPaused` every 2 s, so the count can lag a resolve by one tick (the panel
+  updates immediately). Response overrides are UTF-8 or base64 and skip bodies larger than 10 MiB;
+  paused responses buffer up to 10 MiB and cannot stream while paused.
+- WebSocket payloads are bounded (1 MiB/frame, 32 MiB/exchange); the Frames text filter searches only the
+  256 B preview, and frames flush about twice a second. WebSocket mocks are scripted (text/base64 frames,
+  `close_after`); with `close_after=false` an h1 mock socket stays open until the peer closes or 60 s idle.
 - Captured duplicate header names are already collapsed by the model (last wins); added names are matched
   case-insensitively by the daemon.
-
 - Session history loads up to 500 exchanges per session; no pagination yet. Historical sessions can be
   renamed, deleted or exported HAR from the picker (the active session cannot be deleted).
 - A daemon restart still needs Retry (or the first-run panel); there is no background reconnect loop.
@@ -174,8 +173,12 @@ always re-check inside the built `.app`.
 - Search returns up to 500 matches and ignores live events until cleared; retention has no in-app controls
   yet (daemon flags only) and never trims the active session while it records.
 - Filters are client-side over the rows already loaded (live window or the search result batch); they do
-  not query the whole store, and saved views do not include the text-search query. Saved views are a local
-  UI preference, not exported or synced.
+  not query the whole store, and saved views do not include the text-search query.
+- Capture is best-effort under memory pressure: frame batches and body blobs are dropped whole when their
+  bounded queues are full (`dropped_frames()` / `dropped_bodies()` + throttled warnings), and exchanges
+  keep accurate byte counters without a body ref.
+- System integration is macOS-only; there is no tray/menu-bar mode, auto-update or signed distribution.
+- HTTP/3/QUIC and the mobile companion are separate tracks, not part of the desktop v1 scope.
 
 ## Next
 

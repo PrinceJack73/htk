@@ -53,6 +53,9 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | Peer-credential auth on UDS | replaces the bearer token on Unix; token stays for TCP |
 | Replay follow-ups | HTTPS verified manually against a public origin (h2-capable, forced to HTTP/1.1); redirect policy still open |
 | HAR follow-ups | `Content-Encoding` (gzip/br) decoding; `serverIPAddress`/`connection` from connect events |
+| Replay request trailers | replay still sends a Content-Length body and drops request trailers |
+| HTTP/3 / QUIC | client-facing and upstream h3, Alt-Svc discovery, and QPACK; separate adapter |
+| Upstream proxy chaining | CONNECT through a corporate proxy for origin connections |
 
 ## Gate reminders
 
