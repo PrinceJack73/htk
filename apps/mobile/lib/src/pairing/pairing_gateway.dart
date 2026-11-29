@@ -112,10 +112,7 @@ class PinnedPairingGateway implements PairingGateway {
         pairedAt: DateTime.now().toUtc(),
       );
     } on Object catch (error) {
-      throw classifyPairingClaimError(
-        error,
-        pinMismatch: _pin.sawMismatch,
-      );
+      throw classifyPairingClaimError(error, pinMismatch: _pin.sawMismatch);
     }
   }
 

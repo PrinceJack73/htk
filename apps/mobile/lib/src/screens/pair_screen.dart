@@ -8,11 +8,7 @@ import '../pairing/pairing_link.dart';
 import '../state/companion_controller.dart';
 
 class PairScreen extends StatefulWidget {
-  const PairScreen({
-    super.key,
-    required this.controller,
-    this.initialLink,
-  });
+  const PairScreen({super.key, required this.controller, this.initialLink});
 
   final CompanionController controller;
 

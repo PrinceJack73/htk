@@ -57,10 +57,7 @@ void main() {
 
     test('refuses to persist an empty token', () async {
       final store = SecureCompanionStore(keyValues: MemoryKeyValueStore());
-      expect(
-        () => store.save(testCompanion(token: '')),
-        throwsArgumentError,
-      );
+      expect(() => store.save(testCompanion(token: '')), throwsArgumentError);
     });
   });
 
@@ -144,10 +141,7 @@ void main() {
     });
 
     test('a pin mismatch takes priority over the transport error', () {
-      final failure = classifyError(
-        GrpcError.unavailable(),
-        pinMismatch: true,
-      );
+      final failure = classifyError(GrpcError.unavailable(), pinMismatch: true);
       expect(failure.failure, CompanionFailure.pinMismatch);
       expect(failure.message, contains('pinned fingerprint'));
     });
@@ -201,10 +195,7 @@ void main() {
     });
 
     test('reports truncation against the stored size', () {
-      final rendered = renderBody(
-        utf8.encode('abc'),
-        totalSize: 4096,
-      );
+      final rendered = renderBody(utf8.encode('abc'), totalSize: 4096);
       expect(rendered.truncated, isTrue);
       expect(rendered.note, contains('larger'));
     });
@@ -220,7 +211,13 @@ void main() {
       final pem = Fingerprint.derToPem(der);
       final fp = Fingerprint.ofBytes(der);
       expect(pemMatchesFingerprint(pem, fp), isTrue);
-      expect(pemMatchesFingerprint(pem, '0000000000000000000000000000000000000000000000000000000000000000'), isFalse);
+      expect(
+        pemMatchesFingerprint(
+          pem,
+          '0000000000000000000000000000000000000000000000000000000000000000',
+        ),
+        isFalse,
+      );
       expect(pemMatchesFingerprint('', fp), isFalse);
     });
   });

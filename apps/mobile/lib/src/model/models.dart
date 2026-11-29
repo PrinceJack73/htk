@@ -29,7 +29,11 @@ class SessionInfo {
   bool get isPaused => phase == SessionPhase.paused;
   bool get isOpen => isRecording || isPaused;
 
-  SessionInfo copyWith({SessionPhase? phase, int? requestCount, int? bytesCaptured}) {
+  SessionInfo copyWith({
+    SessionPhase? phase,
+    int? requestCount,
+    int? bytesCaptured,
+  }) {
     return SessionInfo(
       id: id,
       name: name,

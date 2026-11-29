@@ -1,12 +1,19 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:htk_companion/src/capture/capture_platform.dart';
+import 'package:htk_companion/src/capture/local_http_proxy.dart';
+import 'package:htk_companion/src/capture/proxy_tunnel.dart';
 import 'package:htk_companion/src/connection/companion_client.dart';
 import 'package:htk_companion/src/model/models.dart';
 import 'package:htk_companion/src/pairing/pairing_gateway.dart';
 import 'package:htk_companion/src/pairing/pairing_link.dart';
 import 'package:htk_companion/src/proto/htk.pb.dart';
 import 'package:htk_companion/src/storage/companion_store.dart';
+
+const testCaPem = '''-----BEGIN CERTIFICATE-----
+MIIBfakeCaCertificateForTestsOnly
+-----END CERTIFICATE-----''';
 
 StoredCompanion testCompanion({
   String host = '192.0.2.10',
@@ -19,7 +26,8 @@ StoredCompanion testCompanion({
     host: host,
     port: port,
     fingerprint: fingerprint,
-    certificatePem: '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n',
+    certificatePem:
+        '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n',
     token: token,
     deviceId: 'device-1',
     deviceName: 'Test iPhone',
@@ -91,6 +99,10 @@ class FakeCompanionClient implements CompanionClient {
   Object? exchangesError;
   Object? blobError;
   Object? pauseError;
+  Object? tunnelError;
+  Object? caError;
+  ProxyTunnel Function()? tunnelFactory;
+  String caPem = testCaPem;
   final StreamController<CaptureEvent> _events =
       StreamController<CaptureEvent>.broadcast();
 
@@ -100,6 +112,9 @@ class FakeCompanionClient implements CompanionClient {
   int resumeCalls = 0;
   int closeCalls = 0;
   int blobCalls = 0;
+  int tunnelCalls = 0;
+  int caCalls = 0;
+  final List<ProxyTunnel> tunnels = [];
   final List<String> blobRequests = [];
   bool closed = false;
 
@@ -167,7 +182,253 @@ class FakeCompanionClient implements CompanionClient {
   Future<void> close() async {
     closeCalls++;
     closed = true;
+    for (final tunnel in tunnels) {
+      await tunnel.dispose();
+    }
     await _events.close();
+  }
+
+  @override
+  Future<ProxyTunnel> openProxyTunnel() async {
+    tunnelCalls++;
+    final error = tunnelError;
+    if (error != null) throw error;
+    final tunnel = tunnelFactory?.call() ?? FakeProxyTunnel(echo: true);
+    tunnels.add(tunnel);
+    return tunnel;
+  }
+
+  @override
+  Future<String> getCaCertificatePem() async {
+    caCalls++;
+    final error = caError;
+    if (error != null) throw error;
+    return caPem;
+  }
+}
+
+/// A fake tunnel. With [echo], every sent chunk is returned to the client,
+/// which makes byte-exact proxy relay tests simple.
+class FakeProxyTunnel implements ProxyTunnel {
+  FakeProxyTunnel({this.echo = false, this.closeIncomingOnClose = true});
+
+  final bool echo;
+  final bool closeIncomingOnClose;
+  final StreamController<Uint8List> _incoming = StreamController<Uint8List>();
+  final BytesBuilder received = BytesBuilder(copy: true);
+  final Completer<void> _done = Completer<void>();
+  bool closed = false;
+  bool disposed = false;
+
+  @override
+  Stream<Uint8List> get incoming => _incoming.stream;
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  Future<void> send(List<int> data) async {
+    if (disposed) throw const ProxyTunnelException('closed');
+    received.add(data);
+    if (echo) addToClient(data);
+  }
+
+  void addToClient(List<int> data) {
+    if (!_incoming.isClosed) {
+      _incoming.add(Uint8List.fromList(data));
+    }
+  }
+
+  void fail(Object error) {
+    if (!_incoming.isClosed) _incoming.addError(error);
+    _finish();
+  }
+
+  Future<void> _finish() async {
+    if (!_incoming.isClosed) await _incoming.close();
+    if (!_done.isCompleted) _done.complete();
+  }
+
+  @override
+  Future<void> close() async {
+    closed = true;
+    if (closeIncomingOnClose) await _finish();
+  }
+
+  @override
+  Future<void> dispose() async {
+    disposed = true;
+    await _finish();
+  }
+}
+
+class FakeCaptureTunnelSource implements CaptureTunnelSource {
+  FakeCaptureTunnelSource({this.connected = true, this.caPem = testCaPem});
+
+  bool connected;
+  String caPem;
+  Object? tunnelError;
+  Object? caError;
+  ProxyTunnel Function()? tunnelFactory;
+
+  int openCalls = 0;
+  int caCalls = 0;
+  final List<ProxyTunnel> tunnels = [];
+
+  @override
+  bool get isConnected => connected;
+
+  @override
+  Future<ProxyTunnel> openTunnel() async {
+    openCalls++;
+    final error = tunnelError;
+    if (error != null) throw error;
+    if (!connected) {
+      throw const ProxyTunnelException('Connect to the desktop first.');
+    }
+    final tunnel = tunnelFactory?.call() ?? FakeProxyTunnel(echo: true);
+    tunnels.add(tunnel);
+    return tunnel;
+  }
+
+  @override
+  Future<String> fetchCaCertificatePem() async {
+    caCalls++;
+    final error = caError;
+    if (error != null) throw error;
+    return caPem;
+  }
+}
+
+class FakeCaptureProxy implements CaptureProxy {
+  FakeCaptureProxy({this.port = 50123});
+
+  @override
+  final int port;
+
+  @override
+  bool isRunning = false;
+
+  @override
+  int activeTunnels = 0;
+
+  int startCalls = 0;
+  int stopCalls = 0;
+
+  @override
+  Future<int> start({int port = 0}) async {
+    startCalls++;
+    isRunning = true;
+    return this.port;
+  }
+
+  @override
+  Future<void> stop() async {
+    stopCalls++;
+    isRunning = false;
+    activeTunnels = 0;
+  }
+}
+
+class FakeCapturePlatform implements CapturePlatform {
+  FakeCapturePlatform({
+    this.isAndroid = true,
+    this.supported = true,
+    this.message,
+    this.cachePath = '',
+    this.startError,
+    this.permissionError,
+    this.stopError,
+    this.statusError,
+    this.cacheError,
+    this.installError,
+    this.capabilityError,
+  });
+
+  @override
+  bool isAndroid;
+  bool supported;
+  String? message;
+  String cachePath;
+
+  VpnRuntimeStatus status = VpnRuntimeStatus.disabled;
+  Object? capabilityError;
+  Object? permissionError;
+  Object? startError;
+  Object? stopError;
+  Object? statusError;
+  Object? cacheError;
+  Object? installError;
+  bool permissionGranted = true;
+  int? startedPort;
+  String? installedPath;
+  void Function(int port)? onStartVpn;
+  void Function()? onStopVpn;
+  final List<String> calls = [];
+
+  @override
+  Future<CaptureCapabilities> capabilities() async {
+    calls.add('capabilities');
+    final error = capabilityError;
+    if (error != null) throw error;
+    return CaptureCapabilities(
+      android: isAndroid,
+      supported: supported,
+      message: message,
+    );
+  }
+
+  @override
+  Future<void> ensureVpnPermission() async {
+    calls.add('ensureVpnPermission');
+    final error = permissionError;
+    if (error != null) throw error;
+    if (!permissionGranted) {
+      throw const CapturePlatformException('VPN permission was not granted.');
+    }
+  }
+
+  @override
+  Future<void> startVpn(int port) async {
+    calls.add('startVpn:$port');
+    onStartVpn?.call(port);
+    final error = startError;
+    if (error != null) throw error;
+    startedPort = port;
+    status = VpnRuntimeStatus(state: VpnRuntimeState.active, port: port);
+  }
+
+  @override
+  Future<void> stopVpn() async {
+    calls.add('stopVpn');
+    onStopVpn?.call();
+    final error = stopError;
+    if (error != null) throw error;
+    status = VpnRuntimeStatus.disabled;
+  }
+
+  @override
+  Future<VpnRuntimeStatus> vpnStatus() async {
+    calls.add('vpnStatus');
+    final error = statusError;
+    if (error != null) throw error;
+    return status;
+  }
+
+  @override
+  Future<String> cacheDirectory() async {
+    calls.add('cacheDirectory');
+    final error = cacheError;
+    if (error != null) throw error;
+    return cachePath;
+  }
+
+  @override
+  Future<void> installCaCertificate(String path) async {
+    calls.add('installCaCertificate');
+    final error = installError;
+    if (error != null) throw error;
+    installedPath = path;
   }
 }
 

@@ -1890,3 +1890,28 @@ const ApiHistoryResponse$json = {
 final $typed_data.Uint8List apiHistoryResponseDescriptor = $convert.base64Decode(
     'ChJBcGlIaXN0b3J5UmVzcG9uc2USMQoHZW50cmllcxgBIAMoCzIXLmh0ay52MS5BcGlIaXN0b3'
     'J5RW50cnlSB2VudHJpZXMSFAoFdG90YWwYAiABKA1SBXRvdGFs');
+
+@$core.Deprecated('Use tunnelDataDescriptor instead')
+const TunnelData$json = {
+  '1': 'TunnelData',
+  '2': [
+    {'1': 'data', '3': 1, '4': 1, '5': 12, '10': 'data'},
+  ],
+};
+
+/// Descriptor for `TunnelData`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List tunnelDataDescriptor =
+    $convert.base64Decode('CgpUdW5uZWxEYXRhEhIKBGRhdGEYASABKAxSBGRhdGE=');
+
+@$core.Deprecated('Use caCertificateDescriptor instead')
+const CaCertificate$json = {
+  '1': 'CaCertificate',
+  '2': [
+    {'1': 'pem', '3': 1, '4': 1, '5': 12, '10': 'pem'},
+    {'1': 'path', '3': 2, '4': 1, '5': 9, '10': 'path'},
+  ],
+};
+
+/// Descriptor for `CaCertificate`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List caCertificateDescriptor = $convert.base64Decode(
+    'Cg1DYUNlcnRpZmljYXRlEhAKA3BlbRgBIAEoDFIDcGVtEhIKBHBhdGgYAiABKAlSBHBhdGg=');

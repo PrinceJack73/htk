@@ -37,7 +37,8 @@ class ConnectionBanner extends StatelessWidget {
         );
       case CompanionStatus.offline:
         return HtkBanner(
-          message: controller.lastError ?? 'Offline. The desktop is unreachable.',
+          message:
+              controller.lastError ?? 'Offline. The desktop is unreachable.',
           color: c.danger,
           icon: Icons.cloud_off_rounded,
           action: HtkIconButton(

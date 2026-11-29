@@ -41,8 +41,7 @@ abstract final class Fingerprint {
   static bool isValid(String input) => tryNormalize(input) != null;
 
   /// Lowercase hex SHA-256 of [bytes].
-  static String ofBytes(List<int> bytes) =>
-      sha256.convert(bytes).toString();
+  static String ofBytes(List<int> bytes) => sha256.convert(bytes).toString();
 
   /// Lowercase hex encoding (e.g. a raw fingerprint digest from the wire).
   static String hex(List<int> bytes) =>

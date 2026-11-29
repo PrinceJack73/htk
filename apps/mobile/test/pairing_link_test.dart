@@ -73,7 +73,11 @@ void main() {
           'htk://pair?host=a&port=70000&id=i&code=c&fp=$_shaAbc',
         ),
         throwsA(
-          isA<PairingException>().having((error) => error.field, 'field', 'port'),
+          isA<PairingException>().having(
+            (error) => error.field,
+            'field',
+            'port',
+          ),
         ),
       );
     });
@@ -116,7 +120,11 @@ void main() {
           fingerprint: _shaAbc,
         ),
         throwsA(
-          isA<PairingException>().having((error) => error.field, 'field', 'host'),
+          isA<PairingException>().having(
+            (error) => error.field,
+            'field',
+            'host',
+          ),
         ),
       );
       expect(
@@ -128,7 +136,11 @@ void main() {
           fingerprint: _shaAbc,
         ),
         throwsA(
-          isA<PairingException>().having((error) => error.field, 'field', 'port'),
+          isA<PairingException>().having(
+            (error) => error.field,
+            'field',
+            'port',
+          ),
         ),
       );
       expect(
@@ -152,7 +164,11 @@ void main() {
           fingerprint: _shaAbc,
         ),
         throwsA(
-          isA<PairingException>().having((error) => error.field, 'field', 'code'),
+          isA<PairingException>().having(
+            (error) => error.field,
+            'field',
+            'code',
+          ),
         ),
       );
     });
@@ -204,10 +220,7 @@ void main() {
     });
 
     test('formats grouped uppercase display form', () {
-      expect(
-        Fingerprint.format(_shaAbc).substring(0, 11),
-        'BA:78:16:BF',
-      );
+      expect(Fingerprint.format(_shaAbc).substring(0, 11), 'BA:78:16:BF');
     });
 
     test('rejects malformed PEM', () {

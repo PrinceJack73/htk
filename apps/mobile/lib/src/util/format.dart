@@ -31,7 +31,8 @@ String formatDuration(int milliseconds) {
   if (seconds < 60) return '${seconds.toStringAsFixed(seconds < 10 ? 2 : 1)} s';
   final minutes = milliseconds ~/ 60000;
   final rest = (milliseconds % 60000) ~/ 1000;
-  return '${minutes}m $rest' 's';
+  return '${minutes}m $rest'
+      's';
 }
 
 String formatClock(DateTime? time) {

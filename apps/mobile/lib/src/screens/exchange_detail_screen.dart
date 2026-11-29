@@ -66,9 +66,7 @@ class _ExchangeDetailScreenState extends State<ExchangeDetailScreen> {
                 title: exchange.host.isEmpty ? 'Exchange' : exchange.host,
                 subtitle: exchange.path,
                 onBack: () => Navigator.of(context).maybePop(),
-                actions: [
-                  HtkCopyButton(text: exchange.url, label: 'URL'),
-                ],
+                actions: [HtkCopyButton(text: exchange.url, label: 'URL')],
               ),
               ConnectionBanner(controller: controller),
               Padding(
@@ -83,16 +81,16 @@ class _ExchangeDetailScreenState extends State<ExchangeDetailScreen> {
                 child: switch (_tab) {
                   0 => _Overview(exchange: exchange),
                   1 => _HeadersTab(
-                      exchange: exchange,
-                      side: _headerSide,
-                      onSide: (value) => setState(() => _headerSide = value),
-                    ),
+                    exchange: exchange,
+                    side: _headerSide,
+                    onSide: (value) => setState(() => _headerSide = value),
+                  ),
                   _ => _BodyTab(
-                      controller: controller,
-                      exchange: exchange,
-                      side: _bodySide,
-                      onSide: (value) => setState(() => _bodySide = value),
-                    ),
+                    controller: controller,
+                    exchange: exchange,
+                    side: _bodySide,
+                    onSide: (value) => setState(() => _bodySide = value),
+                  ),
                 },
               ),
               if (exchange.failed && exchange.error != null)
@@ -152,7 +150,10 @@ class _Overview extends StatelessWidget {
             children: [
               Row(
                 children: [
-                  HtkBadge(text: methodLabel(exchange.method), color: methodColor),
+                  HtkBadge(
+                    text: methodLabel(exchange.method),
+                    color: methodColor,
+                  ),
                   const SizedBox(width: HtkSpace.x2),
                   HtkBadge(
                     text: exchange.failed ? 'ERROR' : exchange.statusLabel,
@@ -176,11 +177,7 @@ class _Overview extends StatelessWidget {
                 children: [
                   _fact(c, 'Duration', formatDuration(exchange.durationMs)),
                   const SizedBox(width: HtkSpace.x4),
-                  _fact(
-                    c,
-                    'Response',
-                    formatBytes(exchange.responseBodyBytes),
-                  ),
+                  _fact(c, 'Response', formatBytes(exchange.responseBodyBytes)),
                   const SizedBox(width: HtkSpace.x4),
                   _fact(c, 'Request', formatBytes(exchange.requestBodyBytes)),
                 ],
@@ -223,10 +220,7 @@ class _Overview extends StatelessWidget {
           children: [
             HtkCopyButton(text: exchange.url, label: 'Copy URL'),
             const SizedBox(width: HtkSpace.x2),
-            HtkCopyButton(
-              text: _curl(exchange),
-              label: 'Copy as cURL',
-            ),
+            HtkCopyButton(text: _curl(exchange), label: 'Copy as cURL'),
           ],
         ),
         const SizedBox(height: HtkSpace.x4),
@@ -421,10 +415,7 @@ class _BodyTab extends StatelessWidget {
             HtkSpace.x2,
           ),
           child: HtkSegmented(
-            values: [
-              'Request body',
-              'Response body',
-            ],
+            values: ['Request body', 'Response body'],
             selected: side,
             onSelected: onSide,
           ),

@@ -213,7 +213,9 @@ class _HtkButtonState extends State<HtkButton> {
         ),
       ),
     );
-    return widget.expand ? SizedBox(width: double.infinity, child: button) : button;
+    return widget.expand
+        ? SizedBox(width: double.infinity, child: button)
+        : button;
   }
 }
 
@@ -351,9 +353,7 @@ class HtkTextField extends StatelessWidget {
               isDense: true,
               hintText: hint,
               hintStyle: HtkType.body.copyWith(color: c.textTertiary),
-              contentPadding: const EdgeInsets.symmetric(
-                vertical: HtkSpace.x3,
-              ),
+              contentPadding: const EdgeInsets.symmetric(vertical: HtkSpace.x3),
             ),
           ),
         ),
@@ -416,10 +416,7 @@ class HtkBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(
-        horizontal: HtkSpace.x2,
-        vertical: 3,
-      ),
+      padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2, vertical: 3),
       decoration: BoxDecoration(
         color: filled ? color.withValues(alpha: 0.16) : Colors.transparent,
         border: Border.all(color: color.withValues(alpha: 0.55)),
@@ -605,7 +602,9 @@ class HtkBanner extends StatelessWidget {
       ),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.1),
-        border: Border(bottom: BorderSide(color: color.withValues(alpha: 0.35))),
+        border: Border(
+          bottom: BorderSide(color: color.withValues(alpha: 0.35)),
+        ),
       ),
       child: Row(
         children: [
@@ -760,10 +759,7 @@ class HtkSectionHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
     return Padding(
-      padding: const EdgeInsets.only(
-        top: HtkSpace.x5,
-        bottom: HtkSpace.x2,
-      ),
+      padding: const EdgeInsets.only(top: HtkSpace.x5, bottom: HtkSpace.x2),
       child: Row(
         children: [
           Expanded(
@@ -784,10 +780,7 @@ class HtkDivider extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      height: 1,
-      color: HtkTheme.of(context).c.hairline,
-    );
+    return Container(height: 1, color: HtkTheme.of(context).c.hairline);
   }
 }
 
@@ -833,17 +826,13 @@ class HtkBottomBar extends StatelessWidget {
                           Icon(
                             destinations[i].$1,
                             size: 22,
-                            color: selected == i
-                                ? c.signal
-                                : c.textTertiary,
+                            color: selected == i ? c.signal : c.textTertiary,
                           ),
                           const SizedBox(height: 2),
                           Text(
                             destinations[i].$2,
                             style: HtkType.label.copyWith(
-                              color: selected == i
-                                  ? c.signal
-                                  : c.textTertiary,
+                              color: selected == i ? c.signal : c.textTertiary,
                             ),
                           ),
                         ],

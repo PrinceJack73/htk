@@ -1,14 +1,17 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:fixnum/fixnum.dart';
 import 'package:grpc/grpc.dart';
 
+import '../capture/proxy_tunnel.dart';
 import '../model/models.dart';
 import '../proto/htk.pb.dart' as proto;
 import '../proto/htk.pbgrpc.dart' as rpc;
 import '../model/stored_companion.dart';
 import 'errors.dart';
+import 'grpc_proxy_tunnel.dart';
 import 'pinned_channel.dart';
 import 'proto_mapping.dart';
 
@@ -31,6 +34,13 @@ abstract class CompanionClient {
     int offset = 0,
     int length = 0,
   });
+
+  /// Opens one raw proxy-byte tunnel over the authenticated TLS connection.
+  Future<ProxyTunnel> openProxyTunnel();
+
+  /// Fetches the desktop CA certificate as PEM for user-CA installation.
+  Future<String> getCaCertificatePem();
+
   Future<void> close();
 }
 
@@ -75,9 +85,7 @@ class GrpcCompanionClient implements CompanionClient {
     timeout: const Duration(seconds: 30),
   );
 
-  CallOptions get _streamOptions => CallOptions(
-    metadata: authMetadata(_token),
-  );
+  CallOptions get _streamOptions => CallOptions(metadata: authMetadata(_token));
 
   CompanionException _classify(Object error) =>
       classifyError(error, pinMismatch: _pin.sawMismatch);
@@ -97,7 +105,9 @@ class GrpcCompanionClient implements CompanionClient {
         proto.ListSessionsRequest(limit: limit),
         options: _options,
       );
-      return [for (final session in response.sessions) sessionInfoFromProto(session)];
+      return [
+        for (final session in response.sessions) sessionInfoFromProto(session),
+      ];
     });
   }
 
@@ -140,10 +150,15 @@ class GrpcCompanionClient implements CompanionClient {
     );
     return stream.transform(
       StreamTransformer<proto.CaptureEvent, proto.CaptureEvent>.fromHandlers(
-        handleError: (Object error, StackTrace stack, EventSink<proto.CaptureEvent> sink) {
-          sink.addError(_classify(error), stack);
-          sink.close();
-        },
+        handleError:
+            (
+              Object error,
+              StackTrace stack,
+              EventSink<proto.CaptureEvent> sink,
+            ) {
+              sink.addError(_classify(error), stack);
+              sink.close();
+            },
       ),
     );
   }
@@ -184,6 +199,34 @@ class GrpcCompanionClient implements CompanionClient {
         options: _options,
       );
       return Uint8List.fromList(chunk.data);
+    });
+  }
+
+  @override
+  Future<ProxyTunnel> openProxyTunnel() async {
+    return GrpcProxyTunnel(
+      startCall: (request) =>
+          _stub.proxyTunnel(request, options: _streamOptions),
+      classify: _classify,
+    );
+  }
+
+  @override
+  Future<String> getCaCertificatePem() {
+    return _guard(() async {
+      final certificate = await _stub.getCaCertificate(
+        proto.Empty(),
+        options: _options,
+      );
+      final pem = utf8.decode(certificate.pem, allowMalformed: false).trim();
+      if (!pem.contains('-----BEGIN CERTIFICATE-----') ||
+          !pem.contains('-----END CERTIFICATE-----')) {
+        throw const CompanionException(
+          CompanionFailure.protocol,
+          'The desktop returned an invalid CA certificate.',
+        );
+      }
+      return pem;
     });
   }
 

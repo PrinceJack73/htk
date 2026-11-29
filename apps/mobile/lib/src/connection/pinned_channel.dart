@@ -111,10 +111,7 @@ class PinnedTls {
 }
 
 /// Verifies a PEM certificate returned by the desktop against the pin.
-CompanionException? verifyReturnedCertificate(
-  String pem,
-  String fingerprint,
-) {
+CompanionException? verifyReturnedCertificate(String pem, String fingerprint) {
   if (pem.trim().isEmpty) return null;
   if (Fingerprint.matchesPem(pem, fingerprint)) return null;
   return const CompanionException(

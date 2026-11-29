@@ -207,10 +207,7 @@ class _LiveScreenState extends State<LiveScreen> {
       itemCount: exchanges.length,
       itemBuilder: (context, index) {
         final exchange = exchanges[index];
-        return _ExchangeRow(
-          exchange: exchange,
-          onTap: () => _open(exchange),
-        );
+        return _ExchangeRow(exchange: exchange, onTap: () => _open(exchange));
       },
     );
   }
@@ -266,9 +263,7 @@ class _ExchangeRow extends StatelessWidget {
                   ),
                   const SizedBox(height: HtkSpace.x1),
                   HtkBadge(
-                    text: exchange.failed
-                        ? 'ERR'
-                        : exchange.statusLabel,
+                    text: exchange.failed ? 'ERR' : exchange.statusLabel,
                     color: statusColor,
                     filled: true,
                   ),
@@ -350,11 +345,7 @@ class _ExchangeRow extends StatelessWidget {
               ),
             ),
             const SizedBox(width: HtkSpace.x1),
-            Icon(
-              Icons.chevron_right_rounded,
-              size: 20,
-              color: c.textTertiary,
-            ),
+            Icon(Icons.chevron_right_rounded, size: 20, color: c.textTertiary),
           ],
         ),
       ),
@@ -396,7 +387,9 @@ class _StatsBar extends StatelessWidget {
           ),
           const SizedBox(width: HtkSpace.x3),
           Text(
-            formatBytes(stats.totalBytes > 0 ? stats.totalBytes : session.bytesCaptured),
+            formatBytes(
+              stats.totalBytes > 0 ? stats.totalBytes : session.bytesCaptured,
+            ),
             style: HtkType.numeric.copyWith(color: c.textSecondary),
           ),
           const SizedBox(width: HtkSpace.x3),

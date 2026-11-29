@@ -91,9 +91,7 @@ class PairingTarget {
       if (fp == null || fp.trim().isEmpty) 'fp',
     ];
     if (missing.isNotEmpty) {
-      throw PairingException(
-        'Pairing link is missing ${missing.join(', ')}.',
-      );
+      throw PairingException('Pairing link is missing ${missing.join(', ')}.');
     }
     return PairingTarget.fromFields(
       host: host!,

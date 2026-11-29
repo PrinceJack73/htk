@@ -1,0 +1,189 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:htk_companion/src/capture/capture_platform.dart';
+import 'package:htk_companion/src/capture/phone_capture_controller.dart';
+import 'package:htk_companion/src/design/widgets.dart';
+import 'package:htk_companion/src/screens/capture_screen.dart';
+import 'package:htk_companion/src/state/companion_controller.dart';
+import 'package:htk_companion/src/storage/companion_store.dart';
+
+import 'support/fakes.dart';
+import 'support/pump.dart';
+
+void main() {
+  testWidgets('Android capture card shows status, controls and CA steps', (
+    tester,
+  ) async {
+    final capture = PhoneCaptureController(
+      source: FakeCaptureTunnelSource(),
+      platform: FakeCapturePlatform(),
+      statusPollInterval: null,
+      proxyFactory: FakeCaptureProxy.new,
+    );
+    addTearDown(capture.dispose);
+    await capture.initialize();
+
+    await pumpScreen(tester, null, CaptureScreen(capture: capture));
+
+    expect(find.text('Capture phone traffic'), findsOneWidget);
+    expect(find.text('OFF'), findsOneWidget);
+    expect(find.text('Enable phone capture'), findsOneWidget);
+    expect(find.text('Install CA certificate'), findsOneWidget);
+    expect(find.text('HOW CAPTURE WORKS'), findsOneWidget);
+    expect(
+      find.textContaining('Pinned apps are not decrypted'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('iOS shows Android only for now', (tester) async {
+    final capture = PhoneCaptureController(
+      source: FakeCaptureTunnelSource(),
+      platform: FakeCapturePlatform(
+        isAndroid: false,
+        supported: false,
+        message: 'On-device capture is Android only for now.',
+      ),
+      statusPollInterval: null,
+      proxyFactory: FakeCaptureProxy.new,
+    );
+    addTearDown(capture.dispose);
+    await capture.initialize();
+
+    await pumpScreen(tester, null, CaptureScreen(capture: capture));
+
+    expect(find.text('Android only for now'), findsOneWidget);
+    expect(find.text('Enable phone capture'), findsNothing);
+    expect(find.textContaining('Remote capture'), findsOneWidget);
+  });
+
+  testWidgets('offline desktop disables enabling with an explanation', (
+    tester,
+  ) async {
+    final capture = PhoneCaptureController(
+      source: FakeCaptureTunnelSource(connected: false),
+      platform: FakeCapturePlatform(),
+      statusPollInterval: null,
+      proxyFactory: FakeCaptureProxy.new,
+    );
+    addTearDown(capture.dispose);
+    await capture.initialize();
+
+    await pumpScreen(tester, null, CaptureScreen(capture: capture));
+
+    final button = tester.widget<HtkButton>(
+      find.widgetWithText(HtkButton, 'Enable phone capture'),
+    );
+    expect(button.onPressed, isNull);
+    expect(
+      find.textContaining('Pair with the desktop and keep its remote access'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('enabling updates the card to capturing and shows the proxy', (
+    tester,
+  ) async {
+    final platform = FakeCapturePlatform();
+    final capture = PhoneCaptureController(
+      source: FakeCaptureTunnelSource(),
+      platform: platform,
+      statusPollInterval: null,
+      proxyFactory: FakeCaptureProxy.new,
+    );
+    addTearDown(capture.dispose);
+    await capture.initialize();
+
+    await pumpScreen(tester, null, CaptureScreen(capture: capture));
+    await tester.tap(find.text('Enable phone capture'));
+    await tester.pumpAndSettle();
+
+    expect(capture.phase, CapturePhase.active);
+    expect(find.text('CAPTURING'), findsOneWidget);
+    expect(find.text('Disable phone capture'), findsOneWidget);
+    expect(
+      find.text('Running on 127.0.0.1:${platform.startedPort}'),
+      findsOneWidget,
+    );
+    expect(find.text('Active (proxy-only)'), findsOneWidget);
+  });
+
+  testWidgets('install CA writes the PEM and reports the installer prompt', (
+    tester,
+  ) async {
+    String? writtenPath;
+    String? writtenPem;
+    final platform = FakeCapturePlatform(cachePath: '/cache');
+    final capture = PhoneCaptureController(
+      source: FakeCaptureTunnelSource(),
+      platform: platform,
+      statusPollInterval: null,
+      proxyFactory: FakeCaptureProxy.new,
+      writeCaFile: (path, pem) async {
+        writtenPath = path;
+        writtenPem = pem;
+      },
+    );
+    addTearDown(capture.dispose);
+    await capture.initialize();
+    await capture.installCaCertificate();
+
+    await pumpScreen(tester, null, CaptureScreen(capture: capture));
+
+    expect(capture.caState, CaptureCaState.promptOpened);
+    expect(writtenPath, '/cache/htk-ca.pem');
+    expect(writtenPem, contains('BEGIN CERTIFICATE'));
+    expect(platform.installedPath, writtenPath);
+    expect(platform.installedPath, isNotNull);
+    expect(
+      find.textContaining('Android opened the certificate installer'),
+      findsOneWidget,
+    );
+    expect(find.text('Install again'), findsOneWidget);
+  });
+
+  testWidgets('a failed enable shows a clear error', (tester) async {
+    final capture = PhoneCaptureController(
+      source: FakeCaptureTunnelSource(),
+      platform: FakeCapturePlatform(
+        startError: const CapturePlatformException('VPN refused'),
+      ),
+      statusPollInterval: null,
+      proxyFactory: FakeCaptureProxy.new,
+    );
+    addTearDown(capture.dispose);
+    await capture.initialize();
+
+    await pumpScreen(tester, null, CaptureScreen(capture: capture));
+    await tester.tap(find.text('Enable phone capture'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('ERROR'), findsOneWidget);
+    expect(find.textContaining('VPN refused'), findsOneWidget);
+  });
+
+  testWidgets('the app shell exposes the Capture tab after pairing', (
+    tester,
+  ) async {
+    final controller = CompanionController(
+      store: MemoryCompanionStore(testCompanion()),
+      clientFactory: (_) => FakeCompanionClient(),
+    );
+    addTearDown(controller.dispose);
+    await controller.start();
+    final capture = PhoneCaptureController(
+      source: FakeCaptureTunnelSource(),
+      platform: FakeCapturePlatform(),
+      statusPollInterval: null,
+      proxyFactory: FakeCaptureProxy.new,
+    );
+    addTearDown(capture.dispose);
+    await capture.initialize();
+
+    await pumpApp(tester, controller, capture: capture);
+    await tester.tap(find.text('Capture'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Capture phone traffic'), findsOneWidget);
+    expect(find.text('Enable phone capture'), findsOneWidget);
+  });
+}

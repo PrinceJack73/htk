@@ -162,92 +162,97 @@ void main() {
   });
 
   group('CompanionController live events', () {
-    test('builds rows from started, headers, body and completed events', () async {
-      final client = FakeCompanionClient();
-      final controller = CompanionController(
-        store: MemoryCompanionStore(testCompanion()),
-        clientFactory: (_) => client,
-      );
-      await controller.start();
-      await controller.selectSession(testSession());
-      expect(client.eventsCalls, 1);
+    test(
+      'builds rows from started, headers, body and completed events',
+      () async {
+        final client = FakeCompanionClient();
+        final controller = CompanionController(
+          store: MemoryCompanionStore(testCompanion()),
+          clientFactory: (_) => client,
+        );
+        await controller.start();
+        await controller.selectSession(testSession());
+        expect(client.eventsCalls, 1);
 
-      client.emit(
-        CaptureEvent(
-          started: ExchangeStarted(
-            exchangeId: 'e-1',
-            startedAtUnixMs: Int64(1000),
-            method: 'GET',
-            url: 'https://api.example.com/items?q=1',
-            httpVersion: 'h2',
-            tls: true,
+        client.emit(
+          CaptureEvent(
+            started: ExchangeStarted(
+              exchangeId: 'e-1',
+              startedAtUnixMs: Int64(1000),
+              method: 'GET',
+              url: 'https://api.example.com/items?q=1',
+              httpVersion: 'h2',
+              tls: true,
+            ),
           ),
-        ),
-      );
-      await settle();
+        );
+        await settle();
 
-      var row = controller.exchanges.single;
-      expect(row.method, 'GET');
-      expect(row.host, 'api.example.com');
-      expect(row.path, '/items?q=1');
-      expect(row.status, 0);
+        var row = controller.exchanges.single;
+        expect(row.method, 'GET');
+        expect(row.host, 'api.example.com');
+        expect(row.path, '/items?q=1');
+        expect(row.status, 0);
 
-      client.emit(
-        CaptureEvent(
-          headers: ExchangeHeaders(
-            exchangeId: 'e-1',
-            statusCode: 201,
-            requestHeaders: [Header(name: 'accept', value: 'application/json')],
-            responseHeaders: [
-              Header(name: 'content-type', value: 'application/json'),
-            ],
+        client.emit(
+          CaptureEvent(
+            headers: ExchangeHeaders(
+              exchangeId: 'e-1',
+              statusCode: 201,
+              requestHeaders: [
+                Header(name: 'accept', value: 'application/json'),
+              ],
+              responseHeaders: [
+                Header(name: 'content-type', value: 'application/json'),
+              ],
+            ),
           ),
-        ),
-      );
-      client.emit(
-        CaptureEvent(
-          body: BodyAvailable(
-            exchangeId: 'e-1',
-            kind: BodyKind.BODY_KIND_RESPONSE,
-            blob: BlobRef(blobId: 'blob-9', size: Int64(34)),
-            encodedBytes: Int64(34),
+        );
+        client.emit(
+          CaptureEvent(
+            body: BodyAvailable(
+              exchangeId: 'e-1',
+              kind: BodyKind.BODY_KIND_RESPONSE,
+              blob: BlobRef(blobId: 'blob-9', size: Int64(34)),
+              encodedBytes: Int64(34),
+            ),
           ),
-        ),
-      );
-      client.emit(
-        CaptureEvent(
-          completed: ExchangeCompleted(
-            exchangeId: 'e-1',
-            endedAtUnixMs: Int64(1250),
-            statusCode: 201,
-            responseBodyBytes: Int64(34),
-            responseBody: BlobRef(blobId: 'blob-9', size: Int64(34)),
+        );
+        client.emit(
+          CaptureEvent(
+            completed: ExchangeCompleted(
+              exchangeId: 'e-1',
+              endedAtUnixMs: Int64(1250),
+              statusCode: 201,
+              responseBodyBytes: Int64(34),
+              responseBody: BlobRef(blobId: 'blob-9', size: Int64(34)),
+            ),
           ),
-        ),
-      );
-      client.emit(
-        CaptureEvent(
-          stats: CaptureStats(
-            totalRequests: Int64(9),
-            totalBytes: Int64(4096),
-            activeConnections: 2,
-            droppedEvents: 1,
+        );
+        client.emit(
+          CaptureEvent(
+            stats: CaptureStats(
+              totalRequests: Int64(9),
+              totalBytes: Int64(4096),
+              activeConnections: 2,
+              droppedEvents: 1,
+            ),
           ),
-        ),
-      );
-      await settle();
+        );
+        await settle();
 
-      row = controller.exchanges.single;
-      expect(row.status, 201);
-      expect(row.requestHeaders.single.name, 'accept');
-      expect(row.responseHeaders.single.value, 'application/json');
-      expect(row.responseBody!.blobId, 'blob-9');
-      expect(row.responseBodyBytes, 34);
-      expect(row.durationMs, 250);
-      expect(row.completed, isTrue);
-      expect(controller.stats.totalRequests, 9);
-      expect(controller.stats.droppedEvents, 1);
-    });
+        row = controller.exchanges.single;
+        expect(row.status, 201);
+        expect(row.requestHeaders.single.name, 'accept');
+        expect(row.responseHeaders.single.value, 'application/json');
+        expect(row.responseBody!.blobId, 'blob-9');
+        expect(row.responseBodyBytes, 34);
+        expect(row.durationMs, 250);
+        expect(row.completed, isTrue);
+        expect(controller.stats.totalRequests, 9);
+        expect(controller.stats.droppedEvents, 1);
+      },
+    );
 
     test('reconnects with backoff after the stream drops', () async {
       final first = FakeCompanionClient();

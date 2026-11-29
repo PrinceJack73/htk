@@ -50,8 +50,7 @@ RenderedBody renderBody(
 
   final looksJson =
       mediaType.contains('json') ||
-      (trimmed.isNotEmpty &&
-          (trimmed.first == 0x7b || trimmed.first == 0x5b));
+      (trimmed.isNotEmpty && (trimmed.first == 0x7b || trimmed.first == 0x5b));
   if (looksJson) {
     final decoded = _decodeUtf8(bytes);
     if (decoded != null) {
@@ -63,7 +62,9 @@ RenderedBody renderBody(
           text: pretty,
           truncated: isTruncated,
           binary: false,
-          note: isTruncated ? 'Body is larger than the ${_kbLabel(bytes.length)} shown.' : null,
+          note: isTruncated
+              ? 'Body is larger than the ${_kbLabel(bytes.length)} shown.'
+              : null,
         );
       } on FormatException {
         // Invalid JSON: fall through to text/hex.
@@ -78,7 +79,9 @@ RenderedBody renderBody(
       text: text,
       truncated: isTruncated,
       binary: false,
-      note: isTruncated ? 'Body is larger than the ${_kbLabel(bytes.length)} shown.' : null,
+      note: isTruncated
+          ? 'Body is larger than the ${_kbLabel(bytes.length)} shown.'
+          : null,
     );
   }
 
@@ -130,7 +133,8 @@ Uint8List _trimAsciiWhitespace(Uint8List bytes) {
   return Uint8List.sublistView(bytes, start, end);
 }
 
-bool _isSpace(int byte) => byte == 0x20 || byte == 0x09 || byte == 0x0a || byte == 0x0d;
+bool _isSpace(int byte) =>
+    byte == 0x20 || byte == 0x09 || byte == 0x0a || byte == 0x0d;
 
 /// Classic offset / hex / ASCII dump, 16 bytes per row.
 String hexDump(Uint8List bytes) {
@@ -150,7 +154,9 @@ String hexDump(Uint8List bytes) {
     buffer.write(' ');
     for (var i = offset; i < end; i++) {
       final byte = bytes[i];
-      buffer.write(byte >= 0x20 && byte < 0x7f ? String.fromCharCode(byte) : '.');
+      buffer.write(
+        byte >= 0x20 && byte < 0x7f ? String.fromCharCode(byte) : '.',
+      );
     }
     if (end < bytes.length) buffer.write('\n');
   }

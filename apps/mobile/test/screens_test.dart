@@ -152,7 +152,10 @@ void main() {
 
     expect(find.text('Completed'), findsOneWidget);
     expect(find.text('h2'), findsOneWidget);
-    expect(find.textContaining('https://api.example.com/v1/items'), findsOneWidget);
+    expect(
+      find.textContaining('https://api.example.com/v1/items'),
+      findsOneWidget,
+    );
     expect(find.text('GET'), findsOneWidget);
     expect(find.text('200'), findsOneWidget);
 
@@ -173,10 +176,7 @@ void main() {
   ) async {
     final client = FakeCompanionClient(
       pages: {
-        'session-1': ExchangePage(
-          exchanges: [testExchange()],
-          total: 1,
-        ),
+        'session-1': ExchangePage(exchanges: [testExchange()], total: 1),
       },
     );
     final controller = CompanionController(
@@ -205,10 +205,7 @@ void main() {
   testWidgets('body fetch errors surface with a retry', (tester) async {
     final client = FakeCompanionClient(
       pages: {
-        'session-1': ExchangePage(
-          exchanges: [testExchange()],
-          total: 1,
-        ),
+        'session-1': ExchangePage(exchanges: [testExchange()], total: 1),
       },
     )..blobError = GrpcError.unavailable('gone');
     final controller = CompanionController(
@@ -272,8 +269,10 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(
-      find.text('BA:78:16:BF:8F:01:CF:EA:41:41:40:DE:5D:AE:22:23:B0:03:61:A3:'
-          '96:17:7A:9C:B4:10:FF:61:F2:00:15:AD'),
+      find.text(
+        'BA:78:16:BF:8F:01:CF:EA:41:41:40:DE:5D:AE:22:23:B0:03:61:A3:'
+        '96:17:7A:9C:B4:10:FF:61:F2:00:15:AD',
+      ),
       findsOneWidget,
     );
     expect(find.text('Pinned TLS'), findsOneWidget);

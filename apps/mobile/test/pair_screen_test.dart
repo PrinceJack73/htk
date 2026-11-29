@@ -73,8 +73,7 @@ void main() {
     final controller = CompanionController(
       store: MemoryCompanionStore(),
       clientFactory: (_) => FakeCompanionClient(),
-      pairingFactory: (_) =>
-          FakePairingGateway(
+      pairingFactory: (_) => FakePairingGateway(
         error: const CompanionException(
           CompanionFailure.rejected,
           'Code expired',
