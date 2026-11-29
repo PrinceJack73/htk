@@ -16,6 +16,7 @@ void main() {
     expect(settings.maxBodyBytes, 4096);
     expect(settings.h3Svcb, isTrue);
     expect(settings.h3ZeroRtt, isTrue);
+    expect(settings.h3Push, isTrue);
     expect(
       settings.maxSessionExchanges,
       AppSettings.defaults.maxSessionExchanges,
@@ -23,18 +24,25 @@ void main() {
   });
 
   test('parses and re-encodes the h3 discovery switches', () {
-    final off = AppSettings.parse('{"h3_svcb":"off","h3_0rtt":"off"}');
+    final off = AppSettings.parse(
+      '{"h3_svcb":"off","h3_0rtt":"off","h3_push":"off"}',
+    );
     expect(off, isNotNull);
     expect(off!.h3Svcb, isFalse);
     expect(off.h3ZeroRtt, isFalse);
+    expect(off.h3Push, isFalse);
 
     final document = jsonDecode(off.encode()) as Map;
     expect(document['h3_svcb'], 'off');
     expect(document['h3_0rtt'], 'off');
+    expect(document['h3_push'], 'off');
 
-    final on = AppSettings.parse('{"h3_svcb":true,"h3_0rtt":"on"}');
+    final on = AppSettings.parse(
+      '{"h3_svcb":true,"h3_0rtt":"on","h3_push":"on"}',
+    );
     expect(on!.h3Svcb, isTrue);
     expect(on.h3ZeroRtt, isTrue);
+    expect(on.h3Push, isTrue);
   });
 
   test('rejects malformed JSON instead of throwing', () {

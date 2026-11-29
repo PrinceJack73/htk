@@ -26,6 +26,7 @@ use crate::{
     proto::{
         frame::{self, Frame, PayloadLen, PushPromise},
         headers::Header,
+        push::PushId,
         stream::StreamType,
         varint::VarInt,
     },
@@ -102,6 +103,14 @@ where
     /// implementation to choose what stream or datagram to discard.
     accepted_streams: AcceptedStreams<C, B>,
     pending_recv_streams: Vec<Option<AcceptRecvStream<C::RecvStream, B>>>,
+    /// Accepted push streams waiting for their PUSH_PROMISE (and then for the
+    /// application to take them). Bounded by `config.push_queue_capacity`.
+    pending_pushes: Vec<(u64, FrameStream<C::RecvStream, B>)>,
+    /// Push IDs whose streams were accepted, to reject a duplicate stream.
+    seen_push_ids: std::collections::HashSet<u64>,
+    /// Set after the first over-capacity push so the log stays one line per
+    /// connection.
+    push_overflow_logged: bool,
     got_peer_settings: bool,
     pub(crate) handled_connection_error: Option<ConnectionError>,
     pub send_grease_frame: bool,
@@ -215,7 +224,52 @@ where
         self.qpack_streams.encoder_send = encoder_send;
 
         match control {
-            Ok(control) => Ok(control),
+            Ok(control) => {
+                // HTTPS server push: advertise the maximum push ID right
+                // after SETTINGS. MAX_PUSH_ID is only legal on the control
+                // stream, and a compliant server must not open a push stream
+                // with a larger ID (RFC 9114 section 7.2.7).
+                if let Some(max_push_id) = self.config.max_push_id {
+                    // PushId is a varint-bounded value; a larger configured
+                    // maximum is trimmed rather than starting a connection
+                    // that cannot complete its handshake.
+                    let max_push_id = max_push_id.min(VarInt::MAX.0);
+                    let push_id = PushId::try_from(max_push_id).map_err(|_| {
+                        self.handle_connection_error(InternalConnectionError::new(
+                            Code::H3_INTERNAL_ERROR,
+                            "invalid MAX_PUSH_ID".to_string(),
+                        ))
+                    })?;
+                    match stream::write(&mut self.control_send, Frame::MaxPushId(push_id)).await {
+                        Ok(()) => {}
+                        Err(StreamErrorIncoming::ConnectionErrorIncoming {
+                            connection_error,
+                        }) => {
+                            return Err(self.handle_connection_error(connection_error));
+                        }
+                        Err(StreamErrorIncoming::StreamTerminated { error_code }) => {
+                            return Err(self.handle_connection_error(
+                                InternalConnectionError::new(
+                                    Code::H3_CLOSED_CRITICAL_STREAM,
+                                    format!(
+                                        "control stream stopped while sending MAX_PUSH_ID: {}",
+                                        error_code
+                                    ),
+                                ),
+                            ));
+                        }
+                        Err(StreamErrorIncoming::Unknown(error)) => {
+                            return Err(self.handle_connection_error(
+                                InternalConnectionError::new(
+                                    Code::H3_CLOSED_CRITICAL_STREAM,
+                                    format!("sending MAX_PUSH_ID failed: {}", error),
+                                ),
+                            ));
+                        }
+                    }
+                }
+                Ok(control)
+            }
             Err(StreamErrorIncoming::ConnectionErrorIncoming { connection_error }) => {
                 Err(self.handle_connection_error(connection_error))
             }
@@ -309,6 +363,9 @@ where
             qpack_streams,
             handled_connection_error: None,
             pending_recv_streams: Vec::with_capacity(3),
+            pending_pushes: Vec::new(),
+            seen_push_ids: std::collections::HashSet::new(),
+            push_overflow_logged: false,
             got_peer_settings: false,
             send_grease_frame: config.send_grease,
             config,
@@ -464,6 +521,40 @@ where
                         )));
                     }
                 }
+                AcceptedRecvStream::Push(push_id, s) => {
+                    let push_id = VarInt::from(push_id).0;
+                    let Some(max_push_id) = self.config.max_push_id else {
+                        // Push was not advertised: a non-compliant server must
+                        // not be able to disturb anything else, so stop and
+                        // drop the stream.
+                        s.into_inner().stop_sending(Code::H3_REQUEST_CANCELLED.value());
+                        continue;
+                    };
+                    if push_id > max_push_id || self.seen_push_ids.contains(&push_id) {
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.6
+                        //# If a client receives a push ID that is larger than
+                        //# the maximum push ID ... it MUST treat this as a
+                        //# connection error of type H3_ID_ERROR.
+                        return Err(self.handle_connection_error(InternalConnectionError::new(
+                            Code::H3_ID_ERROR,
+                            format!("push stream with unexpected id {push_id}"),
+                        )));
+                    }
+                    if self.pending_pushes.len() >= self.config.push_queue_capacity {
+                        if !self.push_overflow_logged {
+                            self.push_overflow_logged = true;
+                            #[cfg(feature = "tracing")]
+                            warn!(
+                                capacity = self.config.push_queue_capacity,
+                                "dropping server pushes over the configured queue"
+                            );
+                        }
+                        s.into_inner().stop_sending(Code::H3_REQUEST_CANCELLED.value());
+                        continue;
+                    }
+                    self.seen_push_ids.insert(push_id);
+                    self.pending_pushes.push((push_id, s));
+                }
                 AcceptedRecvStream::WebTransportUni(id, s)
                     if self.config.settings.enable_webtransport =>
                 {
@@ -502,6 +593,26 @@ where
         self.pending_recv_streams.retain(|s| s.is_some());
 
         Ok(())
+    }
+
+    /// Take accepted push streams whose `PUSH_PROMISE` has been recorded.
+    ///
+    /// Streams without a promise stay buffered (a compliant server sends the
+    /// promise first, but the two can arrive in either order for the client).
+    pub(crate) fn drain_ready_pushes(
+        &mut self,
+    ) -> Vec<(u64, FrameStream<C::RecvStream, B>)> {
+        let mut ready = Vec::new();
+        let mut index = 0;
+        while index < self.pending_pushes.len() {
+            let push_id = self.pending_pushes[index].0;
+            if self.shared.push().promised(push_id).is_some() {
+                ready.push(self.pending_pushes.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        ready
     }
 
     /// Waits for the control stream to be received and reads subsequent frames.
@@ -845,6 +956,109 @@ impl<S, B> ConnectionState for RequestStream<S, B> {
 
 impl<S, B> CloseStream for RequestStream<S, B> {}
 
+impl<S, B> RequestStream<S, B> {
+    /// Validate and record a PUSH_PROMISE seen on this request stream.
+    ///
+    /// When push was not advertised the promise is ignored, preserving the
+    /// safe "tolerate a non-compliant origin" behaviour. Once advertised, an
+    /// over-limit or conflicting ID is a connection error as required by
+    /// RFC 9114 §7.2.5.
+    pub(crate) fn on_push_promise(
+        &mut self,
+        promise: PushPromise,
+    ) -> Result<(), StreamError>
+    where
+        S: quic::RecvStream,
+    {
+        let (enabled, max_push_id) = {
+            let push = self.conn_state.push();
+            (push.enabled(), push.max_push_id())
+        };
+        if !enabled {
+            return Ok(());
+        }
+        let push_id = promise.id();
+        if max_push_id.is_some_and(|max| push_id > max) {
+            return Err(self.handle_connection_error_on_stream(InternalConnectionError::new(
+                Code::H3_ID_ERROR,
+                format!("PUSH_PROMISE id {push_id} exceeds MAX_PUSH_ID"),
+            )));
+        }
+
+        let mut encoded = promise.encoded().clone();
+        let decoded = match qpack::decode_stateless(&mut encoded, self.max_field_section_size) {
+            Ok(decoded) => decoded,
+            Err(qpack::DecoderError::HeaderTooLong(_)) => {
+                return Err(self.handle_connection_error_on_stream(InternalConnectionError::new(
+                    Code::H3_MESSAGE_ERROR,
+                    "PUSH_PROMISE headers exceed the configured limit".to_string(),
+                )));
+            }
+            Err(_) => {
+                return Err(self.handle_connection_error_on_stream(InternalConnectionError::new(
+                    Code::QPACK_DECOMPRESSION_FAILED,
+                    "failed to decode PUSH_PROMISE headers".to_string(),
+                )));
+            }
+        };
+
+        let qpack::Decoded { fields, .. } = decoded;
+        let (method, uri, protocol, headers) = Header::try_from(fields)
+            .map_err(|_| {
+                self.handle_connection_error_on_stream(InternalConnectionError::new(
+                    Code::H3_MESSAGE_ERROR,
+                    "malformed PUSH_PROMISE request headers".to_string(),
+                ))
+            })?
+            .into_request_parts()
+            .map_err(|_| {
+                self.handle_connection_error_on_stream(InternalConnectionError::new(
+                    Code::H3_MESSAGE_ERROR,
+                    "invalid PUSH_PROMISE request headers".to_string(),
+                ))
+            })?;
+
+        let mut request = http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(())
+            .map_err(|_| {
+                self.handle_connection_error_on_stream(InternalConnectionError::new(
+                    Code::H3_MESSAGE_ERROR,
+                    "invalid PUSH_PROMISE request".to_string(),
+                ))
+            })?;
+        *request.headers_mut() = headers;
+        if let Some(protocol) = protocol {
+            request.extensions_mut().insert(protocol);
+        }
+
+        match self
+            .conn_state
+            .push()
+            .record(push_id, self.stream.id(), request)
+        {
+            Ok(()) => {
+                // Push streams may have been accepted before the promise was
+                // read; wake the connection driver so it can hand them to the
+                // application now that the promised request is known.
+                self.waker().wake();
+                Ok(())
+            }
+            Err(crate::shared_state::PushPromiseError::IdTooLarge) => Err(self
+                .handle_connection_error_on_stream(InternalConnectionError::new(
+                    Code::H3_ID_ERROR,
+                    format!("PUSH_PROMISE id {push_id} exceeds MAX_PUSH_ID"),
+                ))),
+            Err(crate::shared_state::PushPromiseError::Mismatch) => Err(self
+                .handle_connection_error_on_stream(InternalConnectionError::new(
+                    Code::H3_GENERAL_PROTOCOL_ERROR,
+                    format!("PUSH_PROMISE id {push_id} was promised twice with different headers"),
+                ))),
+        }
+    }
+}
+
 impl<S, B> RequestStream<S, B>
 where
     S: quic::RecvStream,
@@ -872,7 +1086,10 @@ where
                     // PUSH_PROMISE is valid on a request stream. This client does
                     // not surface server push, so ignore the promise and keep
                     // reading the main response instead of failing the connection.
-                    Ok(Some(Frame::PushPromise(_))) => continue,
+                    Ok(Some(Frame::PushPromise(promise))) => {
+                        self.on_push_promise(promise)?;
+                        continue;
+                    }
                     // Stop at the DATA header; `poll_data` below consumes the body.
                     Ok(Some(Frame::Data { .. })) => break,
                     Ok(Some(other_frame)) => {
@@ -933,7 +1150,10 @@ where
                     }
                     Ok(None) => return Poll::Ready(Ok(None)),
                     Ok(Some(Frame::Headers(encoded))) => break encoded,
-                    Ok(Some(Frame::PushPromise(_))) => continue,
+                    Ok(Some(Frame::PushPromise(promise))) => {
+                        self.on_push_promise(promise)?;
+                        continue;
+                    }
                     Ok(Some(other_frame)) => {
                         //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
                         //# Receipt of an invalid sequence of frames MUST be treated as a

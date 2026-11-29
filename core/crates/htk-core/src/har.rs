@@ -472,6 +472,7 @@ mod tests {
             request_body_bytes: 0,
             response_body_bytes: 0,
             client: "127.0.0.1:5000".to_string(),
+            parent_exchange_id: None,
             session_id: Some("sess_demo".to_string()),
             request_body: None,
             response_body: None,

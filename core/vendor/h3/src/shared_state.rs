@@ -2,12 +2,104 @@
 
 use std::{
     borrow::Cow,
-    sync::{atomic::AtomicBool, OnceLock},
+    collections::HashMap,
+    sync::{atomic::AtomicBool, Mutex, OnceLock},
 };
 
 use futures_util::task::AtomicWaker;
 
-use crate::{config::Settings, error::internal_error::ErrorOrigin};
+use crate::{config::Settings, error::internal_error::ErrorOrigin, quic::StreamId};
+
+/// Why a `PUSH_PROMISE` could not be recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PushPromiseError {
+    /// The push ID is greater than the advertised `MAX_PUSH_ID`.
+    IdTooLarge,
+    /// The same push ID was promised again with different request headers.
+    Mismatch,
+}
+
+/// A request promised by the server and the request stream it arrived on.
+#[derive(Debug, Clone)]
+pub(crate) struct PromisedPush {
+    pub(crate) parent: StreamId,
+    pub(crate) request: http::Request<()>,
+}
+
+/// Client-side server-push bookkeeping shared by request streams and the
+/// connection driver.
+#[derive(Debug, Default)]
+pub(crate) struct PushState {
+    /// `Some(max)` once the client advertised `MAX_PUSH_ID`.
+    max_push_id: Option<u64>,
+    /// Promised requests, keyed by push ID.
+    promised: Mutex<HashMap<u64, PromisedPush>>,
+}
+
+impl PushState {
+    pub(crate) fn new(max_push_id: Option<u64>) -> Self {
+        Self {
+            max_push_id,
+            promised: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.max_push_id.is_some()
+    }
+
+    pub(crate) fn max_push_id(&self) -> Option<u64> {
+        self.max_push_id
+    }
+
+    pub(crate) fn promised(&self, push_id: u64) -> Option<PromisedPush> {
+        self.promised
+            .lock()
+            .expect("push promise mutex")
+            .get(&push_id)
+            .cloned()
+    }
+
+    /// Number of promises seen on one parent request stream.
+    pub(crate) fn promised_for(&self, parent: StreamId) -> usize {
+        self.promised
+            .lock()
+            .expect("push promise mutex")
+            .values()
+            .filter(|promise| promise.parent == parent)
+            .count()
+    }
+
+    /// Record a promise. A duplicate with identical headers is ignored; a
+    /// duplicate with different headers is a protocol error (RFC 9114
+    /// §7.2.5), as is an ID above the advertised maximum.
+    pub(crate) fn record(
+        &self,
+        push_id: u64,
+        parent: StreamId,
+        request: http::Request<()>,
+    ) -> Result<(), PushPromiseError> {
+        if let Some(max) = self.max_push_id {
+            if push_id > max {
+                return Err(PushPromiseError::IdTooLarge);
+            }
+        }
+        let mut promised = self.promised.lock().expect("push promise mutex");
+        if let Some(existing) = promised.get(&push_id) {
+            let same = existing.parent == parent
+                && existing.request.method() == request.method()
+                && existing.request.uri() == request.uri()
+                && existing.request.headers() == request.headers();
+            return if same {
+                Ok(())
+            } else {
+                Err(PushPromiseError::Mismatch)
+            };
+        }
+        promised.insert(push_id, PromisedPush { parent, request });
+        Ok(())
+    }
+}
 
 #[derive(Debug)]
 /// This struct represents the shared state of the h3 connection and the stream structs
@@ -20,6 +112,8 @@ pub struct SharedState {
     closing: AtomicBool,
     /// Waker for the connection
     waker: AtomicWaker,
+    /// Client server-push state
+    push: PushState,
 }
 
 impl Default for SharedState {
@@ -29,7 +123,22 @@ impl Default for SharedState {
             connection_error: OnceLock::new(),
             closing: AtomicBool::new(false),
             waker: AtomicWaker::new(),
+            push: PushState::default(),
         }
+    }
+}
+
+impl SharedState {
+    /// Shared state whose client advertises `MAX_PUSH_ID(max_push_id)`.
+    pub(crate) fn with_push(max_push_id: Option<u64>) -> Self {
+        Self {
+            push: PushState::new(max_push_id),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn push(&self) -> &PushState {
+        &self.push
     }
 }
 

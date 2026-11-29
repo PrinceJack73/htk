@@ -110,9 +110,11 @@ where
                         "Stream finished without receiving response headers".to_string(),
                     ))
                 })?;
-            // A PUSH_PROMISE may precede the response HEADERS. This client does
-            // not surface server push; skip it instead of failing the exchange.
-            if matches!(frame, Frame::PushPromise(_)) {
+            // A PUSH_PROMISE may precede the response HEADERS. Validate and
+            // record it (or ignore it when push was not advertised), then keep
+            // reading the response.
+            if let Frame::PushPromise(promise) = frame {
+                self.inner.on_push_promise(promise)?;
                 continue;
             }
             break frame;
@@ -239,6 +241,17 @@ where
     /// Returns the underlying stream id
     pub fn id(&self) -> StreamId {
         self.inner.stream.id()
+    }
+
+    /// Number of `PUSH_PROMISE` frames read on this request stream so far.
+    ///
+    /// Callers can use this after the response has been consumed to decide
+    /// whether to wait for pushed responses at all.
+    pub fn push_promise_count(&self) -> usize {
+        self.inner
+            .conn_state
+            .push()
+            .promised_for(self.inner.stream.id())
     }
 }
 

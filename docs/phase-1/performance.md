@@ -136,11 +136,11 @@ address family).
 | Request body | **streamed** on all three client paths; `h3_upstream::StreamingRequest` sends QUIC DATA and trailers, and the buffered `send_request` remains for rules that need the whole body. A `BodyTee` retains at most `max_body_bytes` for capture while the stream itself is uncapped |
 | Response body | streamed back to the h1/h2/h3 client as DATA arrives; no buffering |
 | Response trailers | h3 trailers become h1 chunked trailers (h3 client: h3 trailers); a Content-Length response keeps them in the capture only |
-| Capture | `protocol="h3"`, real `request_body_bytes`/`response_body_bytes`; the capture tee drops bodies over `max_body_bytes`, as elsewhere. Pushed responses are not captured |
+| Capture | `protocol="h3"`, real `request_body_bytes`/`response_body_bytes`; the capture tee drops bodies over `max_body_bytes`, as elsewhere. Pushed responses are captured as child exchanges (`parent_exchange_id`, protocol `h3`, client `h3-push`) |
 | Failure before HEADERS | the failed target (SVCB or Alt-Svc) is evicted; the next target is tried, then h1/h2 |
 | Failure after HEADERS | error returned; the request is not replayed |
 | Rule matches | only `mock`/`mock_websocket` stay local; body rewrites, pause_request/pause_response and response status/body overrides all work over h3 (buffered up to the 10 MiB override cap). WebSocket upgrades use h3 when a target is fresh (RFC 9220 extended CONNECT) and otherwise fall back to the h1 upgrade |
-| Server push | not surfaced. `MAX_PUSH_ID` is never advertised; a non-compliant PUSH_PROMISE is ignored and its push stream dropped, so the main response is unaffected |
+| Server push | captured as child exchanges (never relayed). `MAX_PUSH_ID(16)` is advertised by default; PUSH_PROMISE is validated and the pushed response is read (bounded by `max_body_bytes`) after the parent exchange, at most 16 per connection. `--h3-push off` sends no `MAX_PUSH_ID` and safely ignores promises |
 
 The loopback benchmark origin is TCP-only, so these numbers do not include an
 h3 variant; the test evidence is functional (discovery/cache/TTL, reuse,
@@ -167,7 +167,7 @@ never routes h3 through `CONNECT`.
 | Breakpoints | `pause_request`/`pause_response` at the h1/h2 points: CONTINUE may replace headers/body (and status for responses), ABORT answers 403/502 and is captured as `protocol=aborted`. Bodies buffered for the panel use `pause_body_limit_bytes` for both directions; capture storage stays at `max_body_bytes` |
 | Rules | same matching/order as the other client paths; delay, header set/remove, redirect, HTTP mock, request-body rewrite and response status/body overrides apply |
 | WebSockets | RFC 9220 extended CONNECT (`CONNECT` + `:protocol=websocket`): 200 plus `sec-websocket-protocol`, DATA relayed both ways with the normal frame capture, `mock_websocket` answers locally. Origin over h3 when SVCB/Alt-Svc is fresh, else the h1 upgrade. Plain CONNECT/other `:protocol`/`Upgrade: websocket` answer 501 |
-| Not supported | downstream 0-RTT (the listener has no early-data tickets) and server push (promises are safely ignored, not captured or relayed) |
+| Not supported | downstream 0-RTT (the listener has no early-data tickets) and downstream server push (upstream pushes are captured as children, never relayed) |
 | Failure | listener bind failure only warns; the TCP proxy and daemon continue |
 
 `DaemonStatus.h3_address` reports the configured UDP endpoint (empty when
@@ -288,10 +288,11 @@ Reading the numbers:
   stream; only `mock`/`mock_websocket` stay local.
 - Upstream 0-RTT is limited to bodyless GET/HEAD and can be disabled with
   `--h3-0rtt off`; the direct client listener does not accept 0-RTT.
-- Server push is deliberately safe-but-unsurfaced: the client never
-  advertises `MAX_PUSH_ID`, ignores PUSH_PROMISE and drops push streams. No
-  child exchange is captured or relayed.
+- Server push is captured but not relayed: with `--h3-push on` (default)
+  the client advertises `MAX_PUSH_ID(16)`, reads each promised push after its
+  parent exchange and stores a child row (`parent_exchange_id`); with
+  `--h3-push off` no `MAX_PUSH_ID` is sent and promises are safely ignored.
 - WebSockets over h3 use RFC 9220 extended CONNECT on a vendored `h3` 0.0.8
-  fork (`core/vendor/h3/PATCHES.md`) that also adds minimal push plumbing
+  fork (`core/vendor/h3/PATCHES.md`) that also adds the client push API
   (and fixes PUSH_PROMISE double-encoding); upstream h3 WebSockets require a
   discovered target and fall back to the h1 upgrade otherwise.

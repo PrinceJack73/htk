@@ -250,7 +250,8 @@ impl Store {
                 request_trailers TEXT NOT NULL DEFAULT '[]',
                 trailers TEXT NOT NULL DEFAULT '[]',
                 request_blob TEXT,
-                response_blob TEXT
+                response_blob TEXT,
+                parent_exchange_id TEXT
             );
             CREATE INDEX IF NOT EXISTS exchanges_started ON exchanges(started_at);
             CREATE INDEX IF NOT EXISTS exchanges_host ON exchanges(host);
@@ -410,10 +411,24 @@ impl Store {
             )?;
         }
 
+        // Server-push children remember the request that caused them.
+        let has_parent_exchange = {
+            let mut statement = db.prepare("PRAGMA table_info(exchanges)")?;
+            let names: Vec<String> = statement
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            names.iter().any(|name| name == "parent_exchange_id")
+        };
+        if !has_parent_exchange {
+            db.execute_batch("ALTER TABLE exchanges ADD COLUMN parent_exchange_id TEXT")?;
+        }
+
         // Session history reads the newest exchanges of one session; the
         // session column arrived by migration, so index it after that.
         db.execute_batch(
-            "CREATE INDEX IF NOT EXISTS exchanges_session ON exchanges(session_id, started_at);",
+            "CREATE INDEX IF NOT EXISTS exchanges_session ON exchanges(session_id, started_at);
+             CREATE INDEX IF NOT EXISTS exchanges_parent ON exchanges(parent_exchange_id);",
         )?;
 
         // WebSocket frame payloads: stores capture full payload blobs. Older
@@ -865,8 +880,8 @@ impl Store {
                     id, started_at, duration_ms, tls, method, url, host, status, protocol,
                     request_body_bytes, response_body_bytes, client,
                     request_headers, response_headers, request_trailers, trailers,
-                    request_blob, response_blob, session_id
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                    request_blob, response_blob, session_id, parent_exchange_id
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
             )?;
 
             for exchange in exchanges {
@@ -895,6 +910,7 @@ impl Store {
                     exchange.request_body.as_ref().map(|blob| blob.id.clone()),
                     exchange.response_body.as_ref().map(|blob| blob.id.clone()),
                     exchange.session_id,
+                    exchange.parent_exchange_id,
                 ])?;
 
                 if let Some(session_id) = &exchange.session_id {
@@ -1336,6 +1352,19 @@ impl Store {
         }
 
         if report.exchanges_removed > 0 {
+            // A pruned parent must not leave its pushed children behind. Pushed
+            // captures are one level deep, so one pass is enough.
+            loop {
+                let orphaned = transaction.execute(
+                    "DELETE FROM exchanges WHERE parent_exchange_id IS NOT NULL
+                     AND parent_exchange_id NOT IN (SELECT id FROM exchanges)",
+                    [],
+                )?;
+                report.exchanges_removed += orphaned;
+                if orphaned == 0 {
+                    break;
+                }
+            }
             transaction.execute(
                 "DELETE FROM ws_frames WHERE exchange_id NOT IN (SELECT id FROM exchanges)",
                 [],
@@ -1767,13 +1796,13 @@ fn setup_ws_search_index(db: &Connection) -> Result<()> {
 const EXCHANGE_COLUMNS: &str = "id, started_at, duration_ms, tls, method, url, status,
         request_body_bytes, response_body_bytes, client,
         request_headers, response_headers, request_blob, response_blob, session_id,
-        protocol, request_trailers, trailers";
+        protocol, request_trailers, trailers, parent_exchange_id";
 
 /// Same columns, qualified for joins against the search index.
 const EXCHANGE_COLUMNS_ALIASED: &str = "e.id, e.started_at, e.duration_ms, e.tls, e.method,
         e.url, e.status, e.request_body_bytes, e.response_body_bytes, e.client,
         e.request_headers, e.response_headers, e.request_blob, e.response_blob,
-        e.session_id, e.protocol, e.request_trailers, e.trailers";
+        e.session_id, e.protocol, e.request_trailers, e.trailers, e.parent_exchange_id";
 
 /// Turn free text into an FTS5 query: every whitespace token becomes a quoted
 /// prefix phrase, AND-ed together. Punctuation-only tokens are dropped; `None`
@@ -1847,6 +1876,7 @@ fn row_to_exchange(row: &rusqlite::Row<'_>) -> rusqlite::Result<Exchange> {
             compression: String::new(),
         }),
         session_id: row.get(14)?,
+        parent_exchange_id: row.get(18)?,
     })
 }
 
@@ -1927,6 +1957,7 @@ mod tests {
             request_body_bytes: 0,
             response_body_bytes: 11,
             client: "127.0.0.1:1".to_string(),
+            parent_exchange_id: None,
             session_id: None,
             request_body: None,
             response_body: None,
@@ -1950,6 +1981,107 @@ mod tests {
         assert_eq!(
             rows[0].trailers,
             [("grpc-status".to_string(), "0".to_string())]
+        );
+    }
+
+    #[test]
+    fn stores_and_reads_parent_exchange_id() {
+        let store = temp_store("push-parent");
+        let parent = exchange("ex_parent");
+        store.insert(&parent).expect("insert parent");
+        let mut child = exchange("ex_child");
+        child.parent_exchange_id = Some(parent.id.clone());
+        store.insert(&child).expect("insert child");
+
+        let rows = store.recent(10).expect("recent");
+        let child = rows
+            .iter()
+            .find(|exchange| exchange.id == "ex_child")
+            .expect("child row");
+        assert_eq!(child.parent_exchange_id.as_deref(), Some("ex_parent"));
+        let parent = rows
+            .iter()
+            .find(|exchange| exchange.id == "ex_parent")
+            .expect("parent row");
+        assert!(parent.parent_exchange_id.is_none());
+    }
+
+    #[test]
+    fn migrates_parent_exchange_id_on_a_legacy_store() {
+        let dir = temp_dir("parent-migration");
+        std::fs::create_dir_all(&dir).expect("store dir");
+        {
+            let connection = rusqlite::Connection::open(dir.join("htk.db")).expect("legacy db");
+            connection
+                .execute_batch(
+                    "CREATE TABLE exchanges (
+                        id TEXT PRIMARY KEY,
+                        started_at TEXT NOT NULL,
+                        duration_ms INTEGER NOT NULL,
+                        tls INTEGER NOT NULL,
+                        method TEXT NOT NULL,
+                        url TEXT NOT NULL,
+                        host TEXT NOT NULL,
+                        status INTEGER NOT NULL,
+                        protocol TEXT NOT NULL DEFAULT 'http/1.1',
+                        request_body_bytes INTEGER NOT NULL,
+                        response_body_bytes INTEGER NOT NULL,
+                        client TEXT NOT NULL,
+                        request_headers TEXT NOT NULL,
+                        response_headers TEXT NOT NULL,
+                        request_trailers TEXT NOT NULL DEFAULT '[]',
+                        trailers TEXT NOT NULL DEFAULT '[]',
+                        request_blob TEXT,
+                        response_blob TEXT,
+                        session_id TEXT
+                    );",
+                )
+                .expect("legacy schema");
+        }
+
+        let store = Store::open(&dir).expect("migrated store");
+        let parent = exchange("ex_parent");
+        store.insert(&parent).expect("insert parent");
+        let mut child = exchange("ex_child");
+        child.parent_exchange_id = Some(parent.id.clone());
+        store.insert(&child).expect("insert child after migration");
+
+        let rows = store.recent(10).expect("recent");
+        let child = rows
+            .iter()
+            .find(|exchange| exchange.id == "ex_child")
+            .expect("child row");
+        assert_eq!(child.parent_exchange_id.as_deref(), Some("ex_parent"));
+    }
+
+    #[test]
+    fn prune_removes_children_of_a_pruned_parent() {
+        let store = temp_store("prune-push-children");
+        let session = store.create_session("push").expect("session");
+        let mut parent = exchange("ex_parent");
+        parent.session_id = Some(session.id.clone());
+        parent.started_at = "2026-01-01T00:00:00.000+00:00".to_string();
+        store.insert(&parent).expect("insert parent");
+        let mut child = exchange("ex_child");
+        child.session_id = Some(session.id.clone());
+        child.parent_exchange_id = Some(parent.id.clone());
+        child.started_at = "2026-01-01T00:00:01.000+00:00".to_string();
+        store.insert(&child).expect("insert child");
+
+        let report = store.prune(1, 1).expect("prune");
+        assert_eq!(report.exchanges_removed, 2);
+        let rows = store.recent(10).expect("recent");
+        assert!(
+            rows.iter().all(|exchange| exchange.id != "ex_child"),
+            "a child must not outlive its pruned parent"
+        );
+        assert_eq!(
+            store
+                .session(&session.id)
+                .expect("session")
+                .expect("kept")
+                .request_count,
+            0
         );
     }
 

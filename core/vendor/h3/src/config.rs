@@ -17,6 +17,17 @@ pub struct Config {
 
     /// HTTP/3 Settings
     pub settings: Settings,
+
+    /// Maximum server-push ID advertised with `MAX_PUSH_ID`.
+    ///
+    /// `None` leaves server push disabled (no `MAX_PUSH_ID` frame is sent).
+    /// `Some(max)` sends `MAX_PUSH_ID(max)` on the control stream right after
+    /// `SETTINGS` and accepts push streams with an ID at most `max`.
+    pub(crate) max_push_id: Option<u64>,
+
+    /// How many accepted push streams may wait for their `PUSH_PROMISE` (and
+    /// then for the application) before the endpoint stops accepting more.
+    pub(crate) push_queue_capacity: usize,
 }
 
 /// HTTP/3 Settings
@@ -78,6 +89,8 @@ impl TryFrom<Config> for frame::Settings {
             send_grease,
             #[cfg(test)]
                 send_settings: _,
+            max_push_id: _,
+            push_queue_capacity: _,
             settings:
                 Settings {
                     max_field_section_size,
@@ -174,6 +187,8 @@ impl Default for Config {
             #[cfg(test)]
             send_settings: true,
             settings: Default::default(),
+            max_push_id: None,
+            push_queue_capacity: 16,
         }
     }
 }

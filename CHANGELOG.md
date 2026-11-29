@@ -14,10 +14,13 @@ All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.
 - 0-RTT for bodyless `GET`/`HEAD` when a resumption ticket is available, with a
   single 1-RTT retry on rejection. Non-idempotent requests, bodies and WebSockets
   stay at 1-RTT. Controlled by `--h3-0rtt` / `h3_0rtt` (Settings).
-- Safe PUSH_PROMISE handling: the proxy never advertises `MAX_PUSH_ID`, ignores
-  pushes without corrupting the main response, and fixes a vendored-h3
-  double-encoding bug. Capturing pushed responses as child exchanges remains
-  unimplemented (documented in `core/vendor/h3/PATCHES.md`).
+- HTTP/3 server push is captured as child exchanges: the vendored h3 client
+  advertises `MAX_PUSH_ID(16)`, validates PUSH_PROMISE, reads each pushed
+  response (bounded by `max_body_bytes`) and links it with `parent_exchange_id`
+  (promised method/URL/headers, response status/headers/trailers/body,
+  `protocol=h3`). Pushes are captured, never relayed downstream. Controlled by
+  `--h3-push` / `h3_push` (Settings); off sends no `MAX_PUSH_ID` and safely
+  ignores promises. The store gained a migrated `parent_exchange_id` column.
 
 ### WebSocket frame editing
 

@@ -56,6 +56,7 @@ fn exchange(index: usize, session_id: &str) -> Exchange {
         request_body_bytes: 128,
         response_body_bytes: 4096,
         client: "127.0.0.1:50000".to_string(),
+        parent_exchange_id: None,
         session_id: Some(session_id.to_string()),
         request_body: None,
         response_body: None,

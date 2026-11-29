@@ -18,6 +18,7 @@ class AppSettings {
     required this.h3Listen,
     this.h3Svcb = true,
     this.h3ZeroRtt = true,
+    this.h3Push = true,
     required this.upstreamCas,
     required this.maxBodyBytes,
   });
@@ -31,6 +32,7 @@ class AppSettings {
   final String h3Listen;
   final bool h3Svcb;
   final bool h3ZeroRtt;
+  final bool h3Push;
   final List<String> upstreamCas;
   final int maxBodyBytes;
 
@@ -44,6 +46,7 @@ class AppSettings {
     h3Listen: '127.0.0.1:8443',
     h3Svcb: true,
     h3ZeroRtt: true,
+    h3Push: true,
     upstreamCas: [],
     maxBodyBytes: 1048576,
   );
@@ -96,6 +99,7 @@ class AppSettings {
           : fallback.h3Listen,
       h3Svcb: _switch(json['h3_svcb'], fallback.h3Svcb),
       h3ZeroRtt: _switch(json['h3_0rtt'], fallback.h3ZeroRtt),
+      h3Push: _switch(json['h3_push'], fallback.h3Push),
       upstreamCas: cas is List
           ? [
               for (final item in cas)
@@ -126,6 +130,7 @@ class AppSettings {
     'h3_listen': h3Listen,
     'h3_svcb': h3Svcb ? 'on' : 'off',
     'h3_0rtt': h3ZeroRtt ? 'on' : 'off',
+    'h3_push': h3Push ? 'on' : 'off',
     'upstream_cas': upstreamCas,
     'max_body_bytes': maxBodyBytes,
   };
@@ -142,6 +147,7 @@ class AppSettings {
     String? h3Listen,
     bool? h3Svcb,
     bool? h3ZeroRtt,
+    bool? h3Push,
     List<String>? upstreamCas,
     int? maxBodyBytes,
   }) => AppSettings(
@@ -155,6 +161,7 @@ class AppSettings {
     h3Listen: h3Listen ?? this.h3Listen,
     h3Svcb: h3Svcb ?? this.h3Svcb,
     h3ZeroRtt: h3ZeroRtt ?? this.h3ZeroRtt,
+    h3Push: h3Push ?? this.h3Push,
     upstreamCas: upstreamCas ?? this.upstreamCas,
     maxBodyBytes: maxBodyBytes ?? this.maxBodyBytes,
   );

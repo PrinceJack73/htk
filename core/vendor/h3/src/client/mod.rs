@@ -8,5 +8,5 @@ mod builder;
 pub use builder::builder;
 pub use builder::new;
 pub use builder::Builder;
-pub use connection::{Connection, SendRequest};
+pub use connection::{Connection, PushReceiver, PushedResponse, SendRequest};
 pub use stream::RequestStream;
