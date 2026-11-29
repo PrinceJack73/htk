@@ -3,7 +3,28 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.7.0] — 2026-11-30
+
+### WebSocket depth
+
+- **Fragmented injection**: `SendWebSocketFrames` validates and injects one
+  complete text/binary message (first + continuation + final frame) atomically,
+  under the tunnel lock, so relayed frames cannot interleave. The composer's
+  Fragments mode splits a payload into 2–256 frames; capture shows the
+  reassembled message with every fragment marked injected.
+- The Frames tab polls tunnel liveness once per second while open, so closing a
+  socket disables Compose immediately instead of waiting for Refresh.
+
+### SSE depth
+
+- Store keeps the newest 10,000 events per exchange by evicting the oldest rows
+  (and their blobs); live subscribers still see every event.
+- Buffered paths (rule body rewrite / response breakpoint) emit events once the
+  response continues and parse over-cap bodies.
+- Added h1/h2/h3 fragmented-injection tests, h3 SSE, buffered SSE and cap tests.
+
 ## [0.6.6] — 2026-11-30
+
 
 ### Capture/sessions UI
 

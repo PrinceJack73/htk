@@ -19,8 +19,8 @@ make package-macos-unsigned   # explicit ad-hoc alias
 Artifacts land in `dist/`:
 
 ```
-dist/htk-0.6.6-13-macos-universal.dmg
-dist/htk-0.6.6-13-macos-universal.dmg.sha256
+dist/htk-0.7.0-14-macos-universal.dmg
+dist/htk-0.7.0-14-macos-universal.dmg.sha256
 ```
 
 The architecture suffix is `universal` for the default build and the host arch
@@ -81,7 +81,7 @@ HTK_BIN="/Applications/htk_desktop.app/Contents/Resources/bin/htk" \
 `pubspec.yaml` is the source of truth:
 
 ```yaml
-version: 0.6.6+13   # CFBundleShortVersionString=0.6.6, CFBundleVersion=13
+version: 0.7.0+14   # CFBundleShortVersionString=0.7.0, CFBundleVersion=14
 ```
 
 `flutter build macos --build-name/--build-number` receives these values, the
@@ -209,7 +209,7 @@ The script stages the app, the `/Applications` symlink and a hidden
 presentation, detaches it and converts it to a compressed read-only image:
 
 ```
-hdiutil create -volname "HTK 0.6.6" -srcfolder <stage> -fs HFS+ -format UDRW
+hdiutil create -volname "HTK 0.7.0" -srcfolder <stage> -fs HFS+ -format UDRW
 hdiutil attach <rw.dmg>
 osascript …   # window bounds, icon size/positions, background picture
 hdiutil detach
@@ -264,17 +264,17 @@ xcrun assetutil --info \
   grep -E 'AppIcon|StatusIcon'
 
 # Image integrity and contents
-hdiutil verify dist/htk-0.6.6-13-macos-universal.dmg
-hdiutil attach -nobrowse -readonly dist/htk-0.6.6-13-macos-universal.dmg
-ls "/Volumes/HTK 0.6.6"
-hdiutil detach "/Volumes/HTK 0.6.6"
+hdiutil verify dist/htk-0.7.0-14-macos-universal.dmg
+hdiutil attach -nobrowse -readonly dist/htk-0.7.0-14-macos-universal.dmg
+ls "/Volumes/HTK 0.7.0"
+hdiutil detach "/Volumes/HTK 0.7.0"
 
 # Checksum
-(cd dist && shasum -a 256 -c htk-0.6.6-13-macos-universal.dmg.sha256)
+(cd dist && shasum -a 256 -c htk-0.7.0-14-macos-universal.dmg.sha256)
 
 # Gatekeeper (notarized Developer ID builds only)
 spctl -a -vvv -t open --context context:primary-signature \
-  dist/htk-0.6.6-13-macos-universal.dmg
+  dist/htk-0.7.0-14-macos-universal.dmg
 ```
 
 Gatekeeper assessment of a notarized app after installation:
