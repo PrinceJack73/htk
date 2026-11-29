@@ -126,6 +126,13 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   List<WebSocketFrame> _frames = const [];
   bool _framesLoading = false;
   String? _framesError;
+
+  /// Whether the daemon still relays the selected exchange's socket, from the
+  /// last frame fetch. Gates the composer.
+  bool _framesLive = false;
+
+  /// Daemon cap for one injected frame payload.
+  int _framesMaxPayload = defaultMaxFramePayloadBytes;
   List<SseEvent> _sseEvents = const [];
   bool _sseLoading = false;
   String? _sseError;
@@ -1320,6 +1327,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       _replayStatus = null;
       _frames = const [];
       _framesError = null;
+      _framesLive = false;
       _sseEvents = const [];
       _sseError = null;
       _sseLoading = false;
@@ -1415,16 +1423,19 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       _framesError = null;
     });
     try {
-      final frames = await source.frames(id);
+      final page = await source.frames(id);
       if (!mounted || _source?.selectedId != id) return;
       setState(() {
-        _frames = frames;
+        _frames = page.frames;
+        _framesLive = page.live;
+        _framesMaxPayload = page.maxPayloadBytes;
         _framesLoading = false;
       });
     } catch (exception) {
       if (!mounted) return;
       setState(() {
         _framesError = '$exception';
+        _framesLive = false;
         _framesLoading = false;
       });
     }
@@ -2284,14 +2295,25 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   }
 
   Widget _buildFrames(LiveCaptureSource source) {
+    final exchangeId = source.selectedId ?? '';
     return FrameList(
-      exchangeId: source.selectedId ?? '',
+      exchangeId: exchangeId,
       frames: _frames,
       loading: _framesLoading,
       error: _framesError,
+      live: _framesLive,
+      maxPayloadBytes: _framesMaxPayload,
       onRefresh: () => unawaited(_loadFrames()),
       loadPayload: source.client.blob,
       searchPayload: source.searchFrames,
+      onSendFrame: (draft) => source.sendFrame(
+        exchangeId,
+        clientToServer: draft.clientToServer,
+        opcode: draft.opcode,
+        payload: draft.payload,
+        fin: draft.fin,
+        masked: draft.masked,
+      ),
     );
   }
 

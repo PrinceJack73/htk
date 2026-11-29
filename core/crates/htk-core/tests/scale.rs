@@ -80,6 +80,7 @@ fn frame(sequence: u64) -> WsFrameRow {
         reassembled: false,
         payload_hex: None,
         payload_hex_truncated: false,
+        injected: false,
     }
 }
 

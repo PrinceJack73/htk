@@ -31,6 +31,7 @@ class FrameDetailPane extends StatefulWidget {
     required this.frame,
     required this.loadPayload,
     this.saveDirectory,
+    this.onEditAndSend,
   });
 
   final WebSocketFrame frame;
@@ -38,6 +39,10 @@ class FrameDetailPane extends StatefulWidget {
 
   /// Defaults to the user's Downloads directory; injectable for tests.
   final String? saveDirectory;
+
+  /// Opens the composer with a copy of this frame. Null while the tunnel is
+  /// closed or for frames the composer cannot send (continuations, close).
+  final VoidCallback? onEditAndSend;
 
   @override
   State<FrameDetailPane> createState() => _FrameDetailPaneState();
@@ -394,6 +399,15 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
           if (_isMessageStart) _Tag(label: 'reassembled', color: c.info),
           if (_isContinuation)
             _Tag(label: 'fragment #${frame.messageFirstSequence}', color: c.info),
+          if (frame.injected) _Tag(label: 'injected', color: c.warn),
+          if (widget.onEditAndSend != null)
+            HtkButton(
+              key: const ValueKey('frame-edit-and-send'),
+              label: 'Edit & send',
+              icon: HtkIcon.play,
+              kind: HtkButtonKind.outline,
+              onPressed: widget.onEditAndSend,
+            ),
         ],
       ),
     );

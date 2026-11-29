@@ -19,6 +19,7 @@ pub mod sse;
 pub mod store;
 pub mod upstream;
 pub mod ws;
+pub mod ws_tunnel;
 
 pub use bench::{run as run_bench, BenchConfig, BenchReport, Stats};
 pub use ca::Ca;
@@ -34,7 +35,10 @@ pub use store::{BlobRef, SessionRow, SseEventPage, SseEventRow, Store, WsFrameRo
 pub use upstream::{Upstream, UpstreamKey, UpstreamPool};
 pub use ws::{
     CapturedFrame, FrameLimits, FrameObserver, FrameParser, MAX_EXCHANGE_PAYLOAD,
-    MAX_EXCHANGE_PAYLOAD_CEILING, MAX_FRAME_PAYLOAD, MAX_FRAME_PAYLOAD_CEILING,
+    MAX_EXCHANGE_PAYLOAD_CEILING, MAX_FRAME_PAYLOAD, MAX_FRAME_PAYLOAD_CEILING, MAX_INJECT_PAYLOAD,
+};
+pub use ws_tunnel::{
+    InjectError, Injection, InjectionReply, WsDirection, WsTunnelGuard, WsTunnelRegistry,
 };
 
 /// Install the process-wide rustls crypto provider exactly once.

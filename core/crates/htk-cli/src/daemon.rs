@@ -27,11 +27,12 @@ use htk_proto::v1::{
     GetSseEventsRequest, GetSseEventsResponse, Header as ProtoHeader, ImportHarRequest,
     ListPausedRequest, ListPausedResponse, ListSessionsRequest, ListSessionsResponse, PauseAction,
     PauseDirection, PausedRequest, RenameSessionRequest, ReplayExchangeRequest, ReplayResult,
-    ResolvePausedRequest, RulesDocument, SearchExchangesRequest, SearchExchangesResponse, Session,
-    SessionControlRequest, SessionExchangesRequest, SessionExchangesResponse, SessionState,
-    SetRulesRequest, SetSettingsRequest, SettingsDocument, SseEvent as ProtoSseEvent,
-    StartSessionRequest, StopSessionRequest, StoredExchange, StreamEventsRequest, Timing,
-    UpdateFilterRequest, WebSocketFrame, WebSocketFramesRequest, WebSocketFramesResponse,
+    ResolvePausedRequest, RulesDocument, SearchExchangesRequest, SearchExchangesResponse,
+    SendWebSocketFrameRequest, SendWebSocketFrameResponse, Session, SessionControlRequest,
+    SessionExchangesRequest, SessionExchangesResponse, SessionState, SetRulesRequest,
+    SetSettingsRequest, SettingsDocument, SseEvent as ProtoSseEvent, StartSessionRequest,
+    StopSessionRequest, StoredExchange, StreamEventsRequest, Timing, UpdateFilterRequest,
+    WebSocketDirection, WebSocketFrame, WebSocketFramesRequest, WebSocketFramesResponse,
 };
 use tokio::net::TcpStream;
 use tokio_stream::{Stream, StreamExt};
@@ -287,10 +288,13 @@ async fn shutdown_signal() {
 }
 
 async fn serve(transport: Transport, daemon: Daemon) -> Result<()> {
-    let router: Router = Server::builder().add_service(
-        CaptureServiceServer::new(daemon)
-            .max_decoding_message_size(MAX_HAR_IMPORT_BYTES + 1024 * 1024),
-    );
+    // Inbound RPCs carry whole HAR documents and injected WebSocket frames
+    // inline, so the transport's default 4 MiB decode cap is too small. Each
+    // handler still enforces its own limit (HAR 50 MiB, frames
+    // `MAX_INJECT_PAYLOAD`).
+    let decode_limit = MAX_HAR_IMPORT_BYTES.max(htk_core::MAX_INJECT_PAYLOAD) + 1024 * 1024;
+    let router: Router = Server::builder()
+        .add_service(CaptureServiceServer::new(daemon).max_decoding_message_size(decode_limit));
 
     match transport {
         Transport::Tcp(addr) => router.serve(addr).await.context("serve gRPC over TCP"),
@@ -350,6 +354,25 @@ struct Daemon {
     token: Arc<String>,
     sequence: Arc<AtomicU64>,
     status: DaemonStatus,
+}
+
+impl Daemon {
+    /// Turn an injected frame into the RPC response, attaching the payload blob
+    /// so the client can fetch it immediately. The background writer stores the
+    /// same content-addressed blob (and the row with it), so ids always agree.
+    fn injected_frame_message(&self, captured: htk_core::CapturedFrame) -> WebSocketFrame {
+        let mut row = captured.row;
+        if !captured.payload.is_empty() && !row.payload_truncated {
+            match self.store.put_blob(&captured.payload) {
+                Ok(blob) => {
+                    row.payload_blob = Some(blob.id);
+                    row.payload_size = blob.size;
+                }
+                Err(error) => tracing::warn!(%error, "store injected frame payload failed"),
+            }
+        }
+        ws_frame_message(&row)
+    }
 }
 
 #[allow(clippy::result_large_err)] // tonic::Status is the contract's error type
@@ -524,6 +547,30 @@ fn live_sse_event(
             timestamp_ms: event.timestamp_ms,
             data: event.data.clone(),
         })),
+    }
+}
+
+/// Cap on how long `SendWebSocketFrame` waits for the pump to write. A stalled
+/// peer must not hang a control RPC.
+const INJECTION_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn ws_frame_message(frame: &htk_core::WsFrameRow) -> WebSocketFrame {
+    WebSocketFrame {
+        sequence: frame.sequence,
+        client_to_server: frame.client_to_server,
+        opcode: frame.opcode as u32,
+        length: frame.length,
+        timestamp_ms: frame.timestamp_ms,
+        preview: frame.preview.clone(),
+        truncated: frame.truncated,
+        payload_blob_id: frame.payload_blob.clone().unwrap_or_default(),
+        payload_truncated: frame.payload_truncated,
+        payload_size: frame.payload_size,
+        message_first_sequence: frame.message_first_sequence,
+        message_bytes: frame.message_bytes,
+        reassembled: frame.reassembled,
+        payload_hex_truncated: frame.payload_hex_truncated,
+        injected: frame.injected,
     }
 }
 
@@ -1001,29 +1048,73 @@ impl CaptureService for Daemon {
             .map_err(|error| Status::internal(error.to_string()))?;
 
         Ok(Response::new(WebSocketFramesResponse {
-            frames: page
-                .frames
-                .iter()
-                .map(|frame| WebSocketFrame {
-                    sequence: frame.sequence,
-                    client_to_server: frame.client_to_server,
-                    opcode: frame.opcode as u32,
-                    length: frame.length,
-                    timestamp_ms: frame.timestamp_ms,
-                    preview: frame.preview.clone(),
-                    truncated: frame.truncated,
-                    payload_blob_id: frame.payload_blob.clone().unwrap_or_default(),
-                    payload_truncated: frame.payload_truncated,
-                    payload_size: frame.payload_size,
-                    message_first_sequence: frame.message_first_sequence,
-                    message_bytes: frame.message_bytes,
-                    reassembled: frame.reassembled,
-                    payload_hex_truncated: frame.payload_hex_truncated,
-                })
-                .collect(),
+            frames: page.frames.iter().map(ws_frame_message).collect(),
             matched: page.matched,
             total: page.total,
+            live: self.capture.ws_tunnels().is_live(&request.exchange_id),
+            max_frame_payload_bytes: htk_core::MAX_INJECT_PAYLOAD as u32,
         }))
+    }
+
+    /// Inject one complete frame into a live tunnel. The proxy owns the framing
+    /// and the capture; this RPC only validates protocol-level constraints and
+    /// maps registry outcomes onto gRPC statuses.
+    async fn send_web_socket_frame(
+        &self,
+        request: Request<SendWebSocketFrameRequest>,
+    ) -> Result<Response<SendWebSocketFrameResponse>, Status> {
+        authorize(&request, &self.token)?;
+        let request = request.into_inner();
+        if request.exchange_id.is_empty() {
+            return Err(Status::invalid_argument("exchange_id is required"));
+        }
+        let direction = match WebSocketDirection::try_from(request.direction) {
+            Ok(WebSocketDirection::ClientToServer) => htk_core::WsDirection::ClientToServer,
+            Ok(WebSocketDirection::ServerToClient) => htk_core::WsDirection::ServerToClient,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "direction must be CLIENT_TO_SERVER or SERVER_TO_CLIENT",
+                ))
+            }
+        };
+        let opcode = u8::try_from(request.opcode)
+            .map_err(|_| Status::invalid_argument("opcode must fit in one byte"))?;
+        htk_core::ws::validate_outgoing_frame(opcode, &request.payload, request.fin)
+            .map_err(Status::invalid_argument)?;
+
+        let receiver = self
+            .capture
+            .ws_tunnels()
+            .send(
+                &request.exchange_id,
+                direction,
+                opcode,
+                &request.payload,
+                request.fin,
+            )
+            .map_err(|error| match error {
+                htk_core::InjectError::NotLive => Status::failed_precondition(
+                    "WebSocket tunnel is not live (unknown exchange or socket closed)",
+                ),
+                htk_core::InjectError::Busy => {
+                    Status::resource_exhausted("WebSocket tunnel is busy; retry in a moment")
+                }
+            })?;
+
+        let reply = tokio::time::timeout(INJECTION_TIMEOUT, receiver)
+            .await
+            .map_err(|_| Status::failed_precondition("WebSocket tunnel did not accept the frame"))?
+            .map_err(|_| Status::failed_precondition("WebSocket tunnel closed"))?;
+        match reply {
+            htk_core::InjectionReply::Failed => {
+                Err(Status::failed_precondition("WebSocket tunnel closed"))
+            }
+            htk_core::InjectionReply::Captured(frame) => {
+                Ok(Response::new(SendWebSocketFrameResponse {
+                    frame: frame.map(|captured| self.injected_frame_message(captured)),
+                }))
+            }
+        }
     }
 
     async fn get_sse_events(
@@ -2491,6 +2582,7 @@ mod tests {
             reassembled: false,
             payload_hex: None,
             payload_hex_truncated: false,
+            injected: false,
         };
         daemon
             .store
@@ -2587,6 +2679,7 @@ mod tests {
             reassembled: true,
             payload_hex: None,
             payload_hex_truncated: false,
+            injected: false,
         };
         let mut text_cont = text_start.clone();
         text_cont.sequence = 1;
@@ -2665,6 +2758,231 @@ mod tests {
         assert!(hex.frames[0].reassembled);
         assert!(hex.frames[0].payload_hex_truncated);
         assert_eq!(hex.frames[0].message_bytes, 4);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The RPC rejects protocol-invalid frames before looking up a tunnel, and
+    /// reports a missing/closed tunnel as FAILED_PRECONDITION.
+    #[tokio::test]
+    async fn send_web_socket_frame_validates_and_rejects_closed_tunnels() {
+        let (daemon, token, dir) = test_daemon("ws-inject-rpc-validation");
+
+        let request = |direction: i32, opcode: u32, payload: &[u8], fin: bool| {
+            authorized(
+                SendWebSocketFrameRequest {
+                    exchange_id: "ex_closed".to_string(),
+                    direction,
+                    opcode,
+                    payload: payload.to_vec(),
+                    fin,
+                    masked: false,
+                },
+                &token,
+            )
+            .expect("authorized")
+        };
+
+        let invalid_text = daemon
+            .send_web_socket_frame(request(
+                WebSocketDirection::ClientToServer as i32,
+                1,
+                &[0xff, 0xfe],
+                true,
+            ))
+            .await
+            .expect_err("invalid UTF-8");
+        assert_eq!(invalid_text.code(), tonic::Code::InvalidArgument);
+
+        let fragment = daemon
+            .send_web_socket_frame(request(
+                WebSocketDirection::ServerToClient as i32,
+                1,
+                b"partial",
+                false,
+            ))
+            .await
+            .expect_err("fragments are rejected");
+        assert_eq!(fragment.code(), tonic::Code::InvalidArgument);
+        assert!(fragment.message().contains("FIN"));
+
+        let oversized_control = daemon
+            .send_web_socket_frame(request(
+                WebSocketDirection::ClientToServer as i32,
+                9,
+                &[0u8; 126],
+                true,
+            ))
+            .await
+            .expect_err("control frames cap at 125 bytes");
+        assert_eq!(oversized_control.code(), tonic::Code::InvalidArgument);
+
+        let continuation = daemon
+            .send_web_socket_frame(request(
+                WebSocketDirection::ClientToServer as i32,
+                0,
+                b"",
+                true,
+            ))
+            .await
+            .expect_err("continuations are not injectable");
+        assert_eq!(continuation.code(), tonic::Code::InvalidArgument);
+
+        let no_direction = daemon
+            .send_web_socket_frame(request(
+                WebSocketDirection::Unspecified as i32,
+                1,
+                b"hi",
+                true,
+            ))
+            .await
+            .expect_err("direction is required");
+        assert_eq!(no_direction.code(), tonic::Code::InvalidArgument);
+
+        // A valid frame against an exchange with no live tunnel.
+        let closed = daemon
+            .send_web_socket_frame(request(
+                WebSocketDirection::ClientToServer as i32,
+                1,
+                b"hi",
+                true,
+            ))
+            .await
+            .expect_err("no live tunnel");
+        assert_eq!(closed.code(), tonic::Code::FailedPrecondition);
+        assert!(closed.message().contains("not live"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A live tunnel is advertised on GetWebSocketFrames, accepts a frame, and
+    /// the reply carries the captured injected row with its payload blob.
+    #[tokio::test]
+    async fn send_web_socket_frame_returns_the_captured_frame() {
+        let (daemon, token, dir) = test_daemon("ws-inject-rpc-live");
+        let (guard, mut to_server, _to_client) =
+            daemon.capture.ws_tunnels().register("ex_live", true);
+
+        let page = daemon
+            .get_web_socket_frames(
+                authorized(
+                    WebSocketFramesRequest {
+                        exchange_id: "ex_live".to_string(),
+                        limit: 10,
+                        query: String::new(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("frames")
+            .into_inner();
+        assert!(page.live, "open tunnel is advertised as live");
+        assert_eq!(
+            page.max_frame_payload_bytes as usize,
+            htk_core::MAX_INJECT_PAYLOAD
+        );
+
+        let pump = tokio::spawn(async move {
+            let injection = to_server.recv().await.expect("injection");
+            assert_eq!(injection.wire[0], 0x81);
+            assert_eq!(injection.wire[1] & 0x80, 0x80, "h1 frames are masked");
+            let row = htk_core::WsFrameRow {
+                sequence: 7,
+                client_to_server: true,
+                opcode: 1,
+                length: 5,
+                timestamp_ms: 1,
+                preview: b"hello".to_vec(),
+                truncated: false,
+                payload_blob: None,
+                payload_truncated: false,
+                payload_size: 5,
+                payload_text: None,
+                message_first_sequence: 7,
+                message_bytes: 5,
+                reassembled: false,
+                payload_hex: None,
+                payload_hex_truncated: false,
+                injected: true,
+            };
+            let _ = injection
+                .reply
+                .send(htk_core::InjectionReply::Captured(Some(
+                    htk_core::CapturedFrame {
+                        row,
+                        payload: b"hello".to_vec(),
+                    },
+                )));
+        });
+
+        let response = daemon
+            .send_web_socket_frame(
+                authorized(
+                    SendWebSocketFrameRequest {
+                        exchange_id: "ex_live".to_string(),
+                        direction: WebSocketDirection::ClientToServer as i32,
+                        opcode: 1,
+                        payload: b"hello".to_vec(),
+                        fin: true,
+                        masked: true,
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("sent")
+            .into_inner();
+        pump.await.expect("pump task");
+        let frame = response.frame.expect("captured frame");
+        assert!(frame.injected);
+        assert_eq!(frame.sequence, 7);
+        assert_eq!(frame.opcode, 1);
+        assert_eq!(frame.payload_size, 5);
+        assert_eq!(frame.payload_blob_id.len(), 64, "sha256 blob id attached");
+        assert_eq!(
+            daemon.store.get_blob(&frame.payload_blob_id).expect("blob"),
+            Some(b"hello".to_vec())
+        );
+
+        // Closing the tunnel flips `live` and rejects further sends.
+        drop(guard);
+        let page = daemon
+            .get_web_socket_frames(
+                authorized(
+                    WebSocketFramesRequest {
+                        exchange_id: "ex_live".to_string(),
+                        limit: 10,
+                        query: String::new(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("frames")
+            .into_inner();
+        assert!(!page.live);
+        let closed = daemon
+            .send_web_socket_frame(
+                authorized(
+                    SendWebSocketFrameRequest {
+                        exchange_id: "ex_live".to_string(),
+                        direction: WebSocketDirection::ClientToServer as i32,
+                        opcode: 1,
+                        payload: b"late".to_vec(),
+                        fin: true,
+                        masked: false,
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect_err("closed");
+        assert_eq!(closed.code(), tonic::Code::FailedPrecondition);
 
         let _ = std::fs::remove_dir_all(dir);
     }

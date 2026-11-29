@@ -917,6 +917,11 @@ async fn tunnel_websocket(
     // One sequence and one payload allowance per exchange, shared by both
     // directions.
     let observer = FrameObserver::with_limits(config.capture.frame_limits());
+    // The origin is always an h1 WebSocket server here, so client frames
+    // injected toward it must be masked even though the client faces the proxy
+    // over DATA.
+    let (_tunnel, to_upstream_rx, to_client_rx) =
+        config.capture.ws_tunnels().register(exchange_id, true);
 
     let to_upstream = client_to_upstream(
         &mut client_body,
@@ -924,6 +929,7 @@ async fn tunnel_websocket(
         exchange_id,
         config,
         &observer,
+        to_upstream_rx,
     );
     let to_client = upstream_to_client(
         &mut upstream_read,
@@ -932,6 +938,7 @@ async fn tunnel_websocket(
         config,
         &observer,
         initial_server_bytes,
+        to_client_rx,
     );
 
     // Either side ending closes the tunnel; the other half is dropped.
@@ -948,25 +955,50 @@ async fn client_to_upstream<W>(
     exchange_id: &str,
     config: &ProxyConfig,
     observer: &FrameObserver,
+    mut injections: tokio::sync::mpsc::Receiver<crate::ws_tunnel::Injection>,
 ) -> Result<()>
 where
     W: AsyncWrite + Unpin,
 {
     let mut parser = observer.parser(true);
     let mut pending: Vec<CapturedFrame> = Vec::new();
+    let mut injections_open = true;
     loop {
-        match timeout(Duration::from_millis(500), body.data()).await {
-            Err(_) => flush_frames(config, exchange_id, &mut pending),
-            Ok(None) => break,
-            Ok(Some(Err(error))) => return Err(error).context("read h2 websocket frame"),
-            Ok(Some(Ok(chunk))) => {
-                upstream.write_all(&chunk).await?;
-                body.flow_control()
-                    .release_capacity(chunk.len())
-                    .context("release h2 websocket capacity")?;
-                parser.push(&chunk, &mut pending);
-                if pending.len() >= 200 {
-                    flush_frames(config, exchange_id, &mut pending);
+        tokio::select! {
+            biased;
+            // Never write into the middle of a relayed frame; the bounded
+            // channel applies backpressure while one is incomplete.
+            request = injections.recv(), if injections_open && !parser.is_mid_frame() => {
+                match request {
+                    Some(request) => {
+                        super::deliver_injection(
+                            upstream,
+                            request,
+                            &mut parser,
+                            exchange_id,
+                            config,
+                            &mut pending,
+                        )
+                        .await?;
+                    }
+                    None => injections_open = false,
+                }
+            }
+            read = timeout(Duration::from_millis(500), body.data()) => {
+                match read {
+                    Err(_) => flush_frames(config, exchange_id, &mut pending),
+                    Ok(None) => break,
+                    Ok(Some(Err(error))) => return Err(error).context("read h2 websocket frame"),
+                    Ok(Some(Ok(chunk))) => {
+                        upstream.write_all(&chunk).await?;
+                        body.flow_control()
+                            .release_capacity(chunk.len())
+                            .context("release h2 websocket capacity")?;
+                        parser.push(&chunk, &mut pending);
+                        if pending.len() >= 200 {
+                            flush_frames(config, exchange_id, &mut pending);
+                        }
+                    }
                 }
             }
         }
@@ -983,6 +1015,7 @@ async fn upstream_to_client<R>(
     config: &ProxyConfig,
     observer: &FrameObserver,
     initial: Vec<u8>,
+    mut injections: tokio::sync::mpsc::Receiver<crate::ws_tunnel::Injection>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -990,24 +1023,72 @@ where
     let mut parser = observer.parser(false);
     let mut pending: Vec<CapturedFrame> = Vec::new();
     let mut buffer = vec![0u8; 16 * 1024];
+    let mut injections_open = true;
     if !initial.is_empty() {
         send_chunk(send, Bytes::from(initial.clone())).await?;
         parser.push(&initial, &mut pending);
     }
     loop {
-        match timeout(Duration::from_millis(500), upstream.read(&mut buffer)).await {
-            Err(_) => flush_frames(config, exchange_id, &mut pending),
-            Ok(Ok(0)) | Ok(Err(_)) => break,
-            Ok(Ok(read)) => {
-                send_chunk(send, Bytes::copy_from_slice(&buffer[..read])).await?;
-                parser.push(&buffer[..read], &mut pending);
-                if pending.len() >= 200 {
-                    flush_frames(config, exchange_id, &mut pending);
+        tokio::select! {
+            biased;
+            request = injections.recv(), if injections_open && !parser.is_mid_frame() => {
+                match request {
+                    Some(request) => {
+                        deliver_client_injection(
+                            send,
+                            request,
+                            &mut parser,
+                            exchange_id,
+                            config,
+                            &mut pending,
+                        )
+                        .await?;
+                    }
+                    None => injections_open = false,
+                }
+            }
+            read = timeout(Duration::from_millis(500), upstream.read(&mut buffer)) => {
+                match read {
+                    Err(_) => flush_frames(config, exchange_id, &mut pending),
+                    Ok(Ok(0)) | Ok(Err(_)) => break,
+                    Ok(Ok(read)) => {
+                        send_chunk(send, Bytes::copy_from_slice(&buffer[..read])).await?;
+                        parser.push(&buffer[..read], &mut pending);
+                        if pending.len() >= 200 {
+                            flush_frames(config, exchange_id, &mut pending);
+                        }
+                    }
                 }
             }
         }
     }
     flush_frames(config, exchange_id, &mut pending);
+    Ok(())
+}
+
+/// Server→client injection writes to the h2 response stream, which is not an
+/// [`AsyncWrite`]; the capture half is shared with the h1 path.
+async fn deliver_client_injection(
+    send: &mut SendStream<Bytes>,
+    request: crate::ws_tunnel::Injection,
+    parser: &mut crate::ws::FrameParser,
+    exchange_id: &str,
+    config: &ProxyConfig,
+    pending: &mut Vec<CapturedFrame>,
+) -> Result<()> {
+    use crate::ws_tunnel::InjectionReply;
+    if let Err(error) = send_chunk(send, Bytes::from(request.wire.clone())).await {
+        let _ = request.reply.send(InjectionReply::Failed);
+        return Err(error);
+    }
+    let captured = crate::ws_tunnel::record_injection(
+        parser,
+        &request.wire,
+        &config.capture,
+        exchange_id,
+        pending,
+    );
+    let _ = request.reply.send(InjectionReply::Captured(captured));
     Ok(())
 }
 

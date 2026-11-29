@@ -12,6 +12,7 @@ import 'package:htk_desktop/design/text_field.dart';
 import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/main.dart';
 import 'package:htk_desktop/screens/capture_row.dart';
+import 'package:htk_desktop/screens/frame_composer.dart';
 import 'package:htk_desktop/screens/live_capture_screen.dart';
 import 'package:htk_desktop/src/app_version.dart';
 import 'package:htk_desktop/src/daemon/daemon_launcher.dart';
@@ -72,6 +73,8 @@ class _FakeClient implements CaptureClient {
   Object? sseEventsError;
   String? lastWsSearchQuery;
   int wsSearchCalls = 0;
+  bool wsTunnelLive = false;
+  int wsMaxPayloadBytes = defaultMaxFramePayloadBytes;
   String rulesJson = '{"rules": []}';
   String? lastRulesJson;
   List<PausedRequest> pausedRequests = const [];
@@ -259,7 +262,49 @@ class _FakeClient implements CaptureClient {
       frames: wsSearchResult,
       total: wsFramesResult.length,
       matched: wsSearchResult.length,
+      live: wsTunnelLive,
+      maxPayloadBytes: wsMaxPayloadBytes,
     );
+  }
+
+  @override
+  Future<WsFramePage> wsFramePage(
+    String exchangeId, {
+    int limit = 1000,
+  }) async => WsFramePage(
+    frames: wsFramesResult,
+    total: wsFramesResult.length,
+    matched: wsFramesResult.length,
+    live: wsTunnelLive,
+    maxPayloadBytes: wsMaxPayloadBytes,
+  );
+
+  /// Recorded injections, in call order.
+  final List<FrameDraft> sentFrames = [];
+  Object? sendFrameError;
+  WebSocketFrame? sendFrameResult;
+
+  @override
+  Future<WebSocketFrame?> sendWsFrame(
+    String exchangeId, {
+    required bool clientToServer,
+    required int opcode,
+    required Uint8List payload,
+    bool fin = true,
+    bool masked = false,
+  }) async {
+    sentFrames.add(
+      FrameDraft(
+        clientToServer: clientToServer,
+        opcode: opcode,
+        payload: payload,
+        fin: fin,
+        masked: masked,
+      ),
+    );
+    final error = sendFrameError;
+    if (error != null) throw error;
+    return sendFrameResult;
   }
 
   @override
@@ -755,6 +800,44 @@ void main() {
     await source.resume();
     expect(source.recording, isTrue);
     expect(client.paused, isFalse);
+
+    source.dispose();
+  });
+
+  test('exposes live frame state and forwards injected frames', () async {
+    final client = _FakeClient()
+      ..wsFramesResult = [
+        WebSocketFrame(
+          sequence: Int64(0),
+          clientToServer: true,
+          opcode: 1,
+          preview: utf8.encode('hi'),
+        ),
+      ]
+      ..wsTunnelLive = true
+      ..wsMaxPayloadBytes = 4096;
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    final page = await source.frames('ex_ws');
+    expect(page.live, isTrue);
+    expect(page.maxPayloadBytes, 4096);
+    expect(page.frames, hasLength(1));
+
+    final captured = WebSocketFrame(sequence: Int64(9), injected: true);
+    client.sendFrameResult = captured;
+    final sent = await source.sendFrame(
+      'ex_ws',
+      clientToServer: false,
+      opcode: 2,
+      payload: Uint8List.fromList([1, 2]),
+    );
+    expect(identical(sent, captured), isTrue);
+    final draft = client.sentFrames.single;
+    expect(draft.clientToServer, isFalse);
+    expect(draft.opcode, 2);
+    expect(draft.payload, [1, 2]);
+    expect(draft.fin, isTrue);
 
     source.dispose();
   });

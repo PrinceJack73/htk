@@ -1011,6 +1011,7 @@ impl WsWrite {
 
 /// Relay both directions of a WebSocket while observing frames. Flushes frames
 /// about twice a second so the UI can show them before the socket closes.
+#[allow(clippy::too_many_arguments)] // relay + observer + capture + injection plumbing
 async fn pump_websocket(
     mut from: WsRead,
     mut to: WsWrite,
@@ -1019,10 +1020,12 @@ async fn pump_websocket(
     config: &ProxyConfig,
     observer: &FrameObserver,
     initial: Vec<u8>,
+    mut injections: tokio::sync::mpsc::Receiver<crate::ws_tunnel::Injection>,
 ) -> Result<u64> {
     let mut parser = observer.parser(client_to_server);
     let mut pending: Vec<CapturedFrame> = Vec::new();
     let mut total = 0u64;
+    let mut injections_open = true;
 
     // Bytes that arrived with the h1 101 head were not sent yet.
     if !initial.is_empty() {
@@ -1031,16 +1034,39 @@ async fn pump_websocket(
     }
 
     loop {
-        match timeout(Duration::from_millis(500), from.next()).await {
-            Err(_) => flush_frames(config, exchange_id, &mut pending),
-            Ok(Ok(None)) => break,
-            Ok(Err(error)) => return Err(error),
-            Ok(Ok(Some(data))) => {
-                total += data.len() as u64;
-                to.send(data.clone()).await?;
-                parser.push(&data, &mut pending);
-                if pending.len() >= 200 {
-                    flush_frames(config, exchange_id, &mut pending);
+        tokio::select! {
+            biased;
+            // A frame written while a relayed frame is half-read would corrupt
+            // the stream, so injections wait in the bounded channel instead.
+            request = injections.recv(), if injections_open && !parser.is_mid_frame() => {
+                match request {
+                    Some(request) => {
+                        deliver_injection(
+                            &mut to,
+                            request,
+                            &mut parser,
+                            exchange_id,
+                            config,
+                            &mut pending,
+                        )
+                        .await?;
+                    }
+                    None => injections_open = false,
+                }
+            }
+            result = timeout(Duration::from_millis(500), from.next()) => {
+                match result {
+                    Err(_) => flush_frames(config, exchange_id, &mut pending),
+                    Ok(Ok(None)) => break,
+                    Ok(Err(error)) => return Err(error),
+                    Ok(Ok(Some(data))) => {
+                        total += data.len() as u64;
+                        to.send(data.clone()).await?;
+                        parser.push(&data, &mut pending);
+                        if pending.len() >= 200 {
+                            flush_frames(config, exchange_id, &mut pending);
+                        }
+                    }
                 }
             }
         }
@@ -1049,6 +1075,31 @@ async fn pump_websocket(
     flush_frames(config, exchange_id, &mut pending);
     let _ = to.finish().await;
     Ok(total)
+}
+
+/// Write one injected frame through the tunnel's `WsWrite`, then capture it.
+async fn deliver_injection(
+    to: &mut WsWrite,
+    request: crate::ws_tunnel::Injection,
+    parser: &mut crate::ws::FrameParser,
+    exchange_id: &str,
+    config: &ProxyConfig,
+    pending: &mut Vec<CapturedFrame>,
+) -> Result<()> {
+    use crate::ws_tunnel::InjectionReply;
+    if let Err(error) = to.send(Bytes::from(request.wire.clone())).await {
+        let _ = request.reply.send(InjectionReply::Failed);
+        return Err(error);
+    }
+    let captured = crate::ws_tunnel::record_injection(
+        parser,
+        &request.wire,
+        &config.capture,
+        exchange_id,
+        pending,
+    );
+    let _ = request.reply.send(InjectionReply::Captured(captured));
+    Ok(())
 }
 
 async fn tunnel_websocket_h1(
@@ -1061,6 +1112,10 @@ async fn tunnel_websocket_h1(
     let (client_send, client_recv) = stream.split();
     let (upstream_read, upstream_write) = tokio::io::split(upstream);
     let observer = FrameObserver::with_limits(config.capture.frame_limits());
+    // The origin here is an h1 WebSocket server, so injected client frames must
+    // be masked on the origin hop.
+    let (_tunnel, to_upstream_rx, to_client_rx) =
+        config.capture.ws_tunnels().register(exchange_id, true);
 
     let to_upstream = pump_websocket(
         WsRead::ClientH3(client_recv),
@@ -1070,6 +1125,7 @@ async fn tunnel_websocket_h1(
         config,
         &observer,
         Vec::new(),
+        to_upstream_rx,
     );
     let to_client = pump_websocket(
         WsRead::H1 {
@@ -1082,6 +1138,7 @@ async fn tunnel_websocket_h1(
         config,
         &observer,
         initial_server_bytes,
+        to_client_rx,
     );
 
     // Wait for both halves: a client FIN half-closes the origin, the origin
@@ -1102,6 +1159,10 @@ async fn tunnel_websocket_h3(
     let (client_send, client_recv) = stream.split();
     let (upstream_send, upstream_recv) = upstream.split();
     let observer = FrameObserver::with_limits(config.capture.frame_limits());
+    // RFC 9220 DATA streams carry unmasked WebSocket frames, so an h3 origin
+    // takes injected client frames unmasked.
+    let (_tunnel, to_upstream_rx, to_client_rx) =
+        config.capture.ws_tunnels().register(exchange_id, false);
 
     let to_upstream = pump_websocket(
         WsRead::ClientH3(client_recv),
@@ -1111,6 +1172,7 @@ async fn tunnel_websocket_h3(
         config,
         &observer,
         Vec::new(),
+        to_upstream_rx,
     );
     let to_client = pump_websocket(
         WsRead::UpstreamH3(upstream_recv),
@@ -1120,6 +1182,7 @@ async fn tunnel_websocket_h3(
         config,
         &observer,
         Vec::new(),
+        to_client_rx,
     );
 
     // Both h3 streams half-close independently, so wait for both directions.

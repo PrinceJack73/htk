@@ -2489,6 +2489,10 @@ where
     // One sequence and one payload allowance per exchange, shared by both
     // directions.
     let observer = FrameObserver::with_limits(config.capture.frame_limits());
+    // The client faces the proxy over a raw socket, so frames written to the
+    // origin must be masked (RFC 6455 §5.3).
+    let (_tunnel, to_upstream_rx, to_client_rx) =
+        config.capture.ws_tunnels().register(exchange_id, true);
 
     let to_upstream = pump_websocket(
         client_read,
@@ -2498,6 +2502,7 @@ where
         config,
         Vec::new(),
         &observer,
+        to_upstream_rx,
     );
     let to_client = pump_websocket(
         upstream_read,
@@ -2507,12 +2512,43 @@ where
         config,
         initial_server_bytes,
         &observer,
+        to_client_rx,
     );
 
     let (sent, received) = tokio::join!(to_upstream, to_client);
     Ok((sent?, received?))
 }
 
+/// Write one injected frame into `write`, then capture it with the direction's
+/// parser. The reply always fires so the control plane never waits forever.
+pub(crate) async fn deliver_injection<W>(
+    write: &mut W,
+    request: crate::ws_tunnel::Injection,
+    parser: &mut crate::ws::FrameParser,
+    exchange_id: &str,
+    config: &ProxyConfig,
+    pending: &mut Vec<CapturedFrame>,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    use crate::ws_tunnel::InjectionReply;
+    if let Err(error) = write.write_all(&request.wire).await {
+        let _ = request.reply.send(InjectionReply::Failed);
+        return Err(error.into());
+    }
+    let captured = crate::ws_tunnel::record_injection(
+        parser,
+        &request.wire,
+        &config.capture,
+        exchange_id,
+        pending,
+    );
+    let _ = request.reply.send(InjectionReply::Captured(captured));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)] // relay + observer + capture + injection plumbing
 async fn pump_websocket<R, W>(
     mut read: R,
     mut write: W,
@@ -2521,6 +2557,7 @@ async fn pump_websocket<R, W>(
     config: &ProxyConfig,
     initial: Vec<u8>,
     observer: &FrameObserver,
+    mut injections: tokio::sync::mpsc::Receiver<crate::ws_tunnel::Injection>,
 ) -> Result<u64>
 where
     R: AsyncRead + Unpin,
@@ -2534,6 +2571,7 @@ where
     // The flush policy needs only the time since the last flush; reads are
     // bounded by the same deadline so a steady trickle still flushes on time.
     let mut last_flush = tokio::time::Instant::now();
+    let mut injections_open = true;
 
     // Bytes that arrived in the same read as the 101 head were already sent to
     // the peer; they only need to be parsed here.
@@ -2550,19 +2588,43 @@ where
 
     loop {
         let deadline = last_flush + policy.interval();
-        match tokio::time::timeout_at(deadline, read.read(&mut buffer)).await {
-            Err(_) => {
-                flush(&mut pending);
-                last_flush = tokio::time::Instant::now();
+        tokio::select! {
+            biased;
+            // While a relayed frame is half-written an injection would corrupt
+            // the stream, so the branch stays disabled and the bounded queue
+            // applies backpressure instead of buffering frames here.
+            request = injections.recv(), if injections_open && !parser.is_mid_frame() => {
+                match request {
+                    Some(request) => {
+                        deliver_injection(
+                            &mut write,
+                            request,
+                            &mut parser,
+                            exchange_id,
+                            config,
+                            &mut pending,
+                        )
+                        .await?;
+                    }
+                    None => injections_open = false,
+                }
             }
-            Ok(Ok(0)) | Ok(Err(_)) => break,
-            Ok(Ok(n)) => {
-                write.write_all(&buffer[..n]).await?;
-                total += n as u64;
-                parser.push(&buffer[..n], &mut pending);
-                if policy.should_flush(pending.len(), last_flush.elapsed()) {
-                    flush(&mut pending);
-                    last_flush = tokio::time::Instant::now();
+            result = tokio::time::timeout_at(deadline, read.read(&mut buffer)) => {
+                match result {
+                    Err(_) => {
+                        flush(&mut pending);
+                        last_flush = tokio::time::Instant::now();
+                    }
+                    Ok(Ok(0)) | Ok(Err(_)) => break,
+                    Ok(Ok(n)) => {
+                        write.write_all(&buffer[..n]).await?;
+                        total += n as u64;
+                        parser.push(&buffer[..n], &mut pending);
+                        if policy.should_flush(pending.len(), last_flush.elapsed()) {
+                            flush(&mut pending);
+                            last_flush = tokio::time::Instant::now();
+                        }
+                    }
                 }
             }
         }

@@ -588,9 +588,28 @@ class LiveCaptureSource extends ChangeNotifier {
     _revision++;
   }
 
-  /// WebSocket frames recorded for an exchange (captured up to ~100 ms ago).
-  Future<List<WebSocketFrame>> frames(String exchangeId) =>
-      client.wsFrames(exchangeId);
+  /// WebSocket frames recorded for an exchange (captured up to ~100 ms ago)
+  /// plus whether the tunnel is still live for the frame composer.
+  Future<WsFramePage> frames(String exchangeId) =>
+      client.wsFramePage(exchangeId);
+
+  /// Inject one complete frame into a live tunnel. Returns the captured frame,
+  /// or null when it had to wait behind an in-flight fragmented message.
+  Future<WebSocketFrame?> sendFrame(
+    String exchangeId, {
+    required bool clientToServer,
+    required int opcode,
+    required Uint8List payload,
+    bool fin = true,
+    bool masked = false,
+  }) => client.sendWsFrame(
+    exchangeId,
+    clientToServer: clientToServer,
+    opcode: opcode,
+    payload: payload,
+    fin: fin,
+    masked: masked,
+  );
 
   /// Stored Server-Sent Events for an exchange, oldest first.
   Future<SseEventPage> sseEvents(
