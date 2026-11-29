@@ -3,7 +3,36 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.5.0] — 2026-11-29
+
+### API testing client (Phase 2)
+
+- **Environments and variables**: environments under `~/.htk/api-environments`,
+  workspace globals, precedence request → environment → collection → globals,
+  `{{var}}` substitution (with `\{{` escapes) across URL/params/headers/body/
+  auth/settings, unresolved-variable warnings, Postman environment import/export.
+- **Secrets**: secret variables live in the macOS Keychain (new
+  `secretSet/secretGet/secretDelete` shell methods), are masked in the editor and
+  omitted from exports.
+- **Auth**: Inherit/None/Basic/Bearer/API key/OAuth 2.0 (client credentials and
+  password grants, in-memory token cache)/Digest. The core computes RFC 7616
+  MD5/SHA-256 Digest responses with one retry.
+- **Bodies**: multipart/form-data with text and file fields (32 MiB/file,
+  64 MiB total, clamped by `max_body_bytes`), GraphQL query+variables.
+- **Cookies**: persistent per-collection/environment jar
+  (`~/.htk/api-cookies.json`, 0600) with domain/path/secure/expiry rules,
+  redirects and explicit Cookie merging.
+- **Assertions**: declarative status/time/header/body/JSON-path/content-type
+  checks, persisted per request, run automatically after each send, with a
+  Tests tab showing pass/fail and expected/actual.
+- **History redaction**: Authorization/Cookie headers, auth credentials,
+  sensitive URL query values and urlencoded secret form fields are masked before
+  API history is written.
+- **Postman**: environment round-trip and collection import/export for the new
+  auth/body shapes (JavaScript tests are not imported).
+
 ## [0.4.0] — 2026-11-29
+
 
 ### API testing client (Phase 1 MVP)
 

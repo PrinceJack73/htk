@@ -15,6 +15,7 @@ import '../daemon/htk_client.dart';
 import '../proto/htk.pb.dart' hide ApiHistoryEntry;
 import 'api_environment_store.dart';
 import 'api_history.dart';
+import 'assertions.dart';
 import 'api_models.dart';
 import 'api_oauth.dart';
 import 'api_secrets.dart';
@@ -81,6 +82,9 @@ class ApiWorkspaceController extends ChangeNotifier {
   final Map<String, String> _savedJson = {};
 
   ApiResponseView? response;
+
+  /// Results of the draft's assertions for the last send.
+  List<ApiTestResult> testResults = const [];
   bool sending = false;
   String? sendError;
 
@@ -794,6 +798,14 @@ class ApiWorkspaceController extends ChangeNotifier {
     _notify();
   }
 
+  /// Tests are part of the draft; changing them invalidates prior results.
+  void updateTests(ApiRequest draft, List<ApiAssertion> tests) {
+    draft.tests = tests;
+    _drafts[draft.id] = draft;
+    testResults = const [];
+    _notify();
+  }
+
   bool isRequestDirty(ApiRequest draft) {
     final collection = selectedCollection;
     final stored = collection?.findRequest(draft.id);
@@ -876,12 +888,21 @@ class ApiWorkspaceController extends ChangeNotifier {
     sending = true;
     sendError = null;
     response = null;
+    testResults = const [];
     variableWarnings = const [];
     _notify();
     try {
       final document = jsonEncode(await buildSendDocument(draft, collection));
       final result = await client.sendApiRequest(document);
       response = ApiResponseView.fromProto(result);
+      testResults = evaluateApiAssertions(
+        draft.tests,
+        status: response!.status,
+        durationMs: response!.durationMs,
+        headers: response!.headers,
+        body: response!.body,
+        contentType: response!.headerValue('content-type'),
+      );
     } catch (error) {
       sendError = _describe(error);
     } finally {

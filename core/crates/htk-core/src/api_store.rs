@@ -51,7 +51,139 @@ pub struct CollectionDocument {
     pub updated_at_unix_ms: i64,
 }
 
-/// Fields needed to record one history row.
+/// Header/query/auth names whose values must never reach API history.
+fn is_sensitive_name(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "api-key"
+            | "api_key"
+            | "apikey"
+            | "key"
+            | "x-api-key"
+            | "x-auth-token"
+    ) {
+        return true;
+    }
+    ["token", "secret", "password", "passwd", "credential"]
+        .iter()
+        .any(|needle| name.contains(needle))
+}
+
+fn redact_query(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let redacted: Vec<String> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, _)) if is_sensitive_name(key) => format!("{key}=[redacted]"),
+            _ => pair.to_string(),
+        })
+        .collect();
+    format!("{base}?{}", redacted.join("&"))
+}
+
+fn redact_form_body(text: &str) -> String {
+    text.split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, _)) if is_sensitive_name(key) => format!("{key}=[redacted]"),
+            _ => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Copy of a request document safe to persist in API history.
+///
+/// Redacts Authorization/Cookie-style headers, auth credentials, sensible URL
+/// query values (API keys/tokens) and urlencoded form fields. Bodies of other
+/// content types remain verbatim: they are user data, not credentials.
+pub fn redact_request_document(document: &str) -> String {
+    let mut value: serde_json::Value = match serde_json::from_str(document) {
+        Ok(value) => value,
+        Err(_) => return document.to_string(),
+    };
+    if let Some(url) = value.get("url").and_then(|url| url.as_str()) {
+        let redacted = redact_query(url);
+        value["url"] = serde_json::Value::String(redacted);
+    }
+    if let Some(headers) = value.get_mut("headers").and_then(|h| h.as_array_mut()) {
+        for header in headers {
+            let name = header
+                .get("name")
+                .and_then(|name| name.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if is_sensitive_name(&name) {
+                header["value"] = serde_json::Value::String("[redacted]".to_string());
+            }
+        }
+    }
+    if let Some(auth) = value.get_mut("auth").and_then(|auth| auth.as_object_mut()) {
+        for key in [
+            "password",
+            "client_secret",
+            "token",
+            "access_token",
+            "refresh_token",
+            "secret",
+        ] {
+            if auth.contains_key(key) {
+                auth.insert(
+                    key.to_string(),
+                    serde_json::Value::String("[redacted]".to_string()),
+                );
+            }
+        }
+    }
+    let form_body = value
+        .get("headers")
+        .and_then(|headers| headers.as_array())
+        .map(|headers| {
+            headers.iter().any(|header| {
+                let name = header
+                    .get("name")
+                    .and_then(|name| name.as_str())
+                    .unwrap_or_default();
+                let value = header
+                    .get("value")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default();
+                name.eq_ignore_ascii_case("content-type")
+                    && value
+                        .to_ascii_lowercase()
+                        .contains("application/x-www-form-urlencoded")
+            })
+        })
+        .unwrap_or(false);
+    if form_body {
+        if let Some(body) = value.get_mut("body").and_then(|body| body.as_object_mut()) {
+            let mode = body
+                .get("mode")
+                .and_then(|mode| mode.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if mode == "raw" {
+                if let Some(text) = body.get("text").and_then(|text| text.as_str()) {
+                    let redacted = redact_form_body(text);
+                    body.insert("text".to_string(), serde_json::Value::String(redacted));
+                }
+            }
+        }
+    }
+    serde_json::to_string(&value).unwrap_or_else(|_| document.to_string())
+}
+
+/// The history row's display URL, with sensitive query values masked.
+pub fn redact_api_url(url: &str) -> String {
+    redact_query(url)
+}
+
 #[derive(Debug, Clone)]
 pub struct HistoryInsert {
     pub method: String,
@@ -590,6 +722,30 @@ mod tests {
         assert!(empty.entries.is_empty());
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn redacts_credentials_before_history() {
+        let document = r#"{"method":"POST","url":"https://api.test/a?api_key=secret&x=1",
+            "headers":[{"name":"Authorization","value":"Bearer tok"},
+                       {"name":"Accept","value":"*/*"},
+                       {"name":"Content-Type","value":"application/x-www-form-urlencoded"}],
+            "auth":{"type":"digest","username":"user","password":"hunter2"},
+            "body":{"mode":"raw","text":"client_secret=shh&user=user"}}"#;
+        let redacted = redact_request_document(document);
+        assert!(!redacted.contains("Bearer tok"));
+        assert!(!redacted.contains("hunter2"));
+        assert!(!redacted.contains("shh"));
+        assert!(!redacted.contains("api_key=secret"));
+        assert!(redacted.contains("api_key=[redacted]"));
+        assert!(redacted.contains("\"Accept\""));
+        assert!(redacted.contains("*/*"));
+        assert!(redacted.contains("\"username\":\"user\""));
+        assert!(redacted.contains("user=user"));
+        assert_eq!(
+            redact_api_url("https://x.test/?token=abc&q=1"),
+            "https://x.test/?token=[redacted]&q=1"
+        );
     }
 
     #[test]

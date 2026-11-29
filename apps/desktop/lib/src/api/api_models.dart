@@ -8,6 +8,8 @@ library;
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'assertions.dart';
+
 /// Current collection document version. Readers accept older documents and
 /// keep unknown future versions intact on a best-effort basis.
 const int apiCollectionVersion = 2;
@@ -916,11 +918,13 @@ class ApiRequest extends ApiItem {
     List<ApiKeyValue>? params,
     ApiAuth? auth,
     List<ApiVariable>? variables,
+    List<ApiAssertion>? tests,
   }) : id = id ?? apiNewId('req'),
        spec = spec ?? ApiRequestSpec(),
        params = params ?? [],
        auth = auth ?? ApiAuth(),
-       variables = variables ?? [];
+       variables = variables ?? [],
+       tests = tests ?? [];
 
   @override
   final String id;
@@ -936,6 +940,9 @@ class ApiRequest extends ApiItem {
   /// Request-scoped variables, the highest-precedence variable scope.
   List<ApiVariable> variables;
 
+  /// Declarative assertions run after each send.
+  List<ApiAssertion> tests;
+
   ApiRequest copy() => ApiRequest(
     id: id,
     name: name,
@@ -943,6 +950,7 @@ class ApiRequest extends ApiItem {
     params: [for (final param in params) param.copy()],
     auth: auth.copy(),
     variables: [for (final variable in variables) variable.copy()],
+    tests: [for (final test in tests) test.copy()],
   );
 
   @override
@@ -954,6 +962,7 @@ class ApiRequest extends ApiItem {
     'params': [for (final param in params) param.toJson()],
     'auth': auth.toJson(),
     'variables': [for (final variable in variables) variable.toJson()],
+    'tests': [for (final test in tests) test.toJson()],
   };
 
   /// The exact JSON sent to `SendApiRequest`.
@@ -1056,6 +1065,11 @@ class ApiRequest extends ApiItem {
       variables: [
         for (final variable in _list(map['variables']))
           if (_map(variable).isNotEmpty) ApiVariable.fromJson(variable),
+      ],
+      tests: [
+        for (final test in _list(map['tests']))
+          if (_map(test).isNotEmpty)
+            ApiAssertion.fromJson(test, warnings: warnings),
       ],
     );
   }

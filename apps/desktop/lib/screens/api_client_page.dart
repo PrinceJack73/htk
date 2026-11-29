@@ -21,11 +21,12 @@ import '../src/api/api_workspace.dart';
 import '../src/body/body_content.dart';
 import '../src/editor/monaco_pane.dart';
 import 'api_environment_panel.dart';
+import 'api_tests_view.dart';
 import 'body_inspector_view.dart';
 
 enum _SidebarTab { collections, history }
 
-enum _BuilderTab { params, headers, body, auth, settings }
+enum _BuilderTab { params, headers, body, auth, tests, settings }
 
 enum _ResponseTab { body, headers, trailers }
 
@@ -1329,47 +1330,59 @@ class _ApiClientPageState extends State<ApiClientPage> {
           Container(
             color: c.surface,
             padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
-            child: Row(
-              children: [
-                HtkTab(
-                  key: const ValueKey('api-tab-params'),
-                  label: 'Params',
-                  count: draft.params.length,
-                  selected: _builderTab == _BuilderTab.params,
-                  onTap: () => setState(() => _builderTab = _BuilderTab.params),
-                ),
-                const SizedBox(width: HtkSpace.x3),
-                HtkTab(
-                  key: const ValueKey('api-tab-headers'),
-                  label: 'Headers',
-                  count: draft.spec.headers.length,
-                  selected: _builderTab == _BuilderTab.headers,
-                  onTap: () =>
-                      setState(() => _builderTab = _BuilderTab.headers),
-                ),
-                const SizedBox(width: HtkSpace.x3),
-                HtkTab(
-                  key: const ValueKey('api-tab-body'),
-                  label: 'Body',
-                  selected: _builderTab == _BuilderTab.body,
-                  onTap: () => setState(() => _builderTab = _BuilderTab.body),
-                ),
-                const SizedBox(width: HtkSpace.x3),
-                HtkTab(
-                  key: const ValueKey('api-tab-auth'),
-                  label: 'Auth',
-                  selected: _builderTab == _BuilderTab.auth,
-                  onTap: () => setState(() => _builderTab = _BuilderTab.auth),
-                ),
-                const SizedBox(width: HtkSpace.x3),
-                HtkTab(
-                  key: const ValueKey('api-tab-settings'),
-                  label: 'Settings',
-                  selected: _builderTab == _BuilderTab.settings,
-                  onTap: () =>
-                      setState(() => _builderTab = _BuilderTab.settings),
-                ),
-              ],
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  HtkTab(
+                    key: const ValueKey('api-tab-params'),
+                    label: 'Params',
+                    count: draft.params.length,
+                    selected: _builderTab == _BuilderTab.params,
+                    onTap: () =>
+                        setState(() => _builderTab = _BuilderTab.params),
+                  ),
+                  const SizedBox(width: HtkSpace.x3),
+                  HtkTab(
+                    key: const ValueKey('api-tab-headers'),
+                    label: 'Headers',
+                    count: draft.spec.headers.length,
+                    selected: _builderTab == _BuilderTab.headers,
+                    onTap: () =>
+                        setState(() => _builderTab = _BuilderTab.headers),
+                  ),
+                  const SizedBox(width: HtkSpace.x3),
+                  HtkTab(
+                    key: const ValueKey('api-tab-body'),
+                    label: 'Body',
+                    selected: _builderTab == _BuilderTab.body,
+                    onTap: () => setState(() => _builderTab = _BuilderTab.body),
+                  ),
+                  const SizedBox(width: HtkSpace.x3),
+                  HtkTab(
+                    key: const ValueKey('api-tab-auth'),
+                    label: 'Auth',
+                    selected: _builderTab == _BuilderTab.auth,
+                    onTap: () => setState(() => _builderTab = _BuilderTab.auth),
+                  ),
+                  const SizedBox(width: HtkSpace.x3),
+                  HtkTab(
+                    key: const ValueKey('api-tab-tests'),
+                    label: 'Tests',
+                    selected: _builderTab == _BuilderTab.tests,
+                    onTap: () =>
+                        setState(() => _builderTab = _BuilderTab.tests),
+                  ),
+                  const SizedBox(width: HtkSpace.x3),
+                  HtkTab(
+                    key: const ValueKey('api-tab-settings'),
+                    label: 'Settings',
+                    selected: _builderTab == _BuilderTab.settings,
+                    onTap: () =>
+                        setState(() => _builderTab = _BuilderTab.settings),
+                  ),
+                ],
+              ),
             ),
           ),
           const Hairline(),
@@ -1432,6 +1445,13 @@ class _ApiClientPageState extends State<ApiClientPage> {
         return _buildBodyTab(draft, c);
       case _BuilderTab.auth:
         return _buildAuthTab(draft, c);
+      case _BuilderTab.tests:
+        return ApiTestsView(
+          key: const ValueKey('api-tests-view'),
+          assertions: draft.tests,
+          results: widget.controller.testResults,
+          onChanged: (tests) => widget.controller.updateTests(draft, tests),
+        );
       case _BuilderTab.settings:
         return _buildSettingsTab(draft, c);
     }

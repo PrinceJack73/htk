@@ -256,6 +256,35 @@ void main() {
     expect(find.textContaining('application/json'), findsWidgets);
   });
 
+  testWidgets('assertions persist and run after a send', (tester) async {
+    final client = _FakeApiClient(collections: [_seedCollection()]);
+    final controller = await _controller(tester, client);
+    controller.selectCollection(controller.collections.single);
+    controller.selectRequest(controller.collections.single.requests.single);
+
+    await _pump(tester, _page(controller));
+    await _tap(tester, find.byKey(const ValueKey('api-tab-tests')));
+    expect(find.byKey(const ValueKey('api-tests-empty')), findsOneWidget);
+
+    await _tap(tester, find.byKey(const ValueKey('api-tests-empty-add')));
+    expect(find.byKey(const ValueKey('api-tests-row-0')), findsOneWidget);
+    expect(controller.selectedDraft!.tests, hasLength(1));
+
+    await _tap(tester, find.byKey(const ValueKey('api-save')));
+    await tester.pump();
+    final saved = jsonDecode(client.saved.last.document) as Map;
+    final savedRequest = (saved['items'] as List).single as Map;
+    expect(savedRequest['tests'], hasLength(1));
+    expect(savedRequest['tests'][0]['type'], 'status');
+
+    await _tap(tester, find.byKey(const ValueKey('api-send')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('api-tests-pass')), findsOneWidget);
+    expect(find.text('1 passed / 0 failed'), findsOneWidget);
+  });
+
   testWidgets('a failed send shows an inline error', (tester) async {
     final client = _FakeApiClient(collections: [_seedCollection()]);
     client.sendError = StateError('connection refused');

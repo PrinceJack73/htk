@@ -32,7 +32,8 @@ pub use api_client::{
 };
 pub use api_cookie::{CookieJar, MAX_COOKIES_PER_CONTEXT, MAX_COOKIE_BYTES};
 pub use api_store::{
-    ApiStore, ApiStoreError, CollectionDocument, HistoryEntry, HistoryInsert, HistoryPage,
+    redact_api_url, redact_request_document, ApiStore, ApiStoreError, CollectionDocument,
+    HistoryEntry, HistoryInsert, HistoryPage,
 };
 pub use bench::{run as run_bench, BenchConfig, BenchReport, Stats};
 pub use ca::Ca;

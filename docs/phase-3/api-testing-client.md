@@ -5,7 +5,7 @@ environments, tests and collection runs, alongside HTK's capture/proxy tooling.
 
 | | |
 |---|---|
-| **Status** | Phase 2 core/UI/assertions merged — host wiring, secret redaction and the `0.5.0` build pending |
+| **Status** | Phase 2 complete and verified — shipping in `0.5.0`; Phase 3 (runner/scripts) planned |
 | **Baseline** | `fd560a0`, app `0.4.0+5` |
 | **Baseline** | `c90b8aa` (RPC contract), app `0.3.1+4` |
 | **Owner** | TBD |
@@ -218,14 +218,14 @@ collection can be run with secrets and tests, without scripts.
       JSON-path exists/equals/contains) and content type; pass/fail with
       expected/actual and a passed/failed summary. (`lib/src/api/assertions.dart`,
       `lib/screens/api_tests_view.dart`.)
-- [ ] Host wiring: mount the Tests tab, persist assertions in the request
-      document, and run them after each send.
+- [x] Host wiring: Tests tab, assertions persisted in the request document and
+      evaluated after each send.
 - [x] Postman import for environments and common auth/body shapes.
       (Environment documents import secret flags; collection import maps
       API-key/OAuth 2.0/Digest auth and multipart/GraphQL bodies. Postman
       JavaScript tests are not imported.)
-- [ ] Secret redaction: the daemon history must never persist resolved
-      Authorization/Cookie values, Digest passwords or OAuth tokens.
+- [x] Secret redaction: API history masks Authorization/Cookie headers, auth
+      credentials, sensitive query values and urlencoded secret form fields.
 - [x] Tests for variable precedence, secret storage, each auth flow against a
 
       local origin, assertions and component tests.
@@ -358,4 +358,5 @@ weeks; Phase 3 scripting remains the largest single risk.
 | 2026-11-29 | 1 (core) | `api-core`: generic request engine (h1/h2/h3, redirects, timeouts, TLS verify-off, content decoding, trailers), collection JSON + history SQLite storage, and the six `CaptureService` RPCs with daemon wiring and core tests |
 | 2026-11-29 | 1 (UI) | `api-ui`: desktop API rail, collections/builder/response/history, captured→draft and Postman v2.1 round-trip, merged with the core contract |
 | 2026-11-29 | 1 (verify) | End-to-end against the installed daemon: GET, JSON POST, collection save/list/delete and history; full gates green |
+| 2026-11-29 | 2 | Environments/variables/Keychain secrets, auth incl. OAuth2 and Digest, multipart/GraphQL, cookies, assertions Tests tab, history redaction; merged and gated |
 | 2026-11-29 | 2 (core) | `api2-core`: additive `RequestSpec` fields `body.mode:"multipart"` (text + file fields, generated boundary, per-file 32 MiB / total 64 MiB or `max_body_bytes` when smaller, sanitized filenames and extension-inferred content types, `Content-Length` by the transport), `body.mode:"graphql"` (validated JSON object, `application/json`), `auth:{"type":"digest"}` (RFC 7616 MD5/SHA-256, `qop=auth` + legacy no-qop, one retry, clear failures), and a persistent per-`context_id` cookie jar at `~/.htk/api-cookies.json` (0600, 2000 cookies/context, 4 KiB/cookie, domain/path/secure/expiry matching, Set-Cookie from redirects). Tests cover local-origin multipart/GraphQL, cookie set/send/redirect/scope/expiry/context/persistence, Digest MD5+SHA-256/legacy/failure/non-Digest 401, and no secret values in errors |

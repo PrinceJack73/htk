@@ -15,8 +15,9 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use htk_core::{
-    har, har_import, replay, ApiClient, ApiStore, CaptureBus, CollectionDocument, Exchange,
-    FrameLimits, HistoryInsert, ProxyConfig, RequestSpec, SessionRow, Store,
+    har, har_import, redact_api_url, redact_request_document, replay, ApiClient, ApiStore,
+    CaptureBus, CollectionDocument, Exchange, FrameLimits, HistoryInsert, ProxyConfig, RequestSpec,
+    SessionRow, Store,
 };
 use htk_proto::v1::{
     capture_event,
@@ -1452,11 +1453,11 @@ impl CaptureService for Daemon {
         // history list explains what happened.
         let history = HistoryInsert {
             method: spec.method.clone(),
-            url: spec.url.clone(),
+            url: redact_api_url(&spec.url),
             status: response.status,
             duration_ms: response.duration_ms,
             started_at_unix_ms,
-            request_document: document,
+            request_document: redact_request_document(&document),
         };
         let api = Arc::clone(&self.api);
         match tokio::task::spawn_blocking(move || api.record_history(history)).await {
@@ -3331,7 +3332,10 @@ mod tests {
         assert_eq!(history.entries[0].method, "GET");
         assert_eq!(history.entries[1].status, 201);
         assert_eq!(history.entries[1].url, format!("http://{addr}/items"));
-        assert_eq!(history.entries[1].request_document, document);
+        let stored: serde_json::Value =
+            serde_json::from_str(&history.entries[1].request_document).expect("stored json");
+        let original: serde_json::Value = serde_json::from_str(&document).expect("original json");
+        assert_eq!(stored, original);
 
         daemon
             .clear_api_history(authorized(Empty {}, &token).expect("authorized"))
