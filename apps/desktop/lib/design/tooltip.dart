@@ -16,6 +16,10 @@ import 'tokens.dart';
 /// The bubble is anchored under the target and aligns left, centre or right
 /// depending on the target's position, so rail buttons and right-edge close
 /// buttons both stay on screen.
+///
+/// Keyboard focus shows the same bubble immediately (no hover delay). Set
+/// [focused] from the wrapped control's focus state; mouse behaviour is
+/// unchanged when it is false.
 class HtkTooltip extends StatefulWidget {
   const HtkTooltip({
     super.key,
@@ -24,6 +28,7 @@ class HtkTooltip extends StatefulWidget {
     this.shortcut,
     this.wait = const Duration(milliseconds: 350),
     this.enabled = true,
+    this.focused = false,
   });
 
   final String message;
@@ -33,6 +38,10 @@ class HtkTooltip extends StatefulWidget {
   final Widget child;
   final Duration wait;
   final bool enabled;
+
+  /// True while the wrapped control has keyboard focus: shows the bubble
+  /// immediately and keeps it up after the pointer leaves.
+  final bool focused;
 
   @override
   State<HtkTooltip> createState() => _HtkTooltipState();
@@ -47,6 +56,42 @@ class _HtkTooltipState extends State<HtkTooltip> {
   Alignment _followerAnchor = Alignment.topCenter;
 
   @override
+  void initState() {
+    super.initState();
+    if (widget.focused) {
+      // The portal cannot be shown until this widget is attached; focus can
+      // arrive in the same frame that builds it (autofocus, restored focus).
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !widget.focused) return;
+        _chooseAlignment();
+        _portal.show();
+      });
+    }
+  }
+
+  @override
+  void didUpdateWidget(HtkTooltip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.enabled) return;
+    // show()/hide() assert during build; focus changes arrive mid-build, so
+    // apply them once the frame is done.
+    if (widget.focused && !oldWidget.focused) {
+      _timer?.cancel();
+      _timer = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !widget.focused) return;
+        _chooseAlignment();
+        if (!_portal.isShowing) _portal.show();
+      });
+    } else if (!widget.focused && oldWidget.focused && !_hovering) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || widget.focused || _hovering) return;
+        if (_portal.isShowing) _portal.hide();
+      });
+    }
+  }
+
+  @override
   void dispose() {
     _timer?.cancel();
     super.dispose();
@@ -55,6 +100,7 @@ class _HtkTooltipState extends State<HtkTooltip> {
   void _onEnter() {
     if (!widget.enabled) return;
     _hovering = true;
+    if (widget.focused) return;
     _timer?.cancel();
     _timer = Timer(widget.wait, () {
       if (!mounted || !_hovering) return;
@@ -67,6 +113,7 @@ class _HtkTooltipState extends State<HtkTooltip> {
     _hovering = false;
     _timer?.cancel();
     _timer = null;
+    if (widget.focused) return;
     if (_portal.isShowing) _portal.hide();
   }
 

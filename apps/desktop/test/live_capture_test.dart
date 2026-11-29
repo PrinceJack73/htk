@@ -4432,4 +4432,300 @@ void main() {
     await tester.pump();
     expect(transport.calls, contains('quit'));
   });
+
+  // -------------------------------------------------------------------------
+  // Command palette, section shortcuts, j/k and the shortcut reference.
+  // -------------------------------------------------------------------------
+
+  Future<void> sendCommand(WidgetTester tester, LogicalKeyboardKey key) async {
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyDownEvent(key);
+    await tester.sendKeyUpEvent(key);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pump();
+  }
+
+  testWidgets('Cmd+K opens the palette, filters, runs an action and closes', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()..storedExchanges = _storedRows(3);
+    final system = _FakeSystem();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    await tester.pumpWidget(_liveScreen(source, system: system));
+    await tester.pump();
+    await tester.pump();
+
+    await sendCommand(tester, LogicalKeyboardKey.keyK);
+    expect(find.byKey(const ValueKey('command-palette')), findsOneWidget);
+    expect(find.text('CAPTURE'), findsOneWidget);
+    expect(find.text('Go to Capture'), findsOneWidget);
+    // The action carries its shortcut hint chip.
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('palette-action-section-capture')),
+        matching: find.text('⌘1'),
+      ),
+      findsOneWidget,
+    );
+
+    // The search field takes focus as the palette opens.
+    final search = find.byKey(const ValueKey('command-palette-search'));
+    final editable = tester.widget<EditableText>(
+      find.descendant(of: search, matching: find.byType(EditableText)),
+    );
+    expect(editable.focusNode.hasFocus, isTrue);
+
+    await tester.enterText(search, 'trust');
+    await tester.pump();
+    expect(find.text('Trust CA'), findsOneWidget);
+    expect(find.text('Go to Capture'), findsNothing);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('command-palette')), findsNothing);
+    expect(system.trusted, isTrue);
+
+    // Escape closes the next invocation without running anything.
+    await sendCommand(tester, LogicalKeyboardKey.keyK);
+    expect(find.byKey(const ValueKey('command-palette')), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('command-palette')), findsNothing);
+
+    // Cmd+K toggles it closed too.
+    await sendCommand(tester, LogicalKeyboardKey.keyK);
+    expect(find.byKey(const ValueKey('command-palette')), findsOneWidget);
+    await sendCommand(tester, LogicalKeyboardKey.keyK);
+    expect(find.byKey(const ValueKey('command-palette')), findsNothing);
+  });
+
+  testWidgets('palette arrows skip disabled actions and run the highlight', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final appearance = AppearanceController();
+    addTearDown(appearance.dispose);
+    final source = LiveCaptureSource(client);
+    await source.start();
+    await tester.pumpWidget(_liveScreen(source, appearance: appearance));
+    await tester.pump();
+    await tester.pump();
+
+    await sendCommand(tester, LogicalKeyboardKey.keyK);
+    await tester.enterText(
+      find.byKey(const ValueKey('command-palette-search')),
+      'pause',
+    );
+    await tester.pump();
+    // Initial highlight: Go to Paused exchanges. Down moves to Pause capture.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    await tester.pump();
+    expect(client.paused, isTrue);
+    expect(source.recording, isFalse);
+
+    // "theme": Follow system is already active (disabled) and skipped; the
+    // initial highlight is dark, one Down reaches light.
+    await sendCommand(tester, LogicalKeyboardKey.keyK);
+    await tester.enterText(
+      find.byKey(const ValueKey('command-palette-search')),
+      'theme',
+    );
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    await tester.pump();
+    expect(appearance.mode, AppThemeMode.light);
+  });
+
+  testWidgets('Cmd+1..7 select the rail sections and HAR import', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await sendCommand(tester, LogicalKeyboardKey.digit2);
+    expect(find.byKey(const ValueKey('rules-page')), findsOneWidget);
+
+    await sendCommand(tester, LogicalKeyboardKey.digit1);
+    expect(find.byKey(const ValueKey('capture-section')), findsOneWidget);
+
+    await sendCommand(tester, LogicalKeyboardKey.digit4);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('system-page')), findsOneWidget);
+
+    await sendCommand(tester, LogicalKeyboardKey.digit5);
+    expect(find.byKey(const ValueKey('devices-page')), findsOneWidget);
+
+    await sendCommand(tester, LogicalKeyboardKey.digit6);
+    expect(find.byKey(const ValueKey('settings-page')), findsOneWidget);
+
+    await sendCommand(tester, LogicalKeyboardKey.digit7);
+    expect(find.byKey(const ValueKey('har-import-page')), findsOneWidget);
+  });
+
+  testWidgets('j/k step rows unless a text field owns focus', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()..storedExchanges = _storedRows(3);
+    final source = LiveCaptureSource(client);
+    await source.start();
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyJ);
+    await tester.pump();
+    expect(source.selected, 0);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyJ);
+    await tester.pump();
+    expect(source.selected, 1);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
+    await tester.pump();
+    expect(source.selected, 0);
+
+    // Cmd+F moves focus to search: j/k are text, not navigation.
+    await sendCommand(tester, LogicalKeyboardKey.keyF);
+    final search = find.byKey(const ValueKey('capture-search'));
+    final editable = tester.widget<EditableText>(
+      find.descendant(of: search, matching: find.byType(EditableText)),
+    );
+    expect(editable.focusNode.hasFocus, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyJ);
+    await tester.pump();
+    expect(source.selected, 0);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyJ);
+    await tester.pump();
+    expect(source.selected, 1);
+  });
+
+  testWidgets('? opens the shortcut reference and Escape closes it', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()..storedExchanges = _storedRows(1);
+    final source = LiveCaptureSource(client);
+    await source.start();
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.slash);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('shortcuts-help')), findsOneWidget);
+    expect(find.text('Open the command palette'), findsOneWidget);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('shortcuts-help')), findsNothing);
+  });
+
+  testWidgets('palette is hosted on the real Overlay when one exists', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()..storedExchanges = _storedRows(2);
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(
+      HtkThemeScope(
+        brightness: Brightness.dark,
+        child: WidgetsApp(
+          color: const Color(0xFF0A0B0D),
+          debugShowCheckedModeBanner: false,
+          pageRouteBuilder: <T>(settings, builder) => PageRouteBuilder<T>(
+            settings: settings,
+            pageBuilder: (context, _, _) => builder(context),
+          ),
+          home: LiveCaptureScreen(
+            connect: () async => source,
+            system: _FakeSystem(),
+            monacoEnabled: false,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    await sendCommand(tester, LogicalKeyboardKey.keyK);
+    final palette = find.byKey(const ValueKey('command-palette'));
+    expect(palette, findsOneWidget);
+    expect(
+      find.ancestor(of: palette, matching: find.byType(Overlay)),
+      findsWidgets,
+      reason: 'the palette is an OverlayPortal child, not an inline panel',
+    );
+
+    await tester.enterText(
+      find.byKey(const ValueKey('command-palette-search')),
+      'sessions',
+    );
+    await tester.pump();
+    expect(find.text('Open sessions'), findsOneWidget);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(palette, findsNothing);
+
+    // Inside WidgetsApp the palette's Shortcuts sit above the default text
+    // editing shortcuts, so arrows move the highlight instead of the caret.
+    await sendCommand(tester, LogicalKeyboardKey.keyK);
+    await tester.enterText(
+      find.byKey(const ValueKey('command-palette-search')),
+      'pause',
+    );
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    await tester.pump();
+    expect(client.paused, isTrue);
+  });
 }

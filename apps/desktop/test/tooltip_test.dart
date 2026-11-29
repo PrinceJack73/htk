@@ -161,4 +161,38 @@ void main() {
     expect(find.text('Send the stored request again'), findsOneWidget);
     await gesture.removePointer();
   });
+
+  testWidgets('shows immediately on focus and hides on blur', (tester) async {
+    var focused = false;
+    late StateSetter setHost;
+    await tester.pumpWidget(
+      _app(
+        StatefulBuilder(
+          builder: (context, setState) {
+            setHost = setState;
+            return HtkTooltip(
+              message: 'Capture',
+              shortcut: '⌘1',
+              focused: focused,
+              child: const SizedBox(width: 80, height: 28),
+            );
+          },
+        ),
+      ),
+    );
+
+    expect(find.text('Capture'), findsNothing);
+
+    setHost(() => focused = true);
+    await tester.pump();
+    await tester.pump();
+    // Focus shows the bubble at once; there is no 350 ms hover delay.
+    expect(find.text('Capture'), findsOneWidget);
+    expect(find.text('⌘1'), findsOneWidget);
+
+    setHost(() => focused = false);
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Capture'), findsNothing);
+  });
 }

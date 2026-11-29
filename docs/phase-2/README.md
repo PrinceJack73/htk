@@ -31,11 +31,12 @@ below are follow-ups rather than missing core flows.
 | Session picker | command-bar session chip opens a list with state and counts; selecting loads the stored exchanges (newest 500, with **Load older** paging) and follows live updates only for the active session. Historical sessions get inline **Rename** (trimmed, non-empty; the active session is renamed too), **Export HAR** (`ExportSession` + blob fetch, written to `~/Downloads/htk-<safe-name>.har`, creating Downloads if missing and falling back to `$HOME`) and **Delete** with a confirmation step (the active session has no actions); deleting the selected historical session returns to the active one |
 | HAR import page (standalone) | `lib/screens/har_import_page.dart` accepts a pasted HAR 1.2 document **or** a typed/pasted path (no file picker, no new package), an optional session name, and an Import action with busy/error/status states. `HarImportPage.onImport` is the host hook; `importHarWithClient(client, request)` reads a path for file sources and calls `ImportHar`, returning `HarImportOutcome` (session id/name/count) and invoking `onImported` so the host can select the new closed session |
 | Pause/resume + auto-follow | toolbar toggle; pause keeps the session and subscription, resume continues it; Follow is scroll-aware (turns off when you scroll away from the bottom and back on when you return) and scrolls to new rows |
-| Keyboard navigation | Cmd/Ctrl+F focuses search, Escape clears it, Up/Down step the row selection (clamped) and keep the row visible; arrows are ignored while a text field has focus |
+| Keyboard navigation | Cmd/Ctrl+F focuses search, Escape clears it, Up/Down step the row selection (clamped) and keep the row visible; arrows are ignored while a text field has focus. `j`/`k` mirror Up/Down when the capture list owns focus; Cmd/Ctrl+1…7 jump to Capture, Rules, Paused, System, Devices, Settings and Import HAR; `?` opens the shortcut reference. See **Command palette** for `⌘K` |
+| Command palette | `⌘K` / `Ctrl+K` opens an overlay palette (the app's own Overlay, no second navigator) over the current page: search, grouped real actions (Capture, Rules, Paused, System, Devices, Settings, Sessions, Appearance), Up/Down highlight (disabled actions skipped), Enter runs, Escape (or `⌘K`) closes. Actions carry `KeyHint` shortcut chips where one exists: Capture/Rules/Paused/System/Devices/Settings/Import HAR, Focus search, Clear search, Follow, Pause/Resume capture, Toggle system proxy, Trust/Remove CA, Retry connection, Open sessions, System/Dark/Light appearance and the shortcut reference. Every entry is wired to an existing action; nothing is a placeholder. Built from product primitives only, with the design system's single blur surface |
 | Trailers | the Headers tab shows read-only `Request trailers` / `Response trailers` tables when present (gRPC status, checksums); the command-bar search covers them |
 | First-run / offline panel | when the daemon is missing or the CA/proxy are not set up, the list pane shows numbered steps with **Start daemon** (probes `HTK_BIN`, `~/.cargo/bin/htk`, `/opt/homebrew/bin`, `/usr/local/bin`), Retry, Trust certificate and Enable proxy; once traffic arrives or both steps are done it gives way to the capture list |
-| Tooltips | `HtkTooltip` shows a palette-styled hint after 350 ms of hover: every rail button names its section (and doubles as its semantic label), overlay close buttons explain themselves, header-row reset/remove actions use their action text, and search clear shows `esc`. `HtkButton`/`HtkToggle`/`HtkTab` accept optional `tooltip`/`shortcut` hints |
-| Rail navigation | the 48 px rail selects the main content: Capture (list + inspector), Rules, Paused, System, Devices and Settings, with a contrast button between Devices and Settings that switches dark/light. A rail click replaces the content pane, keeps the capture state (rows/selection/search/filters and scroll offset), shows the selected indicator, and never opens a scrim/modal. Cmd/Ctrl+F, Up/Down and the search/follow controls act only in Capture. The command-bar session picker remains an overlay because it is not a rail option |
+| Tooltips | `HtkTooltip` shows a palette-styled hint after 350 ms of hover, immediately when the control takes keyboard focus (the bubble stays while focused): every rail button names its section (and doubles as its semantic label), overlay close buttons explain themselves, header-row reset/remove actions use their action text, and search clear shows `esc`. Rail sections, the appearance toggle and palette actions carry `shortcut` chips. `HtkButton`/`HtkToggle`/`HtkTab` accept optional `tooltip`/`shortcut` hints |
+| Rail navigation | the 48 px rail selects the main content: Capture (list + inspector), Rules, Paused, System, Devices and Settings, with a contrast button between Devices and Settings that switches dark/light. A rail click replaces the content pane, keeps the capture state (rows/selection/search/filters and scroll offset), shows the selected indicator, and never opens a scrim/modal. Keyboard: Tab reaches every rail button (Enter/Space activates, the section tooltip shows the `⌘1`…`⌘6` chip), Cmd/Ctrl+1…7 switch sections, Cmd/Ctrl+F, Up/Down and the search/follow controls act only in Capture. The command-bar session picker remains an overlay because it is not a rail option |
 | Rules screen | the rail's rules button switches the content pane to the full-pane rules editor: match on exact/`*.suffix`/`*` host, `host_regex`, method, `path_contains`, `path_regex` and delay; request actions (header set/remove, redirect, UTF-8/**base64** body replacement with an explicit base64 toggle, pause breakpoint); mock responses (status/body); scripted **WebSocket mocks** (subprotocol, ordered text/base64 frames, close-after); and response actions (header set/remove, status, UTF-8/base64 body replacement, response pause). The list has position numbers and move up/down (saved array order is evaluation order), **Export** copies the full document to the clipboard, and **Import** validates a pasted document before replacing the list in memory. Save persists via `SetRules`; nothing is written until Save. A **Match tester** panel evaluates method/host/path with the daemon's semantics and lists matching rules in order with their actions (first mock stops later rules) |
 | Breakpoints | the rail's pause button switches to the full-pane Paused page listing paused requests **and responses** (`ListPaused`) with direction, status (responses), editable headers/body (base64 toggle for binary response bodies) and Continue/Abort (`ResolvePaused`). While connected the screen polls `ListPaused` every 1 s: the rail shows a count badge, a new breakpoint while Capture is selected switches to Paused, on any other section it only updates the badge, and leaving the page keeps it closed until another breakpoint arrives. Opening the page and resolving a breakpoint refresh immediately. A truncated request or response shows the configured `pause_body_limit_bytes` cap, and Continue without edits sends no body override (the proxy keeps the already-buffered body; capture storage still uses `max_body_bytes`). The daemon continues an exchange unchanged after the configured pause timeout (`--pause-timeout-secs`, default 120 s) |
 | Devices / Settings pages | the rail's device button shows a design-system empty state (“No devices connected yet”; no companion transport yet) and the settings button opens the editable settings page described above (daemon proxy, HTTP/3 endpoint, store/CA/views paths plus persisted daemon settings) |
@@ -67,6 +68,31 @@ the Capture page is not stacked under the others.
   next increase switches again.
 - The first-run/offline panel remains inside Capture (and opens System through navigation).
 
+## Keyboard & accessibility
+
+The four product primitives are real keyboard controls, not just pointer
+targets:
+
+- `HtkButton`, `RailButton`, `HtkTab` and `HtkToggle` participate in Tab
+  traversal; Enter/Space activate them and disabled controls are skipped
+  (`canRequestFocus: false`).
+- Focus draws a 1 px `signal` ring two pixels outside the control. It is
+  separate from the hover fill (`bg.raised`) and the selected fill
+  (`signal.dim`), and adds no Material ink.
+- Focusing a control shows its `HtkTooltip` immediately (mouse hover keeps the
+  350 ms delay), so icon-only rail names and shortcut chips are keyboard
+  visible too.
+- Semantics: `HtkButton` → `button` + `enabled` + label; `RailButton`/`HtkTab`
+  → `button` + `selected`; `HtkToggle` → `toggled`; all disabled forms report
+  `enabled: false`.
+- `⌘K`/`Ctrl+K` palette, `⌘1…7` sections, `⌘F` search, Up/Down and `j`/`k` row
+  navigation, `Esc` close/clear, `?` shortcut reference. Row keys and `?` are
+  suppressed while an editable field has focus; section shortcuts still work
+  from a text field.
+- The palette and `?` panel use the app's Overlay via `OverlayPortal`; widget
+  tests and embedded previews without an Overlay get the same panel inline.
+  No second Navigator is created, and focus returns to the screen on close.
+
 ## Transport decision (important)
 
 `grpc-dart` does not support Unix domain sockets, so the desktop app connects over **TCP loopback**
@@ -93,7 +119,10 @@ transport; tracked below, not done.
 That path is: Dart `HttpClient` → proxy → core → SQLite/blob → gRPC stream → model → `GetBlobRange`.
 Unit + widget coverage lives in `test/live_capture_test.dart`; the Frames tab has dedicated widget tests
 for direction/kind/preview filtering, the no-matches state, selection across Refresh, and selection reset
-on exchange change (suite: 166 passed, 1 skipped).
+on exchange change. Keyboard coverage lives in `test/primitives_a11y_test.dart` (Tab order, Enter/Space,
+focus rings, semantics, disabled controls), `test/tooltip_test.dart` (focus tooltips) and the palette /
+section / j-k / shortcut-reference cases at the end of `live_capture_test.dart`. Full suite: **269 passed,
+1 skipped**; `flutter analyze` is clean.
 
 ## Performance at scale
 

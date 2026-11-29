@@ -35,6 +35,7 @@ import '../src/daemon/htk_client.dart';
 import 'body_inspector_view.dart';
 import 'capture_filter_bar.dart';
 import 'capture_row.dart';
+import 'command_palette.dart';
 import 'daemon_connect_panel.dart';
 import 'har_import_page.dart';
 import 'frame_list.dart';
@@ -209,6 +210,16 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     debugLabel: 'live-capture',
   );
   final FocusNode _searchFocus = FocusNode(debugLabel: 'capture-search');
+
+  /// ⌘K palette and `?` shortcut reference. Both render on the app's own
+  /// Overlay (no second Navigator); the screen Stack is a fallback for widget
+  /// tests and embedded previews that have no Overlay ancestor.
+  final OverlayPortalController _palettePortal = OverlayPortalController(
+    debugLabel: 'command-palette',
+  );
+  bool _paletteOpen = false;
+  bool _helpOpen = false;
+
   Timer? _searchDebounce;
   _InspectorTab _tab = _InspectorTab.body;
 
@@ -621,6 +632,256 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
 
   void _showCapture() => _selectSection(_Section.capture);
 
+  // ---------------------------------------------------------------------------
+  // Command palette, shortcut reference and their shortcuts.
+  // ---------------------------------------------------------------------------
+
+  /// ⌘1…⌘7 map to the rail sections (plus HAR import, which has no rail icon
+  /// but is a real destination in the Sessions group).
+  static final Map<LogicalKeyboardKey, _Section> _sectionShortcuts = {
+    LogicalKeyboardKey.digit1: _Section.capture,
+    LogicalKeyboardKey.digit2: _Section.rules,
+    LogicalKeyboardKey.digit3: _Section.paused,
+    LogicalKeyboardKey.digit4: _Section.system,
+    LogicalKeyboardKey.digit5: _Section.devices,
+    LogicalKeyboardKey.digit6: _Section.settings,
+    LogicalKeyboardKey.digit7: _Section.harImport,
+  };
+
+  static const List<(String, String)> _shortcutReference = [
+    ('⌘K', 'Open the command palette'),
+    (
+      '⌘1 … ⌘7',
+      'Capture, Rules, Paused, System, Devices, Settings, Import HAR',
+    ),
+    ('⌘F', 'Focus the capture search'),
+    ('↑ / ↓', 'Previous / next capture row'),
+    ('j / k', 'Previous / next capture row (list focus)'),
+    ('Tab / ⇧Tab', 'Move keyboard focus'),
+    ('↵ / Space', 'Activate the focused control'),
+    ('Esc', 'Close the palette, panel or search'),
+    ('?', 'Show this shortcut reference'),
+  ];
+
+  bool get _paletteOverlayOpen => _paletteOpen || _helpOpen;
+
+  void _togglePalette() {
+    if (_paletteOpen) {
+      _closePalette();
+    } else {
+      _openPalette();
+    }
+  }
+
+  /// Open the palette on the app Overlay. The portal is also shown when it is
+  /// detached (tests without an Overlay), where the screen Stack renders the
+  /// same panel instead.
+  void _openPalette() {
+    if (_paletteOverlayOpen) return;
+    _closeViews();
+    _palettePortal.show();
+    setState(() => _paletteOpen = true);
+  }
+
+  void _closePalette() {
+    if (!_paletteOpen) return;
+    _palettePortal.hide();
+    setState(() => _paletteOpen = false);
+    // Return focus to the screen so arrows/search shortcuts work again. An
+    // action invoked from the palette may request focus afterwards (Focus
+    // search), which then wins.
+    _screenScope.requestFocus();
+  }
+
+  void _openHelp() {
+    if (_paletteOverlayOpen) return;
+    _palettePortal.show();
+    setState(() => _helpOpen = true);
+  }
+
+  void _closeHelp() {
+    if (!_helpOpen) return;
+    _palettePortal.hide();
+    setState(() => _helpOpen = false);
+    _screenScope.requestFocus();
+  }
+
+  /// Every entry is a real action on this screen; nothing is listed as a
+  /// placeholder. Actions that need the daemon or a macOS service report
+  /// themselves disabled instead of failing after the palette closes.
+  List<PaletteAction> _paletteActions() {
+    final source = _source;
+    final daemon = source?.daemon;
+    final service = _service;
+    final proxyOn =
+        daemon != null &&
+        (_proxy?.matches(daemon.proxyHost, daemon.proxyPort) ?? false);
+    final caPath = daemon?.caPath;
+    final trusted = _trusted ?? false;
+    final connected = source?.connected ?? false;
+    final canControl = source?.canControl ?? false;
+    final recording = source?.recording ?? false;
+    final searchActive =
+        (source?.searching ?? false) ||
+        _searchController.text.trim().isNotEmpty;
+    final mode = _appearance.mode;
+    final onCapture = _section == _Section.capture;
+
+    return [
+      PaletteAction(
+        id: 'section-capture',
+        label: 'Go to Capture',
+        group: 'Capture',
+        shortcut: '⌘1',
+        icon: HtkIcon.globe,
+        onInvoke: () => _selectSection(_Section.capture),
+      ),
+      PaletteAction(
+        id: 'focus-search',
+        label: 'Focus search',
+        group: 'Capture',
+        shortcut: '⌘F',
+        icon: HtkIcon.search,
+        enabled: onCapture,
+        onInvoke: _focusSearch,
+      ),
+      PaletteAction(
+        id: 'clear-search',
+        label: 'Clear search',
+        group: 'Capture',
+        icon: HtkIcon.close,
+        enabled: searchActive,
+        onInvoke: () => unawaited(_clearSearch()),
+      ),
+      PaletteAction(
+        id: 'toggle-follow',
+        label: _follow.value ? 'Turn off Follow' : 'Turn on Follow',
+        group: 'Capture',
+        enabled: onCapture,
+        onInvoke: _toggleFollow,
+      ),
+      PaletteAction(
+        id: 'section-rules',
+        label: 'Go to Rules',
+        group: 'Rules',
+        shortcut: '⌘2',
+        icon: HtkIcon.rules,
+        onInvoke: () => _selectSection(_Section.rules),
+      ),
+      PaletteAction(
+        id: 'section-paused',
+        label: 'Go to Paused exchanges',
+        group: 'Paused',
+        shortcut: '⌘3',
+        icon: HtkIcon.pause,
+        onInvoke: () => _selectSection(_Section.paused),
+      ),
+      PaletteAction(
+        id: 'toggle-capture',
+        label: recording ? 'Pause capture' : 'Resume capture',
+        group: 'Paused',
+        icon: recording ? HtkIcon.pause : HtkIcon.play,
+        enabled: canControl,
+        onInvoke: () =>
+            unawaited((recording ? source!.pause() : source!.resume())),
+      ),
+      PaletteAction(
+        id: 'section-system',
+        label: 'Go to System setup',
+        group: 'System',
+        shortcut: '⌘4',
+        icon: HtkIcon.certificate,
+        onInvoke: () => unawaited(_openSystem()),
+      ),
+      PaletteAction(
+        id: 'toggle-proxy',
+        label: proxyOn ? 'Turn off system proxy' : 'Turn on system proxy',
+        group: 'System',
+        icon: HtkIcon.globe,
+        enabled: service != null && daemon != null && !_setupBusy,
+        onInvoke: () => unawaited(_toggleProxy()),
+      ),
+      PaletteAction(
+        id: 'toggle-trust',
+        label: trusted ? 'Remove CA trust' : 'Trust CA',
+        group: 'System',
+        icon: HtkIcon.certificate,
+        enabled: caPath != null && !_setupBusy,
+        onInvoke: () => unawaited(_toggleTrust()),
+      ),
+      PaletteAction(
+        id: 'retry-connection',
+        label: 'Retry connection',
+        group: 'System',
+        icon: HtkIcon.replay,
+        enabled: !_connecting && !_startingDaemon,
+        onInvoke: () => unawaited(_retry()),
+      ),
+      PaletteAction(
+        id: 'section-devices',
+        label: 'Go to Devices',
+        group: 'Devices',
+        shortcut: '⌘5',
+        icon: HtkIcon.device,
+        onInvoke: () => _selectSection(_Section.devices),
+      ),
+      PaletteAction(
+        id: 'section-settings',
+        label: 'Go to Settings',
+        group: 'Settings',
+        shortcut: '⌘6',
+        icon: HtkIcon.settings,
+        onInvoke: () => _selectSection(_Section.settings),
+      ),
+      PaletteAction(
+        id: 'open-sessions',
+        label: 'Open sessions',
+        group: 'Sessions',
+        enabled: connected,
+        onInvoke: () => unawaited(_openSessions()),
+      ),
+      PaletteAction(
+        id: 'import-har',
+        label: 'Import HAR',
+        group: 'Sessions',
+        shortcut: '⌘7',
+        enabled: connected,
+        onInvoke: () => _selectSection(_Section.harImport),
+      ),
+      PaletteAction(
+        id: 'theme-system',
+        label: 'Follow system appearance',
+        group: 'Appearance',
+        icon: HtkIcon.contrast,
+        enabled: mode != AppThemeMode.system,
+        onInvoke: () => unawaited(_appearance.setMode(AppThemeMode.system)),
+      ),
+      PaletteAction(
+        id: 'theme-dark',
+        label: 'Switch to dark theme',
+        group: 'Appearance',
+        icon: HtkIcon.contrast,
+        enabled: mode != AppThemeMode.dark,
+        onInvoke: () => unawaited(_appearance.setMode(AppThemeMode.dark)),
+      ),
+      PaletteAction(
+        id: 'theme-light',
+        label: 'Switch to light theme',
+        group: 'Appearance',
+        icon: HtkIcon.contrast,
+        enabled: mode != AppThemeMode.light,
+        onInvoke: () => unawaited(_appearance.setMode(AppThemeMode.light)),
+      ),
+      PaletteAction(
+        id: 'shortcuts-help',
+        label: 'Keyboard shortcuts',
+        group: 'Help',
+        shortcut: '?',
+        onInvoke: _openHelp,
+      ),
+    ];
+  }
+
   Future<void> _selectImportedSession(
     LiveCaptureSource source,
     String sessionId,
@@ -858,18 +1119,63 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
+
+    // The palette and the shortcut reference own every key while they are up.
+    // In the Overlay their focus lives outside this scope; the inline fallback
+    // still reaches here, so both paths stay consistent.
+    if (_paletteOverlayOpen) return KeyEventResult.ignored;
+
     final key = event.logicalKey;
     final keyboard = HardwareKeyboard.instance;
-
-    // Cmd+F (macOS) / Ctrl+F focuses search, in Capture only.
-    if (key == LogicalKeyboardKey.keyF &&
+    final command =
         (keyboard.isMetaPressed || keyboard.isControlPressed) &&
         !keyboard.isAltPressed &&
-        !keyboard.isShiftPressed) {
+        !keyboard.isShiftPressed;
+    final plain =
+        !keyboard.isMetaPressed &&
+        !keyboard.isControlPressed &&
+        !keyboard.isAltPressed &&
+        !keyboard.isShiftPressed;
+
+    // Cmd/Ctrl+K opens the command palette; the palette itself handles the
+    // same chord to close when it owns focus.
+    if (command && key == LogicalKeyboardKey.keyK) {
+      if (_sessionsOpen || _viewsOpen) return KeyEventResult.ignored;
+      _togglePalette();
+      return KeyEventResult.handled;
+    }
+
+    // Cmd/Ctrl+1…7 select the rail sections (and HAR import).
+    if (command) {
+      final section = _sectionShortcuts[key];
+      if (section != null) {
+        if (_sessionsOpen || _viewsOpen) return KeyEventResult.ignored;
+        _selectSection(section);
+        return KeyEventResult.handled;
+      }
+    }
+
+    // Cmd+F (macOS) / Ctrl+F focuses search, in Capture only.
+    if (key == LogicalKeyboardKey.keyF && command) {
       if (_section != _Section.capture || _sessionsOpen || _viewsOpen) {
         return KeyEventResult.ignored;
       }
       _focusSearch();
+      return KeyEventResult.handled;
+    }
+
+    // `?` opens the shortcut reference, unless a text field is typing.
+    final question =
+        (key == LogicalKeyboardKey.question) ||
+        (key == LogicalKeyboardKey.slash && keyboard.isShiftPressed);
+    if (question &&
+        !keyboard.isMetaPressed &&
+        !keyboard.isControlPressed &&
+        !keyboard.isAltPressed &&
+        !_editableHasFocus() &&
+        !_sessionsOpen &&
+        !_viewsOpen) {
+      _openHelp();
       return KeyEventResult.handled;
     }
 
@@ -892,32 +1198,50 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       if (_sessionsOpen || _viewsOpen) {
         return KeyEventResult.ignored;
       }
-      final rows = _source?.rows ?? const [];
-      if (rows.isEmpty) return KeyEventResult.handled;
-      final delta = key == LogicalKeyboardKey.arrowDown ? 1 : -1;
-      if (!_filter.isActive) {
-        _moveSelection(
-          steppedSelection(
-            current: _source?.selected ?? -1,
-            delta: delta,
-            count: rows.length,
-          ),
-        );
-        return KeyEventResult.handled;
+      _stepRowSelection(key == LogicalKeyboardKey.arrowDown ? 1 : -1);
+      return KeyEventResult.handled;
+    }
+
+    // j/k mirror Up/Down when the capture list owns the keyboard. Editable
+    // fields keep their letters.
+    if ((key == LogicalKeyboardKey.keyJ || key == LogicalKeyboardKey.keyK) &&
+        plain) {
+      if (_section != _Section.capture) return KeyEventResult.ignored;
+      if (_editableHasFocus()) return KeyEventResult.ignored;
+      if (_sessionsOpen || _viewsOpen) {
+        return KeyEventResult.ignored;
       }
-      final visible = _filteredRows;
-      if (visible.isEmpty) return KeyEventResult.handled;
-      final current = visible.indexWhere(
-        (entry) => entry.index == (_source?.selected ?? -1),
-      );
-      final next = current < 0
-          ? (delta > 0 ? 0 : visible.length - 1)
-          : (current + delta).clamp(0, visible.length - 1);
-      _moveSelection(visible[next].index);
+      _stepRowSelection(key == LogicalKeyboardKey.keyJ ? 1 : -1);
       return KeyEventResult.handled;
     }
 
     return KeyEventResult.ignored;
+  }
+
+  /// Step the capture selection by [delta], clamped, across the active
+  /// filter projection. Shared by Up/Down and j/k.
+  void _stepRowSelection(int delta) {
+    final rows = _source?.rows ?? const [];
+    if (rows.isEmpty) return;
+    if (!_filter.isActive) {
+      _moveSelection(
+        steppedSelection(
+          current: _source?.selected ?? -1,
+          delta: delta,
+          count: rows.length,
+        ),
+      );
+      return;
+    }
+    final visible = _filteredRows;
+    if (visible.isEmpty) return;
+    final current = visible.indexWhere(
+      (entry) => entry.index == (_source?.selected ?? -1),
+    );
+    final next = current < 0
+        ? (delta > 0 ? 0 : visible.length - 1)
+        : (current + delta).clamp(0, visible.length - 1);
+    _moveSelection(visible[next].index);
   }
 
   void _moveSelection(int index) {
@@ -1247,7 +1571,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
-    return FocusScope(
+    final content = FocusScope(
       node: _screenScope,
       autofocus: true,
       onKeyEvent: _handleKeyEvent,
@@ -1344,6 +1668,48 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
               ),
           ],
         ),
+      ),
+    );
+
+    // The app's Navigator owns a real Overlay; the palette and help panel ride
+    // on it rather than inventing a second navigator. Bare widget tests and
+    // design previews have no Overlay, so the same panels render over the
+    // screen Stack instead.
+    if (Overlay.maybeOf(context) == null) {
+      return Stack(
+        children: [
+          content,
+          if (_paletteOpen) Positioned.fill(child: _buildPalettePanel()),
+          if (_helpOpen) Positioned.fill(child: _buildHelpPanel()),
+        ],
+      );
+    }
+    return OverlayPortal(
+      controller: _palettePortal,
+      overlayChildBuilder: (context) => Positioned.fill(
+        child: _helpOpen
+            ? _buildHelpPanel()
+            : _paletteOpen
+            ? _buildPalettePanel()
+            : const SizedBox.shrink(),
+      ),
+      child: content,
+    );
+  }
+
+  Widget _buildPalettePanel() {
+    return FocusScope(
+      autofocus: true,
+      child: CommandPalette(actions: _paletteActions(), onClose: _closePalette),
+    );
+  }
+
+  Widget _buildHelpPanel() {
+    return FocusScope(
+      autofocus: true,
+      child: ShortcutsHelpPanel(
+        entries: _shortcutReference,
+        onClose: _closeHelp,
       ),
     );
   }
@@ -2635,6 +3001,8 @@ class _CommandBar extends StatelessWidget {
             label: 'System',
             icon: HtkIcon.settings,
             kind: HtkButtonKind.quiet,
+            tooltip: 'System setup',
+            shortcut: '⌘4',
             onPressed: onOpenSetup,
           ),
           const SizedBox(width: HtkSpace.x2),
@@ -2799,6 +3167,7 @@ class _Rail extends StatelessWidget {
             selected: selected == _Section.capture,
             onTap: () => select(_Section.capture),
             tooltip: 'Capture',
+            shortcut: '⌘1',
           ),
           RailButton(
             key: const ValueKey('rail-rules'),
@@ -2806,6 +3175,7 @@ class _Rail extends StatelessWidget {
             selected: selected == _Section.rules,
             onTap: () => select(_Section.rules),
             tooltip: 'Rules',
+            shortcut: '⌘2',
           ),
           RailButton(
             key: const ValueKey('rail-pause'),
@@ -2815,6 +3185,7 @@ class _Rail extends StatelessWidget {
             badge: pausedCount,
             badgeKey: const ValueKey('rail-pause-badge'),
             tooltip: 'Paused exchanges',
+            shortcut: '⌘3',
           ),
           RailButton(
             key: const ValueKey('rail-system'),
@@ -2822,6 +3193,7 @@ class _Rail extends StatelessWidget {
             selected: selected == _Section.system,
             onTap: () => select(_Section.system),
             tooltip: 'System setup',
+            shortcut: '⌘4',
           ),
           const Spacer(),
           RailButton(
@@ -2839,6 +3211,7 @@ class _Rail extends StatelessWidget {
             selected: selected == _Section.devices,
             onTap: () => select(_Section.devices),
             tooltip: 'Devices',
+            shortcut: '⌘5',
           ),
           RailButton(
             key: const ValueKey('rail-settings'),
@@ -2846,6 +3219,7 @@ class _Rail extends StatelessWidget {
             selected: selected == _Section.settings,
             onTap: () => select(_Section.settings),
             tooltip: 'Settings',
+            shortcut: '⌘6',
           ),
         ],
       ),

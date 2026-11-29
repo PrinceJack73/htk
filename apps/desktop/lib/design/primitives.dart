@@ -1,6 +1,7 @@
 /// Product primitives. Nothing here is a Material widget.
 library;
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'icons.dart';
@@ -110,6 +111,73 @@ class StatusDot extends StatelessWidget {
   }
 }
 
+/// 1 px `signal` focus ring drawn two pixels outside [child].
+///
+/// Focus never changes layout: the ring lives in an overflowing [Stack] and is
+/// not hit-tested. It is distinct from hover (`bg.raised`) and selection
+/// (`signal.dim`), which both stay inside the control bounds.
+class HtkFocusRing extends StatelessWidget {
+  const HtkFocusRing({
+    super.key,
+    required this.visible,
+    required this.child,
+    this.radius = HtkRadius.control,
+    this.inset = false,
+  });
+
+  final bool visible;
+  final Widget child;
+
+  /// Radius of the control's own shape; the ring follows it two pixels out.
+  final Radius radius;
+
+  /// Draw the ring just inside the control instead of outside. Available for
+  /// controls whose neighbours would clip an outer ring.
+  final bool inset;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!visible) return child;
+    final color = HtkTheme.of(context).c.signal;
+    final ring = IgnorePointer(
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          border: Border.all(color: color),
+          borderRadius: BorderRadius.all(
+            Radius.circular(radius.x + (inset ? 0 : 2)),
+          ),
+        ),
+      ),
+    );
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        child,
+        if (inset)
+          Positioned.fill(child: ring)
+        else
+          Positioned(left: -3, top: -3, right: -3, bottom: -3, child: ring),
+      ],
+    );
+  }
+}
+
+/// Keyboard activation shared by the primitives: Enter and Space fire the
+/// control's action, matching button semantics. Key repeat is ignored so a
+/// held key does not toggle twice.
+KeyEventResult htkActivateOnKey(KeyEvent event, VoidCallback? onActivate) {
+  if (onActivate == null) return KeyEventResult.ignored;
+  if (event is! KeyDownEvent) return KeyEventResult.ignored;
+  final key = event.logicalKey;
+  if (key != LogicalKeyboardKey.enter &&
+      key != LogicalKeyboardKey.numpadEnter &&
+      key != LogicalKeyboardKey.space) {
+    return KeyEventResult.ignored;
+  }
+  onActivate();
+  return KeyEventResult.handled;
+}
+
 enum HtkButtonKind { quiet, outline, signal }
 
 /// 28 px button. No ripple, no elevation, no Material ink.
@@ -143,10 +211,12 @@ class HtkButton extends StatefulWidget {
 
 class _HtkButtonState extends State<HtkButton> {
   bool _hovered = false;
+  bool _focused = false;
 
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
+    final enabled = widget.onPressed != null;
     final (bg, fg, border) = switch (widget.kind) {
       HtkButtonKind.signal => (c.signal, c.canvas, c.signal),
       HtkButtonKind.outline => (
@@ -162,7 +232,7 @@ class _HtkButtonState extends State<HtkButton> {
     };
 
     final button = MouseRegion(
-      cursor: SystemMouseCursors.click,
+      cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
@@ -179,28 +249,47 @@ class _HtkButtonState extends State<HtkButton> {
             borderRadius: const BorderRadius.all(HtkRadius.control),
             border: Border.all(color: border),
           ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (widget.icon != null) ...[
-                HtkGlyph(widget.icon!, size: 14, color: fg),
-                const SizedBox(width: 6),
+          child: ExcludeSemantics(
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (widget.icon != null) ...[
+                  HtkGlyph(widget.icon!, size: 14, color: fg),
+                  const SizedBox(width: 6),
+                ],
+                Text(
+                  widget.label,
+                  style: HtkType.bodyMedium.copyWith(color: fg),
+                ),
+                if (widget.trailing != null) ...[
+                  const SizedBox(width: 8),
+                  widget.trailing!,
+                ],
               ],
-              Text(widget.label, style: HtkType.bodyMedium.copyWith(color: fg)),
-              if (widget.trailing != null) ...[
-                const SizedBox(width: 8),
-                widget.trailing!,
-              ],
-            ],
+            ),
           ),
         ),
       ),
     );
-    if (widget.tooltip == null && widget.shortcut == null) return button;
+    final focusable = Focus(
+      canRequestFocus: enabled,
+      skipTraversal: !enabled,
+      onFocusChange: (value) => setState(() => _focused = value),
+      onKeyEvent: (_, event) => htkActivateOnKey(event, widget.onPressed),
+      child: HtkFocusRing(visible: _focused, child: button),
+    );
+    final semantics = Semantics(
+      label: widget.label,
+      button: true,
+      enabled: enabled,
+      child: focusable,
+    );
+    if (widget.tooltip == null && widget.shortcut == null) return semantics;
     return HtkTooltip(
       message: widget.tooltip ?? widget.label,
       shortcut: widget.shortcut,
-      child: button,
+      focused: _focused,
+      child: semantics,
     );
   }
 }
@@ -264,13 +353,15 @@ class RailButton extends StatefulWidget {
 
 class _RailButtonState extends State<RailButton> {
   bool _hovered = false;
+  bool _focused = false;
 
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
     final badge = widget.badge ?? 0;
+    final enabled = widget.onTap != null;
     final button = MouseRegion(
-      cursor: SystemMouseCursors.click,
+      cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
@@ -287,59 +378,70 @@ class _RailButtonState extends State<RailButton> {
                 : const Color(0x00000000),
             borderRadius: const BorderRadius.all(HtkRadius.control),
           ),
-          child: Stack(
-            children: [
-              Center(
-                child: HtkGlyph(
-                  widget.icon,
-                  size: 17,
-                  color: widget.selected ? c.signal : c.textSecondary,
-                ),
-              ),
-              if (badge > 0)
-                Positioned(
-                  top: 2,
-                  right: 2,
-                  child: Container(
-                    key: widget.badgeKey,
-                    constraints: const BoxConstraints(minWidth: 14),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 3,
-                      vertical: 1,
-                    ),
-                    decoration: BoxDecoration(
-                      color: c.warn,
-                      borderRadius: const BorderRadius.all(HtkRadius.pill),
-                    ),
-                    child: Text(
-                      badge > 99 ? '99+' : '$badge',
-                      textAlign: TextAlign.center,
-                      style: HtkType.pill.copyWith(color: c.canvas),
-                    ),
+          child: ExcludeSemantics(
+            child: Stack(
+              children: [
+                Center(
+                  child: HtkGlyph(
+                    widget.icon,
+                    size: 17,
+                    color: widget.selected ? c.signal : c.textSecondary,
                   ),
                 ),
-            ],
+                if (badge > 0)
+                  Positioned(
+                    top: 2,
+                    right: 2,
+                    child: Container(
+                      key: widget.badgeKey,
+                      constraints: const BoxConstraints(minWidth: 14),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 3,
+                        vertical: 1,
+                      ),
+                      decoration: BoxDecoration(
+                        color: c.warn,
+                        borderRadius: const BorderRadius.all(HtkRadius.pill),
+                      ),
+                      child: Text(
+                        badge > 99 ? '99+' : '$badge',
+                        textAlign: TextAlign.center,
+                        style: HtkType.pill.copyWith(color: c.canvas),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
       ),
     );
+    final focusable = Focus(
+      canRequestFocus: enabled,
+      skipTraversal: !enabled,
+      onFocusChange: (value) => setState(() => _focused = value),
+      onKeyEvent: (_, event) => htkActivateOnKey(event, widget.onTap),
+      child: HtkFocusRing(visible: _focused, child: button),
+    );
     final label = widget.tooltip;
-    if (label == null) return button;
+    if (label == null) return focusable;
     return Semantics(
       label: label,
       button: true,
+      enabled: enabled,
       selected: widget.selected,
       child: HtkTooltip(
         message: label,
         shortcut: widget.shortcut,
-        child: button,
+        focused: _focused,
+        child: focusable,
       ),
     );
   }
 }
 
 /// Text tab with a 1 px underline for the active item.
-class HtkTab extends StatelessWidget {
+class HtkTab extends StatefulWidget {
   const HtkTab({
     super.key,
     required this.label,
@@ -347,6 +449,7 @@ class HtkTab extends StatelessWidget {
     this.count,
     this.onTap,
     this.tooltip,
+    this.shortcut,
   });
 
   final String label;
@@ -357,11 +460,23 @@ class HtkTab extends StatelessWidget {
   /// Optional hover hint for tabs whose label needs more context.
   final String? tooltip;
 
+  /// Optional keyboard hint shown with [tooltip].
+  final String? shortcut;
+
+  @override
+  State<HtkTab> createState() => _HtkTabState();
+}
+
+class _HtkTabState extends State<HtkTab> {
+  bool _focused = false;
+
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
+    final enabled = widget.onTap != null;
+    final label = widget.label;
     final tab = GestureDetector(
-      onTap: onTap,
+      onTap: widget.onTap,
       child: Container(
         height: 32,
         padding: const EdgeInsets.symmetric(horizontal: 2),
@@ -369,40 +484,67 @@ class HtkTab extends StatelessWidget {
           border: Border(
             bottom: BorderSide(
               width: 1,
-              color: selected ? c.signal : const Color(0x00000000),
+              color: widget.selected ? c.signal : const Color(0x00000000),
             ),
           ),
         ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              label,
-              style: HtkType.bodyMedium.copyWith(
-                color: selected ? c.textPrimary : c.textTertiary,
-              ),
-            ),
-            if (count != null) ...[
-              const SizedBox(width: 6),
+        child: ExcludeSemantics(
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
               Text(
-                '$count',
-                style: HtkType.numeric.copyWith(color: c.textTertiary),
+                label,
+                style: HtkType.bodyMedium.copyWith(
+                  color: widget.selected ? c.textPrimary : c.textTertiary,
+                ),
               ),
+              if (widget.count != null) ...[
+                const SizedBox(width: 6),
+                Text(
+                  '${widget.count}',
+                  style: HtkType.numeric.copyWith(color: c.textTertiary),
+                ),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );
-    final hint = tooltip;
-    if (hint == null) return tab;
-    return HtkTooltip(message: hint, child: tab);
+    final focusable = Focus(
+      canRequestFocus: enabled,
+      skipTraversal: !enabled,
+      onFocusChange: (value) => setState(() => _focused = value),
+      onKeyEvent: (_, event) => htkActivateOnKey(event, widget.onTap),
+      child: HtkFocusRing(
+        visible: _focused,
+        radius: HtkRadius.control,
+        child: tab,
+      ),
+    );
+    final semantics = Semantics(
+      label: widget.count == null
+          ? label
+          : '$label, ${widget.count} ${widget.count == 1 ? 'item' : 'items'}',
+      button: true,
+      selected: widget.selected,
+      enabled: enabled,
+      child: focusable,
+    );
+    final hint = widget.tooltip;
+    if (hint == null) return semantics;
+    return HtkTooltip(
+      message: hint,
+      shortcut: widget.shortcut,
+      focused: _focused,
+      child: semantics,
+    );
   }
 }
 
 /// 34 × 20 binary switch. No Material: a track and a 14 px knob.
 ///
 /// The whole 28 px hit target is tappable; [onChanged] null disables it.
-class HtkToggle extends StatelessWidget {
+class HtkToggle extends StatefulWidget {
   const HtkToggle({
     super.key,
     required this.value,
@@ -419,18 +561,28 @@ class HtkToggle extends StatelessWidget {
   final String? tooltip;
 
   @override
+  State<HtkToggle> createState() => _HtkToggleState();
+}
+
+class _HtkToggleState extends State<HtkToggle> {
+  bool _focused = false;
+
+  void _toggle() => widget.onChanged?.call(!widget.value);
+
+  @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
-    final enabled = onChanged != null;
+    final enabled = widget.onChanged != null;
+    final value = widget.value;
     final toggle = Semantics(
-      label: semanticLabel,
+      label: widget.semanticLabel,
       toggled: value,
       enabled: enabled,
       child: MouseRegion(
         cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: enabled ? () => onChanged!(!value) : null,
+          onTap: enabled ? _toggle : null,
           child: Container(
             width: 42,
             height: HtkSize.hitTarget,
@@ -462,8 +614,20 @@ class HtkToggle extends StatelessWidget {
         ),
       ),
     );
-    final hint = tooltip;
-    if (hint == null) return toggle;
-    return HtkTooltip(message: hint, child: toggle);
+    final focusable = Focus(
+      canRequestFocus: enabled,
+      skipTraversal: !enabled,
+      onFocusChange: (value) => setState(() => _focused = value),
+      onKeyEvent: (_, event) =>
+          htkActivateOnKey(event, enabled ? _toggle : null),
+      child: HtkFocusRing(
+        visible: _focused,
+        radius: const Radius.circular(10),
+        child: toggle,
+      ),
+    );
+    final hint = widget.tooltip;
+    if (hint == null) return focusable;
+    return HtkTooltip(message: hint, focused: _focused, child: focusable);
   }
 }

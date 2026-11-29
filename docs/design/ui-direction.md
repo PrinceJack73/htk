@@ -76,8 +76,8 @@ Body/URL text is **always monospace** — it is data, and alignment matters more
 | Component | Instead of | Notes |
 |---|---|---|
 | `HtkCommandBar` | `AppBar` | 44 px, inline global filter, capture toggle, live counter |
-| `HtkIconRail` | `NavigationRail` | 48 px, tooltip on hover, no labels |
-| `HtkTooltip` | Material `Tooltip` | Overlay-anchored hint in the current palette, 350 ms hover delay, optional shortcut chip; also the accessibility label for icon-only controls |
+| `HtkIconRail` | `NavigationRail` | 48 px, tooltip on hover/focus, no labels |
+| `HtkTooltip` | Material `Tooltip` | Overlay-anchored hint in the current palette, 350 ms hover delay (immediate on keyboard focus), optional shortcut chip; also the accessibility label for icon-only controls |
 | `HtkSplit` | `Row` + manual | Draggable 1 px dividers, double-click to reset |
 | `HtkDataGrid` | `DataTable` | Virtualized, resizable columns, sticky header |
 | `MethodPill` | `Chip` | 3 px radius, 10 px mono uppercase, 8% tinted background |
@@ -109,8 +109,33 @@ None. No startup sound, no capture blips. A debugging tool must be silent.
 ## Accessibility
 
 - Contrast ≥ 4.5:1 for all text (accent on dark is 11:1).
-- Every control keyboard-focusable with a visible ring; documented shortcuts in the palette.
-- Screen-reader labels on icon-only controls; row announcements throttled to avoid flooding.
+- Every control is keyboard-focusable with a visible ring: 1 px `signal`, two
+  pixels outside the control, never a glow and never confused with hover
+  (`bg.raised`) or selection (`signal.dim`). Enter/Space activate the focused
+  control; disabled controls are skipped by Tab.
+- Icon-only controls keep a screen-reader name even though they have no label
+  (the rail's tooltip is its semantic label). `HtkButton` exposes `button` +
+  `enabled` + its label, `RailButton`/`HtkTab` add `selected`, and `HtkToggle`
+  exposes `toggled`. Focus also shows the tooltip, so the hint is not
+  mouse-only.
+- The command palette (`⌘K` / `Ctrl+K`) is the keyboard directory of every real
+  action, grouped and filterable, with shortcut chips where a shortcut exists.
+- Shortcuts implemented in the live screen:
+
+  | Keys | Action |
+  |---|---|
+  | `⌘K` / `Ctrl+K` | Open/close the command palette |
+  | `⌘1` … `⌘7` | Capture, Rules, Paused, System, Devices, Settings, Import HAR |
+  | `⌘F` | Focus capture search |
+  | `↑` / `↓` | Previous / next capture row |
+  | `j` / `k` | Previous / next capture row when the list owns focus |
+  | `Tab` / `⇧Tab` | Move focus |
+  | `↵` / `Space` | Activate the focused control |
+  | `Esc` | Close palette/help/views, then clear search |
+  | `?` | Shortcut reference overlay |
+
+  `j`/`k`, `?` and the row keys never fire while a text field owns focus.
+- Row announcements are throttled to avoid flooding.
 - No colour-only meaning: method pills carry text, status carries a number.
 - Text scaling up to 150% without clipping at the 28 px compact row (rows grow).
 
