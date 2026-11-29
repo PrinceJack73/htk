@@ -5,7 +5,8 @@ environments, tests and collection runs, alongside HTK's capture/proxy tooling.
 
 | | |
 |---|---|
-| **Status** | Phase 2 complete and verified — shipping in `0.5.0`; Phase 3 in-app runner, data iterations and extraction implemented (headless/scripts/OpenAPI pending) |
+| **Status** | Phase 3 complete — in-app and headless runners, iterations/extraction, OpenAPI import; host wiring and `0.6.0` build pending |
+| **Baseline** | `b4a9077`, app `0.5.0+6` |
 | **Baseline** | `fd560a0`, app `0.4.0+5` |
 | **Baseline** | `c90b8aa` (RPC contract), app `0.3.1+4` |
 | **Owner** | TBD |
@@ -267,6 +268,77 @@ resolved for a send is present in the daemon-side history document (the UI
 masks values it knows about in history rows). Redaction belongs to the core
 history writer.
 
+#### Phase 3 headless runner semantics (core/CLI, implemented)
+
+`htk api run [<collection-id-or-path>]` loads the desktop collection document
+directly (`~/.htk/collections/<id>.json`, a raw collection file, or a stored
+wrapper with a `document` string), flattens folders depth-first in saved order
+and executes every request sequentially through `ApiClient` (direct-to-origin,
+no MITM capture).
+
+```
+htk api run col_8f2a1c --environment staging
+htk api run --collection ./Payments.postman.json --data rows.csv --iterations 3
+htk api run col_8f2a1c --report json:report.json --report junit:junit.xml
+htk api run col_8f2a1c --fail-fast --timeout-ms 5000 --http-version h2
+```
+
+- **Variables** resolve with request → run scope (iteration data + extracted
+  values) → environment → collection → globals. `{{name}}` is recursive with
+  the desktop depth cap (5) and cycle protection; `\{{name}}` emits a literal
+  `{{name}}`; unresolved names stay literal and become warnings.
+  `--environment <id|path>` reads `~/.htk/api-environments/<id>.json` (or a
+  path) and `--globals <path>` reads `~/.htk/api-globals.json`; malformed
+  files are warnings, not fatal. Secret variables are only usable when a
+  plaintext value is present (the desktop keeps secret values in the macOS
+  Keychain, which the headless runner cannot read).
+- **Auth** matches the desktop: `inherit` takes the collection auth, `none`
+  disables it, Basic/Bearer/API key become headers or query rows, Digest is
+  passed to the core transport, and OAuth 2.0 client-credentials/password
+  grants fetch a token through `ApiClient` with an in-memory per-run cache
+  (honouring `expires_in` minus a 30 s skew). No token is ever written to disk
+  or a report.
+- **Assertions** are a faithful port of `lib/src/api/assertions.dart`: status
+  equals/inRange/oneOf, duration lessThan/atMost, header exists/equals/contains,
+  body contains/equalsJson/JSON-path exists/equals/contains, and content-type
+  contains. The same 100-assertion and 2 MiB JSON caps apply, and results carry
+  the same expected/actual/description text, so CLI and UI agree.
+- **Chained values** use an additive request field:
+  `"extract":[{"name":"token","source":"json","path":"$.token"},
+  {"name":"session","source":"header","path":"x-session"},
+  {"name":"code","source":"status"}]`. A successful extraction writes a run
+  variable used by later requests and later iterations. In one iteration an
+  extract overwrites a same-named data value; the next iteration re-applies
+  its data row, which overwrites the previous iteration's extract.
+  Extraction failures are warnings, never request failures.
+- **Data/iterations**: `--iterations N` (default: data row count, else 1) and
+  `--data <csv|json>`. CSV needs a header row (RFC 4180 quoting); JSON is an
+  array of objects. Data values enter the run scope for every request in that
+  iteration and override environment/collection/globals, but not request
+  variables. Extra iterations without data rows produce a warning.
+- **Exit codes**: `0` when every executed request/assertion passes, `1` when
+  any request or assertion fails, `2` for usage/configuration errors (missing
+  collection/environment, bad data or iteration count, unwritable report).
+  `--fail-fast` stops after the first failed request/assertion.
+- **Reports**: `--report json:<path>` and `--report junit:<path>` (or
+  `--report-json` / `--report-junit`) record per-iteration/per-request status,
+  duration, assertion results, extraction warnings and run warnings. The
+  stdout summary is `N requests, M assertions, P passed, F failed`; `P`/`F`
+  count assertion results plus request-level checks for requests without
+  assertions, so a transport failure is never hidden. JSON reports use
+  `schema_version: 1`; JUnit emits one suite per iteration and one testcase
+  per assertion (or per request when it has none).
+- **Secrets**: report URLs go through the history redactor (sensitive query
+  names masked), and every report string is scrubbed of resolved
+  Authorization/Cookie/API-key/secret-variable values and OAuth tokens before
+  it is written. Headless runs do not write API history.
+
+Known caveats: no scripts are evaluated (declarative assertions only); folder
+selection/filters are not exposed yet (the whole collection runs); the
+in-app runner stays Phase 3 UI work. Cookies are on by default in the CLI
+(`--no-cookies` disables them) and use the same `~/.htk/api-cookies.json` jar
+as the daemon.
+
 ### Phase 3 — Collection runner and scripts
 
 **Estimate:** 2–3 engineer-weeks · **Exit:** headless CI runs plus an in-app
@@ -281,13 +353,16 @@ runner with data-driven iterations.
       (CSV supports quoted commas/quotes/newlines; JSON accepts an array of
       objects with scalar values. With a data file the row count is the
       iteration count, otherwise the iterations field is used. Validation is
-      inline before Run.)
-- [x] Chained variables between requests (set from response JSON/header).
+      inline before Run. `htk api run --data …` implements the same file shapes.)
+- [x] Chained variables between requests (set from response JSON/header/status).
       (`extract` rows on each request: `{name, source: json|header|status,
       path}`; values are run-scoped, reset per iteration, shadow data-file
       values for later requests, and are never written back to the collection.)
-- [ ] Headless `htk api run <collection>` with JSON + JUnit reports for CI;
-      document exit codes and secrets handling.
+- [x] Headless `htk api run <collection>` with JSON + JUnit reports for CI;
+      collection/folder path or id, environment/globals, iterations, data,
+      fail-fast, timeout/http-version, cookie-jar switches; exit codes and
+      secret-free reports documented.
+
 - [ ] Scripting decision executed:
       **Option A (recommended first):** declarative test/assertion API only.
       **Option B:** sandboxed JS (`pm.*` subset) for pre-request/tests. Requires
@@ -305,10 +380,10 @@ runner with data-driven iterations.
       paste JSON or a path, optional collection name, busy/error/warnings with
       counts, `onImported`/`onClose`; hosts may use `importOpenApiSource`.)
 - [ ] Host wiring: mount the OpenAPI import panel on the API page/collection
-      menu and save the returned `ApiCollection`. The panel and converter are
-      ready; `api_client_page.dart` is intentionally untouched in this change.
-- [ ] Tests: runner ordering/failure/reporting, data iteration, scripting
-      sandbox isolation and timeouts.
+      menu and save the returned `ApiCollection`.
+- [x] Core/CLI tests: runner ordering/failure/reporting, data iteration,
+      extraction, OAuth, assertion parity and secret-free reports.
+      (`core/crates/htk-core/tests/api_runner.rs`.)
 - [x] Tests for the OpenAPI importer and panel: fixtures for 3.0/3.1, tags,
       params, bodies, auth, `$ref` cycles, YAML rejection and caps
       (`test/api_openapi_test.dart`), plus paste/path/error/warnings/callback,
@@ -316,6 +391,7 @@ runner with data-driven iterations.
 - [x] Tests: runner ordering/failure/reporting, data iteration and extraction
       chaining. (`test/api_runner_test.dart`, `test/api_runner_view_test.dart`;
       scripting is intentionally not implemented, matching Option A.)
+
 
 ### Phase 4 — Collaboration and scale (optional)
 
@@ -388,6 +464,7 @@ weeks; Phase 3 scripting remains the largest single risk.
 | 2026-11-29 | 1 (UI) | `api-ui`: desktop API rail, collections/builder/response/history, captured→draft and Postman v2.1 round-trip, merged with the core contract |
 | 2026-11-29 | 1 (verify) | End-to-end against the installed daemon: GET, JSON POST, collection save/list/delete and history; full gates green |
 | 2026-11-29 | 2 | Environments/variables/Keychain secrets, auth incl. OAuth2 and Digest, multipart/GraphQL, cookies, assertions Tests tab, history redaction; merged and gated |
+| 2026-11-29 | 3 (core/CLI) | `api3-core`: headless `htk api run` (`core/crates/htk-core/src/api_runner.rs`): folder-ordered execution, desktop variable precedence/escaping/depth limits, environments/globals, Basic/Bearer/API-key/Digest/OAuth2 (client-credentials + password, in-memory cache), the full assertion engine with caps, `extract` chained variables (JSON/header/status), CSV/JSON iterations, `--fail-fast`, timeout/HTTP-version overrides, JSON + JUnit reports, exit codes 0/1/2 and secret-scrubbed output. Tests: local-origin runner integration (ordering, variables, data, extraction, fail-fast, assertion parity, OAuth, reports, config errors) and CLI report/exit-code coverage |
 | 2026-11-29 | 2 (core) | `api2-core`: additive `RequestSpec` fields `body.mode:"multipart"` (text + file fields, generated boundary, per-file 32 MiB / total 64 MiB or `max_body_bytes` when smaller, sanitized filenames and extension-inferred content types, `Content-Length` by the transport), `body.mode:"graphql"` (validated JSON object, `application/json`), `auth:{"type":"digest"}` (RFC 7616 MD5/SHA-256, `qop=auth` + legacy no-qop, one retry, clear failures), and a persistent per-`context_id` cookie jar at `~/.htk/api-cookies.json` (0600, 2000 cookies/context, 4 KiB/cookie, domain/path/secure/expiry matching, Set-Cookie from redirects). Tests cover local-origin multipart/GraphQL, cookie set/send/redirect/scope/expiry/context/persistence, Digest MD5+SHA-256/legacy/failure/non-Digest 401, and no secret values in errors |
 | 2026-11-29 | 3 (openapi) | `api3-openapi`: standalone OpenAPI 3.0/3.1 JSON importer (tags→folders, baseUrl, path/query/header params, JSON/form/multipart/raw/base64 bodies, security schemes, local `$ref` guards, caps) plus the standalone import panel; host wiring remains pending |
 | 2026-11-29 | 3 (UI) | `api3-ui`: sidebar **Runner** tab (collection/folder target, iterations, CSV/JSON data file, stop-on-failure, Run/Stop, streamed rows and summary), request `extract` rows with an Extract editor in the Tests tab, run-scoped chained variables, inline data-file validation, and a redacted `~/Downloads/htk-run-<collection>.json` report. No core/proto changes; unit + widget coverage added and full Flutter gates green |

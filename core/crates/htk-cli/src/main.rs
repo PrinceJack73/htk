@@ -1,8 +1,16 @@
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use htk_core::{init_crypto, run_bench, BenchConfig, Ca, CaptureBus, FrameLimits, ProxyConfig};
+use htk_core::{
+    init_crypto, run_bench, run_collection, ApiClient, BenchConfig, Ca, CaptureBus, CookieJar,
+    FrameLimits, ProxyConfig, ReportFormat, RunOptions, UpstreamPool, MAX_TIMEOUT_MS,
+};
 use tracing_subscriber::{fmt, EnvFilter};
 
 mod daemon;
@@ -335,6 +343,12 @@ enum Command {
         out: PathBuf,
     },
 
+    /// API testing client commands (headless collection runner).
+    Api {
+        #[command(subcommand)]
+        action: ApiAction,
+    },
+
     /// Import a HAR 1.2 document as a new closed session.
     Import {
         #[arg(long, default_value = "~/.htk/htk.sock")]
@@ -349,6 +363,68 @@ enum Command {
         /// Session display name (defaults to "HAR import").
         #[arg(long)]
         name: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ApiAction {
+    /// Run a saved collection headlessly and report pass/fail (CI-friendly).
+    ///
+    /// Variable precedence is request → run scope (iteration data + extracted
+    /// values) → environment → collection → globals. Requests run
+    /// depth-first in saved order; `--fail-fast` stops at the first failure.
+    ///
+    /// Exit status: 0 when every request/assertion passes, 1 when anything
+    /// fails, 2 for usage or configuration errors.
+    #[command(after_help = "Examples:
+  htk api run col_8f2a1c --environment staging
+  htk api run --collection ./Payments.postman.json --data rows.csv --iterations 3
+  htk api run col_8f2a1c --report json:report.json --report junit:junit.xml
+  htk api run col_8f2a1c --fail-fast --timeout-ms 5000")]
+    Run {
+        /// Collection id from ~/.htk/collections, or a path to a collection
+        /// JSON file.
+        collection: Option<String>,
+        /// Explicit collection file (wins over the positional argument).
+        #[arg(long = "collection", value_name = "PATH")]
+        collection_file: Option<PathBuf>,
+        /// Environment id from ~/.htk/api-environments or a path to an
+        /// environment JSON file.
+        #[arg(long)]
+        environment: Option<String>,
+        /// Globals document path (default `~/.htk/api-globals.json`).
+        #[arg(long, default_value = "~/.htk/api-globals.json")]
+        globals: String,
+        /// Iteration count. Defaults to the data row count, else 1.
+        #[arg(long)]
+        iterations: Option<usize>,
+        /// CSV (header row) or JSON (array of objects) data file.
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// Stop after the first failed request/assertion.
+        #[arg(long)]
+        fail_fast: bool,
+        /// Override every request timeout in milliseconds.
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        /// Override every request HTTP version (auto, h1, h2, h3).
+        #[arg(long)]
+        http_version: Option<String>,
+        /// Report destination, repeatable (`json:<path>` or `junit:<path>`).
+        #[arg(long = "report", value_name = "FORMAT:PATH")]
+        reports: Vec<String>,
+        /// Shorthand for `--report json:<path>`.
+        #[arg(long = "report-json", value_name = "PATH")]
+        report_json: Option<PathBuf>,
+        /// Shorthand for `--report junit:<path>`.
+        #[arg(long = "report-junit", value_name = "PATH")]
+        report_junit: Option<PathBuf>,
+        /// Persistent API cookie jar (default `~/.htk/api-cookies.json`).
+        #[arg(long, default_value = "~/.htk/api-cookies.json")]
+        cookie_jar: String,
+        /// Do not apply or persist cookies during the run.
+        #[arg(long)]
+        no_cookies: bool,
     },
 }
 
@@ -848,6 +924,46 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::Api { action } => match action {
+            ApiAction::Run {
+                collection,
+                collection_file,
+                environment,
+                globals,
+                iterations,
+                data,
+                fail_fast,
+                timeout_ms,
+                http_version,
+                reports,
+                report_json,
+                report_junit,
+                cookie_jar,
+                no_cookies,
+            } => {
+                let code = api_run(ApiRunArgs {
+                    collection,
+                    collection_file,
+                    environment,
+                    globals,
+                    iterations,
+                    data,
+                    fail_fast,
+                    timeout_ms,
+                    http_version,
+                    reports,
+                    report_json,
+                    report_junit,
+                    cookie_jar,
+                    no_cookies,
+                })
+                .await;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                Ok(())
+            }
+        },
         Command::Bench {
             requests,
             concurrency,
@@ -923,6 +1039,241 @@ async fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+#[derive(Clone)]
+struct ApiRunArgs {
+    collection: Option<String>,
+    collection_file: Option<PathBuf>,
+    environment: Option<String>,
+    globals: String,
+    iterations: Option<usize>,
+    data: Option<PathBuf>,
+    fail_fast: bool,
+    timeout_ms: Option<u64>,
+    http_version: Option<String>,
+    reports: Vec<String>,
+    report_json: Option<PathBuf>,
+    report_junit: Option<PathBuf>,
+    cookie_jar: String,
+    no_cookies: bool,
+}
+
+async fn api_run(args: ApiRunArgs) -> i32 {
+    let result = api_run_inner(args).await;
+    match result {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("error: {message}");
+            2
+        }
+    }
+}
+
+async fn api_run_inner(args: ApiRunArgs) -> Result<i32, String> {
+    if let Some(timeout) = args.timeout_ms {
+        if timeout == 0 || timeout > MAX_TIMEOUT_MS {
+            return Err(format!(
+                "--timeout-ms must be between 1 and {MAX_TIMEOUT_MS}"
+            ));
+        }
+    }
+    if let Some(version) = &args.http_version {
+        if !matches!(
+            version.trim().to_ascii_lowercase().as_str(),
+            "auto" | "h1" | "h2" | "h3"
+        ) {
+            return Err(format!(
+                "--http-version must be auto, h1, h2 or h3 (got {version:?})"
+            ));
+        }
+    }
+    let destinations = report_destinations(&args)?;
+    let collection_path = resolve_collection(&args)?;
+    let environment_path = match &args.environment {
+        Some(value) => Some(resolve_environment(value)?),
+        None => None,
+    };
+    let globals_path = {
+        let path = expand(args.globals.clone());
+        path.is_file().then_some(path)
+    };
+    let data_path = args
+        .data
+        .as_ref()
+        .map(|path| expand(path.display().to_string()));
+
+    let pool = Arc::new(UpstreamPool::default());
+    let mut client = ApiClient::new(pool, None);
+    if !args.no_cookies {
+        client = client.with_cookie_jar(Arc::new(CookieJar::open(expand(args.cookie_jar.clone()))));
+    }
+
+    let options = RunOptions {
+        collection_path,
+        environment_path,
+        globals_path,
+        iterations: args.iterations,
+        data_path,
+        fail_fast: args.fail_fast,
+        timeout_ms: args.timeout_ms,
+        http_version: args.http_version,
+    };
+    let report = match run_collection(&client, &options).await {
+        Ok(report) => report,
+        Err(error) => return Err(error.to_string()),
+    };
+
+    let total_iterations = report.iterations.len();
+    for iteration in &report.iterations {
+        println!("iteration {}/{}", iteration.index, total_iterations);
+        for request in &iteration.requests {
+            println!(
+                "  [{}] {} {} -> {} ({} ms)",
+                if request.passed { "ok" } else { "FAIL" },
+                request.method,
+                request.url,
+                request.status,
+                request.duration_ms
+            );
+            if let Some(error) = &request.error {
+                println!("        ! {error}");
+            }
+            for assertion in &request.assertions {
+                if !assertion.passed {
+                    println!("        x {}: {}", assertion.name, assertion.description);
+                }
+            }
+            for extraction in &request.extractions {
+                if let Some(warning) = &extraction.warning {
+                    println!("        ! extract {}: {warning}", extraction.name);
+                }
+            }
+        }
+    }
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    println!("{}", report.summary_line());
+
+    for (format, path) in destinations {
+        let content = match format {
+            ReportFormat::Json => htk_core::render_run_json_report(&report),
+            ReportFormat::JUnit => htk_core::render_run_junit_report(&report),
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    format!("create report directory {}: {error}", parent.display())
+                })?;
+            }
+        }
+        std::fs::write(&path, content)
+            .map_err(|error| format!("write report {}: {error}", path.display()))?;
+        println!("report written: {}", path.display());
+    }
+
+    Ok(if report.is_success() { 0 } else { 1 })
+}
+
+fn report_destinations(args: &ApiRunArgs) -> Result<Vec<(ReportFormat, PathBuf)>, String> {
+    let mut destinations = Vec::new();
+    for entry in &args.reports {
+        let (format, path) = entry.split_once(':').ok_or_else(|| {
+            format!("--report must be `json:<path>` or `junit:<path>`, got {entry:?}")
+        })?;
+        let format = ReportFormat::parse(format)
+            .ok_or_else(|| format!("unknown report format {format:?} (expected json or junit)"))?;
+        if path.trim().is_empty() {
+            return Err(format!("--report {entry:?} has no path"));
+        }
+        destinations.push((format, expand(path.to_string())));
+    }
+    if let Some(path) = &args.report_json {
+        destinations.push((ReportFormat::Json, expand(path.display().to_string())));
+    }
+    if let Some(path) = &args.report_junit {
+        destinations.push((ReportFormat::JUnit, expand(path.display().to_string())));
+    }
+    Ok(destinations)
+}
+
+fn resolve_collection(args: &ApiRunArgs) -> Result<PathBuf, String> {
+    if let Some(path) = &args.collection_file {
+        let path = expand(path.display().to_string());
+        if !path.is_file() {
+            return Err(format!("collection file {} does not exist", path.display()));
+        }
+        return Ok(path);
+    }
+    let Some(value) = args.collection.as_deref() else {
+        return Err(
+            "pass a collection id (from ~/.htk/collections) or --collection <path>".to_string(),
+        );
+    };
+    let candidate = expand(value.to_string());
+    if candidate.is_file() {
+        return Ok(candidate);
+    }
+    if looks_like_path(value) {
+        return Err(format!(
+            "collection file {} does not exist",
+            candidate.display()
+        ));
+    }
+    let id = value.trim();
+    if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
+        return Err(format!("invalid collection id {value:?}"));
+    }
+    let path = api_root().join("collections").join(format!("{id}.json"));
+    if !path.is_file() {
+        return Err(format!(
+            "unknown collection {id:?} (looked for {})",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+fn resolve_environment(value: &str) -> Result<PathBuf, String> {
+    let candidate = expand(value.to_string());
+    if candidate.is_file() {
+        return Ok(candidate);
+    }
+    if looks_like_path(value) {
+        return Err(format!(
+            "environment file {} does not exist",
+            candidate.display()
+        ));
+    }
+    let id = value.trim();
+    if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
+        return Err(format!("invalid environment id {value:?}"));
+    }
+    let path = api_root()
+        .join("api-environments")
+        .join(format!("{id}.json"));
+    if !path.is_file() {
+        return Err(format!(
+            "unknown environment {id:?} (looked for {})",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+fn looks_like_path(value: &str) -> bool {
+    value.contains(['/', '\\'])
+        || value.starts_with('~')
+        || value.starts_with('.')
+        || value.ends_with(".json")
+}
+
+fn api_root() -> PathBuf {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    Path::new(&home).join(".htk")
 }
 
 fn parse_h3_listen(raw: &str) -> Result<Option<SocketAddr>> {
@@ -1052,6 +1403,247 @@ mod tests {
             (0, 0),
             "0 disables payload capture"
         );
+    }
+
+    #[test]
+    fn api_run_accepts_collection_data_and_reports() {
+        let cli = Cli::try_parse_from([
+            "htk",
+            "api",
+            "run",
+            "col_abc",
+            "--environment",
+            "staging",
+            "--data",
+            "/tmp/rows.csv",
+            "--iterations",
+            "3",
+            "--fail-fast",
+            "--timeout-ms",
+            "2500",
+            "--http-version",
+            "h2",
+            "--report",
+            "json:/tmp/report.json",
+            "--report-junit",
+            "/tmp/junit.xml",
+        ])
+        .expect("parse");
+        match cli.command {
+            Command::Api {
+                action:
+                    ApiAction::Run {
+                        collection,
+                        environment,
+                        data,
+                        iterations,
+                        fail_fast,
+                        timeout_ms,
+                        http_version,
+                        reports,
+                        report_junit,
+                        ..
+                    },
+            } => {
+                assert_eq!(collection.as_deref(), Some("col_abc"));
+                assert_eq!(environment.as_deref(), Some("staging"));
+                assert_eq!(data, Some(PathBuf::from("/tmp/rows.csv")));
+                assert_eq!(iterations, Some(3));
+                assert!(fail_fast);
+                assert_eq!(timeout_ms, Some(2500));
+                assert_eq!(http_version.as_deref(), Some("h2"));
+                assert_eq!(reports, vec!["json:/tmp/report.json"]);
+                assert_eq!(report_junit, Some(PathBuf::from("/tmp/junit.xml")));
+            }
+            _ => panic!("expected an api run command"),
+        }
+    }
+
+    #[test]
+    fn api_run_accepts_an_explicit_collection_path() {
+        let cli = Cli::try_parse_from(["htk", "api", "run", "--collection", "/tmp/Payments.json"])
+            .expect("parse");
+        match cli.command {
+            Command::Api {
+                action:
+                    ApiAction::Run {
+                        collection,
+                        collection_file,
+                        ..
+                    },
+            } => {
+                assert!(collection.is_none());
+                assert_eq!(collection_file, Some(PathBuf::from("/tmp/Payments.json")));
+            }
+            _ => panic!("expected an api run command"),
+        }
+    }
+
+    #[test]
+    fn api_run_requires_a_subcommand() {
+        assert!(Cli::try_parse_from(["htk", "api"]).is_err());
+        assert!(Cli::try_parse_from(["htk", "api", "send"]).is_err());
+    }
+
+    fn start_test_origin(requests: usize) -> SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for _ in 0..requests {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    return;
+                };
+                use std::io::{Read, Write};
+                let mut buffer = [0u8; 8192];
+                let mut request = Vec::new();
+                loop {
+                    match socket.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            request.extend_from_slice(&buffer[..read]);
+                            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = socket.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn api_run_writes_reports_and_maps_exit_codes() {
+        let addr = start_test_origin(2);
+        let root = std::env::temp_dir().join(format!(
+            "htk-cli-api-run-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("temp");
+        let collection = root.join("collection.json");
+        let document = serde_json::json!({
+            "version": 2,
+            "id": "col_cli",
+            "name": "CLI",
+            "variables": [{"key": "base", "value": format!("http://{addr}")}],
+            "auth": {"type": "none"},
+            "items": [{
+                "type": "request",
+                "name": "root",
+                "method": "GET",
+                "url": "{{base}}/",
+                "params": [],
+                "headers": [],
+                "body": {"mode": "none"},
+                "settings": {"timeout_ms": 5000, "cookies": false},
+                "auth": {"type": "inherit"},
+                "variables": [],
+                "tests": [{"type": "status", "operator": "equals", "expected": "200"}]
+            }]
+        });
+        std::fs::write(&collection, serde_json::to_string(&document).expect("json"))
+            .expect("collection");
+        let report_json = root.join("report.json");
+        let report_junit = root.join("junit.xml");
+        let args = ApiRunArgs {
+            collection: None,
+            collection_file: Some(collection.clone()),
+            environment: None,
+            globals: root.join("globals.json").display().to_string(),
+            iterations: None,
+            data: None,
+            fail_fast: false,
+            timeout_ms: Some(5000),
+            http_version: None,
+            reports: Vec::new(),
+            report_json: Some(report_json.clone()),
+            report_junit: Some(report_junit.clone()),
+            cookie_jar: root.join("cookies.json").display().to_string(),
+            no_cookies: true,
+        };
+        assert_eq!(api_run(args.clone()).await, 0);
+        assert!(report_json.is_file());
+        assert!(report_junit.is_file());
+        let json = std::fs::read_to_string(&report_json).expect("report");
+        let decoded: serde_json::Value = serde_json::from_str(&json).expect("report json");
+        assert_eq!(decoded["passed"], 1);
+        assert!(std::fs::read_to_string(&report_junit)
+            .expect("junit")
+            .contains("<testcase"));
+
+        let mut failing = document.clone();
+        failing["items"][0]["tests"][0]["expected"] = serde_json::json!("201");
+        let failing_path = root.join("failing.json");
+        std::fs::write(
+            &failing_path,
+            serde_json::to_string(&failing).expect("json"),
+        )
+        .expect("failing collection");
+        let mut failing_args = args.clone();
+        failing_args.collection_file = Some(failing_path);
+        failing_args.report_json = None;
+        failing_args.report_junit = None;
+        assert_eq!(api_run(failing_args).await, 1);
+
+        let missing = ApiRunArgs {
+            collection: Some("col_does_not_exist".to_string()),
+            collection_file: None,
+            environment: None,
+            globals: root.join("globals.json").display().to_string(),
+            iterations: None,
+            data: None,
+            fail_fast: false,
+            timeout_ms: None,
+            http_version: None,
+            reports: Vec::new(),
+            report_json: None,
+            report_junit: None,
+            cookie_jar: root.join("cookies.json").display().to_string(),
+            no_cookies: true,
+        };
+        assert_eq!(api_run(missing).await, 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn api_report_destinations_parse_formats() {
+        let args = ApiRunArgs {
+            collection: Some("col_abc".to_string()),
+            collection_file: None,
+            environment: None,
+            globals: "~/.htk/api-globals.json".to_string(),
+            iterations: None,
+            data: None,
+            fail_fast: false,
+            timeout_ms: None,
+            http_version: None,
+            reports: vec![
+                "json:/tmp/a.json".to_string(),
+                "junit:/tmp/b.xml".to_string(),
+            ],
+            report_json: None,
+            report_junit: None,
+            cookie_jar: "~/.htk/api-cookies.json".to_string(),
+            no_cookies: false,
+        };
+        let destinations = report_destinations(&args).expect("destinations");
+        assert_eq!(destinations.len(), 2);
+        assert_eq!(destinations[0].0, ReportFormat::Json);
+        assert_eq!(destinations[1].0, ReportFormat::JUnit);
+
+        let mut bad = args.clone();
+        bad.reports = vec!["html:/tmp/a.html".to_string()];
+        assert!(report_destinations(&bad).is_err());
+        bad.reports = vec!["json".to_string()];
+        assert!(report_destinations(&bad).is_err());
     }
 
     #[test]
