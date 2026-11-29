@@ -21,7 +21,51 @@ Widget _app(Widget child) {
   );
 }
 
+/// Production shape: the Navigator/Overlay is *outside* the app's
+/// HtkThemeScope, so overlay children cannot read the theme from context.
+Widget _overlayAboveTheme(Widget child) {
+  return Directionality(
+    textDirection: TextDirection.ltr,
+    child: MediaQuery(
+      data: const MediaQueryData(size: Size(800, 600)),
+      child: Overlay(
+        initialEntries: [
+          OverlayEntry(
+            builder: (_) => HtkThemeScope(
+              brightness: Brightness.dark,
+              child: Center(child: child),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
 void main() {
+  testWidgets('renders when the Overlay sits above the theme scope', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _overlayAboveTheme(
+        const HtkTooltip(
+          message: 'Capture',
+          child: SizedBox(width: 80, height: 28),
+        ),
+      ),
+    );
+
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.addPointer(location: Offset.zero);
+    await tester.pump();
+    await gesture.moveTo(tester.getCenter(find.byType(SizedBox).first));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump();
+
+    expect(find.text('Capture'), findsOneWidget);
+    await gesture.removePointer();
+  });
+
   testWidgets('shows the message and shortcut after the hover delay', (
     tester,
   ) async {

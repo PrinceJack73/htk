@@ -98,6 +98,10 @@ class _HtkTooltipState extends State<HtkTooltip> {
     if (!widget.enabled || Overlay.maybeOf(context) == null) {
       return widget.child;
     }
+    // Capture the palette here: overlay entries are built above the local
+    // HtkThemeScope (the Navigator's Overlay sits outside the app builder), so
+    // reading the theme inside overlayChildBuilder would find no scope.
+    final palette = HtkTheme.of(context).c;
     return OverlayPortal(
       controller: _portal,
       overlayChildBuilder: (context) {
@@ -113,6 +117,7 @@ class _HtkTooltipState extends State<HtkTooltip> {
             child: _TooltipBubble(
               message: widget.message,
               shortcut: widget.shortcut,
+              palette: palette,
             ),
           ),
         );
@@ -130,14 +135,19 @@ class _HtkTooltipState extends State<HtkTooltip> {
 }
 
 class _TooltipBubble extends StatelessWidget {
-  const _TooltipBubble({required this.message, this.shortcut});
+  const _TooltipBubble({
+    required this.message,
+    required this.palette,
+    this.shortcut,
+  });
 
   final String message;
   final String? shortcut;
+  final HtkPalette palette;
 
   @override
   Widget build(BuildContext context) {
-    final c = HtkTheme.of(context).c;
+    final c = palette;
     return ExcludeSemantics(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 280),
