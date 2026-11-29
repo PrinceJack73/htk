@@ -175,8 +175,13 @@ collection can be run with secrets and tests, without scripts.
 - [ ] Cookie jar per collection/environment; redirect policy; per-request TLS
       verification and proxy-bypass override.
 - [ ] Body modes: multipart/form-data (files), binary base64, GraphQL.
-- [ ] Declarative assertions: status, response time, header, JSON path, body
-      contains; Tests tab with pass/fail per assertion.
+- [x] Declarative assertions core and standalone Tests view: status
+      (equals/range/class/one-of), response time (less than/at most), header
+      (exists/equals/contains), body (text contains/structural JSON equality/
+      JSON-path exists/equals/contains) and content type; pass/fail with
+      expected/actual and a passed/failed summary. (`lib/src/api/assertions.dart`,
+      `lib/screens/api_tests_view.dart`.) **Host wiring into the API page and
+      persistence of request assertions remain pending.**
 - [ ] Postman import for environments and common auth/test shapes.
 - [ ] Tests for variable precedence, secret storage, each auth flow against a
       local origin, assertions and component tests.
