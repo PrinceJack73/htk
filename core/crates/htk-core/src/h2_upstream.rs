@@ -53,25 +53,19 @@ pub struct PendingResponse {
     pub body: RecvStream,
 }
 
-/// Send one request over an existing HTTP/2 connection.
+/// Build the HEADERS request for one upstream exchange.
 ///
-/// `Ok(None)` means the connection was unusable before the request was sent,
-/// which is the only case where retrying on a fresh connection cannot duplicate
-/// side effects. Any error after the request was written is returned as `Err`.
-pub async fn send_request(
-    sender: &SendRequest<Bytes>,
-    request: H2Request<'_>,
-) -> Result<Option<PendingResponse>> {
-    let H2Request {
-        method,
-        host,
-        port,
-        path,
-        headers,
-        body,
-        trailers,
-        timeout,
-    } = request;
+/// `content_length` overrides the length announced to the origin. The buffered
+/// path derives it from the body it already has; the streaming path passes the
+/// length the client declared, or `None` when only DATA frames will follow.
+fn build_request(
+    method: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[(String, String)],
+    content_length: Option<usize>,
+) -> Result<Request<()>> {
     let authority = if port == 443 {
         host.to_string()
     } else {
@@ -102,10 +96,34 @@ pub async fn send_request(
             };
             map.append(name, value);
         }
-        if !body.is_empty() {
-            map.insert("content-length", HeaderValue::from(body.len() as u64));
+        if let Some(length) = content_length.filter(|length| *length > 0) {
+            map.insert("content-length", HeaderValue::from(length as u64));
         }
     }
+    Ok(request)
+}
+
+/// Send one request over an existing HTTP/2 connection.
+///
+/// `Ok(None)` means the connection was unusable before the request was sent,
+/// which is the only case where retrying on a fresh connection cannot duplicate
+/// side effects. Any error after the request was written is returned as `Err`.
+pub async fn send_request(
+    sender: &SendRequest<Bytes>,
+    request: H2Request<'_>,
+) -> Result<Option<PendingResponse>> {
+    let H2Request {
+        method,
+        host,
+        port,
+        path,
+        headers,
+        body,
+        trailers,
+        timeout,
+    } = request;
+    let content_length = (!body.is_empty()).then_some(body.len());
+    let request = build_request(method, host, port, path, headers, content_length)?;
 
     // `ready` consumes the sender and hands it back; clone the pooled handle so
     // the pool keeps its copy.
@@ -146,7 +164,102 @@ pub async fn send_request(
         .await
         .map_err(|_| anyhow!("h2 response timed out"))?
         .context("read h2 response headers")?;
+    Ok(Some(pending_response(response)))
+}
 
+/// A request whose HEADERS have gone out; DATA and trailers follow as the
+/// client body arrives.
+pub struct StreamingRequest {
+    response: h2::client::ResponseFuture,
+    stream: h2::SendStream<Bytes>,
+}
+
+/// Send only the request HEADERS, leaving the stream open for body DATA.
+///
+/// The caller drives the body with [`StreamingRequest::send_data`] and closes
+/// it with [`StreamingRequest::finish`]. `content_length` is what the client
+/// declared, if anything; otherwise the origin sees DATA without a length.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_request_streaming(
+    sender: &SendRequest<Bytes>,
+    method: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[(String, String)],
+    content_length: Option<usize>,
+    timeout: Duration,
+) -> Result<Option<StreamingRequest>> {
+    let request = build_request(method, host, port, path, headers, content_length)?;
+
+    let mut sender = match tokio::time::timeout(timeout, sender.clone().ready()).await {
+        Ok(Ok(sender)) => sender,
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "h2 sender unavailable");
+            return Ok(None);
+        }
+        Err(_) => return Err(anyhow!("h2 connection not ready before timeout")),
+    };
+
+    // The body (or its trailers) always continues after HEADERS, so the request
+    // head must not carry END_STREAM.
+    let (response, stream) = match sender.send_request(request, false) {
+        Ok(pair) => pair,
+        Err(error) => {
+            tracing::debug!(%error, "h2 request could not be sent");
+            return Ok(None);
+        }
+    };
+    Ok(Some(StreamingRequest { response, stream }))
+}
+
+impl StreamingRequest {
+    /// Send one body chunk, waiting for stream capacity as needed.
+    pub async fn send_data(&mut self, mut data: Bytes) -> Result<()> {
+        while !data.is_empty() {
+            let available = self.stream.capacity();
+            if available == 0 {
+                self.stream.reserve_capacity(data.len().clamp(1, 64 * 1024));
+                match std::future::poll_fn(|cx| self.stream.poll_capacity(cx)).await {
+                    Some(Ok(_)) => continue,
+                    Some(Err(error)) => {
+                        return Err(anyhow!("h2 stream closed while sending body: {error}"))
+                    }
+                    None => return Err(anyhow!("h2 stream closed while sending body")),
+                }
+            }
+            let take = available.min(data.len());
+            let part = data.split_to(take);
+            self.stream
+                .send_data(part, false)
+                .context("send h2 request body")?;
+        }
+        Ok(())
+    }
+
+    /// Close the request stream (trailers when present) and read the response.
+    pub async fn finish(
+        mut self,
+        trailers: &[(String, String)],
+        timeout: Duration,
+    ) -> Result<PendingResponse> {
+        if trailers.is_empty() {
+            self.stream
+                .send_data(Bytes::new(), true)
+                .context("finish h2 request stream")?;
+        } else {
+            send_trailers(&mut self.stream, trailers)?;
+        }
+
+        let response = tokio::time::timeout(timeout, self.response)
+            .await
+            .map_err(|_| anyhow!("h2 response timed out"))?
+            .context("read h2 response headers")?;
+        Ok(pending_response(response))
+    }
+}
+
+fn pending_response(response: http::Response<RecvStream>) -> PendingResponse {
     let status = response.status().as_u16();
     let mut response_headers = Vec::with_capacity(response.headers().len());
     for (name, value) in response.headers() {
@@ -155,12 +268,11 @@ pub async fn send_request(
             String::from_utf8_lossy(value.as_bytes()).into_owned(),
         ));
     }
-
-    Ok(Some(PendingResponse {
+    PendingResponse {
         status,
         headers: response_headers,
         body: response.into_body(),
-    }))
+    }
 }
 
 /// A request body is read completely before going upstream, but h2 still

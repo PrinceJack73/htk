@@ -11,6 +11,30 @@ Recorded measurements and findings. Update after every spike run.
 | Flutter / Dart | 3.50.1 / 3.14.0 |
 | Date | 2026-11-28 |
 
+## S1t — Request-body streaming end to end: **PASS**
+
+- **Decision before the body is read.** Both client paths collect `matching_rules(method, host, path)` first
+  and buffer only when a match carries `request_body`/`request_body_base64`, `mock`, `mock_websocket` or
+  `pause_request`, or the request is an upgrade. Everything else relays the body as it arrives; bodyless
+  requests keep the old buffered path unchanged (including upstream retry semantics).
+- **HTTP/1.1 client.** `Content-Length` bodies move upstream in 16 KiB reads; chunked bodies are decoded
+  (sizes/extensions stripped, chunk data streamed) and re-encoded with `Transfer-Encoding: chunked`, so
+  request trailers still reach the origin. The h1 upstream uses `Content-Length` when known and chunked
+  otherwise.
+- **HTTP/2 client.** The first DATA frame is peeked (a bodyless request falls back to the buffered path),
+  then DATA streams to the origin with capacity waits; h2 upstream accepts it as DATA and request trailers
+  via `send_trailers`, h1 upstream gets chunked framing (or `Content-Length` when the client declared one).
+- **Capture.** A bounded tee keeps at most `max_body_bytes` of the decoded payload. Over the cap the bytes
+  stop being retained but the upload continues; `request_body_bytes` still reports the full length and no
+  body blob is stored. Under the cap the body is stored through the existing `put_body` after the upload.
+- Verified: 8 MiB h1→h1 `Content-Length` upload with a 1 KiB cap (origin got 8 MiB, capture had no body,
+  `request_body_bytes` = 8 MiB); 2 MiB chunked upload with trailers forwarded; 4 MiB h1→h2; 3 MiB h2→h1 and
+  h2→h2. Body-rewrite and request-breakpoint tests still buffer and behave exactly as before.
+  `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test --workspace` 125 passed.
+- Caveats: an h2 client that declares `Content-Length` *and* sends trailers loses the trailers on an h1
+  upstream (h1 cannot express both; h2 upstream keeps them). Request bodies are stored one exchange at a
+  time after upload rather than before it starts.
+
 ## S1s3 — Breakpoint badge, auto-open and configurable timeout: **PASS**
 
 - Daemon: `htk daemon --pause-timeout-secs <u64>` (default 120) is threaded into

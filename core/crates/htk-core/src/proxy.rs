@@ -238,26 +238,12 @@ where
     let content_length = header(&headers, "content-length")
         .and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(0);
-
-    let (mut body, mut request_trailers) = if chunked {
-        read_chunked_body(client, VecDeque::from(leftover)).await?
-    } else {
-        let mut body = leftover;
-        body.truncate(content_length);
-        if body.len() < content_length {
-            let mut rest = vec![0u8; content_length - body.len()];
-            client
-                .read_exact(&mut rest)
-                .await
-                .context("read request body")?;
-            body.extend_from_slice(&rest);
-        }
-        (body, Vec::new())
-    };
-    let mut had_body = chunked || content_length > 0;
+    let has_body_framing = chunked || content_length > 0;
 
     // Interception rules: every match may delay, rewrite headers/target, or
-    // answer locally. The first mock short-circuits the rest.
+    // answer locally. The first mock short-circuits the rest. Matching happens
+    // before the body is read so a rule that needs the whole body can force
+    // buffering; otherwise the body starts flowing upstream immediately.
     let websocket_upgrade = websocket_upgrade_requested(&headers);
     let client_websocket_key = header(&headers, "sec-websocket-key");
     let matched = config
@@ -265,231 +251,306 @@ where
         .as_ref()
         .map(|store| store.matching_rules(&method, &host, &path))
         .unwrap_or_default();
-    let actions = crate::rules::apply_request_rules_for(
-        &matched,
-        websocket_upgrade,
-        &mut host,
-        &mut port,
-        &mut tls,
-        &mut path,
-        &mut headers,
-    )?;
-    if !actions.delay.is_zero() {
-        tokio::time::sleep(actions.delay).await;
-    }
+    let needs_buffer = request_body_needs_buffer(&matched, websocket_upgrade);
 
-    // Request-body rewrites replace the bytes read above, before capture and
-    // before anything goes upstream.
-    if let Some(replacement) = &actions.request_body_bytes {
-        crate::rules::apply_request_body_rewrite(
+    let mut early_actions = None;
+    if !needs_buffer && has_body_framing {
+        let applied = crate::rules::apply_request_rules_for(
+            &matched,
+            websocket_upgrade,
+            &mut host,
+            &mut port,
+            &mut tls,
+            &mut path,
             &mut headers,
-            &mut body,
-            &mut request_trailers,
-            replacement,
-        );
-        had_body = !body.is_empty();
+        )?;
+        if !applied.delay.is_zero() {
+            tokio::time::sleep(applied.delay).await;
+        }
+        early_actions = Some(applied);
     }
+    // A rule can turn the request into an upgrade; those always buffer because
+    // the WebSocket tunnel takes over the connection after the handshake.
+    let streaming = early_actions.is_some() && !is_upgrade_request(&headers);
 
-    let url = format_url(&host, port, tls, &path);
+    let meta: ExchangeMeta;
+    let actions: RuleActions;
+    let is_upgrade: bool;
+    let key: UpstreamKey;
+    let mut upstream: Upstream;
+    let response_head: String;
+    let response_leftover: Vec<u8>;
 
-    // A breakpoint pauses the request before it reaches the upstream. Timeouts
-    // continue unchanged; only the client's decision can edit or abort it.
-    if let (Some(rule_name), Some(pause)) = (&actions.pause, config.pause.as_ref()) {
-        if actions.mock.is_none() && actions.mock_websocket.is_none() {
-            let limit = config.max_body_bytes;
-            let preview_len = if limit == 0 { 0 } else { body.len().min(limit) };
-            let outcome = pause
-                .pause(crate::pause::PausedRequest {
-                    id: exchange_id.clone(),
-                    direction: crate::pause::PauseDirection::Request,
-                    method: method.clone(),
-                    url: url.clone(),
-                    headers: headers.clone(),
-                    body: body[..preview_len].to_vec(),
-                    body_len: body.len(),
-                    body_truncated: preview_len < body.len(),
-                    rule_name: rule_name.clone(),
-                    paused_at_unix_ms: chrono::Utc::now().timestamp_millis(),
-                    status: None,
-                })
+    if streaming {
+        let applied = early_actions.take().expect("streaming rules");
+        is_upgrade = false;
+        let framing = if chunked {
+            StreamingFraming::Chunked
+        } else {
+            StreamingFraming::Length(content_length)
+        };
+
+        // Connect first: the origin sees the request head while the body is
+        // still arriving from the client.
+        let mut sink =
+            match open_streaming(config, &method, &host, port, tls, &path, &headers, framing).await
+            {
+                Ok(sink) => sink,
+                Err(error) => return fail_upstream(client, error).await,
+            };
+
+        let mut tee = BodyTee::new(config.max_body_bytes);
+        let request_trailers = match stream_h1_body(
+            client,
+            leftover,
+            framing,
+            &mut sink,
+            &mut tee,
+            config.timeout,
+        )
+        .await
+        {
+            Ok(trailers) => trailers,
+            Err(error) => return fail_upstream(client, error).await,
+        };
+        let request_body_len = tee.total();
+        let request_body = capture_streamed_body(tee, config);
+        let pending = match sink.finish(&request_trailers, config.timeout).await {
+            Ok(pending) => pending,
+            Err(error) => return fail_upstream(client, error).await,
+        };
+
+        let url = format_url(&host, port, tls, &path);
+        key = UpstreamKey {
+            tls,
+            host: host.clone(),
+            port,
+        };
+        meta = ExchangeMeta {
+            id: exchange_id,
+            started_at,
+            started,
+            method,
+            url,
+            tls,
+            peer,
+            headers,
+            request_body,
+            request_body_len,
+            request_trailers,
+        };
+        actions = applied;
+
+        match pending {
+            UpstreamResponse::H2(pending) => {
+                return proxy_h2_response(
+                    client,
+                    pending,
+                    client_keep_alive,
+                    &meta,
+                    &matched,
+                    &actions,
+                    config,
+                )
                 .await;
-            match outcome {
-                crate::pause::PauseOutcome::Continue(decision) => {
-                    if let Some(new_headers) = decision.headers {
-                        headers = new_headers;
-                    }
-                    if let Some(new_body) = decision.body {
-                        body = new_body;
-                        // The replacement no longer matches the trailer block
-                        // that was framed for the original chunked body.
-                        request_trailers.clear();
-                    }
-                    had_body = !body.is_empty();
-                }
-                crate::pause::PauseOutcome::Abort(_) => {
-                    let meta = ExchangeMeta {
-                        id: exchange_id,
-                        started_at,
-                        started,
-                        method,
-                        url,
-                        tls,
-                        peer,
-                        headers,
-                        request_body: None,
-                        request_body_len: body.len(),
-                        request_trailers,
-                    };
-                    return respond_abort_h1(
-                        client,
-                        &meta,
-                        client_keep_alive,
-                        config,
-                        403,
-                        b"Request aborted by breakpoint\n",
-                    )
-                    .await;
-                }
-                crate::pause::PauseOutcome::Timeout => {}
+            }
+            UpstreamResponse::H1 {
+                upstream: h1,
+                head,
+                leftover,
+            } => {
+                upstream = h1;
+                response_head = head;
+                response_leftover = leftover;
             }
         }
-    }
+    } else {
+        let (mut body, mut request_trailers) = if chunked {
+            read_chunked_body(client, VecDeque::from(leftover)).await?
+        } else {
+            let mut body = leftover;
+            body.truncate(content_length);
+            if body.len() < content_length {
+                let mut rest = vec![0u8; content_length - body.len()];
+                client
+                    .read_exact(&mut rest)
+                    .await
+                    .context("read request body")?;
+                body.extend_from_slice(&rest);
+            }
+            (body, Vec::new())
+        };
+        let mut had_body = chunked || content_length > 0;
 
-    let is_upgrade = header(&headers, "upgrade").is_some()
-        && header(&headers, "connection")
-            .is_some_and(|value| value.to_ascii_lowercase().contains("upgrade"));
+        let applied = match early_actions.take() {
+            Some(applied) => applied,
+            None => {
+                let applied = crate::rules::apply_request_rules_for(
+                    &matched,
+                    websocket_upgrade,
+                    &mut host,
+                    &mut port,
+                    &mut tls,
+                    &mut path,
+                    &mut headers,
+                )?;
+                if !applied.delay.is_zero() {
+                    tokio::time::sleep(applied.delay).await;
+                }
+                applied
+            }
+        };
+        actions = applied;
 
-    let request_body =
-        if body.is_empty() || config.max_body_bytes == 0 || body.len() > config.max_body_bytes {
+        // Request-body rewrites replace the bytes read above, before capture and
+        // before anything goes upstream.
+        if let Some(replacement) = &actions.request_body_bytes {
+            crate::rules::apply_request_body_rewrite(
+                &mut headers,
+                &mut body,
+                &mut request_trailers,
+                replacement,
+            );
+            had_body = !body.is_empty();
+        }
+
+        let url = format_url(&host, port, tls, &path);
+
+        // A breakpoint pauses the request before it reaches the upstream. Timeouts
+        // continue unchanged; only the client's decision can edit or abort it.
+        if let (Some(rule_name), Some(pause)) = (&actions.pause, config.pause.as_ref()) {
+            if actions.mock.is_none() && actions.mock_websocket.is_none() {
+                let limit = config.max_body_bytes;
+                let preview_len = if limit == 0 { 0 } else { body.len().min(limit) };
+                let outcome = pause
+                    .pause(crate::pause::PausedRequest {
+                        id: exchange_id.clone(),
+                        direction: crate::pause::PauseDirection::Request,
+                        method: method.clone(),
+                        url: url.clone(),
+                        headers: headers.clone(),
+                        body: body[..preview_len].to_vec(),
+                        body_len: body.len(),
+                        body_truncated: preview_len < body.len(),
+                        rule_name: rule_name.clone(),
+                        paused_at_unix_ms: chrono::Utc::now().timestamp_millis(),
+                        status: None,
+                    })
+                    .await;
+                match outcome {
+                    crate::pause::PauseOutcome::Continue(decision) => {
+                        if let Some(new_headers) = decision.headers {
+                            headers = new_headers;
+                        }
+                        if let Some(new_body) = decision.body {
+                            body = new_body;
+                            // The replacement no longer matches the trailer block
+                            // that was framed for the original chunked body.
+                            request_trailers.clear();
+                        }
+                        had_body = !body.is_empty();
+                    }
+                    crate::pause::PauseOutcome::Abort(_) => {
+                        let meta = ExchangeMeta {
+                            id: exchange_id,
+                            started_at,
+                            started,
+                            method,
+                            url,
+                            tls,
+                            peer,
+                            headers,
+                            request_body: None,
+                            request_body_len: body.len(),
+                            request_trailers,
+                        };
+                        return respond_abort_h1(
+                            client,
+                            &meta,
+                            client_keep_alive,
+                            config,
+                            403,
+                            b"Request aborted by breakpoint\n",
+                        )
+                        .await;
+                    }
+                    crate::pause::PauseOutcome::Timeout => {}
+                }
+            }
+        }
+
+        is_upgrade = header(&headers, "upgrade").is_some()
+            && header(&headers, "connection")
+                .is_some_and(|value| value.to_ascii_lowercase().contains("upgrade"));
+
+        let request_body = if body.is_empty()
+            || config.max_body_bytes == 0
+            || body.len() > config.max_body_bytes
+        {
             None
         } else {
             config.capture.put_body(&body)
         };
 
-    let meta = ExchangeMeta {
-        id: exchange_id,
-        started_at,
-        started,
-        method,
-        url,
-        tls,
-        peer,
-        headers,
-        request_body,
-        request_body_len: body.len(),
-        request_trailers,
-    };
-
-    if let Some(mock) = actions.mock.clone() {
-        return respond_mock_h1(client, mock, client_keep_alive, &meta, config).await;
-    }
-
-    // A WebSocket mock answers the handshake itself; an HTTP mock above wins
-    // when a single rule carries both.
-    if let Some(mock) = actions.mock_websocket.clone() {
-        if websocket_upgrade {
-            return respond_websocket_mock_h1(
-                client,
-                mock,
-                client_websocket_key.as_deref(),
-                &matched,
-                &actions,
-                &meta,
-                config,
-            )
-            .await;
-        }
-    }
-
-    let upstream_request = build_upstream_request(
-        &meta.method,
-        &path,
-        &meta.headers,
-        &host,
-        port,
-        tls,
-        if had_body { Some(body.len()) } else { None },
-        is_upgrade,
-        !meta.request_trailers.is_empty(),
-    );
-
-    let key = UpstreamKey {
-        tls,
-        host: host.clone(),
-        port,
-    };
-
-    let origin_tls = config.origin_tls()?;
-
-    // A pooled HTTP/2 connection can carry this request without a handshake.
-    // WebSocket upgrades stay on HTTP/1.1.
-    if tls && !is_upgrade {
-        if let Some(sender) = config.pool.h2(&key) {
-            match h2_upstream::send_request(
-                &sender,
-                h2_upstream::H2Request {
-                    method: &meta.method,
-                    host: &host,
-                    port,
-                    path: &path,
-                    headers: &meta.headers,
-                    body: &body,
-                    trailers: &meta.request_trailers,
-                    timeout: config.timeout,
-                },
-            )
-            .await
-            {
-                Ok(Some(pending)) => {
-                    return proxy_h2_response(
-                        client,
-                        pending,
-                        client_keep_alive,
-                        &meta,
-                        &matched,
-                        &actions,
-                        config,
-                    )
-                    .await;
-                }
-                // The pooled connection died while idle and nothing was sent.
-                Ok(None) => config.pool.evict_h2(&key),
-                Err(error) => return fail_upstream(client, error).await,
-            }
-        }
-    }
-
-    // One retry: a pooled connection may have been closed by the origin while
-    // it sat idle. Only retry when nothing was sent yet or the request is a
-    // bodyless GET/HEAD.
-    let mut attempt = 0u8;
-    let mut force_h1 = !tls || is_upgrade;
-    let (mut upstream, response_head, response_leftover) = loop {
-        let pooled = config.pool.take(&key);
-        let from_pool = pooled.is_some();
-        let negotiated = match pooled {
-            Some(upstream) => Negotiated::H1(upstream),
-            None => {
-                match tokio::time::timeout(
-                    config.timeout,
-                    connect_negotiated(&host, port, tls, !force_h1, &origin_tls),
-                )
-                .await
-                {
-                    Ok(Ok(negotiated)) => negotiated,
-                    Ok(Err(err)) => return fail_upstream(client, err).await,
-                    Err(_) => {
-                        let _ = write_error(client, 504, "HTK2 upstream timeout").await;
-                        bail!("upstream timeout");
-                    }
-                }
-            }
+        meta = ExchangeMeta {
+            id: exchange_id,
+            started_at,
+            started,
+            method,
+            url,
+            tls,
+            peer,
+            headers,
+            request_body,
+            request_body_len: body.len(),
+            request_trailers,
         };
 
-        let mut upstream = match negotiated {
-            Negotiated::H1(upstream) => upstream,
-            Negotiated::H2(sender) => {
-                config.pool.put_h2(key.clone(), sender.clone());
+        if let Some(mock) = actions.mock.clone() {
+            return respond_mock_h1(client, mock, client_keep_alive, &meta, config).await;
+        }
+
+        // A WebSocket mock answers the handshake itself; an HTTP mock above wins
+        // when a single rule carries both.
+        if let Some(mock) = actions.mock_websocket.clone() {
+            if websocket_upgrade {
+                return respond_websocket_mock_h1(
+                    client,
+                    mock,
+                    client_websocket_key.as_deref(),
+                    &matched,
+                    &actions,
+                    &meta,
+                    config,
+                )
+                .await;
+            }
+        }
+
+        let upstream_request = build_upstream_request(
+            &meta.method,
+            &path,
+            &meta.headers,
+            &host,
+            port,
+            tls,
+            if had_body { Some(body.len()) } else { None },
+            is_upgrade,
+            !meta.request_trailers.is_empty(),
+        );
+
+        key = UpstreamKey {
+            tls,
+            host: host.clone(),
+            port,
+        };
+
+        let origin_tls = config.origin_tls()?;
+
+        // A pooled HTTP/2 connection can carry this request without a handshake.
+        // WebSocket upgrades stay on HTTP/1.1.
+        if tls && !is_upgrade {
+            if let Some(sender) = config.pool.h2(&key) {
                 match h2_upstream::send_request(
                     &sender,
                     h2_upstream::H2Request {
@@ -517,49 +578,117 @@ where
                         )
                         .await;
                     }
-                    // The fresh connection cannot take a request: use h1.
-                    Ok(None) => {
-                        config.pool.evict_h2(&key);
-                        force_h1 = true;
-                        continue;
-                    }
-                    Err(err) => return fail_upstream(client, err).await,
+                    // The pooled connection died while idle and nothing was sent.
+                    Ok(None) => config.pool.evict_h2(&key),
+                    Err(error) => return fail_upstream(client, error).await,
                 }
             }
-        };
+        }
 
-        match write_request(
-            &mut upstream,
-            upstream_request.as_bytes(),
-            &body,
-            &meta.request_trailers,
-            config.timeout,
-        )
-        .await
-        {
-            Ok(()) => match tokio::time::timeout(config.timeout, read_head(&mut upstream)).await {
-                Ok(Ok((head, leftover))) => break (upstream, head, leftover),
-                Ok(Err(err)) => {
-                    if from_pool && attempt == 0 && body.is_empty() {
+        // One retry: a pooled connection may have been closed by the origin while
+        // it sat idle. Only retry when nothing was sent yet or the request is a
+        // bodyless GET/HEAD.
+        let mut attempt = 0u8;
+        let mut force_h1 = !tls || is_upgrade;
+        (upstream, response_head, response_leftover) = loop {
+            let pooled = config.pool.take(&key);
+            let from_pool = pooled.is_some();
+            let negotiated = match pooled {
+                Some(upstream) => Negotiated::H1(upstream),
+                None => {
+                    match tokio::time::timeout(
+                        config.timeout,
+                        connect_negotiated(&host, port, tls, !force_h1, &origin_tls),
+                    )
+                    .await
+                    {
+                        Ok(Ok(negotiated)) => negotiated,
+                        Ok(Err(err)) => return fail_upstream(client, err).await,
+                        Err(_) => {
+                            let _ = write_error(client, 504, "HTK2 upstream timeout").await;
+                            bail!("upstream timeout");
+                        }
+                    }
+                }
+            };
+
+            let mut upstream = match negotiated {
+                Negotiated::H1(upstream) => upstream,
+                Negotiated::H2(sender) => {
+                    config.pool.put_h2(key.clone(), sender.clone());
+                    match h2_upstream::send_request(
+                        &sender,
+                        h2_upstream::H2Request {
+                            method: &meta.method,
+                            host: &host,
+                            port,
+                            path: &path,
+                            headers: &meta.headers,
+                            body: &body,
+                            trailers: &meta.request_trailers,
+                            timeout: config.timeout,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(Some(pending)) => {
+                            return proxy_h2_response(
+                                client,
+                                pending,
+                                client_keep_alive,
+                                &meta,
+                                &matched,
+                                &actions,
+                                config,
+                            )
+                            .await;
+                        }
+                        // The fresh connection cannot take a request: use h1.
+                        Ok(None) => {
+                            config.pool.evict_h2(&key);
+                            force_h1 = true;
+                            continue;
+                        }
+                        Err(err) => return fail_upstream(client, err).await,
+                    }
+                }
+            };
+
+            match write_request(
+                &mut upstream,
+                upstream_request.as_bytes(),
+                &body,
+                &meta.request_trailers,
+                config.timeout,
+            )
+            .await
+            {
+                Ok(()) => {
+                    match tokio::time::timeout(config.timeout, read_head(&mut upstream)).await {
+                        Ok(Ok((head, leftover))) => break (upstream, head, leftover),
+                        Ok(Err(err)) => {
+                            if from_pool && attempt == 0 && body.is_empty() {
+                                attempt += 1;
+                                continue;
+                            }
+                            return fail_upstream(client, err).await;
+                        }
+                        Err(_) => {
+                            let _ = write_error(client, 504, "HTK2 upstream timeout").await;
+                            bail!("upstream timeout");
+                        }
+                    }
+                }
+                Err(err) => {
+                    if from_pool && attempt == 0 {
                         attempt += 1;
                         continue;
                     }
                     return fail_upstream(client, err).await;
                 }
-                Err(_) => {
-                    let _ = write_error(client, 504, "HTK2 upstream timeout").await;
-                    bail!("upstream timeout");
-                }
-            },
-            Err(err) => {
-                if from_pool && attempt == 0 {
-                    attempt += 1;
-                    continue;
-                }
-                return fail_upstream(client, err).await;
             }
-        }
-    };
+        };
+    }
 
     let (mut status, mut response_headers) = parse_status_line(&response_head)?;
     let original_content_type = header(&response_headers, "content-type");
@@ -868,6 +997,29 @@ fn websocket_upgrade_requested(headers: &[(String, String)]) -> bool {
             .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
     });
     upgrade && connection
+}
+
+/// A generic protocol upgrade (`Connection: upgrade` plus any `Upgrade`).
+fn is_upgrade_request(headers: &[(String, String)]) -> bool {
+    header(headers, "upgrade").is_some()
+        && header(headers, "connection")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("upgrade"))
+}
+
+/// Rules that need the whole request body (or that answer it locally) force the
+/// buffered path. Everything else relays the body as it arrives.
+///
+/// Upgrades always buffer too: the WebSocket tunnel takes over the connection
+/// after the handshake and has no request body to stream.
+fn request_body_needs_buffer(matched: &[Rule], websocket: bool) -> bool {
+    websocket
+        || matched.iter().any(|rule| {
+            rule.request_body.is_some()
+                || rule.request_body_base64.is_some()
+                || rule.mock.is_some()
+                || rule.mock_websocket.is_some()
+                || rule.pause_request
+        })
 }
 
 /// RFC 6455 accept value: base64(SHA-1(key + GUID)).
@@ -1981,6 +2133,392 @@ where
     Ok(())
 }
 
+/// How the client framed the request body that is being streamed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamingFraming {
+    /// `Content-Length` bytes follow.
+    Length(usize),
+    /// Chunked framing, length unknown until the terminating chunk.
+    Chunked,
+}
+
+/// Keeps a bounded copy of a streamed body for capture. Once the cap is
+/// exceeded the bytes are dropped, but the stream itself continues untouched.
+struct BodyTee {
+    limit: usize,
+    total: usize,
+    buffer: Vec<u8>,
+    overflow: bool,
+}
+
+impl BodyTee {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            total: 0,
+            buffer: Vec::new(),
+            overflow: false,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.total += bytes.len();
+        if self.limit == 0 || self.overflow {
+            return;
+        }
+        if self.buffer.len() + bytes.len() <= self.limit {
+            self.buffer.extend_from_slice(bytes);
+        } else {
+            self.overflow = true;
+            self.buffer.clear();
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.total
+    }
+
+    /// The captured payload, or `None` when it was empty or over the cap.
+    fn finish(self) -> Option<Vec<u8>> {
+        if self.overflow || self.buffer.is_empty() {
+            None
+        } else {
+            Some(self.buffer)
+        }
+    }
+}
+
+fn capture_streamed_body(tee: BodyTee, config: &ProxyConfig) -> Option<BlobRef> {
+    tee.finish().and_then(|body| config.capture.put_body(&body))
+}
+
+/// The upstream request as it is being written; the response is read once the
+/// body (and any trailers) has been sent.
+enum StreamingBody {
+    H1 {
+        upstream: Upstream,
+        /// The request head announced `Transfer-Encoding: chunked`.
+        chunked: bool,
+    },
+    H2(h2_upstream::StreamingRequest),
+}
+
+/// A response whose headers are available, over either upstream protocol.
+enum UpstreamResponse {
+    H1 {
+        upstream: Upstream,
+        head: String,
+        leftover: Vec<u8>,
+    },
+    H2(h2_upstream::PendingResponse),
+}
+
+impl StreamingBody {
+    async fn send(&mut self, chunk: &[u8], timeout: Duration) -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        match self {
+            StreamingBody::H1 { upstream, chunked } => {
+                tokio::time::timeout(timeout, async {
+                    if *chunked {
+                        write_http_chunk(upstream, chunk).await
+                    } else {
+                        upstream.write_all(chunk).await.map_err(Into::into)
+                    }
+                })
+                .await
+                .map_err(|_| anyhow!("upstream write timed out"))??;
+            }
+            StreamingBody::H2(request) => {
+                tokio::time::timeout(
+                    timeout,
+                    request.send_data(bytes::Bytes::copy_from_slice(chunk)),
+                )
+                .await
+                .map_err(|_| anyhow!("upstream write timed out"))??;
+            }
+        }
+        Ok(())
+    }
+
+    /// Close the request body, forwarding trailers, then read the response head.
+    async fn finish(
+        self,
+        trailers: &[(String, String)],
+        timeout: Duration,
+    ) -> Result<UpstreamResponse> {
+        match self {
+            StreamingBody::H1 {
+                mut upstream,
+                chunked,
+            } => {
+                if chunked {
+                    tokio::time::timeout(timeout, async {
+                        upstream.write_all(b"0\r\n").await?;
+                        for (name, value) in trailers {
+                            upstream
+                                .write_all(format!("{name}: {value}\r\n").as_bytes())
+                                .await?;
+                        }
+                        upstream.write_all(b"\r\n").await?;
+                        upstream.flush().await?;
+                        Ok::<_, std::io::Error>(())
+                    })
+                    .await
+                    .map_err(|_| anyhow!("upstream write timed out"))??;
+                } else {
+                    if !trailers.is_empty() {
+                        // A Content-Length body cannot carry h1 trailers.
+                        debug!(
+                            trailers = trailers.len(),
+                            "dropped request trailers for length-framed h1 upstream"
+                        );
+                    }
+                    tokio::time::timeout(timeout, upstream.flush())
+                        .await
+                        .map_err(|_| anyhow!("upstream write timed out"))??;
+                }
+                let (head, leftover) = tokio::time::timeout(timeout, read_head(&mut upstream))
+                    .await
+                    .map_err(|_| anyhow!("upstream timed out"))??;
+                Ok(UpstreamResponse::H1 {
+                    upstream,
+                    head,
+                    leftover,
+                })
+            }
+            StreamingBody::H2(request) => Ok(UpstreamResponse::H2(
+                request.finish(trailers, timeout).await?,
+            )),
+        }
+    }
+}
+
+/// Connect to the origin and write the request head, ready for streamed body
+/// chunks. HTTP/2 is preferred for TLS origins, as on the buffered path.
+#[allow(clippy::too_many_arguments)]
+async fn open_streaming(
+    config: &ProxyConfig,
+    method: &str,
+    host: &str,
+    port: u16,
+    tls: bool,
+    path: &str,
+    headers: &[(String, String)],
+    framing: StreamingFraming,
+) -> Result<StreamingBody> {
+    let key = UpstreamKey {
+        tls,
+        host: host.to_string(),
+        port,
+    };
+    let origin_tls = config.origin_tls()?;
+    let body_length = match framing {
+        StreamingFraming::Length(length) => Some(length),
+        StreamingFraming::Chunked => None,
+    };
+    let h1_chunked = framing == StreamingFraming::Chunked;
+
+    if tls {
+        if let Some(sender) = config.pool.h2(&key) {
+            match h2_upstream::send_request_streaming(
+                &sender,
+                method,
+                host,
+                port,
+                path,
+                headers,
+                body_length,
+                config.timeout,
+            )
+            .await
+            {
+                Ok(Some(request)) => return Ok(StreamingBody::H2(request)),
+                // The pooled connection died while idle and nothing was sent.
+                Ok(None) => config.pool.evict_h2(&key),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    let mut attempt = 0u8;
+    let mut force_h1 = !tls;
+    loop {
+        let pooled = config.pool.take(&key);
+        let from_pool = pooled.is_some();
+        let negotiated = match pooled {
+            Some(upstream) => Negotiated::H1(upstream),
+            None => match tokio::time::timeout(
+                config.timeout,
+                connect_negotiated(host, port, tls, !force_h1, &origin_tls),
+            )
+            .await
+            {
+                Ok(Ok(negotiated)) => negotiated,
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Err(anyhow!("upstream connect timed out")),
+            },
+        };
+
+        match negotiated {
+            Negotiated::H2(sender) => {
+                config.pool.put_h2(key.clone(), sender.clone());
+                match h2_upstream::send_request_streaming(
+                    &sender,
+                    method,
+                    host,
+                    port,
+                    path,
+                    headers,
+                    body_length,
+                    config.timeout,
+                )
+                .await
+                {
+                    Ok(Some(request)) => return Ok(StreamingBody::H2(request)),
+                    Ok(None) => {
+                        config.pool.evict_h2(&key);
+                        force_h1 = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Negotiated::H1(mut upstream) => {
+                let head = build_upstream_request(
+                    method,
+                    path,
+                    headers,
+                    host,
+                    port,
+                    tls,
+                    body_length,
+                    false,
+                    h1_chunked,
+                );
+                match tokio::time::timeout(config.timeout, upstream.write_all(head.as_bytes()))
+                    .await
+                {
+                    Ok(Ok(())) => {
+                        return Ok(StreamingBody::H1 {
+                            upstream,
+                            chunked: h1_chunked,
+                        })
+                    }
+                    Ok(Err(error)) => {
+                        // Only a pooled connection can be retried: a fresh one
+                        // just failed at the transport level.
+                        if from_pool && attempt == 0 {
+                            attempt += 1;
+                            continue;
+                        }
+                        return Err(error.into());
+                    }
+                    Err(_) => return Err(anyhow!("upstream write timed out")),
+                }
+            }
+        }
+    }
+}
+
+/// Read one piece of the client's request body, preferring bytes already in
+/// hand from the request head read.
+async fn read_body_upto<S>(
+    client: &mut S,
+    buffered: &mut VecDeque<u8>,
+    want: usize,
+) -> Result<Vec<u8>>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut out = Vec::with_capacity(want.min(16 * 1024));
+    while out.len() < want {
+        if let Some(byte) = buffered.pop_front() {
+            out.push(byte);
+            continue;
+        }
+        let mut chunk = vec![0u8; (want - out.len()).min(16 * 1024)];
+        let read = client.read(&mut chunk).await.context("read request body")?;
+        if read == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..read]);
+    }
+    Ok(out)
+}
+
+/// Relay an HTTP/1.1 client request body upstream in bounded chunks, teeing a
+/// copy for capture and decoding chunked framing. Returns any request trailers.
+async fn stream_h1_body<S>(
+    client: &mut S,
+    leftover: Vec<u8>,
+    framing: StreamingFraming,
+    sink: &mut StreamingBody,
+    tee: &mut BodyTee,
+    timeout: Duration,
+) -> Result<Vec<(String, String)>>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut buffered = VecDeque::from(leftover);
+    match framing {
+        StreamingFraming::Length(length) => {
+            let mut remaining = length;
+            while remaining > 0 {
+                let want = remaining.min(16 * 1024);
+                let chunk = read_body_upto(client, &mut buffered, want).await?;
+                if chunk.is_empty() {
+                    bail!("client closed before the request body completed");
+                }
+                sink.send(&chunk, timeout).await?;
+                tee.push(&chunk);
+                remaining -= chunk.len();
+            }
+            Ok(Vec::new())
+        }
+        StreamingFraming::Chunked => {
+            let mut trailers = Vec::new();
+            loop {
+                let line = read_crlf_line(client, &mut buffered).await?;
+                let size_text = line.trim().split(';').next().unwrap_or("").trim();
+                let size = usize::from_str_radix(size_text, 16)
+                    .with_context(|| format!("invalid chunk size {size_text:?}"))?;
+                if size == 0 {
+                    loop {
+                        let trailer = read_crlf_line(client, &mut buffered).await?;
+                        if trailer.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((name, value)) = trailer.split_once(':') {
+                            trailers.push((name.trim().to_string(), value.trim().to_string()));
+                        }
+                    }
+                    break;
+                }
+
+                let mut remaining = size;
+                while remaining > 0 {
+                    let want = remaining.min(16 * 1024);
+                    let chunk = read_body_upto(client, &mut buffered, want).await?;
+                    if chunk.is_empty() {
+                        bail!("client closed inside a chunked request body");
+                    }
+                    sink.send(&chunk, timeout).await?;
+                    tee.push(&chunk);
+                    remaining -= chunk.len();
+                }
+
+                let terminator = read_crlf_line(client, &mut buffered).await?;
+                if !terminator.trim().is_empty() {
+                    bail!("malformed chunk terminator");
+                }
+            }
+            Ok(trailers)
+        }
+    }
+}
+
 /// A newly created upstream connection, after ALPN negotiation.
 enum Negotiated {
     H1(Upstream),
@@ -2648,6 +3186,25 @@ mod tests {
         assert_eq!(captured, b"hi");
         assert_eq!(trailers, [("grpc-status".to_string(), "0".to_string())]);
         assert_eq!(output, b"2\r\nhi\r\n0\r\ngrpc-status: 0\r\n\r\n");
+    }
+
+    #[test]
+    fn body_tee_stops_retaining_at_the_cap() {
+        let mut tee = BodyTee::new(8);
+        tee.push(b"0123");
+        tee.push(b"4567");
+        assert_eq!(tee.total(), 8);
+        assert_eq!(tee.finish(), Some(b"01234567".to_vec()));
+
+        let mut tee = BodyTee::new(8);
+        tee.push(b"0123456789");
+        assert_eq!(tee.total(), 10, "the full length is always tracked");
+        assert_eq!(tee.finish(), None, "a body over the cap captures nothing");
+
+        let mut tee = BodyTee::new(0);
+        tee.push(b"data");
+        assert_eq!(tee.total(), 4);
+        assert_eq!(tee.finish(), None, "0 disables body storage");
     }
 
     #[tokio::test]
