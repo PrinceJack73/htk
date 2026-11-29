@@ -6,6 +6,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -59,6 +60,7 @@ abstract class CaptureClient {
   Future<Session> renameSession(String sessionId, String name);
   Future<void> deleteSession(String sessionId);
   Future<ExportSessionResponse> exportSession(String sessionId);
+  Future<Session> importHar(String json, {String name});
   Stream<CaptureEvent> events({Filter? filter, String sessionId});
   Future<Uint8List> blob(String blobId, {int offset, int length});
   Future<void> close();
@@ -281,6 +283,15 @@ class HtkClient implements CaptureClient {
         sessionId: sessionId,
         format: ExportFormat.EXPORT_FORMAT_HAR,
       ),
+      options: _options,
+    );
+  }
+
+  /// Parse a HAR 1.2 document into a new closed session.
+  @override
+  Future<Session> importHar(String json, {String name = ''}) {
+    return _stub.importHar(
+      ImportHarRequest(json: utf8.encode(json), name: name),
       options: _options,
     );
   }

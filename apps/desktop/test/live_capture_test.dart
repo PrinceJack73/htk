@@ -46,6 +46,8 @@ class _FakeClient implements CaptureClient {
   String? lastRenamedName;
   String? lastDeletedId;
   String? lastExportedId;
+  String? lastImportedHar;
+  String? lastImportedName;
   Uint8List exportBytes = Uint8List.fromList(
     utf8.encode('{"log":{"version":"1.2","entries":[]}}'),
   );
@@ -187,6 +189,18 @@ class _FakeClient implements CaptureClient {
     return ExportSessionResponse(
       blobId: 'har_blob',
       size: Int64(exportBytes.length),
+    );
+  }
+
+  @override
+  Future<Session> importHar(String json, {String name = ''}) async {
+    lastImportedHar = json;
+    lastImportedName = name;
+    return Session(
+      id: 'sess_imported',
+      name: name.isEmpty ? 'HAR import' : name,
+      state: SessionState.SESSION_STATE_CLOSED,
+      requestCount: Int64(1),
     );
   }
 

@@ -179,6 +179,8 @@ service CaptureService {
   rpc UpdateFilter(UpdateFilterRequest) returns (Filter);
   rpc ReplayExchange(ReplayExchangeRequest) returns (ReplayResult);
   rpc ExportSession(ExportSessionRequest) returns (ExportSessionResponse);
+  // Parse a HAR 1.2 document into a new closed session. Additive.
+  rpc ImportHar(ImportHarRequest) returns (Session);
   // Rename any stored session, including the active one.
   rpc RenameSession(RenameSessionRequest) returns (Session);
   // Delete a historical session, its exchanges, frames and unreferenced
@@ -379,11 +381,23 @@ message ReplayExchangeRequest {
 message ReplayResult {
   ExchangeStarted started = 1;
   ExchangeCompleted completed = 2;
+  // Number of 301/302/303/307/308 hops followed before the final response.
+  // Additive.
+  uint32 redirect_count = 3;
 }
 
 message ExportSessionRequest {
   string session_id = 1;
   ExportFormat format = 2;
+}
+
+// HAR 1.2 import. `json` is the complete document (not a body blob): a HAR is
+// metadata plus inline/base64 bodies and can be large; the daemon enforces a
+// 50 MiB cap.
+message ImportHarRequest {
+  bytes json = 1;
+  // Display name for the new session; blank falls back to "HAR import".
+  string name = 2;
 }
 
 enum ExportFormat {

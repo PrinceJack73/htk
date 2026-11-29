@@ -10,6 +10,7 @@ pub mod h2_upstream;
 pub mod h3_server;
 pub mod h3_upstream;
 pub mod har;
+pub mod har_import;
 pub mod pause;
 pub mod proxy;
 pub mod replay;
@@ -21,6 +22,7 @@ pub mod ws;
 pub use bench::{run as run_bench, BenchConfig, BenchReport, Stats};
 pub use ca::Ca;
 pub use capture::{CaptureBus, CaptureSink, Exchange};
+pub use har_import::{import as import_har, ImportOptions, ImportOutcome};
 pub use pause::{
     PauseDecision, PauseDirection, PauseError, PauseOutcome, PauseStore, PausedRequest,
 };
