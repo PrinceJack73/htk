@@ -25,6 +25,7 @@ class PausedOverlay extends StatefulWidget {
     required this.client,
     required this.onClose,
     this.onChanged,
+    this.embedded = false,
   });
 
   final CaptureClient client;
@@ -33,6 +34,10 @@ class PausedOverlay extends StatefulWidget {
   /// Reports each freshly loaded list so the rail badge can update immediately
   /// (for example right after a resolve).
   final ValueChanged<List<PausedRequest>>? onChanged;
+
+  /// Fills the content area as a page (no scrim or panel chrome). The header
+  /// keeps Refresh and offers "Back to capture" in place of Close.
+  final bool embedded;
 
   @override
   State<PausedOverlay> createState() => _PausedOverlayState();
@@ -139,7 +144,10 @@ class _PausedOverlayState extends State<PausedOverlay> {
       _body.text = base64Encode(utf8.encode(_body.text));
     } else {
       try {
-        _body.text = utf8.decode(base64Decode(_body.text), allowMalformed: true);
+        _body.text = utf8.decode(
+          base64Decode(_body.text),
+          allowMalformed: true,
+        );
       } on FormatException {
         setState(() => _error = 'Body is not valid base64');
         return;
@@ -207,6 +215,30 @@ class _PausedOverlayState extends State<PausedOverlay> {
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
+    final panel = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _header(),
+        const Hairline(),
+        Expanded(
+          child: _loading
+              ? const _PausedEmpty(title: 'Loading paused requests', detail: '')
+              : Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SizedBox(width: 280, child: _list()),
+                    const Hairline(axis: Axis.vertical),
+                    Expanded(child: _editor()),
+                  ],
+                ),
+        ),
+      ],
+    );
+
+    if (widget.embedded) {
+      return ColoredBox(color: c.surface, child: panel);
+    }
+
     return Positioned.fill(
       child: ColoredBox(
         color: c.canvas.withValues(alpha: 0.86),
@@ -219,28 +251,7 @@ class _PausedOverlayState extends State<PausedOverlay> {
               border: Border.all(color: c.hairline),
               borderRadius: const BorderRadius.all(HtkRadius.panel),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _header(),
-                const Hairline(),
-                Expanded(
-                  child: _loading
-                      ? const _PausedEmpty(
-                          title: 'Loading paused requests',
-                          detail: '',
-                        )
-                      : Row(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            SizedBox(width: 280, child: _list()),
-                            const Hairline(axis: Axis.vertical),
-                            Expanded(child: _editor()),
-                          ],
-                        ),
-                ),
-              ],
-            ),
+            child: panel,
           ),
         ),
       ),
@@ -267,9 +278,7 @@ class _PausedOverlayState extends State<PausedOverlay> {
           const SizedBox(width: HtkSpace.x2),
           Expanded(
             child: Text(
-              response
-                  ? 'Continue sends the response · Abort answers 502'
-                  : 'Continue edits and releases the request · Abort answers 403',
+              response ? 'Continue sends the response · Abort answers 502' : 'Continue edits and releases the request · Abort answers 403',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: HtkType.numeric.copyWith(color: c.textTertiary),
@@ -293,7 +302,8 @@ class _PausedOverlayState extends State<PausedOverlay> {
           ),
           const SizedBox(width: HtkSpace.x1),
           HtkButton(
-            label: 'Close',
+            key: const ValueKey('paused-back'),
+            label: widget.embedded ? 'Back to capture' : 'Close',
             kind: HtkButtonKind.quiet,
             onPressed: widget.onClose,
           ),
@@ -404,12 +414,7 @@ class _PausedOverlayState extends State<PausedOverlay> {
             const SizedBox(height: HtkSpace.x1),
             SizedBox(
               width: 110,
-              child: _field(
-                'Status',
-                _status,
-                key: 'pause-status',
-                lines: 1,
-              ),
+              child: _field('Status', _status, key: 'pause-status', lines: 1),
             ),
           ],
           const SizedBox(height: HtkSpace.x3),
@@ -425,9 +430,7 @@ class _PausedOverlayState extends State<PausedOverlay> {
           Row(
             children: [
               HtkLabel(
-                response
-                    ? 'Response body'
-                    : 'Request body (UTF-8 text)',
+                response ? 'Response body' : 'Request body (UTF-8 text)',
               ),
               if (response) ...[
                 const SizedBox(width: HtkSpace.x2),
@@ -455,9 +458,7 @@ class _PausedOverlayState extends State<PausedOverlay> {
                 label: _busy ? 'Working…' : 'Continue',
                 icon: HtkIcon.play,
                 kind: HtkButtonKind.signal,
-                onPressed: _busy
-                    ? null
-                    : () => _resolve(continueRequest: true),
+                onPressed: _busy ? null : () => _resolve(continueRequest: true),
               ),
               const SizedBox(width: HtkSpace.x1),
               HtkButton(

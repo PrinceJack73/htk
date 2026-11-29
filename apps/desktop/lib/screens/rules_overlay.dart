@@ -1,5 +1,8 @@
 /// Interception rules editor. Opened from the rail; rules are stored by the
 /// daemon and applied live, so Save takes effect on the next request.
+///
+/// [RulesOverlay.embedded] renders the same editor as a page that fills its
+/// parent instead of a centered modal with a scrim.
 library;
 
 import 'dart:async';
@@ -17,10 +20,19 @@ import '../src/rules/rules_match.dart';
 import '../src/rules/rules_model.dart';
 
 class RulesOverlay extends StatefulWidget {
-  const RulesOverlay({super.key, required this.client, required this.onClose});
+  const RulesOverlay({
+    super.key,
+    required this.client,
+    required this.onClose,
+    this.embedded = false,
+  });
 
   final CaptureClient client;
   final VoidCallback onClose;
+
+  /// Fills the content area as a page (no scrim or panel chrome). The header
+  /// keeps Reload/Save and offers "Back to capture" in place of Close.
+  final bool embedded;
 
   @override
   State<RulesOverlay> createState() => _RulesOverlayState();
@@ -465,6 +477,33 @@ class _RulesOverlayState extends State<RulesOverlay> {
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
+    final panel = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _header(),
+        const Hairline(),
+        Expanded(
+          child: _loading
+              ? const _RulesEmpty(title: 'Loading rules', detail: '')
+              : _error != null && _rules.isEmpty
+              ? _RulesEmpty(title: 'Could not load rules', detail: _error!)
+              : Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SizedBox(width: 260, child: _list()),
+                    const Hairline(axis: Axis.vertical),
+                    Expanded(child: _editor()),
+                  ],
+                ),
+        ),
+        if (_showTester) ...[const Hairline(), _testerPanel()],
+      ],
+    );
+
+    if (widget.embedded) {
+      return ColoredBox(color: c.surface, child: panel);
+    }
+
     return Positioned.fill(
       child: ColoredBox(
         color: c.canvas.withValues(alpha: 0.86),
@@ -477,34 +516,7 @@ class _RulesOverlayState extends State<RulesOverlay> {
               border: Border.all(color: c.hairline),
               borderRadius: const BorderRadius.all(HtkRadius.panel),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _header(),
-                const Hairline(),
-                Expanded(
-                  child: _loading
-                      ? const _RulesEmpty(title: 'Loading rules', detail: '')
-                      : _error != null && _rules.isEmpty
-                      ? _RulesEmpty(
-                          title: 'Could not load rules',
-                          detail: _error!,
-                        )
-                      : Row(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            SizedBox(width: 260, child: _list()),
-                            const Hairline(axis: Axis.vertical),
-                            Expanded(child: _editor()),
-                          ],
-                        ),
-                ),
-                if (_showTester) ...[
-                  const Hairline(),
-                  _testerPanel(),
-                ],
-              ],
-            ),
+            child: panel,
           ),
         ),
       ),
@@ -568,7 +580,8 @@ class _RulesOverlayState extends State<RulesOverlay> {
           ),
           const SizedBox(width: HtkSpace.x1),
           HtkButton(
-            label: 'Close',
+            key: const ValueKey('rules-back'),
+            label: widget.embedded ? 'Back to capture' : 'Close',
             kind: HtkButtonKind.quiet,
             onPressed: widget.onClose,
           ),
@@ -631,9 +644,7 @@ class _RulesOverlayState extends State<RulesOverlay> {
                   HtkButton(
                     key: const ValueKey('rules-export'),
                     label: _copied ? 'Copied' : 'Export',
-                    kind: _copied
-                        ? HtkButtonKind.signal
-                        : HtkButtonKind.quiet,
+                    kind: _copied ? HtkButtonKind.signal : HtkButtonKind.quiet,
                     onPressed: _export,
                   ),
                   HtkButton(
@@ -808,9 +819,7 @@ class _RulesOverlayState extends State<RulesOverlay> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: HtkType.numeric.copyWith(
-                    color: patternProblems.isEmpty
-                        ? c.textTertiary
-                        : c.danger,
+                    color: patternProblems.isEmpty ? c.textTertiary : c.danger,
                   ),
                 ),
               ),
@@ -873,9 +882,7 @@ class _RulesOverlayState extends State<RulesOverlay> {
                   final match = matches[index];
                   final active = match.applies;
                   return Padding(
-                    key: ValueKey(
-                      'rules-tester-result-${match.position}',
-                    ),
+                    key: ValueKey('rules-tester-result-${match.position}'),
                     padding: const EdgeInsets.symmetric(vertical: 2),
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -889,9 +896,7 @@ class _RulesOverlayState extends State<RulesOverlay> {
                             ),
                           ),
                         ),
-                        StatusDot(
-                          color: active ? c.signal : c.textTertiary,
-                        ),
+                        StatusDot(color: active ? c.signal : c.textTertiary),
                         const SizedBox(width: 6),
                         Expanded(
                           child: Column(
@@ -1012,7 +1017,8 @@ class _RulesOverlayState extends State<RulesOverlay> {
           _note(
             regexProblem(_hostRegex.text.trim()) ??
                 regexProblem(_pathRegex.text.trim()),
-            hint: 'Regexes must compile and also match any exact filters above.',
+            hint:
+                'Regexes must compile and also match any exact filters above.',
           ),
           const SizedBox(height: HtkSpace.x2),
           _field('Path contains', _path, key: 'rules-path'),
@@ -1045,8 +1051,7 @@ class _RulesOverlayState extends State<RulesOverlay> {
                 kind: _requestBodyBase64Mode
                     ? HtkButtonKind.signal
                     : HtkButtonKind.outline,
-                onPressed: () =>
-                    _setRequestBodyBase64(!_requestBodyBase64Mode),
+                onPressed: () => _setRequestBodyBase64(!_requestBodyBase64Mode),
               ),
               const SizedBox(width: HtkSpace.x2),
               Expanded(

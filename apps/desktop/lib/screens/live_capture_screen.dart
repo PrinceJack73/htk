@@ -42,6 +42,10 @@ enum _BodySide { request, response }
 /// editable Monaco/plain-text pane.
 enum _BodyMode { view, edit }
 
+/// Top-level content selected by the rail. Capture keeps the list + inspector;
+/// every other section replaces the content area with a page (no modal scrim).
+enum _Section { capture, rules, paused, system, devices, settings }
+
 class LiveCaptureScreen extends StatefulWidget {
   const LiveCaptureScreen({
     super.key,
@@ -80,14 +84,16 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   String? _error;
   bool _connecting = true;
   late final SystemIntegration _system = widget.system ?? MacosSystem();
-  bool _setupOpen = false;
+  _Section _section = _Section.capture;
+
+  /// Scroll offset of the capture list when the rail leaves Capture, restored
+  /// when it returns so navigation does not jump to the top.
+  double _captureOffset = 0;
   bool _setupBusy = false;
   bool _orphanProxy = false;
   bool _sessionsOpen = false;
-  bool _rulesOpen = false;
   bool _startingDaemon = false;
   bool _onboardingDismissed = false;
-  bool _pausedOpen = false;
   List<PausedRequest> _paused = const [];
   int _pausedCount = 0;
   Timer? _pausePoll;
@@ -409,30 +415,78 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     }
   }
 
-  /// Adopt a fresh breakpoint list. A growing count opens the panel unless the
-  /// user already has one open (or is in another modal flow); a count that is
-  /// unchanged never reopens a panel the user closed.
+  /// Remember where the capture list was before another section replaces it.
+  void _rememberCaptureScroll() {
+    if (_section == _Section.capture && _scroll.hasClients) {
+      _captureOffset = _scroll.offset;
+    }
+  }
+
+  /// Adopt a fresh breakpoint list. A new pause switches the content area to
+  /// the Paused section when the user is on Capture; on any other section it
+  /// only updates the rail badge. A count that is unchanged never reopens the
+  /// page the user left.
   void _applyPaused(List<PausedRequest> paused) {
     if (!mounted) return;
     final count = paused.length;
     final grew = count > _pausedCount;
-    final canAutoOpen =
-        !_pausedOpen &&
-        !_setupOpen &&
-        !_sessionsOpen &&
-        !_rulesOpen &&
-        !_viewsOpen;
+    // Do not replace the capture view while a modal (sessions/views) is up.
+    final canAutoSwitch = !_sessionsOpen && !_viewsOpen;
+    final switching = grew && canAutoSwitch && _section == _Section.capture;
+    if (switching) {
+      _rememberCaptureScroll();
+      _searchFocus.unfocus();
+    }
     setState(() {
       _paused = paused;
       _pausedCount = count;
-      if (grew && canAutoOpen) _pausedOpen = true;
+      if (switching) _section = _Section.paused;
     });
   }
 
-  void _openPaused() {
-    if (_source == null) return;
-    setState(() => _pausedOpen = true);
-    unawaited(_refreshPaused());
+  /// Rail selection. Capture state lives on the screen (source, filter,
+  /// controllers), so leaving and returning keeps selection/search/filters;
+  /// the list offset is saved and restored around the unmount.
+  void _selectSection(_Section next) {
+    if (next == _section) {
+      if (next == _Section.paused) unawaited(_refreshPaused());
+      return;
+    }
+    if (_section == _Section.capture) {
+      _rememberCaptureScroll();
+      _viewsOpen = false;
+    }
+    _searchFocus.unfocus();
+    setState(() => _section = next);
+    switch (next) {
+      case _Section.capture:
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || !_scroll.hasClients) return;
+          final max = _scroll.position.maxScrollExtent;
+          _scroll.jumpTo(_captureOffset.clamp(0, max));
+        });
+      case _Section.paused:
+        unawaited(_refreshPaused());
+      case _Section.system:
+        unawaited(_openSystem());
+      case _Section.rules:
+      case _Section.devices:
+      case _Section.settings:
+        break;
+    }
+  }
+
+  void _showCapture() => _selectSection(_Section.capture);
+
+  /// Open the System page (formerly the setup modal) and refresh its status.
+  Future<void> _openSystem() async {
+    _rememberCaptureScroll();
+    setState(() {
+      _section = _Section.system;
+      _setupBusy = true;
+      _setupError = null;
+    });
+    await _refreshSystem();
   }
 
   Future<void> _loadViews() async {
@@ -631,12 +685,12 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     final key = event.logicalKey;
     final keyboard = HardwareKeyboard.instance;
 
-    // Cmd+F (macOS) / Ctrl+F anywhere on the screen focuses search.
+    // Cmd+F (macOS) / Ctrl+F focuses search, in Capture only.
     if (key == LogicalKeyboardKey.keyF &&
         (keyboard.isMetaPressed || keyboard.isControlPressed) &&
         !keyboard.isAltPressed &&
         !keyboard.isShiftPressed) {
-      if (_sessionsOpen || _setupOpen || _viewsOpen) {
+      if (_section != _Section.capture || _sessionsOpen || _viewsOpen) {
         return KeyEventResult.ignored;
       }
       _focusSearch();
@@ -657,8 +711,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
 
     if (key == LogicalKeyboardKey.arrowDown ||
         key == LogicalKeyboardKey.arrowUp) {
+      if (_section != _Section.capture) return KeyEventResult.ignored;
       if (_editableHasFocus()) return KeyEventResult.ignored;
-      if (_sessionsOpen || _setupOpen || _viewsOpen) {
+      if (_sessionsOpen || _viewsOpen) {
         return KeyEventResult.ignored;
       }
       final rows = _source?.rows ?? const [];
@@ -720,7 +775,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   /// it is never overwritten until the next actual scroll.
   void _onScrollChanged() {
     if (!_scroll.hasClients) return;
-    if (_sessionsOpen || _setupOpen || _viewsOpen) return;
+    if (_sessionsOpen || _viewsOpen) return;
     final atBottom = _scroll.position.extentAfter <= _followThreshold;
     if (atBottom == _follow.value) return;
     _follow.value = atBottom;
@@ -935,15 +990,6 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     if (mounted) setState(() => _sessionsOpen = true);
   }
 
-  Future<void> _openSetup() async {
-    setState(() {
-      _setupOpen = true;
-      _setupBusy = true;
-      _setupError = null;
-    });
-    await _refreshSystem();
-  }
-
   Future<void> _refreshSystem() async {
     try {
       final service = _service ?? await _system.primaryService();
@@ -1038,8 +1084,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                     builder: (context, _, _) => _CommandBar(
                       source: _source,
                       follow: follow,
+                      capture: _section == _Section.capture,
                       onToggleFollow: _toggleFollow,
-                      onOpenSetup: _openSetup,
+                      onOpenSetup: () => unawaited(_openSystem()),
                       onOpenSessions: _openSessions,
                       searchController: _searchController,
                       searchFocus: _searchFocus,
@@ -1064,26 +1111,12 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       _Rail(
+                        selected: _section,
                         pausedCount: _pausedCount,
-                        onOpenRules: () => setState(() => _rulesOpen = true),
-                        onOpenPaused: () => _openPaused(),
+                        onSelect: _selectSection,
                       ),
                       const Hairline(axis: Axis.vertical),
-                      Expanded(
-                        flex: 61,
-                        child: ValueListenableBuilder<int>(
-                          valueListenable: _listRevision,
-                          builder: (context, _, _) => _buildList(),
-                        ),
-                      ),
-                      const Hairline(axis: Axis.vertical),
-                      Expanded(
-                        flex: 39,
-                        child: ValueListenableBuilder<int>(
-                          valueListenable: _inspectorRevision,
-                          builder: (context, _, _) => _buildInspector(),
-                        ),
-                      ),
+                      Expanded(child: _buildSection()),
                     ],
                   ),
                 ),
@@ -1107,33 +1140,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                   onClose: () => setState(() => _sessionsOpen = false),
                 ),
               ),
-            if (_rulesOpen && _source != null)
-              RulesOverlay(
-                client: _source!.client,
-                onClose: () => setState(() => _rulesOpen = false),
-              ),
-            if (_pausedOpen && _source != null)
-              PausedOverlay(
-                client: _source!.client,
-                onChanged: _applyPaused,
-                onClose: () => setState(() => _pausedOpen = false),
-              ),
-            if (_setupOpen)
-              Positioned.fill(
-                child: _SetupOverlay(
-                  service: _service,
-                  proxy: _proxy,
-                  trusted: _trusted,
-                  daemon: _source?.daemon,
-                  busy: _setupBusy,
-                  error: _setupError,
-                  onToggleProxy: _toggleProxy,
-                  onToggleTrust: _toggleTrust,
-                  onRefresh: _refreshSystem,
-                  onClose: () => setState(() => _setupOpen = false),
-                ),
-              ),
-            if (_viewsOpen)
+            if (_viewsOpen && _section == _Section.capture)
               Positioned.fill(
                 child: CaptureViewsPanel(
                   views: _views,
@@ -1149,6 +1156,92 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           ],
         ),
       ),
+    );
+  }
+
+  /// The rail's selected content. Capture is the list + inspector; the other
+  /// sections embed the former overlays as full-pane pages.
+  Widget _buildSection() {
+    final source = _source;
+    switch (_section) {
+      case _Section.capture:
+        return _buildCapture();
+      case _Section.rules:
+        if (source == null) {
+          return const _EmptyState(
+            title: 'Rules unavailable',
+            detail: 'Connect to the daemon to edit interception rules.',
+          );
+        }
+        return RulesOverlay(
+          key: const ValueKey('rules-page'),
+          client: source.client,
+          embedded: true,
+          onClose: _showCapture,
+        );
+      case _Section.paused:
+        if (source == null) {
+          return const _EmptyState(
+            title: 'Nothing paused',
+            detail: 'Connect to the daemon to see paused exchanges.',
+          );
+        }
+        return PausedOverlay(
+          key: const ValueKey('paused-page'),
+          client: source.client,
+          embedded: true,
+          onChanged: _applyPaused,
+          onClose: _showCapture,
+        );
+      case _Section.system:
+        return _SetupOverlay(
+          key: const ValueKey('system-page'),
+          service: _service,
+          proxy: _proxy,
+          trusted: _trusted,
+          daemon: source?.daemon,
+          busy: _setupBusy,
+          error: _setupError,
+          onToggleProxy: _toggleProxy,
+          onToggleTrust: _toggleTrust,
+          onRefresh: _refreshSystem,
+          onClose: _showCapture,
+          embedded: true,
+        );
+      case _Section.devices:
+        return const _DevicesPage();
+      case _Section.settings:
+        return _SettingsPage(
+          proxyHost: source?.daemon?.proxyHost,
+          proxyPort: source?.daemon?.proxyPort,
+          caPath: source?.daemon?.caPath,
+          viewsPath: _viewsStore.path,
+          connected: source?.connected ?? false,
+        );
+    }
+  }
+
+  Widget _buildCapture() {
+    return Row(
+      key: const ValueKey('capture-section'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Expanded(
+          flex: 61,
+          child: ValueListenableBuilder<int>(
+            valueListenable: _listRevision,
+            builder: (context, _, _) => _buildList(),
+          ),
+        ),
+        const Hairline(axis: Axis.vertical),
+        Expanded(
+          flex: 39,
+          child: ValueListenableBuilder<int>(
+            valueListenable: _inspectorRevision,
+            builder: (context, _, _) => _buildInspector(),
+          ),
+        ),
+      ],
     );
   }
 
@@ -1188,7 +1281,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
             : _retry,
         onTrust: connected ? () => unawaited(_toggleTrust()) : null,
         onProxy: connected ? () => unawaited(_toggleProxy()) : null,
-        onOpenSetup: () => unawaited(_openSetup()),
+        onOpenSetup: () => unawaited(_openSystem()),
         onDismiss: () => setState(() => _onboardingDismissed = true),
       );
     }
@@ -2127,6 +2220,7 @@ class _CommandBar extends StatelessWidget {
   const _CommandBar({
     this.source,
     this.follow = true,
+    this.capture = true,
     this.onToggleFollow,
     this.onOpenSetup,
     this.onOpenSessions,
@@ -2141,6 +2235,9 @@ class _CommandBar extends StatelessWidget {
 
   final LiveCaptureSource? source;
   final bool follow;
+
+  /// Search, Follow and the request count belong to the Capture section only.
+  final bool capture;
   final VoidCallback? onToggleFollow;
   final VoidCallback? onOpenSetup;
   final VoidCallback? onOpenSessions;
@@ -2196,7 +2293,7 @@ class _CommandBar extends StatelessWidget {
             ),
           ],
           const Spacer(),
-          if (searchController != null)
+          if (capture && searchController != null)
             Container(
               width: 250,
               height: 26,
@@ -2267,19 +2364,21 @@ class _CommandBar extends StatelessWidget {
               onPressed: source!.recording ? source!.pause : source!.resume,
             ),
           const SizedBox(width: HtkSpace.x2),
-          HtkButton(
-            key: ValueKey(follow ? 'follow-on' : 'follow-off'),
-            label: 'Follow',
-            kind: HtkButtonKind.quiet,
-            onPressed: onToggleFollow,
-            trailing: StatusDot(color: follow ? c.signal : c.textTertiary),
-          ),
-          const SizedBox(width: HtkSpace.x2),
-          Text(
-            '${source?.rows.length ?? 0} '
-            '${searching ? 'matches' : 'requests'}',
-            style: HtkType.numeric.copyWith(color: c.textSecondary),
-          ),
+          if (capture)
+            HtkButton(
+              key: ValueKey(follow ? 'follow-on' : 'follow-off'),
+              label: 'Follow',
+              kind: HtkButtonKind.quiet,
+              onPressed: onToggleFollow,
+              trailing: StatusDot(color: follow ? c.signal : c.textTertiary),
+            ),
+          if (capture) const SizedBox(width: HtkSpace.x2),
+          if (capture)
+            Text(
+              '${source?.rows.length ?? 0} '
+              '${searching ? 'matches' : 'requests'}',
+              style: HtkType.numeric.copyWith(color: c.textSecondary),
+            ),
         ],
       ),
     );
@@ -2339,34 +2438,61 @@ class _SearchBanner extends StatelessWidget {
 }
 
 class _Rail extends StatelessWidget {
-  const _Rail({this.pausedCount = 0, this.onOpenRules, this.onOpenPaused});
+  const _Rail({required this.selected, this.pausedCount = 0, this.onSelect});
 
+  final _Section selected;
   final int pausedCount;
-  final VoidCallback? onOpenRules;
-  final VoidCallback? onOpenPaused;
+  final ValueChanged<_Section>? onSelect;
 
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
+    void select(_Section section) => onSelect?.call(section);
     return Container(
       width: HtkSize.rail,
       color: c.surface,
       padding: const EdgeInsets.symmetric(vertical: HtkSpace.x2),
       child: Column(
         children: [
-          const RailButton(icon: HtkIcon.globe, selected: true),
-          RailButton(icon: HtkIcon.rules, onTap: onOpenRules),
+          RailButton(
+            key: const ValueKey('rail-capture'),
+            icon: HtkIcon.globe,
+            selected: selected == _Section.capture,
+            onTap: () => select(_Section.capture),
+          ),
+          RailButton(
+            key: const ValueKey('rail-rules'),
+            icon: HtkIcon.rules,
+            selected: selected == _Section.rules,
+            onTap: () => select(_Section.rules),
+          ),
           RailButton(
             key: const ValueKey('rail-pause'),
             icon: HtkIcon.pause,
-            onTap: onOpenPaused,
+            selected: selected == _Section.paused,
+            onTap: () => select(_Section.paused),
             badge: pausedCount,
             badgeKey: const ValueKey('rail-pause-badge'),
           ),
-          const RailButton(icon: HtkIcon.certificate),
+          RailButton(
+            key: const ValueKey('rail-system'),
+            icon: HtkIcon.certificate,
+            selected: selected == _Section.system,
+            onTap: () => select(_Section.system),
+          ),
           const Spacer(),
-          const RailButton(icon: HtkIcon.device),
-          const RailButton(icon: HtkIcon.settings),
+          RailButton(
+            key: const ValueKey('rail-devices'),
+            icon: HtkIcon.device,
+            selected: selected == _Section.devices,
+            onTap: () => select(_Section.devices),
+          ),
+          RailButton(
+            key: const ValueKey('rail-settings'),
+            icon: HtkIcon.settings,
+            selected: selected == _Section.settings,
+            onTap: () => select(_Section.settings),
+          ),
         ],
       ),
     );
@@ -2707,6 +2833,7 @@ class _BodySegmentTabState extends State<_BodySegmentTab> {
 
 class _SetupOverlay extends StatelessWidget {
   const _SetupOverlay({
+    super.key,
     required this.service,
     required this.proxy,
     required this.trusted,
@@ -2717,6 +2844,7 @@ class _SetupOverlay extends StatelessWidget {
     required this.onToggleTrust,
     required this.onRefresh,
     required this.onClose,
+    this.embedded = false,
   });
 
   final String? service;
@@ -2730,6 +2858,9 @@ class _SetupOverlay extends StatelessWidget {
   final VoidCallback onRefresh;
   final VoidCallback onClose;
 
+  /// Fills the content area as the System page instead of a modal dialog.
+  final bool embedded;
+
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
@@ -2740,6 +2871,123 @@ class _SetupOverlay extends StatelessWidget {
         ? 'daemon not connected'
         : '${daemon!.proxyHost}:${daemon!.proxyPort}';
     final caPath = daemon?.caPath ?? 'CA path unavailable';
+
+    final body = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _SetupRow(
+          title: 'System proxy',
+          value: service == null
+              ? 'No active network service found'
+              : '$service · $target',
+          status: proxyOn ? 'On' : 'Off',
+          statusColor: proxyOn ? c.signal : c.textTertiary,
+          action: HtkButton(
+            label: proxyOn ? 'Disable' : 'Enable',
+            icon: proxyOn ? HtkIcon.close : HtkIcon.globe,
+            kind: proxyOn ? HtkButtonKind.outline : HtkButtonKind.signal,
+            onPressed: busy || service == null || daemon == null
+                ? null
+                : onToggleProxy,
+          ),
+        ),
+        const SizedBox(height: HtkSpace.x4),
+        _SetupRow(
+          title: 'HTTPS certificate',
+          value: caPath,
+          status: trusted == true ? 'Trusted' : 'Not trusted',
+          statusColor: trusted == true ? c.signal : c.textTertiary,
+          action: HtkButton(
+            label: trusted == true ? 'Remove trust' : 'Trust CA',
+            icon: trusted == true ? HtkIcon.close : HtkIcon.certificate,
+            kind: trusted == true
+                ? HtkButtonKind.outline
+                : HtkButtonKind.signal,
+            onPressed: busy ? null : onToggleTrust,
+          ),
+        ),
+        if (busy) ...[
+          const SizedBox(height: HtkSpace.x3),
+          Text(
+            'Waiting for macOS authorisation…',
+            style: HtkType.numeric.copyWith(color: c.textTertiary),
+          ),
+        ],
+        if (error != null) ...[
+          const SizedBox(height: HtkSpace.x3),
+          Text(error!, style: HtkType.dataStyle.copyWith(color: c.danger)),
+        ],
+        const SizedBox(height: HtkSpace.x4),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                'Proxy changes ask for administrator; certificate trust applies to your user.',
+                style: HtkType.body.copyWith(color: c.textTertiary),
+              ),
+            ),
+            const SizedBox(width: HtkSpace.x2),
+            HtkButton(
+              label: 'Refresh',
+              icon: HtkIcon.replay,
+              kind: HtkButtonKind.quiet,
+              onPressed: busy ? null : onRefresh,
+            ),
+          ],
+        ),
+      ],
+    );
+
+    if (embedded) {
+      return ColoredBox(
+        color: c.canvas,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: HtkSpace.x3,
+                vertical: HtkSpace.x2,
+              ),
+              child: Row(
+                children: [
+                  const HtkLabel('System integration'),
+                  const SizedBox(width: HtkSpace.x2),
+                  Expanded(
+                    child: Text(
+                      'Route this Mac through the proxy and trust the capture CA',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: HtkType.numeric.copyWith(color: c.textTertiary),
+                    ),
+                  ),
+                  HtkButton(
+                    key: const ValueKey('system-back'),
+                    label: 'Back to capture',
+                    kind: HtkButtonKind.quiet,
+                    onPressed: onClose,
+                  ),
+                ],
+              ),
+            ),
+            const Hairline(),
+            Expanded(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(HtkSpace.x5),
+                child: Align(
+                  alignment: Alignment.topLeft,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 720),
+                    child: body,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
 
     return Stack(
       children: [
@@ -2772,71 +3020,7 @@ class _SetupOverlay extends StatelessWidget {
                 const SizedBox(height: HtkSpace.x3),
                 const Hairline(),
                 const SizedBox(height: HtkSpace.x4),
-                _SetupRow(
-                  title: 'System proxy',
-                  value: service == null
-                      ? 'No active network service found'
-                      : '$service · $target',
-                  status: proxyOn ? 'On' : 'Off',
-                  statusColor: proxyOn ? c.signal : c.textTertiary,
-                  action: HtkButton(
-                    label: proxyOn ? 'Disable' : 'Enable',
-                    icon: proxyOn ? HtkIcon.close : HtkIcon.globe,
-                    kind: proxyOn
-                        ? HtkButtonKind.outline
-                        : HtkButtonKind.signal,
-                    onPressed: busy || service == null || daemon == null
-                        ? null
-                        : onToggleProxy,
-                  ),
-                ),
-                const SizedBox(height: HtkSpace.x4),
-                _SetupRow(
-                  title: 'HTTPS certificate',
-                  value: caPath,
-                  status: trusted == true ? 'Trusted' : 'Not trusted',
-                  statusColor: trusted == true ? c.signal : c.textTertiary,
-                  action: HtkButton(
-                    label: trusted == true ? 'Remove trust' : 'Trust CA',
-                    icon: trusted == true ? HtkIcon.close : HtkIcon.certificate,
-                    kind: trusted == true
-                        ? HtkButtonKind.outline
-                        : HtkButtonKind.signal,
-                    onPressed: busy ? null : onToggleTrust,
-                  ),
-                ),
-                if (busy) ...[
-                  const SizedBox(height: HtkSpace.x3),
-                  Text(
-                    'Waiting for macOS authorisation…',
-                    style: HtkType.numeric.copyWith(color: c.textTertiary),
-                  ),
-                ],
-                if (error != null) ...[
-                  const SizedBox(height: HtkSpace.x3),
-                  Text(
-                    error!,
-                    style: HtkType.dataStyle.copyWith(color: c.danger),
-                  ),
-                ],
-                const SizedBox(height: HtkSpace.x4),
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        'Proxy changes ask for administrator; certificate trust applies to your user.',
-                        style: HtkType.body.copyWith(color: c.textTertiary),
-                      ),
-                    ),
-                    const SizedBox(width: HtkSpace.x2),
-                    HtkButton(
-                      label: 'Refresh',
-                      icon: HtkIcon.replay,
-                      kind: HtkButtonKind.quiet,
-                      onPressed: busy ? null : onRefresh,
-                    ),
-                  ],
-                ),
+                body,
               ],
             ),
           ),
@@ -2889,6 +3073,229 @@ class _SetupRow extends StatelessWidget {
         const SizedBox(height: HtkSpace.x2),
         Align(alignment: Alignment.centerLeft, child: action),
       ],
+    );
+  }
+}
+
+/// Header shared by the simple rail pages (Devices, Settings).
+class _SectionHeader extends StatelessWidget {
+  const _SectionHeader({
+    required this.title,
+    required this.subtitle,
+    required this.icon,
+  });
+
+  final String title;
+  final String subtitle;
+  final HtkIcon icon;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Container(
+      color: c.surface,
+      padding: const EdgeInsets.symmetric(
+        horizontal: HtkSpace.x3,
+        vertical: HtkSpace.x2,
+      ),
+      child: Row(
+        children: [
+          HtkGlyph(icon, size: 15, color: c.signal),
+          const SizedBox(width: HtkSpace.x2),
+          Text(title, style: HtkType.bodyMedium.copyWith(color: c.textPrimary)),
+          const SizedBox(width: HtkSpace.x2),
+          Expanded(
+            child: Text(
+              subtitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: HtkType.numeric.copyWith(color: c.textTertiary),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Devices page: no companion transport is wired yet, so it is an honest
+/// empty state rather than a fake device list.
+class _DevicesPage extends StatelessWidget {
+  const _DevicesPage();
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return ColoredBox(
+      key: const ValueKey('devices-page'),
+      color: c.canvas,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const _SectionHeader(
+            title: 'Devices',
+            subtitle: 'Phones, simulators and other apps routed through HTK',
+            icon: HtkIcon.device,
+          ),
+          const Hairline(),
+          Expanded(
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(HtkSpace.x5),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    HtkGlyph(HtkIcon.device, size: 28, color: c.textTertiary),
+                    const SizedBox(height: HtkSpace.x3),
+                    Text(
+                      'No devices connected yet',
+                      style: HtkType.title.copyWith(color: c.textPrimary),
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: HtkSpace.x2),
+                    Text(
+                      'Devices appear here once a phone or emulator is pointed '
+                      'at the HTK proxy. Until then, traffic from this Mac is '
+                      'captured in the Capture section.',
+                      style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+                      textAlign: TextAlign.center,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Settings page: read-only daemon and local paths, no write controls.
+class _SettingsPage extends StatelessWidget {
+  const _SettingsPage({
+    required this.proxyHost,
+    required this.proxyPort,
+    required this.caPath,
+    required this.viewsPath,
+    required this.connected,
+  });
+
+  final String? proxyHost;
+  final int? proxyPort;
+  final String? caPath;
+  final String viewsPath;
+  final bool connected;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final endpoint = proxyHost == null || proxyHost!.isEmpty
+        ? 'Not connected'
+        : '$proxyHost:${proxyPort ?? 0}';
+    return ColoredBox(
+      key: const ValueKey('settings-page'),
+      color: c.canvas,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const _SectionHeader(
+            title: 'Settings',
+            subtitle: 'Read-only daemon and local paths',
+            icon: HtkIcon.settings,
+          ),
+          const Hairline(),
+          Expanded(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(HtkSpace.x5),
+              child: Align(
+                alignment: Alignment.topLeft,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 720),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _SettingsRow(
+                        label: 'Daemon proxy',
+                        value: endpoint,
+                        trailing: connected ? 'Connected' : 'Offline',
+                        trailingColor: connected ? c.signal : c.textTertiary,
+                      ),
+                      const Hairline(),
+                      _SettingsRow(label: 'Store path', value: '~/.htk/store'),
+                      const Hairline(),
+                      _SettingsRow(
+                        label: 'CA certificate',
+                        value: caPath == null || caPath!.isEmpty
+                            ? 'Not reported'
+                            : caPath!,
+                      ),
+                      const Hairline(),
+                      _SettingsRow(label: 'Saved views', value: viewsPath),
+                      const Hairline(),
+                      _SettingsRow(
+                        label: 'Daemon version',
+                        value: 'Not reported by this daemon',
+                      ),
+                      const SizedBox(height: HtkSpace.x4),
+                      Text(
+                        'Settings are read-only in this build. Use the System '
+                        'section to change proxy and certificate trust.',
+                        style: HtkType.body.copyWith(color: c.textTertiary),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SettingsRow extends StatelessWidget {
+  const _SettingsRow({
+    required this.label,
+    required this.value,
+    this.trailing,
+    this.trailingColor,
+  });
+
+  final String label;
+  final String value;
+  final String? trailing;
+  final Color? trailingColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: HtkSpace.x3),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(width: 160, child: HtkLabel(label)),
+          Expanded(
+            child: Text(
+              value,
+              style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+            ),
+          ),
+          if (trailing != null) ...[
+            const SizedBox(width: HtkSpace.x2),
+            StatusDot(color: trailingColor ?? c.textTertiary),
+            const SizedBox(width: 6),
+            Text(
+              trailing!,
+              style: HtkType.numeric.copyWith(
+                color: trailingColor ?? c.textTertiary,
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }

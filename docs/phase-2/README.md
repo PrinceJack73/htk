@@ -30,16 +30,36 @@ below are follow-ups rather than missing core flows.
 | Keyboard navigation | Cmd/Ctrl+F focuses search, Escape clears it, Up/Down step the row selection (clamped) and keep the row visible; arrows are ignored while a text field has focus |
 | Trailers | the Headers tab shows read-only `Request trailers` / `Response trailers` tables when present (gRPC status, checksums); the command-bar search covers them |
 | First-run / offline panel | when the daemon is missing or the CA/proxy are not set up, the list pane shows numbered steps with **Start daemon** (probes `HTK_BIN`, `~/.cargo/bin/htk`, `/opt/homebrew/bin`, `/usr/local/bin`), Retry, Trust certificate and Enable proxy; once traffic arrives or both steps are done it gives way to the capture list |
-| Rules screen | the rail's rules button opens an editor: match on exact/`*.suffix`/`*` host, `host_regex`, method, `path_contains`, `path_regex` and delay; request actions (header set/remove, redirect, UTF-8/**base64** body replacement with an explicit base64 toggle, pause breakpoint); mock responses (status/body); scripted **WebSocket mocks** (subprotocol, ordered text/base64 frames, close-after); and response actions (header set/remove, status, UTF-8/base64 body replacement, response pause). The list has position numbers and move up/down (saved array order is evaluation order), **Export** copies the full document to the clipboard, and **Import** validates a pasted document before replacing the list in memory. Save persists via `SetRules`; nothing is written until Save. A **Match tester** panel evaluates method/host/path with the daemon's semantics and lists matching rules in order with their actions (first mock stops later rules) |
-| Breakpoints | the rail's pause button opens a panel listing paused requests **and responses** (`ListPaused`) with direction, status (responses), editable headers/body (base64 toggle for binary response bodies) and Continue/Abort (`ResolvePaused`). While connected the screen polls `ListPaused` every 2 s: the rail shows a count badge, a new breakpoint auto-opens the panel when no other overlay is open, and closing the panel keeps it closed until another breakpoint arrives. A resolve refreshes the panel and updates the badge immediately. The daemon continues an exchange unchanged after the configured pause timeout (`--pause-timeout-secs`, default 120 s) |
+| Rail navigation | the 48 px rail selects the main content: Capture (list + inspector), Rules, Paused, System, Devices and Settings. A rail click replaces the content pane, keeps the capture state (rows/selection/search/filters and scroll offset), shows the selected indicator, and never opens a scrim/modal. Cmd/Ctrl+F, Up/Down and the search/follow controls act only in Capture. The command-bar session picker remains an overlay because it is not a rail option |
+| Rules screen | the rail's rules button switches the content pane to the full-pane rules editor: match on exact/`*.suffix`/`*` host, `host_regex`, method, `path_contains`, `path_regex` and delay; request actions (header set/remove, redirect, UTF-8/**base64** body replacement with an explicit base64 toggle, pause breakpoint); mock responses (status/body); scripted **WebSocket mocks** (subprotocol, ordered text/base64 frames, close-after); and response actions (header set/remove, status, UTF-8/base64 body replacement, response pause). The list has position numbers and move up/down (saved array order is evaluation order), **Export** copies the full document to the clipboard, and **Import** validates a pasted document before replacing the list in memory. Save persists via `SetRules`; nothing is written until Save. A **Match tester** panel evaluates method/host/path with the daemon's semantics and lists matching rules in order with their actions (first mock stops later rules) |
+| Breakpoints | the rail's pause button switches to the full-pane Paused page listing paused requests **and responses** (`ListPaused`) with direction, status (responses), editable headers/body (base64 toggle for binary response bodies) and Continue/Abort (`ResolvePaused`). While connected the screen polls `ListPaused` every 2 s: the rail shows a count badge, a new breakpoint while Capture is selected switches to Paused, on any other section it only updates the badge, and leaving the page keeps it closed until another breakpoint arrives. A resolve refreshes the page and updates the badge immediately. The daemon continues an exchange unchanged after the configured pause timeout (`--pause-timeout-secs`, default 120 s) |
+| Devices / Settings pages | the rail's device button shows a design-system empty state (“No devices connected yet”; no companion transport yet) and the settings button shows a read-only page with the daemon proxy endpoint/state, store path (`~/.htk/store`), CA path, saved-views path and version (not reported by the daemon today) |
 | Upstream protocol | the inspector shows an `H2` badge for HTTP/2 origin exchanges and an Overview `Protocol` row (`h2` / `http/1.1`); the value travels with live events and stored rows |
 | Copy actions | Overview copies the absolute URL or a `curl -X … -H …` command; header values with quotes/newlines are skipped and hop-by-hop headers are omitted |
 | Session picker details | relative start time (`2m ago` … date) and a `current` marker; paused-and-empty shows a Resume empty state |
-| System integration panel | **System** button: enable/disable the macOS system proxy for the primary service and trust/remove the CA, with status detection |
+| System integration panel | **System** in the command bar (or the rail's certificate button) switches to the full-pane System page: enable/disable the macOS system proxy for the primary service and trust/remove the CA, with status detection and Refresh. It is no longer a modal |
 
 The Phase 0 design spike moved to `lib/design_main.dart` (golden test only); the live screen reuses its
 design tokens, primitives and `CaptureRow`. Launching plain `flutter run` before this change opened the static
 spike, where nothing is clickable by design — a confusing failure mode now removed.
+
+## Navigation
+
+The rail is the only route selector: globe → Capture, rules → Rules, pause → Paused, certificate →
+System, device → Devices, settings → Settings. Each button sets the selected section and swaps the
+content pane next to the rail; the command bar and status bar stay in place. There is no scrim, and
+the Capture page is not stacked under the others.
+
+- Capture owns the list + inspector and all capture-only chrome (search, Follow, request count) and
+  keyboard handling (Cmd/Ctrl+F, Up/Down). Its rows, selection, filters, search text and scroll
+  offset are screen state, so they survive a round trip through another section.
+- Rules, Paused and System reuse the former overlay widgets with `embedded: true`: the same headers,
+  actions and Save/Refresh/Resolve semantics, with "Back to capture" replacing Close.
+- The command-bar session picker is still an overlay; it is not a rail destination.
+- While Capture is selected, a newly polled breakpoint switches to Paused. On any other section the
+  badge updates without navigating. Leaving Paused does not reopen it for an unchanged count; the
+  next increase switches again.
+- The first-run/offline panel remains inside Capture (and opens System through navigation).
 
 ## Transport decision (important)
 
@@ -67,7 +87,7 @@ transport; tracked below, not done.
 That path is: Dart `HttpClient` → proxy → core → SQLite/blob → gRPC stream → model → `GetBlobRange`.
 Unit + widget coverage lives in `test/live_capture_test.dart`; the Frames tab has dedicated widget tests
 for direction/kind/preview filtering, the no-matches state, selection across Refresh, and selection reset
-on exchange change (suite: 159 passed, 1 skipped).
+on exchange change (suite: 166 passed, 1 skipped).
 
 ## Performance at scale
 
@@ -156,8 +176,9 @@ always re-check inside the built `.app`.
 
 ## Gaps
 
-- Navigation is still the single capture screen plus overlays (first-run panel, System, Sessions,
-  Rules, Paused): there is no separate onboarding route or certificate wizard beyond System.
+- Navigation is a single rail selecting content pages (Capture, Rules, Paused, System, Devices,
+  Settings) plus the sessions overlay; there is still no separate onboarding route or certificate
+  wizard beyond System, and Devices has no transport yet.
 - Breakpoint badge polls `ListPaused` every 2 s, so the count can lag a resolve by one tick (the panel
   updates immediately). Response overrides are UTF-8 or base64 and skip bodies larger than 10 MiB;
   paused responses buffer up to 10 MiB and cannot stream while paused.

@@ -6,7 +6,6 @@ import 'package:fixnum/fixnum.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:htk_desktop/design/icons.dart';
 import 'package:htk_desktop/design/primitives.dart';
 import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/capture_row.dart';
@@ -542,7 +541,9 @@ void main() {
     source.addListener(() => notifications++);
 
     for (var i = 0; i < 250; i++) {
-      client.controller.add(_started('ex_burst_$i', 'GET', 'https://a.test/$i'));
+      client.controller.add(
+        _started('ex_burst_$i', 'GET', 'https://a.test/$i'),
+      );
     }
     await _pumpQueue();
 
@@ -888,8 +889,10 @@ void main() {
     await tester.pump();
     expect(find.text('Remove trust'), findsOneWidget);
 
-    // Close the system panel (scrim) before opening the session picker.
-    await tester.tapAt(const Offset(5, 5));
+    // System is a page now: return to Capture via its header action before
+    // opening the session picker.
+    await tester.tap(find.byKey(const ValueKey('system-back')));
+    await tester.pump();
     await tester.pump();
 
     await tester.tap(find.text('test'));
@@ -2636,7 +2639,7 @@ void main() {
     );
   });
 
-  testWidgets('a new pause auto-opens and closing keeps it closed', (
+  testWidgets('a new pause switches to Paused and leaving keeps it closed', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(1440, 900);
@@ -2657,23 +2660,31 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
     await tester.pump();
     expect(find.byType(PausedOverlay), findsOneWidget);
+    expect(
+      tester
+          .widget<RailButton>(find.byKey(const ValueKey('rail-pause')))
+          .selected,
+      isTrue,
+    );
 
-    // Closing with the count unchanged does not reopen on the next poll.
-    await tester.tap(find.text('Close'));
+    // Leaving the page with the count unchanged does not reopen it.
+    await tester.tap(find.byKey(const ValueKey('paused-back')));
+    await tester.pump();
     await tester.pump();
     expect(find.byType(PausedOverlay), findsNothing);
+    expect(find.byKey(const ValueKey('capture-section')), findsOneWidget);
     await tester.pump(const Duration(seconds: 2));
     await tester.pump();
     expect(find.byType(PausedOverlay), findsNothing);
 
-    // A further increase (1 -> 2) auto-opens again.
+    // A further increase (1 -> 2) switches again.
     client.pausedRequests = [_pausedRequest('ex_1'), _pausedRequest('ex_2')];
     await tester.pump(const Duration(seconds: 2));
     await tester.pump();
     expect(find.byType(PausedOverlay), findsOneWidget);
   });
 
-  testWidgets('a new pause does not auto-open over the rules overlay', (
+  testWidgets('a new pause on another page only updates the badge', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(1440, 900);
@@ -2689,23 +2700,30 @@ void main() {
     await tester.pump();
     await tester.pump();
 
-    await tester.tap(
-      find.byWidgetPredicate(
-        (widget) => widget is RailButton && widget.icon == HtkIcon.rules,
-      ),
-    );
+    await tester.tap(find.byKey(const ValueKey('rail-rules')));
     await tester.pump();
     await tester.pump();
     expect(find.byType(RulesOverlay), findsOneWidget);
+    expect(
+      tester.widget<RulesOverlay>(find.byType(RulesOverlay)).embedded,
+      isTrue,
+    );
 
     client.pausedRequests = [_pausedRequest('ex_1')];
     await tester.pump(const Duration(seconds: 2));
     await tester.pump();
     expect(find.byType(PausedOverlay), findsNothing);
+    expect(find.byType(RulesOverlay), findsOneWidget);
     expect(find.byKey(const ValueKey('rail-pause-badge')), findsOneWidget);
+    expect(
+      tester
+          .widget<RailButton>(find.byKey(const ValueKey('rail-rules')))
+          .selected,
+      isTrue,
+    );
   });
 
-  testWidgets('the rail pause button opens the panel manually', (tester) async {
+  testWidgets('the rail pause button opens the page manually', (tester) async {
     tester.view.physicalSize = const Size(1440, 900);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -2724,6 +2742,10 @@ void main() {
     await tester.pump();
     expect(find.byType(PausedOverlay), findsOneWidget);
     expect(find.text('Paused exchanges'), findsOneWidget);
+    expect(
+      tester.widget<PausedOverlay>(find.byType(PausedOverlay)).embedded,
+      isTrue,
+    );
   });
 
   testWidgets('paused polling stops when the screen is disposed', (
@@ -2747,6 +2769,331 @@ void main() {
     final calls = client.listPausedCalls;
     await tester.pump(const Duration(seconds: 6));
     expect(client.listPausedCalls, calls);
+  });
+
+  testWidgets('rail switches the content pane between every section', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()..storedExchanges = _filterRows();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    RailButton rail(String key) =>
+        tester.widget<RailButton>(find.byKey(ValueKey(key)));
+
+    expect(find.byKey(const ValueKey('capture-section')), findsOneWidget);
+    expect(rail('rail-capture').selected, isTrue);
+
+    await tester.tap(find.byKey(const ValueKey('rail-rules')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('capture-section')), findsNothing);
+    expect(find.byType(RulesOverlay), findsOneWidget);
+    expect(
+      tester.widget<RulesOverlay>(find.byType(RulesOverlay)).embedded,
+      isTrue,
+    );
+    expect(rail('rail-rules').selected, isTrue);
+    expect(rail('rail-capture').selected, isFalse);
+
+    await tester.tap(find.byKey(const ValueKey('rail-pause')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byType(PausedOverlay), findsOneWidget);
+    expect(
+      tester.widget<PausedOverlay>(find.byType(PausedOverlay)).embedded,
+      isTrue,
+    );
+    expect(rail('rail-pause').selected, isTrue);
+
+    await tester.tap(find.byKey(const ValueKey('rail-system')));
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('system-page')), findsOneWidget);
+    expect(find.text('SYSTEM INTEGRATION'), findsOneWidget);
+    expect(rail('rail-system').selected, isTrue);
+
+    await tester.tap(find.byKey(const ValueKey('rail-devices')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('devices-page')), findsOneWidget);
+    expect(find.text('No devices connected yet'), findsOneWidget);
+    expect(rail('rail-devices').selected, isTrue);
+
+    await tester.tap(find.byKey(const ValueKey('rail-settings')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('settings-page')), findsOneWidget);
+    expect(find.text('~/.htk/store'), findsOneWidget);
+    expect(find.text('127.0.0.1:8081'), findsOneWidget);
+    expect(rail('rail-settings').selected, isTrue);
+
+    await tester.tap(find.byKey(const ValueKey('rail-capture')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('capture-section')), findsOneWidget);
+    expect(find.byKey(const ValueKey('capture-list')), findsOneWidget);
+    expect(rail('rail-capture').selected, isTrue);
+    expect(find.byType(RulesOverlay), findsNothing);
+    expect(find.byType(PausedOverlay), findsNothing);
+  });
+
+  testWidgets('rules save and reload work embedded in the content pane', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..rulesJson = '{"rules":[{"id":"a","name":"Existing"}]}';
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('rail-rules')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Existing'), findsWidgets);
+
+    await tester.tap(find.text('Add rule'));
+    await tester.pump();
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-name')),
+      'Embedded rule',
+    );
+    await tester.tap(find.text('Save'));
+    await tester.pump();
+    await tester.pump();
+    expect(client.lastRulesJson, contains('Embedded rule'));
+
+    client.rulesJson = '{"rules":[{"id":"b","name":"From daemon"}]}';
+    await tester.tap(find.text('Reload'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('From daemon'), findsWidgets);
+  });
+
+  testWidgets('paused resolve works embedded in the content pane', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..pausedRequests = [_pausedRequest('ex_embedded')];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('rail-pause')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('paused-page')), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('pause-headers')),
+      'x-page: 1',
+    );
+    await tester.tap(find.text('Continue'));
+    await tester.pump();
+    await tester.pump();
+    expect(client.lastResolvedPauseId, 'ex_embedded');
+    expect(client.lastResolveContinue, isTrue);
+    expect(client.lastResolveHeaders, [('x-page', '1')]);
+  });
+
+  testWidgets('system page toggles proxy and certificate trust', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    final system = _FakeSystem();
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source, system: system));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('rail-system')));
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('SYSTEM INTEGRATION'), findsOneWidget);
+    expect(find.text('Wi-Fi · 127.0.0.1:8081'), findsOneWidget);
+
+    await tester.tap(find.text('Enable'));
+    await tester.pump();
+    await tester.pump();
+    expect(system.proxyEnabled, isTrue);
+    expect(find.text('Disable'), findsOneWidget);
+
+    await tester.tap(find.text('Trust CA'));
+    await tester.pump();
+    await tester.pump();
+    expect(system.trusted, isTrue);
+    expect(find.text('Remove trust'), findsOneWidget);
+  });
+
+  testWidgets('capture selection and filters survive rail navigation', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()..storedExchanges = _filterRows();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('filter-method-get')));
+    await tester.pump();
+    expect(find.text('2 / 3'), findsOneWidget);
+    await tester.tap(find.textContaining('/items'));
+    await tester.pump();
+    await tester.pump();
+    expect(source.selected, 0);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('capture-host-filter')),
+      'api',
+    );
+    await tester.pump();
+    expect(find.text('1 / 3'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('rail-rules')));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('rail-capture')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(source.selected, 0);
+    expect(find.text('1 / 3'), findsOneWidget);
+    expect(find.textContaining('/items'), findsWidgets);
+    expect(
+      tester
+          .widget<EditableText>(
+            find.descendant(
+              of: find.byKey(const ValueKey('capture-host-filter')),
+              matching: find.byType(EditableText),
+            ),
+          )
+          .controller
+          .text,
+      'api',
+    );
+  });
+
+  testWidgets('capture search text survives rail navigation', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()..storedExchanges = _filterRows();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.enterText(
+      find.byKey(const ValueKey('capture-search')),
+      'items',
+    );
+    await tester.tap(find.byKey(const ValueKey('rail-rules')));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('rail-capture')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(
+      tester
+          .widget<EditableText>(
+            find.descendant(
+              of: find.byKey(const ValueKey('capture-search')),
+              matching: find.byType(EditableText),
+            ),
+          )
+          .controller
+          .text,
+      'items',
+    );
+
+    // Let the debounce run, then clear the query so no timer outlives the test.
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    expect(client.lastSearchQuery, 'items');
+    await tester.tap(find.byKey(const ValueKey('capture-search-clear')));
+    await tester.pump();
+    await tester.pump();
+  });
+
+  testWidgets('Up/Down and Cmd+F only act in the Capture section', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()..storedExchanges = _filterRows();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(source.selected, 0);
+
+    await tester.tap(find.byKey(const ValueKey('rail-rules')));
+    await tester.pump();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(source.selected, 0, reason: 'arrows do not move capture rows');
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyF);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyF);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('capture-search')), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('rail-capture')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('capture-search')), findsOneWidget);
   });
 
   testWidgets('filters rows by method, status and host, and Clear restores', (
