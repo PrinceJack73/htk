@@ -29,6 +29,9 @@ const int _maxGrpcMessages = 50;
 const int _maxJsonChildren = 200;
 const int _maxJsonDepth = 64;
 const int _maxScalarChars = 400;
+const int _maxProtobufDepth = 8;
+const int _maxProtobufFields = 512;
+const int _maxWireHexBytes = 64;
 
 enum _BodyMode { pretty, raw, hex }
 
@@ -277,6 +280,8 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
         return _buildForm(c);
       case BodyKind.grpc:
         return _buildGrpc(c);
+      case BodyKind.protobuf:
+        return _buildProtobuf(c);
       case BodyKind.html:
       case BodyKind.xml:
       case BodyKind.text:
@@ -449,8 +454,23 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
   }
 
   Widget _buildGrpc(HtkPalette c) {
-    final messages = parseGrpcFrames(widget.bytes);
-    if (messages.isEmpty) {
+    final decoded = decodeGrpcBody(widget.contentType, widget.bytes);
+    final messages = decoded.messages;
+
+    if (decoded.error != null) {
+      return _BodyScroll(
+        children: [
+          _TruncationNote(decoded.error!),
+          const SizedBox(height: HtkSpace.x2),
+          if (isProbablyText(widget.bytes))
+            _PreviewText(_rawText, c: c)
+          else
+            _HexPreview(widget.bytes, c: c),
+        ],
+      );
+    }
+
+    if (messages.isEmpty && !decoded.hasTrailerFrame) {
       return _BodyScroll(
         children: [
           Text(
@@ -460,6 +480,14 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
                       '${describeBytes(widget.bytes.length)}.',
             style: HtkType.bodyMedium.copyWith(color: c.textSecondary),
           ),
+          if (decoded.trailingBytes > 0) ...[
+            const SizedBox(height: HtkSpace.x2),
+            _TruncationNote(
+              'Ignored ${decoded.trailingBytes} trailing '
+              '${decoded.trailingBytes == 1 ? 'byte' : 'bytes'}: the last '
+              'gRPC frame is incomplete.',
+            ),
+          ],
           if (widget.bytes.isNotEmpty) ...[
             const SizedBox(height: HtkSpace.x2),
             _HexPreview(widget.bytes, c: c),
@@ -467,6 +495,7 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
         ],
       );
     }
+
     final shown = messages.length > _maxGrpcMessages
         ? _maxGrpcMessages
         : messages.length;
@@ -475,12 +504,22 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (decoded.textEncoded) ...[
+            Text(
+              'gRPC-Web text · base64 decoded · '
+              '${describeBytes(widget.bytes.length)} encoded',
+              key: const ValueKey('grpc-web-text'),
+              style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+            ),
+            const SizedBox(height: HtkSpace.x2),
+          ],
           for (var i = 0; i < shown; i++) ...[
             if (i > 0) const SizedBox(height: HtkSpace.x3),
             _GrpcMessageCard(
               key: ValueKey('grpc-message-$i'),
               index: i,
               message: messages[i],
+              pathPrefix: 'grpc-$i',
             ),
           ],
           if (messages.length > shown) ...[
@@ -488,6 +527,94 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
             _TruncationNote(
               'Showing $shown of ${messages.length} messages. Copy and Save use '
               'the full body.',
+            ),
+          ],
+          if (decoded.trailingBytes > 0) ...[
+            const SizedBox(height: HtkSpace.x2),
+            _TruncationNote(
+              'Ignored ${decoded.trailingBytes} trailing '
+              '${decoded.trailingBytes == 1 ? 'byte' : 'bytes'}: the last '
+              'gRPC frame is incomplete.',
+            ),
+          ],
+          if (decoded.hasTrailerFrame) ...[
+            const SizedBox(height: HtkSpace.x3),
+            _GrpcTrailersCard(trailers: decoded.trailers),
+          ] else ...[
+            const SizedBox(height: HtkSpace.x3),
+            Text(
+              decoded.web
+                  ? 'No trailer frame in the body. gRPC-Web trailers '
+                        '(grpc-status, grpc-message) are usually in the '
+                        'response headers/trailers — see the Headers tab.'
+                  : 'gRPC trailers (grpc-status, grpc-message) are not part '
+                        'of the captured body — see the response trailers in '
+                        'the Headers tab.',
+              key: const ValueKey('grpc-trailers-note'),
+              style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildProtobuf(HtkPalette c) {
+    if (widget.bytes.isEmpty) return _EmptyBody(c);
+    // A declared protobuf body that is actually text (or JSON) stays readable.
+    if (isProbablyText(widget.bytes)) {
+      if (isJson(_rawText)) return _buildJson(c);
+      return _buildText(c);
+    }
+
+    final decoded = decodeProtobuf(
+      widget.bytes,
+      maxDepth: _maxProtobufDepth,
+      maxFields: _maxProtobufFields,
+    );
+    if (decoded.error != null || decoded.fields.isEmpty) {
+      return _BodyScroll(
+        children: [
+          _TruncationNote(
+            decoded.error == null
+                ? 'No protobuf fields decoded from this body.'
+                : 'Malformed protobuf wire data: ${decoded.error}',
+          ),
+          const SizedBox(height: HtkSpace.x2),
+          _HexPreview(widget.bytes, c: c),
+        ],
+      );
+    }
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              _InlineTag(label: 'wire', color: c.info),
+              const SizedBox(width: HtkSpace.x2),
+              Text(
+                '${decoded.fields.length} '
+                '${decoded.fields.length == 1 ? 'field' : 'fields'}',
+                key: const ValueKey('protobuf-field-count'),
+                style: HtkType.dataStyle.copyWith(color: c.textSecondary),
+              ),
+              const Spacer(),
+              Text(
+                describeBytes(widget.bytes.length),
+                style: HtkType.numeric.copyWith(color: c.textTertiary),
+              ),
+            ],
+          ),
+          const SizedBox(height: HtkSpace.x2),
+          _WireTree(fields: decoded.fields, path: 'protobuf'),
+          if (decoded.truncated) ...[
+            const SizedBox(height: HtkSpace.x2),
+            _TruncationNote(
+              'Wire decoding stopped at the depth or field cap; deeper values '
+              'are shown as raw bytes.',
             ),
           ],
         ],
@@ -582,6 +709,10 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
           case BodyKind.grpc:
           case BodyKind.binary:
             return hexDump(widget.bytes, maxBytes: widget.bytes.length);
+          case BodyKind.protobuf:
+            return isProbablyText(widget.bytes)
+                ? _rawText
+                : hexDump(widget.bytes, maxBytes: widget.bytes.length);
         }
     }
   }
@@ -758,6 +889,7 @@ Color _kindColor(BodyKind kind, HtkPalette c) => switch (kind) {
   BodyKind.image => c.put,
   BodyKind.form => c.post,
   BodyKind.multipart || BodyKind.grpc => c.patch,
+  BodyKind.protobuf => c.info,
   BodyKind.binary => c.warn,
 };
 
@@ -1404,10 +1536,12 @@ class _GrpcMessageCard extends StatelessWidget {
     super.key,
     required this.index,
     required this.message,
+    this.pathPrefix,
   });
 
   final int index;
   final GrpcMessage message;
+  final String? pathPrefix;
 
   @override
   Widget build(BuildContext context) {
@@ -1424,6 +1558,19 @@ class _GrpcMessageCard extends StatelessWidget {
         : null;
     final isJsonPayload = text != null && isJson(text);
     final pretty = isJsonPayload ? prettyPrintJson(text) : null;
+
+    ProtobufDecode? protobuf;
+    if (pretty == null && text == null && !message.compressed) {
+      final decoded = decodeProtobuf(
+        body,
+        maxDepth: _maxProtobufDepth,
+        maxFields: _maxProtobufFields,
+      );
+      if (decoded.error == null && decoded.fields.isNotEmpty) {
+        protobuf = decoded;
+      }
+    }
+
     final preview = pretty ?? text;
     return Container(
       padding: const EdgeInsets.all(HtkSpace.x3),
@@ -1457,6 +1604,8 @@ class _GrpcMessageCard extends StatelessWidget {
                     ? 'json'
                     : text != null
                     ? 'utf-8'
+                    : protobuf != null
+                    ? 'wire'
                     : 'hex',
                 color: c.textTertiary,
               ),
@@ -1469,13 +1618,18 @@ class _GrpcMessageCard extends StatelessWidget {
               color: c.canvas,
               borderRadius: const BorderRadius.all(HtkRadius.control),
             ),
-            child: Text(
-              preview ?? hexDump(body, maxBytes: _grpcPreviewLimit),
-              style: HtkType.dataStyle.copyWith(
-                color: c.textPrimary,
-                height: 1.4,
-              ),
-            ),
+            child: protobuf != null
+                ? _WireTree(
+                    fields: protobuf.fields,
+                    path: pathPrefix ?? 'grpc-$index',
+                  )
+                : Text(
+                    preview ?? hexDump(body, maxBytes: _grpcPreviewLimit),
+                    style: HtkType.dataStyle.copyWith(
+                      color: c.textPrimary,
+                      height: 1.4,
+                    ),
+                  ),
           ),
           if (body.length > _grpcPreviewLimit && text != null) ...[
             const SizedBox(height: HtkSpace.x1),
@@ -1484,10 +1638,257 @@ class _GrpcMessageCard extends StatelessWidget {
               style: HtkType.dataStyle.copyWith(color: c.textTertiary),
             ),
           ],
+          if (protobuf?.truncated == true) ...[
+            const SizedBox(height: HtkSpace.x1),
+            Text(
+              'Wire decoding stopped at the depth or field cap.',
+              style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+            ),
+          ],
         ],
       ),
     );
   }
+}
+
+class _GrpcTrailersCard extends StatelessWidget {
+  const _GrpcTrailersCard({required this.trailers});
+
+  final Map<String, String> trailers;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Container(
+      key: const ValueKey('grpc-trailers'),
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      decoration: BoxDecoration(
+        color: c.surface,
+        borderRadius: const BorderRadius.all(HtkRadius.panel),
+        border: Border.all(color: c.hairline),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Text(
+                'Trailers',
+                style: HtkType.bodyMedium.copyWith(color: c.textPrimary),
+              ),
+              const SizedBox(width: HtkSpace.x2),
+              _InlineTag(label: 'trailer frame', color: c.patch),
+              const Spacer(),
+              Text(
+                '${trailers.length} ${trailers.length == 1 ? 'field' : 'fields'}',
+                style: HtkType.numeric.copyWith(color: c.textTertiary),
+              ),
+            ],
+          ),
+          const SizedBox(height: HtkSpace.x2),
+          for (final entry in trailers.entries)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 1),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: 160,
+                    child: Text(
+                      entry.key,
+                      style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+                    ),
+                  ),
+                  Expanded(
+                    child: Text(
+                      entry.value,
+                      style: HtkType.dataStyle.copyWith(
+                        color: c.textPrimary,
+                        height: 1.4,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf wire tree
+// ---------------------------------------------------------------------------
+
+class _WireTree extends StatelessWidget {
+  const _WireTree({required this.fields, required this.path});
+
+  final List<ProtobufField> fields;
+  final String path;
+
+  @override
+  Widget build(BuildContext context) {
+    final shown = fields.length > _maxJsonChildren
+        ? _maxJsonChildren
+        : fields.length;
+    final c = HtkTheme.of(context).c;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (var i = 0; i < shown; i++)
+          _WireFieldNode(field: fields[i], path: '$path/$i'),
+        if (fields.length > shown) ...[
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            child: Text(
+              '… ${fields.length - shown} more fields',
+              style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _WireFieldNode extends StatefulWidget {
+  const _WireFieldNode({required this.field, required this.path});
+
+  final ProtobufField field;
+  final String path;
+
+  @override
+  State<_WireFieldNode> createState() => _WireFieldNodeState();
+}
+
+class _WireFieldNodeState extends State<_WireFieldNode> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final field = widget.field;
+    final nested = field.message;
+    final canExpand = nested != null && nested.isNotEmpty;
+
+    final row = MouseRegion(
+      cursor: canExpand ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      child: GestureDetector(
+        key: canExpand ? ValueKey('wire-toggle-${widget.path}') : null,
+        behavior: HitTestBehavior.opaque,
+        onTap: canExpand ? () => setState(() => _expanded = !_expanded) : null,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: 14,
+                child: Text(
+                  canExpand ? (_expanded ? '▾' : '▸') : ' ',
+                  style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+                ),
+              ),
+              SizedBox(
+                width: 72,
+                child: Text(
+                  'field ${field.number}',
+                  style: HtkType.dataStyle.copyWith(
+                    color: c.info,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+              SizedBox(
+                width: 118,
+                child: Text(
+                  '${protobufWireTypeLabel(field.wireType)} · '
+                  'wire ${field.wireType}',
+                  style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+                ),
+              ),
+              Expanded(child: _wireValue(field, c)),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    if (!canExpand || !_expanded) return row;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        row,
+        Padding(
+          padding: const EdgeInsets.only(left: 14),
+          child: _WireTree(fields: nested, path: widget.path),
+        ),
+      ],
+    );
+  }
+
+  Widget _wireValue(ProtobufField field, HtkPalette c) {
+    final style = HtkType.dataStyle.copyWith(color: c.textPrimary, height: 1.4);
+    if (field.varint != null) {
+      return Text(
+        '${_unsignedDecimal(field.varint!, 64)}'
+        '  ${_unsignedHex(field.varint!, 64)}',
+        style: style,
+      );
+    }
+    if (field.fixed != null) {
+      final bits = field.wireType == 1 ? 64 : 32;
+      return Text(
+        '${_unsignedHex(field.fixed!, bits)}'
+        '  ${_unsignedDecimal(field.fixed!, bits)}',
+        style: style,
+      );
+    }
+    if (field.text != null) {
+      final text = field.text!;
+      final clipped = text.length > _maxScalarChars
+          ? '${text.substring(0, _maxScalarChars)}…'
+          : text;
+      return Text(jsonEncode(clipped), style: style);
+    }
+    if (field.message != null) {
+      final count = field.message!.length;
+      return Text(
+        'message · $count ${count == 1 ? 'field' : 'fields'}'
+        '${field.truncated ? ' · truncated' : ''}',
+        style: HtkType.dataStyle.copyWith(color: c.textSecondary, height: 1.4),
+      );
+    }
+    final bytes = field.bytes ?? Uint8List(0);
+    return Text(
+      bytes.isEmpty
+          ? '(empty)'
+          : '${_compactHex(bytes)}${field.truncated ? ' · truncated' : ''}',
+      style: HtkType.dataStyle.copyWith(color: c.textSecondary, height: 1.4),
+    );
+  }
+}
+
+String _compactHex(Uint8List bytes, {int maxBytes = _maxWireHexBytes}) {
+  final shown = bytes.length <= maxBytes ? bytes.length : maxBytes;
+  final parts = <String>[
+    for (var i = 0; i < shown; i++) bytes[i].toRadixString(16).padLeft(2, '0'),
+  ];
+  final hex = parts.join(' ');
+  return bytes.length > maxBytes ? '$hex … (${bytes.length} B)' : hex;
+}
+
+BigInt _unsigned(int value, int bits) =>
+    BigInt.from(value) & ((BigInt.one << bits) - BigInt.one);
+
+String _unsignedDecimal(int value, int bits) =>
+    _unsigned(value, bits).toString();
+
+String _unsignedHex(int value, int bits) {
+  final digits = bits ~/ 4;
+  return '0x${_unsigned(value, bits).toRadixString(16).padLeft(digits, '0')}';
 }
 
 // ---------------------------------------------------------------------------
@@ -1656,6 +2057,8 @@ String _extensionFor(BodyKind kind, String? contentType) {
     case BodyKind.grpc:
     case BodyKind.binary:
       return 'bin';
+    case BodyKind.protobuf:
+      return 'pb';
   }
 }
 

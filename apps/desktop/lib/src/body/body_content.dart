@@ -10,7 +10,18 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 /// How a captured body should be presented.
-enum BodyKind { json, text, html, xml, image, form, multipart, grpc, binary }
+enum BodyKind {
+  json,
+  text,
+  html,
+  xml,
+  image,
+  form,
+  multipart,
+  grpc,
+  protobuf,
+  binary,
+}
 
 /// Detects a [BodyKind] from the declared content type, falling back to
 /// sniffing the bytes when the type is missing or uninformative.
@@ -22,6 +33,7 @@ BodyKind detectBodyKind(String? contentType, Uint8List bytes) {
   if (type.isNotEmpty) {
     // gRPC before generic json: application/grpc+proto is not JSON.
     if (type.startsWith('application/grpc')) return BodyKind.grpc;
+    if (type.contains('protobuf')) return BodyKind.protobuf;
     if (type.startsWith('multipart/')) return BodyKind.multipart;
     if (type == 'application/x-www-form-urlencoded') return BodyKind.form;
     if (type == 'text/html' || type == 'application/xhtml+xml') {
@@ -218,16 +230,16 @@ class GrpcMessage {
 /// Each frame is one flag byte plus a big-endian uint32 length. Frames with a
 /// truncated header or payload, or trailing bytes, are ignored rather than
 /// treated as errors.
+///
+/// This treats every frame as a message. Use [decodeGrpcBody] for gRPC-Web
+/// bodies, which also decodes base64 `-text` content and separates trailer
+/// frames.
 List<GrpcMessage> parseGrpcFrames(Uint8List bytes) {
   final messages = <GrpcMessage>[];
   var offset = 0;
   while (offset + 5 <= bytes.length) {
     final compressed = (bytes[offset] & 0x01) != 0;
-    final length =
-        (bytes[offset + 1] << 24) |
-        (bytes[offset + 2] << 16) |
-        (bytes[offset + 3] << 8) |
-        bytes[offset + 4];
+    final length = _uint32be(bytes, offset + 1);
     final end = offset + 5 + length;
     if (end > bytes.length) break;
     messages.add(
@@ -239,6 +251,477 @@ List<GrpcMessage> parseGrpcFrames(Uint8List bytes) {
     offset = end;
   }
   return messages;
+}
+
+/// True when [contentType] is a gRPC-Web type (binary or `-text`).
+bool isGrpcWebContentType(String? contentType) =>
+    _essence(contentType).startsWith('application/grpc-web');
+
+/// True when [contentType] is the base64 `gRPC-Web text` variant.
+bool isGrpcTextContentType(String? contentType) =>
+    _essence(contentType).startsWith('application/grpc-web-text');
+
+/// True when [contentType] declares a protobuf message payload.
+///
+/// Covers `application/protobuf`, `application/x-protobuf`,
+/// `application/vnd.google.protobuf` and similar vendor types. gRPC bodies
+/// are framed, so they are reported by [detectBodyKind] as gRPC instead.
+bool isProtobufContentType(String? contentType) =>
+    _essence(contentType).contains('protobuf');
+
+/// A decoded gRPC or gRPC-Web body.
+class GrpcBody {
+  const GrpcBody({
+    required this.messages,
+    this.trailers = const {},
+    this.trailingBytes = 0,
+    this.web = false,
+    this.textEncoded = false,
+    this.error,
+  });
+
+  /// Complete messages, in order. Trailer frames are not included.
+  final List<GrpcMessage> messages;
+
+  /// Fields from the (last) gRPC-Web trailer frame, lower-cased names.
+  final Map<String, String> trailers;
+
+  /// Bytes after the last complete frame, usually a partial frame header or
+  /// payload. They are ignored rather than reported as an error.
+  final int trailingBytes;
+
+  /// Whether the content type is gRPC-Web rather than native gRPC.
+  final bool web;
+
+  /// Whether the body was base64 (`gRPC-Web text`) and decoded first.
+  final bool textEncoded;
+
+  /// Decode failure for `-text` bodies (invalid or URL-safe base64).
+  final String? error;
+
+  bool get hasTrailerFrame => trailers.isNotEmpty;
+}
+
+/// Decodes a native gRPC or gRPC-Web body, including base64 `-text` bodies and
+/// gRPC-Web trailer frames.
+///
+/// Never throws: malformed base64 becomes [GrpcBody.error], and partial or
+/// trailing frames are counted in [GrpcBody.trailingBytes].
+GrpcBody decodeGrpcBody(String? contentType, Uint8List bytes) {
+  final web = isGrpcWebContentType(contentType);
+  final textEncoded = isGrpcTextContentType(contentType);
+  var framing = bytes;
+
+  if (textEncoded) {
+    final decoded = _decodeGrpcWebText(bytes);
+    if (decoded.error != null) {
+      return GrpcBody(
+        messages: const [],
+        web: web,
+        textEncoded: true,
+        error: decoded.error,
+      );
+    }
+    framing = decoded.bytes ?? Uint8List(0);
+  }
+
+  final messages = <GrpcMessage>[];
+  final trailers = <String, String>{};
+  var offset = 0;
+  while (offset + 5 <= framing.length) {
+    final flag = framing[offset];
+    final length = _uint32be(framing, offset + 1);
+    final start = offset + 5;
+    final end = start + length;
+    if (end > framing.length) break;
+    final payload = Uint8List.sublistView(framing, start, end);
+    if (web && (flag & 0x80) != 0) {
+      _parseGrpcTrailerBlock(payload, trailers);
+    } else {
+      messages.add(
+        GrpcMessage(compressed: (flag & 0x01) != 0, payload: payload),
+      );
+    }
+    offset = end;
+  }
+
+  return GrpcBody(
+    messages: messages,
+    trailers: trailers,
+    trailingBytes: framing.length - offset,
+    web: web,
+    textEncoded: textEncoded,
+  );
+}
+
+/// Decodes the standard-base64 body of a `gRPC-Web text` request.
+///
+/// Whitespace is ignored and missing padding is tolerated. URL-safe base64 is
+/// rejected because gRPC-Web specifies the standard alphabet.
+({Uint8List? bytes, String? error}) _decodeGrpcWebText(Uint8List bytes) {
+  var text = utf8.decode(bytes, allowMalformed: true);
+  text = text.replaceAll(RegExp(r'\s+'), '');
+  if (text.isEmpty) return (bytes: Uint8List(0), error: null);
+  if (text.contains('-') || text.contains('_')) {
+    return (
+      bytes: null,
+      error:
+          'URL-safe base64 is not supported for gRPC-Web text; '
+          'the body must use standard base64.',
+    );
+  }
+  final remainder = text.length % 4;
+  if (remainder == 1) {
+    return (bytes: null, error: 'Invalid base64 in gRPC-Web text body.');
+  }
+  if (remainder != 0) {
+    text = text.padRight(text.length + (4 - remainder), '=');
+  }
+  try {
+    return (bytes: base64.decode(text), error: null);
+  } on FormatException {
+    return (bytes: null, error: 'Invalid base64 in gRPC-Web text body.');
+  }
+}
+
+/// Parses an HTTP/1-style trailer block from a gRPC-Web trailer frame.
+void _parseGrpcTrailerBlock(Uint8List payload, Map<String, String> trailers) {
+  final text = utf8.decode(payload, allowMalformed: true);
+  for (final rawLine in text.split('\n')) {
+    var line = rawLine;
+    if (line.endsWith('\r')) line = line.substring(0, line.length - 1);
+    if (line.isEmpty) continue;
+    final colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    final name = line.substring(0, colon).trim().toLowerCase();
+    final value = line.substring(colon + 1).trim();
+    if (name.isNotEmpty) trailers[name] = value;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Schema-less protobuf wire decoding
+// ---------------------------------------------------------------------------
+
+/// Human-readable name for a protobuf wire type (`0`, `1`, `2`, `5`).
+String protobufWireTypeLabel(int wireType) => switch (wireType) {
+  0 => 'varint',
+  1 => '64-bit',
+  2 => 'length-delimited',
+  5 => '32-bit',
+  _ => 'wire $wireType',
+};
+
+/// One field decoded from a protobuf message without a schema.
+///
+/// Exactly one of [varint], [fixed], [text], [bytes] or [message] is set,
+/// according to [wireType].
+class ProtobufField {
+  const ProtobufField({
+    required this.number,
+    required this.wireType,
+    this.varint,
+    this.fixed,
+    this.text,
+    this.bytes,
+    this.message,
+    this.truncated = false,
+  });
+
+  /// Field number from the key (always at least 1).
+  final int number;
+
+  /// Wire type: 0 (varint), 1 (64-bit), 2 (length-delimited) or 5 (32-bit).
+  final int wireType;
+
+  /// Value for wire type 0.
+  final int? varint;
+
+  /// Value for wire types 1 and 5, little-endian.
+  final int? fixed;
+
+  /// Printable UTF-8 value for a length-delimited field, if it was text.
+  final String? text;
+
+  /// Raw value for a length-delimited field that was neither text nor a
+  /// cleanly nested message.
+  final Uint8List? bytes;
+
+  /// Nested fields when the length-delimited bytes parsed as a message.
+  final List<ProtobufField>? message;
+
+  /// True when a nested message was not decoded because a depth or field cap
+  /// was reached.
+  final bool truncated;
+}
+
+/// Result of [decodeProtobuf].
+class ProtobufDecode {
+  const ProtobufDecode({
+    required this.fields,
+    required this.consumed,
+    this.error,
+    this.truncated = false,
+  });
+
+  /// Fields decoded before the end of the message or the first error.
+  final List<ProtobufField> fields;
+
+  /// Number of bytes consumed from the input.
+  final int consumed;
+
+  /// Why decoding stopped before the end, or null for a complete message.
+  final String? error;
+
+  /// True when a depth or field cap stopped decoding early.
+  final bool truncated;
+
+  /// True when the whole input decoded without malformed bytes.
+  bool get isComplete => error == null && !truncated;
+}
+
+const int _maxProtobufFieldNumber = 0x1FFFFFFF;
+
+/// Decodes a protobuf wire-format message without a schema.
+///
+/// Supports wire types 0 (varint), 1 (64-bit), 2 (length-delimited) and 5
+/// (32-bit). Length-delimited values are shown as text when printable, as a
+/// nested message when the bytes decode cleanly, and as raw bytes otherwise.
+/// Malformed input yields a [ProtobufDecode.error] plus any fields decoded so
+/// far; this function never throws.
+ProtobufDecode decodeProtobuf(
+  Uint8List bytes, {
+  int maxDepth = 8,
+  int maxFields = 512,
+}) {
+  final budget = _ProtobufBudget(maxFields < 0 ? 0 : maxFields);
+  final reader = _ProtobufReader(bytes, budget);
+  return reader.readMessage(0, maxDepth < 0 ? 0 : maxDepth);
+}
+
+class _ProtobufBudget {
+  _ProtobufBudget(this.max);
+
+  final int max;
+  int count = 0;
+}
+
+class _ProtobufReader {
+  _ProtobufReader(this.bytes, this.budget);
+
+  final Uint8List bytes;
+  final _ProtobufBudget budget;
+  int offset = 0;
+
+  ProtobufDecode readMessage(int depth, int maxDepth) {
+    final fields = <ProtobufField>[];
+    String? error;
+    var truncated = false;
+
+    while (offset < bytes.length) {
+      if (budget.count >= budget.max) {
+        truncated = true;
+        break;
+      }
+      final keyOffset = offset;
+      final key = _readVarint();
+      if (key == null) {
+        error = 'Truncated field key at byte $keyOffset.';
+        break;
+      }
+      final number = key >> 3;
+      final wireType = key & 0x07;
+      if (number < 1 || number > _maxProtobufFieldNumber) {
+        error = 'Invalid field number $number at byte $keyOffset.';
+        break;
+      }
+      if (wireType != 0 && wireType != 1 && wireType != 2 && wireType != 5) {
+        error =
+            'Unsupported wire type $wireType for field $number '
+            'at byte $keyOffset.';
+        break;
+      }
+
+      budget.count++;
+
+      switch (wireType) {
+        case 0:
+          final varintValue = _readVarint();
+          if (varintValue == null) {
+            error = 'Truncated varint for field $number.';
+            return _finish(fields, error, truncated);
+          }
+          fields.add(
+            ProtobufField(
+              number: number,
+              wireType: wireType,
+              varint: varintValue,
+            ),
+          );
+        case 1:
+          if (offset + 8 > bytes.length) {
+            error = 'Truncated 64-bit value for field $number.';
+            return _finish(fields, error, truncated);
+          }
+          final fixed64Value = _readFixed(8);
+          fields.add(
+            ProtobufField(
+              number: number,
+              wireType: wireType,
+              fixed: fixed64Value,
+            ),
+          );
+        case 5:
+          if (offset + 4 > bytes.length) {
+            error = 'Truncated 32-bit value for field $number.';
+            return _finish(fields, error, truncated);
+          }
+          final fixed32Value = _readFixed(4);
+          fields.add(
+            ProtobufField(
+              number: number,
+              wireType: wireType,
+              fixed: fixed32Value,
+            ),
+          );
+        case 2:
+          final lengthValue = _readVarint();
+          if (lengthValue == null) {
+            error = 'Truncated length for field $number.';
+            return _finish(fields, error, truncated);
+          }
+          if (lengthValue < 0 || lengthValue > bytes.length - offset) {
+            error =
+                'Length $lengthValue for field $number runs past the end of '
+                'the message.';
+            return _finish(fields, error, truncated);
+          }
+          final start = offset;
+          final end = start + lengthValue;
+          offset = end;
+          final payload = Uint8List.sublistView(bytes, start, end);
+          final parsed = _decodeLengthDelimited(
+            payload,
+            number: number,
+            depth: depth,
+            maxDepth: maxDepth,
+          );
+          fields.add(parsed.field);
+          if (parsed.truncated) truncated = true;
+      }
+    }
+
+    return _finish(fields, error, truncated);
+  }
+
+  _LengthDelimited _decodeLengthDelimited(
+    Uint8List payload, {
+    required int number,
+    required int depth,
+    required int maxDepth,
+  }) {
+    if (payload.isEmpty) {
+      return _LengthDelimited(
+        ProtobufField(number: number, wireType: 2, bytes: payload),
+      );
+    }
+    final text = _printableText(payload);
+    if (text != null) {
+      return _LengthDelimited(
+        ProtobufField(number: number, wireType: 2, text: text),
+      );
+    }
+    if (depth < maxDepth) {
+      final nested = _ProtobufReader(payload, budget);
+      final result = nested.readMessage(depth + 1, maxDepth);
+      if (result.error == null &&
+          result.consumed == payload.length &&
+          result.fields.isNotEmpty) {
+        return _LengthDelimited(
+          ProtobufField(
+            number: number,
+            wireType: 2,
+            message: result.fields,
+            truncated: result.truncated,
+          ),
+          truncated: result.truncated,
+        );
+      }
+    }
+    return _LengthDelimited(
+      ProtobufField(
+        number: number,
+        wireType: 2,
+        bytes: payload,
+        truncated: depth >= maxDepth,
+      ),
+      truncated: depth >= maxDepth,
+    );
+  }
+
+  ProtobufDecode _finish(
+    List<ProtobufField> fields,
+    String? error,
+    bool truncated,
+  ) => ProtobufDecode(
+    fields: fields,
+    consumed: offset,
+    error: error,
+    truncated: truncated,
+  );
+
+  /// Reads a base-128 varint. Returns null when truncated or longer than ten
+  /// bytes. Values that do not fit a signed 64-bit int keep their bits; the
+  /// UI renders them as unsigned.
+  int? _readVarint() {
+    var result = 0;
+    for (var index = 0; index < 10; index++) {
+      if (offset >= bytes.length) return null;
+      final byte = bytes[offset++];
+      if (index < 9) {
+        result |= (byte & 0x7F) << (7 * index);
+      } else {
+        // Only one bit of the tenth byte belongs to a 64-bit value.
+        result |= (byte & 0x01) << 63;
+      }
+      if ((byte & 0x80) == 0) return result;
+    }
+    return null;
+  }
+
+  /// Reads [count] little-endian bytes as an int (truncated to 64 bits).
+  int _readFixed(int count) {
+    var value = 0;
+    for (var index = 0; index < count; index++) {
+      value |= bytes[offset + index] << (8 * index);
+    }
+    offset += count;
+    return value;
+  }
+}
+
+class _LengthDelimited {
+  const _LengthDelimited(this.field, {this.truncated = false});
+
+  final ProtobufField field;
+  final bool truncated;
+}
+
+/// Returns [bytes] as text when every rune is printable, otherwise null.
+String? _printableText(Uint8List bytes) {
+  final String text;
+  try {
+    text = utf8.decode(bytes);
+  } on FormatException {
+    return null;
+  }
+  for (final rune in text.runes) {
+    if (rune == 0x7F) return null;
+    if (rune < 0x20 && rune != 0x09 && rune != 0x0A && rune != 0x0D) {
+      return null;
+    }
+  }
+  return text;
 }
 
 /// Renders up to [maxBytes] of [bytes] as a classic hex dump.
@@ -474,6 +957,12 @@ Map<String, String> _parseParameters(String? value) {
 }
 
 bool _isSpace(int unit) => unit == 0x20 || unit == 0x09;
+
+int _uint32be(Uint8List bytes, int offset) =>
+    (bytes[offset] << 24) |
+    (bytes[offset + 1] << 16) |
+    (bytes[offset + 2] << 8) |
+    bytes[offset + 3];
 
 String? _boundaryOf(String contentType) {
   final match = RegExp(

@@ -8,9 +8,13 @@ Uint8List _latin1(String text) => Uint8List.fromList(latin1.encode(text));
 
 Uint8List _bytes(List<int> values) => Uint8List.fromList(values);
 
-Uint8List _frame(List<int> payload, {bool compressed = false}) {
+Uint8List _frame(
+  List<int> payload, {
+  bool compressed = false,
+  bool trailer = false,
+}) {
   final builder = BytesBuilder();
-  builder.addByte(compressed ? 1 : 0);
+  builder.addByte(trailer ? 0x80 : (compressed ? 1 : 0));
   final length = payload.length;
   builder.add([
     (length >> 24) & 0xFF,
@@ -21,6 +25,46 @@ Uint8List _frame(List<int> payload, {bool compressed = false}) {
   builder.add(payload);
   return builder.toBytes();
 }
+
+Uint8List _trailerFrame(String block) =>
+    _frame(utf8.encode(block), trailer: true);
+
+List<int> _pbKey(int number, int wireType) => _varint((number << 3) | wireType);
+
+List<int> _varint(int value) {
+  final out = <int>[];
+  var remaining = value;
+  while (remaining >= 0x80) {
+    out.add((remaining & 0x7F) | 0x80);
+    remaining >>= 7;
+  }
+  out.add(remaining);
+  return out;
+}
+
+List<int> _pbVarintField(int number, int value) => [
+  ..._pbKey(number, 0),
+  ..._varint(value),
+];
+
+List<int> _pbFixed32Field(int number, int value) => [
+  ..._pbKey(number, 5),
+  value & 0xFF,
+  (value >> 8) & 0xFF,
+  (value >> 16) & 0xFF,
+  (value >> 24) & 0xFF,
+];
+
+List<int> _pbFixed64Field(int number, int value) => [
+  ..._pbKey(number, 1),
+  for (var shift = 0; shift < 64; shift += 8) (value >> shift) & 0xFF,
+];
+
+List<int> _pbBytesField(int number, List<int> bytes) => [
+  ..._pbKey(number, 2),
+  ..._varint(bytes.length),
+  ...bytes,
+];
 
 void main() {
   group('detectBodyKind', () {
@@ -301,6 +345,268 @@ void main() {
       expect(parseGrpcFrames(_bytes([0, 0, 0, 0, 5, 1, 2])), isEmpty);
       expect(parseGrpcFrames(_bytes([0, 0xFF, 0xFF, 0xFF, 0xFF, 0])), isEmpty);
       expect(parseGrpcFrames(_bytes([])), isEmpty);
+    });
+  });
+
+  group('gRPC-Web', () {
+    test('detects gRPC-Web and protobuf content types', () {
+      for (final type in [
+        'application/grpc-web',
+        'application/grpc-web+proto',
+        'application/grpc-web-text',
+        'application/grpc-web-text+proto',
+      ]) {
+        expect(detectBodyKind(type, _bytes([])), BodyKind.grpc, reason: type);
+      }
+      expect(
+        isGrpcWebContentType('application/grpc-web-text+proto; charset=utf-8'),
+        isTrue,
+      );
+      expect(isGrpcWebContentType('application/grpc+proto'), isFalse);
+      expect(isGrpcTextContentType('application/grpc-web-text'), isTrue);
+      expect(isGrpcTextContentType('application/grpc-web'), isFalse);
+
+      for (final type in [
+        'application/protobuf',
+        'application/x-protobuf',
+        'application/vnd.google.protobuf',
+        'application/vnd.google.protobuf; proto=htk.v1.Event',
+      ]) {
+        expect(
+          detectBodyKind(type, _bytes([])),
+          BodyKind.protobuf,
+          reason: type,
+        );
+        expect(isProtobufContentType(type), isTrue, reason: type);
+      }
+      expect(isProtobufContentType('application/json'), isFalse);
+    });
+
+    test('decodes binary frames and a trailer frame', () {
+      final bytes = Uint8List.fromList([
+        ..._frame([1, 2, 3]),
+        ..._frame(utf8.encode('second')),
+        ..._trailerFrame('grpc-status: 0\r\ngrpc-message: OK\r\n'),
+      ]);
+      final body = decodeGrpcBody('application/grpc-web+proto', bytes);
+
+      expect(body.web, isTrue);
+      expect(body.textEncoded, isFalse);
+      expect(body.error, isNull);
+      expect(body.messages, hasLength(2));
+      expect(body.messages[0].payload, [1, 2, 3]);
+      expect(utf8.decode(body.messages[1].payload), 'second');
+      expect(body.trailers['grpc-status'], '0');
+      expect(body.trailers['grpc-message'], 'OK');
+      expect(body.hasTrailerFrame, isTrue);
+      expect(body.trailingBytes, 0);
+    });
+
+    test('decodes base64 text bodies with whitespace', () {
+      final framed = Uint8List.fromList([
+        ..._frame(utf8.encode('{"a":1}')),
+        ..._frame([0x00, 0xFF]),
+      ]);
+      final encoded = base64.encode(framed);
+      final body = decodeGrpcBody(
+        'application/grpc-web-text+proto',
+        _bytes(
+          utf8.encode(
+            '\n${encoded.substring(0, 10)} ${encoded.substring(10)}\r\n',
+          ),
+        ),
+      );
+
+      expect(body.textEncoded, isTrue);
+      expect(body.error, isNull);
+      expect(body.messages, hasLength(2));
+      expect(utf8.decode(body.messages[0].payload), '{"a":1}');
+      expect(body.messages[1].payload, [0x00, 0xFF]);
+    });
+
+    test('tolerates missing base64 padding', () {
+      final framed = Uint8List.fromList(_frame([1]));
+      final encoded = base64.encode(framed).replaceAll('=', '');
+      final body = decodeGrpcBody(
+        'application/grpc-web-text',
+        _bytes(utf8.encode(encoded)),
+      );
+      expect(body.error, isNull);
+      expect(body.messages.single.payload, [1]);
+    });
+
+    test('rejects URL-safe base64 with a clear message', () {
+      final body = decodeGrpcBody(
+        'application/grpc-web-text',
+        _bytes(utf8.encode('ab-_')),
+      );
+      expect(body.messages, isEmpty);
+      expect(body.error, contains('URL-safe'));
+    });
+
+    test('reports bad base64 without throwing', () {
+      final body = decodeGrpcBody(
+        'application/grpc-web-text',
+        _bytes(utf8.encode('not base64!!!')),
+      );
+      expect(body.messages, isEmpty);
+      expect(body.error, contains('Invalid base64'));
+    });
+
+    test('counts trailing bytes after a truncated frame', () {
+      final bytes = Uint8List.fromList([
+        ..._frame([9]),
+        0x00,
+        0x00,
+        0x00,
+      ]);
+      final body = decodeGrpcBody('application/grpc-web', bytes);
+      expect(body.messages, hasLength(1));
+      expect(body.trailingBytes, 3);
+
+      final truncatedPayload = decodeGrpcBody(
+        'application/grpc-web',
+        _bytes([0x00, 0x00, 0x00, 0x00, 0x09, 0x01]),
+      );
+      expect(truncatedPayload.messages, isEmpty);
+      expect(truncatedPayload.trailingBytes, 6);
+    });
+
+    test('native gRPC keeps the same framing rules', () {
+      final body = decodeGrpcBody(
+        'application/grpc+proto',
+        Uint8List.fromList(_frame([4, 5])),
+      );
+      expect(body.web, isFalse);
+      expect(body.messages.single.payload, [4, 5]);
+      expect(body.trailers, isEmpty);
+    });
+  });
+
+  group('decodeProtobuf', () {
+    test('decodes varints, fixed32, fixed64, text and nested messages', () {
+      final bytes = Uint8List.fromList([
+        ..._pbVarintField(1, 150),
+        ..._pbFixed32Field(2, 0x01020304),
+        ..._pbFixed64Field(3, 0x0102030405060708),
+        ..._pbBytesField(4, utf8.encode('hello')),
+        ..._pbBytesField(5, _pbVarintField(1, 7)),
+        ..._pbBytesField(6, [0x00, 0xFF]),
+      ]);
+      final decoded = decodeProtobuf(bytes);
+
+      expect(decoded.error, isNull);
+      expect(decoded.truncated, isFalse);
+      expect(decoded.isComplete, isTrue);
+      expect(decoded.consumed, bytes.length);
+      expect(decoded.fields, hasLength(6));
+
+      expect(decoded.fields[0].number, 1);
+      expect(decoded.fields[0].wireType, 0);
+      expect(decoded.fields[0].varint, 150);
+
+      expect(decoded.fields[1].wireType, 5);
+      expect(decoded.fields[1].fixed, 0x01020304);
+
+      expect(decoded.fields[2].wireType, 1);
+      expect(decoded.fields[2].fixed, 0x0102030405060708);
+
+      expect(decoded.fields[3].wireType, 2);
+      expect(decoded.fields[3].text, 'hello');
+
+      expect(decoded.fields[4].wireType, 2);
+      expect(decoded.fields[4].message, hasLength(1));
+      expect(decoded.fields[4].message!.single.number, 1);
+      expect(decoded.fields[4].message!.single.varint, 7);
+
+      expect(decoded.fields[5].wireType, 2);
+      expect(decoded.fields[5].bytes, [0x00, 0xFF]);
+    });
+
+    test('reads multi-byte varints and length prefixes', () {
+      final bytes = Uint8List.fromList(_pbVarintField(2, 300));
+      final decoded = decodeProtobuf(bytes);
+      expect(decoded.fields.single.number, 2);
+      expect(decoded.fields.single.varint, 300);
+    });
+
+    test('keeps the raw bytes of an empty length-delimited field', () {
+      final decoded = decodeProtobuf(Uint8List.fromList([0x0A, 0x00]));
+      expect(decoded.error, isNull);
+      expect(decoded.fields.single.bytes, isEmpty);
+      expect(decoded.fields.single.message, isNull);
+    });
+
+    test('reports malformed input and keeps decoded fields', () {
+      final partial = decodeProtobuf(
+        Uint8List.fromList([..._pbVarintField(1, 1), 0x08, 0x80]),
+      );
+      expect(partial.fields, hasLength(1));
+      expect(partial.error, contains('Truncated varint'));
+
+      expect(
+        decodeProtobuf(_bytes([0x00, 0x01])).error,
+        contains('Invalid field number'),
+      );
+      expect(
+        decodeProtobuf(_bytes([0x0B])).error,
+        contains('Unsupported wire type'),
+      );
+      expect(
+        decodeProtobuf(_bytes([0x0A, 0x05, 0x01, 0x02])).error,
+        contains('runs past the end'),
+      );
+      expect(
+        decodeProtobuf(_bytes([0x09, 0x01])).error,
+        contains('Truncated 64-bit'),
+      );
+      expect(
+        decodeProtobuf(_bytes([0x0D, 0x01])).error,
+        contains('Truncated 32-bit'),
+      );
+      expect(decodeProtobuf(_bytes([])).error, isNull);
+      expect(decodeProtobuf(_bytes([])).fields, isEmpty);
+    });
+
+    test('never throws on arbitrary bytes', () {
+      for (var seed = 0; seed < 256; seed++) {
+        final bytes = Uint8List.fromList(
+          List.generate(24, (index) => (seed * 31 + index * 17) & 0xFF),
+        );
+        expect(() => decodeProtobuf(bytes), returnsNormally);
+      }
+    });
+
+    test('caps recursion depth', () {
+      var nested = _pbVarintField(1, 1);
+      for (var i = 0; i < 4; i++) {
+        nested = _pbBytesField(1, nested);
+      }
+      final decoded = decodeProtobuf(Uint8List.fromList(nested), maxDepth: 1);
+
+      expect(decoded.truncated, isTrue);
+      expect(decoded.fields.single.message, isNotNull);
+      final level = decoded.fields.single.message!.single;
+      expect(level.message, isNull);
+      expect(level.bytes, isNotNull);
+      expect(level.truncated, isTrue);
+    });
+
+    test('caps the total number of fields', () {
+      final bytes = <int>[for (var i = 0; i < 20; i++) ..._pbVarintField(1, i)];
+      final decoded = decodeProtobuf(Uint8List.fromList(bytes), maxFields: 5);
+      expect(decoded.fields, hasLength(5));
+      expect(decoded.truncated, isTrue);
+      expect(decoded.error, isNull);
+      expect(decoded.consumed, 10);
+    });
+
+    test('names wire types', () {
+      expect(protobufWireTypeLabel(0), 'varint');
+      expect(protobufWireTypeLabel(1), '64-bit');
+      expect(protobufWireTypeLabel(2), 'length-delimited');
+      expect(protobufWireTypeLabel(5), '32-bit');
+      expect(protobufWireTypeLabel(3), 'wire 3');
     });
   });
 

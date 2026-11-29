@@ -18,9 +18,13 @@ Uint8List _utf8(String value) => Uint8List.fromList(utf8.encode(value));
 
 Uint8List _latin1(String value) => Uint8List.fromList(latin1.encode(value));
 
-Uint8List _frame(List<int> payload, {bool compressed = false}) {
+Uint8List _frame(
+  List<int> payload, {
+  bool compressed = false,
+  bool trailer = false,
+}) {
   final builder = BytesBuilder();
-  builder.addByte(compressed ? 1 : 0);
+  builder.addByte(trailer ? 0x80 : (compressed ? 1 : 0));
   final length = payload.length;
   builder.add([
     (length >> 24) & 0xFF,
@@ -31,6 +35,33 @@ Uint8List _frame(List<int> payload, {bool compressed = false}) {
   builder.add(payload);
   return builder.toBytes();
 }
+
+Uint8List _trailerFrame(String block) =>
+    _frame(utf8.encode(block), trailer: true);
+
+List<int> _pbKey(int number, int wireType) => _varint((number << 3) | wireType);
+
+List<int> _varint(int value) {
+  final out = <int>[];
+  var remaining = value;
+  while (remaining >= 0x80) {
+    out.add((remaining & 0x7F) | 0x80);
+    remaining >>= 7;
+  }
+  out.add(remaining);
+  return out;
+}
+
+List<int> _pbVarintField(int number, int value) => [
+  ..._pbKey(number, 0),
+  ..._varint(value),
+];
+
+List<int> _pbBytesField(int number, List<int> bytes) => [
+  ..._pbKey(number, 2),
+  ..._varint(bytes.length),
+  ...bytes,
+];
 
 Widget _view(
   Uint8List bytes, {
@@ -211,6 +242,163 @@ void main() {
     expect(find.text('HEX'), findsOneWidget);
     expect(find.textContaining('"ok"'), findsOneWidget);
     expect(find.textContaining('00 01 02 ff'), findsOneWidget);
+  });
+
+  testWidgets('gRPC-Web text decodes base64 frames', (tester) async {
+    final framed = Uint8List.fromList([
+      ..._frame(utf8.encode('{"ok":true}')),
+      ..._frame(utf8.encode('second')),
+    ]);
+    await tester.pumpWidget(
+      _view(
+        _utf8(base64.encode(framed)),
+        contentType: 'application/grpc-web-text+proto',
+      ),
+    );
+    await tester.pump();
+
+    expect(find.text('GRPC'), findsOneWidget);
+    expect(find.byKey(const ValueKey('grpc-web-text')), findsOneWidget);
+    expect(find.textContaining('base64 decoded'), findsOneWidget);
+    expect(find.byKey(const ValueKey('grpc-message-0')), findsOneWidget);
+    expect(find.byKey(const ValueKey('grpc-message-1')), findsOneWidget);
+    expect(find.textContaining('"ok"'), findsOneWidget);
+    expect(find.textContaining('No trailer frame'), findsOneWidget);
+  });
+
+  testWidgets('gRPC-Web trailer frames render as a field table', (
+    tester,
+  ) async {
+    final bytes = Uint8List.fromList([
+      ..._frame([1, 2, 3]),
+      ..._trailerFrame('grpc-status: 0\r\ngrpc-message: OK\r\n'),
+    ]);
+    await tester.pumpWidget(
+      _view(bytes, contentType: 'application/grpc-web+proto'),
+    );
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('grpc-trailers')), findsOneWidget);
+    expect(find.text('grpc-status'), findsOneWidget);
+    expect(find.text('grpc-message'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('grpc-trailers')),
+        matching: find.text('OK'),
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('No trailer frame'), findsNothing);
+  });
+
+  testWidgets('gRPC-Web bad base64 shows the decode error and fallback', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _view(_utf8('not base64!!!'), contentType: 'application/grpc-web-text'),
+    );
+    await tester.pump();
+
+    expect(find.textContaining('Invalid base64'), findsOneWidget);
+    expect(find.byKey(const ValueKey('body-truncated')), findsOneWidget);
+  });
+
+  testWidgets('gRPC-Web URL-safe base64 is rejected clearly', (tester) async {
+    await tester.pumpWidget(
+      _view(_utf8('ab-_'), contentType: 'application/grpc-web-text'),
+    );
+    await tester.pump();
+
+    expect(find.textContaining('URL-safe'), findsOneWidget);
+  });
+
+  testWidgets('gRPC notes trailing bytes from a truncated frame', (
+    tester,
+  ) async {
+    final bytes = Uint8List.fromList([
+      ..._frame([9]),
+      0,
+      0,
+      0,
+    ]);
+    await tester.pumpWidget(_view(bytes, contentType: 'application/grpc-web'));
+    await tester.pump();
+
+    expect(find.textContaining('3 trailing bytes'), findsOneWidget);
+    expect(find.byKey(const ValueKey('grpc-message-0')), findsOneWidget);
+  });
+
+  testWidgets('protobuf wire tree shows fields and expands nested messages', (
+    tester,
+  ) async {
+    final bytes = Uint8List.fromList([
+      ..._pbVarintField(1, 150),
+      ..._pbBytesField(2, utf8.encode('hello')),
+      ..._pbBytesField(3, _pbVarintField(1, 7)),
+    ]);
+    await tester.pumpWidget(
+      _view(bytes, contentType: 'application/x-protobuf'),
+    );
+    await tester.pump();
+
+    expect(find.text('PROTOBUF'), findsOneWidget);
+    expect(find.text('wire'), findsOneWidget);
+    expect(find.text('field 1'), findsOneWidget);
+    expect(find.textContaining('150'), findsOneWidget);
+    expect(find.textContaining('"hello"'), findsOneWidget);
+    expect(find.textContaining('message · 1 field'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('wire-toggle-protobuf/2')),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.byKey(const ValueKey('wire-toggle-protobuf/2')));
+    await tester.pump();
+
+    expect(find.text('field 1'), findsNWidgets(2));
+    expect(find.textContaining('7  0x'), findsOneWidget);
+  });
+
+  testWidgets('declared protobuf bodies that are text stay readable', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _view(_utf8('plain text'), contentType: 'application/x-protobuf'),
+    );
+    await tester.pump();
+
+    expect(find.text('PROTOBUF'), findsOneWidget);
+    expect(find.text('plain text'), findsOneWidget);
+    expect(find.text('wire'), findsNothing);
+    expect(find.byKey(const ValueKey('body-pretty-text')), findsOneWidget);
+  });
+
+  testWidgets('malformed protobuf falls back to a note and hex', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _view(
+        Uint8List.fromList([0x08, 0x80]),
+        contentType: 'application/x-protobuf',
+      ),
+    );
+    await tester.pump();
+
+    expect(find.textContaining('Malformed protobuf'), findsOneWidget);
+    expect(find.byKey(const ValueKey('body-truncated')), findsOneWidget);
+    expect(find.textContaining('08 80'), findsOneWidget);
+  });
+
+  testWidgets('binary gRPC payloads render as a protobuf wire tree', (
+    tester,
+  ) async {
+    final bytes = Uint8List.fromList(_frame(_pbVarintField(1, 150)));
+    await tester.pumpWidget(_view(bytes, contentType: 'application/grpc'));
+    await tester.pump();
+
+    expect(find.text('WIRE'), findsOneWidget);
+    expect(find.text('field 1'), findsOneWidget);
+    expect(find.textContaining('150'), findsOneWidget);
   });
 
   testWidgets('hex mode shows offsets and an ASCII gutter', (tester) async {
