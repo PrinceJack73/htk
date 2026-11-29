@@ -3,7 +3,15 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.7.2] — 2026-11-30
+
+- Added an 8 px gap between the method and status columns in the capture list
+  (header and rows) so the method pill no longer touches the status code.
+- Bodyless methods now say “GET/HEAD has no request body” with context, instead
+  of suggesting every capture might have been dropped by the size cap.
+
 ## [0.7.1] — 2026-11-30
+
 
 - The active (recording) session row now shows a disabled checkbox with a
   tooltip explaining it cannot be selected for deletion, instead of an empty
