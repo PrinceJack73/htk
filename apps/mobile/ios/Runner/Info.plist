@@ -10,6 +10,17 @@
 	<string>HTK Companion connects to your desktop on the local network to view captured traffic.</string>
 	<key>CFBundleDisplayName</key>
 	<string>HTK Companion</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>tools.htk.companion.pair</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>htk</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>

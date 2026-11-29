@@ -627,9 +627,18 @@ pub fn local_ipv4() -> Option<Ipv4Addr> {
 
 /// Address the companion should dial: an explicit override, else the primary
 /// LAN IPv4, else loopback (useful only when the phone is tunneled to the Mac).
+///
+/// An unspecified address (`0.0.0.0`, `::`) is a bind address, never a dial
+/// target, so it is treated as if no override were given.
 pub fn offer_host(remote_host: Option<&str>) -> String {
     if let Some(host) = remote_host.map(str::trim).filter(|host| !host.is_empty()) {
-        return host.to_string();
+        let unspecified = host
+            .parse::<std::net::IpAddr>()
+            .map(|addr| addr.is_unspecified())
+            .unwrap_or(false);
+        if !unspecified {
+            return host.to_string();
+        }
     }
     local_ipv4()
         .map(|ip| ip.to_string())
@@ -803,6 +812,16 @@ mod tests {
         let first = RemoteIdentity::load_or_create(&dir).expect("create");
         let fingerprint = first.fingerprint();
         assert_eq!(fingerprint.len(), 32);
+        assert_eq!(fingerprint, sha256(first.certificate_der()));
+        assert_ne!(
+            fingerprint,
+            sha256(first.ca_der()),
+            "the pin must be the leaf certificate, not the CA"
+        );
+        assert_eq!(
+            first.fingerprint_hex(),
+            hex::encode(sha256(first.certificate_der()))
+        );
         assert!(first.certificate_pem().contains("BEGIN CERTIFICATE"));
         assert!(!first.certificate_der().is_empty());
         let paths = [
@@ -838,5 +857,15 @@ mod tests {
     fn offer_host_prefers_the_override() {
         assert_eq!(offer_host(Some("192.168.1.20")), "192.168.1.20");
         assert!(!offer_host(None).is_empty());
+    }
+
+    #[test]
+    fn offer_host_never_advertises_a_wildcard_bind_address() {
+        let fallback = offer_host(None);
+        assert_eq!(offer_host(Some("0.0.0.0")), fallback);
+        assert_eq!(offer_host(Some("::")), fallback);
+        assert_eq!(offer_host(Some("  ")), fallback);
+        // Explicit loopback stays available for simulator/port-forward setups.
+        assert_eq!(offer_host(Some("127.0.0.1")), "127.0.0.1");
     }
 }

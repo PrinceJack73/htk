@@ -40,10 +40,10 @@ use htk_proto::v1::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{oneshot, Mutex as AsyncMutex},
+    sync::{oneshot, watch, Mutex as AsyncMutex},
     task::JoinHandle,
 };
-use tokio_stream::{wrappers::TcpListenerStream, Stream};
+use tokio_stream::{wrappers::TcpListenerStream, Stream, StreamExt};
 use tonic::{
     transport::{server::ServerTlsConfig, Identity, Server},
     Request, Response, Status,
@@ -93,6 +93,9 @@ impl PairingState {
 
 struct Running {
     shutdown: Option<oneshot::Sender<()>>,
+    /// Flipped before shutdown so long-lived event streams end promptly;
+    /// otherwise tonic's graceful shutdown waits for them forever.
+    streams: watch::Sender<bool>,
     task: JoinHandle<()>,
     actual: SocketAddr,
 }
@@ -146,11 +149,17 @@ impl RemoteControl {
     }
 
     /// Host and port the phone should dial, or `None` while disabled.
+    ///
+    /// The advertised host must be something the phone can actually reach.
+    /// An explicit `--remote-host` wins (that is how loopback-only simulator
+    /// setups opt in), unless it is an unspecified address such as `0.0.0.0`.
+    /// Otherwise the listener's own bound address is used when it is specific,
+    /// falling back to the primary LAN IPv4 (then loopback) for wildcard binds.
     pub async fn offer_address(&self) -> Option<(String, u32)> {
         let state = self.state.lock().await;
         let running = state.running.as_ref()?;
         Some((
-            offer_host(self.remote_host.as_deref()),
+            advertised_host(self.remote_host.as_deref(), running.actual),
             running.actual.port().into(),
         ))
     }
@@ -219,12 +228,14 @@ impl RemoteControl {
         ));
         let facts = Arc::new(RemoteFacts {
             identity: Arc::clone(&self.identity),
-            host: offer_host(self.remote_host.as_deref()),
+            host: advertised_host(self.remote_host.as_deref(), actual),
             port: actual.port(),
         });
+        let (streams_tx, streams_rx) = watch::channel(false);
         let capture = RemoteCapture {
             daemon: Arc::clone(&daemon),
             devices: Arc::clone(&self.devices),
+            streams: streams_rx,
         };
         let pairing = RemotePairing {
             sessions: Arc::clone(&self.sessions),
@@ -261,6 +272,7 @@ impl RemoteControl {
 
         state.running = Some(Running {
             shutdown: Some(shutdown_tx),
+            streams: streams_tx,
             task,
             actual,
         });
@@ -272,6 +284,9 @@ impl RemoteControl {
         let Some(mut running) = state.running.take() else {
             return;
         };
+        // End live streams first: tonic's graceful shutdown only finishes once
+        // every in-flight request completes, and event streams never do.
+        let _ = running.streams.send(true);
         if let Some(shutdown) = running.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -309,6 +324,39 @@ fn status_locked(
     }
 }
 
+/// True when [host] is a literal address that no peer can dial (wildcard,
+/// broadcast or multicast). Names are always treated as dialable.
+fn is_unreachable_literal(host: &str) -> bool {
+    use std::net::IpAddr;
+    match host.parse::<IpAddr>() {
+        Ok(addr) => {
+            addr.is_unspecified()
+                || addr.is_multicast()
+                || matches!(addr, IpAddr::V4(v4) if v4.is_broadcast())
+        }
+        Err(_) => false,
+    }
+}
+
+/// Host to advertise in a pairing offer, given the optional override and the
+/// address the listener is actually bound to.
+fn advertised_host(override_host: Option<&str>, actual: SocketAddr) -> String {
+    if let Some(host) = override_host.map(str::trim).filter(|host| !host.is_empty()) {
+        if !is_unreachable_literal(host) {
+            return host.to_string();
+        }
+    }
+    if !actual.ip().is_unspecified() && !actual.ip().is_loopback() {
+        return actual.ip().to_string();
+    }
+    if actual.ip().is_loopback() {
+        // The listener only accepts loopback connections, so that is the only
+        // honest address to advertise (simulator / port-forwarded setups).
+        return actual.ip().to_string();
+    }
+    offer_host(None)
+}
+
 struct RemoteFacts {
     identity: Arc<RemoteIdentity>,
     host: String,
@@ -318,6 +366,9 @@ struct RemoteFacts {
 struct RemoteCapture {
     daemon: Arc<Daemon>,
     devices: Arc<DeviceStore>,
+    /// Fires when the listener stops so open event streams end instead of
+    /// keeping the connection (and the shutdown) alive.
+    streams: watch::Receiver<bool>,
 }
 
 impl RemoteCapture {
@@ -379,7 +430,31 @@ impl CaptureService for RemoteCapture {
         mut request: Request<StreamEventsRequest>,
     ) -> Result<Response<Self::StreamEventsStream>, Status> {
         self.authenticate(&mut request)?;
-        CaptureService::stream_events(&*self.daemon, request).await
+        let mut upstream = CaptureService::stream_events(&*self.daemon, request)
+            .await?
+            .into_inner();
+        let mut shutdown = self.streams.clone();
+        let stream = async_stream::stream! {
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    item = upstream.next() => {
+                        match item {
+                            Some(item) => yield item,
+                            None => break,
+                        }
+                    }
+                }
+            }
+        };
+        Ok(Response::new(Box::pin(stream)))
     }
 
     async fn get_blob_range(
@@ -556,6 +631,26 @@ impl CaptureService for RemoteCapture {
     async fn clear_api_history(&self, _request: Request<Empty>) -> Result<Response<Empty>, Status> {
         Err(remote_unavailable())
     }
+
+    // Mobile on-device capture contract (ADR-0007 phase 5). The remote-only v1
+    // listener does not proxy device traffic or export the CA; both answer
+    // UNIMPLEMENTED so companions can feature-detect instead of hanging.
+    type ProxyTunnelStream =
+        Pin<Box<dyn Stream<Item = Result<htk_proto::v1::TunnelData, Status>> + Send + 'static>>;
+
+    async fn proxy_tunnel(
+        &self,
+        _request: Request<tonic::Streaming<htk_proto::v1::TunnelData>>,
+    ) -> Result<Response<Self::ProxyTunnelStream>, Status> {
+        Err(remote_unavailable())
+    }
+
+    async fn get_ca_certificate(
+        &self,
+        _request: Request<Empty>,
+    ) -> Result<Response<htk_proto::v1::CaCertificate>, Status> {
+        Err(remote_unavailable())
+    }
 }
 
 struct RemotePairing {
@@ -639,5 +734,49 @@ impl PairingService for RemotePairing {
         Err(Status::permission_denied(
             "remote access is managed on the desktop",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn advertised_host_prefers_a_dialable_override() {
+        let wildcard = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8091));
+        assert_eq!(
+            advertised_host(Some("192.168.1.20"), wildcard),
+            "192.168.1.20"
+        );
+        assert_eq!(advertised_host(Some("mac.local"), wildcard), "mac.local");
+        assert_eq!(
+            advertised_host(Some("127.0.0.1"), wildcard),
+            "127.0.0.1",
+            "loopback stays available for simulator setups"
+        );
+    }
+
+    #[test]
+    fn advertised_host_ignores_wildcard_overrides_and_uses_the_bind_address() {
+        let lan = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 20), 8091));
+        assert_eq!(advertised_host(Some("0.0.0.0"), lan), "192.168.1.20");
+        assert_eq!(advertised_host(Some("::"), lan), "192.168.1.20");
+        assert_eq!(
+            advertised_host(Some("0.0.0.0"), wildcard()),
+            offer_host(None)
+        );
+    }
+
+    #[test]
+    fn advertised_host_matches_a_loopback_listener() {
+        let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 8091));
+        assert_eq!(advertised_host(None, loopback), "127.0.0.1");
+        let loopback6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 8091));
+        assert_eq!(advertised_host(None, loopback6), "::1");
+    }
+
+    fn wildcard() -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8091))
     }
 }

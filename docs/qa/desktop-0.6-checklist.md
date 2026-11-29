@@ -398,7 +398,59 @@ without one.
 - [ ] **DV12** Press `⌘K`, choose **Pair a phone**. Expected: the palette closes,
   Devices opens and a pairing offer starts without a second click.
 
-## 18. Gates (record before sign-off)
+## 18. Companion pairing E2E (automated + simulator smoke)
+
+The desktop half of section 17 is manual. The companion adds a repeatable
+end-to-end check against a throwaway daemon on loopback.
+
+- [ ] **E2E1** Build and run the tool:
+
+  ```sh
+  export CARGO_TARGET_DIR=/Users/zari/Sources/htk-target
+  (cd core && cargo build -p htk-cli --bin htk)
+  cd apps/mobile
+  HTK_BIN=$CARGO_TARGET_DIR/debug/htk dart run tool/pairing_e2e.dart
+  ```
+
+  Expected: every check logs `ok` and the last line is `PASS: 50 checks`
+  (exit 0). The run creates no files under `~/.htk`; pass `--keep` to inspect
+  its temporary data directory.
+
+- [ ] **E2E2** Confirm the tool covers the failure/revocation paths. Expected:
+  wrong fingerprint (pin mismatch, no device created), wrong pairing code
+  (rejected, not "revoked"), single-use replay, pause/resume, invalid blob
+  (rejected), listener stop ending a live stream, restart on the same port,
+  stored-token reconnect, and revoke → `UNAUTHENTICATED`.
+
+- [ ] **E2E3** iOS simulator smoke:
+
+  ```sh
+  cd apps/mobile
+  flutter build ios --simulator --debug
+  xcrun simctl install booted build/ios/iphonesimulator/Runner.app
+  xcrun simctl launch booted tools.htk.companion
+  xcrun simctl openurl booted 'htk://pair?host=…&port=…&id=…&code=…&fp=…'
+  xcrun simctl io booted screenshot pairing.png
+  ```
+
+  Expected: the pairing screen renders (no overflow, all fields visible) and
+  iOS shows *Open in HTK Companion?* for the link; accepting it prefills the
+  paste form. A headless run cannot tap the OS alert; record the screenshot and
+  the widget-test result instead.
+
+- [ ] **E2E4** Android build (and emulator/device if attached):
+
+  ```sh
+  cd apps/mobile
+  flutter build apk --debug
+  adb install -r build/app/outputs/flutter-apk/app-debug.apk
+  adb shell am start -a android.intent.action.VIEW -d 'htk://pair?…'
+  ```
+
+  Expected: the APK builds; with a device the intent prefills the form. No
+  emulator was available in the 0.8.0 QA run, so record that limitation.
+
+## 19. Gates (record before sign-off)
 
 - [ ] `cargo fmt --check`
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
@@ -406,6 +458,9 @@ without one.
 - [ ] `cargo test -p htk-core --test scale -- --ignored` (once)
 - [ ] `cd apps/desktop && flutter analyze`
 - [ ] `cd apps/desktop && flutter test`
+- [ ] `cd apps/mobile && flutter analyze`
+- [ ] `cd apps/mobile && flutter test`
+- [ ] `cd apps/mobile && HTK_BIN=… dart run tool/pairing_e2e.dart` (section 18)
 
 Record the build date, macOS version, hardware, and any unticked item with a short
 reproduction in the release notes.

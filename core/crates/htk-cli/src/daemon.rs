@@ -1742,6 +1742,31 @@ impl CaptureService for Daemon {
             .map_err(api_store_status)?;
         Ok(Response::new(Empty {}))
     }
+
+    // Mobile on-device capture contract (ADR-0007 phase 5). The tunnel and CA
+    // export are additive proto surface; neither is implemented in the
+    // remote-only v1 daemon, so both answer UNIMPLEMENTED instead of pretending
+    // to work.
+    type ProxyTunnelStream =
+        Pin<Box<dyn Stream<Item = Result<htk_proto::v1::TunnelData, Status>> + Send + 'static>>;
+
+    async fn proxy_tunnel(
+        &self,
+        _request: Request<tonic::Streaming<htk_proto::v1::TunnelData>>,
+    ) -> Result<Response<Self::ProxyTunnelStream>, Status> {
+        Err(Status::unimplemented(
+            "on-device proxy tunnelling is not available in this build",
+        ))
+    }
+
+    async fn get_ca_certificate(
+        &self,
+        _request: Request<Empty>,
+    ) -> Result<Response<htk_proto::v1::CaCertificate>, Status> {
+        Err(Status::unimplemented(
+            "CA export for on-device trust is not available in this build",
+        ))
+    }
 }
 
 #[tonic::async_trait]
@@ -4585,6 +4610,160 @@ mod tests {
             crate::settings::AppSettings::from_file(&dir.join("config.json")).expect("settings");
         assert_eq!(saved.remote_access, "off");
         assert_eq!(saved.remote_listen, "127.0.0.1:0");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stopping_remote_access_ends_live_event_streams() {
+        use htk_proto::v1::{
+            capture_service_client::CaptureServiceClient,
+            pairing_service_client::PairingServiceClient, RemoteAccessRequest,
+        };
+        use tokio_stream::StreamExt;
+        use tonic::transport::{Certificate, Channel, ClientTlsConfig};
+
+        htk_core::init_crypto();
+        let (daemon, token, dir) = test_daemon("remote-shutdown");
+        let started = daemon
+            .set_remote_access(
+                authorized(
+                    RemoteAccessRequest {
+                        enabled: true,
+                        listen: "127.0.0.1:0".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("start remote")
+            .into_inner();
+        let port = started
+            .listen
+            .rsplit(':')
+            .next()
+            .and_then(|port| port.parse::<u16>().ok())
+            .expect("ephemeral port");
+        let channel = Channel::from_shared(format!("https://127.0.0.1:{port}"))
+            .expect("uri")
+            .tls_config(
+                ClientTlsConfig::new()
+                    .ca_certificate(Certificate::from_pem(
+                        daemon.pairing.remote.identity().ca_pem().as_bytes(),
+                    ))
+                    .domain_name("localhost"),
+            )
+            .expect("tls")
+            .connect()
+            .await
+            .expect("connect remote listener");
+        let offer = daemon
+            .begin_pairing(
+                authorized(
+                    BeginPairingRequest {
+                        device_name: "Stream phone".to_string(),
+                        device_kind: "ios".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("offer")
+            .into_inner();
+        let claimed = PairingServiceClient::new(channel.clone())
+            .claim_pairing(ClaimPairingRequest {
+                pairing_id: offer.pairing_id,
+                code: offer.code,
+                device_public_key: String::new(),
+            })
+            .await
+            .expect("claim")
+            .into_inner();
+
+        let session = daemon
+            .start_session(
+                authorized(
+                    StartSessionRequest {
+                        name: "shutdown".to_string(),
+                        ..Default::default()
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("session")
+            .into_inner();
+        let mut capture = CaptureServiceClient::new(channel);
+        let mut events = capture
+            .stream_events(
+                authorized(
+                    StreamEventsRequest {
+                        session_id: session.id.clone(),
+                        filter: None,
+                        ..Default::default()
+                    },
+                    &claimed.access_token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("stream")
+            .into_inner();
+        // Let the stream register before shutting the listener down.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let stopped = daemon
+            .set_remote_access(
+                authorized(
+                    RemoteAccessRequest {
+                        enabled: false,
+                        listen: String::new(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("stop remote")
+            .into_inner();
+        assert!(!stopped.enabled);
+
+        // Graceful shutdown must not wait for an infinite event stream: the
+        // remote wrapper ends it as soon as the listener stops.
+        let drained = tokio::time::timeout(Duration::from_secs(2), async {
+            while events.next().await.is_some() {}
+        })
+        .await;
+        assert!(drained.is_ok(), "event stream survived the listener stop");
+
+        let restarted = daemon
+            .set_remote_access(
+                authorized(
+                    RemoteAccessRequest {
+                        enabled: true,
+                        listen: format!("127.0.0.1:{port}"),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("restart remote")
+            .into_inner();
+        assert!(restarted.enabled, "{:?}", restarted.error);
+
+        let listed = capture
+            .list_sessions(
+                authorized(ListSessionsRequest { limit: 10 }, &claimed.access_token)
+                    .expect("authorized"),
+            )
+            .await
+            .expect("token still valid after restart")
+            .into_inner();
+        assert!(listed.sessions.iter().any(|row| row.id == session.id));
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -7,7 +7,7 @@ import 'package:grpc/grpc.dart';
 import '../model/models.dart';
 import '../proto/htk.pb.dart' as proto;
 import '../proto/htk.pbgrpc.dart' as rpc;
-import '../storage/companion_store.dart';
+import '../model/stored_companion.dart';
 import 'errors.dart';
 import 'pinned_channel.dart';
 import 'proto_mapping.dart';

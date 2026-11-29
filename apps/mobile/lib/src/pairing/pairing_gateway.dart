@@ -10,7 +10,7 @@ import '../pairing/fingerprint.dart';
 import '../pairing/pairing_link.dart';
 import '../proto/htk.pb.dart' as proto;
 import '../proto/htk.pbgrpc.dart' as rpc;
-import '../storage/companion_store.dart';
+import '../model/stored_companion.dart';
 
 /// Claims a pairing offer over pinned TLS and returns the stored credential
 /// bundle. The implementation is faked in tests.
@@ -77,9 +77,7 @@ class PinnedPairingGateway implements PairingGateway {
         );
       }
 
-      final resultPem = result.hostCertificate.isEmpty
-          ? ''
-          : utf8.decode(result.hostCertificate, allowMalformed: false);
+      final resultPem = hostCertificatePem(result.hostCertificate);
       final certificatePem = resultPem.isNotEmpty
           ? resultPem
           : (_pin.observedPem ?? '');
@@ -101,7 +99,7 @@ class PinnedPairingGateway implements PairingGateway {
         );
       }
 
-      final host = result.host.isEmpty ? target.host : result.host;
+      final host = dialableHost(result.host, target.host);
       final port = result.port == 0 ? target.port : result.port;
       return StoredCompanion(
         host: host,
@@ -114,7 +112,10 @@ class PinnedPairingGateway implements PairingGateway {
         pairedAt: DateTime.now().toUtc(),
       );
     } on Object catch (error) {
-      throw classifyError(error, pinMismatch: _pin.sawMismatch);
+      throw classifyPairingClaimError(
+        error,
+        pinMismatch: _pin.sawMismatch,
+      );
     }
   }
 
@@ -122,6 +123,68 @@ class PinnedPairingGateway implements PairingGateway {
   Future<void> close() async {
     await _channel.shutdown();
   }
+}
+
+/// Decodes the `host_certificate` bytes from a pairing response.
+///
+/// Older daemons send PEM text, the current daemon sends the leaf DER bytes.
+/// Both are accepted; an empty or unrecognisable value yields an empty string
+/// so the caller can fall back to the certificate observed during the
+/// handshake.
+String hostCertificatePem(List<int> bytes) {
+  if (bytes.isEmpty) return '';
+  final text = utf8.decode(bytes, allowMalformed: true);
+  if (text.contains('-----BEGIN CERTIFICATE-----')) return text;
+  try {
+    return Fingerprint.derToPem(bytes);
+  } on Object {
+    return '';
+  }
+}
+
+/// Host to store after a claim: the desktop's advertised address when it is
+/// dialable, otherwise the host the phone was already talking to.
+String dialableHost(String advertised, String fallback) {
+  final value = advertised.trim();
+  if (value.isEmpty) return fallback;
+  if (value == '0.0.0.0' || value == '::' || value == '[::]') return fallback;
+  return value;
+}
+
+/// Classifies a failed [PairingService.ClaimPairing] call.
+///
+/// During pairing, UNAUTHENTICATED and DEADLINE_EXCEEDED mean "wrong code" and
+/// "expired code" from the desktop, not a revoked device token. Mapping them to
+/// [CompanionFailure.rejected] keeps the pair screen actionable.
+CompanionException classifyPairingClaimError(
+  Object error, {
+  required bool pinMismatch,
+}) {
+  if (error is GrpcError) {
+    if (error.code == StatusCode.unauthenticated) {
+      return CompanionException(
+        CompanionFailure.rejected,
+        'The pairing code is incorrect or has expired. Start a new pairing on '
+        'the desktop and try again.',
+        cause: error,
+      );
+    }
+    if (error.code == StatusCode.deadlineExceeded) {
+      return CompanionException(
+        CompanionFailure.rejected,
+        'The pairing code has expired. Start a new pairing on the desktop.',
+        cause: error,
+      );
+    }
+    if (error.code == StatusCode.resourceExhausted) {
+      return CompanionException(
+        CompanionFailure.rejected,
+        'Too many incorrect attempts. Start a new pairing on the desktop.',
+        cause: error,
+      );
+    }
+  }
+  return classifyError(error, pinMismatch: pinMismatch);
 }
 
 /// A random 256-bit enrollment key. The daemon's pairing contract accepts an
