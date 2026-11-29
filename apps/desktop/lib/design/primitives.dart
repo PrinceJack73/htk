@@ -246,7 +246,7 @@ class _SpinnerPainter extends CustomPainter {
   bool shouldRepaint(_SpinnerPainter old) => old.color != color;
 }
 
-enum HtkButtonKind { quiet, outline, signal }
+enum HtkButtonKind { quiet, outline, signal, danger }
 
 /// 28 px button. No ripple, no elevation, no Material ink.
 class HtkButton extends StatefulWidget {
@@ -287,6 +287,7 @@ class _HtkButtonState extends State<HtkButton> {
     final enabled = widget.onPressed != null;
     final (bg, fg, border) = switch (widget.kind) {
       HtkButtonKind.signal => (c.signal, c.canvas, c.signal),
+      HtkButtonKind.danger => (c.danger, c.canvas, c.danger),
       HtkButtonKind.outline => (
         _hovered ? c.raised : const Color(0x00000000),
         c.textPrimary,

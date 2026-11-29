@@ -564,6 +564,76 @@ void _phase2Main() {
     return controller.selectedDraft!;
   }
 
+  testWidgets('collection actions are icons and delete asks for confirmation', (
+    tester,
+  ) async {
+    final client = _FakeApiClient(collections: [_seedCollection()]);
+    final controller = await _controller(tester, client);
+    controller.selectCollection(controller.collections.single);
+    await _pump(tester, _page(controller));
+
+    expect(find.byKey(const ValueKey('api-rename')), findsOneWidget);
+    expect(find.byKey(const ValueKey('api-delete')), findsOneWidget);
+
+    await _tap(tester, find.byKey(const ValueKey('api-delete')));
+    expect(find.byKey(const ValueKey('api-delete-dialog')), findsOneWidget);
+    expect(client.documents, hasLength(1));
+
+    await _tap(tester, find.byKey(const ValueKey('api-delete-cancel')));
+    expect(find.byKey(const ValueKey('api-delete-dialog')), findsNothing);
+    expect(client.documents, hasLength(1));
+
+    await _tap(tester, find.byKey(const ValueKey('api-delete')));
+    await _tap(tester, find.byKey(const ValueKey('api-delete-confirm')));
+    await settle(tester);
+    expect(client.documents, isEmpty);
+  });
+
+  testWidgets('selector shows globals and environments can be deleted', (
+    tester,
+  ) async {
+    final client = _FakeApiClient(collections: [_seedCollection()]);
+    final controller = await phase2Controller(tester, client);
+    final environment = await controller.createEnvironment('Local');
+    controller.selectEnvironment(null);
+    await controller.saveGlobals(
+      ApiGlobals(
+        variables: [ApiVariable(key: 'region', value: 'eu')],
+      ),
+    );
+    await openSeededRequest(tester, client, controller);
+
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('api-environment-name')))
+          .data,
+      'Globals · 1',
+    );
+
+    await _tap(tester, find.byKey(const ValueKey('api-environment-selector')));
+    await _tap(
+      tester,
+      find.byKey(ValueKey('api-env-delete-${environment.id}')),
+    );
+    expect(find.byKey(const ValueKey('api-env-delete-dialog')), findsOneWidget);
+    await _tap(tester, find.byKey(const ValueKey('api-env-delete-confirm')));
+    await settle(tester);
+    expect(controller.environments, isEmpty);
+
+    await _tap(tester, find.byKey(const ValueKey('api-env-globals-clear')));
+    await _tap(tester, find.byKey(const ValueKey('api-env-delete-confirm')));
+    await settle(tester);
+    expect(controller.globals.variables, isEmpty);
+
+    await _tap(tester, find.byKey(const ValueKey('api-env-close')));
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('api-environment-name')))
+          .data,
+      'No environment',
+    );
+  });
+
   group('Phase 2 environments', () {
     testWidgets('selector opens the editor, saves and masks a secret', (
       tester,

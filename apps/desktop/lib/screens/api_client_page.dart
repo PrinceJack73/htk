@@ -15,6 +15,7 @@ import '../design/icons.dart';
 import '../design/primitives.dart';
 import '../design/text_field.dart';
 import '../design/tokens.dart';
+import '../design/tooltip.dart';
 import '../src/api/api_history.dart';
 import '../src/api/api_models.dart';
 import '../src/api/api_workspace.dart';
@@ -81,7 +82,9 @@ class _ApiClientPageState extends State<ApiClientPage> {
   String? _promptTitle;
   String? _promptApplyLabel;
   void Function(String value)? _promptApply;
-  String? _confirmDeleteId;
+  String? _deleteName;
+  String? _deleteKind;
+  VoidCallback? _deleteAction;
 
   bool _importOpen = false;
   bool _openApiOpen = false;
@@ -390,17 +393,35 @@ class _ApiClientPageState extends State<ApiClientPage> {
     final collection = controller.selectedCollection;
     if (collection == null) return;
     final item = controller.selectedNode ?? controller.selectedStoredRequest;
-    final id = item?.id ?? collection.id;
-    if (_confirmDeleteId != id) {
-      setState(() => _confirmDeleteId = id);
-      return;
-    }
-    setState(() => _confirmDeleteId = null);
-    if (item == null) {
-      unawaited(controller.deleteCollection(collection));
-    } else {
-      unawaited(controller.deleteItem(item));
-    }
+    setState(() {
+      _deleteName = item?.name ?? collection.name;
+      _deleteKind = item == null
+          ? 'collection'
+          : item is ApiFolder
+          ? 'folder'
+          : 'request';
+      _deleteAction = () {
+        if (item == null) {
+          unawaited(controller.deleteCollection(collection));
+        } else {
+          unawaited(controller.deleteItem(item));
+        }
+      };
+    });
+  }
+
+  void _closeDeleteDialog() {
+    setState(() {
+      _deleteName = null;
+      _deleteKind = null;
+      _deleteAction = null;
+    });
+  }
+
+  void _confirmDelete() {
+    final action = _deleteAction;
+    _closeDeleteDialog();
+    action?.call();
   }
 
   Future<void> _runImport() async {
@@ -541,7 +562,62 @@ class _ApiClientPageState extends State<ApiClientPage> {
               onClose: () => setState(() => _environmentPanelOpen = false),
             ),
           if (_promptTitle != null) _buildPromptOverlay(c),
+          if (_deleteAction != null) _buildDeleteDialog(c),
         ],
+      ),
+    );
+  }
+
+  Widget _buildDeleteDialog(HtkPalette c) {
+    final kind = _deleteKind ?? 'item';
+    return Positioned.fill(
+      child: ColoredBox(
+        color: c.canvas.withValues(alpha: 0.72),
+        child: Center(
+          child: Container(
+            key: const ValueKey('api-delete-dialog'),
+            width: 420,
+            padding: const EdgeInsets.all(HtkSpace.x4),
+            decoration: BoxDecoration(
+              color: c.surface,
+              border: Border.all(color: c.borderStrong),
+              borderRadius: const BorderRadius.all(HtkRadius.panel),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'Delete $kind?',
+                  style: HtkType.title.copyWith(color: c.textPrimary),
+                ),
+                const SizedBox(height: HtkSpace.x2),
+                Text(
+                  '"${_deleteName ?? ''}" will be removed. This cannot be undone.',
+                  style: HtkType.body.copyWith(color: c.textSecondary),
+                ),
+                const SizedBox(height: HtkSpace.x3),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    HtkButton(
+                      key: const ValueKey('api-delete-cancel'),
+                      label: 'Cancel',
+                      onPressed: _closeDeleteDialog,
+                    ),
+                    const SizedBox(width: HtkSpace.x1),
+                    HtkButton(
+                      key: const ValueKey('api-delete-confirm'),
+                      label: 'Delete',
+                      kind: HtkButtonKind.danger,
+                      onPressed: _confirmDelete,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -609,12 +685,18 @@ class _ApiClientPageState extends State<ApiClientPage> {
                     const SizedBox(width: 6),
                     Expanded(
                       child: Text(
-                        controller.activeEnvironment?.name ?? 'No environment',
+                        controller.activeEnvironment?.name ??
+                            (controller.globals.variables.isEmpty
+                                ? 'No environment'
+                                : 'Globals · '
+                                      '${controller.globals.variables.length}'),
                         key: const ValueKey('api-environment-name'),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: HtkType.bodyMedium.copyWith(
-                          color: controller.activeEnvironment == null
+                          color:
+                              controller.activeEnvironment == null &&
+                                  controller.globals.variables.isEmpty
                               ? c.textTertiary
                               : c.textPrimary,
                         ),
@@ -623,6 +705,11 @@ class _ApiClientPageState extends State<ApiClientPage> {
                     if (controller.activeEnvironment != null)
                       Text(
                         '${controller.activeEnvironment!.variables.length}',
+                        style: HtkType.numeric.copyWith(color: c.textTertiary),
+                      )
+                    else if (controller.globals.variables.isNotEmpty)
+                      Text(
+                        '${controller.globals.variables.length}',
                         style: HtkType.numeric.copyWith(color: c.textTertiary),
                       ),
                     const SizedBox(width: 4),
@@ -716,10 +803,6 @@ class _ApiClientPageState extends State<ApiClientPage> {
   Widget _buildCollections(HtkPalette c) {
     final controller = widget.controller;
     final collection = controller.selectedCollection;
-    final item = controller.selectedNode ?? controller.selectedStoredRequest;
-    final deleteArmed =
-        _confirmDeleteId != null &&
-        _confirmDeleteId == (item?.id ?? collection?.id);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -835,18 +918,6 @@ class _ApiClientPageState extends State<ApiClientPage> {
                   icon: HtkIcon.folder,
                   onPressed: () => unawaited(_addFolder()),
                 ),
-                HtkButton(
-                  key: const ValueKey('api-rename'),
-                  label: 'Rename',
-                  onPressed: _renameSelection,
-                ),
-                HtkButton(
-                  key: deleteArmed
-                      ? const ValueKey('api-confirm-delete')
-                      : const ValueKey('api-delete'),
-                  label: deleteArmed ? 'Confirm delete' : 'Delete',
-                  onPressed: _deleteSelection,
-                ),
               ],
             ),
           ),
@@ -925,13 +996,14 @@ class _ApiClientPageState extends State<ApiClientPage> {
     final expanded = query.isNotEmpty && !nameMatches
         ? true
         : _expanded.contains(collection.id);
+    final selected =
+        widget.controller.selectedCollectionId == collection.id &&
+        widget.controller.selectedRequestId == null &&
+        widget.controller.selectedFolderId == null;
     return [
       _treeRow(
         key: ValueKey('api-collection-${collection.id}'),
-        selected:
-            widget.controller.selectedCollectionId == collection.id &&
-            widget.controller.selectedRequestId == null &&
-            widget.controller.selectedFolderId == null,
+        selected: selected,
         depth: 0,
         onTap: () {
           widget.controller.selectCollection(collection);
@@ -957,6 +1029,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
           '${collection.requests.length}',
           style: HtkType.numeric.copyWith(color: c.textTertiary),
         ),
+        actions: selected ? _treeActions() : null,
       ),
       if (expanded)
         for (final item in collection.items)
@@ -981,12 +1054,13 @@ class _ApiClientPageState extends State<ApiClientPage> {
               !item.name.toLowerCase().contains(query)
           ? true
           : _expanded.contains(item.id);
+      final selected =
+          controller.selectedFolderId == item.id &&
+          controller.selectedRequestId == null;
       return [
         _treeRow(
           key: ValueKey('api-folder-${item.id}'),
-          selected:
-              controller.selectedFolderId == item.id &&
-              controller.selectedRequestId == null,
+          selected: selected,
           depth: depth,
           onTap: () {
             controller.selectFolder(item);
@@ -1012,6 +1086,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
             '${item.items.length}',
             style: HtkType.numeric.copyWith(color: c.textTertiary),
           ),
+          actions: selected ? _treeActions() : null,
         ),
         if (expanded)
           for (final child in item.items)
@@ -1032,10 +1107,11 @@ class _ApiClientPageState extends State<ApiClientPage> {
     final request = item as ApiRequest;
     final draft = controller.draftFor(request);
     final dirty = controller.isRequestDirty(draft);
+    final selected = controller.selectedRequestId == request.id;
     return [
       _treeRow(
         key: ValueKey('api-request-${request.id}'),
-        selected: controller.selectedRequestId == request.id,
+        selected: selected,
         depth: depth,
         onTap: () => controller.selectRequest(request),
         leading: MethodPill(request.spec.method),
@@ -1051,6 +1127,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
                 ),
               )
             : null,
+        actions: selected ? _treeActions() : null,
       ),
     ];
   }
@@ -1063,6 +1140,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
     required String label,
     required bool selected,
     Widget? trailing,
+    Widget? actions,
   }) {
     final c = HtkTheme.of(context).c;
     return GestureDetector(
@@ -1094,11 +1172,31 @@ class _ApiClientPageState extends State<ApiClientPage> {
               const SizedBox(width: HtkSpace.x1),
               trailing,
             ],
+            if (actions != null) ...[const SizedBox(width: 2), actions],
           ],
         ),
       ),
     );
   }
+
+  Widget _treeActions() => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      _TreeIconButton(
+        key: const ValueKey('api-rename'),
+        icon: HtkIcon.edit,
+        tooltip: 'Rename',
+        onTap: _renameSelection,
+      ),
+      _TreeIconButton(
+        key: const ValueKey('api-delete'),
+        icon: HtkIcon.trash,
+        tooltip: 'Delete',
+        color: HtkTheme.of(context).c.danger,
+        onTap: _deleteSelection,
+      ),
+    ],
+  );
 
   Widget _buildHistory(HtkPalette c) {
     final controller = widget.controller;
@@ -3180,6 +3278,65 @@ class _HeaderTable extends StatelessWidget {
             ),
           ),
       ],
+    );
+  }
+}
+
+/// Compact 22 px icon action used in the API collection tree.
+class _TreeIconButton extends StatefulWidget {
+  const _TreeIconButton({
+    super.key,
+    required this.icon,
+    required this.tooltip,
+    required this.onTap,
+    this.color,
+  });
+
+  final HtkIcon icon;
+  final String tooltip;
+  final VoidCallback onTap;
+  final Color? color;
+
+  @override
+  State<_TreeIconButton> createState() => _TreeIconButtonState();
+}
+
+class _TreeIconButtonState extends State<_TreeIconButton> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Semantics(
+      button: true,
+      label: widget.tooltip,
+      child: HtkTooltip(
+        message: widget.tooltip,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: widget.onTap,
+            child: Container(
+              width: 22,
+              height: 22,
+              decoration: BoxDecoration(
+                color: _hovered ? c.raised : const Color(0x00000000),
+                borderRadius: const BorderRadius.all(HtkRadius.control),
+              ),
+              child: Center(
+                child: HtkGlyph(
+                  widget.icon,
+                  size: 13,
+                  color: widget.color ?? c.textSecondary,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

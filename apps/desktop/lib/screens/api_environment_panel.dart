@@ -14,6 +14,7 @@ import '../design/icons.dart';
 import '../design/primitives.dart';
 import '../design/text_field.dart';
 import '../design/tokens.dart';
+import '../design/tooltip.dart';
 import '../src/api/api_models.dart';
 import '../src/api/api_variables.dart';
 import '../src/api/api_workspace.dart';
@@ -39,6 +40,8 @@ class _ApiEnvironmentPanelState extends State<ApiEnvironmentPanel> {
 
   ApiEnvironment? _selected;
   bool _globalsDraft = false;
+  String? _deleteLabel;
+  VoidCallback? _deleteAction;
   List<ApiVariable> _draftVariables = [];
   ApiGlobals _draftGlobals = ApiGlobals();
   bool _importBusy = false;
@@ -195,13 +198,40 @@ class _ApiEnvironmentPanelState extends State<ApiEnvironmentPanel> {
     });
   }
 
-  Future<void> _delete() async {
-    final selected = _selected;
-    if (selected == null) return;
-    await _controller.deleteEnvironment(selected);
+  Future<void> _deleteEnvironment(ApiEnvironment environment) async {
+    await _controller.deleteEnvironment(environment);
     if (!mounted) return;
     final list = _controller.environments;
     _select(list.isEmpty ? null : list.first);
+  }
+
+  void _askDelete(String label, VoidCallback action) {
+    setState(() {
+      _deleteLabel = label;
+      _deleteAction = action;
+    });
+  }
+
+  void _closeDelete() {
+    setState(() {
+      _deleteLabel = null;
+      _deleteAction = null;
+    });
+  }
+
+  void _confirmDelete() {
+    final action = _deleteAction;
+    _closeDelete();
+    action?.call();
+  }
+
+  Future<void> _clearGlobals() async {
+    await _controller.saveGlobals(ApiGlobals());
+    if (!mounted) return;
+    setState(() {
+      _draftGlobals = _controller.globals.copy();
+      _syncControllers(_draftGlobals.variables);
+    });
   }
 
   Future<void> _import() async {
@@ -264,26 +294,86 @@ class _ApiEnvironmentPanelState extends State<ApiEnvironmentPanel> {
               border: Border.all(color: c.borderStrong),
               borderRadius: const BorderRadius.all(HtkRadius.panel),
             ),
+            child: Stack(
+              children: [
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _header(c),
+                    const Hairline(),
+                    Expanded(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          SizedBox(width: 230, child: _list(c)),
+                          const Hairline(axis: Axis.vertical),
+                          Expanded(child: _editor(c)),
+                        ],
+                      ),
+                    ),
+                    if (_error != null || _status != null) const Hairline(),
+                    if (_error != null)
+                      _notice(c, c.danger, _error!, 'api-env-error'),
+                    if (_status != null)
+                      _notice(c, c.signal, _status!, 'api-env-status'),
+                  ],
+                ),
+                if (_deleteAction != null) _deleteOverlay(c),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _deleteOverlay(HtkPalette c) {
+    final clearing = (_deleteLabel ?? '').startsWith('all ');
+    return Positioned.fill(
+      child: ColoredBox(
+        color: c.canvas.withValues(alpha: 0.72),
+        child: Center(
+          child: Container(
+            key: const ValueKey('api-env-delete-dialog'),
+            width: 420,
+            padding: const EdgeInsets.all(HtkSpace.x4),
+            decoration: BoxDecoration(
+              color: c.surface,
+              border: Border.all(color: c.borderStrong),
+              borderRadius: const BorderRadius.all(HtkRadius.panel),
+            ),
             child: Column(
+              mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                _header(c),
-                const Hairline(),
-                Expanded(
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      SizedBox(width: 230, child: _list(c)),
-                      const Hairline(axis: Axis.vertical),
-                      Expanded(child: _editor(c)),
-                    ],
-                  ),
+                Text(
+                  clearing ? 'Clear globals?' : 'Delete environment?',
+                  style: HtkType.title.copyWith(color: c.textPrimary),
                 ),
-                if (_error != null || _status != null) const Hairline(),
-                if (_error != null)
-                  _notice(c, c.danger, _error!, 'api-env-error'),
-                if (_status != null)
-                  _notice(c, c.signal, _status!, 'api-env-status'),
+                const SizedBox(height: HtkSpace.x2),
+                Text(
+                  'Remove ${_deleteLabel ?? 'this item'}. '
+                  'This cannot be undone.',
+                  style: HtkType.body.copyWith(color: c.textSecondary),
+                ),
+                const SizedBox(height: HtkSpace.x3),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    HtkButton(
+                      key: const ValueKey('api-env-delete-cancel'),
+                      label: 'Cancel',
+                      onPressed: _closeDelete,
+                    ),
+                    const SizedBox(width: HtkSpace.x1),
+                    HtkButton(
+                      key: const ValueKey('api-env-delete-confirm'),
+                      label: clearing ? 'Clear' : 'Delete',
+                      kind: HtkButtonKind.danger,
+                      onPressed: _confirmDelete,
+                    ),
+                  ],
+                ),
               ],
             ),
           ),
@@ -404,6 +494,16 @@ class _ApiEnvironmentPanelState extends State<ApiEnvironmentPanel> {
             ),
             if (active)
               Text('active', style: HtkType.pill.copyWith(color: c.signal)),
+            const SizedBox(width: 4),
+            _EnvIconButton(
+              key: ValueKey('api-env-delete-${environment.id}'),
+              tooltip: 'Delete environment',
+              color: c.danger,
+              onTap: () => _askDelete(
+                'the "${environment.name}" environment',
+                () => unawaited(_deleteEnvironment(environment)),
+              ),
+            ),
           ],
         ),
       ),
@@ -422,11 +522,28 @@ class _ApiEnvironmentPanelState extends State<ApiEnvironmentPanel> {
           vertical: HtkSpace.x1,
         ),
         color: selected ? c.signalDim : const Color(0x00000000),
-        child: Text(
-          'Globals',
-          style: HtkType.bodyMedium.copyWith(
-            color: selected ? c.textPrimary : c.textSecondary,
-          ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                'Globals',
+                style: HtkType.bodyMedium.copyWith(
+                  color: selected ? c.textPrimary : c.textSecondary,
+                ),
+              ),
+            ),
+            _EnvIconButton(
+              key: const ValueKey('api-env-globals-clear'),
+              tooltip: 'Clear globals',
+              color: c.danger,
+              onTap: _controller.globals.variables.isEmpty
+                  ? null
+                  : () => _askDelete(
+                      'all workspace globals',
+                      () => unawaited(_clearGlobals()),
+                    ),
+            ),
+          ],
         ),
       ),
     );
@@ -536,7 +653,14 @@ class _ApiEnvironmentPanelState extends State<ApiEnvironmentPanel> {
                     HtkButton(
                       key: const ValueKey('api-env-delete'),
                       label: 'Delete',
-                      onPressed: () => unawaited(_delete()),
+                      onPressed: () {
+                        final selected = _selected;
+                        if (selected == null) return;
+                        _askDelete(
+                          'the "${selected.name}" environment',
+                          () => unawaited(_deleteEnvironment(selected)),
+                        );
+                      },
                     ),
                   ],
                   const Spacer(),
@@ -706,5 +830,69 @@ class _VariableControllers {
   void dispose() {
     name.dispose();
     value.dispose();
+  }
+}
+
+/// Compact 22 px red action used for environment/globals deletion.
+class _EnvIconButton extends StatefulWidget {
+  const _EnvIconButton({
+    super.key,
+    required this.tooltip,
+    required this.onTap,
+    this.color,
+  });
+
+  final String tooltip;
+  final VoidCallback? onTap;
+  final Color? color;
+
+  @override
+  State<_EnvIconButton> createState() => _EnvIconButtonState();
+}
+
+class _EnvIconButtonState extends State<_EnvIconButton> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Semantics(
+      button: true,
+      label: widget.tooltip,
+      enabled: widget.onTap != null,
+      child: HtkTooltip(
+        message: widget.tooltip,
+        child: MouseRegion(
+          cursor: widget.onTap == null
+              ? SystemMouseCursors.basic
+              : SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: widget.onTap,
+            child: Container(
+              width: 22,
+              height: 22,
+              decoration: BoxDecoration(
+                color: _hovered && widget.onTap != null
+                    ? c.raised
+                    : const Color(0x00000000),
+                borderRadius: const BorderRadius.all(HtkRadius.control),
+              ),
+              child: Center(
+                child: HtkGlyph(
+                  HtkIcon.trash,
+                  size: 13,
+                  color: widget.onTap == null
+                      ? c.textTertiary.withValues(alpha: 0.5)
+                      : widget.color ?? c.danger,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }

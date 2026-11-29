@@ -25,6 +25,8 @@ enum HtkIcon {
   contrast,
   send,
   folder,
+  edit,
+  trash,
 }
 
 class HtkGlyph extends StatelessWidget {
@@ -188,6 +190,29 @@ class _GlyphPainter extends CustomPainter {
           p,
         );
         line(7, 12, 9, 12);
+      case HtkIcon.edit:
+        path
+          ..moveTo(3 * s, 13 * s)
+          ..lineTo(4.2 * s, 9.4 * s)
+          ..lineTo(11 * s, 2.6 * s)
+          ..lineTo(13.4 * s, 5 * s)
+          ..lineTo(6.6 * s, 11.8 * s)
+          ..close();
+        canvas.drawPath(path, p);
+        line(10.6, 3, 13, 5.4);
+      case HtkIcon.trash:
+        line(3, 4.5, 13, 4.5);
+        line(6.5, 2.5, 9.5, 2.5);
+        line(6.5, 2.5, 6.2, 4.5);
+        line(9.5, 2.5, 9.8, 4.5);
+        path
+          ..moveTo(4.6 * s, 4.5 * s)
+          ..lineTo(5.4 * s, 13.4 * s)
+          ..lineTo(10.6 * s, 13.4 * s)
+          ..lineTo(11.4 * s, 4.5 * s);
+        canvas.drawPath(path, p);
+        line(6.9, 7, 6.8, 11.4);
+        line(9.1, 7, 9.2, 11.4);
       case HtkIcon.contrast:
         circle(8, 8, 6);
         path
