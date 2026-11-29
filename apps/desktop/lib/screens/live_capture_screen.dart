@@ -3676,6 +3676,8 @@ class _OverviewTabState extends State<_OverviewTab> {
               ('URL', _url),
               ('Status', '${exchange.status}'),
               ('Protocol', exchange.protocol),
+              if (exchange.parentExchangeId.isNotEmpty)
+                ('Pushed by', exchange.parentExchangeId),
               ('Duration', '${exchange.durationMs} ms'),
               ('Size', exchange.size),
             ],

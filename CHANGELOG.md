@@ -20,6 +20,8 @@ All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.
 - Postman Collection v2.1 import/export (paste/path, folders, auth, variables,
   raw/urlencoded/formdata/JSON bodies).
 - New contract is additive; API traffic is not mixed into the capture store.
+- h3 server-pushed child exchanges are marked `PUSH` in the capture list and show
+  their parent exchange in Overview.
 
 Phase 2 (environments, variables, auth, assertions) remains planned in
 `docs/phase-3/api-testing-client.md`.

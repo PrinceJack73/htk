@@ -32,6 +32,7 @@ class _LiveExchange {
   final bool tls;
 
   String protocol = 'http/1.1';
+  String parentExchangeId = '';
   Map<String, String> requestTrailers = const {};
   Map<String, String> trailers = const {};
   int status = 0;
@@ -265,6 +266,7 @@ class LiveCaptureSource extends ChangeNotifier {
           ..protocol = stored.httpVersion.isEmpty
               ? 'http/1.1'
               : stored.httpVersion
+          ..parentExchangeId = stored.parentExchangeId
           ..requestTrailers = _toMap(stored.requestTrailers)
           ..trailers = _toMap(stored.trailers)
           ..durationMs = stored.durationMs.toInt()
@@ -864,6 +866,7 @@ class LiveCaptureSource extends ChangeNotifier {
           existing.protocol = started.httpVersion.isEmpty
               ? 'http/1.1'
               : started.httpVersion;
+          existing.parentExchangeId = started.parentExchangeId;
           _refreshRow(existing);
           _notifySoon();
           return;
@@ -878,7 +881,8 @@ class LiveCaptureSource extends ChangeNotifier {
               )
               ..protocol = started.httpVersion.isEmpty
                   ? 'http/1.1'
-                  : started.httpVersion;
+                  : started.httpVersion
+              ..parentExchangeId = started.parentExchangeId;
         _index[exchange.id] = _rows.length;
         _exchanges[exchange.id] = exchange;
         _order.add(exchange.id);
@@ -968,6 +972,7 @@ class LiveCaptureSource extends ChangeNotifier {
       requestHeaders: exchange.requestHeaders,
       responseHeaders: exchange.responseHeaders,
       responseBody: exchange.body ?? '',
+      parentExchangeId: exchange.parentExchangeId,
     );
   }
 

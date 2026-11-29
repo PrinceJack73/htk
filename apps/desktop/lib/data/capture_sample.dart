@@ -15,6 +15,7 @@ class CapturedExchange {
     this.protocol = 'http/1.1',
     this.requestTrailers = const {},
     this.trailers = const {},
+    this.parentExchangeId = '',
     required this.size,
     required this.durationMs,
     required this.requestHeaders,
@@ -39,6 +40,9 @@ class CapturedExchange {
 
   /// Response trailers (gRPC status, checksums); usually empty.
   final Map<String, String> trailers;
+
+  /// For an h3 server-pushed child, the exchange that triggered the push.
+  final String parentExchangeId;
   final String size;
   final int durationMs;
   final Map<String, String> requestHeaders;
@@ -70,7 +74,8 @@ const sampleCapture = <CapturedExchange>[
       'x-request-id': 'req_8f31c2a4',
       'server-timing': 'db;dur=12, app;dur=41',
     },
-    responseBody: '{"data":{"viewer":{"id":"u_91f2","name":"Zari",'
+    responseBody:
+        '{"data":{"viewer":{"id":"u_91f2","name":"Zari",'
         '"teams":[{"id":"t_01","key":"ENG","issueCount":142}]}}}',
   ),
   CapturedExchange(
@@ -100,8 +105,12 @@ const sampleCapture = <CapturedExchange>[
       'accept': 'application/vnd.github+json',
       'authorization': 'Bearer ghp_••••••••••••',
     },
-    responseHeaders: {'content-type': 'application/json', 'x-ratelimit-remaining': '4987'},
-    responseBody: '{"tag_name":"v1.27.4","name":"HTTP Toolkit 1.27.4",'
+    responseHeaders: {
+      'content-type': 'application/json',
+      'x-ratelimit-remaining': '4987',
+    },
+    responseBody:
+        '{"tag_name":"v1.27.4","name":"HTTP Toolkit 1.27.4",'
         '"published_at":"2026-10-29T00:20:00Z","prerelease":false}',
   ),
   CapturedExchange(
@@ -112,7 +121,10 @@ const sampleCapture = <CapturedExchange>[
     path: '/v3/saveTransactions',
     size: '1.1 kB',
     durationMs: 96,
-    requestHeaders: {'content-type': 'application/json', 'x-notion-space-id': '8f2a…'},
+    requestHeaders: {
+      'content-type': 'application/json',
+      'x-notion-space-id': '8f2a…',
+    },
     responseHeaders: {'content-type': 'application/json'},
     responseBody: '{"ok":true,"savedAt":1764342130745}',
   ),
@@ -137,7 +149,10 @@ const sampleCapture = <CapturedExchange>[
     size: '38.4 kB',
     durationMs: 22,
     requestHeaders: {'accept': 'font/woff2'},
-    responseHeaders: {'content-type': 'font/woff2', 'cache-control': 'public, max-age=31536000'},
+    responseHeaders: {
+      'content-type': 'font/woff2',
+      'cache-control': 'public, max-age=31536000',
+    },
     responseBody: '<binary 39,321 bytes>',
   ),
   CapturedExchange(
@@ -148,8 +163,14 @@ const sampleCapture = <CapturedExchange>[
     path: '/v1/payment_intents',
     size: '3.0 kB',
     durationMs: 342,
-    requestHeaders: {'content-type': 'application/x-www-form-urlencoded', 'idempotency-key': 'idem_91f2'},
-    responseHeaders: {'content-type': 'application/json', 'request-id': 'req_7c2a91'},
+    requestHeaders: {
+      'content-type': 'application/x-www-form-urlencoded',
+      'idempotency-key': 'idem_91f2',
+    },
+    responseHeaders: {
+      'content-type': 'application/json',
+      'request-id': 'req_7c2a91',
+    },
     responseBody: '{"id":"pi_3Qf2","status":"requires_confirmation","amount":4900,"currency":"usd"}',
   ),
   CapturedExchange(
@@ -172,8 +193,13 @@ const sampleCapture = <CapturedExchange>[
     path: '/api/sessions',
     size: '0 B',
     durationMs: 8,
-    requestHeaders: {'origin': 'https://app.httptoolkit.tech', 'access-control-request-method': 'POST'},
-    responseHeaders: {'access-control-allow-origin': 'https://app.httptoolkit.tech'},
+    requestHeaders: {
+      'origin': 'https://app.httptoolkit.tech',
+      'access-control-request-method': 'POST',
+    },
+    responseHeaders: {
+      'access-control-allow-origin': 'https://app.httptoolkit.tech',
+    },
     responseBody: '',
   ),
   CapturedExchange(
@@ -208,9 +234,16 @@ const sampleCapture = <CapturedExchange>[
     path: '/v1/chat/completions',
     size: '6.4 kB',
     durationMs: 892,
-    requestHeaders: {'content-type': 'application/json', 'openai-beta': 'assistants=v2'},
-    responseHeaders: {'content-type': 'text/event-stream', 'x-request-id': 'req_a91f'},
-    responseBody: '{"choices":[{"delta":{"content":"Streaming response bodies…"}}]}',
+    requestHeaders: {
+      'content-type': 'application/json',
+      'openai-beta': 'assistants=v2',
+    },
+    responseHeaders: {
+      'content-type': 'text/event-stream',
+      'x-request-id': 'req_a91f',
+    },
+    responseBody:
+        '{"choices":[{"delta":{"content":"Streaming response bodies…"}}]}',
   ),
   CapturedExchange(
     time: '14:02:09.501',
@@ -283,8 +316,31 @@ List<CapturedExchange> generateCaptures(int count, {int seed = 0x48544B32}) {
     '/v1/chat/completions',
     '/photo-1518770660439-4636190af475?w=1200',
   ];
-  const methods = <String>['GET', 'GET', 'GET', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
-  const statuses = <int>[200, 200, 200, 201, 204, 301, 304, 400, 404, 429, 500, 502];
+  const methods = <String>[
+    'GET',
+    'GET',
+    'GET',
+    'GET',
+    'POST',
+    'PUT',
+    'PATCH',
+    'DELETE',
+    'OPTIONS',
+  ];
+  const statuses = <int>[
+    200,
+    200,
+    200,
+    201,
+    204,
+    301,
+    304,
+    400,
+    404,
+    429,
+    500,
+    502,
+  ];
   const sizes = <String>[
     '0 B',
     '96 B',
@@ -302,8 +358,15 @@ List<CapturedExchange> generateCaptures(int count, {int seed = 0x48544B32}) {
   ];
 
   final random = Random(seed);
-  final baseMicros =
-      DateTime(2026, 11, 28, 14, 2, 11, 84).microsecondsSinceEpoch;
+  final baseMicros = DateTime(
+    2026,
+    11,
+    28,
+    14,
+    2,
+    11,
+    84,
+  ).microsecondsSinceEpoch;
   var cursorMicros = baseMicros;
 
   return List<CapturedExchange>.generate(count, (index) {
@@ -331,12 +394,66 @@ List<CapturedExchange> generateCaptures(int count, {int seed = 0x48544B32}) {
 }
 
 const _twoDigits = <String>[
-  '00', '01', '02', '03', '04', '05', '06', '07', '08', '09',
-  '10', '11', '12', '13', '14', '15', '16', '17', '18', '19',
-  '20', '21', '22', '23', '24', '25', '26', '27', '28', '29',
-  '30', '31', '32', '33', '34', '35', '36', '37', '38', '39',
-  '40', '41', '42', '43', '44', '45', '46', '47', '48', '49',
-  '50', '51', '52', '53', '54', '55', '56', '57', '58', '59',
+  '00',
+  '01',
+  '02',
+  '03',
+  '04',
+  '05',
+  '06',
+  '07',
+  '08',
+  '09',
+  '10',
+  '11',
+  '12',
+  '13',
+  '14',
+  '15',
+  '16',
+  '17',
+  '18',
+  '19',
+  '20',
+  '21',
+  '22',
+  '23',
+  '24',
+  '25',
+  '26',
+  '27',
+  '28',
+  '29',
+  '30',
+  '31',
+  '32',
+  '33',
+  '34',
+  '35',
+  '36',
+  '37',
+  '38',
+  '39',
+  '40',
+  '41',
+  '42',
+  '43',
+  '44',
+  '45',
+  '46',
+  '47',
+  '48',
+  '49',
+  '50',
+  '51',
+  '52',
+  '53',
+  '54',
+  '55',
+  '56',
+  '57',
+  '58',
+  '59',
 ];
 
 /// `HH:mm:ss.mmm` without allocating a padded string per component twice.

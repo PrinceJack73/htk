@@ -10,6 +10,7 @@ import 'package:flutter/widgets.dart';
 import '../data/capture_sample.dart';
 import '../design/primitives.dart';
 import '../design/tokens.dart';
+import '../design/tooltip.dart';
 
 /// Column widths shared by [CaptureColumnHeader] and [CaptureRow].
 ///
@@ -108,21 +109,54 @@ class CaptureRow extends StatelessWidget {
             child: StatusCode(exchange.status),
           ),
           Expanded(
-            child: Text.rich(
-              TextSpan(
-                children: [
-                  TextSpan(
-                    text: exchange.host,
-                    style: HtkType.dataStyle.copyWith(color: c.textSecondary),
-                  ),
-                  TextSpan(
-                    text: exchange.path,
-                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+            child: Row(
+              children: [
+                if (exchange.parentExchangeId.isNotEmpty) ...[
+                  HtkTooltip(
+                    message: 'Pushed by ${exchange.parentExchangeId}',
+                    child: Container(
+                      margin: const EdgeInsets.only(right: 6),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 1,
+                      ),
+                      decoration: BoxDecoration(
+                        color: c.info.withValues(alpha: 0.12),
+                        border: Border.all(
+                          color: c.info.withValues(alpha: 0.3),
+                        ),
+                        borderRadius: const BorderRadius.all(HtkRadius.pill),
+                      ),
+                      child: Text(
+                        'PUSH',
+                        style: HtkType.pill.copyWith(color: c.info),
+                      ),
+                    ),
                   ),
                 ],
-              ),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+                Expanded(
+                  child: Text.rich(
+                    TextSpan(
+                      children: [
+                        TextSpan(
+                          text: exchange.host,
+                          style: HtkType.dataStyle.copyWith(
+                            color: c.textSecondary,
+                          ),
+                        ),
+                        TextSpan(
+                          text: exchange.path,
+                          style: HtkType.dataStyle.copyWith(
+                            color: c.textPrimary,
+                          ),
+                        ),
+                      ],
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
             ),
           ),
           SizedBox(

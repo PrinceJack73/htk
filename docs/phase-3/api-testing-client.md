@@ -5,7 +5,7 @@ environments, tests and collection runs, alongside HTK's capture/proxy tooling.
 
 | | |
 |---|---|
-| **Status** | Phase 1 complete — core and API page merged; end-to-end verification and the `0.4` build pending |
+| **Status** | Phase 1 complete — core + API page merged, verified against the installed daemon; shipping in `0.4.0` |
 | **Baseline** | `c90b8aa` (RPC contract), app `0.3.1+4` |
 | **Last updated** | 2026-11-29 |
 | **Owner** | TBD |
@@ -271,3 +271,4 @@ weeks; Phase 3 scripting remains the largest single risk.
 | 2026-11-29 | — | Document created; scope, architecture and four-phase plan agreed |
 | 2026-11-29 | 1 (core) | `api-core`: generic request engine (h1/h2/h3, redirects, timeouts, TLS verify-off, content decoding, trailers), collection JSON + history SQLite storage, and the six `CaptureService` RPCs with daemon wiring and core tests |
 | 2026-11-29 | 1 (UI) | `api-ui`: desktop API rail, collections/builder/response/history, captured→draft and Postman v2.1 round-trip, merged with the core contract |
+| 2026-11-29 | 1 (verify) | End-to-end against the installed daemon: GET, JSON POST, collection save/list/delete and history; full gates green |

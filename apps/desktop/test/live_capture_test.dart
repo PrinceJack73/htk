@@ -533,6 +533,7 @@ CaptureEvent _started(
   String method,
   String url, {
   String httpVersion = 'HTTP/1.1',
+  String parentExchangeId = '',
 }) => CaptureEvent(
   sessionId: 'sess_test',
   sequence: Int64(1),
@@ -543,6 +544,7 @@ CaptureEvent _started(
     url: url,
     httpVersion: httpVersion,
     tls: url.startsWith('https'),
+    parentExchangeId: parentExchangeId,
   ),
 );
 
@@ -1331,6 +1333,43 @@ void main() {
     await tester.pump();
 
     expect(find.text('H3'), findsOneWidget);
+  });
+
+  testWidgets('marks an h3 pushed child and shows its parent', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started(
+        'ex_push',
+        'GET',
+        'https://cdn.example.com/app.css',
+        httpVersion: 'h3',
+        parentExchangeId: 'ex_parent_123',
+      ),
+    );
+    client.controller.add(_headers('ex_push', 200));
+    client.controller.add(_completed('ex_push', 200, 16, 'blob_push'));
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('PUSH'), findsOneWidget);
+    await tester.tap(find.textContaining('cdn.example.com').last);
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('Pushed by'), findsOneWidget);
+    expect(find.text('ex_parent_123'), findsOneWidget);
   });
 
   testWidgets('shows response trailers on the Headers tab', (tester) async {
