@@ -297,6 +297,106 @@ async fn h3_client_to_h1_origin_captures_http_1_1() {
     );
 }
 
+const H3_SSE_EVENTS: &[&str] = &[
+    ": keepalive\n\n",
+    "event: tick\nid: 7\nretry: 1500\ndata: one\n\n",
+    "data: two\ndata: three\n\n",
+    "data: final",
+];
+
+/// Client-facing h3 → TLS h1 origin Server-Sent Events: events are emitted on
+/// the capture stream while the response is open, then the final body and
+/// stored rows survive the close.
+#[tokio::test]
+async fn h3_client_event_stream_captures_live_events_and_final_body() {
+    init_crypto();
+    let dir = temp_dir("h3-client-sse");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let origin = start_h1_sse_origin(Arc::clone(&origin_ca)).await;
+    let proxy = start_h3_proxy(&dir, trust(origin_ca.ca_pem()), None).await;
+    let mut client = H3Client::connect(proxy.h3, proxy.ca_pem()).await;
+    let mut live = proxy.capture.subscribe_sse();
+
+    let request = http::Request::builder()
+        .method("GET")
+        .uri(format!("https://127.0.0.1:{}/events", origin.port()))
+        .header("accept", "text/event-stream")
+        .body(())
+        .expect("h3 request");
+    let mut stream = client
+        .sender
+        .send_request(request)
+        .await
+        .expect("send h3 request");
+    stream.finish().await.expect("finish h3 request");
+    let response = stream.recv_response().await.expect("h3 response headers");
+    assert_eq!(response.status().as_u16(), 200);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        content_type.starts_with("text/event-stream"),
+        "{content_type}"
+    );
+
+    let mut body = Vec::new();
+    let mut events = Vec::new();
+    let mut exchange_id = String::new();
+    let mut eof = false;
+    while !eof {
+        tokio::select! {
+            envelope = tokio::time::timeout(Duration::from_secs(5), live.recv()) => {
+                let envelope = envelope
+                    .expect("live SSE event timed out")
+                    .expect("live receiver");
+                assert!(!eof, "events must arrive before the response closes");
+                if exchange_id.is_empty() {
+                    exchange_id = envelope.exchange_id.clone();
+                }
+                assert_eq!(envelope.exchange_id, exchange_id);
+                events.push(envelope.event);
+            }
+            chunk = stream.recv_data() => {
+                match chunk.expect("h3 response data") {
+                    Some(mut chunk) => {
+                        let length = chunk.remaining();
+                        body.extend_from_slice(&chunk.copy_to_bytes(length));
+                    }
+                    None => eof = true,
+                }
+            }
+        }
+    }
+    let _ = stream.recv_trailers().await;
+    assert_eq!(events.len(), 3, "comments do not dispatch an event");
+    assert_eq!(events[0].name, "tick");
+    assert_eq!(events[0].id, "7");
+    assert_eq!(events[0].retry, Some(1500));
+    assert_eq!(events[0].data, b"one");
+    assert_eq!(events[1].name, "message");
+    assert_eq!(events[1].data, b"two\nthree");
+    assert_eq!(events[2].data, b"final");
+    assert_eq!(body, H3_SSE_EVENTS.concat().as_bytes());
+
+    proxy.capture.flush().await;
+    let store = Store::open(&dir.join("store")).expect("store");
+    let exchange = wait_for_exchange(&store, "/events").await;
+    assert_eq!(exchange.response_body_bytes, H3_SSE_EVENTS.concat().len());
+    let blob = exchange.response_body.as_ref().expect("final body blob");
+    assert_eq!(
+        store.get_blob(&blob.id).expect("read blob").expect("body"),
+        H3_SSE_EVENTS.concat().as_bytes()
+    );
+    let page = store.sse_events(&exchange_id, 0, 100).expect("events");
+    assert_eq!(page.total, 3);
+    assert_eq!(page.events[0].event, "tick");
+    assert_eq!(page.events[0].retry, Some(1500));
+    assert_eq!(page.events[2].preview, b"final");
+}
+
 #[tokio::test]
 async fn h3_client_supports_a_plaintext_upstream_scheme() {
     init_crypto();
@@ -869,6 +969,97 @@ async fn h3_client_extended_connect_injects_frames_both_ways() {
             .collect::<Vec<_>>(),
         vec![(true, 1), (false, 2)]
     );
+}
+
+/// A fragmented server→client message is written as one h3 DATA unit, arrives
+/// as fragments at the client and is stored reassembled with every frame tagged
+/// injected.
+#[tokio::test]
+async fn h3_client_extended_connect_injects_a_fragmented_message() {
+    init_crypto();
+    let dir = temp_dir("h3-client-ws-fragments");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let origin = start_h1_websocket_origin(Arc::clone(&origin_ca), None).await;
+    let proxy = start_h3_proxy(&dir, trust(origin_ca.ca_pem()), None).await;
+    let mut client = H3Client::connect(proxy.h3, proxy.ca_pem()).await;
+    let base = format!("https://127.0.0.1:{}", origin.port());
+
+    let (status, _headers, mut stream) = client
+        .connect_websocket(&format!("{base}/socket"), &[("origin", "https://app.test")])
+        .await;
+    assert_eq!(status, 200);
+    let mut buffered = Vec::new();
+    let (opcode, payload) = read_ws_frame(&mut stream, &mut buffered).await;
+    assert_eq!((opcode, payload.as_slice()), (1, b"hello ws".as_slice()));
+
+    let store = Store::open(&dir.join("store")).expect("store");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exchange_id = loop {
+        if let Some(exchange) = store
+            .recent(10)
+            .expect("recent")
+            .into_iter()
+            .find(|exchange| exchange.status == 101)
+        {
+            break exchange.id;
+        }
+        assert!(Instant::now() < deadline, "h3 websocket not captured");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let registry = proxy.capture.ws_tunnels();
+    while !registry.is_live(&exchange_id) {
+        assert!(Instant::now() < deadline, "h3 tunnel never registered");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let text = [
+        htk_core::ws::OutgoingFrame {
+            opcode: 1,
+            payload: b"hel",
+            fin: false,
+        },
+        htk_core::ws::OutgoingFrame {
+            opcode: 0,
+            payload: b"lo",
+            fin: true,
+        },
+    ];
+    let receiver = registry
+        .send_message(&exchange_id, htk_core::WsDirection::ServerToClient, &text)
+        .expect("queued message");
+    let captured = match tokio::time::timeout(Duration::from_secs(5), receiver)
+        .await
+        .expect("injection reply")
+        .expect("pump replied")
+    {
+        htk_core::InjectionReply::CapturedMessage(frames) => frames,
+        other => panic!("expected a captured message, got {other:?}"),
+    };
+    assert_eq!(captured.len(), 2);
+    assert!(captured.iter().all(|frame| frame.row.injected));
+    assert_eq!(captured[0].payload, b"hello");
+    assert!(captured[0].row.reassembled);
+
+    let (opcode, payload) = read_ws_frame(&mut stream, &mut buffered).await;
+    assert_eq!((opcode, payload.as_slice()), (1, b"hel".as_slice()));
+    let (opcode, payload) = read_ws_frame(&mut stream, &mut buffered).await;
+    assert_eq!((opcode, payload.as_slice()), (0, b"lo".as_slice()));
+
+    let frames = wait_for_injected(&store, &exchange_id, 2).await;
+    let injected: Vec<_> = frames.iter().filter(|frame| frame.injected).collect();
+    assert_eq!(
+        injected
+            .iter()
+            .map(|frame| (frame.opcode, frame.payload_size))
+            .collect::<Vec<_>>(),
+        vec![(1, 5), (0, 0)]
+    );
+    // The greeting also matches; the injected message is indexed once.
+    let hit = store
+        .search_ws_frames(&exchange_id, "hello", 10)
+        .expect("search");
+    assert_eq!(hit.matched, 2);
+    assert_eq!(hit.frames.iter().filter(|frame| frame.injected).count(), 1);
 }
 
 async fn inject_tunnel_frame(
@@ -1444,6 +1635,51 @@ async fn start_h1_websocket_origin(ca: Arc<Ca>, subprotocol: Option<&'static str
                         return;
                     }
                 }
+            });
+        }
+    });
+    addr
+}
+
+/// TLS h1 origin that streams a chunked `text/event-stream` slowly and closes.
+async fn start_h1_sse_origin(ca: Arc<Ca>) -> SocketAddr {
+    let acceptor = ca
+        .acceptor_for_alpn(Some("127.0.0.1"), &[b"http/1.1"])
+        .expect("h1 sse acceptor");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind h1 sse");
+    let addr = listener.local_addr().expect("h1 sse addr");
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(socket).await else {
+                    return;
+                };
+                let head = read_head(&mut tls).await;
+                if !head.starts_with("GET /events HTTP/1.1") {
+                    return;
+                }
+                if tls
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
+                          Cache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\
+                          Connection: close\r\n\r\n",
+                    )
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                for chunk in H3_SSE_EVENTS {
+                    let framed = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+                    if tls.write_all(framed.as_bytes()).await.is_err() || tls.flush().await.is_err()
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                let _ = tls.write_all(b"0\r\n\r\n").await;
+                let _ = tls.flush().await;
             });
         }
     });

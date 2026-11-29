@@ -287,6 +287,20 @@ class _FakeClient implements CaptureClient {
   final List<FrameDraft> sentFrames = [];
   Object? sendFrameError;
   WebSocketFrame? sendFrameResult;
+  List<WsFrameSpec>? sentFragments;
+  List<WebSocketFrame> sendFrameResults = const [];
+
+  @override
+  Future<List<WebSocketFrame>> sendWsFrames(
+    String exchangeId, {
+    required bool clientToServer,
+    required List<WsFrameSpec> frames,
+  }) async {
+    sentFragments = frames;
+    final error = sendFrameError;
+    if (error != null) throw error;
+    return sendFrameResults;
+  }
 
   @override
   Future<WebSocketFrame?> sendWsFrame(
@@ -888,6 +902,24 @@ void main() {
     expect(draft.opcode, 2);
     expect(draft.payload, [1, 2]);
     expect(draft.fin, isTrue);
+
+    // Fragmented drafts go through SendWebSocketFrames and return the
+    // message-start frame.
+    final start = WebSocketFrame(sequence: Int64(10), injected: true);
+    client.sendFrameResults = [start, WebSocketFrame(sequence: Int64(11))];
+    final first = await source.sendFrame(
+      'ex_ws',
+      clientToServer: true,
+      opcode: 1,
+      payload: Uint8List.fromList(utf8.encode('hello')),
+      fragments: [
+        WsFrameSpec(opcode: 1, payload: Uint8List.fromList([104]), fin: false),
+        WsFrameSpec(opcode: 0, payload: Uint8List.fromList([105]), fin: true),
+      ],
+    );
+    expect(identical(first, start), isTrue);
+    expect(client.sentFragments, hasLength(2));
+    expect(client.sentFragments!.last.opcode, 0);
 
     source.dispose();
   });

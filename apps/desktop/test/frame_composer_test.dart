@@ -227,6 +227,68 @@ void main() {
     );
   });
 
+  testWidgets('sends a fragmented message as one atomic draft', (tester) async {
+    final harness = _Harness();
+    await tester.pumpWidget(harness.build());
+
+    await _enter(tester, 'abcdef');
+    await _tap(tester, const ValueKey('ws-composer-fragments'));
+    expect(
+      find.byKey(const ValueKey('ws-composer-fragment-count')),
+      findsOneWidget,
+    );
+    await tester.enterText(
+      find.descendant(
+        of: find.byKey(const ValueKey('ws-composer-fragment-count')),
+        matching: find.byType(EditableText),
+      ),
+      '3',
+    );
+    await _tap(tester, const ValueKey('ws-composer-send'));
+
+    final draft = harness.sent.single;
+    final fragments = draft.fragments!;
+    expect(fragments, hasLength(3));
+    expect(fragments.map((frame) => frame.opcode), [1, 0, 0]);
+    expect(fragments.map((frame) => frame.fin), [false, false, true]);
+    expect(
+      fragments.map((frame) => utf8.decode(frame.payload)).join(),
+      'abcdef',
+    );
+  });
+
+  testWidgets('control frames cannot be fragmented', (tester) async {
+    final harness = _Harness();
+    await tester.pumpWidget(harness.build());
+
+    await _tap(tester, const ValueKey('ws-composer-kind-ping'));
+    await _tap(tester, const ValueKey('ws-composer-fragments'));
+    await _enter(tester, 'hb');
+    await _tap(tester, const ValueKey('ws-composer-send'));
+
+    expect(harness.sent, isEmpty);
+    expect(find.textContaining('cannot be fragmented'), findsOneWidget);
+  });
+
+  testWidgets('rejects a fragment count below two', (tester) async {
+    final harness = _Harness();
+    await tester.pumpWidget(harness.build());
+
+    await _enter(tester, 'abc');
+    await _tap(tester, const ValueKey('ws-composer-fragments'));
+    await tester.enterText(
+      find.descendant(
+        of: find.byKey(const ValueKey('ws-composer-fragment-count')),
+        matching: find.byType(EditableText),
+      ),
+      '1',
+    );
+    await _tap(tester, const ValueKey('ws-composer-send'));
+
+    expect(harness.sent, isEmpty);
+    expect(find.textContaining('between 2 and'), findsOneWidget);
+  });
+
   testWidgets('⌘↵ sends and Esc closes', (tester) async {
     final harness = _Harness();
     await tester.pumpWidget(harness.build());

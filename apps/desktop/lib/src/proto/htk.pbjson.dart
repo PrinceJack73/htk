@@ -1031,6 +1031,73 @@ final $typed_data.Uint8List sendWebSocketFrameResponseDescriptor =
         'ChpTZW5kV2ViU29ja2V0RnJhbWVSZXNwb25zZRIsCgVmcmFtZRgBIAEoCzIWLmh0ay52MS5XZW'
         'JTb2NrZXRGcmFtZVIFZnJhbWU=');
 
+@$core.Deprecated('Use webSocketFrameSpecDescriptor instead')
+const WebSocketFrameSpec$json = {
+  '1': 'WebSocketFrameSpec',
+  '2': [
+    {'1': 'opcode', '3': 1, '4': 1, '5': 13, '10': 'opcode'},
+    {'1': 'payload', '3': 2, '4': 1, '5': 12, '10': 'payload'},
+    {'1': 'fin', '3': 3, '4': 1, '5': 8, '10': 'fin'},
+  ],
+};
+
+/// Descriptor for `WebSocketFrameSpec`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List webSocketFrameSpecDescriptor = $convert.base64Decode(
+    'ChJXZWJTb2NrZXRGcmFtZVNwZWMSFgoGb3Bjb2RlGAEgASgNUgZvcGNvZGUSGAoHcGF5bG9hZB'
+    'gCIAEoDFIHcGF5bG9hZBIQCgNmaW4YAyABKAhSA2Zpbg==');
+
+@$core.Deprecated('Use sendWebSocketFramesRequestDescriptor instead')
+const SendWebSocketFramesRequest$json = {
+  '1': 'SendWebSocketFramesRequest',
+  '2': [
+    {'1': 'exchange_id', '3': 1, '4': 1, '5': 9, '10': 'exchangeId'},
+    {
+      '1': 'direction',
+      '3': 2,
+      '4': 1,
+      '5': 14,
+      '6': '.htk.v1.WebSocketDirection',
+      '10': 'direction'
+    },
+    {
+      '1': 'frames',
+      '3': 3,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.WebSocketFrameSpec',
+      '10': 'frames'
+    },
+  ],
+};
+
+/// Descriptor for `SendWebSocketFramesRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List sendWebSocketFramesRequestDescriptor = $convert.base64Decode(
+    'ChpTZW5kV2ViU29ja2V0RnJhbWVzUmVxdWVzdBIfCgtleGNoYW5nZV9pZBgBIAEoCVIKZXhjaG'
+    'FuZ2VJZBI4CglkaXJlY3Rpb24YAiABKA4yGi5odGsudjEuV2ViU29ja2V0RGlyZWN0aW9uUglk'
+    'aXJlY3Rpb24SMgoGZnJhbWVzGAMgAygLMhouaHRrLnYxLldlYlNvY2tldEZyYW1lU3BlY1IGZn'
+    'JhbWVz');
+
+@$core.Deprecated('Use sendWebSocketFramesResponseDescriptor instead')
+const SendWebSocketFramesResponse$json = {
+  '1': 'SendWebSocketFramesResponse',
+  '2': [
+    {
+      '1': 'frames',
+      '3': 1,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.WebSocketFrame',
+      '10': 'frames'
+    },
+  ],
+};
+
+/// Descriptor for `SendWebSocketFramesResponse`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List sendWebSocketFramesResponseDescriptor =
+    $convert.base64Decode(
+        'ChtTZW5kV2ViU29ja2V0RnJhbWVzUmVzcG9uc2USLgoGZnJhbWVzGAEgAygLMhYuaHRrLnYxLl'
+        'dlYlNvY2tldEZyYW1lUgZmcmFtZXM=');
+
 @$core.Deprecated('Use sseEventDescriptor instead')
 const SseEvent$json = {
   '1': 'SseEvent',

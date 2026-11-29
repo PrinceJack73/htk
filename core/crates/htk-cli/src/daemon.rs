@@ -32,11 +32,12 @@ use htk_proto::v1::{
     ListSessionsRequest, ListSessionsResponse, PauseAction, PauseDirection, PausedRequest,
     RenameSessionRequest, ReplayExchangeRequest, ReplayResult, ResolvePausedRequest, RulesDocument,
     SearchExchangesRequest, SearchExchangesResponse, SendWebSocketFrameRequest,
-    SendWebSocketFrameResponse, Session, SessionControlRequest, SessionExchangesRequest,
-    SessionExchangesResponse, SessionState, SetRulesRequest, SetSettingsRequest, SettingsDocument,
-    SseEvent as ProtoSseEvent, StartSessionRequest, StopSessionRequest, StoredExchange,
-    StreamEventsRequest, Timing, UpdateFilterRequest, WebSocketDirection, WebSocketFrame,
-    WebSocketFramesRequest, WebSocketFramesResponse,
+    SendWebSocketFrameResponse, SendWebSocketFramesRequest, SendWebSocketFramesResponse, Session,
+    SessionControlRequest, SessionExchangesRequest, SessionExchangesResponse, SessionState,
+    SetRulesRequest, SetSettingsRequest, SettingsDocument, SseEvent as ProtoSseEvent,
+    StartSessionRequest, StopSessionRequest, StoredExchange, StreamEventsRequest, Timing,
+    UpdateFilterRequest, WebSocketDirection, WebSocketFrame, WebSocketFramesRequest,
+    WebSocketFramesResponse,
 };
 use tokio::net::TcpStream;
 use tokio_stream::{Stream, StreamExt};
@@ -584,9 +585,20 @@ fn live_sse_event(
     }
 }
 
-/// Cap on how long `SendWebSocketFrame` waits for the pump to write. A stalled
-/// peer must not hang a control RPC.
+/// Cap on how long `SendWebSocketFrame`/`SendWebSocketFrames` waits for the
+/// pump to write. A stalled peer must not hang a control RPC.
 const INJECTION_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn injection_error(error: htk_core::InjectError) -> Status {
+    match error {
+        htk_core::InjectError::NotLive => Status::failed_precondition(
+            "WebSocket tunnel is not live (unknown exchange or socket closed)",
+        ),
+        htk_core::InjectError::Busy => {
+            Status::resource_exhausted("WebSocket tunnel is busy; retry in a moment")
+        }
+    }
+}
 
 fn ws_frame_message(frame: &htk_core::WsFrameRow) -> WebSocketFrame {
     WebSocketFrame {
@@ -1126,14 +1138,7 @@ impl CaptureService for Daemon {
                 &request.payload,
                 request.fin,
             )
-            .map_err(|error| match error {
-                htk_core::InjectError::NotLive => Status::failed_precondition(
-                    "WebSocket tunnel is not live (unknown exchange or socket closed)",
-                ),
-                htk_core::InjectError::Busy => {
-                    Status::resource_exhausted("WebSocket tunnel is busy; retry in a moment")
-                }
-            })?;
+            .map_err(injection_error)?;
 
         let reply = tokio::time::timeout(INJECTION_TIMEOUT, receiver)
             .await
@@ -1148,7 +1153,88 @@ impl CaptureService for Daemon {
                     frame: frame.map(|captured| self.injected_frame_message(captured)),
                 }))
             }
+            // The single-frame RPC never queues more than one frame; treat a
+            // message reply defensively by returning its first frame.
+            htk_core::InjectionReply::CapturedMessage(frames) => {
+                Ok(Response::new(SendWebSocketFrameResponse {
+                    frame: frames
+                        .into_iter()
+                        .next()
+                        .map(|captured| self.injected_frame_message(captured)),
+                }))
+            }
         }
+    }
+
+    /// Inject exactly one (optionally fragmented) message. Validation happens
+    /// before the tunnel lookup, so malformed sequences are INVALID_ARGUMENT
+    /// even for a closed exchange.
+    async fn send_web_socket_frames(
+        &self,
+        request: Request<SendWebSocketFramesRequest>,
+    ) -> Result<Response<SendWebSocketFramesResponse>, Status> {
+        authorize(&request, &self.token)?;
+        let request = request.into_inner();
+        if request.exchange_id.is_empty() {
+            return Err(Status::invalid_argument("exchange_id is required"));
+        }
+        let direction = match WebSocketDirection::try_from(request.direction) {
+            Ok(WebSocketDirection::ClientToServer) => htk_core::WsDirection::ClientToServer,
+            Ok(WebSocketDirection::ServerToClient) => htk_core::WsDirection::ServerToClient,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "direction must be CLIENT_TO_SERVER or SERVER_TO_CLIENT",
+                ))
+            }
+        };
+        if request.frames.is_empty() {
+            return Err(Status::invalid_argument(
+                "frames must contain one complete message",
+            ));
+        }
+
+        let mut owned: Vec<(u8, Vec<u8>, bool)> = Vec::with_capacity(request.frames.len());
+        for (index, frame) in request.frames.iter().enumerate() {
+            let opcode = u8::try_from(frame.opcode).map_err(|_| {
+                Status::invalid_argument(format!("frame {index}: opcode must fit in one byte"))
+            })?;
+            owned.push((opcode, frame.payload.to_vec(), frame.fin));
+        }
+        let frames: Vec<htk_core::ws::OutgoingFrame<'_>> = owned
+            .iter()
+            .map(|(opcode, payload, fin)| htk_core::ws::OutgoingFrame {
+                opcode: *opcode,
+                payload,
+                fin: *fin,
+            })
+            .collect();
+        htk_core::ws::validate_outgoing_message(&frames).map_err(Status::invalid_argument)?;
+
+        let receiver = self
+            .capture
+            .ws_tunnels()
+            .send_message(&request.exchange_id, direction, &frames)
+            .map_err(injection_error)?;
+
+        let reply = tokio::time::timeout(INJECTION_TIMEOUT, receiver)
+            .await
+            .map_err(|_| {
+                Status::failed_precondition("WebSocket tunnel did not accept the message")
+            })?
+            .map_err(|_| Status::failed_precondition("WebSocket tunnel closed"))?;
+        let captured = match reply {
+            htk_core::InjectionReply::Failed => {
+                return Err(Status::failed_precondition("WebSocket tunnel closed"))
+            }
+            htk_core::InjectionReply::Captured(frame) => frame.into_iter().collect(),
+            htk_core::InjectionReply::CapturedMessage(frames) => frames,
+        };
+        Ok(Response::new(SendWebSocketFramesResponse {
+            frames: captured
+                .into_iter()
+                .map(|frame| self.injected_frame_message(frame))
+                .collect(),
+        }))
     }
 
     async fn get_sse_events(
@@ -2107,6 +2193,7 @@ fn load_or_create_token(path: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use htk_proto::v1::WebSocketFrameSpec;
 
     fn exchange(method: &str, url: &str, status: u16) -> Exchange {
         Exchange {
@@ -3204,6 +3291,130 @@ mod tests {
             .await
             .expect_err("closed");
         assert_eq!(closed.code(), tonic::Code::FailedPrecondition);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Fragmented injection validates the whole sequence before touching the
+    /// tunnel, queues it as one message and returns every captured frame.
+    #[tokio::test]
+    async fn send_web_socket_frames_validates_and_returns_the_message() {
+        let (daemon, token, dir) = test_daemon("ws-inject-fragments");
+
+        let spec = |opcode: u32, payload: &[u8], fin: bool| WebSocketFrameSpec {
+            opcode,
+            payload: payload.to_vec(),
+            fin,
+        };
+        let request = |frames: Vec<WebSocketFrameSpec>| {
+            authorized(
+                SendWebSocketFramesRequest {
+                    exchange_id: "ex_closed".to_string(),
+                    direction: WebSocketDirection::ClientToServer as i32,
+                    frames,
+                },
+                &token,
+            )
+            .expect("authorized")
+        };
+
+        // A continuation without its start, and a non-FIN last frame, are both
+        // rejected before the tunnel lookup.
+        for frames in [
+            vec![spec(0, b"tail", true)],
+            vec![spec(1, b"a", false), spec(0, b"b", false)],
+            vec![spec(1, b"a", true), spec(0, b"b", true)],
+            vec![spec(2, b"a", false), spec(1, b"b", true)],
+        ] {
+            let error = daemon
+                .send_web_socket_frames(request(frames))
+                .await
+                .expect_err("invalid sequence");
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        }
+        // Invalid UTF-8 across the fragment boundary.
+        let error = daemon
+            .send_web_socket_frames(request(vec![
+                spec(1, &[0xe2], false),
+                spec(0, &[0x28, 0xa1], true),
+            ]))
+            .await
+            .expect_err("invalid utf-8");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+
+        let valid = vec![spec(1, b"hel", false), spec(0, b"lo", true)];
+        let closed = daemon
+            .send_web_socket_frames(request(valid.clone()))
+            .await
+            .expect_err("no live tunnel");
+        assert_eq!(closed.code(), tonic::Code::FailedPrecondition);
+
+        // A live tunnel receives one injection carrying both frames.
+        let (guard, mut to_server, _to_client) =
+            daemon.capture.ws_tunnels().register("ex_frames", true);
+        let pump = tokio::spawn(async move {
+            let injection = to_server.recv().await.expect("injection");
+            assert_eq!(injection.frame_count, 2);
+            let mut rows = Vec::new();
+            for (sequence, opcode, payload) in [(0u64, 1u8, b"hello".to_vec()), (1, 0, Vec::new())]
+            {
+                rows.push(htk_core::CapturedFrame {
+                    row: htk_core::WsFrameRow {
+                        sequence,
+                        client_to_server: true,
+                        opcode,
+                        length: if sequence == 0 { 5 } else { 0 },
+                        timestamp_ms: 1,
+                        preview: payload.clone(),
+                        truncated: false,
+                        payload_blob: None,
+                        payload_truncated: false,
+                        payload_size: payload.len() as u64,
+                        payload_text: None,
+                        message_first_sequence: 0,
+                        message_bytes: 5,
+                        reassembled: true,
+                        payload_hex: None,
+                        payload_hex_truncated: false,
+                        injected: true,
+                    },
+                    payload,
+                });
+            }
+            let _ = injection
+                .reply
+                .send(htk_core::InjectionReply::CapturedMessage(rows));
+        });
+
+        let response = daemon
+            .send_web_socket_frames(
+                authorized(
+                    SendWebSocketFramesRequest {
+                        exchange_id: "ex_frames".to_string(),
+                        direction: WebSocketDirection::ClientToServer as i32,
+                        frames: valid,
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("sent")
+            .into_inner();
+        pump.await.expect("pump task");
+        assert_eq!(response.frames.len(), 2);
+        assert!(response.frames.iter().all(|frame| frame.injected));
+        assert_eq!(response.frames[0].opcode, 1);
+        assert!(response.frames[0].reassembled);
+        assert_eq!(response.frames[0].message_bytes, 5);
+        assert_eq!(response.frames[1].opcode, 0);
+        let blob = &response.frames[0].payload_blob_id;
+        assert_eq!(blob.len(), 64, "the reassembled payload is stored");
+        assert_eq!(
+            daemon.store.get_blob(blob).expect("blob"),
+            Some(b"hello".to_vec())
+        );
+        drop(guard);
 
         let _ = std::fs::remove_dir_all(dir);
     }

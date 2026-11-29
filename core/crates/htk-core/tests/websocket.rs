@@ -393,6 +393,202 @@ async fn injected_frames_relay_both_directions_and_are_captured() {
     assert!(registry.is_empty(), "no tunnel entries leak");
 }
 
+/// A fragmented message is queued and written as one unit: the origin sees the
+/// fragments in order and the capture reassembles them into one searchable
+/// message.
+#[tokio::test]
+async fn injected_fragmented_messages_reach_the_origin_and_reassemble() {
+    init_crypto();
+    let (origin_addr, mut origin_messages) = start_message_origin().await;
+    let (proxy_addr, store_dir, capture) = start_proxy_capture(None, FrameLimits::default()).await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    let request = format!(
+        "GET http://{origin_addr}/socket HTTP/1.1\r\n\
+         Host: {origin_addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    client
+        .write_all(request.as_bytes())
+        .await
+        .expect("handshake");
+    client.flush().await.expect("flush");
+    let head = read_head(&mut client).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "expected 101:\n{head}");
+    let (opcode, payload) = read_server_frame(&mut client).await;
+    assert_eq!((opcode, payload.as_slice()), (1, b"hello".as_slice()));
+
+    let store = Store::open(&store_dir).expect("open store");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exchange_id = loop {
+        if let Some(exchange) = store.recent(5).expect("recent").into_iter().next() {
+            if exchange.status == 101 {
+                break exchange.id;
+            }
+        }
+        assert!(Instant::now() < deadline, "no 101 exchange captured");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let registry = capture.ws_tunnels();
+    while !registry.is_live(&exchange_id) {
+        assert!(Instant::now() < deadline, "tunnel never registered as live");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let text = [
+        htk_core::ws::OutgoingFrame {
+            opcode: 1,
+            payload: b"hel",
+            fin: false,
+        },
+        htk_core::ws::OutgoingFrame {
+            opcode: 0,
+            payload: b"lo ",
+            fin: false,
+        },
+        htk_core::ws::OutgoingFrame {
+            opcode: 0,
+            payload: b"world",
+            fin: true,
+        },
+    ];
+    let captured =
+        inject_message(&registry, &exchange_id, WsDirection::ClientToServer, &text).await;
+    assert_eq!(captured.len(), 3);
+    assert!(captured.iter().all(|frame| frame.row.injected));
+    assert_eq!(captured[0].row.opcode, 1);
+    assert!(captured[0].row.reassembled);
+    assert_eq!(captured[0].payload, b"hello world");
+    assert_eq!(captured[0].row.message_bytes, 11);
+
+    let received = tokio::time::timeout(Duration::from_secs(2), origin_messages.recv())
+        .await
+        .expect("origin message")
+        .expect("origin channel");
+    assert_eq!(received, (1, b"hello world".to_vec()));
+    let (opcode, payload) = read_server_frame(&mut client).await;
+    assert_eq!((opcode, payload.as_slice()), (1, b"hello world".as_slice()));
+
+    // Binary fragments keep their exact bytes and reassemble for hex search.
+    let binary = [
+        htk_core::ws::OutgoingFrame {
+            opcode: 2,
+            payload: &[0xde, 0xad],
+            fin: false,
+        },
+        htk_core::ws::OutgoingFrame {
+            opcode: 0,
+            payload: &[0xbe, 0xef],
+            fin: true,
+        },
+    ];
+    let captured = inject_message(
+        &registry,
+        &exchange_id,
+        WsDirection::ClientToServer,
+        &binary,
+    )
+    .await;
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0].payload, [0xde, 0xad, 0xbe, 0xef]);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), origin_messages.recv())
+            .await
+            .expect("origin binary message")
+            .expect("origin channel"),
+        (2, vec![0xde, 0xad, 0xbe, 0xef])
+    );
+    let _ = read_server_frame(&mut client).await;
+
+    // A relayed frame written right after the injection is a separate message,
+    // never spliced between the injected fragments.
+    client
+        .write_all(&client_text_frame(b"after"))
+        .await
+        .expect("relayed frame");
+    client.flush().await.expect("flush");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), origin_messages.recv())
+            .await
+            .expect("relayed message")
+            .expect("origin channel"),
+        (1, b"after".to_vec())
+    );
+    let _ = read_server_frame(&mut client).await;
+
+    // Every injected fragment is stored and tagged; only message starts own the
+    // payload, and the full-payload index sees each message exactly once.
+    let frames = wait_for_frames(&store, &exchange_id, 9).await;
+    let injected: Vec<_> = frames.iter().filter(|frame| frame.injected).collect();
+    assert_eq!(
+        injected
+            .iter()
+            .map(|frame| frame.opcode)
+            .collect::<Vec<_>>(),
+        vec![1, 0, 0, 2, 0]
+    );
+    let injected_sequences: Vec<u64> = injected.iter().map(|frame| frame.sequence).collect();
+    // Fragments of each message are contiguous; a relayed echo may sit between
+    // the two injected messages.
+    assert_eq!(
+        &injected_sequences[..3],
+        &(injected_sequences[0]..injected_sequences[0] + 3).collect::<Vec<_>>()[..],
+        "text fragments are contiguous"
+    );
+    assert_eq!(
+        &injected_sequences[3..],
+        &(injected_sequences[3]..injected_sequences[3] + 2).collect::<Vec<_>>()[..],
+        "binary fragments are contiguous"
+    );
+    assert_eq!(injected[0].payload_size, 11);
+    assert!(injected[0].reassembled);
+    assert_eq!(injected[3].payload_size, 4);
+    let text_hit = store
+        .search_ws_frames(&exchange_id, "hello world", 10)
+        .expect("text search");
+    // The injected message and the origin's echo each match once.
+    assert_eq!(text_hit.matched, 2);
+    assert!(text_hit.frames.iter().any(|frame| frame.injected));
+    assert!(
+        text_hit
+            .frames
+            .iter()
+            .filter(|frame| frame.injected)
+            .count()
+            == 1,
+        "the fragmented message is indexed once, on its first frame"
+    );
+    let hex_hit = store
+        .search_ws_frames(&exchange_id, "deadbeef", 10)
+        .expect("hex search");
+    assert_eq!(hex_hit.matched, 2);
+    assert!(hex_hit.frames.iter().any(|frame| frame.injected));
+
+    drop(client);
+}
+
+async fn inject_message(
+    registry: &htk_core::WsTunnelRegistry,
+    exchange_id: &str,
+    direction: WsDirection,
+    frames: &[htk_core::ws::OutgoingFrame<'_>],
+) -> Vec<CapturedFrame> {
+    let receiver = registry
+        .send_message(exchange_id, direction, frames)
+        .expect("queued message");
+    match tokio::time::timeout(Duration::from_secs(5), receiver)
+        .await
+        .expect("injection reply")
+        .expect("pump replied")
+    {
+        htk_core::InjectionReply::CapturedMessage(frames) => frames,
+        other => panic!("expected a captured message, got {other:?}"),
+    }
+}
+
 async fn inject_frame(
     registry: &htk_core::WsTunnelRegistry,
     exchange_id: &str,
@@ -411,6 +607,72 @@ async fn inject_frame(
         htk_core::InjectionReply::Captured(Some(frame)) => frame,
         other => panic!("expected a captured frame, got {other:?}"),
     }
+}
+
+/// Origin that greets, reassembles fragmented client messages, reports each
+/// complete message and echoes it back as one frame.
+async fn start_message_origin() -> (SocketAddr, mpsc::UnboundedReceiver<(u8, Vec<u8>)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let addr = listener.local_addr().expect("origin addr");
+    let (sender, receiver) = mpsc::unbounded_channel();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                let _ = read_head(&mut stream).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\n\
+                          Upgrade: websocket\r\n\
+                          Connection: Upgrade\r\n\
+                          Sec-WebSocket-Accept: test-accept\r\n\r\n",
+                    )
+                    .await;
+                let _ = stream.write_all(&server_text_frame(b"hello")).await;
+                let _ = stream.flush().await;
+
+                let mut buffered = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let mut message: Option<(u8, Vec<u8>)> = None;
+                while let Ok(read) = stream.read(&mut chunk).await {
+                    if read == 0 {
+                        break;
+                    }
+                    buffered.extend_from_slice(&chunk[..read]);
+                    while let Some((opcode, payload, fin)) =
+                        take_masked_frame_with_fin(&mut buffered)
+                    {
+                        if opcode >= 8 {
+                            continue;
+                        }
+                        if opcode == 0 {
+                            if let Some((_, body)) = message.as_mut() {
+                                body.extend_from_slice(&payload);
+                            }
+                        } else {
+                            message = Some((opcode, payload));
+                        }
+                        if fin {
+                            if let Some((opcode, body)) = message.take() {
+                                let _ = sender.send((opcode, body.clone()));
+                                if body.len() < 126 {
+                                    let _ =
+                                        stream.write_all(&server_frame(opcode, &body, true)).await;
+                                    let _ = stream.flush().await;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    (addr, receiver)
 }
 
 /// Origin that greets, echoes every frame back, and reports what it received.
@@ -462,6 +724,11 @@ async fn start_echo_origin() -> (SocketAddr, mpsc::UnboundedReceiver<(u8, Vec<u8
 
 /// Remove one complete client frame from `buffer`, unmasking its payload.
 fn take_masked_frame(buffer: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
+    take_masked_frame_with_fin(buffer).map(|(opcode, payload, _)| (opcode, payload))
+}
+
+/// Like [`take_masked_frame`] but keeps the FIN bit for fragmentation tests.
+fn take_masked_frame_with_fin(buffer: &mut Vec<u8>) -> Option<(u8, Vec<u8>, bool)> {
     if buffer.len() < 2 {
         return None;
     }
@@ -493,6 +760,7 @@ fn take_masked_frame(buffer: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
         mask.copy_from_slice(&buffer[2 + extended..2 + extended + 4]);
     }
     let opcode = buffer[0] & 0x0f;
+    let fin = buffer[0] & 0x80 != 0;
     let payload = buffer[header..header + length]
         .iter()
         .enumerate()
@@ -505,7 +773,7 @@ fn take_masked_frame(buffer: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
         })
         .collect();
     buffer.drain(..header + length);
-    Some((opcode, payload))
+    Some((opcode, payload, fin))
 }
 
 #[tokio::test]

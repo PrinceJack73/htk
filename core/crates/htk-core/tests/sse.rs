@@ -12,7 +12,10 @@ use std::{
 
 use base64::Engine as _;
 use bytes::Bytes;
-use htk_core::{init_crypto, Ca, CaptureBus, ProxyConfig, SseEvent, UpstreamPool};
+use htk_core::{
+    init_crypto, Ca, CaptureBus, PauseDecision, PauseStore, ProxyConfig, RuleStore, SseEvent,
+    UpstreamPool,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -216,6 +219,131 @@ async fn h2_origin_event_stream_captures_live_events_and_final_body() {
     assert_eq!(page.events[2].preview, b"final");
 }
 
+/// A response breakpoint buffers the whole event stream before the pause is
+/// resolved. No event is emitted while buffering; once the response continues,
+/// the buffered body is parsed once and every event reaches the bus/store.
+#[tokio::test]
+async fn buffered_event_stream_emits_events_when_the_response_continues() {
+    init_crypto();
+    let dir = temp_dir("sse-buffered");
+    let (origin_addr, expected_body) = start_sse_origin().await;
+
+    let rules = RuleStore::open(&dir.join("rules.json")).expect("rules");
+    rules
+        .replace_json(
+            &serde_json::json!({
+                "rules": [
+                    {
+                        "name": "sse-pause",
+                        "host": "127.0.0.1",
+                        "path_contains": "/events",
+                        "pause_response": true
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("save rules");
+    let pause = Arc::new(PauseStore::new(Duration::from_secs(10)));
+    let ca = Arc::new(Ca::load_or_create(&dir.join("mitm-ca")).expect("MITM CA"));
+    let (proxy_addr, bus) = start_proxy_with_control(
+        &dir,
+        ca,
+        None,
+        1024 * 1024,
+        Some(Arc::new(rules)),
+        Some(Arc::clone(&pause)),
+    )
+    .await;
+    let mut live = bus.subscribe_sse();
+
+    let mut client = TcpStream::connect(proxy_addr).await.expect("proxy");
+    let request = format!(
+        "GET http://127.0.0.1:{}/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Accept: text/event-stream\r\nConnection: close\r\n\r\n",
+        origin_addr.port()
+    );
+    client.write_all(request.as_bytes()).await.expect("request");
+    client.flush().await.expect("flush");
+    let reader = tokio::spawn(async move {
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.expect("read");
+        response
+    });
+
+    let paused = wait_for_pause(&pause, "sse-pause").await;
+    assert_eq!(paused.direction, htk_core::PauseDirection::Response);
+    assert_eq!(paused.body, expected_body.as_bytes());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), live.recv())
+            .await
+            .is_err(),
+        "buffered SSE must not emit while the breakpoint is open"
+    );
+
+    pause
+        .resolve(
+            &paused.id,
+            PauseDecision {
+                continue_request: true,
+                ..Default::default()
+            },
+        )
+        .expect("resolve continue");
+
+    let mut events = Vec::new();
+    let mut exchange_id = String::new();
+    while events.len() < 3 {
+        let envelope = tokio::time::timeout(Duration::from_secs(5), live.recv())
+            .await
+            .expect("live event after continue")
+            .expect("live receiver");
+        if exchange_id.is_empty() {
+            exchange_id = envelope.exchange_id.clone();
+        }
+        assert_eq!(envelope.exchange_id, exchange_id);
+        events.push(envelope.event);
+    }
+    assert_eq!(events[0].name, "tick");
+    assert_eq!(events[0].data, b"one");
+    assert_eq!(events[1].data, b"two\nthree");
+    assert_eq!(events[2].data, b"final");
+
+    let response = reader.await.expect("reader task");
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(
+        text.ends_with(expected_body.as_str()),
+        "final body survives"
+    );
+
+    bus.flush().await;
+    let store = htk_core::Store::open(&dir.join("store")).expect("store");
+    let exchange = wait_for_exchange(&store, &exchange_id).await;
+    assert_eq!(exchange.response_body_bytes, expected_body.len());
+    let page = store
+        .sse_events(&exchange_id, 0, 100)
+        .expect("stored events");
+    assert_eq!(page.total, 3);
+    assert_eq!(page.events[0].event, "tick");
+    assert_eq!(page.events[2].preview, b"final");
+}
+
+async fn wait_for_pause(pause: &PauseStore, rule: &str) -> htk_core::PausedRequest {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(paused) = pause
+            .list()
+            .into_iter()
+            .find(|entry| entry.rule_name == rule)
+        {
+            return paused;
+        }
+        assert!(Instant::now() < deadline, "response was not paused");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn start_h2_sse_origin(ca: Arc<Ca>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -306,6 +434,17 @@ async fn start_proxy(
     upstream_tls: Option<Arc<rustls::ClientConfig>>,
     max_body_bytes: usize,
 ) -> (SocketAddr, CaptureBus) {
+    start_proxy_with_control(dir, ca, upstream_tls, max_body_bytes, None, None).await
+}
+
+async fn start_proxy_with_control(
+    dir: &Path,
+    ca: Arc<Ca>,
+    upstream_tls: Option<Arc<rustls::ClientConfig>>,
+    max_body_bytes: usize,
+    rules: Option<Arc<RuleStore>>,
+    pause: Option<Arc<PauseStore>>,
+) -> (SocketAddr, CaptureBus) {
     let probe = TcpListener::bind("127.0.0.1:0").await.expect("reserve");
     let addr = probe.local_addr().expect("addr");
     drop(probe);
@@ -323,8 +462,8 @@ async fn start_proxy(
             max_body_bytes,
             pool: Arc::new(UpstreamPool::default()),
             upstream_tls,
-            rules: None,
-            pause: None,
+            rules,
+            pause,
         })
         .await;
     });

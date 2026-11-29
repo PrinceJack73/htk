@@ -2520,7 +2520,6 @@ where
                 }
                 remaining -= chunk.len();
                 total += chunk.len();
-                feed_sse(&mut sse, &chunk);
                 payload.extend_from_slice(&chunk);
             }
         }
@@ -2550,14 +2549,18 @@ where
             let mut data = reader.read_exact_vec(size + 2).await?;
             data.truncate(size);
             total += data.len();
-            feed_sse(&mut sse, &data);
             if !overflow && payload.len() + data.len() > MAX_OVERRIDE_BODY {
                 overflow = true;
                 warn!("response body exceeds the override cap; streaming it untouched");
                 let head = h2_client_head(*status, headers, Framing::Chunked, keep_alive);
                 client.write_all(head.as_bytes()).await?;
+                // The buffered prefix is relayed now; feed it so events already
+                // complete in the prefix are not lost.
+                feed_sse(&mut sse, &payload);
             }
             if overflow {
+                // The response continues now, so streamed events can be emitted.
+                feed_sse(&mut sse, &data);
                 write_http_chunk(client, &data).await?;
             } else {
                 payload.extend_from_slice(&data);
@@ -2569,14 +2572,15 @@ where
                 break;
             }
             total += chunk.len();
-            feed_sse(&mut sse, &chunk);
             if !overflow && payload.len() + chunk.len() > MAX_OVERRIDE_BODY {
                 overflow = true;
                 warn!("response body exceeds the override cap; streaming it untouched");
                 let head = h2_client_head(*status, headers, Framing::Chunked, keep_alive);
                 client.write_all(head.as_bytes()).await?;
+                feed_sse(&mut sse, &payload);
             }
             if overflow {
+                feed_sse(&mut sse, &chunk);
                 write_http_chunk(client, &chunk).await?;
             } else {
                 payload.extend_from_slice(&chunk);
@@ -2662,6 +2666,14 @@ where
     }
     client.flush().await?;
 
+    // The body was buffered for an override or breakpoint, so buffered SSE
+    // events are not live while the pause is open. Now that the response
+    // continues, relay the final body through the parser once so every event
+    // is emitted (and stored) before the stream closes.
+    if !head_only && !no_body_status {
+        feed_sse(&mut sse, &body);
+    }
+
     let body_bytes = body.len();
     let captured = if head_only || no_body_status {
         Vec::new()
@@ -2745,14 +2757,19 @@ where
         let _ = request.reply.send(InjectionReply::Failed);
         return Err(error.into());
     }
-    let captured = crate::ws_tunnel::record_injection(
+    let frames = crate::ws_tunnel::record_injection_frames(
         parser,
         &request.wire,
         &config.capture,
         exchange_id,
         pending,
     );
-    let _ = request.reply.send(InjectionReply::Captured(captured));
+    let reply = if request.is_message() {
+        InjectionReply::CapturedMessage(frames)
+    } else {
+        InjectionReply::Captured(frames.into_iter().last())
+    };
+    let _ = request.reply.send(reply);
     Ok(())
 }
 

@@ -269,10 +269,13 @@ struct FrameBatch {
     frames: Vec<CapturedFrame>,
 }
 
-/// One flush window of parsed SSE events for a single exchange.
+/// One flush window of parsed SSE events for a single exchange. `keep` is the
+/// per-exchange stored-event cap the writer enforces by evicting the oldest
+/// rows.
 struct SseBatch {
     exchange_id: String,
     events: Vec<SseEvent>,
+    keep: usize,
 }
 
 /// Message sent to the frame writer.
@@ -816,6 +819,13 @@ impl CaptureBus {
     /// for storage. Live subscribers see the complete bounded event data;
     /// stored rows keep a 256 B preview plus a blob for the full payload.
     pub fn record_sse_event(&self, exchange_id: &str, event: SseEvent) {
+        self.record_sse_event_capped(exchange_id, event, crate::sse::MAX_EVENTS_PER_EXCHANGE);
+    }
+
+    /// Record one SSE event with an explicit stored-event cap. The parser's
+    /// sequence keeps counting past the cap; the writer evicts the oldest stored
+    /// rows so the newest `keep` events remain queryable.
+    pub fn record_sse_event_capped(&self, exchange_id: &str, event: SseEvent, keep: usize) {
         if !self.is_recording() {
             return;
         }
@@ -832,6 +842,7 @@ impl CaptureBus {
         let batch = SseBatch {
             exchange_id: exchange_id.to_string(),
             events: vec![event],
+            keep,
         };
         match &self.frame_writer {
             Some(writer) => writer.enqueue_sse(batch),
@@ -1105,7 +1116,11 @@ impl CaptureBus {
 }
 
 /// Live SSE capture for one exchange: feeds relayed response bytes through the
-/// parser, broadcasts completed events, and enforces the per-exchange event cap.
+/// parser, broadcasts completed events, and enforces the per-exchange storage
+/// cap by evicting the oldest stored rows.
+///
+/// Live subscribers always see every event, even past the cap; the stored page
+/// keeps the newest `max_events_per_exchange` rows with monotonic sequences.
 /// Creating one only when the response is an event stream keeps the hot path
 /// free of parser state for ordinary responses.
 pub struct SseCapture {
@@ -1114,7 +1129,7 @@ pub struct SseCapture {
     parser: SseParser,
     limits: SseLimits,
     emitted: u64,
-    dropped: u64,
+    evicted: u64,
     warned: bool,
     events: Vec<SseEvent>,
 }
@@ -1127,7 +1142,7 @@ impl SseCapture {
             parser: SseParser::new(limits),
             limits,
             emitted: 0,
-            dropped: 0,
+            evicted: 0,
             warned: false,
             events: Vec::new(),
         }
@@ -1148,30 +1163,38 @@ impl SseCapture {
         self.emit_pending();
     }
 
-    /// Events dropped after [`SseLimits::max_events_per_exchange`].
-    pub fn dropped(&self) -> u64 {
-        self.dropped
+    /// Events evicted from storage after [`SseLimits::max_events_per_exchange`].
+    /// They were still broadcast live.
+    pub fn evicted(&self) -> u64 {
+        self.evicted
     }
 
     fn emit_pending(&mut self) {
         if self.events.is_empty() {
             return;
         }
+        let cap = self.limits.max_events_per_exchange;
         for event in self.events.drain(..) {
-            if self.emitted >= self.limits.max_events_per_exchange as u64 {
-                self.dropped = self.dropped.saturating_add(1);
+            let over_cap = self.emitted >= cap as u64;
+            self.emitted += 1;
+            if over_cap {
+                self.evicted = self.evicted.saturating_add(1);
                 if !self.warned {
                     self.warned = true;
                     tracing::warn!(
                         exchange = %self.exchange_id,
-                        cap = self.limits.max_events_per_exchange,
-                        "SSE event cap reached; further events are dropped"
+                        cap,
+                        "SSE event cap reached; evicting the oldest stored events"
                     );
                 }
-                continue;
             }
-            self.emitted += 1;
-            self.bus.record_sse_event(&self.exchange_id, event);
+            // 0 disables trimming, so a stream that never reaches the cap pays
+            // no trim query per flush.
+            self.bus.record_sse_event_capped(
+                &self.exchange_id,
+                event,
+                if over_cap { cap } else { 0 },
+            );
         }
     }
 }
@@ -1356,8 +1379,9 @@ fn commit_frames_now(store: &Store, batches: Vec<FrameBatch>) {
 /// insert every row batch in one transaction. An empty payload needs no blob
 /// (the inline preview is empty too, and `data_size` stays 0).
 fn commit_sse_now(store: &Store, batches: Vec<SseBatch>) {
-    let mut rows: Vec<(String, Vec<SseEventRow>)> = Vec::with_capacity(batches.len());
+    let mut rows: Vec<(String, Vec<SseEventRow>, usize)> = Vec::with_capacity(batches.len());
     for batch in batches {
+        let keep = batch.keep;
         let mut event_rows = Vec::with_capacity(batch.events.len());
         for event in batch.events {
             let preview = event.preview(SSE_PREVIEW_BYTES);
@@ -1385,11 +1409,25 @@ fn commit_sse_now(store: &Store, batches: Vec<SseBatch>) {
                 timestamp_ms: event.timestamp_ms,
             });
         }
-        rows.push((batch.exchange_id, event_rows));
+        rows.push((batch.exchange_id, event_rows, keep));
     }
 
-    if let Err(error) = store.insert_sse_events_batch(&rows) {
-        tracing::warn!(%error, exchanges = rows.len(), "store SSE events failed");
+    let mut keeps: Vec<(String, usize)> = Vec::with_capacity(rows.len());
+    let payloads: Vec<(String, Vec<SseEventRow>)> = rows
+        .into_iter()
+        .map(|(exchange_id, events, keep)| {
+            keeps.push((exchange_id.clone(), keep));
+            (exchange_id, events)
+        })
+        .collect();
+    let count = payloads.len();
+    if let Err(error) = store.insert_sse_events_batch(&payloads) {
+        tracing::warn!(%error, exchanges = count, "store SSE events failed");
+    }
+    for (exchange_id, keep) in keeps {
+        if let Err(error) = store.trim_sse_events(&exchange_id, keep) {
+            tracing::warn!(%error, exchange = %exchange_id, "trim SSE events failed");
+        }
     }
 }
 
@@ -1947,6 +1985,97 @@ mod tests {
         assert_eq!(
             store.get_blob(&id).expect("read body"),
             Some(b"bye body".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_cap_evicts_the_oldest_stored_events_but_streams_every_event() {
+        let dir = temp_dir("sse-cap");
+        let store_dir = dir.join("store");
+        let bus = CaptureBus::open_with_store(&dir.join("capture.jsonl"), &store_dir).expect("bus");
+        bus.start_session("sse-cap").expect("session");
+        let mut live = bus.subscribe_sse();
+        let limits = SseLimits {
+            max_events_per_exchange: 3,
+            ..SseLimits::default()
+        };
+        let mut capture = SseCapture::new(bus.clone(), "ex_cap", limits);
+
+        for index in 0..5u64 {
+            capture.push(format!("data: event-{index}\n\n").as_bytes());
+        }
+        capture.finish();
+        assert_eq!(capture.evicted(), 2, "two events were evicted from storage");
+
+        // Live subscribers saw all five, including the evicted ones.
+        for index in 0..5u64 {
+            let envelope = live.recv().await.expect("live event");
+            assert_eq!(envelope.event.sequence, index);
+            assert_eq!(envelope.event.data, format!("event-{index}").into_bytes());
+        }
+
+        bus.flush().await;
+        let store = Store::open(&store_dir).expect("store");
+        let page = store.sse_events("ex_cap", 0, 100).expect("events");
+        assert_eq!(page.total, 3);
+        assert_eq!(
+            page.events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![2, 3, 4],
+            "stored sequences are a monotonic suffix"
+        );
+        assert_eq!(page.events[0].preview, b"event-2");
+    }
+
+    #[test]
+    fn trim_sse_events_keeps_a_monotonic_suffix_and_collects_blobs() {
+        let dir = temp_dir("sse-trim");
+        let store = Store::open(&dir.join("store")).expect("store");
+        let rows: Vec<SseEventRow> = (0..6)
+            .map(|sequence| {
+                let data = format!("row-{sequence}");
+                let blob = store.put_blob(data.as_bytes()).expect("blob");
+                SseEventRow {
+                    sequence,
+                    event: "message".to_string(),
+                    id: String::new(),
+                    retry: None,
+                    preview: data.as_bytes().to_vec(),
+                    data_blob: Some(blob.id),
+                    data_size: blob.size,
+                    data_bytes: data.len() as u64,
+                    truncated: false,
+                    timestamp_ms: sequence as i64,
+                }
+            })
+            .collect();
+        store
+            .insert_sse_events("ex_trim", &rows)
+            .expect("insert events");
+        let evicted_blob = rows[0].data_blob.clone().expect("blob");
+
+        assert_eq!(store.trim_sse_events("ex_trim", 2).expect("trim"), 4);
+        let page = store.sse_events("ex_trim", 0, 100).expect("events");
+        assert_eq!(page.total, 2);
+        assert_eq!(
+            page.events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        assert_eq!(
+            store.get_blob(&evicted_blob).expect("evicted blob"),
+            None,
+            "blobs only the evicted rows referenced are removed"
+        );
+        // Re-trimming below the current count is a no-op.
+        assert_eq!(store.trim_sse_events("ex_trim", 10).expect("trim"), 0);
+        assert_eq!(
+            store.sse_events("ex_trim", 0, 100).expect("events").total,
+            2
         );
     }
 

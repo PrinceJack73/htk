@@ -66,6 +66,23 @@ class WsFramePage {
 /// Mirrors `htk_core::MAX_INJECT_PAYLOAD` (the capture ceiling).
 const int defaultMaxFramePayloadBytes = 64 * 1024 * 1024;
 
+/// One frame of a fragmented message sent through `SendWebSocketFrames`.
+///
+/// The daemon requires exactly one message: the first frame carries text (1) or
+/// binary (2), every following frame is a continuation (0), and only the last
+/// sets [fin].
+class WsFrameSpec {
+  const WsFrameSpec({
+    required this.opcode,
+    required this.payload,
+    required this.fin,
+  });
+
+  final int opcode;
+  final Uint8List payload;
+  final bool fin;
+}
+
 /// Stored Server-Sent Events for one exchange plus the total event count.
 class SseEventPage {
   const SseEventPage({required this.events, required this.total});
@@ -138,6 +155,33 @@ abstract class CaptureClient {
     throw UnsupportedError(
       'SendWebSocketFrame is not supported by this client',
     );
+  }
+
+  /// Inject one message, possibly fragmented, into a live tunnel. Returns every
+  /// captured frame in wire order (the first carries the reassembled payload).
+  ///
+  /// The default keeps older clients working for single-frame sends; a
+  /// fragmented list requires a client that implements the RPC.
+  Future<List<WebSocketFrame>> sendWsFrames(
+    String exchangeId, {
+    required bool clientToServer,
+    required List<WsFrameSpec> frames,
+  }) async {
+    if (frames.length != 1) {
+      throw UnsupportedError(
+        'Fragmented SendWebSocketFrames is not supported by this client',
+      );
+    }
+    final frame = frames.single;
+    final captured = await sendWsFrame(
+      exchangeId,
+      clientToServer: clientToServer,
+      opcode: frame.opcode,
+      payload: frame.payload,
+      fin: frame.fin,
+      masked: clientToServer,
+    );
+    return captured == null ? const [] : [captured];
   }
 
   /// Stored SSE events for one exchange, oldest first.
@@ -464,6 +508,32 @@ class HtkClient implements CaptureClient {
       options: _options,
     );
     return response.hasFrame() ? response.frame : null;
+  }
+
+  @override
+  Future<List<WebSocketFrame>> sendWsFrames(
+    String exchangeId, {
+    required bool clientToServer,
+    required List<WsFrameSpec> frames,
+  }) async {
+    final response = await _stub.sendWebSocketFrames(
+      SendWebSocketFramesRequest(
+        exchangeId: exchangeId,
+        direction: clientToServer
+            ? WebSocketDirection.WEB_SOCKET_DIRECTION_CLIENT_TO_SERVER
+            : WebSocketDirection.WEB_SOCKET_DIRECTION_SERVER_TO_CLIENT,
+        frames: [
+          for (final frame in frames)
+            WebSocketFrameSpec(
+              opcode: frame.opcode,
+              payload: frame.payload,
+              fin: frame.fin,
+            ),
+        ],
+      ),
+      options: _options,
+    );
+    return response.frames;
   }
 
   @override
