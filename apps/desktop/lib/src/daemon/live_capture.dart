@@ -5,6 +5,7 @@
 library;
 
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -60,7 +61,11 @@ class _LiveExchange {
 }
 
 class LiveCaptureSource extends ChangeNotifier {
-  LiveCaptureSource(this.client, {this.exportDirectory});
+  LiveCaptureSource(
+    this.client, {
+    this.exportDirectory,
+    this.notificationWindow = const Duration(milliseconds: 33),
+  });
 
   final CaptureClient client;
 
@@ -68,10 +73,24 @@ class LiveCaptureSource extends ChangeNotifier {
   /// missing), falling back to `$HOME`; tests inject a temp directory.
   final String? exportDirectory;
 
+  /// Coalescing window for event-driven row updates. The first event in a
+  /// window notifies immediately (on a microtask) so a single event is still
+  /// visible after one pump; later events in the window share one notification.
+  final Duration notificationWindow;
+
   final List<String> _order = [];
   final Map<String, _LiveExchange> _exchanges = {};
   final Map<String, int> _index = {};
   final List<CapturedExchange> _rows = [];
+
+  /// Stable read-only view of [_rows] so getters never copy the whole list.
+  late final UnmodifiableListView<CapturedExchange> _rowsView =
+      UnmodifiableListView(_rows);
+
+  /// Bumped whenever a row is added, replaced or reset. Lets the screen cache
+  /// a filtered projection without losing updates to rows mutated in place.
+  int _revision = 0;
+  int get revision => _revision;
 
   StreamSubscription<CaptureEvent>? _subscription;
   String? sessionId;
@@ -202,6 +221,7 @@ class LiveCaptureSource extends ChangeNotifier {
     _exchanges[exchange.id] = exchange;
     _order.add(exchange.id);
     _rows.add(_rowFor(exchange));
+    _revision++;
   }
 
   static Future<LiveCaptureSource> connect({String? host, int? port}) async {
@@ -316,6 +336,7 @@ class LiveCaptureSource extends ChangeNotifier {
     _exchanges.clear();
     _index.clear();
     _rows.clear();
+    _revision++;
   }
 
   /// WebSocket frames recorded for an exchange (captured up to ~500 ms ago).
@@ -456,7 +477,7 @@ class LiveCaptureSource extends ChangeNotifier {
     return safe.isEmpty ? 'session' : safe;
   }
 
-  List<CapturedExchange> get rows => List.unmodifiable(_rows);
+  List<CapturedExchange> get rows => _rowsView;
 
   String? get selectedId =>
       selected >= 0 && selected < _order.length ? _order[selected] : null;
@@ -564,7 +585,8 @@ class LiveCaptureSource extends ChangeNotifier {
         _exchanges[exchange.id] = exchange;
         _order.add(exchange.id);
         _rows.add(_rowFor(exchange));
-        notifyListeners();
+        _revision++;
+        _notifySoon();
       case CaptureEvent_Event.headers:
         final headers = event.headers;
         final exchange = _exchanges[headers.exchangeId];
@@ -573,7 +595,7 @@ class LiveCaptureSource extends ChangeNotifier {
         exchange.responseHeaders = _toMap(headers.responseHeaders);
         exchange.status = headers.statusCode;
         _refreshRow(exchange);
-        notifyListeners();
+        _notifySoon();
       case CaptureEvent_Event.completed:
         final completed = event.completed;
         final exchange = _exchanges[completed.exchangeId];
@@ -604,10 +626,10 @@ class LiveCaptureSource extends ChangeNotifier {
             _order[selected] == exchange.id) {
           unawaited(select(selected));
         }
-        notifyListeners();
+        _notifySoon();
       case CaptureEvent_Event.stats:
         droppedEvents += event.stats.droppedEvents;
-        notifyListeners();
+        _notifySoon();
       default:
         break;
     }
@@ -617,6 +639,7 @@ class LiveCaptureSource extends ChangeNotifier {
     final index = _index[exchange.id];
     if (index == null) return;
     _rows[index] = _rowFor(exchange);
+    _revision++;
   }
 
   CapturedExchange _rowFor(_LiveExchange exchange) {
@@ -676,12 +699,67 @@ class LiveCaptureSource extends ChangeNotifier {
     }
   }
 
+  bool _pendingNotification = false;
+  bool _notificationScheduled = false;
+  Timer? _notificationTimer;
+
+  /// Queue a row-update notification.
+  ///
+  /// The first call in a window flushes on a microtask (so one test event is
+  /// visible after a single pump). Further calls inside [notificationWindow]
+  /// only set a flag; the timer flushes them together. This keeps a burst of
+  /// events to at most one rebuild per window without delaying the first row.
+  void _notifySoon() {
+    if (_disposed) return;
+    _pendingNotification = true;
+    if (_notificationScheduled) return;
+    _notificationScheduled = true;
+    scheduleMicrotask(_flushFirst);
+  }
+
+  void _flushFirst() {
+    if (_disposed) return;
+    _flushNotification();
+    _startWindow();
+  }
+
+  void _startWindow() {
+    _notificationTimer?.cancel();
+    _notificationTimer = Timer(notificationWindow, _endWindow);
+  }
+
+  void _endWindow() {
+    _notificationTimer = null;
+    _notificationScheduled = false;
+    if (_disposed) return;
+    if (_pendingNotification) _notifySoon();
+  }
+
+  void _flushNotification() {
+    if (!_pendingNotification) return;
+    _pendingNotification = false;
+    notifyListeners();
+  }
+
+  /// Flush a coalesced row update immediately. Tests use this when they do
+  /// not want to wait for the window; the screen never calls it.
+  void flushPendingNotifications() {
+    if (_disposed) return;
+    _notificationTimer?.cancel();
+    _notificationTimer = null;
+    _notificationScheduled = false;
+    _flushNotification();
+  }
+
   bool _disposed = false;
 
   @override
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _notificationTimer?.cancel();
+    _notificationTimer = null;
+    _pendingNotification = false;
     _subscription?.cancel();
     unawaited(client.close());
     super.dispose();

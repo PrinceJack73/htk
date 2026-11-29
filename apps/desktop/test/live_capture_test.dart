@@ -9,6 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:htk_desktop/design/icons.dart';
 import 'package:htk_desktop/design/primitives.dart';
 import 'package:htk_desktop/design/tokens.dart';
+import 'package:htk_desktop/screens/capture_row.dart';
 import 'package:htk_desktop/screens/live_capture_screen.dart';
 import 'package:htk_desktop/src/daemon/daemon_launcher.dart';
 import 'package:htk_desktop/screens/paused_overlay.dart';
@@ -456,6 +457,22 @@ List<StoredExchange> _storedRows(int count) => [
     ),
 ];
 
+/// Mixed methods/statuses so the 50k list exercises filtering and selection.
+List<StoredExchange> _perfStoredRows(int count) => [
+  for (var i = 0; i < count; i++)
+    StoredExchange(
+      id: 'ex_$i',
+      startedAtUnixMs: Int64(1764342000000 + i * 1000),
+      method: i % 10 == 0 ? 'POST' : 'GET',
+      url: 'https://api.example.com/item/$i',
+      status: i % 10 == 0 ? 500 : 200,
+      durationMs: Int64(12),
+      responseBodyBytes: Int64(5),
+      requestHeaders: [Header(name: 'accept', value: '*/*')],
+      responseHeaders: [Header(name: 'content-type', value: 'text/plain')],
+    ),
+];
+
 PausedRequest _pausedRequest(String id) => PausedRequest(
   id: id,
   method: 'POST',
@@ -509,6 +526,64 @@ void main() {
     expect(client.paused, isFalse);
 
     source.dispose();
+  });
+
+  test('coalesces a burst of live events into one notification', () async {
+    final client = _FakeClient();
+    // A long window makes the burst deterministic: the only notification is
+    // the leading microtask flush.
+    final source = LiveCaptureSource(
+      client,
+      notificationWindow: const Duration(minutes: 1),
+    );
+    await source.start();
+
+    var notifications = 0;
+    source.addListener(() => notifications++);
+
+    for (var i = 0; i < 250; i++) {
+      client.controller.add(_started('ex_burst_$i', 'GET', 'https://a.test/$i'));
+    }
+    await _pumpQueue();
+
+    expect(source.rows, hasLength(250));
+    expect(notifications, 1);
+
+    // Events inside the same window stay pending until the window or an
+    // explicit flush, so a steady stream is coalesced too.
+    client.controller.add(_started('ex_late', 'GET', 'https://a.test/late'));
+    await _pumpQueue();
+    expect(source.rows, hasLength(251));
+    expect(notifications, 1);
+
+    source.flushPendingNotifications();
+    expect(notifications, 2);
+
+    // Nothing is left to flush.
+    source.flushPendingNotifications();
+    expect(notifications, 2);
+
+    source.dispose();
+  });
+
+  test('dispose cancels a pending coalesced notification', () async {
+    final client = _FakeClient();
+    final source = LiveCaptureSource(
+      client,
+      notificationWindow: const Duration(milliseconds: 5),
+    );
+    await source.start();
+
+    var notifications = 0;
+    source.addListener(() => notifications++);
+    client.controller.add(_started('ex_pending', 'GET', 'https://a.test/x'));
+    await _pumpQueue();
+    final afterLeadingFlush = notifications;
+    source.dispose();
+
+    // The window timer is cancelled; the closed stream cannot deliver more.
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(notifications, afterLeadingFlush);
   });
 
   test('loads stored exchanges and exposes the active session', () async {
@@ -591,6 +666,97 @@ void main() {
     expect(File(path).readAsStringSync(), utf8.decode(client.exportBytes));
 
     source.dispose();
+  });
+
+  testWidgets('a single live event is visible after pumping', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    // Keep the window open so only the leading microtask flush can make the
+    // row visible; this is the "single event must still show up" guarantee.
+    final source = LiveCaptureSource(
+      client,
+      notificationWindow: const Duration(minutes: 1),
+    );
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    client.controller.add(
+      _started('ex_single', 'GET', 'https://api.example.com/single'),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.textContaining('api.example.com/single'), findsOneWidget);
+    expect(find.text('1 requests'), findsWidgets);
+  });
+
+  testWidgets('50k live rows stay virtualised through filter and selection', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final stopwatch = Stopwatch()..start();
+    final client = _FakeClient()..storedExchanges = _perfStoredRows(50000);
+    final source = LiveCaptureSource(client);
+    await source.start();
+    expect(source.rows, hasLength(50000));
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    int builtRows() =>
+        find.byType(CaptureRow, skipOffstage: false).evaluate().length;
+
+    expect(builtRows(), lessThan(200));
+    expect(find.text('50000 / 50000'), findsOneWidget);
+
+    // Method filter: one pass over 50k rows, still only a viewport of widgets.
+    await tester.tap(find.byKey(const ValueKey('filter-method-post')));
+    await tester.pump();
+    expect(find.text('5000 / 50000'), findsOneWidget);
+    expect(builtRows(), lessThan(200));
+
+    // Selection works on a filtered projection and keeps the source index.
+    await tester.tap(find.textContaining('/item/0').first);
+    await tester.pump();
+    await tester.pump();
+    expect(source.selected, 0);
+    expect(find.text('No request selected'), findsNothing);
+
+    // A filter that hides the selected row clears the selection.
+    await tester.tap(find.byKey(const ValueKey('filter-method-get')));
+    await tester.pump();
+    await tester.pump();
+    expect(source.selected, -1);
+    expect(find.text('No request selected'), findsOneWidget);
+
+    // Clearing restores the full 50k list; a jump to the end builds the last
+    // row without materialising the 49,999 rows above it.
+    await tester.tap(find.byKey(const ValueKey('capture-filter-clear')));
+    await tester.pump();
+    final scrollable = find.descendant(
+      of: find.byKey(const ValueKey('capture-list')),
+      matching: find.byType(Scrollable),
+    );
+    final state = tester.state<ScrollableState>(scrollable.first);
+    state.position.jumpTo(state.position.maxScrollExtent);
+    await tester.pump();
+    expect(find.textContaining('/item/49999'), findsOneWidget);
+    expect(builtRows(), lessThan(200));
+
+    stopwatch.stop();
+    expect(stopwatch.elapsed, lessThan(const Duration(seconds: 5)));
   });
 
   testWidgets('renames, exports and deletes a historical session', (

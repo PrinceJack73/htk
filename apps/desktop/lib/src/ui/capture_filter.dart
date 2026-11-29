@@ -97,43 +97,109 @@ class CaptureFilter {
       _matchesStatus(exchange.status) &&
       _matchesHost(exchange.host);
 
-  bool _matchesMethod(String value) {
-    final upper = value.toUpperCase();
-    return switch (method) {
+  bool _matchesMethod(String value) => _methodMatches(value, method);
+
+  static bool _methodMatches(String value, CaptureMethodFilter filter) {
+    return switch (filter) {
       CaptureMethodFilter.any => true,
-      CaptureMethodFilter.get => upper == 'GET',
-      CaptureMethodFilter.post => upper == 'POST',
-      CaptureMethodFilter.put => upper == 'PUT',
-      CaptureMethodFilter.patch => upper == 'PATCH',
-      CaptureMethodFilter.delete => upper == 'DELETE',
+      CaptureMethodFilter.get => _equalsIgnoreCase(value, 'GET'),
+      CaptureMethodFilter.post => _equalsIgnoreCase(value, 'POST'),
+      CaptureMethodFilter.put => _equalsIgnoreCase(value, 'PUT'),
+      CaptureMethodFilter.patch => _equalsIgnoreCase(value, 'PATCH'),
+      CaptureMethodFilter.delete => _equalsIgnoreCase(value, 'DELETE'),
       CaptureMethodFilter.other =>
-        upper != 'GET' &&
-            upper != 'POST' &&
-            upper != 'PUT' &&
-            upper != 'PATCH' &&
-            upper != 'DELETE',
+        !_equalsIgnoreCase(value, 'GET') &&
+            !_equalsIgnoreCase(value, 'POST') &&
+            !_equalsIgnoreCase(value, 'PUT') &&
+            !_equalsIgnoreCase(value, 'PATCH') &&
+            !_equalsIgnoreCase(value, 'DELETE'),
     };
   }
 
-  bool _matchesStatus(int value) => switch (status) {
-    CaptureStatusFilter.any => true,
-    CaptureStatusFilter.success => value >= 200 && value < 300,
-    CaptureStatusFilter.redirect => value >= 300 && value < 400,
-    CaptureStatusFilter.clientError => value >= 400 && value < 500,
-    CaptureStatusFilter.serverError => value >= 500 && value < 600,
-  };
+  bool _matchesStatus(int value) => _statusMatches(value, status);
 
-  bool _matchesHost(String value) {
-    final term = hostTerm.toLowerCase();
-    return term.isEmpty || value.toLowerCase().contains(term);
+  static bool _statusMatches(int value, CaptureStatusFilter filter) {
+    return switch (filter) {
+      CaptureStatusFilter.any => true,
+      CaptureStatusFilter.success => value >= 200 && value < 300,
+      CaptureStatusFilter.redirect => value >= 300 && value < 400,
+      CaptureStatusFilter.clientError => value >= 400 && value < 500,
+      CaptureStatusFilter.serverError => value >= 500 && value < 600,
+    };
+  }
+
+  bool _matchesHost(String value) =>
+      _hostMatches(value, hostTerm.toLowerCase());
+
+  static bool _hostMatches(String value, String term) {
+    if (term.isEmpty) return true;
+    if (_isAscii(term)) return _containsIgnoreCase(value, term);
+    return value.toLowerCase().contains(term);
+  }
+
+  /// Case-insensitive compare for the short, ASCII HTTP method names, without
+  /// allocating an upper-case copy per row.
+  static bool _equalsIgnoreCase(String value, String upper) {
+    if (value.length != upper.length) return false;
+    for (var i = 0; i < value.length; i++) {
+      var code = value.codeUnitAt(i);
+      if (code >= 0x61 && code <= 0x7a) code -= 0x20;
+      if (code != upper.codeUnitAt(i)) return false;
+    }
+    return true;
+  }
+
+  static bool _isAscii(String value) {
+    for (var i = 0; i < value.length; i++) {
+      if (value.codeUnitAt(i) > 0x7f) return false;
+    }
+    return true;
+  }
+
+  /// Contains for a lower-case ASCII needle, folding ASCII case in the
+  /// haystack. Hosts are DNS names in practice, so this avoids a lower-case
+  /// allocation per row; non-ASCII terms fall back to [String.toLowerCase].
+  static bool _containsIgnoreCase(String value, String lowerNeedle) {
+    final needleLength = lowerNeedle.length;
+    if (needleLength == 0) return true;
+    final last = value.length - needleLength;
+    for (var start = 0; start <= last; start++) {
+      var matches = true;
+      for (var i = 0; i < needleLength; i++) {
+        var code = value.codeUnitAt(start + i);
+        if (code >= 0x41 && code <= 0x5a) code += 0x20;
+        if (code != lowerNeedle.codeUnitAt(i)) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) return true;
+    }
+    return false;
   }
 
   /// Filter [rows] while preserving each row's source index.
+  ///
+  /// One pass, with the active dimensions hoisted out of the loop so a 50k-row
+  /// list does not rebuild match state (or lower-case a host) per row.
   List<IndexedCapture> applyIndexed(List<CapturedExchange> rows) {
     final result = <IndexedCapture>[];
+    final methodFilter = method;
+    final statusFilter = status;
+    final term = hostTerm.toLowerCase();
+    final checkHost = term.isNotEmpty;
+    final asciiTerm = checkHost && _isAscii(term);
     for (var index = 0; index < rows.length; index++) {
       final row = rows[index];
-      if (matches(row)) result.add(IndexedCapture(index, row));
+      if (!_methodMatches(row.method, methodFilter)) continue;
+      if (!_statusMatches(row.status, statusFilter)) continue;
+      if (checkHost &&
+          !(asciiTerm
+              ? _containsIgnoreCase(row.host, term)
+              : row.host.toLowerCase().contains(term))) {
+        continue;
+      }
+      result.add(IndexedCapture(index, row));
     }
     return result;
   }

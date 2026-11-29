@@ -79,7 +79,6 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   LiveCaptureSource? _source;
   String? _error;
   bool _connecting = true;
-  bool _follow = true;
   late final SystemIntegration _system = widget.system ?? MacosSystem();
   bool _setupOpen = false;
   bool _setupBusy = false;
@@ -122,6 +121,29 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   int _lastRowCount = 0;
   final ScrollController _scroll = ScrollController();
   final TextEditingController _searchController = TextEditingController();
+
+  /// Rebuild scopes: live row updates touch the list, command bar and status
+  /// bar, not the inspector. Follow only rebuilds the command-bar toggle.
+  final ValueNotifier<int> _listRevision = ValueNotifier<int>(0);
+  final ValueNotifier<int> _inspectorRevision = ValueNotifier<int>(0);
+  final ValueNotifier<bool> _follow = ValueNotifier<bool>(true);
+
+  /// Last inspector inputs; used to skip inspector rebuilds for row bursts
+  /// that do not change the selected exchange.
+  String? _inspectorId;
+  CapturedExchange? _inspectorExchange;
+  bool _inspectorBodyLoading = false;
+  String? _inspectorBodyError;
+  Uint8List? _inspectorBodyBytes;
+  bool _inspectorRequestBodyLoading = false;
+  String? _inspectorRequestBodyError;
+  Uint8List? _inspectorRequestBodyBytes;
+
+  /// Cached filtered projection keyed by source revision and filter.
+  LiveCaptureSource? _filterCacheSource;
+  CaptureFilter? _filterCacheFilter;
+  int _filterCacheRevision = -1;
+  List<IndexedCapture>? _filterCache;
 
   /// Client-side filter over whatever rows the source currently holds.
   CaptureFilter _filter = const CaptureFilter();
@@ -257,18 +279,21 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   }
 
   void _onSourceChanged() {
+    if (!mounted) return;
     _syncBodyExchange();
     if (_source?.connected == false) {
       unawaited(_checkOrphanProxy());
     }
     _syncPausePolling();
-    final count = _filter.isActive
-        ? _filteredRows.length
-        : (_source?.rows.length ?? 0);
+    final source = _source;
+    final filtered = _filter.isActive ? _filteredRows : null;
+    final count = filtered?.length ?? source?.rows.length ?? 0;
     final grew = count > _lastRowCount;
     _lastRowCount = count;
-    if (mounted) setState(() {});
-    if (grew && _follow && _scroll.hasClients) {
+    // Live row bursts rebuild the list, command bar and status bar only.
+    _listRevision.value++;
+    _refreshInspectorIfNeeded();
+    if (grew && _follow.value && _scroll.hasClients) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!_scroll.hasClients) return;
         _scroll.jumpTo(_scroll.position.maxScrollExtent);
@@ -277,10 +302,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     // A row can stop matching while it is selected (a status arriving for an
     // in-flight exchange, for example). Clear the selection once the frame
     // that hid it has been built.
-    if (!_filter.isActive) return;
-    final visible = _filteredRows;
-    final selected = _source?.selected ?? -1;
-    if (selected >= 0 && !visible.any((entry) => entry.index == selected)) {
+    if (filtered == null) return;
+    final selected = source?.selected ?? -1;
+    if (selected >= 0 && !filtered.any((entry) => entry.index == selected)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         final source = _source;
@@ -292,8 +316,56 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     }
   }
 
-  List<IndexedCapture> get _filteredRows =>
-      _filter.applyIndexed(_source?.rows ?? const []);
+  /// Rebuild the inspector only when its inputs changed. Row bursts leave the
+  /// selected exchange untouched, so they no longer rebuild the body viewer.
+  void _refreshInspectorIfNeeded() {
+    final source = _source;
+    final id = source?.selectedId;
+    final exchange = source?.selectedExchange;
+    final bodyLoading = source?.selectedBodyLoading ?? false;
+    final bodyError = source?.selectedBodyError;
+    final bodyBytes = source?.selectedBodyBytes;
+    final requestLoading = source?.selectedRequestBodyLoading ?? false;
+    final requestError = source?.selectedRequestBodyError;
+    final requestBytes = source?.selectedRequestBodyBytes;
+    final changed =
+        id != _inspectorId ||
+        !identical(exchange, _inspectorExchange) ||
+        bodyLoading != _inspectorBodyLoading ||
+        bodyError != _inspectorBodyError ||
+        !identical(bodyBytes, _inspectorBodyBytes) ||
+        requestLoading != _inspectorRequestBodyLoading ||
+        requestError != _inspectorRequestBodyError ||
+        !identical(requestBytes, _inspectorRequestBodyBytes);
+    if (!changed) return;
+    _inspectorId = id;
+    _inspectorExchange = exchange;
+    _inspectorBodyLoading = bodyLoading;
+    _inspectorBodyError = bodyError;
+    _inspectorBodyBytes = bodyBytes;
+    _inspectorRequestBodyLoading = requestLoading;
+    _inspectorRequestBodyError = requestError;
+    _inspectorRequestBodyBytes = requestBytes;
+    _inspectorRevision.value++;
+  }
+
+  List<IndexedCapture> get _filteredRows {
+    final source = _source;
+    if (source == null) return const [];
+    final cached = _filterCache;
+    if (cached != null &&
+        identical(_filterCacheSource, source) &&
+        _filterCacheRevision == source.revision &&
+        _filterCacheFilter == _filter) {
+      return cached;
+    }
+    final result = _filter.applyIndexed(source.rows);
+    _filterCacheSource = source;
+    _filterCacheFilter = _filter;
+    _filterCacheRevision = source.revision;
+    _filterCache = result;
+    return result;
+  }
 
   /// Poll the daemon for breakpoints while connected so the rail badge stays
   /// current and a new pause can open the panel on its own. The timer stops on
@@ -375,7 +447,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     setState(() => _filter = next);
     if (!next.isActive) {
       _lastRowCount = _source?.rows.length ?? 0;
-      if (_follow && _scroll.hasClients) {
+      if (_follow.value && _scroll.hasClients) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted && _scroll.hasClients) {
             _scroll.jumpTo(_scroll.position.maxScrollExtent);
@@ -390,7 +462,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     if (selected >= 0 && !visible.any((entry) => entry.index == selected)) {
       unawaited(_source?.select(-1) ?? Future<void>.value());
     }
-    if (_follow && _scroll.hasClients) {
+    if (_follow.value && _scroll.hasClients) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _scroll.hasClients) {
           _scroll.jumpTo(_scroll.position.maxScrollExtent);
@@ -499,6 +571,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _scroll.dispose();
     _searchFocus.dispose();
     _screenScope.dispose();
+    _listRevision.dispose();
+    _inspectorRevision.dispose();
+    _follow.dispose();
     super.dispose();
   }
 
@@ -647,13 +722,13 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     if (!_scroll.hasClients) return;
     if (_sessionsOpen || _setupOpen || _viewsOpen) return;
     final atBottom = _scroll.position.extentAfter <= _followThreshold;
-    if (atBottom == _follow) return;
-    setState(() => _follow = atBottom);
+    if (atBottom == _follow.value) return;
+    _follow.value = atBottom;
   }
 
   void _toggleFollow() {
-    final follow = !_follow;
-    setState(() => _follow = follow);
+    final follow = !_follow.value;
+    _follow.value = follow;
     // Turning follow on is an explicit "jump to live"; turning it off leaves
     // the viewport exactly where the user is.
     if (follow && _scroll.hasClients) {
@@ -954,19 +1029,27 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           children: [
             Column(
               children: [
-                _CommandBar(
-                  source: _source,
-                  follow: _follow,
-                  onToggleFollow: _toggleFollow,
-                  onOpenSetup: _openSetup,
-                  onOpenSessions: _openSessions,
-                  searchController: _searchController,
-                  searchFocus: _searchFocus,
-                  searching: _source?.searching ?? false,
-                  onSearchChanged: _onSearchChanged,
-                  onSearchSubmitted: _submitSearch,
-                  onClearSearch: _clearSearch,
-                  onCancelSearch: _cancelSearch,
+                // Row bursts rebuild only these scoped regions, never the
+                // inspector or the body viewer.
+                ValueListenableBuilder<bool>(
+                  valueListenable: _follow,
+                  builder: (context, follow, _) => ValueListenableBuilder<int>(
+                    valueListenable: _listRevision,
+                    builder: (context, _, _) => _CommandBar(
+                      source: _source,
+                      follow: follow,
+                      onToggleFollow: _toggleFollow,
+                      onOpenSetup: _openSetup,
+                      onOpenSessions: _openSessions,
+                      searchController: _searchController,
+                      searchFocus: _searchFocus,
+                      searching: _source?.searching ?? false,
+                      onSearchChanged: _onSearchChanged,
+                      onSearchSubmitted: _submitSearch,
+                      onClearSearch: _clearSearch,
+                      onCancelSearch: _cancelSearch,
+                    ),
+                  ),
                 ),
                 const Hairline(),
                 if (_orphanProxy) ...[
@@ -986,14 +1069,29 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                         onOpenPaused: () => _openPaused(),
                       ),
                       const Hairline(axis: Axis.vertical),
-                      Expanded(flex: 61, child: _buildList()),
+                      Expanded(
+                        flex: 61,
+                        child: ValueListenableBuilder<int>(
+                          valueListenable: _listRevision,
+                          builder: (context, _, _) => _buildList(),
+                        ),
+                      ),
                       const Hairline(axis: Axis.vertical),
-                      Expanded(flex: 39, child: _buildInspector()),
+                      Expanded(
+                        flex: 39,
+                        child: ValueListenableBuilder<int>(
+                          valueListenable: _inspectorRevision,
+                          builder: (context, _, _) => _buildInspector(),
+                        ),
+                      ),
                     ],
                   ),
                 ),
                 const Hairline(),
-                _StatusBar(source: _source),
+                ValueListenableBuilder<int>(
+                  valueListenable: _listRevision,
+                  builder: (context, _, _) => _StatusBar(source: _source),
+                ),
               ],
             ),
             if (_sessionsOpen)
@@ -1096,7 +1194,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     }
 
     final rows = source.rows;
-    final filtered = _filter.isActive ? _filter.applyIndexed(rows) : null;
+    final filtered = _filter.isActive ? _filteredRows : null;
     final visibleCount = filtered?.length ?? rows.length;
     final searchNotice = source.searching || source.searchError != null;
     // Only the active session can be paused; a historical session is simply
@@ -1172,6 +1270,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                   controller: _scroll,
                   padding: EdgeInsets.zero,
                   itemExtent: HtkSize.row,
+                  // Rows hold no state; keeping 50k visited rows alive would
+                  // only grow memory as the user scrolls.
+                  addAutomaticKeepAlives: false,
                   itemCount: visibleCount,
                   itemBuilder: (context, index) {
                     final sourceIndex = filtered == null

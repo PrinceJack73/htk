@@ -152,9 +152,16 @@ class _FrameListState extends State<FrameList> {
   /// Stable across refreshes: frames are replaced, their sequences are not.
   int? _selectedSequence;
 
+  /// Lazy sequence lookup so the detail slot does not scan 10k frames on every
+  /// rebuild. Invalidated when a Refresh replaces the frame list.
+  Map<int, WebSocketFrame>? _frameBySequence;
+
   @override
   void didUpdateWidget(FrameList oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.frames, widget.frames)) {
+      _frameBySequence = null;
+    }
     if (oldWidget.exchangeId != widget.exchangeId) {
       _selectedSequence = null;
     }
@@ -172,21 +179,33 @@ class _FrameListState extends State<FrameList> {
       _kind != FrameKindFilter.all ||
       _search.trim().isNotEmpty;
 
-  List<WebSocketFrame> get _visible => [
-    for (final frame in widget.frames)
-      if (_direction.matches(frame) &&
-          _kind.matches(frame) &&
-          frameMatchesSearch(frame, _search))
-        frame,
-  ];
+  /// Single pass over the frames with the search term prepared once.
+  List<WebSocketFrame> get _visible {
+    if (!_filterActive) return widget.frames;
+    final direction = _direction;
+    final kind = _kind;
+    final needle = _search.trim().toLowerCase();
+    final searching = needle.isNotEmpty;
+    final result = <WebSocketFrame>[];
+    for (final frame in widget.frames) {
+      if (!direction.matches(frame)) continue;
+      if (!kind.matches(frame)) continue;
+      if (searching && !framePreview(frame).toLowerCase().contains(needle)) {
+        continue;
+      }
+      result.add(frame);
+    }
+    return result;
+  }
 
   WebSocketFrame? get _selectedFrame {
     final sequence = _selectedSequence;
     if (sequence == null) return null;
-    for (final frame in widget.frames) {
-      if (frame.sequence.toInt() == sequence) return frame;
-    }
-    return null;
+    final bySequence =
+        _frameBySequence ??= {
+          for (final frame in widget.frames) frame.sequence.toInt(): frame,
+        };
+    return bySequence[sequence];
   }
 
   void _clearFilters() {
@@ -311,6 +330,9 @@ class _FrameListState extends State<FrameList> {
       key: const ValueKey('frame-list'),
       padding: EdgeInsets.zero,
       itemExtent: HtkSize.row,
+      // Rows are stateless; keeping every visited row alive only grows memory
+      // on a 10k-frame socket.
+      addAutomaticKeepAlives: false,
       itemCount: visible.length,
       itemBuilder: (context, index) {
         final frame = visible[index];

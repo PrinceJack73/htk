@@ -66,7 +66,37 @@ transport; tracked below, not done.
 That path is: Dart `HttpClient` → proxy → core → SQLite/blob → gRPC stream → model → `GetBlobRange`.
 Unit + widget coverage lives in `test/live_capture_test.dart`; the Frames tab has dedicated widget tests
 for direction/kind/preview filtering, the no-matches state, selection across Refresh, and selection reset
-on exchange change (suite: 148 passed, 1 skipped).
+on exchange change (suite: 159 passed, 1 skipped).
+
+## Performance at scale
+
+The live screen is tuned for long sessions without changing visible behaviour:
+
+- **Coalesced live updates.** `LiveCaptureSource` keeps row mutations synchronous (getters always see the
+  latest event) but batches `notifyListeners`: the first event in a window flushes on a microtask, later
+  events share one notification per `notificationWindow` (33 ms). A burst of 250 events therefore causes
+  one rebuild, while a single event is still visible after one pump. `flushPendingNotifications()` is the
+  test/debug flush hook and `dispose` cancels any pending window.
+- **Cheap row reads.** `rows` is a stable `UnmodifiableListView` (the old `List.unmodifiable` copied all
+  50k rows on every getter call). A monotonic `revision` invalidates a cached filtered projection only when
+  a row is added or replaced.
+- **Scoped rebuilds.** Live updates rebuild the list, command bar and status bar through `ValueNotifier`s;
+  the inspector is only rebuilt when the selected exchange or its body-loading state changes, so a row
+  burst never rebuilds the body viewer. Follow is a `ValueNotifier` too, so crossing the bottom threshold
+  does not rebuild the whole screen.
+- **One-pass filters.** `CaptureFilter.applyIndexed` hoists the active dimensions out of the loop and folds
+  ASCII case without allocating a lower-case host/upper-case method per row; source indices are preserved.
+  Both lists use `ListView.builder` with a fixed `itemExtent` and keep-alives disabled, so only the viewport
+  (plus cache) is built.
+- **Frames at 10k.** Direction/kind/preview filtering is a single pass with the search term prepared once,
+  selected-frame lookup uses a sequence map instead of scanning all frames on every rebuild, and the detail
+  pane still fetches a payload only for the selected frame.
+
+Measured in widget tests (debug, 1440×900): 50k live rows load, filter and select in **0.8 s**, a 50k-row
+filter pass takes **1.1 s**, and 10k frames render, filter and select in **1.5 s**. Tests assert fewer than
+200 built capture rows / 150 built frame rows and a 5 s budget. These are regression guards; the sustained
+60 fps/RSS gate remains the macOS `integration_test/perf_s4_test.dart` run.
+
 
 ## System integration (macOS)
 
