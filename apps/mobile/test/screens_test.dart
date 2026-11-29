@@ -1,0 +1,317 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:fixnum/fixnum.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:grpc/grpc.dart';
+import 'package:htk_companion/src/connection/backoff.dart';
+import 'package:htk_companion/src/design/widgets.dart';
+import 'package:htk_companion/src/model/models.dart';
+import 'package:htk_companion/src/proto/htk.pb.dart';
+import 'package:htk_companion/src/screens/connection_screen.dart';
+import 'package:htk_companion/src/screens/exchange_detail_screen.dart';
+import 'package:htk_companion/src/screens/live_screen.dart';
+import 'package:htk_companion/src/state/companion_controller.dart';
+import 'package:htk_companion/src/storage/companion_store.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'support/fakes.dart';
+import 'support/pump.dart';
+
+void main() {
+  testWidgets('session list renders states and opens live capture', (
+    tester,
+  ) async {
+    final client = FakeCompanionClient(
+      sessions: [
+        testSession(id: 's1', name: 'Desktop capture'),
+        testSession(
+          id: 's2',
+          name: 'Older capture',
+          phase: SessionPhase.closed,
+          requestCount: 12,
+        ),
+      ],
+    );
+    final controller = CompanionController(
+      store: MemoryCompanionStore(testCompanion()),
+      clientFactory: (_) => client,
+    );
+    addTearDown(controller.dispose);
+    await controller.start();
+    await pumpApp(tester, controller);
+
+    expect(find.text('Desktop capture'), findsOneWidget);
+    expect(find.text('Older capture'), findsOneWidget);
+    expect(find.text('RECORDING'), findsOneWidget);
+    expect(find.text('CLOSED'), findsOneWidget);
+    expect(find.text('LIVE'), findsOneWidget);
+
+    await tester.tap(find.text('Desktop capture'));
+    await tester.pumpAndSettle();
+
+    expect(controller.selectedSession?.id, 's1');
+    expect(find.text('Waiting for traffic'), findsOneWidget);
+    expect(find.byTooltip('Pause capture'), findsOneWidget);
+  });
+
+  testWidgets('live list renders rows and new events', (tester) async {
+    final client = FakeCompanionClient(
+      pages: {
+        'session-1': ExchangePage(exchanges: [testExchange()], total: 1),
+      },
+    );
+    final controller = CompanionController(
+      store: MemoryCompanionStore(testCompanion()),
+      clientFactory: (_) => client,
+    );
+    addTearDown(controller.dispose);
+    await controller.start();
+    final session = controller.sessions.single;
+    await controller.selectSession(session);
+    await pumpScreen(
+      tester,
+      controller,
+      LiveScreen(controller: controller, session: session),
+    );
+
+    expect(find.text('api.example.com'), findsOneWidget);
+    expect(find.text('/v1/items?limit=2'), findsOneWidget);
+    expect(find.text('GET'), findsOneWidget);
+    expect(find.text('200'), findsOneWidget);
+
+    client.emit(
+      CaptureEvent(
+        started: ExchangeStarted(
+          exchangeId: 'live-2',
+          startedAtUnixMs: Int64(5000),
+          method: 'POST',
+          url: 'https://uploads.example.com/blob',
+          httpVersion: 'http/1.1',
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('uploads.example.com'), findsOneWidget);
+    expect(find.text('POST'), findsOneWidget);
+  });
+
+  testWidgets('pausing from live capture calls the RPC', (tester) async {
+    final client = FakeCompanionClient();
+    final controller = CompanionController(
+      store: MemoryCompanionStore(testCompanion()),
+      clientFactory: (_) => client,
+    );
+    addTearDown(controller.dispose);
+    await controller.start();
+    final session = controller.sessions.single;
+    await controller.selectSession(session);
+    await pumpScreen(
+      tester,
+      controller,
+      LiveScreen(controller: controller, session: session),
+    );
+
+    await tester.tap(find.byTooltip('Pause capture'));
+    await tester.pump();
+
+    expect(client.pauseCalls, 1);
+    expect(controller.selectedSession!.phase, SessionPhase.paused);
+    expect(find.byTooltip('Resume capture'), findsOneWidget);
+  });
+
+  testWidgets('exchange detail shows overview, headers and JSON body', (
+    tester,
+  ) async {
+    final blob = Uint8List.fromList(utf8.encode('{"ok":true}'));
+    final client = FakeCompanionClient(
+      blobBytes: blob,
+      pages: {
+        'session-1': ExchangePage(
+          exchanges: [testExchange(responseBytes: blob.length)],
+          total: 1,
+        ),
+      },
+    );
+    final controller = CompanionController(
+      store: MemoryCompanionStore(testCompanion()),
+      clientFactory: (_) => client,
+    );
+    addTearDown(controller.dispose);
+    await controller.start();
+    final session = controller.sessions.single;
+    await controller.selectSession(session);
+
+    await pumpScreen(
+      tester,
+      controller,
+      ExchangeDetailScreen(controller: controller, exchangeId: 'exchange-1'),
+    );
+
+    expect(find.text('Completed'), findsOneWidget);
+    expect(find.text('h2'), findsOneWidget);
+    expect(find.textContaining('https://api.example.com/v1/items'), findsOneWidget);
+    expect(find.text('GET'), findsOneWidget);
+    expect(find.text('200'), findsOneWidget);
+
+    await tester.tap(find.text('Headers'));
+    await tester.pumpAndSettle();
+    expect(find.text('content-type'), findsOneWidget);
+    expect(find.text('application/json'), findsOneWidget);
+
+    await tester.tap(find.text('Body'));
+    await tester.pumpAndSettle();
+    expect(find.text('JSON'), findsOneWidget);
+    expect(find.textContaining('"ok": true'), findsOneWidget);
+    expect(client.blobCalls, 1);
+  });
+
+  testWidgets('detail headers can show redacted request headers', (
+    tester,
+  ) async {
+    final client = FakeCompanionClient(
+      pages: {
+        'session-1': ExchangePage(
+          exchanges: [testExchange()],
+          total: 1,
+        ),
+      },
+    );
+    final controller = CompanionController(
+      store: MemoryCompanionStore(testCompanion()),
+      clientFactory: (_) => client,
+    );
+    addTearDown(controller.dispose);
+    await controller.start();
+    await controller.selectSession(controller.sessions.single);
+    await pumpScreen(
+      tester,
+      controller,
+      ExchangeDetailScreen(controller: controller, exchangeId: 'exchange-1'),
+    );
+
+    await tester.tap(find.text('Headers'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('Request ('));
+    await tester.pumpAndSettle();
+
+    expect(find.text('authorization'), findsOneWidget);
+    expect(find.textContaining('••••••'), findsOneWidget);
+    expect(find.text('secret'), findsNothing);
+  });
+
+  testWidgets('body fetch errors surface with a retry', (tester) async {
+    final client = FakeCompanionClient(
+      pages: {
+        'session-1': ExchangePage(
+          exchanges: [testExchange()],
+          total: 1,
+        ),
+      },
+    )..blobError = GrpcError.unavailable('gone');
+    final controller = CompanionController(
+      store: MemoryCompanionStore(testCompanion()),
+      clientFactory: (_) => client,
+      backoff: BackoffPolicy(
+        initial: const Duration(seconds: 30),
+        max: const Duration(seconds: 30),
+      ),
+    );
+    addTearDown(controller.dispose);
+    await controller.start();
+    await controller.selectSession(controller.sessions.single);
+    await pumpScreen(
+      tester,
+      controller,
+      ExchangeDetailScreen(controller: controller, exchangeId: 'exchange-1'),
+    );
+
+    await tester.tap(find.text('Body'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Could not load body'), findsOneWidget);
+    expect(find.widgetWithText(HtkButton, 'Try again'), findsOneWidget);
+  });
+
+  testWidgets('offline and reconnecting states are explicit', (tester) async {
+    final client = FakeCompanionClient()
+      ..listError = GrpcError.unavailable('cannot connect');
+    final controller = CompanionController(
+      store: MemoryCompanionStore(testCompanion()),
+      clientFactory: (_) => client,
+      backoff: BackoffPolicy(
+        initial: const Duration(seconds: 30),
+        max: const Duration(seconds: 30),
+      ),
+    );
+    addTearDown(controller.dispose);
+    await controller.start();
+    await pumpApp(tester, controller);
+
+    expect(controller.status, CompanionStatus.reconnecting);
+    expect(find.text('Desktop offline'), findsOneWidget);
+    expect(find.textContaining('Cannot reach the desktop'), findsWidgets);
+    expect(find.byTooltip('Retry now'), findsOneWidget);
+  });
+
+  testWidgets('desktop tab shows the pin and disconnect clears pairing', (
+    tester,
+  ) async {
+    final store = MemoryCompanionStore(testCompanion());
+    final controller = CompanionController(
+      store: store,
+      clientFactory: (_) => FakeCompanionClient(),
+    );
+    addTearDown(controller.dispose);
+    await controller.start();
+    await pumpApp(tester, controller);
+
+    await tester.tap(find.text('Desktop'));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('BA:78:16:BF:8F:01:CF:EA:41:41:40:DE:5D:AE:22:23:B0:03:61:A3:'
+          '96:17:7A:9C:B4:10:FF:61:F2:00:15:AD'),
+      findsOneWidget,
+    );
+    expect(find.text('Pinned TLS'), findsOneWidget);
+
+    await tester.ensureVisible(find.widgetWithText(HtkButton, 'Disconnect'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(HtkButton, 'Disconnect'));
+    await tester.pumpAndSettle();
+    expect(find.text('Disconnect this device?'), findsOneWidget);
+
+    await tester.tap(
+      find.descendant(
+        of: find.byType(Dialog),
+        matching: find.text('Disconnect'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(controller.status, CompanionStatus.unpaired);
+    expect(store.value, isNull);
+    expect(find.text('Pair with desktop'), findsWidgets);
+  });
+
+  testWidgets('connection tab is reachable without a stored pairing', (
+    tester,
+  ) async {
+    final controller = CompanionController(
+      store: MemoryCompanionStore(testCompanion()),
+      clientFactory: (_) => FakeCompanionClient(),
+    );
+    addTearDown(controller.dispose);
+    await controller.start();
+    await pumpScreen(
+      tester,
+      controller,
+      ConnectionScreen(controller: controller),
+    );
+    expect(find.text('Desktop'), findsOneWidget);
+    expect(find.text('192.0.2.10:8091'), findsOneWidget);
+  });
+}
