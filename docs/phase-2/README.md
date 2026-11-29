@@ -26,6 +26,7 @@ below are follow-ups rather than missing core flows.
 | Saved views | the filter bar's **Views** panel saves/applies/deletes named method/status/host sets in `~/.htk/views.json` (directories created on demand; missing or malformed files fall back to none); the store path is injectable for tests |
 | Retention | newest 50 finished sessions and 20k exchanges per session by default (`--max-sessions`, `--max-session-exchanges`), applied at daemon startup and when a session stops; unreferenced bodies are removed after 24 h |
 | Session picker | command-bar session chip opens a list with state and counts; selecting loads the stored exchanges and follows live updates only for the active session. Historical sessions get inline **Rename** (trimmed, non-empty; the active session is renamed too), **Export HAR** (`ExportSession` + blob fetch, written to `~/Downloads/htk-<safe-name>.har`, creating Downloads if missing and falling back to `$HOME`) and **Delete** with a confirmation step (the active session has no actions); deleting the selected historical session returns to the active one |
+| HAR import page (standalone) | `lib/screens/har_import_page.dart` accepts a pasted HAR 1.2 document **or** a typed/pasted path (no file picker, no new package), an optional session name, and an Import action with busy/error/status states. `HarImportPage.onImport` is the host hook; `importHarWithClient(client, request)` reads a path for file sources and calls `ImportHar`, returning `HarImportOutcome` (session id/name/count) and invoking `onImported` so the host can select the new closed session. Not yet mounted in the live screen; the next integration owns that |
 | Pause/resume + auto-follow | toolbar toggle; pause keeps the session and subscription, resume continues it; Follow is scroll-aware (turns off when you scroll away from the bottom and back on when you return) and scrolls to new rows |
 | Keyboard navigation | Cmd/Ctrl+F focuses search, Escape clears it, Up/Down step the row selection (clamped) and keep the row visible; arrows are ignored while a text field has focus |
 | Trailers | the Headers tab shows read-only `Request trailers` / `Response trailers` tables when present (gRPC status, checksums); the command-bar search covers them |
@@ -188,7 +189,10 @@ always re-check inside the built `.app`.
 - Captured duplicate header names are already collapsed by the model (last wins); added names are matched
   case-insensitively by the daemon.
 - Session history loads up to 500 exchanges per session; no pagination yet. Historical sessions can be
-  renamed, deleted or exported HAR from the picker (the active session cannot be deleted).
+  renamed, deleted or exported HAR from the picker (the active session cannot be deleted). The HAR
+  import page ships standalone; mounting it in the picker is the next integration step.
+- Daemon `ImportHar` accepts up to 50 MiB of JSON and stores bodies up to 1 MiB each; larger bodies
+  keep their real byte counts but have no blob (the same policy as live capture).
 - A daemon restart still needs Retry (or the first-run panel); there is no background reconnect loop.
 - The inspector's Overview is read-only; request-header edits are not persisted to the capture.
 - Search returns up to 500 matches and ignores live events until cleared; retention has no in-app controls

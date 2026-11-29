@@ -302,6 +302,22 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+
+    /// Import a HAR 1.2 document as a new closed session.
+    Import {
+        #[arg(long, default_value = "~/.htk/htk.sock")]
+        socket: String,
+        #[arg(long)]
+        grpc: Option<SocketAddr>,
+        #[arg(long, default_value = "~/.htk/daemon-token")]
+        token_file: String,
+        /// HAR document to import.
+        #[arg(long)]
+        file: PathBuf,
+        /// Session display name (defaults to "HAR import").
+        #[arg(long)]
+        name: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -665,6 +681,23 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::Import {
+            socket,
+            grpc,
+            token_file,
+            file,
+            name,
+        } => {
+            let bytes = std::fs::read(&file)
+                .with_context(|| format!("read HAR document {}", file.display()))?;
+            let transport = transport(grpc, socket);
+            let session = daemon::import_har(transport, &expand(token_file), bytes, name).await?;
+            println!(
+                "imported {} requests as \"{}\" ({})",
+                session.request_count, session.name, session.id
+            );
+            Ok(())
+        }
         Command::Replay {
             socket,
             grpc,
@@ -916,6 +949,27 @@ mod tests {
             (0, 0),
             "0 disables payload capture"
         );
+    }
+
+    #[test]
+    fn import_requires_a_file_and_accepts_a_name() {
+        let cli = Cli::try_parse_from([
+            "htk",
+            "import",
+            "--file",
+            "/tmp/session.har",
+            "--name",
+            "browser export",
+        ])
+        .expect("parse");
+        match cli.command {
+            Command::Import { file, name, .. } => {
+                assert_eq!(file, std::path::PathBuf::from("/tmp/session.har"));
+                assert_eq!(name.as_deref(), Some("browser export"));
+            }
+            _ => panic!("expected an import command"),
+        }
+        assert!(Cli::try_parse_from(["htk", "import"]).is_err());
     }
 
     fn daemon_h3_listen(args: &[&str]) -> Option<std::net::SocketAddr> {

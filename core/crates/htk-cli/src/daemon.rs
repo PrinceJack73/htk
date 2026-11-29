@@ -14,7 +14,9 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use htk_core::{har, replay, CaptureBus, Exchange, FrameLimits, ProxyConfig, SessionRow, Store};
+use htk_core::{
+    har, har_import, replay, CaptureBus, Exchange, FrameLimits, ProxyConfig, SessionRow, Store,
+};
 use htk_proto::v1::{
     capture_event,
     capture_service_client::CaptureServiceClient,
@@ -22,12 +24,13 @@ use htk_proto::v1::{
     BlobChunk, CaptureEvent, CaptureStats, DaemonStatus, DeleteSessionRequest, Empty,
     ExchangeCompleted, ExchangeHeaders, ExchangeStarted, ExportFormat, ExportSessionRequest,
     ExportSessionResponse, Filter, GetBlobRangeRequest, GetRulesRequest, Header as ProtoHeader,
-    ListPausedRequest, ListPausedResponse, ListSessionsRequest, ListSessionsResponse, PauseAction,
-    PauseDirection, PausedRequest, RenameSessionRequest, ReplayExchangeRequest, ReplayResult,
-    ResolvePausedRequest, RulesDocument, SearchExchangesRequest, SearchExchangesResponse, Session,
-    SessionControlRequest, SessionExchangesRequest, SessionExchangesResponse, SessionState,
-    SetRulesRequest, StartSessionRequest, StopSessionRequest, StoredExchange, StreamEventsRequest,
-    Timing, UpdateFilterRequest, WebSocketFrame, WebSocketFramesRequest, WebSocketFramesResponse,
+    ImportHarRequest, ListPausedRequest, ListPausedResponse, ListSessionsRequest,
+    ListSessionsResponse, PauseAction, PauseDirection, PausedRequest, RenameSessionRequest,
+    ReplayExchangeRequest, ReplayResult, ResolvePausedRequest, RulesDocument,
+    SearchExchangesRequest, SearchExchangesResponse, Session, SessionControlRequest,
+    SessionExchangesRequest, SessionExchangesResponse, SessionState, SetRulesRequest,
+    StartSessionRequest, StopSessionRequest, StoredExchange, StreamEventsRequest, Timing,
+    UpdateFilterRequest, WebSocketFrame, WebSocketFramesRequest, WebSocketFramesResponse,
 };
 use tokio::net::TcpStream;
 use tokio_stream::{Stream, StreamExt};
@@ -71,6 +74,12 @@ pub struct DaemonConfig {
 /// Replays are best-effort debugging calls; 30 s covers a slow origin without
 /// hanging a CLI invocation forever.
 const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Largest HAR document accepted over `ImportHar`. Bodies inside are capped
+/// separately by [`HAR_IMPORT_BODY_CAP`].
+const MAX_HAR_IMPORT_BYTES: usize = 50 * 1024 * 1024;
+/// Stored body cap for imported entries, matching live capture.
+const HAR_IMPORT_BODY_CAP: usize = 1024 * 1024;
 
 pub async fn run(config: DaemonConfig) -> Result<()> {
     config
@@ -255,7 +264,10 @@ async fn shutdown_signal() {
 }
 
 async fn serve(transport: Transport, daemon: Daemon) -> Result<()> {
-    let router: Router = Server::builder().add_service(CaptureServiceServer::new(daemon));
+    let router: Router = Server::builder().add_service(
+        CaptureServiceServer::new(daemon)
+            .max_decoding_message_size(MAX_HAR_IMPORT_BYTES + 1024 * 1024),
+    );
 
     match transport {
         Transport::Tcp(addr) => router.serve(addr).await.context("serve gRPC over TCP"),
@@ -917,10 +929,10 @@ impl CaptureService for Daemon {
         let started = ExchangeStarted {
             exchange_id: replay_id.clone(),
             started_at_unix_ms: now_ms,
-            method: outcome.exchange.method.clone(),
-            url: outcome.exchange.url.clone(),
+            method: outcome.request_method.clone(),
+            url: outcome.request_url.clone(),
             http_version: "http/1.1".to_string(),
-            tls: outcome.exchange.tls,
+            tls: outcome.request_url.starts_with("https://"),
             client_address: "replay".to_string(),
             parent_exchange_id: String::new(),
         };
@@ -955,26 +967,27 @@ impl CaptureService for Daemon {
             request_body: request_stored.as_ref().map(to_proto_blob),
             response_body: response_stored.as_ref().map(to_proto_blob),
             trailers: to_proto_headers(&trailers),
-            request_trailers: Vec::new(),
+            request_trailers: to_proto_headers(&outcome.request_trailers),
         };
 
         // Replays are first-class traffic: record them so they appear as rows
-        // in the active session and survive alongside captures.
+        // in the active session and survive alongside captures. The row keeps
+        // the final request (after redirects), not the stored one.
         self.capture.record(&Exchange {
             id: replay_id,
             started_at: chrono::Local::now()
                 .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
                 .to_string(),
             duration_ms: outcome.response.duration_ms,
-            tls: outcome.exchange.tls,
-            method: outcome.exchange.method.clone(),
-            url: outcome.exchange.url.clone(),
+            tls: outcome.request_url.starts_with("https://"),
+            method: outcome.request_method.clone(),
+            url: outcome.request_url.clone(),
             status: outcome.response.status,
             protocol: "http/1.1".to_string(),
             request_headers: outcome.request_headers.clone(),
             response_headers: outcome.response.headers.clone(),
             trailers: Vec::new(),
-            request_trailers: Vec::new(),
+            request_trailers: outcome.request_trailers.clone(),
             request_body_bytes: outcome.request_body.len(),
             response_body_bytes: outcome.response.body.len(),
             client: "replay".to_string(),
@@ -986,6 +999,7 @@ impl CaptureService for Daemon {
         Ok(Response::new(ReplayResult {
             started: Some(started),
             completed: Some(completed),
+            redirect_count: outcome.redirects.len() as u32,
         }))
     }
 
@@ -1020,6 +1034,44 @@ impl CaptureService for Daemon {
             blob_id: blob.id,
             size: blob.size,
         }))
+    }
+
+    async fn import_har(
+        &self,
+        request: Request<ImportHarRequest>,
+    ) -> Result<Response<Session>, Status> {
+        authorize(&request, &self.token)?;
+        let request = request.into_inner();
+        if request.json.is_empty() {
+            return Err(Status::invalid_argument("HAR document is empty"));
+        }
+        if request.json.len() > MAX_HAR_IMPORT_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "HAR document is {} bytes; the limit is {MAX_HAR_IMPORT_BYTES}",
+                request.json.len()
+            )));
+        }
+
+        let name = request.name.trim().to_string();
+        let store = Arc::clone(&self.store);
+        let bytes = request.json;
+        let outcome = tokio::task::spawn_blocking(move || {
+            har_import::import(
+                &bytes,
+                &name,
+                &store,
+                har_import::ImportOptions {
+                    max_body_bytes: HAR_IMPORT_BODY_CAP,
+                },
+            )
+        })
+        .await
+        .map_err(|error| Status::internal(format!("HAR import task failed: {error}")))?
+        .map_err(|error| Status::invalid_argument(format!("HAR import failed: {error:#}")))?;
+
+        // The imported session is closed by construction: `to_proto_session`
+        // derives CLOSED from `ended_at`.
+        Ok(Response::new(to_proto_session(&outcome.session, false)))
     }
 
     async fn rename_session(
@@ -1390,6 +1442,28 @@ pub async fn export(
     }
     std::fs::write(out, &bytes).with_context(|| format!("write {}", out.display()))?;
     Ok(response)
+}
+
+/// `htk import` — parse a HAR document into a new closed session.
+pub async fn import_har(
+    transport: Transport,
+    token_file: &Path,
+    bytes: Vec<u8>,
+    name: Option<String>,
+) -> Result<Session> {
+    let token = load_or_create_token(token_file)?;
+    let mut client = connect(&transport).await?;
+
+    let response = client
+        .import_har(authorized(
+            ImportHarRequest {
+                json: bytes,
+                name: name.unwrap_or_default(),
+            },
+            &token,
+        )?)
+        .await?;
+    Ok(response.into_inner())
 }
 
 /// `htk rules` — read or replace the interception rules.
@@ -1797,6 +1871,131 @@ mod tests {
             .await
             .expect_err("missing");
         assert_eq!(missing.code(), tonic::Code::NotFound);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn import_har_rpc_creates_a_closed_session_with_counts() {
+        let (daemon, token, dir) = test_daemon("import");
+        let json = br#"{
+            "log": {
+                "version": "1.2",
+                "creator": {"name": "test", "version": "1"},
+                "entries": [
+                    {
+                        "startedDateTime": "2026-01-01T00:00:00.000Z",
+                        "time": 12.5,
+                        "request": {
+                            "method": "GET",
+                            "url": "https://example.com/a",
+                            "httpVersion": "HTTP/2.0",
+                            "headers": [{"name": "Accept", "value": "*/*"}]
+                        },
+                        "response": {
+                            "status": 200,
+                            "httpVersion": "HTTP/2.0",
+                            "headers": [{"name": "Content-Type", "value": "text/plain"}],
+                            "content": {"mimeType": "text/plain", "text": "ok"}
+                        }
+                    },
+                    {
+                        "startedDateTime": "2026-01-01T00:00:01.000Z",
+                        "time": 3,
+                        "request": {
+                            "method": "POST",
+                            "url": "https://api.test/items",
+                            "headers": [],
+                            "postData": {"mimeType": "text/plain", "text": "body"}
+                        },
+                        "response": {
+                            "status": 201,
+                            "headers": [],
+                            "content": {"mimeType": "application/octet-stream", "text": "AAEC", "encoding": "base64"}
+                        }
+                    }
+                ]
+            }
+        }"#
+        .to_vec();
+
+        let session = daemon
+            .import_har(
+                authorized(
+                    ImportHarRequest {
+                        json,
+                        name: "from har".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("import")
+            .into_inner();
+
+        assert_eq!(session.name, "from har");
+        assert_eq!(session.request_count, 2);
+        assert_eq!(session.bytes_captured, 2 + 4 + 3);
+        assert_eq!(session.state, SessionState::Closed as i32);
+        assert!(session.ended_at_unix_ms > 0);
+
+        let stored = daemon
+            .store
+            .session(&session.id)
+            .expect("get")
+            .expect("row");
+        assert!(stored.ended_at.is_some());
+        assert_eq!(stored.request_count, 2);
+        let sessions = daemon.store.list_sessions(10).expect("sessions");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, session.id);
+
+        let exchanges = daemon
+            .store
+            .session_exchanges(&session.id)
+            .expect("exchanges");
+        assert_eq!(exchanges.len(), 2);
+        assert_eq!(exchanges[0].client, "har");
+        assert_eq!(exchanges[0].protocol, "h2");
+        assert_eq!(
+            exchanges[0].request_headers,
+            [("Accept".to_string(), "*/*".to_string())]
+        );
+        assert!(exchanges[0].response_body.is_some());
+
+        // Clear errors: empty document and a document without entries.
+        let empty = daemon
+            .import_har(
+                authorized(
+                    ImportHarRequest {
+                        json: Vec::new(),
+                        name: String::new(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect_err("empty");
+        assert_eq!(empty.code(), tonic::Code::InvalidArgument);
+
+        let missing = daemon
+            .import_har(
+                authorized(
+                    ImportHarRequest {
+                        json: br#"{"log":{"version":"1.2"}}"#.to_vec(),
+                        name: String::new(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect_err("missing entries");
+        assert_eq!(missing.code(), tonic::Code::InvalidArgument);
+        assert!(missing.message().contains("log.entries"), "{missing:?}");
+        assert_eq!(daemon.store.list_sessions(10).expect("sessions").len(), 1);
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -3685,10 +3685,12 @@ class ReplayResult extends $pb.GeneratedMessage {
   factory ReplayResult({
     ExchangeStarted? started,
     ExchangeCompleted? completed,
+    $core.int? redirectCount,
   }) {
     final result = ReplayResult._();
     if (started != null) result.started = started;
     if (completed != null) result.completed = completed;
+    if (redirectCount != null) result.redirectCount = redirectCount;
     return result;
   }
 
@@ -3709,6 +3711,8 @@ class ReplayResult extends $pb.GeneratedMessage {
         subBuilder: ExchangeStarted.$_createMessage)
     ..aOM<ExchangeCompleted>(2, _omitFieldNames ? '' : 'completed',
         subBuilder: ExchangeCompleted.$_createMessage)
+    ..aI(3, _omitFieldNames ? '' : 'redirectCount',
+        fieldType: $pb.PbFieldType.OU3)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -3754,6 +3758,17 @@ class ReplayResult extends $pb.GeneratedMessage {
   void clearCompleted() => $_clearField(2);
   @$pb.TagNumber(2)
   ExchangeCompleted ensureCompleted() => $_ensure(1);
+
+  /// Number of 301/302/303/307/308 hops followed before the final response.
+  /// Additive.
+  @$pb.TagNumber(3)
+  $core.int get redirectCount => $_getIZ(2);
+  @$pb.TagNumber(3)
+  set redirectCount($core.int value) => $_setUnsignedInt32(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasRedirectCount() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearRedirectCount() => $_clearField(3);
 }
 
 class ExportSessionRequest extends $pb.GeneratedMessage {
@@ -3825,6 +3840,80 @@ class ExportSessionRequest extends $pb.GeneratedMessage {
   $core.bool hasFormat() => $_has(1);
   @$pb.TagNumber(2)
   void clearFormat() => $_clearField(2);
+}
+
+/// HAR 1.2 import. `json` is the complete document (not a body blob): a HAR is
+/// metadata plus inline/base64 bodies and can be large; the daemon enforces a
+/// 50 MiB cap.
+class ImportHarRequest extends $pb.GeneratedMessage {
+  factory ImportHarRequest({
+    $core.List<$core.int>? json,
+    $core.String? name,
+  }) {
+    final result = ImportHarRequest._();
+    if (json != null) result.json = json;
+    if (name != null) result.name = name;
+    return result;
+  }
+
+  ImportHarRequest._();
+
+  factory ImportHarRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ImportHarRequest()..mergeFromBuffer(data, registry);
+  factory ImportHarRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ImportHarRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'ImportHarRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: ImportHarRequest.$_createMessage)
+    ..a<$core.List<$core.int>>(
+        1, _omitFieldNames ? '' : 'json', $pb.PbFieldType.OY)
+    ..aOS(2, _omitFieldNames ? '' : 'name')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ImportHarRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ImportHarRequest copyWith(void Function(ImportHarRequest) updates) =>
+      super.copyWith((message) => updates(message as ImportHarRequest))
+          as ImportHarRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use ImportHarRequest() / ImportHarRequest.new instead')
+  static ImportHarRequest create() => ImportHarRequest._();
+  static $pb.GeneratedMessage $_createMessage() => ImportHarRequest._();
+  @$core.override
+  ImportHarRequest createEmptyInstance() => ImportHarRequest._();
+  @$core.pragma('dart2js:noInline')
+  static ImportHarRequest getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<ImportHarRequest>(
+          ImportHarRequest.$_createMessage);
+  static ImportHarRequest? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.List<$core.int> get json => $_getN(0);
+  @$pb.TagNumber(1)
+  set json($core.List<$core.int> value) => $_setBytes(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasJson() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearJson() => $_clearField(1);
+
+  /// Display name for the new session; blank falls back to "HAR import".
+  @$pb.TagNumber(2)
+  $core.String get name => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set name($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasName() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearName() => $_clearField(2);
 }
 
 class ExportSessionResponse extends $pb.GeneratedMessage {

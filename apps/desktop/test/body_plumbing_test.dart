@@ -135,6 +135,10 @@ class _FakeClient implements CaptureClient {
   @override
   Future<ExportSessionResponse> exportSession(String sessionId) =>
       throw UnimplementedError();
+
+  @override
+  Future<Session> importHar(String json, {String name = ''}) =>
+      throw UnimplementedError();
 }
 
 StoredExchange _stored(

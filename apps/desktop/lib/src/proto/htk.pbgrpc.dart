@@ -165,6 +165,14 @@ class CaptureServiceClient extends $grpc.Client {
     return $createUnaryCall(_$exportSession, request, options: options);
   }
 
+  /// Parse a HAR 1.2 document into a new closed session. Additive.
+  $grpc.ResponseFuture<$0.Session> importHar(
+    $0.ImportHarRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$importHar, request, options: options);
+  }
+
   /// Rename any stored session, including the active one.
   $grpc.ResponseFuture<$0.Session> renameSession(
     $0.RenameSessionRequest request, {
@@ -273,6 +281,11 @@ class CaptureServiceClient extends $grpc.Client {
           '/htk.v1.CaptureService/ExportSession',
           ($0.ExportSessionRequest value) => value.writeToBuffer(),
           $0.ExportSessionResponse.fromBuffer);
+  static final _$importHar =
+      $grpc.ClientMethod<$0.ImportHarRequest, $0.Session>(
+          '/htk.v1.CaptureService/ImportHar',
+          ($0.ImportHarRequest value) => value.writeToBuffer(),
+          $0.Session.fromBuffer);
   static final _$renameSession =
       $grpc.ClientMethod<$0.RenameSessionRequest, $0.Session>(
           '/htk.v1.CaptureService/RenameSession',
@@ -435,6 +448,13 @@ abstract class CaptureServiceBase extends $grpc.Service {
             ($core.List<$core.int> value) =>
                 $0.ExportSessionRequest.fromBuffer(value),
             ($0.ExportSessionResponse value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.ImportHarRequest, $0.Session>(
+        'ImportHar',
+        importHar_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) => $0.ImportHarRequest.fromBuffer(value),
+        ($0.Session value) => value.writeToBuffer()));
     $addMethod($grpc.ServiceMethod<$0.RenameSessionRequest, $0.Session>(
         'RenameSession',
         renameSession_Pre,
@@ -601,6 +621,14 @@ abstract class CaptureServiceBase extends $grpc.Service {
 
   $async.Future<$0.ExportSessionResponse> exportSession(
       $grpc.ServiceCall call, $0.ExportSessionRequest request);
+
+  $async.Future<$0.Session> importHar_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.ImportHarRequest> $request) async {
+    return importHar($call, await $request);
+  }
+
+  $async.Future<$0.Session> importHar(
+      $grpc.ServiceCall call, $0.ImportHarRequest request);
 
   $async.Future<$0.Session> renameSession_Pre($grpc.ServiceCall $call,
       $async.Future<$0.RenameSessionRequest> $request) async {

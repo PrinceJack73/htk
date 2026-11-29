@@ -1139,6 +1139,7 @@ const ReplayResult$json = {
       '6': '.htk.v1.ExchangeCompleted',
       '10': 'completed'
     },
+    {'1': 'redirect_count', '3': 3, '4': 1, '5': 13, '10': 'redirectCount'},
   ],
 };
 
@@ -1146,7 +1147,7 @@ const ReplayResult$json = {
 final $typed_data.Uint8List replayResultDescriptor = $convert.base64Decode(
     'CgxSZXBsYXlSZXN1bHQSMQoHc3RhcnRlZBgBIAEoCzIXLmh0ay52MS5FeGNoYW5nZVN0YXJ0ZW'
     'RSB3N0YXJ0ZWQSNwoJY29tcGxldGVkGAIgASgLMhkuaHRrLnYxLkV4Y2hhbmdlQ29tcGxldGVk'
-    'Ugljb21wbGV0ZWQ=');
+    'Ugljb21wbGV0ZWQSJQoOcmVkaXJlY3RfY291bnQYAyABKA1SDXJlZGlyZWN0Q291bnQ=');
 
 @$core.Deprecated('Use exportSessionRequestDescriptor instead')
 const ExportSessionRequest$json = {
@@ -1168,6 +1169,20 @@ const ExportSessionRequest$json = {
 final $typed_data.Uint8List exportSessionRequestDescriptor = $convert.base64Decode(
     'ChRFeHBvcnRTZXNzaW9uUmVxdWVzdBIdCgpzZXNzaW9uX2lkGAEgASgJUglzZXNzaW9uSWQSLA'
     'oGZm9ybWF0GAIgASgOMhQuaHRrLnYxLkV4cG9ydEZvcm1hdFIGZm9ybWF0');
+
+@$core.Deprecated('Use importHarRequestDescriptor instead')
+const ImportHarRequest$json = {
+  '1': 'ImportHarRequest',
+  '2': [
+    {'1': 'json', '3': 1, '4': 1, '5': 12, '10': 'json'},
+    {'1': 'name', '3': 2, '4': 1, '5': 9, '10': 'name'},
+  ],
+};
+
+/// Descriptor for `ImportHarRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List importHarRequestDescriptor = $convert.base64Decode(
+    'ChBJbXBvcnRIYXJSZXF1ZXN0EhIKBGpzb24YASABKAxSBGpzb24SEgoEbmFtZRgCIAEoCVIEbm'
+    'FtZQ==');
 
 @$core.Deprecated('Use exportSessionResponseDescriptor instead')
 const ExportSessionResponse$json = {

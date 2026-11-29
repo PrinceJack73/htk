@@ -44,8 +44,9 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | Store scale evidence: 50k exchanges, newest-500 session page (new `(session_id, started_at)` index; daemon no longer materialises the whole session), FTS search, 10k frame metadata rows; loopback benchmark rerun | `tests/scale.rs --ignored`, numbers in `docs/phase-1/performance.md` |
 | Content-Encoding decoding before storage (gzip, deflate, br, zstd, stacked, 4 MiB cap) | gzip 412 B wire body stored as 577 B `<!doctype html>`; unit tests round-trip and fall back on corrupt/unknown |
 | Bounded, batched capture writer; JSONL + SQLite off the request path | `capture.rs` / `store.rs` tests; `docs/phase-1/batching.md` |
-| Replay (`ReplayExchange` / `htk replay`) | direct-to-origin HTTP/1.1; header overrides (replace/append) and removals, body override; replays are recorded as new exchanges with the headers actually sent |
+| Replay (`ReplayExchange` / `htk replay`) | direct-to-origin HTTP/1.1; header overrides (replace/append) and removals, body override; follows 301/302/303/307/308 up to 5 hops (relative/absolute `Location`, 303 and POST 301/302 switch to GET and drop the body plus entity headers, 307/308 preserve method/body; cross-origin targets are allowed and documented); stored request trailers replay as HTTP/1.1 chunked trailers; replays are recorded as new exchanges with the final request URL/method/headers/trailers and `redirect_count` reports the hops | replay unit tests against a local origin (relative + absolute chains, 303 POST→GET, 307 POST preserved, 5-hop loop cap, chunked request trailers) |
 | HAR 1.2 export (`ExportSession` / `htk export`) | text inlined, binary base64; 3 unit tests + daemon e2e |
+| HAR 1.2 import (`ImportHar` / `htk import`) | validates `log`/`log.entries` and every entry URL, then creates one **closed** session with `client = "har"`: method/URL/status, request/response headers, `time` (or summed timings) as duration, `httpVersion` mapped to `h2`/`h3`/`http/1.1`, decoded `content.text`/`postData.text` (base64 and line-wrapped base64) stored as blobs up to the 1 MiB capture cap, and `_trailers` extensions preserved on both sides. 50 MiB document cap (`ImportHar`), clear entry-indexed errors; an empty `entries` array is a valid empty session | `har_import` unit tests (headers, base64, trailers, missing fields, oversized bodies), daemon RPC round-trip + closed/count assertions |
 | Session rename + delete (`RenameSession` / `DeleteSession`, `htk sessions rename/delete`) | rename trims the name, rejects blank input and also updates the active session's live copy; delete rejects the active/recording session with `FAILED_PRECONDITION`, then removes its exchanges, WebSocket frames and every blob no remaining exchange or frame references (shared content-addressed bodies and frame payloads survive). Blob GC is shared with `prune`, which keeps its 1-day grace; explicit deletes collect orphans immediately | store tests (cascade, shared blob survival, orphan removal), daemon RPC tests (active delete rejected, rename trims/syncs), desktop widget tests |
 
 ## Next
@@ -53,9 +54,8 @@ Small-team sequence from `PLAN.md`. Status is updated as slices land.
 | Slice | Notes |
 |---|---|
 | Peer-credential auth on UDS | replaces the bearer token on Unix; token stays for TCP |
-| Replay follow-ups | HTTPS verified manually against a public origin (h2-capable, forced to HTTP/1.1); redirect policy still open |
-| HAR follow-ups | `Content-Encoding` (gzip/br) decoding; `serverIPAddress`/`connection` from connect events |
-| Replay request trailers | replay still sends a Content-Length body and drops request trailers |
+| Replay HTTPS verification | verify TLS replay manually against a public origin (h2-capable, forced to HTTP/1.1) |
+| HAR follow-ups | `Content-Encoding` (gzip/br) decoding; `serverIPAddress`/`connection` from connect events; export request/response `_trailers` |
 | HTTP/3 follow-ups | upstream h3 via Alt-Svc and a direct client endpoint are done; h3 request streaming, DNS/SVCB discovery, IPv6 Alt-Svc authorities, server push and 0-RTT remain |
 | Upstream proxy chaining | CONNECT through a corporate proxy for origin connections |
 
