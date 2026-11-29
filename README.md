@@ -164,6 +164,7 @@ cd core && cargo run -p htk-cli -- system-proxy off
 - [`docs/phase-0/README.md`](docs/phase-0/README.md) — Phase 0 checklist
 - [`docs/phase-1/README.md`](docs/phase-1/README.md) — daemon, sessions, replay, HAR export
 - [`docs/phase-2/README.md`](docs/phase-2/README.md) — desktop UI status, gaps and next steps
+- [`docs/phase-3/api-testing-client.md`](docs/phase-3/api-testing-client.md) — planned Postman-style API client (collections, environments, runner)
 - [`docs/packaging.md`](docs/packaging.md) — macOS bundle, DMG, signing and notarization
 - [`docs/scope/v1-cut-line.md`](docs/scope/v1-cut-line.md) — what ships in v1 and what doesn't
 - [`docs/design/ui-direction.md`](docs/design/ui-direction.md) — the design language (deliberately not stock Material)

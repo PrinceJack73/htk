@@ -1,0 +1,264 @@
+# API Testing Client (Postman-style)
+
+Tracking doc for the planned API client workspace: collections, request builder,
+environments, tests and collection runs, alongside HTK's capture/proxy tooling.
+
+| | |
+|---|---|
+| **Status** | Planned — not started |
+| **Baseline** | `d25f24c` (app `0.2.0+2`, desktop v1 feature-complete) |
+| **Owner** | TBD |
+| **Last updated** | 2026-11-29 |
+| **Related** | [`PLAN.md`](../../PLAN.md), [`docs/phase-1`](../phase-1/README.md), [`docs/phase-2`](../phase-2/README.md), [`docs/design/ui-direction.md`](../design/ui-direction.md) |
+
+## 1. Goal
+
+Add a first-class **API** rail page where a user can build, save and run HTTP
+requests without going through the interception proxy, organised into
+collections and folders, with environments, variables, auth, assertions and
+collection runs.
+
+This is a deliberate companion to capture, not a replacement:
+
+- Capture answers "what did this app send?".
+- The API client answers "let me compose and replay a request, then assert the
+  response".
+
+The differentiators over a standalone Postman are already in the product:
+
+- **Send captured traffic to the API client** (request, headers, body, auth) in
+  one action.
+- Test against HTK's own **rules/mocks**, so recorded or mocked APIs can be
+  exercised without an external mock server.
+- Reuse the proxied **h1/h2/h3** engine, the body inspector, Monaco and HAR
+  import/export.
+- Keep everything local in `~/.htk`, no account or cloud dependency.
+
+## 2. Non-goals (for the first release)
+
+- Cloud sync, team workspaces and shared links.
+- A hosted mock server (HTK rules already provide local mocks).
+- Monitors/scheduling and CI dashboards beyond a headless runner.
+- Full Postman script compatibility in the MVP (see the scripting decision).
+- Replacing packet-level capture or the proxy.
+
+## 3. What already exists and can be reused
+
+| Need | Existing asset |
+|---|---|
+| HTTP/1.1, h2, h3 upstreams, TLS, pooling | `core/crates/htk-core/src/{proxy,upstream,h2_upstream,h3_upstream}.rs` |
+| Request building, redirects, trailers, body overrides | `core/crates/htk-core/src/replay.rs` |
+| Body rendering (JSON tree, images, multipart, gRPC, protobuf, hex) | `apps/desktop/lib/screens/body_inspector_view.dart` |
+| Editable text/JSON/binary bodies | bundled Monaco + `MonacoController` |
+| Persistence patterns, JSON documents, validation | rules/settings/saved views stores |
+| HAR 1.2 import/export and Postman-like entry mapping | `har.rs` / `har_import.rs` |
+| Design system, toasts/status, command palette, keyboard/a11y | `lib/design`, `lib/screens/command_palette.dart` |
+| Local CA / upstream trust, proxy bypass | proxy config + Settings |
+
+The main missing pieces are a **generic request execution API** (today replay is
+tied to a stored exchange), collection/environment storage, and the workspace UI.
+
+## 4. Architecture sketch
+
+```
+apps/desktop/lib/screens/api_client_screen.dart     collections + builder + response
+apps/desktop/lib/src/api/                           models, variable resolver, client
+core/crates/htk-core/src/api_client.rs              RequestSpec -> ApiResponse
+core/crates/htk-core/src/api_store.rs               collection JSON + history SQLite
+core/crates/htk-core/src/auth.rs                    auth helpers (basic/bearer/api-key/oauth2)
+core/crates/htk-proto/proto/htk.proto               SendApiRequest + collection/history RPCs
+```
+
+Request execution should be extracted from `replay.rs` into a shared sender used
+by both features:
+
+```text
+RequestSpec { method, url, headers, body, auth, settings }
+    -> redirect/cookie/TLS/proxy policy
+    -> h1 | h2 | h3 upstream
+    -> ApiResponse { status, headers, trailers, body, timings, redirects }
+```
+
+### Storage
+
+- Collections/folders/requests: one JSON file per collection under
+  `~/.htk/collections/<id>.json` (git-friendly, diffable, exportable).
+- Environments: `~/.htk/environments/<id>.json`; secret values in the macOS
+  Keychain (never plaintext JSON).
+- History: SQLite (`~/.htk/api-history.db`), capped like capture sessions.
+- No mutation of captured exchanges; "send to API client" copies into a draft.
+
+### Proposed collection document
+
+```json
+{
+  "id": "col_...",
+  "name": "Payments API",
+  "variables": [{"key": "baseUrl", "value": "https://api.example.com"}],
+  "auth": {"type": "bearer", "token": "{{token}}"},
+  "items": [
+    {"type": "folder", "name": "Charges", "items": []},
+    {
+      "type": "request",
+      "id": "req_...",
+      "name": "Create charge",
+      "method": "POST",
+      "url": "{{baseUrl}}/v1/charges",
+      "params": [],
+      "headers": [],
+      "body": {"mode": "json", "text": "{}"},
+      "auth": {"type": "inherit"},
+      "tests": [],
+      "scripts": {"pre": "", "post": ""},
+      "settings": {"timeoutMs": 30000, "followRedirects": true, "httpVersion": "auto"}
+    }
+  ]
+}
+```
+
+### RPC surface (additive)
+
+- `SendApiRequest` → `ApiResponse` (streaming body optional in a later phase).
+- `ListCollections` / `GetCollection` / `SaveCollection` / `DeleteCollection`.
+- `ListEnvironments` / `SaveEnvironment` / `DeleteEnvironment`.
+- `ListApiHistory` / `ClearApiHistory`.
+- `RunCollection` (server-side iteration/ordering, later phase).
+
+## 5. Phases
+
+Estimates are engineer-weeks for one experienced engineer; agent waves in this
+repository are typically one to two parallel worktrees per phase plus
+verification. Dates are intentionally omitted until the phase starts.
+
+### Phase 1 — MVP request client
+
+**Estimate:** 1.5–2 engineer-weeks · **Exit:** build, send, save and reload a
+request for h1/h2/h3; round-trip a Postman collection.
+
+- [ ] Extract a generic `RequestSpec`/`ApiResponse` sender from replay; h1/h2/h3
+      selection, redirects, timeouts, TLS trust store, proxy-bypass option.
+- [ ] Add `SendApiRequest` RPC + CLI (`htk api send`) and daemon wiring.
+- [ ] Collection/folder/request JSON store with validation and atomic writes.
+- [ ] **API** rail page: collections tree, request builder
+      (method/URL/params/headers/body/auth), Save, Send.
+- [ ] Response pane reusing the body inspector (Pretty/Raw/Hex, copy/save),
+      status/time/size, response headers and trailers.
+- [ ] History list (method, URL, status, time) with reopen/replay.
+- [ ] “Send captured exchange to API client” from the inspector.
+- [ ] Postman Collection v2.1 import/export (paths, params, headers,
+      raw/urlencoded/formdata/JSON bodies, basic/bearer auth, folders).
+- [ ] Tests: core request/redirect/body/auth cases, store round-trips,
+      RPC integration, widget tests for the builder/tree/history.
+- [ ] Update docs and design entries for the new rail page.
+
+**Not in Phase 1:** variables, environments, assertions, scripts, runner.
+
+### Phase 2 — Environments, auth and assertions
+
+**Estimate:** ~2 engineer-weeks · **Exit:** a realistic multi-environment
+collection can be run with secrets and tests, without scripts.
+
+- [ ] Variable resolution with precedence: request → environment → collection →
+      globals; `{{var}}` in URL/params/headers/body/auth; unresolved-variable
+      warnings.
+- [ ] Environment editor and selector; per-environment secret values in the
+      macOS Keychain; masked display and no secret logging.
+- [ ] Auth: Basic, Bearer, API key (header/query), OAuth 2.0 client
+      credentials/password, Digest; inherit from folder/collection.
+- [ ] Cookie jar per collection/environment; redirect policy; per-request TLS
+      verification and proxy-bypass override.
+- [ ] Body modes: multipart/form-data (files), binary base64, GraphQL.
+- [ ] Declarative assertions: status, response time, header, JSON path, body
+      contains; Tests tab with pass/fail per assertion.
+- [ ] Postman import for environments and common auth/test shapes.
+- [ ] Tests for variable precedence, secret storage, each auth flow against a
+      local origin, assertions and component tests.
+
+### Phase 3 — Collection runner and scripts
+
+**Estimate:** 2–3 engineer-weeks · **Exit:** headless CI runs plus an in-app
+runner with data-driven iterations.
+
+- [ ] In-app runner: collection/folder selection, ordering, stop-on-failure,
+      progress and summary.
+- [ ] Iterations and data files (CSV/JSON), per-iteration variable sets.
+- [ ] Chained variables between requests (set from response JSON/header).
+- [ ] Headless `htk api run <collection>` with JSON + JUnit reports for CI;
+      document exit codes and secrets handling.
+- [ ] Scripting decision executed:
+      **Option A (recommended first):** declarative test/assertion API only.
+      **Option B:** sandboxed JS (`pm.*` subset) for pre-request/tests. Requires
+      a JS engine choice, a restricted API surface, timeouts and no host access;
+      budget most of this phase's risk here.
+- [ ] OpenAPI 3 import (paths, params, request bodies, security schemes) if time
+      allows after Postman parity.
+- [ ] Tests: runner ordering/failure/reporting, data iteration, scripting
+      sandbox isolation and timeouts.
+
+### Phase 4 — Collaboration and scale (optional)
+
+**Estimate:** 2–3 engineer-weeks · **Exit:** team-friendly sharing without
+requiring cloud accounts.
+
+- [ ] Workspace bundles/export (collections + environments + docs) for git.
+- [ ] Folder-level variables/auth/tests and request inheritance.
+- [ ] Search across collections/history; duplicate/move items.
+- [ ] Optional file-watch reload for externally edited collections.
+- [ ] Import/export fidelity report for Postman round-trips.
+- [ ] Only if requested: accounts, sync, shared workspaces, monitors.
+
+### Summary
+
+| Phase | Scope | Estimate |
+|---|---|---|
+| 1 | Request client, collections, history, Postman import/export | 1.5–2 weeks |
+| 2 | Environments, secrets, auth, assertions, multipart/GraphQL | ~2 weeks |
+| 3 | Runner, data files, CI, optional JS scripts, OpenAPI | 2–3 weeks |
+| 4 | Collaboration/scale (optional) | 2–3 weeks |
+| **Total** | Postman-equivalent core, without cloud | **7–10 weeks** |
+
+Two engineers (core engine vs UI) should land the same scope in roughly 4–6
+weeks; Phase 3 scripting remains the largest single risk.
+
+## 6. Open decisions
+
+| Decision | Options | Recommendation |
+|---|---|---|
+| Scripting | Declarative assertions vs sandboxed JS `pm.*` | Declarative in v1; JS only if Postman script compatibility is a hard requirement |
+| Secret storage | JSON vs Keychain vs both | Keychain for secrets; references in environment JSON |
+| Collection format | One file per collection vs one workspace file | One file per collection (git-friendly), workspace index |
+| Execution path | Direct upstream vs through HTK proxy/capture | Direct by default; optional “send through proxy and capture” toggle |
+| HTTP version | Auto vs explicit h1/h2/h3 | Auto (h3 via SVCB/Alt-Svc), explicit override per request |
+| History retention | Session-bound vs capped global | Capped global SQLite, configurable in Settings |
+
+## 7. Risks
+
+- **Script sandbox:** arbitrary JS is the largest security/compatibility cost;
+  never run untrusted scripts with host access. Prefer declarative tests first.
+- **Postman compatibility drift:** import/export is a moving target; keep a
+  fixture suite and publish a fidelity report.
+- **Secrets:** environment files must never contain plaintext tokens; redact
+  values from logs, history and exported bundles unless explicitly included.
+- **Engine divergence:** replay and API client must share one sender so redirect,
+  trailer, TLS and h3 behavior cannot drift.
+- **Scope creep:** cloud sync, monitors and a hosted mock server are separate
+  products; keep them out of the core phases.
+- **Storage migrations:** collection JSON needs a version field and tolerant
+  reader from day one.
+
+## 8. Definition of done (per phase)
+
+- Rust: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D
+  warnings`, `cargo test --workspace` green; scale test once.
+- Flutter: `flutter analyze` clean, full `flutter test` green, macOS integration
+  test for the new page; no `flutter run` required for CI.
+- Real-traffic check against a local origin, including an HTTPS request and an
+  h3 request where applicable.
+- Docs updated (phase-1 capability table, phase-2 UI table, this tracker).
+- No secret values in logs, history, exports or test fixtures.
+
+## 9. Tracking log
+
+| Date | Phase | Change |
+|---|---|---|
+| 2026-11-29 | — | Document created; scope, architecture and four-phase plan agreed |
