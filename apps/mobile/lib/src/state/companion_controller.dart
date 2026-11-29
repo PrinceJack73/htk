@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 
+import '../capture/proxy_tunnel.dart';
 import '../connection/backoff.dart';
 import '../connection/companion_client.dart';
 import '../connection/errors.dart';
@@ -86,6 +87,9 @@ class CompanionController extends ChangeNotifier {
       _status == CompanionStatus.starting ||
       _status == CompanionStatus.pairing ||
       _status == CompanionStatus.connecting;
+
+  /// True while on-device capture may open tunnels over the desktop link.
+  bool get canCapturePhoneTraffic => _status == CompanionStatus.connected && _client != null;
 
   bool get isReconnecting => _status == CompanionStatus.reconnecting;
   int get reconnectAttempt => _backoff.attempt;
@@ -635,6 +639,48 @@ class CompanionController extends ChangeNotifier {
     } on Object catch (error) {
       final failure = classifyError(error);
       await _handleFailure(failure, autoReconnect: true);
+      throw failure;
+    }
+  }
+
+  // ---------------------------------------------------------------- capture
+
+  /// Opens one proxy-byte tunnel for the phone-local proxy.
+  Future<ProxyTunnel> openCaptureTunnel() async {
+    final client = _client;
+    if (client == null || _status != CompanionStatus.connected) {
+      throw const CompanionException(
+        CompanionFailure.unavailable,
+        'Connect to the desktop before capturing phone traffic.',
+      );
+    }
+    try {
+      return await client.openProxyTunnel();
+    } on Object catch (error) {
+      final failure = classifyError(error);
+      if (failure.isUnauthorized || failure.isPinMismatch) {
+        await _handleFailure(failure, autoReconnect: false);
+      }
+      throw failure;
+    }
+  }
+
+  /// Fetches the desktop CA certificate used for on-device HTTPS capture.
+  Future<String> fetchCaCertificatePem() async {
+    final client = _client;
+    if (client == null || _status != CompanionStatus.connected) {
+      throw const CompanionException(
+        CompanionFailure.unavailable,
+        'Connect to the desktop before installing its CA certificate.',
+      );
+    }
+    try {
+      return await client.getCaCertificatePem();
+    } on Object catch (error) {
+      final failure = classifyError(error);
+      if (failure.isUnauthorized || failure.isPinMismatch) {
+        await _handleFailure(failure, autoReconnect: false);
+      }
       throw failure;
     }
   }

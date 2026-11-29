@@ -1,6 +1,11 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import 'capture/capture_platform.dart';
+import 'capture/companion_capture_source.dart';
+import 'capture/phone_capture_controller.dart';
 import 'design/brand.dart';
 import 'design/tokens.dart';
 import 'screens/home_screen.dart';
@@ -59,10 +64,12 @@ class HtkCompanionApp extends StatefulWidget {
   const HtkCompanionApp({
     super.key,
     this.controller,
+    this.captureController,
     this.startController = true,
   });
 
   final CompanionController? controller;
+  final PhoneCaptureController? captureController;
   final bool startController;
 
   @override
@@ -72,7 +79,9 @@ class HtkCompanionApp extends StatefulWidget {
 class _HtkCompanionAppState extends State<HtkCompanionApp>
     with WidgetsBindingObserver {
   late final CompanionController _controller;
+  late final PhoneCaptureController _capture;
   late final bool _ownsController;
+  late final bool _ownsCapture;
 
   @override
   void initState() {
@@ -81,22 +90,35 @@ class _HtkCompanionAppState extends State<HtkCompanionApp>
     _controller =
         widget.controller ??
         CompanionController(store: SecureCompanionStore());
+    _ownsCapture = widget.captureController == null;
+    _capture =
+        widget.captureController ??
+        PhoneCaptureController(
+          source: CompanionCaptureSource(_controller),
+          platform: const MethodChannelCapturePlatform(),
+          connectionState: _controller,
+        );
     WidgetsBinding.instance.addObserver(this);
     if (widget.startController) {
       _controller.start();
     }
+    unawaited(_capture.initialize());
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    if (_ownsCapture) _capture.dispose();
     if (_ownsController) _controller.dispose();
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _controller.onAppResumed();
+    if (state == AppLifecycleState.resumed) {
+      _controller.onAppResumed();
+      unawaited(_capture.refreshStatus());
+    }
   }
 
   @override
@@ -133,6 +155,7 @@ class _HtkCompanionAppState extends State<HtkCompanionApp>
                 CompanionStatus.reconnecting ||
                 CompanionStatus.offline => HomeScreen(
                   controller: _controller,
+                  capture: _capture,
                 ),
               };
             },

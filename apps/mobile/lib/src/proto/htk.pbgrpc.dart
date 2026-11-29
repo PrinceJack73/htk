@@ -279,6 +279,23 @@ class CaptureServiceClient extends $grpc.Client {
     return $createUnaryCall(_$clearApiHistory, request, options: options);
   }
 
+  /// Mobile on-device capture: raw proxy bytes tunnelled over the authenticated
+  /// TLS gRPC connection. Additive.
+  $grpc.ResponseStream<$0.TunnelData> proxyTunnel(
+    $async.Stream<$0.TunnelData> request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createStreamingCall(_$proxyTunnel, request, options: options);
+  }
+
+  /// CA certificate for on-device trust installation. Additive.
+  $grpc.ResponseFuture<$0.CaCertificate> getCaCertificate(
+    $0.Empty request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$getCaCertificate, request, options: options);
+  }
+
   // method descriptors
 
   static final _$getStatus = $grpc.ClientMethod<$0.Empty, $0.DaemonStatus>(
@@ -439,6 +456,15 @@ class CaptureServiceClient extends $grpc.Client {
       '/htk.v1.CaptureService/ClearApiHistory',
       ($0.Empty value) => value.writeToBuffer(),
       $0.Empty.fromBuffer);
+  static final _$proxyTunnel = $grpc.ClientMethod<$0.TunnelData, $0.TunnelData>(
+      '/htk.v1.CaptureService/ProxyTunnel',
+      ($0.TunnelData value) => value.writeToBuffer(),
+      $0.TunnelData.fromBuffer);
+  static final _$getCaCertificate =
+      $grpc.ClientMethod<$0.Empty, $0.CaCertificate>(
+          '/htk.v1.CaptureService/GetCaCertificate',
+          ($0.Empty value) => value.writeToBuffer(),
+          $0.CaCertificate.fromBuffer);
 }
 
 @$pb.GrpcServiceName('htk.v1.CaptureService')
@@ -701,6 +727,20 @@ abstract class CaptureServiceBase extends $grpc.Service {
         false,
         ($core.List<$core.int> value) => $0.Empty.fromBuffer(value),
         ($0.Empty value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.TunnelData, $0.TunnelData>(
+        'ProxyTunnel',
+        proxyTunnel,
+        true,
+        true,
+        ($core.List<$core.int> value) => $0.TunnelData.fromBuffer(value),
+        ($0.TunnelData value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.Empty, $0.CaCertificate>(
+        'GetCaCertificate',
+        getCaCertificate_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) => $0.Empty.fromBuffer(value),
+        ($0.CaCertificate value) => value.writeToBuffer()));
   }
 
   $async.Future<$0.DaemonStatus> getStatus_Pre(
@@ -967,6 +1007,17 @@ abstract class CaptureServiceBase extends $grpc.Service {
   }
 
   $async.Future<$0.Empty> clearApiHistory(
+      $grpc.ServiceCall call, $0.Empty request);
+
+  $async.Stream<$0.TunnelData> proxyTunnel(
+      $grpc.ServiceCall call, $async.Stream<$0.TunnelData> request);
+
+  $async.Future<$0.CaCertificate> getCaCertificate_Pre(
+      $grpc.ServiceCall $call, $async.Future<$0.Empty> $request) async {
+    return getCaCertificate($call, await $request);
+  }
+
+  $async.Future<$0.CaCertificate> getCaCertificate(
       $grpc.ServiceCall call, $0.Empty request);
 }
 

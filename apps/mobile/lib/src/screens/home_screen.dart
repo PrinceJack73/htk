@@ -1,17 +1,24 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../capture/phone_capture_controller.dart';
 import '../design/tokens.dart';
 import '../design/widgets.dart';
 import '../model/models.dart';
 import '../state/companion_controller.dart';
+import 'capture_screen.dart';
 import 'connection_screen.dart';
 import 'live_screen.dart';
 import 'sessions_screen.dart';
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key, required this.controller});
+  const HomeScreen({
+    super.key,
+    required this.controller,
+    required this.capture,
+  });
 
   final CompanionController controller;
+  final PhoneCaptureController capture;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -46,6 +53,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   controller: widget.controller,
                   onOpenSession: _openSession,
                 ),
+                CaptureScreen(capture: widget.capture),
                 ConnectionScreen(controller: widget.controller),
               ],
             ),
@@ -53,6 +61,7 @@ class _HomeScreenState extends State<HomeScreen> {
           HtkBottomBar(
             destinations: const [
               (Icons.list_alt_rounded, 'Sessions'),
+              (Icons.vpn_key_rounded, 'Capture'),
               (Icons.computer_rounded, 'Desktop'),
             ],
             selected: _tab,
