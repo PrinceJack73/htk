@@ -3,7 +3,17 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.6.4] — 2026-11-30
+
+- Fixed creating an API collection returning `NOT_FOUND`: new collections are
+  sent with an empty id so the daemon assigns `col_…`, and unsaved collections
+  with a stale local id are treated as creates.
+- The API collection/rename prompt now selects the whole name on click, so a
+  double-click (or typing) replaces “Collection” instead of appending.
+- Added regression tests for the create-id flow and the rename selection.
+
 ## [0.6.3] — 2026-11-29
+
 
 ### Hardening
 

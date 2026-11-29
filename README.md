@@ -2,7 +2,7 @@
 
 Cross-platform HTTP/TLS debugging proxy: Rust core, Flutter UI, Android + iOS companions.
 
-**Status:** v0.6.3 — desktop v1 feature-complete. The macOS app (Flutter UI + bundled
+**Status:** v0.6.4 — desktop v1 feature-complete. The macOS app (Flutter UI + bundled
 universal `htk` daemon), live capture/inspection, rules, breakpoints, sessions/HAR,
 WebSocket tooling, system proxy/CA integration and the API testing client
 (collections, environments/Keychain, Postman/OpenAPI import, in-app and headless
@@ -15,7 +15,7 @@ The release artifact is a DMG containing `htk_desktop.app` and an `/Applications
 symlink. The app bundle ships the `htk` daemon (universal arm64 + x86_64) and starts
 it on launch, so there is nothing else to install.
 
-1. Open `htk-0.6.3-10-macos-universal.dmg` and drag **HTK** (`htk_desktop`) into
+1. Open `htk-0.6.4-11-macos-universal.dmg` and drag **HTK** (`htk_desktop`) into
    Applications.
 2. Launch it from Applications. Builds are ad-hoc signed by default, so on first
    launch macOS may block it: right-click the app → **Open**, or allow it under
@@ -28,7 +28,7 @@ it on launch, so there is nothing else to install.
 Build the DMG locally (macOS, Xcode command line tools, Rust + Flutter):
 
 ```sh
-make package-macos          # dist/htk-0.6.3-10-macos-universal.dmg + .sha256
+make package-macos          # dist/htk-0.6.4-11-macos-universal.dmg + .sha256
 make package-macos-unsigned # explicit ad-hoc signature
 ```
 
