@@ -122,7 +122,7 @@ Unit + widget coverage lives in `test/live_capture_test.dart`; the Frames tab ha
 for direction/kind/preview filtering, the no-matches state, selection across Refresh, and selection reset
 on exchange change. Keyboard coverage lives in `test/primitives_a11y_test.dart` (Tab order, Enter/Space,
 focus rings, semantics, disabled controls), `test/tooltip_test.dart` (focus tooltips) and the palette /
-section / j-k / shortcut-reference cases at the end of `live_capture_test.dart`. Full suite: **269 passed,
+section / j-k / shortcut-reference cases at the end of `live_capture_test.dart`. Full suite: **276 passed,
 1 skipped**; `flutter analyze` is clean.
 
 ## Performance at scale
