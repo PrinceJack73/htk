@@ -199,6 +199,39 @@ void main() {
     });
   });
 
+  group('Keychain secrets', () {
+    test('set, get and delete round-trip through the shell channel', () async {
+      final transport = _FakeTransport();
+      final shell = AppShell(transport: transport, isMacOS: true);
+      addTearDown(shell.dispose);
+      await shell.init();
+
+      expect(
+        await shell.secretSet('api.environment.env_1.token', 's3cret'),
+        isTrue,
+      );
+      expect(transport.calls.last, 'secretSet');
+      expect(transport.arguments.last, {
+        'account': 'api.environment.env_1.token',
+        'value': 's3cret',
+      });
+      expect(await shell.secretDelete('api.environment.env_1.token'), isTrue);
+      expect(transport.calls.last, 'secretDelete');
+      expect(await shell.secretGet('api.environment.env_1.token'), isNull);
+      expect(shell.canStoreSecrets, isTrue);
+    });
+
+    test('non-macOS is an inert fallback', () async {
+      final transport = _FakeTransport();
+      final shell = AppShell(transport: transport, isMacOS: false);
+      addTearDown(shell.dispose);
+      expect(await shell.secretGet('a'), isNull);
+      expect(await shell.secretSet('a', 'b'), isFalse);
+      expect(await shell.secretDelete('a'), isFalse);
+      expect(shell.canStoreSecrets, isFalse);
+    });
+  });
+
   group('MethodChannel transport', () {
     const channel = MethodChannel('htk/shell');
     final messenger =

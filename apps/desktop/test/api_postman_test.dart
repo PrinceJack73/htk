@@ -132,12 +132,12 @@ void main() {
     expect(form.spec.headers.single.value, 'application/x-www-form-urlencoded');
 
     final upload = collection.requests.elementAt(3);
-    expect(upload.spec.body.text, contains('name="field"'));
-    expect(
-      upload.spec.headers.single.value,
-      startsWith('multipart/form-data; boundary='),
-    );
-    expect(result.warnings.join('\n'), contains('form-data file reference'));
+    expect(upload.spec.body.mode, ApiBodyMode.multipart);
+    expect(upload.spec.body.multipart.length, 2);
+    expect(upload.spec.body.multipart.first.name, 'field');
+    expect(upload.spec.body.multipart.first.value, 'v');
+    expect(upload.spec.body.multipart.last.isFile, isTrue);
+    expect(upload.spec.body.multipart.last.path, '/tmp/a.txt');
   });
 
   test('exports v2.1 and round-trips folders, bodies, auth and variables', () {

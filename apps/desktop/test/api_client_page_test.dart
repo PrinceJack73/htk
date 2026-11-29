@@ -8,7 +8,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:htk_desktop/design/primitives.dart';
 import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/api_client_page.dart';
+import 'package:htk_desktop/src/api/api_environment_store.dart';
 import 'package:htk_desktop/src/api/api_models.dart';
+import 'package:htk_desktop/src/api/api_secrets.dart';
 import 'package:htk_desktop/src/api/api_workspace.dart';
 import 'package:htk_desktop/src/daemon/htk_client.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart' as proto;
@@ -133,9 +135,13 @@ Future<ApiWorkspaceController> _controller(
   WidgetTester tester,
   _FakeApiClient client, {
   String? downloadDirectory,
+  SecretStore? secretStore,
+  ApiEnvironmentStore? environmentStore,
 }) async {
   final controller = ApiWorkspaceController(
     downloadDirectory: downloadDirectory,
+    secretStore: secretStore,
+    environmentStore: environmentStore,
   );
   addTearDown(controller.dispose);
   controller.setClient(client, connected: true);
@@ -240,7 +246,9 @@ void main() {
         'max_redirects': 5,
         'http_version': 'auto',
         'verify_tls': true,
+        'cookies': true,
       },
+      'context_id': 'col_1',
     });
 
     expect(find.text('201'), findsOneWidget);
@@ -420,5 +428,346 @@ void main() {
       find.byKey(const ValueKey('api-response')),
     );
     expect(wideResponse.left, greaterThan(wideBuilder.left));
+  });
+  _phase2Main();
+}
+
+void _phase2Main() {
+  late Directory temp;
+  late ApiEnvironmentStore environmentStore;
+  late MemorySecretStore secrets;
+
+  Future<ApiWorkspaceController> phase2Controller(
+    WidgetTester tester,
+    _FakeApiClient client,
+  ) async {
+    temp = Directory.systemTemp.createTempSync('htk-api-page2');
+    addTearDown(() {
+      if (temp.existsSync()) temp.deleteSync(recursive: true);
+    });
+    environmentStore = ApiEnvironmentStore(
+      directory: '${temp.path}/api-environments',
+      globalsPath: '${temp.path}/api-globals.json',
+    );
+    secrets = MemorySecretStore();
+    return _controller(
+      tester,
+      client,
+      environmentStore: environmentStore,
+      secretStore: secrets,
+    );
+  }
+
+  Future<void> settle(WidgetTester tester) async {
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+  }
+
+  Future<ApiRequest> openSeededRequest(
+    WidgetTester tester,
+    _FakeApiClient client,
+    ApiWorkspaceController controller,
+  ) async {
+    controller.selectCollection(controller.collections.single);
+    controller.selectRequest(controller.collections.single.requests.single);
+    await _pump(tester, _page(controller));
+    return controller.selectedDraft!;
+  }
+
+  group('Phase 2 environments', () {
+    testWidgets('selector opens the editor, saves and masks a secret', (
+      tester,
+    ) async {
+      final client = _FakeApiClient(collections: [_seedCollection()]);
+      final controller = await phase2Controller(tester, client);
+      await openSeededRequest(tester, client, controller);
+
+      expect(
+        find.byKey(const ValueKey('api-environment-selector')),
+        findsOneWidget,
+      );
+      await _tap(
+        tester,
+        find.byKey(const ValueKey('api-environment-selector')),
+      );
+      expect(
+        find.byKey(const ValueKey('api-environment-panel')),
+        findsOneWidget,
+      );
+
+      await _tap(tester, find.byKey(const ValueKey('api-env-new')));
+      await settle(tester);
+      expect(controller.environments.length, 1);
+      final environment = controller.environments.single;
+
+      await tester.enterText(
+        find.byKey(const ValueKey('api-env-name')),
+        'Local',
+      );
+      await _tap(tester, find.byKey(const ValueKey('api-env-add-variable')));
+      await settle(tester);
+      await tester.enterText(
+        find.byKey(const ValueKey('api-env-key-0')),
+        'token',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('api-env-value-0')),
+        's3cret',
+      );
+      await _tap(tester, find.byKey(const ValueKey('api-env-secret-0')));
+      await _tap(tester, find.byKey(const ValueKey('api-env-save')));
+      await settle(tester);
+
+      expect(environment.name, 'Local');
+      expect(environment.variables.single.key, 'token');
+      expect(environment.variables.single.secret, isTrue);
+      expect(environment.variables.single.value, '');
+      final account = apiEnvironmentSecretAccount(environment.id, 'token');
+      expect(await secrets.read(account), 's3cret');
+      expect(
+        File(environmentStore.pathFor(environment.id)).readAsStringSync(),
+        isNot(contains('s3cret')),
+      );
+      expect(controller.activeEnvironmentId, environment.id);
+      expect(find.text('••••'), findsWidgets);
+
+      await _tap(tester, find.byKey(const ValueKey('api-env-close')));
+      expect(find.byKey(const ValueKey('api-environment-panel')), findsNothing);
+      expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('api-environment-name')))
+            .data,
+        'Local',
+      );
+    });
+
+    testWidgets('switches the active environment and shows globals', (
+      tester,
+    ) async {
+      final client = _FakeApiClient(collections: [_seedCollection()]);
+      final controller = await phase2Controller(tester, client);
+      final first = await controller.createEnvironment('Local');
+      final second = await controller.createEnvironment('Staging');
+      controller.selectEnvironment(first.id);
+      await openSeededRequest(tester, client, controller);
+
+      await _tap(
+        tester,
+        find.byKey(const ValueKey('api-environment-selector')),
+      );
+      await _tap(tester, find.byKey(ValueKey('api-env-row-${second.id}')));
+      await settle(tester);
+      await _tap(tester, find.byKey(const ValueKey('api-env-activate')));
+      await settle(tester);
+      expect(controller.activeEnvironmentId, second.id);
+
+      await _tap(tester, find.byKey(const ValueKey('api-env-globals')));
+      expect(find.text('Workspace globals'), findsOneWidget);
+      await _tap(tester, find.byKey(const ValueKey('api-env-add-variable')));
+      await settle(tester);
+      await tester.enterText(
+        find.byKey(const ValueKey('api-env-key-0')),
+        'globalKey',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('api-env-value-0')),
+        'globalValue',
+      );
+      await _tap(tester, find.byKey(const ValueKey('api-env-save')));
+      await settle(tester);
+      expect(controller.globals.variables.single.key, 'globalKey');
+      expect(controller.globals.variables.single.value, 'globalValue');
+    });
+  });
+
+  group('Phase 2 auth and bodies', () {
+    testWidgets('auth tabs expose every type and API key headers', (
+      tester,
+    ) async {
+      final client = _FakeApiClient(collections: [_seedCollection()]);
+      final controller = await phase2Controller(tester, client);
+      await openSeededRequest(tester, client, controller);
+      await _tap(tester, find.byKey(const ValueKey('api-tab-auth')));
+
+      for (final type in [
+        'inherit',
+        'none',
+        'basic',
+        'bearer',
+        'apiKey',
+        'oauth2',
+        'digest',
+      ]) {
+        expect(find.byKey(ValueKey('api-auth-$type')), findsOneWidget);
+      }
+      await _tap(tester, find.byKey(const ValueKey('api-auth-apiKey')));
+      await tester.enterText(
+        find.byKey(const ValueKey('api-auth-apikey-name')),
+        'X-Api-Key',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('api-auth-apikey-value')),
+        'secret-value',
+      );
+      await _tap(tester, find.byKey(const ValueKey('api-send')));
+      await settle(tester);
+
+      final sent = jsonDecode(client.lastSendDocument!) as Map;
+      expect(
+        (sent['headers'] as List).cast<Map>().any(
+          (header) =>
+              header['name'] == 'X-Api-Key' &&
+              header['value'] == 'secret-value',
+        ),
+        isTrue,
+      );
+    });
+
+    testWidgets('digest auth is sent in the auth object, not a header', (
+      tester,
+    ) async {
+      final client = _FakeApiClient(collections: [_seedCollection()]);
+      final controller = await phase2Controller(tester, client);
+      await openSeededRequest(tester, client, controller);
+      await _tap(tester, find.byKey(const ValueKey('api-tab-auth')));
+      await _tap(tester, find.byKey(const ValueKey('api-auth-digest')));
+      await tester.enterText(
+        find.byKey(const ValueKey('api-auth-username')),
+        'digest-user',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('api-auth-password')),
+        'digest-pass',
+      );
+      await _tap(tester, find.byKey(const ValueKey('api-send')));
+      await settle(tester);
+
+      final sent = jsonDecode(client.lastSendDocument!) as Map;
+      expect(sent['auth'], {
+        'type': 'digest',
+        'username': 'digest-user',
+        'password': 'digest-pass',
+      });
+      expect(
+        (sent['headers'] as List).cast<Map>().any(
+          (header) => header['name'] == 'Authorization',
+        ),
+        isFalse,
+      );
+      expect(sent['context_id'], 'col_1');
+      expect((sent['settings'] as Map)['cookies'], isTrue);
+    });
+
+    testWidgets('multipart rows validate a missing file and send fields', (
+      tester,
+    ) async {
+      final client = _FakeApiClient(collections: [_seedCollection()]);
+      final controller = await phase2Controller(tester, client);
+      final draft = await openSeededRequest(tester, client, controller);
+
+      await _tap(tester, find.byKey(const ValueKey('api-tab-body')));
+      await _tap(tester, find.byKey(const ValueKey('api-body-mode-multipart')));
+      await _tap(tester, find.byKey(const ValueKey('api-multipart-add-text')));
+      await _tap(tester, find.byKey(const ValueKey('api-multipart-add-file')));
+      await settle(tester);
+      final text = draft.spec.body.multipart[0];
+      final file = draft.spec.body.multipart[1];
+      await tester.enterText(
+        find.byKey(ValueKey('api-multipart-name-${text.id}')),
+        'title',
+      );
+      await tester.enterText(
+        find.byKey(ValueKey('api-multipart-value-${text.id}')),
+        'hello',
+      );
+      await tester.enterText(
+        find.byKey(ValueKey('api-multipart-name-${file.id}')),
+        'file',
+      );
+      final missing = '${temp.path}/missing.txt';
+      await tester.enterText(
+        find.byKey(ValueKey('api-multipart-value-${file.id}')),
+        missing,
+      );
+      await settle(tester);
+      expect(
+        find.byKey(ValueKey('api-multipart-missing-${file.id}')),
+        findsOneWidget,
+      );
+
+      await _tap(tester, find.byKey(const ValueKey('api-send')));
+      await settle(tester);
+      expect(client.lastSendDocument, isNull);
+      expect(controller.sendError, contains('does not exist'));
+
+      final upload = File('${temp.path}/a.txt')..writeAsStringSync('bytes');
+      await tester.enterText(
+        find.byKey(ValueKey('api-multipart-value-${file.id}')),
+        upload.path,
+      );
+      await _tap(tester, find.byKey(const ValueKey('api-send')));
+      await settle(tester);
+      final sent = jsonDecode(client.lastSendDocument!) as Map;
+      expect((sent['body'] as Map)['mode'], 'multipart');
+      final fields =
+          ((sent['body'] as Map)['multipart'] as Map)['fields'] as List;
+      expect(fields[0], {'name': 'title', 'value': 'hello'});
+      expect((fields[1] as Map)['path'], upload.path);
+      expect((fields[1] as Map)['name'], 'file');
+    });
+
+    testWidgets('GraphQL serializes query and variables into text', (
+      tester,
+    ) async {
+      final client = _FakeApiClient(collections: [_seedCollection()]);
+      final controller = await phase2Controller(tester, client);
+      await openSeededRequest(tester, client, controller);
+
+      await _tap(tester, find.byKey(const ValueKey('api-tab-body')));
+      await _tap(tester, find.byKey(const ValueKey('api-body-mode-graphql')));
+      await tester.enterText(
+        find.byKey(const ValueKey('api-graphql-query')),
+        'query { viewer { id } }',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('api-graphql-variables')),
+        '{"id": 7}',
+      );
+      await _tap(tester, find.byKey(const ValueKey('api-send')));
+      await settle(tester);
+
+      final sent = jsonDecode(client.lastSendDocument!) as Map;
+      final body = sent['body'] as Map;
+      expect(body['mode'], 'graphql');
+      final envelope = jsonDecode(body['text'] as String) as Map;
+      expect(envelope['query'], 'query { viewer { id } }');
+      expect(envelope['variables'], {'id': 7});
+      expect(
+        (sent['headers'] as List).cast<Map>().any(
+          (header) =>
+              header['name'] == 'Content-Type' &&
+              header['value'] == 'application/json',
+        ),
+        isTrue,
+      );
+    });
+
+    testWidgets('invalid GraphQL variables are flagged', (tester) async {
+      final client = _FakeApiClient(collections: [_seedCollection()]);
+      final controller = await phase2Controller(tester, client);
+      await openSeededRequest(tester, client, controller);
+      await _tap(tester, find.byKey(const ValueKey('api-tab-body')));
+      await _tap(tester, find.byKey(const ValueKey('api-body-mode-graphql')));
+      await tester.enterText(
+        find.byKey(const ValueKey('api-graphql-variables')),
+        '{bad',
+      );
+      await settle(tester);
+      expect(
+        find.byKey(const ValueKey('api-graphql-variables-invalid')),
+        findsOneWidget,
+      );
+    });
   });
 }

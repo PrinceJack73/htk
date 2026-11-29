@@ -137,6 +137,56 @@ class AppShell extends ChangeNotifier {
   /// True when the native shell answered and the options can be shown.
   bool get available => _state.available;
 
+  /// True on macOS where the Keychain bridge is expected to exist. Older
+  /// Runner builds without the bridge return null/false from the calls below.
+  bool get canStoreSecrets => _isMacOS;
+
+  /// Read one API secret (Keychain generic password, service = bundle id).
+  Future<String?> secretGet(String account) async {
+    if (!_isMacOS) return null;
+    try {
+      final result = await _transport!.invokeMethod('secretGet', {
+        'account': account,
+      });
+      return result is String && result.isNotEmpty ? result : null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Store or replace one API secret. Returns false when unavailable.
+  Future<bool> secretSet(String account, String value) async {
+    if (!_isMacOS) return false;
+    try {
+      final result = await _transport!.invokeMethod('secretSet', {
+        'account': account,
+        'value': value,
+      });
+      return result is bool ? result : true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Delete one API secret. Missing items count as success.
+  Future<bool> secretDelete(String account) async {
+    if (!_isMacOS) return false;
+    try {
+      final result = await _transport!.invokeMethod('secretDelete', {
+        'account': account,
+      });
+      return result is bool ? result : true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
   /// Invoked for menu actions; the screen routes them to its own commands.
   void Function(AppShellAction action)? onAction;
 

@@ -10,7 +10,7 @@ import 'dart:typed_data';
 
 /// Current collection document version. Readers accept older documents and
 /// keep unknown future versions intact on a best-effort basis.
-const int apiCollectionVersion = 1;
+const int apiCollectionVersion = 2;
 
 /// Methods offered by the builder. Free-form methods are still accepted from
 /// imports and the URL bar.
@@ -144,17 +144,153 @@ class ApiKeyValue {
 }
 
 // ---------------------------------------------------------------------------
+// Variables and environments
+// ---------------------------------------------------------------------------
+
+/// One named variable. `secret` values are never stored in JSON: the store
+/// strips them and the controller resolves the Keychain value at send time.
+class ApiVariable {
+  ApiVariable({
+    String? id,
+    this.key = '',
+    this.value = '',
+    this.secret = false,
+    this.enabled = true,
+  }) : id = id ?? apiNewId('var');
+
+  final String id;
+  String key;
+  String value;
+  bool secret;
+  bool enabled;
+
+  ApiVariable copy() => ApiVariable(
+    id: id,
+    key: key,
+    value: value,
+    secret: secret,
+    enabled: enabled,
+  );
+
+  /// Storage/export document. Secret values are always written empty.
+  Map<String, dynamic> toJson({bool redactSecrets = true}) => {
+    'id': id,
+    'key': key,
+    'value': secret && redactSecrets ? '' : value,
+    'secret': secret,
+    'enabled': enabled,
+  };
+
+  factory ApiVariable.fromJson(Object? raw) {
+    final map = _map(raw);
+    return ApiVariable(
+      id: _nullableString(map['id']),
+      key: _string(map['key'] ?? map['name']),
+      value: _string(map['value']),
+      secret:
+          _bool(map['secret']) ||
+          _string(map['type']).toLowerCase() == 'secret',
+      enabled: !_bool(map['disabled'], false) && _bool(map['enabled'], true),
+    );
+  }
+}
+
+/// A named environment: a set of variables selected in the API page.
+class ApiEnvironment {
+  ApiEnvironment({
+    String? id,
+    this.name = 'New environment',
+    List<ApiVariable>? variables,
+  }) : id = id ?? apiNewId('env'),
+       variables = variables ?? [];
+
+  final String id;
+  String name;
+  List<ApiVariable> variables;
+
+  ApiEnvironment copy() => ApiEnvironment(
+    id: id,
+    name: name,
+    variables: [for (final variable in variables) variable.copy()],
+  );
+
+  Map<String, dynamic> toJson() => {
+    'version': 1,
+    'id': id,
+    'name': name,
+    'variables': [
+      for (final variable in variables) variable.toJson(redactSecrets: true),
+    ],
+  };
+
+  factory ApiEnvironment.fromJson(Object? raw, {List<String>? warnings}) {
+    final map = _map(raw);
+    final name = _string(map['name']).trim();
+    if (name.isEmpty) warnings?.add('An environment has no name.');
+    return ApiEnvironment(
+      id: _nullableString(map['id']),
+      name: name.isEmpty ? 'Untitled environment' : name,
+      variables: [
+        for (final variable in _list(map['variables'] ?? map['values']))
+          if (_map(variable).isNotEmpty) ApiVariable.fromJson(variable),
+      ],
+    );
+  }
+}
+
+/// Workspace-wide variables, shared by every collection and environment.
+class ApiGlobals {
+  ApiGlobals({List<ApiVariable>? variables}) : variables = variables ?? [];
+
+  List<ApiVariable> variables;
+
+  ApiGlobals copy() => ApiGlobals(
+    variables: [for (final variable in variables) variable.copy()],
+  );
+
+  Map<String, dynamic> toJson() => {
+    'version': 1,
+    'variables': [
+      for (final variable in variables) variable.toJson(redactSecrets: true),
+    ],
+  };
+
+  factory ApiGlobals.fromJson(Object? raw, {List<String>? warnings}) {
+    final map = _map(raw);
+    if (raw != null && map.isEmpty) {
+      warnings?.add('Globals document was not an object; starting empty.');
+    }
+    return ApiGlobals(
+      variables: [
+        for (final variable in _list(map['variables'] ?? map['values']))
+          if (_map(variable).isNotEmpty) ApiVariable.fromJson(variable),
+      ],
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Auth
 // ---------------------------------------------------------------------------
 
-enum ApiAuthType { none, basic, bearer }
+enum ApiAuthType { inherit, none, basic, bearer, apiKey, oauth2, digest }
+
+enum ApiOAuth2Grant { clientCredentials, password }
 
 class ApiAuth {
   ApiAuth({
-    this.type = ApiAuthType.none,
+    this.type = ApiAuthType.inherit,
     this.username = '',
     this.password = '',
     this.token = '',
+    this.apiKeyName = '',
+    this.apiKeyValue = '',
+    this.apiKeyInHeader = true,
+    this.oauthTokenUrl = '',
+    this.oauthClientId = '',
+    this.oauthClientSecret = '',
+    this.oauthScope = '',
+    this.oauthGrant = ApiOAuth2Grant.clientCredentials,
   });
 
   ApiAuthType type;
@@ -162,37 +298,128 @@ class ApiAuth {
   String password;
   String token;
 
+  /// API key auth: header name (or query key) and its value.
+  String apiKeyName;
+  String apiKeyValue;
+
+  /// True for an `X-Api-Key` header, false for a query parameter.
+  bool apiKeyInHeader;
+
+  /// OAuth 2.0: token endpoint and client credentials.
+  String oauthTokenUrl;
+  String oauthClientId;
+  String oauthClientSecret;
+  String oauthScope;
+  ApiOAuth2Grant oauthGrant;
+
   bool get isConfigured => switch (type) {
+    ApiAuthType.inherit => false,
+    ApiAuthType.none => false,
     ApiAuthType.basic => username.isNotEmpty || password.isNotEmpty,
     ApiAuthType.bearer => token.isNotEmpty,
-    ApiAuthType.none => false,
+    ApiAuthType.apiKey => apiKeyName.isNotEmpty,
+    ApiAuthType.oauth2 => oauthTokenUrl.isNotEmpty && oauthClientId.isNotEmpty,
+    ApiAuthType.digest => username.isNotEmpty || password.isNotEmpty,
   };
 
-  ApiAuth copy() =>
-      ApiAuth(type: type, username: username, password: password, token: token);
+  /// Resolve inheritance: `inherit` takes the collection-level auth, and a
+  /// collection that also inherits has no auth at all.
+  ApiAuth effective({ApiAuth? collection}) {
+    if (type != ApiAuthType.inherit) return this;
+    final inherited = collection;
+    if (inherited == null || inherited.type == ApiAuthType.inherit) {
+      return ApiAuth(type: ApiAuthType.none);
+    }
+    return inherited;
+  }
+
+  ApiAuth copy() => ApiAuth(
+    type: type,
+    username: username,
+    password: password,
+    token: token,
+    apiKeyName: apiKeyName,
+    apiKeyValue: apiKeyValue,
+    apiKeyInHeader: apiKeyInHeader,
+    oauthTokenUrl: oauthTokenUrl,
+    oauthClientId: oauthClientId,
+    oauthClientSecret: oauthClientSecret,
+    oauthScope: oauthScope,
+    oauthGrant: oauthGrant,
+  );
 
   Map<String, dynamic> toJson() => {
-    'type': type.name,
+    'type': switch (type) {
+      ApiAuthType.apiKey => 'apikey',
+      _ => type.name,
+    },
     'username': username,
     'password': password,
     'token': token,
+    'api_key_name': apiKeyName,
+    'api_key_value': apiKeyValue,
+    'api_key_in': apiKeyInHeader ? 'header' : 'query',
+    'oauth_token_url': oauthTokenUrl,
+    'oauth_client_id': oauthClientId,
+    'oauth_client_secret': oauthClientSecret,
+    'oauth_scope': oauthScope,
+    'oauth_grant': oauthGrant.name,
+  };
+
+  /// The daemon `auth` object. Only Digest is passed through: Basic, Bearer
+  /// and API-key auth become headers/query rows in the UI, and OAuth 2.0 is
+  /// exchanged for a bearer token before sending.
+  Map<String, dynamic>? toSendJson() => switch (type) {
+    ApiAuthType.digest => {
+      'type': 'digest',
+      'username': username,
+      'password': password,
+    },
+    _ => null,
   };
 
   /// Authorization header value, or null when there is nothing to send.
   String? get authorizationValue => switch (type) {
-    ApiAuthType.none => null,
+    ApiAuthType.none || ApiAuthType.inherit || ApiAuthType.apiKey => null,
+    ApiAuthType.oauth2 => token.isEmpty ? null : 'Bearer $token',
+    ApiAuthType.digest => null,
     ApiAuthType.basic =>
       'Basic ${base64Encode(utf8.encode('$username:$password'))}',
     ApiAuthType.bearer => token.isEmpty ? null : 'Bearer $token',
   };
 
+  /// API-key row applied to headers or the query string.
+  (String, String)? get apiKeyRow {
+    if (type != ApiAuthType.apiKey || apiKeyName.isEmpty) return null;
+    return (apiKeyName, apiKeyValue);
+  }
+
+  /// Copy with every string run through [resolve] (variable substitution).
+  ApiAuth resolveStrings(String Function(String) resolve) {
+    final next = copy();
+    next.username = resolve(username);
+    next.password = resolve(password);
+    next.token = resolve(token);
+    next.apiKeyName = resolve(apiKeyName);
+    next.apiKeyValue = resolve(apiKeyValue);
+    next.oauthTokenUrl = resolve(oauthTokenUrl);
+    next.oauthClientId = resolve(oauthClientId);
+    next.oauthClientSecret = resolve(oauthClientSecret);
+    next.oauthScope = resolve(oauthScope);
+    return next;
+  }
+
   factory ApiAuth.fromJson(Object? raw, {List<String>? warnings}) {
     final map = _map(raw);
-    final type = _string(map['type']).toLowerCase();
+    final type = _string(map['type']).toLowerCase().replaceAll('_', '');
     final parsed = switch (type) {
       '' || 'none' || 'noauth' => ApiAuthType.none,
+      'inherit' || 'inherited' => ApiAuthType.inherit,
       'basic' => ApiAuthType.basic,
       'bearer' => ApiAuthType.bearer,
+      'apikey' => ApiAuthType.apiKey,
+      'oauth2' || 'oauth' => ApiAuthType.oauth2,
+      'digest' => ApiAuthType.digest,
       _ => null,
     };
     if (parsed == null) {
@@ -209,11 +436,27 @@ class ApiAuth {
       return '';
     }
 
+    final keyLocation = field('in').toLowerCase().isEmpty
+        ? _string(map['api_key_in'], 'header')
+        : field('in');
+    final grant = field('grant_type').toLowerCase();
     return ApiAuth(
       type: parsed ?? ApiAuthType.none,
       username: field('username'),
       password: field('password'),
-      token: field('token'),
+      token: field('token') == '' ? field('accessToken') : field('token'),
+      apiKeyName: field('key'),
+      apiKeyValue: field('value'),
+      apiKeyInHeader: keyLocation.toLowerCase() != 'query',
+      oauthTokenUrl: field('accessTokenUrl') == ''
+          ? field('authUrl')
+          : field('accessTokenUrl'),
+      oauthClientId: field('clientId'),
+      oauthClientSecret: field('clientSecret'),
+      oauthScope: field('scope'),
+      oauthGrant: grant == 'password'
+          ? ApiOAuth2Grant.password
+          : ApiOAuth2Grant.clientCredentials,
     );
   }
 }
@@ -222,41 +465,207 @@ class ApiAuth {
 // Body and settings
 // ---------------------------------------------------------------------------
 
-enum ApiBodyMode { none, raw, json, base64 }
+enum ApiBodyMode { none, raw, json, base64, multipart, graphql }
+
+/// One multipart/form-data row. Text rows carry [value]; file rows carry the
+/// local [path] and optional [filename]/[contentType] overrides.
+class ApiMultipartField {
+  ApiMultipartField({
+    String? id,
+    this.name = '',
+    this.value = '',
+    this.path = '',
+    this.filename = '',
+    this.contentType = '',
+    this.isFile = false,
+    this.enabled = true,
+  }) : id = id ?? apiNewId('mp');
+
+  final String id;
+  String name;
+
+  /// Text-row value. Unused for file rows.
+  String value;
+
+  /// Absolute or ~-relative path of the file to upload.
+  String path;
+
+  /// Overrides the filename sent in Content-Disposition.
+  String filename;
+  String contentType;
+  bool isFile;
+  bool enabled;
+
+  ApiMultipartField copy() => ApiMultipartField(
+    id: id,
+    name: name,
+    value: value,
+    path: path,
+    filename: filename,
+    contentType: contentType,
+    isFile: isFile,
+    enabled: enabled,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    'value': value,
+    'path': path,
+    'filename': filename,
+    'content_type': contentType,
+    'is_file': isFile,
+    'enabled': enabled,
+  };
+
+  /// Exact RequestSpec field shape.
+  Map<String, dynamic> toWireJson() => {
+    'name': name,
+    if (isFile) ...{
+      'path': path,
+      if (filename.isNotEmpty) 'filename': filename,
+      if (contentType.isNotEmpty) 'content_type': contentType,
+    } else
+      'value': value,
+  };
+
+  factory ApiMultipartField.fromJson(Object? raw) {
+    final map = _map(raw);
+    final rawType = _string(map['type']).toLowerCase();
+    final path = _string(
+      map['path'] ?? (map['src'] is String ? map['src'] : ''),
+    );
+    return ApiMultipartField(
+      id: _nullableString(map['id']),
+      name: _string(map['name'] ?? map['key']),
+      value: _string(map['value']),
+      path: path,
+      filename: _string(map['filename']),
+      contentType: _string(map['content_type'] ?? map['contentType']),
+      isFile:
+          _bool(map['is_file'], false) ||
+          rawType == 'file' ||
+          (path.isNotEmpty && _string(map['value']).isEmpty),
+      enabled: !_bool(map['disabled'], false) && _bool(map['enabled'], true),
+    );
+  }
+}
 
 class ApiBody {
-  ApiBody({this.mode = ApiBodyMode.none, this.text = '', this.base64 = ''});
+  ApiBody({
+    this.mode = ApiBodyMode.none,
+    this.text = '',
+    this.base64 = '',
+    List<ApiMultipartField>? multipart,
+    this.graphqlVariables = '',
+  }) : multipart = multipart ?? [];
 
   ApiBodyMode mode;
   String text;
   String base64;
+  List<ApiMultipartField> multipart;
+
+  /// Raw JSON text for the GraphQL variables editor. `text` holds the query.
+  String graphqlVariables;
 
   bool get isEmpty => switch (mode) {
     ApiBodyMode.none => true,
     ApiBodyMode.base64 => base64.isEmpty,
+    ApiBodyMode.multipart => !multipart.any(
+      (field) => field.enabled && field.name.isNotEmpty,
+    ),
+    ApiBodyMode.graphql => text.trim().isEmpty,
     _ => text.isEmpty,
   };
 
-  /// Content type implied by the body mode. Raw bodies rely on the headers the
-  /// user (or an import) supplied.
+  /// Content type implied by the body mode. Multipart is left to the sender,
+  /// which writes the boundary, and raw bodies rely on the user's headers.
   String? get impliedContentType => switch (mode) {
     ApiBodyMode.json => 'application/json',
+    ApiBodyMode.graphql => 'application/json',
     ApiBodyMode.base64 => 'application/octet-stream',
     _ => null,
   };
 
-  ApiBody copy() => ApiBody(mode: mode, text: text, base64: base64);
+  ApiBody copy() => ApiBody(
+    mode: mode,
+    text: text,
+    base64: base64,
+    multipart: [for (final field in multipart) field.copy()],
+    graphqlVariables: graphqlVariables,
+  );
 
-  Map<String, dynamic> toJson() => {
-    'mode': mode.name,
-    'text': text,
-    'base64': base64,
+  /// Storage document, tolerant of older fields.
+  Map<String, dynamic> toJson() => switch (mode) {
+    ApiBodyMode.multipart => {
+      'mode': mode.name,
+      'text': text,
+      'base64': base64,
+      'multipart': {
+        'fields': [for (final field in multipart) field.toJson()],
+      },
+    },
+    ApiBodyMode.graphql => {
+      'mode': mode.name,
+      'text': text,
+      'base64': base64,
+      'graphql_variables': graphqlVariables,
+    },
+    _ => {'mode': mode.name, 'text': text, 'base64': base64},
   };
+
+  /// Exact RequestSpec body object.
+  Map<String, dynamic> toWireJson() => switch (mode) {
+    ApiBodyMode.multipart => {
+      'mode': 'multipart',
+      'multipart': {
+        'fields': [
+          for (final field in multipart)
+            if (field.enabled && field.name.isNotEmpty) field.toWireJson(),
+        ],
+      },
+    },
+    ApiBodyMode.graphql => {
+      'mode': 'graphql',
+      'text': jsonEncode({
+        'query': text,
+        'variables': _graphqlVariablesObject(),
+      }),
+    },
+    _ => {'mode': mode.name, 'text': text, 'base64': base64},
+  };
+
+  Object? _graphqlVariablesObject() {
+    final trimmed = graphqlVariables.trim();
+    if (trimmed.isEmpty) return const <String, dynamic>{};
+    try {
+      return jsonDecode(trimmed);
+    } catch (_) {
+      // Keep the request sendable; the UI flags invalid JSON before sending.
+      return const <String, dynamic>{};
+    }
+  }
+
+  bool get hasInvalidGraphqlVariables {
+    final trimmed = graphqlVariables.trim();
+    if (trimmed.isEmpty) return false;
+    try {
+      jsonDecode(trimmed);
+      return false;
+    } catch (_) {
+      return true;
+    }
+  }
 
   /// Bytes for the response viewer or a saved/imported payload.
   Uint8List? toBytes() => switch (mode) {
     ApiBodyMode.none => null,
     ApiBodyMode.base64 => _tryBase64(base64),
+    ApiBodyMode.graphql => Uint8List.fromList(
+      utf8.encode(
+        jsonEncode({'query': text, 'variables': _graphqlVariablesObject()}),
+      ),
+    ),
     _ => Uint8List.fromList(utf8.encode(text)),
   };
 
@@ -268,6 +677,21 @@ class ApiBody {
     }
   }
 
+  ApiBody resolveStrings(String Function(String) resolve) {
+    final next = copy();
+    next.text = resolve(text);
+    next.base64 = resolve(base64);
+    next.graphqlVariables = resolve(graphqlVariables);
+    for (final field in next.multipart) {
+      field.name = resolve(field.name);
+      field.value = resolve(field.value);
+      field.path = resolve(field.path);
+      field.filename = resolve(field.filename);
+      field.contentType = resolve(field.contentType);
+    }
+    return next;
+  }
+
   factory ApiBody.fromJson(Object? raw, {List<String>? warnings}) {
     final map = _map(raw);
     final modeText = _string(map['mode']).toLowerCase();
@@ -276,15 +700,43 @@ class ApiBody {
       'raw' => ApiBodyMode.raw,
       'json' => ApiBodyMode.json,
       'base64' => ApiBodyMode.base64,
+      'multipart' || 'formdata' => ApiBodyMode.multipart,
+      'graphql' => ApiBodyMode.graphql,
       _ => null,
     };
     if (mode == null) {
       warnings?.add('Unsupported body mode "$modeText"; kept as raw.');
     }
+    var text = _string(map['text'] ?? map['raw']);
+    var graphqlVariables = _string(map['graphql_variables']);
+    if ((mode ?? ApiBodyMode.raw) == ApiBodyMode.graphql) {
+      // A GraphQL body stores its query in `text`, but accept the Postman /
+      // envelope form too: {"query": "...", "variables": {...}}.
+      try {
+        final decoded = jsonDecode(text);
+        if (decoded is Map && decoded['query'] is String) {
+          text = decoded['query'] as String;
+          if (graphqlVariables.isEmpty && decoded['variables'] != null) {
+            final variables = decoded['variables'];
+            graphqlVariables = variables is String
+                ? variables
+                : const JsonEncoder.withIndent('  ').convert(variables);
+          }
+        }
+      } catch (_) {
+        // Plain query text is the normal storage form.
+      }
+    }
+    final multipart = [
+      for (final field in _list(_map(map['multipart'])['fields']))
+        if (_map(field).isNotEmpty) ApiMultipartField.fromJson(field),
+    ];
     return ApiBody(
       mode: mode ?? ApiBodyMode.raw,
-      text: _string(map['text'] ?? map['raw']),
+      text: text,
       base64: _string(map['base64']),
+      multipart: multipart,
+      graphqlVariables: graphqlVariables,
     );
   }
 }
@@ -296,6 +748,7 @@ class ApiSettings {
     this.maxRedirects = 5,
     this.httpVersion = 'auto',
     this.verifyTls = true,
+    this.cookies = true,
   });
 
   int timeoutMs;
@@ -304,12 +757,16 @@ class ApiSettings {
   String httpVersion;
   bool verifyTls;
 
+  /// Per-request cookie jar (daemon-side), on by default.
+  bool cookies;
+
   ApiSettings copy() => ApiSettings(
     timeoutMs: timeoutMs,
     followRedirects: followRedirects,
     maxRedirects: maxRedirects,
     httpVersion: httpVersion,
     verifyTls: verifyTls,
+    cookies: cookies,
   );
 
   /// The exact RequestSpec settings object.
@@ -319,7 +776,18 @@ class ApiSettings {
     'max_redirects': maxRedirects,
     'http_version': httpVersion,
     'verify_tls': verifyTls,
+    'cookies': cookies,
   };
+
+  ApiSettings resolveStrings(String Function(String) resolve) {
+    final timeout = int.tryParse(resolve('$timeoutMs').trim());
+    final redirects = int.tryParse(resolve('$maxRedirects').trim());
+    final next = copy();
+    if (timeout != null) next.timeoutMs = timeout.clamp(1, 600000);
+    if (redirects != null) next.maxRedirects = redirects.clamp(0, 50);
+    next.httpVersion = resolve(httpVersion);
+    return next;
+  }
 
   factory ApiSettings.fromJson(Object? raw, {List<String>? warnings}) {
     final map = _map(raw);
@@ -340,6 +808,7 @@ class ApiSettings {
       maxRedirects: maxRedirects.clamp(0, 50),
       httpVersion: resolved,
       verifyTls: _bool(map['verify_tls'] ?? map['verifyTls'], true),
+      cookies: _bool(map['cookies'], true),
     );
   }
 }
@@ -390,9 +859,22 @@ class ApiRequestSpec {
       for (final header in headers)
         if (header.enabled && header.key.isNotEmpty) header.toWireJson(),
     ],
-    'body': body.toJson(),
+    'body': body.toWireJson(),
     'settings': settings.toJson(),
   };
+
+  ApiRequestSpec resolveStrings(String Function(String) resolve) {
+    final next = copy();
+    next.method = resolve(method);
+    next.url = resolve(url);
+    for (final header in next.headers) {
+      header.key = resolve(header.key);
+      header.value = resolve(header.value);
+    }
+    next.body = body.resolveStrings(resolve);
+    next.settings = settings.resolveStrings(resolve);
+    return next;
+  }
 
   factory ApiRequestSpec.fromJson(Object? raw, {List<String>? warnings}) {
     final map = _map(raw);
@@ -433,10 +915,12 @@ class ApiRequest extends ApiItem {
     ApiRequestSpec? spec,
     List<ApiKeyValue>? params,
     ApiAuth? auth,
+    List<ApiVariable>? variables,
   }) : id = id ?? apiNewId('req'),
        spec = spec ?? ApiRequestSpec(),
        params = params ?? [],
-       auth = auth ?? ApiAuth();
+       auth = auth ?? ApiAuth(),
+       variables = variables ?? [];
 
   @override
   final String id;
@@ -449,12 +933,16 @@ class ApiRequest extends ApiItem {
   List<ApiKeyValue> params;
   ApiAuth auth;
 
+  /// Request-scoped variables, the highest-precedence variable scope.
+  List<ApiVariable> variables;
+
   ApiRequest copy() => ApiRequest(
     id: id,
     name: name,
     spec: spec.copy(),
     params: [for (final param in params) param.copy()],
     auth: auth.copy(),
+    variables: [for (final variable in variables) variable.copy()],
   );
 
   @override
@@ -465,13 +953,22 @@ class ApiRequest extends ApiItem {
     ...spec.toStorageJson(),
     'params': [for (final param in params) param.toJson()],
     'auth': auth.toJson(),
+    'variables': [for (final variable in variables) variable.toJson()],
   };
 
   /// The exact JSON sent to `SendApiRequest`.
-  Map<String, dynamic> toSendJson({ApiCollection? collection}) {
-    final effectiveAuth = auth.type == ApiAuthType.none
-        ? (collection?.auth ?? auth)
-        : auth;
+  ///
+  /// [oauthToken] is the already-exchanged OAuth 2.0 bearer value, and
+  /// [contextId] overrides the cookie-jar/collection context (defaults to the
+  /// collection id).
+  Map<String, dynamic> toSendJson({
+    ApiCollection? collection,
+    String? oauthToken,
+    String? contextId,
+    ApiAuth? resolvedAuth,
+  }) {
+    final effectiveAuth =
+        resolvedAuth ?? auth.effective(collection: collection?.auth);
     final headers = [
       for (final header in spec.headers)
         if (header.enabled && header.key.isNotEmpty) header.toWireJson(),
@@ -485,18 +982,56 @@ class ApiRequest extends ApiItem {
       headers.add({'name': name, 'value': value});
     }
 
-    final authorization = effectiveAuth.authorizationValue;
+    final authorization = oauthToken ?? effectiveAuth.authorizationValue;
     if (authorization != null) ensureHeader('Authorization', authorization);
+    final apiKey = effectiveAuth.apiKeyRow;
+    if (apiKey != null && effectiveAuth.apiKeyInHeader) {
+      ensureHeader(apiKey.$1, apiKey.$2);
+    }
     final contentType = spec.body.impliedContentType;
     if (contentType != null) ensureHeader('Content-Type', contentType);
 
-    return {
+    var url = mergeUrlParams(spec.url, params);
+    if (apiKey != null && !effectiveAuth.apiKeyInHeader) {
+      final separator = url.contains('?') ? '&' : '?';
+      url =
+          '$url$separator${_encodeQueryComponent(apiKey.$1)}='
+          '${_encodeQueryComponent(apiKey.$2)}';
+    }
+
+    final document = <String, dynamic>{
       'method': spec.method.toUpperCase(),
-      'url': mergeUrlParams(spec.url, params),
+      'url': url,
       'headers': headers,
-      'body': spec.body.toJson(),
+      'body': spec.body.toWireJson(),
       'settings': spec.settings.toJson(),
     };
+    final digest = effectiveAuth.toSendJson();
+    if (digest != null) document['auth'] = digest;
+    final context = contextId ?? collection?.id;
+    if (context != null && context.isNotEmpty) {
+      document['context_id'] = context;
+    }
+    return document;
+  }
+
+  /// Variable substitution across method, URL, params, headers, body, auth and
+  /// settings. Names stay literal when unresolved so the UI can warn instead
+  /// of silently sending an empty value.
+  ApiRequest resolveStrings(String Function(String) resolve) {
+    final next = copy();
+    next.spec = spec.resolveStrings(resolve);
+    next.params = [
+      for (final param in params)
+        ApiKeyValue(
+          id: param.id,
+          key: resolve(param.key),
+          value: resolve(param.value),
+          enabled: param.enabled,
+        ),
+    ];
+    next.auth = auth.resolveStrings(resolve);
+    return next;
   }
 
   factory ApiRequest.fromJson(Object? raw, {List<String>? warnings}) {
@@ -515,7 +1050,13 @@ class ApiRequest extends ApiItem {
                   ApiKeyValue.fromJson(param, warnings: warnings),
             ]
           : importedQuery,
-      auth: ApiAuth.fromJson(map['auth'], warnings: warnings),
+      auth: map['auth'] == null
+          ? ApiAuth()
+          : ApiAuth.fromJson(map['auth'], warnings: warnings),
+      variables: [
+        for (final variable in _list(map['variables']))
+          if (_map(variable).isNotEmpty) ApiVariable.fromJson(variable),
+      ],
     );
   }
 
@@ -741,7 +1282,7 @@ class ApiCollection {
 
   factory ApiCollection.fromJson(Object? raw, {List<String>? warnings}) {
     final map = _map(raw);
-    final version = _int(map['version'], apiCollectionVersion);
+    final version = _int(map['version'], 1);
     if (version > apiCollectionVersion) {
       warnings?.add(
         'Collection version $version is newer than this app; '
@@ -752,7 +1293,7 @@ class ApiCollection {
     if (rawItems != null && rawItems is! List) {
       warnings?.add('Collection items were not a list; using an empty tree.');
     }
-    return ApiCollection(
+    final collection = ApiCollection(
       id: _nullableString(map['id']),
       name: _string(map['name'], 'Untitled collection'),
       version: version > 0 ? version : apiCollectionVersion,
@@ -764,6 +1305,15 @@ class ApiCollection {
       auth: ApiAuth.fromJson(map['auth'], warnings: warnings),
       items: [for (final item in _list(rawItems)) ?_parseItem(item, warnings)],
     );
+    if (version < 2) {
+      // v1 had no explicit "no auth": `none` meant "inherit the collection".
+      for (final request in collection.requests) {
+        if (request.auth.type == ApiAuthType.none) {
+          request.auth.type = ApiAuthType.inherit;
+        }
+      }
+    }
+    return collection;
   }
 
   factory ApiCollection.fromJsonString(
@@ -859,9 +1409,10 @@ class ApiCollection {
     }
   }
 
-  /// Auth that applies to [request] (`none` requests inherit the collection).
+  /// Auth that applies to [request]: `inherit` takes the collection auth and
+  /// `none` disables auth for this request.
   ApiAuth authFor(ApiRequest request) =>
-      request.auth.type == ApiAuthType.none ? auth : request.auth;
+      request.auth.effective(collection: auth);
 }
 
 // ---------------------------------------------------------------------------
