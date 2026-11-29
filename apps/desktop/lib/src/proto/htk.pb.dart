@@ -1838,10 +1838,12 @@ class SessionExchangesRequest extends $pb.GeneratedMessage {
   factory SessionExchangesRequest({
     $core.String? sessionId,
     $core.int? limit,
+    $core.int? offset,
   }) {
     final result = SessionExchangesRequest._();
     if (sessionId != null) result.sessionId = sessionId;
     if (limit != null) result.limit = limit;
+    if (offset != null) result.offset = offset;
     return result;
   }
 
@@ -1860,6 +1862,7 @@ class SessionExchangesRequest extends $pb.GeneratedMessage {
       createEmptyInstance: SessionExchangesRequest.$_createMessage)
     ..aOS(1, _omitFieldNames ? '' : 'sessionId')
     ..aI(2, _omitFieldNames ? '' : 'limit', fieldType: $pb.PbFieldType.OU3)
+    ..aI(3, _omitFieldNames ? '' : 'offset', fieldType: $pb.PbFieldType.OU3)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -1903,14 +1906,27 @@ class SessionExchangesRequest extends $pb.GeneratedMessage {
   $core.bool hasLimit() => $_has(1);
   @$pb.TagNumber(2)
   void clearLimit() => $_clearField(2);
+
+  /// Skip this many of the newest exchanges. Page 0 is the newest page; each
+  /// page is returned oldest-first so the client can prepend older pages.
+  @$pb.TagNumber(3)
+  $core.int get offset => $_getIZ(2);
+  @$pb.TagNumber(3)
+  set offset($core.int value) => $_setUnsignedInt32(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasOffset() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearOffset() => $_clearField(3);
 }
 
 class SessionExchangesResponse extends $pb.GeneratedMessage {
   factory SessionExchangesResponse({
     $core.Iterable<StoredExchange>? exchanges,
+    $fixnum.Int64? total,
   }) {
     final result = SessionExchangesResponse._();
     if (exchanges != null) result.exchanges.addAll(exchanges);
+    if (total != null) result.total = total;
     return result;
   }
 
@@ -1929,6 +1945,8 @@ class SessionExchangesResponse extends $pb.GeneratedMessage {
       createEmptyInstance: SessionExchangesResponse.$_createMessage)
     ..pPM<StoredExchange>(1, _omitFieldNames ? '' : 'exchanges',
         subBuilder: StoredExchange.$_createMessage)
+    ..a<$fixnum.Int64>(2, _omitFieldNames ? '' : 'total', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -1958,6 +1976,16 @@ class SessionExchangesResponse extends $pb.GeneratedMessage {
 
   @$pb.TagNumber(1)
   $pb.PbList<StoredExchange> get exchanges => $_getList(0);
+
+  /// Total exchanges stored in the session, independent of limit/offset.
+  @$pb.TagNumber(2)
+  $fixnum.Int64 get total => $_getI64(1);
+  @$pb.TagNumber(2)
+  set total($fixnum.Int64 value) => $_setInt64(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasTotal() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearTotal() => $_clearField(2);
 }
 
 class SearchExchangesRequest extends $pb.GeneratedMessage {
@@ -1965,11 +1993,21 @@ class SearchExchangesRequest extends $pb.GeneratedMessage {
     $core.String? query,
     $core.String? sessionId,
     $core.int? limit,
+    $core.String? method,
+    $core.int? statusClass,
+    $core.String? hostContains,
+    $core.String? protocol,
+    $core.int? offset,
   }) {
     final result = SearchExchangesRequest._();
     if (query != null) result.query = query;
     if (sessionId != null) result.sessionId = sessionId;
     if (limit != null) result.limit = limit;
+    if (method != null) result.method = method;
+    if (statusClass != null) result.statusClass = statusClass;
+    if (hostContains != null) result.hostContains = hostContains;
+    if (protocol != null) result.protocol = protocol;
+    if (offset != null) result.offset = offset;
     return result;
   }
 
@@ -1989,6 +2027,12 @@ class SearchExchangesRequest extends $pb.GeneratedMessage {
     ..aOS(1, _omitFieldNames ? '' : 'query')
     ..aOS(2, _omitFieldNames ? '' : 'sessionId')
     ..aI(3, _omitFieldNames ? '' : 'limit', fieldType: $pb.PbFieldType.OU3)
+    ..aOS(4, _omitFieldNames ? '' : 'method')
+    ..aI(5, _omitFieldNames ? '' : 'statusClass',
+        fieldType: $pb.PbFieldType.OU3)
+    ..aOS(6, _omitFieldNames ? '' : 'hostContains')
+    ..aOS(7, _omitFieldNames ? '' : 'protocol')
+    ..aI(8, _omitFieldNames ? '' : 'offset', fieldType: $pb.PbFieldType.OU3)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -2042,14 +2086,67 @@ class SearchExchangesRequest extends $pb.GeneratedMessage {
   $core.bool hasLimit() => $_has(2);
   @$pb.TagNumber(3)
   void clearLimit() => $_clearField(3);
+
+  /// Optional filters, applied in SQL with the text query. Empty/zero means
+  /// "any".
+  @$pb.TagNumber(4)
+  $core.String get method => $_getSZ(3);
+  @$pb.TagNumber(4)
+  set method($core.String value) => $_setString(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasMethod() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearMethod() => $_clearField(4);
+
+  /// Response status class (1-5, i.e. 1xx..5xx); 0 means any.
+  @$pb.TagNumber(5)
+  $core.int get statusClass => $_getIZ(4);
+  @$pb.TagNumber(5)
+  set statusClass($core.int value) => $_setUnsignedInt32(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasStatusClass() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearStatusClass() => $_clearField(5);
+
+  /// Case-insensitive substring match on the URL host.
+  @$pb.TagNumber(6)
+  $core.String get hostContains => $_getSZ(5);
+  @$pb.TagNumber(6)
+  set hostContains($core.String value) => $_setString(5, value);
+  @$pb.TagNumber(6)
+  $core.bool hasHostContains() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearHostContains() => $_clearField(6);
+
+  /// Upstream protocol (`http/1.1`, `h2`, `h3`, ...); empty means any.
+  @$pb.TagNumber(7)
+  $core.String get protocol => $_getSZ(6);
+  @$pb.TagNumber(7)
+  set protocol($core.String value) => $_setString(6, value);
+  @$pb.TagNumber(7)
+  $core.bool hasProtocol() => $_has(6);
+  @$pb.TagNumber(7)
+  void clearProtocol() => $_clearField(7);
+
+  /// Result offset for paging, newest first.
+  @$pb.TagNumber(8)
+  $core.int get offset => $_getIZ(7);
+  @$pb.TagNumber(8)
+  set offset($core.int value) => $_setUnsignedInt32(7, value);
+  @$pb.TagNumber(8)
+  $core.bool hasOffset() => $_has(7);
+  @$pb.TagNumber(8)
+  void clearOffset() => $_clearField(8);
 }
 
 class SearchExchangesResponse extends $pb.GeneratedMessage {
   factory SearchExchangesResponse({
     $core.Iterable<StoredExchange>? exchanges,
+    $fixnum.Int64? total,
   }) {
     final result = SearchExchangesResponse._();
     if (exchanges != null) result.exchanges.addAll(exchanges);
+    if (total != null) result.total = total;
     return result;
   }
 
@@ -2068,6 +2165,8 @@ class SearchExchangesResponse extends $pb.GeneratedMessage {
       createEmptyInstance: SearchExchangesResponse.$_createMessage)
     ..pPM<StoredExchange>(1, _omitFieldNames ? '' : 'exchanges',
         subBuilder: StoredExchange.$_createMessage)
+    ..a<$fixnum.Int64>(2, _omitFieldNames ? '' : 'total', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -2096,6 +2195,16 @@ class SearchExchangesResponse extends $pb.GeneratedMessage {
 
   @$pb.TagNumber(1)
   $pb.PbList<StoredExchange> get exchanges => $_getList(0);
+
+  /// Total matches for the query and filters, independent of limit/offset.
+  @$pb.TagNumber(2)
+  $fixnum.Int64 get total => $_getI64(1);
+  @$pb.TagNumber(2)
+  set total($fixnum.Int64 value) => $_setInt64(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasTotal() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearTotal() => $_clearField(2);
 }
 
 class GetRulesRequest extends $pb.GeneratedMessage {
@@ -2242,6 +2351,161 @@ class RulesDocument extends $pb.GeneratedMessage {
       _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<RulesDocument>(
           RulesDocument.$_createMessage);
   static RulesDocument? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get json => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set json($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasJson() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearJson() => $_clearField(1);
+}
+
+class GetSettingsRequest extends $pb.GeneratedMessage {
+  factory GetSettingsRequest() => GetSettingsRequest._();
+
+  GetSettingsRequest._();
+
+  factory GetSettingsRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      GetSettingsRequest()..mergeFromBuffer(data, registry);
+  factory GetSettingsRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      GetSettingsRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'GetSettingsRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: GetSettingsRequest.$_createMessage)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  GetSettingsRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  GetSettingsRequest copyWith(void Function(GetSettingsRequest) updates) =>
+      super.copyWith((message) => updates(message as GetSettingsRequest))
+          as GetSettingsRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use GetSettingsRequest() / GetSettingsRequest.new instead')
+  static GetSettingsRequest create() => GetSettingsRequest._();
+  static $pb.GeneratedMessage $_createMessage() => GetSettingsRequest._();
+  @$core.override
+  GetSettingsRequest createEmptyInstance() => GetSettingsRequest._();
+  @$core.pragma('dart2js:noInline')
+  static GetSettingsRequest getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<GetSettingsRequest>(
+          GetSettingsRequest.$_createMessage);
+  static GetSettingsRequest? _defaultInstance;
+}
+
+class SetSettingsRequest extends $pb.GeneratedMessage {
+  factory SetSettingsRequest({
+    $core.String? json,
+  }) {
+    final result = SetSettingsRequest._();
+    if (json != null) result.json = json;
+    return result;
+  }
+
+  SetSettingsRequest._();
+
+  factory SetSettingsRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SetSettingsRequest()..mergeFromBuffer(data, registry);
+  factory SetSettingsRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SetSettingsRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SetSettingsRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: SetSettingsRequest.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'json')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SetSettingsRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SetSettingsRequest copyWith(void Function(SetSettingsRequest) updates) =>
+      super.copyWith((message) => updates(message as SetSettingsRequest))
+          as SetSettingsRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use SetSettingsRequest() / SetSettingsRequest.new instead')
+  static SetSettingsRequest create() => SetSettingsRequest._();
+  static $pb.GeneratedMessage $_createMessage() => SetSettingsRequest._();
+  @$core.override
+  SetSettingsRequest createEmptyInstance() => SetSettingsRequest._();
+  @$core.pragma('dart2js:noInline')
+  static SetSettingsRequest getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<SetSettingsRequest>(
+          SetSettingsRequest.$_createMessage);
+  static SetSettingsRequest? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get json => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set json($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasJson() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearJson() => $_clearField(1);
+}
+
+class SettingsDocument extends $pb.GeneratedMessage {
+  factory SettingsDocument({
+    $core.String? json,
+  }) {
+    final result = SettingsDocument._();
+    if (json != null) result.json = json;
+    return result;
+  }
+
+  SettingsDocument._();
+
+  factory SettingsDocument.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SettingsDocument()..mergeFromBuffer(data, registry);
+  factory SettingsDocument.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SettingsDocument()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SettingsDocument',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: SettingsDocument.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'json')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SettingsDocument clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SettingsDocument copyWith(void Function(SettingsDocument) updates) =>
+      super.copyWith((message) => updates(message as SettingsDocument))
+          as SettingsDocument;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use SettingsDocument() / SettingsDocument.new instead')
+  static SettingsDocument create() => SettingsDocument._();
+  static $pb.GeneratedMessage $_createMessage() => SettingsDocument._();
+  @$core.override
+  SettingsDocument createEmptyInstance() => SettingsDocument._();
+  @$core.pragma('dart2js:noInline')
+  static SettingsDocument getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<SettingsDocument>(
+          SettingsDocument.$_createMessage);
+  static SettingsDocument? _defaultInstance;
 
   @$pb.TagNumber(1)
   $core.String get json => $_getSZ(0);

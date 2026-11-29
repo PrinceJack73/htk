@@ -106,6 +106,22 @@ class CaptureServiceClient extends $grpc.Client {
     return $createUnaryCall(_$setRules, request, options: options);
   }
 
+  /// Daemon settings (JSON document) persisted at ~/.htk/config.json. Changes
+  /// take effect on the next daemon restart.
+  $grpc.ResponseFuture<$0.SettingsDocument> getSettings(
+    $0.GetSettingsRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$getSettings, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$0.SettingsDocument> setSettings(
+    $0.SetSettingsRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$setSettings, request, options: options);
+  }
+
   /// Request breakpoints: list paused requests and resolve them.
   $grpc.ResponseFuture<$0.ListPausedResponse> listPaused(
     $0.ListPausedRequest request, {
@@ -233,6 +249,16 @@ class CaptureServiceClient extends $grpc.Client {
           '/htk.v1.CaptureService/SetRules',
           ($0.SetRulesRequest value) => value.writeToBuffer(),
           $0.RulesDocument.fromBuffer);
+  static final _$getSettings =
+      $grpc.ClientMethod<$0.GetSettingsRequest, $0.SettingsDocument>(
+          '/htk.v1.CaptureService/GetSettings',
+          ($0.GetSettingsRequest value) => value.writeToBuffer(),
+          $0.SettingsDocument.fromBuffer);
+  static final _$setSettings =
+      $grpc.ClientMethod<$0.SetSettingsRequest, $0.SettingsDocument>(
+          '/htk.v1.CaptureService/SetSettings',
+          ($0.SetSettingsRequest value) => value.writeToBuffer(),
+          $0.SettingsDocument.fromBuffer);
   static final _$listPaused =
       $grpc.ClientMethod<$0.ListPausedRequest, $0.ListPausedResponse>(
           '/htk.v1.CaptureService/ListPaused',
@@ -370,6 +396,22 @@ abstract class CaptureServiceBase extends $grpc.Service {
         false,
         ($core.List<$core.int> value) => $0.SetRulesRequest.fromBuffer(value),
         ($0.RulesDocument value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.GetSettingsRequest, $0.SettingsDocument>(
+        'GetSettings',
+        getSettings_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.GetSettingsRequest.fromBuffer(value),
+        ($0.SettingsDocument value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.SetSettingsRequest, $0.SettingsDocument>(
+        'SetSettings',
+        setSettings_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) =>
+            $0.SetSettingsRequest.fromBuffer(value),
+        ($0.SettingsDocument value) => value.writeToBuffer()));
     $addMethod($grpc.ServiceMethod<$0.ListPausedRequest, $0.ListPausedResponse>(
         'ListPaused',
         listPaused_Pre,
@@ -535,6 +577,22 @@ abstract class CaptureServiceBase extends $grpc.Service {
 
   $async.Future<$0.RulesDocument> setRules(
       $grpc.ServiceCall call, $0.SetRulesRequest request);
+
+  $async.Future<$0.SettingsDocument> getSettings_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.GetSettingsRequest> $request) async {
+    return getSettings($call, await $request);
+  }
+
+  $async.Future<$0.SettingsDocument> getSettings(
+      $grpc.ServiceCall call, $0.GetSettingsRequest request);
+
+  $async.Future<$0.SettingsDocument> setSettings_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.SetSettingsRequest> $request) async {
+    return setSettings($call, await $request);
+  }
+
+  $async.Future<$0.SettingsDocument> setSettings(
+      $grpc.ServiceCall call, $0.SetSettingsRequest request);
 
   $async.Future<$0.ListPausedResponse> listPaused_Pre($grpc.ServiceCall $call,
       $async.Future<$0.ListPausedRequest> $request) async {

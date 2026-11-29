@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:htk_desktop/design/primitives.dart';
+import 'package:htk_desktop/design/text_field.dart';
 import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/capture_row.dart';
 import 'package:htk_desktop/screens/live_capture_screen.dart';
@@ -18,6 +19,7 @@ import 'package:htk_desktop/src/daemon/live_capture.dart';
 import 'package:htk_desktop/src/editor/monaco_pane.dart';
 import 'package:htk_desktop/src/platform/macos_system.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart';
+import 'package:htk_desktop/src/ui/capture_filter.dart';
 
 class _FakeClient implements CaptureClient {
   final controller = StreamController<CaptureEvent>.broadcast();
@@ -31,8 +33,31 @@ class _FakeClient implements CaptureClient {
   List<(String, String)> lastReplayHeaders = const [];
   List<String> lastReplayRemoveHeaders = const [];
   List<StoredExchange> storedExchanges = const [];
+
+  /// When true, [sessionExchanges] honours offset/limit; the default returns
+  /// the whole fixture so older tests can seed large lists directly.
+  bool paginateSessions = false;
+  final List<int> sessionOffsets = [];
+  int statusFailures = 0;
+  int statusCalls = 0;
+  int startSessionCalls = 0;
   List<StoredExchange> searchResults = const [];
   String? lastSearchQuery;
+  String? lastSearchMethod;
+  int? lastSearchStatusClass;
+  String? lastSearchHostContains;
+  String? lastSearchSessionId;
+  int lastSearchOffset = 0;
+  int lastSearchLimit = 0;
+  String settingsJson =
+      '{"max_sessions":50,"max_session_exchanges":20000,'
+      '"max_frame_payload_bytes":1048576,'
+      '"max_exchange_payload_bytes":33554432,'
+      '"pause_timeout_secs":120,"h3_listen":"127.0.0.1:8443",'
+      '"upstream_cas":[],"max_body_bytes":1048576}';
+  String? lastSettingsJson;
+  Object? settingsError;
+  Object? searchError;
   List<WebSocketFrame> wsFramesResult = const [];
   String rulesJson = '{"rules": []}';
   String? lastRulesJson;
@@ -62,16 +87,25 @@ class _FakeClient implements CaptureClient {
   int? lastResolveStatus;
 
   @override
-  Future<Session> startSession({String name = 'desktop'}) async =>
-      Session(id: 'sess_test', name: name);
+  Future<Session> startSession({String name = 'desktop'}) async {
+    startSessionCalls++;
+    return Session(id: 'sess_test', name: name);
+  }
 
   @override
-  Future<DaemonStatus> status() async => DaemonStatus(
-    proxyHost: '127.0.0.1',
-    proxyPort: 8081,
-    caPath: '/tmp/htk-ca.pem',
-    h3Address: '127.0.0.1:8443',
-  );
+  Future<DaemonStatus> status() async {
+    statusCalls++;
+    if (statusFailures > 0) {
+      statusFailures--;
+      throw StateError('daemon offline');
+    }
+    return DaemonStatus(
+      proxyHost: '127.0.0.1',
+      proxyPort: 8081,
+      caPath: '/tmp/htk-ca.pem',
+      h3Address: '127.0.0.1:8443',
+    );
+  }
 
   @override
   Future<ReplayResult> replayExchange(
@@ -98,19 +132,66 @@ class _FakeClient implements CaptureClient {
   Future<List<Session>> listSessions({int limit = 20}) async => sessions;
 
   @override
-  Future<List<StoredExchange>> sessionExchanges(
+  Future<SessionExchangePage> sessionExchanges(
     String sessionId, {
+    int offset = 0,
     int limit = 500,
-  }) async => storedExchanges;
+  }) async {
+    sessionOffsets.add(offset);
+    if (!paginateSessions) {
+      return SessionExchangePage(
+        exchanges: storedExchanges,
+        total: storedExchanges.length,
+      );
+    }
+    final total = storedExchanges.length;
+    final end = (total - offset).clamp(0, total);
+    final start = (total - offset - limit).clamp(0, end);
+    return SessionExchangePage(
+      exchanges: storedExchanges.sublist(start, end),
+      total: total,
+    );
+  }
 
   @override
-  Future<List<StoredExchange>> searchExchanges(
+  Future<ExchangeSearchPage> searchExchanges(
     String query, {
     String sessionId = '',
-    int limit = 200,
+    String method = '',
+    int statusClass = 0,
+    String hostContains = '',
+    String protocol = '',
+    int offset = 0,
+    int limit = 100,
   }) async {
     lastSearchQuery = query;
-    return searchResults;
+    lastSearchMethod = method;
+    lastSearchStatusClass = statusClass;
+    lastSearchHostContains = hostContains;
+    lastSearchSessionId = sessionId;
+    lastSearchOffset = offset;
+    lastSearchLimit = limit;
+    if (searchError != null) throw searchError!;
+    final start = offset.clamp(0, searchResults.length);
+    final end = (offset + limit).clamp(start, searchResults.length);
+    return ExchangeSearchPage(
+      exchanges: searchResults.sublist(start, end),
+      total: searchResults.length,
+    );
+  }
+
+  @override
+  Future<String> getSettings() async {
+    if (settingsError != null) throw settingsError!;
+    return settingsJson;
+  }
+
+  @override
+  Future<String> setSettings(String json) async {
+    if (settingsError != null) throw settingsError!;
+    lastSettingsJson = json;
+    settingsJson = json;
+    return json;
   }
 
   @override
@@ -1468,7 +1549,7 @@ void main() {
     expect(client.lastSearchQuery, 'example');
     expect(find.textContaining('api.example.com'), findsOneWidget);
     expect(find.textContaining('other.test'), findsNothing);
-    expect(find.text('1 match'), findsOneWidget);
+    expect(find.text('1 of 1 match'), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey('capture-search-clear')));
     await tester.pumpAndSettle();
@@ -2866,7 +2947,7 @@ void main() {
     expect(find.byKey(const ValueKey('settings-page')), findsOneWidget);
     expect(find.text('~/.htk/store'), findsOneWidget);
     expect(find.text('127.0.0.1:8081'), findsOneWidget);
-    expect(find.text('127.0.0.1:8443'), findsOneWidget);
+    expect(find.text('127.0.0.1:8443'), findsWidgets);
     expect(find.text('HTTP/3 (QUIC)'), findsOneWidget);
     expect(rail('rail-settings').selected, isTrue);
 
@@ -3363,5 +3444,302 @@ void main() {
     await tester.pump();
     expect(find.text('No saved views yet'), findsOneWidget);
     expect(File(path).readAsStringSync(), isNot(contains('API orders')));
+  });
+
+  test('search forwards filters and pages without duplicates', () async {
+    final client = _FakeClient()
+      ..searchResults = [
+        for (var i = 149; i >= 0; i--)
+          StoredExchange(
+            id: 'ex_$i',
+            startedAtUnixMs: Int64(1764342000000 + i * 1000),
+            method: 'GET',
+            url: 'https://api.example.com/item/$i',
+            status: 404,
+            durationMs: Int64(12),
+            responseBodyBytes: Int64(5),
+          ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await source.search(
+      'api',
+      filter: const CaptureFilter(
+        method: CaptureMethodFilter.get,
+        status: CaptureStatusFilter.clientError,
+        host: 'api.example',
+      ),
+    );
+    expect(client.lastSearchQuery, 'api');
+    expect(client.lastSearchMethod, 'GET');
+    expect(client.lastSearchStatusClass, 4);
+    expect(client.lastSearchHostContains, 'api.example');
+    expect(client.lastSearchSessionId, '', reason: 'searches the whole store');
+    expect(client.lastSearchOffset, 0);
+    expect(client.lastSearchLimit, 100);
+    expect(source.rows, hasLength(100));
+    expect(source.searchLoaded, 100);
+    expect(source.searchTotal, 150);
+    expect(source.hasMoreSearch, isTrue);
+    expect(source.rows.first.time, isNotEmpty);
+    expect(source.rows.first.host, 'api.example.com');
+
+    await source.select(10);
+    final selectedId = source.selectedId;
+    await source.loadMoreSearch();
+    expect(client.lastSearchOffset, 100);
+    expect(source.rows, hasLength(150));
+    expect(source.searchLoaded, 150);
+    expect(source.selectedId, selectedId, reason: 'selection stays on its row');
+    final ids = source.rows.map((row) => row.path).toList();
+    expect(ids.toSet().length, ids.length, reason: 'no duplicate rows');
+    expect(source.hasMoreSearch, isFalse);
+
+    await source.clearSearch();
+    expect(source.searching, isFalse);
+    expect(source.searchTotal, 0);
+    expect(source.rows, isEmpty, reason: 'no stored session fixtures');
+
+    source.dispose();
+  });
+
+  testWidgets('search UI forwards active filters and loads more results', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..storedExchanges = _storedRows(1)
+      ..searchResults = [
+        for (var i = 149; i >= 0; i--)
+          StoredExchange(
+            id: 'ex_$i',
+            startedAtUnixMs: Int64(1764342000000 + i * 1000),
+            method: 'GET',
+            url: 'https://api.example.com/item/$i',
+            status: 404,
+            durationMs: Int64(12),
+            responseBodyBytes: Int64(5),
+          ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('filter-method-get')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('filter-status-clientError')));
+    await tester.pump();
+    await tester.enterText(
+      find.byKey(const ValueKey('capture-host-filter')),
+      'api.example',
+    );
+    await tester.pump();
+    await tester.enterText(find.byKey(const ValueKey('capture-search')), 'api');
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    await tester.pump();
+
+    expect(client.lastSearchMethod, 'GET');
+    expect(client.lastSearchStatusClass, 4);
+    expect(client.lastSearchHostContains, 'api.example');
+    expect(find.text('100 of 150 matches'), findsWidgets);
+    expect(find.byKey(const ValueKey('search-load-more')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('search-load-more')));
+    await tester.pump();
+    await tester.pump();
+    expect(client.lastSearchOffset, 100);
+    expect(find.text('150 of 150 matches'), findsWidgets);
+    expect(find.byKey(const ValueKey('search-load-more')), findsNothing);
+  });
+
+  test('session history loads older pages above the newest page', () async {
+    final client = _FakeClient()
+      ..paginateSessions = true
+      ..storedExchanges = _storedRows(1200);
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    expect(client.sessionOffsets, [0]);
+    expect(source.rows, hasLength(500));
+    expect(source.sessionTotal, 1200);
+    expect(source.sessionLoaded, 500);
+    expect(source.hasOlderSession, isTrue);
+    expect(source.rows.first.path, '/item/700');
+
+    await source.select(10);
+    final selectedId = source.selectedId;
+    await source.loadOlderSession();
+    expect(client.sessionOffsets, [0, 500]);
+    expect(source.rows, hasLength(1000));
+    expect(source.sessionLoaded, 1000);
+    expect(source.selectedId, selectedId);
+    expect(source.rows.first.path, '/item/200');
+
+    await source.loadOlderSession();
+    expect(client.sessionOffsets, [0, 500, 1000]);
+    expect(source.rows, hasLength(1200));
+    expect(source.hasOlderSession, isFalse);
+    expect(
+      source.rows.map((row) => row.path).toList(),
+      orderedEquals([for (var i = 0; i < 1200; i++) '/item/$i']),
+    );
+
+    source.dispose();
+  });
+
+  testWidgets('session history offers Load older at the top of the list', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..paginateSessions = true
+      ..storedExchanges = _storedRows(700);
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('session-load-older')), findsOneWidget);
+    expect(find.text('500 of 700 stored requests'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('session-load-older')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(client.sessionOffsets, [0, 500]);
+    expect(source.sessionLoaded, 700);
+    expect(find.byKey(const ValueKey('session-load-older')), findsNothing);
+  });
+
+  testWidgets('settings load, validate and save through the daemon', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 1100);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..settingsJson =
+          '{"max_sessions":12,"max_session_exchanges":900,'
+          '"max_frame_payload_bytes":1024,"max_exchange_payload_bytes":2048,'
+          '"pause_timeout_secs":30,"h3_listen":"off",'
+          '"upstream_cas":["/tmp/ca.pem"],"max_body_bytes":4096}';
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('rail-settings')));
+    await tester.pump();
+    await tester.pump();
+
+    String fieldText(String key) => tester
+        .widget<HtkTextField>(
+          find.descendant(
+            of: find.byKey(ValueKey(key)),
+            matching: find.byType(HtkTextField),
+          ),
+        )
+        .controller
+        .text;
+
+    expect(fieldText('settings-max-sessions'), '12');
+    expect(fieldText('settings-upstream-cas'), '/tmp/ca.pem');
+    expect(fieldText('settings-h3-listen'), 'off');
+
+    await tester.enterText(
+      find.descendant(
+        of: find.byKey(const ValueKey('settings-max-sessions')),
+        matching: find.byType(HtkTextField),
+      ),
+      '9',
+    );
+    await tester.enterText(
+      find.descendant(
+        of: find.byKey(const ValueKey('settings-h3-listen')),
+        matching: find.byType(HtkTextField),
+      ),
+      '127.0.0.1:9443',
+    );
+    await tester.tap(find.byKey(const ValueKey('settings-save')));
+    await tester.pump();
+    await tester.pump();
+
+    final saved = jsonDecode(client.lastSettingsJson!) as Map;
+    expect(saved['max_sessions'], 9);
+    expect(saved['h3_listen'], '127.0.0.1:9443');
+    expect(saved['max_session_exchanges'], 900);
+    expect(find.textContaining('Restart the daemon'), findsOneWidget);
+
+    // Invalid values are rejected locally without a second write.
+    await tester.enterText(
+      find.descendant(
+        of: find.byKey(const ValueKey('settings-pause-timeout')),
+        matching: find.byType(HtkTextField),
+      ),
+      '0',
+    );
+    final writes = client.lastSettingsJson;
+    await tester.tap(find.byKey(const ValueKey('settings-save')));
+    await tester.pump();
+    expect(client.lastSettingsJson, writes);
+    expect(find.byKey(const ValueKey('settings-error')), findsOneWidget);
+  });
+
+  testWidgets('reconnects with exponential backoff and stops on dispose', (
+    tester,
+  ) async {
+    final client = _FakeClient()..statusFailures = 3;
+    final source = LiveCaptureSource(client);
+    await source.start();
+    expect(source.connected, isFalse);
+    expect(source.reconnecting, isTrue);
+    expect(client.statusCalls, 1);
+
+    // 1 s → attempt 2 fails, 2 s → attempt 3 fails, 4 s → attempt 4 works.
+    await tester.pump(const Duration(milliseconds: 999));
+    expect(client.statusCalls, 1);
+    await tester.pump(const Duration(milliseconds: 2));
+    expect(client.statusCalls, 2);
+    await tester.pump(const Duration(milliseconds: 1100));
+    expect(client.statusCalls, 2);
+    await tester.pump(const Duration(milliseconds: 1000));
+    expect(client.statusCalls, 3);
+    await tester.pump(const Duration(milliseconds: 2100));
+    expect(client.statusCalls, 3);
+    await tester.pump(const Duration(milliseconds: 2000));
+    await tester.pump();
+    expect(client.statusCalls, 4);
+    expect(source.connected, isTrue);
+    expect(source.reconnecting, isFalse);
+    expect(source.sessionId, 'sess_test');
+
+    // A drop after the stream closes schedules another reattach.
+    client.statusFailures = 10;
+    await client.controller.close();
+    await tester.pump();
+    expect(source.connected, isFalse);
+    expect(source.reconnecting, isTrue);
+    source.dispose();
+    final calls = client.statusCalls;
+    await tester.pump(const Duration(seconds: 60));
+    expect(client.statusCalls, calls, reason: 'no retries after dispose');
   });
 }

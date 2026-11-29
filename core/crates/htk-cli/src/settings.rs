@@ -1,0 +1,333 @@
+//! Persistent daemon settings (`~/.htk/config.json`).
+//!
+//! Settings are read once when the daemon starts and are intentionally not hot
+//! reloaded: retention, the QUIC listener, TLS roots and body budgets shape
+//! long-lived runtime state, so the UI saves a document and asks the user to
+//! restart. `GetSettings`/`SetSettings` expose the same JSON document as the
+//! file.
+
+use std::{
+    fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use htk_core::{FrameLimits, MAX_EXCHANGE_PAYLOAD, MAX_FRAME_PAYLOAD};
+
+use crate::DEFAULT_PAUSE_TIMEOUT_SECS;
+
+/// Largest body the proxy buffers per exchange when applying rules or pausing.
+pub const MAX_BODY_BYTES_CEILING: usize = 256 * 1024 * 1024;
+/// Default body budget, matching the historical daemon behaviour (1 MiB).
+pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Longest breakpoint wait accepted from settings.
+pub const MAX_PAUSE_TIMEOUT_SECS: u64 = 60 * 60;
+
+fn default_max_sessions() -> usize {
+    50
+}
+
+fn default_max_session_exchanges() -> usize {
+    20_000
+}
+
+fn default_h3_listen() -> String {
+    "127.0.0.1:8443".to_string()
+}
+
+fn default_max_body_bytes() -> usize {
+    DEFAULT_MAX_BODY_BYTES
+}
+
+fn default_pause_timeout_secs() -> u64 {
+    DEFAULT_PAUSE_TIMEOUT_SECS
+}
+
+/// Daemon settings persisted as JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    /// Finished sessions to keep; `0` keeps every session.
+    pub max_sessions: usize,
+    /// Exchanges to keep per session; `0` keeps every exchange.
+    pub max_session_exchanges: usize,
+    /// Largest WebSocket frame payload retained (bytes; `0` stores none).
+    pub max_frame_payload_bytes: usize,
+    /// Total WebSocket payload retained per exchange (bytes; `0` stores none).
+    pub max_exchange_payload_bytes: u64,
+    /// Breakpoint wait before continuing unchanged.
+    pub pause_timeout_secs: u64,
+    /// Direct HTTP/3 listen address, or `off` to disable the listener.
+    pub h3_listen: String,
+    /// Extra PEM roots trusted for upstream TLS.
+    pub upstream_cas: Vec<PathBuf>,
+    /// Largest body buffered per exchange for rules and pauses.
+    pub max_body_bytes: usize,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            max_sessions: default_max_sessions(),
+            max_session_exchanges: default_max_session_exchanges(),
+            max_frame_payload_bytes: MAX_FRAME_PAYLOAD,
+            max_exchange_payload_bytes: MAX_EXCHANGE_PAYLOAD,
+            pause_timeout_secs: default_pause_timeout_secs(),
+            h3_listen: default_h3_listen(),
+            upstream_cas: Vec::new(),
+            max_body_bytes: default_max_body_bytes(),
+        }
+    }
+}
+
+impl AppSettings {
+    /// Validate values a daemon can safely adopt. Returns the first problem.
+    pub fn validate(&self) -> Result<()> {
+        FrameLimits::new(
+            self.max_frame_payload_bytes,
+            self.max_exchange_payload_bytes,
+        )
+        .validate()
+        .context("WebSocket payload budgets")?;
+        if self.pause_timeout_secs == 0 {
+            bail!("pause_timeout_secs must be at least 1");
+        }
+        if self.pause_timeout_secs > MAX_PAUSE_TIMEOUT_SECS {
+            bail!("pause_timeout_secs must be <= {MAX_PAUSE_TIMEOUT_SECS}");
+        }
+        if self.max_body_bytes > MAX_BODY_BYTES_CEILING {
+            bail!("max_body_bytes must be <= {MAX_BODY_BYTES_CEILING}");
+        }
+        if self.h3_listen.trim() != "off" {
+            self.h3_listen.parse::<SocketAddr>().with_context(|| {
+                format!(
+                    "h3_listen must be a socket address or `off`, got {:?}",
+                    self.h3_listen
+                )
+            })?;
+        }
+        for path in &self.upstream_cas {
+            if path.as_os_str().is_empty() {
+                bail!("upstream_cas entries must not be empty");
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse and validate a JSON document.
+    pub fn from_json(json: &str) -> Result<Self> {
+        let settings: Self = serde_json::from_str(json).context("parse settings JSON")?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Read a settings file. Missing files use the built-in defaults.
+    pub fn from_file(path: &Path) -> Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::from_json(&text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+        }
+    }
+}
+
+/// Settings document persisted on disk. Mutated only through `SetSettings`.
+pub struct SettingsStore {
+    path: PathBuf,
+    state: Mutex<AppSettings>,
+}
+
+impl SettingsStore {
+    /// Open the settings file, creating a default document when absent.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create settings dir {}", parent.display()))?;
+        }
+        let settings = match AppSettings::from_file(path) {
+            Ok(settings) => settings,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "settings file unreadable; using defaults until saved"
+                );
+                AppSettings::default()
+            }
+        };
+        if !path.exists() {
+            write_document(path, &settings)?;
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            state: Mutex::new(settings),
+        })
+    }
+
+    /// The document the daemon loaded at startup.
+    pub fn document(&self) -> String {
+        self.state.lock().expect("settings mutex").to_json()
+    }
+
+    /// Validate, persist and return the canonical document. The running daemon
+    /// keeps its startup values until restarted.
+    pub fn replace_json(&self, json: &str) -> Result<String> {
+        let settings = AppSettings::from_json(json)?;
+        write_document(&self.path, &settings)?;
+        let document = settings.to_json();
+        *self.state.lock().expect("settings mutex") = settings;
+        Ok(document)
+    }
+}
+
+fn write_document(path: &Path, settings: &AppSettings) -> Result<()> {
+    let document = settings.to_json();
+    let temporary = path.with_extension("json.tmp");
+    fs::write(&temporary, format!("{document}\n"))
+        .with_context(|| format!("write settings {}", temporary.display()))?;
+    fs::rename(&temporary, path).with_context(|| format!("replace settings {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use htk_core::{MAX_EXCHANGE_PAYLOAD_CEILING, MAX_FRAME_PAYLOAD_CEILING};
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "htk-settings-{}-{name}-{}.json",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ))
+    }
+
+    #[test]
+    fn defaults_match_the_historical_daemon() {
+        let settings = AppSettings::default();
+        assert_eq!(settings.max_sessions, 50);
+        assert_eq!(settings.max_session_exchanges, 20_000);
+        assert_eq!(settings.max_frame_payload_bytes, MAX_FRAME_PAYLOAD);
+        assert_eq!(settings.max_exchange_payload_bytes, MAX_EXCHANGE_PAYLOAD);
+        assert_eq!(settings.pause_timeout_secs, DEFAULT_PAUSE_TIMEOUT_SECS);
+        assert_eq!(settings.h3_listen, "127.0.0.1:8443");
+        assert_eq!(settings.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
+        settings.validate().expect("defaults are valid");
+    }
+
+    #[test]
+    fn missing_fields_fall_back_to_defaults() {
+        let settings = AppSettings::from_json(r#"{"max_sessions": 3}"#).expect("parse");
+        assert_eq!(settings.max_sessions, 3);
+        assert_eq!(
+            settings.max_session_exchanges,
+            AppSettings::default().max_session_exchanges
+        );
+        assert_eq!(settings.h3_listen, "127.0.0.1:8443");
+    }
+
+    #[test]
+    fn rejects_values_the_daemon_cannot_safely_use() {
+        let settings = AppSettings {
+            pause_timeout_secs: 0,
+            ..Default::default()
+        };
+        assert!(settings.validate().is_err());
+        let settings = AppSettings {
+            pause_timeout_secs: MAX_PAUSE_TIMEOUT_SECS + 1,
+            ..Default::default()
+        };
+        assert!(settings.validate().is_err());
+
+        let settings = AppSettings {
+            h3_listen: "not-an-address".to_string(),
+            ..Default::default()
+        };
+        assert!(settings.validate().is_err());
+        let settings = AppSettings {
+            h3_listen: "off".to_string(),
+            ..Default::default()
+        };
+        assert!(settings.validate().is_ok());
+
+        let settings = AppSettings {
+            max_frame_payload_bytes: MAX_FRAME_PAYLOAD_CEILING + 1,
+            ..Default::default()
+        };
+        assert!(settings.validate().is_err());
+        let settings = AppSettings {
+            max_frame_payload_bytes: 0,
+            max_exchange_payload_bytes: MAX_EXCHANGE_PAYLOAD_CEILING + 1,
+            ..Default::default()
+        };
+        assert!(settings.validate().is_err());
+
+        let settings = AppSettings {
+            max_body_bytes: MAX_BODY_BYTES_CEILING + 1,
+            ..Default::default()
+        };
+        assert!(settings.validate().is_err());
+
+        let settings = AppSettings {
+            upstream_cas: vec![PathBuf::new()],
+            ..Default::default()
+        };
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn persists_and_returns_the_canonical_document() {
+        let path = temp_path("roundtrip");
+        let store = SettingsStore::open(&path).expect("store");
+        assert!(path.exists());
+        assert_eq!(
+            AppSettings::from_json(&store.document()).expect("load"),
+            AppSettings::default()
+        );
+
+        let document = store
+            .replace_json(r#"{"max_sessions":7,"h3_listen":"off"}"#)
+            .expect("replace");
+        let saved = AppSettings::from_json(&document).expect("canonical");
+        assert_eq!(saved.max_sessions, 7);
+        assert_eq!(saved.h3_listen, "off");
+        assert_eq!(
+            AppSettings::from_file(&path).expect("file"),
+            saved,
+            "the file and returned document agree"
+        );
+
+        // The running state reflects the saved document for GetSettings.
+        assert_eq!(
+            AppSettings::from_json(&store.document()).expect("state"),
+            saved
+        );
+
+        // Invalid documents are rejected without touching the file.
+        let before = fs::read_to_string(&path).expect("read");
+        assert!(store.replace_json(r#"{"pause_timeout_secs":0}"#).is_err());
+        assert_eq!(fs::read_to_string(&path).expect("read again"), before);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_malformed_file_opens_with_defaults_instead_of_failing() {
+        let path = temp_path("malformed");
+        fs::write(&path, "{not json").expect("write");
+        let store = SettingsStore::open(&path).expect("open");
+        assert_eq!(
+            AppSettings::from_json(&store.document()).expect("document"),
+            AppSettings::default()
+        );
+        let _ = fs::remove_file(path);
+    }
+}

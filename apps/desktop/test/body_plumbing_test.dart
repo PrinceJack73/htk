@@ -49,10 +49,14 @@ class _FakeClient implements CaptureClient {
   Future<List<Session>> listSessions({int limit = 20}) async => sessions;
 
   @override
-  Future<List<StoredExchange>> sessionExchanges(
+  Future<SessionExchangePage> sessionExchanges(
     String sessionId, {
+    int offset = 0,
     int limit = 500,
-  }) async => storedExchanges;
+  }) async => SessionExchangePage(
+    exchanges: storedExchanges,
+    total: storedExchanges.length,
+  );
 
   @override
   Stream<CaptureEvent> events({Filter? filter, String sessionId = ''}) =>
@@ -89,11 +93,22 @@ class _FakeClient implements CaptureClient {
   }) => throw UnimplementedError();
 
   @override
-  Future<List<StoredExchange>> searchExchanges(
+  Future<ExchangeSearchPage> searchExchanges(
     String query, {
     String sessionId = '',
-    int limit = 200,
+    String method = '',
+    int statusClass = 0,
+    String hostContains = '',
+    String protocol = '',
+    int offset = 0,
+    int limit = 100,
   }) => throw UnimplementedError();
+
+  @override
+  Future<String> getSettings() => throw UnimplementedError();
+
+  @override
+  Future<String> setSettings(String json) => throw UnimplementedError();
 
   @override
   Future<List<WebSocketFrame>> wsFrames(

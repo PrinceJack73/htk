@@ -6,6 +6,7 @@ use htk_core::{init_crypto, run_bench, BenchConfig, Ca, CaptureBus, FrameLimits,
 use tracing_subscriber::{fmt, EnvFilter};
 
 mod daemon;
+mod settings;
 mod system_proxy;
 
 /// Default breakpoint wait, shared with `htk_core::pause::PAUSE_TIMEOUT`.
@@ -83,8 +84,8 @@ enum Command {
         ///
         /// This is not a system proxy: clients must point at https://<addr>
         /// explicitly and trust the generated CA. `off` disables the listener.
-        #[arg(long, default_value = "127.0.0.1:8443")]
-        h3_listen: String,
+        #[arg(long)]
+        h3_listen: Option<String>,
         /// Directory for the generated CA.
         #[arg(long, default_value = "~/.htk/ca")]
         ca_dir: String,
@@ -97,13 +98,16 @@ enum Command {
         /// Bearer-token file, created with 0600 if absent.
         #[arg(long, default_value = "~/.htk/daemon-token")]
         token_file: String,
+        /// Persistent settings JSON. Flags override values in this file.
+        #[arg(long, default_value = "~/.htk/config.json")]
+        config: String,
         /// Finished sessions to keep (0 = unlimited). Older sessions and their
         /// bodies are pruned at startup and when a session stops.
-        #[arg(long, default_value_t = 50)]
-        max_sessions: usize,
+        #[arg(long)]
+        max_sessions: Option<usize>,
         /// Exchanges to keep per session (0 = unlimited).
-        #[arg(long, default_value_t = 20_000)]
-        max_session_exchanges: usize,
+        #[arg(long)]
+        max_session_exchanges: Option<usize>,
         /// Extra PEM root certificate(s) trusted for upstream TLS (repeatable).
         #[arg(long = "upstream-ca")]
         upstream_cas: Vec<PathBuf>,
@@ -112,15 +116,18 @@ enum Command {
         rules: String,
         /// How long a breakpoint waits for a client decision before continuing
         /// the exchange unchanged.
-        #[arg(long, default_value_t = DEFAULT_PAUSE_TIMEOUT_SECS)]
-        pause_timeout_secs: u64,
+        #[arg(long)]
+        pause_timeout_secs: Option<u64>,
         /// Largest WebSocket frame payload retained (bytes; 0 stores none).
-        #[arg(long, default_value_t = htk_core::MAX_FRAME_PAYLOAD)]
-        max_frame_payload_bytes: usize,
+        #[arg(long)]
+        max_frame_payload_bytes: Option<usize>,
         /// Total WebSocket payload retained per exchange, both directions
         /// (bytes; 0 stores none).
-        #[arg(long, default_value_t = htk_core::MAX_EXCHANGE_PAYLOAD)]
-        max_exchange_payload_bytes: u64,
+        #[arg(long)]
+        max_exchange_payload_bytes: Option<u64>,
+        /// Largest body buffered per exchange for rules and pauses (bytes).
+        #[arg(long)]
+        max_body_bytes: Option<usize>,
     },
 
     /// Stream capture events from a running daemon.
@@ -435,6 +442,7 @@ async fn main() -> Result<()> {
             capture,
             store_dir,
             token_file,
+            config,
             max_sessions,
             max_session_exchanges,
             upstream_cas,
@@ -442,25 +450,58 @@ async fn main() -> Result<()> {
             pause_timeout_secs,
             max_frame_payload_bytes,
             max_exchange_payload_bytes,
+            max_body_bytes,
         } => {
+            let config_path = expand(config);
+            let settings = settings::AppSettings::from_file(&config_path).unwrap_or_else(|error| {
+                tracing::warn!(
+                    %error,
+                    path = %config_path.display(),
+                    "settings file unreadable; using defaults"
+                );
+                settings::AppSettings::default()
+            });
+            let h3_listen =
+                parse_h3_listen(h3_listen.as_deref().unwrap_or(settings.h3_listen.as_str()))?;
+            let max_sessions = max_sessions.unwrap_or(settings.max_sessions);
+            let max_session_exchanges =
+                max_session_exchanges.unwrap_or(settings.max_session_exchanges);
+            let pause_timeout_secs = pause_timeout_secs.unwrap_or(settings.pause_timeout_secs);
+            let frame_limits = FrameLimits::new(
+                max_frame_payload_bytes.unwrap_or(settings.max_frame_payload_bytes),
+                max_exchange_payload_bytes.unwrap_or(settings.max_exchange_payload_bytes),
+            );
+            frame_limits.validate()?;
+            let upstream_cas: Vec<PathBuf> = if upstream_cas.is_empty() {
+                settings
+                    .upstream_cas
+                    .iter()
+                    .map(|path| expand(path.display().to_string()))
+                    .collect()
+            } else {
+                upstream_cas
+                    .iter()
+                    .map(|path| expand(path.display().to_string()))
+                    .collect()
+            };
+
             let transport = transport(grpc, socket.clone());
             daemon::run(daemon::DaemonConfig {
                 transport,
                 proxy,
-                h3_listen: parse_h3_listen(&h3_listen)?,
+                h3_listen,
                 ca_dir: expand(ca_dir),
                 capture: expand(capture),
                 store_dir: expand(store_dir),
                 token_file: expand(token_file),
                 max_sessions,
                 max_session_exchanges,
-                upstream_cas: upstream_cas
-                    .iter()
-                    .map(|path| expand(path.display().to_string()))
-                    .collect(),
+                upstream_cas,
                 rules: expand(rules),
+                settings: config_path,
                 pause_timeout_secs,
-                frame_limits: FrameLimits::new(max_frame_payload_bytes, max_exchange_payload_bytes),
+                max_body_bytes: max_body_bytes.unwrap_or(settings.max_body_bytes),
+                frame_limits,
             })
             .await
         }
@@ -848,7 +889,7 @@ mod tests {
         match cli.command {
             Command::Daemon {
                 pause_timeout_secs, ..
-            } => pause_timeout_secs,
+            } => pause_timeout_secs.unwrap_or(DEFAULT_PAUSE_TIMEOUT_SECS),
             _ => panic!("expected a daemon command"),
         }
     }
@@ -874,7 +915,10 @@ mod tests {
                 max_frame_payload_bytes,
                 max_exchange_payload_bytes,
                 ..
-            } => (max_frame_payload_bytes, max_exchange_payload_bytes),
+            } => (
+                max_frame_payload_bytes.unwrap_or(htk_core::MAX_FRAME_PAYLOAD),
+                max_exchange_payload_bytes.unwrap_or(htk_core::MAX_EXCHANGE_PAYLOAD),
+            ),
             _ => panic!("expected a daemon command"),
         }
     }
@@ -921,7 +965,10 @@ mod tests {
     fn daemon_h3_listen(args: &[&str]) -> Option<std::net::SocketAddr> {
         let cli = Cli::try_parse_from(args).expect("parse");
         match cli.command {
-            Command::Daemon { h3_listen, .. } => parse_h3_listen(&h3_listen).expect("h3 listen"),
+            Command::Daemon { h3_listen, .. } => {
+                parse_h3_listen(h3_listen.as_deref().unwrap_or("127.0.0.1:8443"))
+                    .expect("h3 listen")
+            }
             _ => panic!("expected a daemon command"),
         }
     }
@@ -948,7 +995,7 @@ mod tests {
             .expect("clap only stores the string");
         match cli.command {
             Command::Daemon { h3_listen, .. } => {
-                assert!(parse_h3_listen(&h3_listen).is_err());
+                assert!(parse_h3_listen(h3_listen.as_deref().unwrap_or_default()).is_err());
             }
             _ => panic!("expected a daemon command"),
         }

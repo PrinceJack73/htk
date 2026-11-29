@@ -36,7 +36,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::store::{BlobRef, SessionRow, Store, WsFrameRow};
+use crate::store::{BlobRef, SessionPage, SessionRow, Store, WsFrameRow};
 use crate::ws::{CapturedFrame, FrameLimits};
 
 /// Events buffered between the request path and the writer task.
@@ -775,6 +775,19 @@ impl CaptureBus {
         match &self.store {
             Some(store) => store.session_exchanges_limited(session_id, limit),
             None => Ok(Vec::new()),
+        }
+    }
+
+    /// One page of session history plus the session's total exchange count.
+    pub fn session_exchanges_page(
+        &self,
+        session_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> anyhow::Result<SessionPage> {
+        match &self.store {
+            Some(store) => store.session_exchanges_page(session_id, offset, limit),
+            None => Ok(SessionPage::default()),
         }
     }
 

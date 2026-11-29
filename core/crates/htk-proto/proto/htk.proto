@@ -170,6 +170,10 @@ service CaptureService {
   // Interception rules (JSON document) shared by the desktop app and CLI.
   rpc GetRules(GetRulesRequest) returns (RulesDocument);
   rpc SetRules(SetRulesRequest) returns (RulesDocument);
+  // Daemon settings (JSON document) persisted at ~/.htk/config.json. Changes
+  // take effect on the next daemon restart.
+  rpc GetSettings(GetSettingsRequest) returns (SettingsDocument);
+  rpc SetSettings(SetSettingsRequest) returns (SettingsDocument);
   // Request breakpoints: list paused requests and resolve them.
   rpc ListPaused(ListPausedRequest) returns (ListPausedResponse);
   rpc ResolvePaused(ResolvePausedRequest) returns (Empty);
@@ -210,10 +214,15 @@ message ListSessionsResponse {
 message SessionExchangesRequest {
   string session_id = 1;
   uint32 limit = 2;
+  // Skip this many of the newest exchanges. Page 0 is the newest page; each
+  // page is returned oldest-first so the client can prepend older pages.
+  uint32 offset = 3;
 }
 
 message SessionExchangesResponse {
   repeated StoredExchange exchanges = 1;
+  // Total exchanges stored in the session, independent of limit/offset.
+  uint64 total = 2;
 }
 
 message SearchExchangesRequest {
@@ -221,10 +230,23 @@ message SearchExchangesRequest {
   // Restrict to one session; empty searches every stored session.
   string session_id = 2;
   uint32 limit = 3;
+  // Optional filters, applied in SQL with the text query. Empty/zero means
+  // "any".
+  string method = 4;
+  // Response status class (1-5, i.e. 1xx..5xx); 0 means any.
+  uint32 status_class = 5;
+  // Case-insensitive substring match on the URL host.
+  string host_contains = 6;
+  // Upstream protocol (`http/1.1`, `h2`, `h3`, ...); empty means any.
+  string protocol = 7;
+  // Result offset for paging, newest first.
+  uint32 offset = 8;
 }
 
 message SearchExchangesResponse {
   repeated StoredExchange exchanges = 1;
+  // Total matches for the query and filters, independent of limit/offset.
+  uint64 total = 2;
 }
 
 message GetRulesRequest {}
@@ -234,6 +256,16 @@ message SetRulesRequest {
 }
 
 message RulesDocument {
+  string json = 1;
+}
+
+message GetSettingsRequest {}
+
+message SetSettingsRequest {
+  string json = 1;
+}
+
+message SettingsDocument {
   string json = 1;
 }
 

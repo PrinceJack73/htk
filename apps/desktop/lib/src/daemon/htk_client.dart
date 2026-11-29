@@ -23,6 +23,22 @@ class HtkClientException implements Exception {
   String toString() => 'HtkClientException: $message';
 }
 
+/// One page of daemon-side search results plus the total match count.
+class ExchangeSearchPage {
+  const ExchangeSearchPage({required this.exchanges, required this.total});
+
+  final List<StoredExchange> exchanges;
+  final int total;
+}
+
+/// One page of session history plus the total exchange count.
+class SessionExchangePage {
+  const SessionExchangePage({required this.exchanges, required this.total});
+
+  final List<StoredExchange> exchanges;
+  final int total;
+}
+
 /// Token file written by `htk daemon` (0600).
 const _defaultTokenRelativePath = '.htk/daemon-token';
 
@@ -36,15 +52,26 @@ abstract class CaptureClient {
     Uint8List? body,
   });
   Future<List<Session>> listSessions({int limit});
-  Future<List<StoredExchange>> sessionExchanges(String sessionId, {int limit});
-  Future<List<StoredExchange>> searchExchanges(
+  Future<SessionExchangePage> sessionExchanges(
+    String sessionId, {
+    int offset,
+    int limit,
+  });
+  Future<ExchangeSearchPage> searchExchanges(
     String query, {
     String sessionId,
+    String method,
+    int statusClass,
+    String hostContains,
+    String protocol,
+    int offset,
     int limit,
   });
   Future<List<WebSocketFrame>> wsFrames(String exchangeId, {int limit});
   Future<String> getRules();
   Future<String> setRules(String json);
+  Future<String> getSettings();
+  Future<String> setSettings(String json);
   Future<List<PausedRequest>> listPaused();
   Future<void> resolvePaused(
     String id, {
@@ -163,28 +190,53 @@ class HtkClient implements CaptureClient {
   }
 
   @override
-  Future<List<StoredExchange>> sessionExchanges(
+  Future<SessionExchangePage> sessionExchanges(
     String sessionId, {
+    int offset = 0,
     int limit = 500,
   }) async {
     final response = await _stub.getSessionExchanges(
-      SessionExchangesRequest(sessionId: sessionId, limit: limit),
+      SessionExchangesRequest(
+        sessionId: sessionId,
+        limit: limit,
+        offset: offset,
+      ),
       options: _options,
     );
-    return response.exchanges;
+    return SessionExchangePage(
+      exchanges: response.exchanges,
+      total: response.total.toInt(),
+    );
   }
 
   @override
-  Future<List<StoredExchange>> searchExchanges(
+  Future<ExchangeSearchPage> searchExchanges(
     String query, {
     String sessionId = '',
-    int limit = 200,
+    String method = '',
+    int statusClass = 0,
+    String hostContains = '',
+    String protocol = '',
+    int offset = 0,
+    int limit = 100,
   }) async {
     final response = await _stub.searchExchanges(
-      SearchExchangesRequest(query: query, sessionId: sessionId, limit: limit),
+      SearchExchangesRequest(
+        query: query,
+        sessionId: sessionId,
+        method: method,
+        statusClass: statusClass,
+        hostContains: hostContains,
+        protocol: protocol,
+        offset: offset,
+        limit: limit,
+      ),
       options: _options,
     );
-    return response.exchanges;
+    return ExchangeSearchPage(
+      exchanges: response.exchanges,
+      total: response.total.toInt(),
+    );
   }
 
   @override
@@ -197,6 +249,24 @@ class HtkClient implements CaptureClient {
   Future<String> setRules(String json) async {
     final document = await _stub.setRules(
       SetRulesRequest(json: json),
+      options: _options,
+    );
+    return document.json;
+  }
+
+  @override
+  Future<String> getSettings() async {
+    final document = await _stub.getSettings(
+      GetSettingsRequest(),
+      options: _options,
+    );
+    return document.json;
+  }
+
+  @override
+  Future<String> setSettings(String json) async {
+    final document = await _stub.setSettings(
+      SetSettingsRequest(json: json),
       options: _options,
     );
     return document.json;

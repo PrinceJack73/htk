@@ -21,13 +21,15 @@ use htk_proto::v1::{
     capture_service_server::{CaptureService, CaptureServiceServer},
     BlobChunk, CaptureEvent, CaptureStats, DaemonStatus, DeleteSessionRequest, Empty,
     ExchangeCompleted, ExchangeHeaders, ExchangeStarted, ExportFormat, ExportSessionRequest,
-    ExportSessionResponse, Filter, GetBlobRangeRequest, GetRulesRequest, Header as ProtoHeader,
-    ListPausedRequest, ListPausedResponse, ListSessionsRequest, ListSessionsResponse, PauseAction,
-    PauseDirection, PausedRequest, RenameSessionRequest, ReplayExchangeRequest, ReplayResult,
-    ResolvePausedRequest, RulesDocument, SearchExchangesRequest, SearchExchangesResponse, Session,
-    SessionControlRequest, SessionExchangesRequest, SessionExchangesResponse, SessionState,
-    SetRulesRequest, StartSessionRequest, StopSessionRequest, StoredExchange, StreamEventsRequest,
-    Timing, UpdateFilterRequest, WebSocketFrame, WebSocketFramesRequest, WebSocketFramesResponse,
+    ExportSessionResponse, Filter, GetBlobRangeRequest, GetRulesRequest, GetSettingsRequest,
+    Header as ProtoHeader, ListPausedRequest, ListPausedResponse, ListSessionsRequest,
+    ListSessionsResponse, PauseAction, PauseDirection, PausedRequest, RenameSessionRequest,
+    ReplayExchangeRequest, ReplayResult, ResolvePausedRequest, RulesDocument,
+    SearchExchangesRequest, SearchExchangesResponse, Session, SessionControlRequest,
+    SessionExchangesRequest, SessionExchangesResponse, SessionState, SetRulesRequest,
+    SetSettingsRequest, SettingsDocument, StartSessionRequest, StopSessionRequest, StoredExchange,
+    StreamEventsRequest, Timing, UpdateFilterRequest, WebSocketFrame, WebSocketFramesRequest,
+    WebSocketFramesResponse,
 };
 use tokio::net::TcpStream;
 use tokio_stream::{Stream, StreamExt};
@@ -35,6 +37,8 @@ use tonic::{
     transport::{server::Router, Server},
     Request, Response, Status,
 };
+
+use crate::settings::SettingsStore;
 
 /// Where the control plane listens. UDS on Unix; TCP exists for Windows and
 /// for debugging with standard gRPC tools.
@@ -61,9 +65,13 @@ pub struct DaemonConfig {
     pub upstream_cas: Vec<PathBuf>,
     /// Interception rules file (JSON).
     pub rules: PathBuf,
+    /// Persistent daemon settings (JSON), also exposed over Get/SetSettings.
+    pub settings: PathBuf,
     /// How long a breakpoint waits for a client decision before continuing the
     /// exchange unchanged.
     pub pause_timeout_secs: u64,
+    /// Largest body buffered per exchange for rules and pauses.
+    pub max_body_bytes: usize,
     /// WebSocket payload capture budgets (0 disables payload capture).
     pub frame_limits: FrameLimits,
 }
@@ -114,6 +122,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         )?))
     };
     let rules = Arc::new(htk_core::RuleStore::open(&config.rules)?);
+    let settings = Arc::new(SettingsStore::open(&config.settings)?);
     let pause = Arc::new(htk_core::PauseStore::new(Duration::from_secs(
         config.pause_timeout_secs,
     )));
@@ -122,7 +131,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         ca,
         capture: capture.clone(),
         timeout: Duration::from_secs(120),
-        max_body_bytes: 1024 * 1024,
+        max_body_bytes: config.max_body_bytes,
         pool: std::sync::Arc::new(htk_core::UpstreamPool::default()),
         upstream_tls,
         rules: Some(Arc::clone(&rules)),
@@ -179,6 +188,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
     println!("  CA:       {}", config.ca_dir.join("ca.pem").display());
     println!("  capture:  {}", config.capture.display());
     println!("  store:    {}", config.store_dir.display());
+    println!("  settings: {}", config.settings.display());
     println!("  token:    {}", config.token_file.display());
     println!(
         "  pause:    {} s breakpoint timeout",
@@ -206,6 +216,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         capture: capture.clone(),
         store,
         rules,
+        settings,
         pause,
         retention: Retention {
             max_sessions: config.max_sessions,
@@ -309,6 +320,7 @@ struct Daemon {
     capture: CaptureBus,
     store: Arc<Store>,
     rules: Arc<htk_core::RuleStore>,
+    settings: Arc<SettingsStore>,
     pause: Arc<htk_core::PauseStore>,
     retention: Retention,
     token: Arc<String>,
@@ -701,14 +713,22 @@ impl CaptureService for Daemon {
             return Err(Status::not_found("unknown session"));
         }
 
-        let limit = request.limit.clamp(1, 5000) as usize;
-        let exchanges = self
+        let limit = if request.limit == 0 {
+            500
+        } else {
+            request.limit.min(5000) as usize
+        };
+        let offset = request.offset as usize;
+        let page = self
             .capture
-            .session_exchanges_limited(&request.session_id, limit)
+            .session_exchanges_page(&request.session_id, offset, limit)
             .map_err(|error| Status::internal(error.to_string()))?;
+        let total = page.total;
+        let exchanges = page.exchanges;
 
         Ok(Response::new(SessionExchangesResponse {
             exchanges: exchanges.iter().map(to_stored_exchange).collect(),
+            total,
         }))
     }
 
@@ -732,6 +752,28 @@ impl CaptureService for Daemon {
             .replace_json(&request.into_inner().json)
             .map_err(|error| Status::invalid_argument(format!("invalid rules: {error:#}")))?;
         Ok(Response::new(RulesDocument { json: document }))
+    }
+
+    async fn get_settings(
+        &self,
+        request: Request<GetSettingsRequest>,
+    ) -> Result<Response<SettingsDocument>, Status> {
+        authorize(&request, &self.token)?;
+        Ok(Response::new(SettingsDocument {
+            json: self.settings.document(),
+        }))
+    }
+
+    async fn set_settings(
+        &self,
+        request: Request<SetSettingsRequest>,
+    ) -> Result<Response<SettingsDocument>, Status> {
+        authorize(&request, &self.token)?;
+        let document = self
+            .settings
+            .replace_json(&request.into_inner().json)
+            .map_err(|error| Status::invalid_argument(format!("invalid settings: {error:#}")))?;
+        Ok(Response::new(SettingsDocument { json: document }))
     }
 
     async fn list_paused(
@@ -815,18 +857,48 @@ impl CaptureService for Daemon {
     ) -> Result<Response<SearchExchangesResponse>, Status> {
         authorize(&request, &self.token)?;
         let request = request.into_inner();
-        if request.query.trim().is_empty() {
-            return Err(Status::invalid_argument("query is required"));
+        let method = request.method.trim().to_string();
+        let host_contains = request.host_contains.trim().to_string();
+        let protocol = request.protocol.trim().to_string();
+        if request.status_class > 5 {
+            return Err(Status::invalid_argument(
+                "status_class must be 0 (any) or 1-5",
+            ));
         }
-        let limit = request.limit.clamp(1, 500) as usize;
-        let session = (!request.session_id.is_empty()).then_some(request.session_id.as_str());
-        let exchanges = self
+        let status_class = (request.status_class > 0).then_some(request.status_class as u8);
+        let has_filter = !method.is_empty()
+            || status_class.is_some()
+            || !host_contains.is_empty()
+            || !protocol.is_empty()
+            || !request.session_id.is_empty();
+        if request.query.trim().is_empty() && !has_filter {
+            return Err(Status::invalid_argument(
+                "query or at least one filter is required",
+            ));
+        }
+
+        let limit = if request.limit == 0 {
+            100
+        } else {
+            request.limit.min(500) as usize
+        };
+        let filter = htk_core::store::SearchFilter {
+            query: request.query,
+            session_id: (!request.session_id.is_empty()).then_some(request.session_id),
+            method: (!method.is_empty()).then_some(method),
+            status_class,
+            host_contains: (!host_contains.is_empty()).then_some(host_contains),
+            protocol: (!protocol.is_empty()).then_some(protocol),
+        };
+        let page = self
             .store
-            .search(&request.query, session, limit)
+            .search_page(&filter, request.offset as usize, limit)
             .map_err(|error| Status::internal(error.to_string()))?;
+        let total = page.total;
 
         Ok(Response::new(SearchExchangesResponse {
-            exchanges: exchanges.iter().map(to_stored_exchange).collect(),
+            exchanges: page.exchanges.iter().map(to_stored_exchange).collect(),
+            total,
         }))
     }
 
@@ -1436,6 +1508,7 @@ pub async fn search(
         query,
         session_id: session_id.unwrap_or_default(),
         limit,
+        ..Default::default()
     });
     request.metadata_mut().insert(
         "authorization",
@@ -1450,7 +1523,7 @@ pub async fn search(
             exchange.started_at_unix_ms, exchange.status, exchange.method, exchange.url
         );
     }
-    println!("{} matches", response.exchanges.len());
+    println!("{} of {} matches", response.exchanges.len(), response.total);
     Ok(())
 }
 
@@ -1801,6 +1874,214 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn search_rpc_filters_pages_and_reports_total() {
+        let (daemon, token, dir) = test_daemon("search-rpc");
+        let rows = [
+            ("ex_a", "GET", 200, "https://api.example.com/a", "h2"),
+            ("ex_b", "POST", 404, "https://api.example.com/b", "h2"),
+            ("ex_c", "GET", 500, "https://other.test/c", "h2"),
+            ("ex_d", "GET", 200, "https://api.example.com/d", "http/1.1"),
+            ("ex_e", "GET", 200, "https://api.example.com/e", "h2"),
+        ];
+        for (index, (id, method, status, url, protocol)) in rows.iter().enumerate() {
+            let mut ex = exchange(method, url, *status);
+            ex.id = id.to_string();
+            ex.protocol = protocol.to_string();
+            ex.started_at = format!("2026-01-01T00:00:{index:02}.000+00:00");
+            daemon.store.insert(&ex).expect("insert");
+        }
+
+        let page = daemon
+            .search_exchanges(
+                authorized(
+                    SearchExchangesRequest {
+                        query: "api".to_string(),
+                        method: "get".to_string(),
+                        status_class: 2,
+                        host_contains: "api.example".to_string(),
+                        protocol: "h2".to_string(),
+                        limit: 2,
+                        ..Default::default()
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("search")
+            .into_inner();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.exchanges.len(), 2);
+        assert_eq!(page.exchanges[0].id, "ex_e");
+        assert_eq!(page.exchanges[1].id, "ex_a");
+
+        let older = daemon
+            .search_exchanges(
+                authorized(
+                    SearchExchangesRequest {
+                        query: "api".to_string(),
+                        offset: 2,
+                        limit: 2,
+                        ..Default::default()
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("search")
+            .into_inner();
+        assert_eq!(older.total, 4, "api matches ex_a, ex_b, ex_d and ex_e");
+        assert_eq!(older.exchanges.len(), 2);
+        assert_eq!(older.exchanges[0].id, "ex_b");
+        assert_eq!(older.exchanges[1].id, "ex_a");
+
+        let invalid = daemon
+            .search_exchanges(
+                authorized(
+                    SearchExchangesRequest {
+                        query: "api".to_string(),
+                        status_class: 9,
+                        ..Default::default()
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect_err("bad status class");
+        assert_eq!(invalid.code(), tonic::Code::InvalidArgument);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn session_exchanges_rpc_pages_and_reports_total() {
+        let (daemon, token, dir) = test_daemon("session-rpc");
+        let session = daemon.store.create_session("pages").expect("session");
+        for index in 0..5 {
+            let mut ex = exchange("GET", &format!("https://example.test/{index}"), 200);
+            ex.id = format!("ex_{index}");
+            ex.session_id = Some(session.id.clone());
+            ex.started_at = format!("2026-01-01T00:00:{index:02}.000+00:00");
+            daemon.store.insert(&ex).expect("insert");
+        }
+
+        let newest = daemon
+            .get_session_exchanges(
+                authorized(
+                    SessionExchangesRequest {
+                        session_id: session.id.clone(),
+                        limit: 2,
+                        offset: 0,
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("newest")
+            .into_inner();
+        assert_eq!(newest.total, 5);
+        assert_eq!(
+            newest
+                .exchanges
+                .iter()
+                .map(|exchange| exchange.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ex_3", "ex_4"]
+        );
+
+        let older = daemon
+            .get_session_exchanges(
+                authorized(
+                    SessionExchangesRequest {
+                        session_id: session.id.clone(),
+                        limit: 2,
+                        offset: 2,
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("older")
+            .into_inner();
+        assert_eq!(older.total, 5);
+        assert_eq!(
+            older
+                .exchanges
+                .iter()
+                .map(|exchange| exchange.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ex_1", "ex_2"]
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn settings_rpcs_round_trip_and_reject_invalid_values() {
+        let (daemon, token, dir) = test_daemon("settings-rpc");
+        let loaded = daemon
+            .get_settings(authorized(GetSettingsRequest {}, &token).expect("authorized"))
+            .await
+            .expect("get")
+            .into_inner();
+        let parsed = crate::settings::AppSettings::from_json(&loaded.json).expect("parse");
+        assert_eq!(parsed, crate::settings::AppSettings::default());
+
+        let saved = daemon
+            .set_settings(
+                authorized(
+                    SetSettingsRequest {
+                        json: r#"{"max_sessions":7,"h3_listen":"off","max_body_bytes":4096}"#
+                            .to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("set")
+            .into_inner();
+        let parsed = crate::settings::AppSettings::from_json(&saved.json).expect("parse");
+        assert_eq!(parsed.max_sessions, 7);
+        assert_eq!(parsed.h3_listen, "off");
+        assert_eq!(parsed.max_body_bytes, 4096);
+        assert!(dir.join("config.json").exists());
+
+        let invalid = daemon
+            .set_settings(
+                authorized(
+                    SetSettingsRequest {
+                        json: r#"{"pause_timeout_secs":0}"#.to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect_err("invalid settings");
+        assert_eq!(invalid.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            crate::settings::AppSettings::from_json(
+                &daemon
+                    .get_settings(authorized(GetSettingsRequest {}, &token).expect("authorized"))
+                    .await
+                    .expect("get")
+                    .into_inner()
+                    .json
+            )
+            .expect("parse"),
+            parsed,
+            "rejected saves leave the document untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn test_daemon(name: &str) -> (Daemon, Arc<String>, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "htk-daemon-{name}-{}-{}",
@@ -1812,12 +2093,14 @@ mod tests {
             .expect("capture");
         let store = Arc::new(Store::open(&dir.join("store")).expect("store"));
         let rules = Arc::new(htk_core::RuleStore::open(&dir.join("rules.json")).expect("rules"));
+        let settings = Arc::new(SettingsStore::open(&dir.join("config.json")).expect("settings"));
         let pause = Arc::new(htk_core::PauseStore::default());
         let token = Arc::new("test-token".to_string());
         let daemon = Daemon {
             capture,
             store,
             rules,
+            settings,
             pause,
             retention: Retention {
                 max_sessions: 0,
@@ -1842,12 +2125,14 @@ mod tests {
             .expect("capture");
         let store = Arc::new(Store::open(&dir.join("store")).expect("store"));
         let rules = Arc::new(htk_core::RuleStore::open(&dir.join("rules.json")).expect("rules"));
+        let settings = Arc::new(SettingsStore::open(&dir.join("config.json")).expect("settings"));
         let pause = Arc::new(htk_core::PauseStore::default());
         let token = Arc::new("test-token".to_string());
         let daemon = Daemon {
             capture,
             store,
             rules,
+            settings,
             pause: Arc::clone(&pause),
             retention: Retention {
                 max_sessions: 0,
