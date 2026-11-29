@@ -15,24 +15,27 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use htk_core::{
-    har, har_import, replay, CaptureBus, Exchange, FrameLimits, ProxyConfig, SessionRow, Store,
+    har, har_import, replay, ApiClient, ApiStore, CaptureBus, CollectionDocument, Exchange,
+    FrameLimits, HistoryInsert, ProxyConfig, RequestSpec, SessionRow, Store,
 };
 use htk_proto::v1::{
     capture_event,
     capture_service_client::CaptureServiceClient,
     capture_service_server::{CaptureService, CaptureServiceServer},
-    BlobChunk, CaptureEvent, CaptureStats, DaemonStatus, DeleteSessionRequest, Empty,
-    ExchangeCompleted, ExchangeHeaders, ExchangeStarted, ExportFormat, ExportSessionRequest,
-    ExportSessionResponse, Filter, GetBlobRangeRequest, GetRulesRequest, GetSettingsRequest,
-    GetSseEventsRequest, GetSseEventsResponse, Header as ProtoHeader, ImportHarRequest,
-    ListPausedRequest, ListPausedResponse, ListSessionsRequest, ListSessionsResponse, PauseAction,
-    PauseDirection, PausedRequest, RenameSessionRequest, ReplayExchangeRequest, ReplayResult,
-    ResolvePausedRequest, RulesDocument, SearchExchangesRequest, SearchExchangesResponse,
-    SendWebSocketFrameRequest, SendWebSocketFrameResponse, Session, SessionControlRequest,
-    SessionExchangesRequest, SessionExchangesResponse, SessionState, SetRulesRequest,
-    SetSettingsRequest, SettingsDocument, SseEvent as ProtoSseEvent, StartSessionRequest,
-    StopSessionRequest, StoredExchange, StreamEventsRequest, Timing, UpdateFilterRequest,
-    WebSocketDirection, WebSocketFrame, WebSocketFramesRequest, WebSocketFramesResponse,
+    ApiCollectionDocument, ApiCollectionList, ApiDocumentId, ApiHistoryEntry, ApiHistoryRequest,
+    ApiHistoryResponse, ApiSendRequest, ApiSendResponse, BlobChunk, CaptureEvent, CaptureStats,
+    DaemonStatus, DeleteSessionRequest, Empty, ExchangeCompleted, ExchangeHeaders, ExchangeStarted,
+    ExportFormat, ExportSessionRequest, ExportSessionResponse, Filter, GetBlobRangeRequest,
+    GetRulesRequest, GetSettingsRequest, GetSseEventsRequest, GetSseEventsResponse,
+    Header as ProtoHeader, ImportHarRequest, ListPausedRequest, ListPausedResponse,
+    ListSessionsRequest, ListSessionsResponse, PauseAction, PauseDirection, PausedRequest,
+    RenameSessionRequest, ReplayExchangeRequest, ReplayResult, ResolvePausedRequest, RulesDocument,
+    SearchExchangesRequest, SearchExchangesResponse, SendWebSocketFrameRequest,
+    SendWebSocketFrameResponse, Session, SessionControlRequest, SessionExchangesRequest,
+    SessionExchangesResponse, SessionState, SetRulesRequest, SetSettingsRequest, SettingsDocument,
+    SseEvent as ProtoSseEvent, StartSessionRequest, StopSessionRequest, StoredExchange,
+    StreamEventsRequest, Timing, UpdateFilterRequest, WebSocketDirection, WebSocketFrame,
+    WebSocketFramesRequest, WebSocketFramesResponse,
 };
 use tokio::net::TcpStream;
 use tokio_stream::{Stream, StreamExt};
@@ -156,6 +159,15 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         zero_rtt: config.h3_0rtt,
         push: config.h3_push,
     });
+    // API-client documents live beside the daemon settings (`~/.htk`).
+    let api_root = config
+        .settings
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let api = Arc::new(ApiStore::open(&api_root)?);
+    let api_client = ApiClient::new(Arc::clone(&pool), upstream_tls.clone())
+        .with_max_response_bytes(config.max_body_bytes);
     let proxy_config = ProxyConfig {
         listen: config.proxy,
         ca,
@@ -252,6 +264,8 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         rules,
         settings,
         pause,
+        api,
+        api_client,
         retention: Retention {
             max_sessions: config.max_sessions,
             max_session_exchanges: config.max_session_exchanges,
@@ -362,6 +376,8 @@ struct Daemon {
     rules: Arc<htk_core::RuleStore>,
     settings: Arc<SettingsStore>,
     pause: Arc<htk_core::PauseStore>,
+    api: Arc<ApiStore>,
+    api_client: ApiClient,
     retention: Retention,
     token: Arc<String>,
     sequence: Arc<AtomicU64>,
@@ -1405,6 +1421,171 @@ impl CaptureService for Daemon {
             .map_err(|error| Status::internal(error.to_string()))?
             .ok_or_else(|| Status::not_found("unknown session"))?;
         Ok(Response::new(Empty {}))
+    }
+
+    async fn send_api_request(
+        &self,
+        request: Request<ApiSendRequest>,
+    ) -> Result<Response<ApiSendResponse>, Status> {
+        authorize(&request, &self.token)?;
+        let document = request.into_inner().document;
+        if document.trim().is_empty() {
+            return Err(Status::invalid_argument("request document is required"));
+        }
+        let spec = RequestSpec::parse(&document).map_err(|error| {
+            Status::invalid_argument(format!("invalid request spec: {error:#}"))
+        })?;
+
+        let started_at_unix_ms = chrono::Utc::now().timestamp_millis();
+        let response = self.api_client.send(&spec).await;
+
+        // Record every send, including transport failures (status 0), so the
+        // history list explains what happened.
+        let history = HistoryInsert {
+            method: spec.method.clone(),
+            url: spec.url.clone(),
+            status: response.status,
+            duration_ms: response.duration_ms,
+            started_at_unix_ms,
+            request_document: document,
+        };
+        let api = Arc::clone(&self.api);
+        match tokio::task::spawn_blocking(move || api.record_history(history)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "record API history failed");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "API history task failed");
+            }
+        }
+
+        Ok(Response::new(ApiSendResponse {
+            status: response.status as u32,
+            headers: to_proto_headers(&response.headers),
+            body: response.body,
+            trailers: to_proto_headers(&response.trailers),
+            duration_ms: response.duration_ms.min(i64::MAX as u64) as i64,
+            final_url: response.final_url,
+            redirect_count: response.redirect_count,
+            protocol: response.protocol,
+            error: response.error.unwrap_or_default(),
+        }))
+    }
+
+    async fn list_api_collections(
+        &self,
+        request: Request<Empty>,
+    ) -> Result<Response<ApiCollectionList>, Status> {
+        authorize(&request, &self.token)?;
+        let api = Arc::clone(&self.api);
+        let collections = tokio::task::spawn_blocking(move || api.list_collections())
+            .await
+            .map_err(|error| Status::internal(format!("collection task failed: {error}")))?
+            .map_err(api_store_status)?;
+        Ok(Response::new(ApiCollectionList {
+            collections: collections.into_iter().map(collection_message).collect(),
+        }))
+    }
+
+    async fn save_api_collection(
+        &self,
+        request: Request<ApiCollectionDocument>,
+    ) -> Result<Response<ApiCollectionDocument>, Status> {
+        authorize(&request, &self.token)?;
+        let request = request.into_inner();
+        if request.document.trim().is_empty() {
+            return Err(Status::invalid_argument("collection document is required"));
+        }
+        let input = CollectionDocument {
+            id: request.id,
+            name: request.name,
+            document: request.document,
+            updated_at_unix_ms: request.updated_at_unix_ms,
+        };
+        let api = Arc::clone(&self.api);
+        let saved = tokio::task::spawn_blocking(move || api.save_collection(input))
+            .await
+            .map_err(|error| Status::internal(format!("collection task failed: {error}")))?
+            .map_err(api_store_status)?;
+        Ok(Response::new(collection_message(saved)))
+    }
+
+    async fn delete_api_collection(
+        &self,
+        request: Request<ApiDocumentId>,
+    ) -> Result<Response<Empty>, Status> {
+        authorize(&request, &self.token)?;
+        let id = request.into_inner().id;
+        if id.trim().is_empty() {
+            return Err(Status::invalid_argument("collection id is required"));
+        }
+        let api = Arc::clone(&self.api);
+        let deleted = tokio::task::spawn_blocking(move || api.delete_collection(&id))
+            .await
+            .map_err(|error| Status::internal(format!("collection task failed: {error}")))?
+            .map_err(api_store_status)?;
+        if !deleted {
+            return Err(Status::not_found("unknown collection"));
+        }
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn list_api_history(
+        &self,
+        request: Request<ApiHistoryRequest>,
+    ) -> Result<Response<ApiHistoryResponse>, Status> {
+        authorize(&request, &self.token)?;
+        let request = request.into_inner();
+        let api = Arc::clone(&self.api);
+        let page =
+            tokio::task::spawn_blocking(move || api.list_history(request.offset, request.limit))
+                .await
+                .map_err(|error| Status::internal(format!("history task failed: {error}")))?
+                .map_err(api_store_status)?;
+        Ok(Response::new(ApiHistoryResponse {
+            entries: page
+                .entries
+                .into_iter()
+                .map(|entry| ApiHistoryEntry {
+                    id: entry.id,
+                    method: entry.method,
+                    url: entry.url,
+                    status: entry.status as u32,
+                    duration_ms: entry.duration_ms.min(i64::MAX as u64) as i64,
+                    started_at_unix_ms: entry.started_at_unix_ms,
+                    request_document: entry.request_document,
+                })
+                .collect(),
+            total: page.total,
+        }))
+    }
+
+    async fn clear_api_history(&self, request: Request<Empty>) -> Result<Response<Empty>, Status> {
+        authorize(&request, &self.token)?;
+        let api = Arc::clone(&self.api);
+        tokio::task::spawn_blocking(move || api.clear_history())
+            .await
+            .map_err(|error| Status::internal(format!("history task failed: {error}")))?
+            .map_err(api_store_status)?;
+        Ok(Response::new(Empty {}))
+    }
+}
+
+fn collection_message(document: CollectionDocument) -> ApiCollectionDocument {
+    ApiCollectionDocument {
+        id: document.id,
+        name: document.name,
+        document: document.document,
+        updated_at_unix_ms: document.updated_at_unix_ms,
+    }
+}
+
+fn api_store_status(error: htk_core::ApiStoreError) -> Status {
+    match error {
+        htk_core::ApiStoreError::InvalidArgument(message) => Status::invalid_argument(message),
+        htk_core::ApiStoreError::NotFound(message) => Status::not_found(message),
+        htk_core::ApiStoreError::Internal(message) => Status::internal(message),
     }
 }
 
@@ -3017,6 +3198,238 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn api_client_rpcs_execute_and_persist_collections_and_history() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let (head, leftover) = match htk_core::proxy::read_head(&mut socket).await {
+                        Ok(head) => head,
+                        Err(_) => return,
+                    };
+                    let length = head
+                        .lines()
+                        .skip(1)
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let mut body = leftover;
+                    while body.len() < length {
+                        let mut rest = vec![0u8; length - body.len()];
+                        if socket.read_exact(&mut rest).await.is_err() {
+                            return;
+                        }
+                        body.extend_from_slice(&rest);
+                    }
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 201 Created\r\nX-Origin: api-test\r\n\
+                              Content-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let (daemon, token, dir) = test_daemon("api-client");
+        let document = format!(
+            r#"{{"method":"POST","url":"http://{addr}/items","headers":{{"X-Test":"1"}},"body":{{"mode":"json","text":"{{\"a\":1}}"}}}}"#
+        );
+        let sent = daemon
+            .send_api_request(
+                authorized(
+                    ApiSendRequest {
+                        document: document.clone(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("send")
+            .into_inner();
+        assert_eq!(sent.status, 201);
+        assert_eq!(sent.body, b"ok");
+        assert_eq!(sent.protocol, "http/1.1");
+        assert_eq!(sent.redirect_count, 0);
+        assert_eq!(sent.final_url, format!("http://{addr}/items"));
+        assert!(sent.error.is_empty());
+        assert!(sent
+            .headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case("x-origin")));
+
+        // Malformed specs are RPC errors, not inline transport errors.
+        let invalid = daemon
+            .send_api_request(
+                authorized(
+                    ApiSendRequest {
+                        document: "{not json".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect_err("invalid spec");
+        assert_eq!(invalid.code(), tonic::Code::InvalidArgument);
+
+        // A refused connection is recorded with status 0.
+        let failed = daemon
+            .send_api_request(
+                authorized(
+                    ApiSendRequest {
+                        document: r#"{"method":"GET","url":"http://127.0.0.1:1/down","settings":{"timeout_ms":1000}}"#
+                            .to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("inline failure")
+            .into_inner();
+        assert_eq!(failed.status, 0);
+        assert!(!failed.error.is_empty());
+
+        let history = daemon
+            .list_api_history(
+                authorized(
+                    ApiHistoryRequest {
+                        offset: 0,
+                        limit: 10,
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("history")
+            .into_inner();
+        assert_eq!(history.total, 2);
+        assert_eq!(history.entries.len(), 2);
+        assert_eq!(history.entries[0].status, 0);
+        assert_eq!(history.entries[0].method, "GET");
+        assert_eq!(history.entries[1].status, 201);
+        assert_eq!(history.entries[1].url, format!("http://{addr}/items"));
+        assert_eq!(history.entries[1].request_document, document);
+
+        daemon
+            .clear_api_history(authorized(Empty {}, &token).expect("authorized"))
+            .await
+            .expect("clear");
+        let empty = daemon
+            .list_api_history(authorized(ApiHistoryRequest::default(), &token).expect("authorized"))
+            .await
+            .expect("history")
+            .into_inner();
+        assert_eq!(empty.total, 0);
+
+        // Collection CRUD over the RPC surface.
+        let created = daemon
+            .save_api_collection(
+                authorized(
+                    ApiCollectionDocument {
+                        id: String::new(),
+                        name: String::new(),
+                        document: r#"{"name":"Demo","items":[]}"#.to_string(),
+                        updated_at_unix_ms: 0,
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("create")
+            .into_inner();
+        assert!(created.id.starts_with("col_"));
+        assert_eq!(created.name, "Demo");
+        assert!(created.updated_at_unix_ms > 0);
+
+        let listed = daemon
+            .list_api_collections(authorized(Empty {}, &token).expect("authorized"))
+            .await
+            .expect("list")
+            .into_inner();
+        assert_eq!(listed.collections.len(), 1);
+        assert_eq!(listed.collections[0].id, created.id);
+
+        let updated = daemon
+            .save_api_collection(
+                authorized(
+                    ApiCollectionDocument {
+                        id: created.id.clone(),
+                        name: String::new(),
+                        document: r#"{"name":"Demo v2","items":[{"type":"request"}]}"#.to_string(),
+                        updated_at_unix_ms: 1,
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("update")
+            .into_inner();
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.name, "Demo v2");
+        assert!(updated.updated_at_unix_ms >= created.updated_at_unix_ms);
+
+        let malformed = daemon
+            .save_api_collection(
+                authorized(
+                    ApiCollectionDocument {
+                        id: String::new(),
+                        name: "bad".to_string(),
+                        document: "nope".to_string(),
+                        updated_at_unix_ms: 0,
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect_err("malformed");
+        assert_eq!(malformed.code(), tonic::Code::InvalidArgument);
+
+        daemon
+            .delete_api_collection(
+                authorized(
+                    ApiDocumentId {
+                        id: created.id.clone(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("delete");
+        let missing = daemon
+            .delete_api_collection(
+                authorized(
+                    ApiDocumentId {
+                        id: created.id.clone(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect_err("missing");
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn test_daemon(name: &str) -> (Daemon, Arc<String>, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "htk-daemon-{name}-{}-{}",
@@ -3030,6 +3443,9 @@ mod tests {
         let rules = Arc::new(htk_core::RuleStore::open(&dir.join("rules.json")).expect("rules"));
         let settings = Arc::new(SettingsStore::open(&dir.join("config.json")).expect("settings"));
         let pause = Arc::new(htk_core::PauseStore::default());
+        let api = Arc::new(ApiStore::open(&dir.join("api")).expect("api store"));
+        let api_client = ApiClient::new(Arc::new(htk_core::UpstreamPool::default()), None)
+            .with_max_response_bytes(32 * 1024 * 1024);
         let token = Arc::new("test-token".to_string());
         let daemon = Daemon {
             capture,
@@ -3037,6 +3453,8 @@ mod tests {
             rules,
             settings,
             pause,
+            api,
+            api_client,
             retention: Retention {
                 max_sessions: 0,
                 max_session_exchanges: 0,
@@ -3062,6 +3480,9 @@ mod tests {
         let rules = Arc::new(htk_core::RuleStore::open(&dir.join("rules.json")).expect("rules"));
         let settings = Arc::new(SettingsStore::open(&dir.join("config.json")).expect("settings"));
         let pause = Arc::new(htk_core::PauseStore::default());
+        let api = Arc::new(ApiStore::open(&dir.join("api")).expect("api store"));
+        let api_client = ApiClient::new(Arc::new(htk_core::UpstreamPool::default()), None)
+            .with_max_response_bytes(32 * 1024 * 1024);
         let token = Arc::new("test-token".to_string());
         let daemon = Daemon {
             capture,
@@ -3069,6 +3490,8 @@ mod tests {
             rules,
             settings,
             pause: Arc::clone(&pause),
+            api,
+            api_client,
             retention: Retention {
                 max_sessions: 0,
                 max_session_exchanges: 0,

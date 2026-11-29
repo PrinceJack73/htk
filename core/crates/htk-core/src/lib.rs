@@ -3,6 +3,8 @@
 //! Everything here is spike code. Module boundaries are intended to survive
 //! into Phase 1; implementations are not.
 
+pub mod api_client;
+pub mod api_store;
 pub mod bench;
 pub mod ca;
 pub mod capture;
@@ -22,6 +24,10 @@ pub mod upstream;
 pub mod ws;
 pub mod ws_tunnel;
 
+pub use api_client::{ApiClient, ApiResponse, RequestSettings, RequestSpec, MAX_RESPONSE_BYTES};
+pub use api_store::{
+    ApiStore, ApiStoreError, CollectionDocument, HistoryEntry, HistoryInsert, HistoryPage,
+};
 pub use bench::{run as run_bench, BenchConfig, BenchReport, Stats};
 pub use ca::Ca;
 pub use capture::{CaptureBus, CaptureSink, Exchange, SseCapture, SseEventEnvelope};

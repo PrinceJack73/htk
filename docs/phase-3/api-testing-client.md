@@ -5,7 +5,7 @@ environments, tests and collection runs, alongside HTK's capture/proxy tooling.
 
 | | |
 |---|---|
-| **Status** | Planned — not started |
+| **Status** | Core in progress — request engine, collections/history storage and daemon RPCs landed on `api-core`; UI pending |
 | **Baseline** | `d25f24c` (app `0.2.0+2`, desktop v1 feature-complete) |
 | **Owner** | TBD |
 | **Last updated** | 2026-11-29 |
@@ -135,10 +135,15 @@ verification. Dates are intentionally omitted until the phase starts.
 **Estimate:** 1.5–2 engineer-weeks · **Exit:** build, send, save and reload a
 request for h1/h2/h3; round-trip a Postman collection.
 
-- [ ] Extract a generic `RequestSpec`/`ApiResponse` sender from replay; h1/h2/h3
+- [x] Extract a generic `RequestSpec`/`ApiResponse` sender from replay; h1/h2/h3
       selection, redirects, timeouts, TLS trust store, proxy-bypass option.
-- [ ] Add `SendApiRequest` RPC + CLI (`htk api send`) and daemon wiring.
-- [ ] Collection/folder/request JSON store with validation and atomic writes.
+      (`core/crates/htk-core/src/api_client.rs`; proxy bypass is the default and
+      only path — direct-to-origin, never through the MITM proxy.)
+- [x] Add `SendApiRequest` RPC and daemon wiring (CLI `htk api send` still
+      pending).
+- [x] Collection/folder/request JSON store with validation and atomic writes.
+      (`core/crates/htk-core/src/api_store.rs`; one file per collection under
+      `~/.htk/collections`, history in `~/.htk/api-history.db`.)
 - [ ] **API** rail page: collections tree, request builder
       (method/URL/params/headers/body/auth), Save, Send.
 - [ ] Response pane reusing the body inspector (Pretty/Raw/Hex, copy/save),
@@ -147,8 +152,8 @@ request for h1/h2/h3; round-trip a Postman collection.
 - [ ] “Send captured exchange to API client” from the inspector.
 - [ ] Postman Collection v2.1 import/export (paths, params, headers,
       raw/urlencoded/formdata/JSON bodies, basic/bearer auth, folders).
-- [ ] Tests: core request/redirect/body/auth cases, store round-trips,
-      RPC integration, widget tests for the builder/tree/history.
+- [x] Tests: core request/redirect/body/auth cases, store round-trips,
+      RPC integration (core; widget tests for the builder/tree/history pending).
 - [ ] Update docs and design entries for the new rail page.
 
 **Not in Phase 1:** variables, environments, assertions, scripts, runner.
@@ -262,3 +267,4 @@ weeks; Phase 3 scripting remains the largest single risk.
 | Date | Phase | Change |
 |---|---|---|
 | 2026-11-29 | — | Document created; scope, architecture and four-phase plan agreed |
+| 2026-11-29 | 1 (core) | `api-core` branch: generic request engine (h1/h2/h3, redirects, timeouts, TLS verify-off, content decoding, trailers), collection JSON + history SQLite storage, and the six `CaptureService` RPCs with daemon wiring and core tests |

@@ -429,7 +429,7 @@ where
 /// query-only references and relative paths with `.`/`..` segments. Returns
 /// `None` for an empty reference; a non-HTTP absolute URL is returned as-is
 /// and rejected by [`split_url`] when the caller tries to use it.
-fn resolve_location(base: &str, location: &str) -> Option<String> {
+pub(crate) fn resolve_location(base: &str, location: &str) -> Option<String> {
     let base = base.split('#').next().unwrap_or(base);
     let location = location.trim();
     if location.is_empty() {

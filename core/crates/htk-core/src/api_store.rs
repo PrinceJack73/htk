@@ -1,0 +1,610 @@
+//! Persistent storage for the API testing client: collections as JSON files
+//! and request history in a separate SQLite database.
+//!
+//! Layout (rooted at `~/.htk`):
+//!
+//! ```text
+//! collections/<id>.json        one collection document per file, atomic writes
+//! api-history.db               API history (separate from the capture store)
+//! ```
+//!
+//! Collection documents are owned by the desktop client. The daemon only
+//! validates that the `document` field parses as JSON and assigns `id` and
+//! `updated_at_unix_ms`. History is capped at [`HISTORY_CAP`] rows, newest
+//! first.
+
+use std::{
+    collections::hash_map::RandomState,
+    fs::{self, File},
+    hash::{BuildHasher, Hasher},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+/// Maximum API history rows retained (oldest are deleted on insert).
+pub const HISTORY_CAP: usize = 1000;
+/// Default page size when a caller asks for zero rows.
+pub const DEFAULT_HISTORY_LIMIT: u32 = 100;
+/// Largest page a caller may request.
+pub const MAX_HISTORY_LIMIT: u32 = 1000;
+
+/// One saved collection. Mirrors `ApiCollectionDocument` on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionDocument {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    /// Opaque JSON owned by the desktop client.
+    #[serde(default)]
+    pub document: String,
+    #[serde(default)]
+    pub updated_at_unix_ms: i64,
+}
+
+/// Fields needed to record one history row.
+#[derive(Debug, Clone)]
+pub struct HistoryInsert {
+    pub method: String,
+    pub url: String,
+    pub status: u16,
+    pub duration_ms: u64,
+    pub started_at_unix_ms: i64,
+    pub request_document: String,
+}
+
+/// A stored history row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub id: String,
+    pub method: String,
+    pub url: String,
+    pub status: u16,
+    pub duration_ms: u64,
+    pub started_at_unix_ms: i64,
+    pub request_document: String,
+}
+
+/// One page of history plus the total row count.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryPage {
+    pub entries: Vec<HistoryEntry>,
+    pub total: u32,
+}
+
+/// Errors surfaced to the daemon's RPC layer.
+#[derive(Debug)]
+pub enum ApiStoreError {
+    InvalidArgument(String),
+    NotFound(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for ApiStoreError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidArgument(message) | Self::NotFound(message) | Self::Internal(message) => {
+                formatter.write_str(message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for ApiStoreError {}
+
+impl From<rusqlite::Error> for ApiStoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Internal(format!("API history database error: {error}"))
+    }
+}
+
+impl From<std::io::Error> for ApiStoreError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Internal(format!("API store IO error: {error}"))
+    }
+}
+
+impl From<serde_json::Error> for ApiStoreError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Internal(format!("API store JSON error: {error}"))
+    }
+}
+
+/// Collections + history storage.
+pub struct ApiStore {
+    collections_dir: PathBuf,
+    db: Mutex<Connection>,
+}
+
+impl ApiStore {
+    /// Open storage rooted at `root` (`~/.htk` in production).
+    pub fn open(root: &Path) -> Result<Self, ApiStoreError> {
+        Self::open_paths(root.join("collections"), root.join("api-history.db"))
+    }
+
+    /// Open with explicit paths; tests use this to isolate storage.
+    pub fn open_paths(
+        collections_dir: PathBuf,
+        history_db: PathBuf,
+    ) -> Result<Self, ApiStoreError> {
+        fs::create_dir_all(&collections_dir)?;
+        if let Some(parent) = history_db.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let db = Connection::open(&history_db)?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+        db.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS api_history (
+                id TEXT PRIMARY KEY,
+                method TEXT NOT NULL,
+                url TEXT NOT NULL,
+                status INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                started_at_unix_ms INTEGER NOT NULL,
+                request_document TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS api_history_started
+                ON api_history(started_at_unix_ms DESC);
+            "#,
+        )?;
+        Ok(Self {
+            collections_dir,
+            db: Mutex::new(db),
+        })
+    }
+
+    pub fn collections_dir(&self) -> &Path {
+        &self.collections_dir
+    }
+
+    /// Every valid collection, newest update first. Malformed files are
+    /// skipped with a warning instead of failing the whole list.
+    pub fn list_collections(&self) -> Result<Vec<CollectionDocument>, ApiStoreError> {
+        let entries = match fs::read_dir(&self.collections_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut collections = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    warn!(%error, "skipping unreadable API collection directory entry");
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
+                continue;
+            }
+            let text = match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) => {
+                    warn!(path = %path.display(), %error, "skipping unreadable API collection");
+                    continue;
+                }
+            };
+            let mut document: CollectionDocument = match serde_json::from_str(&text) {
+                Ok(document) => document,
+                Err(error) => {
+                    warn!(path = %path.display(), %error, "skipping malformed API collection");
+                    continue;
+                }
+            };
+            let parsed: serde_json::Value = match serde_json::from_str(&document.document) {
+                Ok(value) => value,
+                Err(error) => {
+                    warn!(path = %path.display(), %error, "skipping API collection with invalid document JSON");
+                    continue;
+                }
+            };
+            if document.id.is_empty() {
+                document.id = path
+                    .file_stem()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .unwrap_or_default()
+                    .to_string();
+            }
+            if document.name.trim().is_empty() {
+                document.name = parsed
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(document.id.as_str())
+                    .to_string();
+            }
+            if document.updated_at_unix_ms <= 0 {
+                document.updated_at_unix_ms = file_modified_ms(&path).unwrap_or(0);
+            }
+            collections.push(document);
+        }
+        collections.sort_by(|left, right| {
+            right
+                .updated_at_unix_ms
+                .cmp(&left.updated_at_unix_ms)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(collections)
+    }
+
+    /// Create (empty id) or update (existing id) one collection.
+    pub fn save_collection(
+        &self,
+        collection: CollectionDocument,
+    ) -> Result<CollectionDocument, ApiStoreError> {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&collection.document).map_err(|error| {
+                ApiStoreError::InvalidArgument(format!(
+                    "collection document is not valid JSON: {error}"
+                ))
+            })?;
+
+        let create = collection.id.trim().is_empty();
+        let id = if create {
+            new_collection_id()
+        } else {
+            let id = collection.id.trim().to_string();
+            validate_collection_id(&id)?;
+            if !self.collection_path(&id).exists() {
+                return Err(ApiStoreError::NotFound(format!("unknown collection {id}")));
+            }
+            id
+        };
+
+        let name = if !collection.name.trim().is_empty() {
+            collection.name.trim().to_string()
+        } else {
+            parsed
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| id.clone())
+        };
+
+        let saved = CollectionDocument {
+            id: id.clone(),
+            name,
+            document: collection.document,
+            updated_at_unix_ms: now_ms(),
+        };
+        let bytes = serde_json::to_vec_pretty(&saved)?;
+        atomic_write(&self.collection_path(&id), &bytes)?;
+        Ok(saved)
+    }
+
+    /// Delete one collection file. `Ok(false)` means it did not exist.
+    pub fn delete_collection(&self, id: &str) -> Result<bool, ApiStoreError> {
+        let id = id.trim();
+        validate_collection_id(id)?;
+        match fs::remove_file(self.collection_path(id)) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Append one history row and prune the oldest rows beyond [`HISTORY_CAP`].
+    pub fn record_history(&self, entry: HistoryInsert) -> Result<(), ApiStoreError> {
+        let mut connection = self.db.lock().expect("api history mutex");
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO api_history
+                (id, method, url, status, duration_ms, started_at_unix_ms, request_document)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                new_history_id(),
+                entry.method,
+                entry.url,
+                entry.status as i64,
+                entry.duration_ms as i64,
+                entry.started_at_unix_ms,
+                entry.request_document,
+            ],
+        )?;
+        transaction.execute(
+            "DELETE FROM api_history WHERE rowid IN (
+                SELECT rowid FROM api_history
+                ORDER BY started_at_unix_ms DESC, rowid DESC
+                LIMIT -1 OFFSET ?1
+             )",
+            params![HISTORY_CAP as i64],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Newest-first page plus the total row count.
+    pub fn list_history(&self, offset: u32, limit: u32) -> Result<HistoryPage, ApiStoreError> {
+        let limit = if limit == 0 {
+            DEFAULT_HISTORY_LIMIT
+        } else {
+            limit.min(MAX_HISTORY_LIMIT)
+        };
+        let connection = self.db.lock().expect("api history mutex");
+        let total: i64 =
+            connection.query_row("SELECT COUNT(*) FROM api_history", [], |row| row.get(0))?;
+        let mut statement = connection.prepare(
+            "SELECT id, method, url, status, duration_ms, started_at_unix_ms, request_document
+             FROM api_history
+             ORDER BY started_at_unix_ms DESC, rowid DESC
+             LIMIT ?1 OFFSET ?2",
+        )?;
+        let entries = statement
+            .query_map(params![limit as i64, offset as i64], |row| {
+                Ok(HistoryEntry {
+                    id: row.get(0)?,
+                    method: row.get(1)?,
+                    url: row.get(2)?,
+                    status: row.get::<_, i64>(3)? as u16,
+                    duration_ms: row.get::<_, i64>(4)? as u64,
+                    started_at_unix_ms: row.get(5)?,
+                    request_document: row.get(6)?,
+                })
+            })?
+            .filter_map(std::result::Result::ok)
+            .collect();
+        Ok(HistoryPage {
+            entries,
+            total: total.clamp(0, u32::MAX as i64) as u32,
+        })
+    }
+
+    /// Delete every history row.
+    pub fn clear_history(&self) -> Result<(), ApiStoreError> {
+        let connection = self.db.lock().expect("api history mutex");
+        connection.execute("DELETE FROM api_history", [])?;
+        Ok(())
+    }
+
+    fn collection_path(&self, id: &str) -> PathBuf {
+        self.collections_dir.join(format!("{id}.json"))
+    }
+}
+
+fn validate_collection_id(id: &str) -> Result<(), ApiStoreError> {
+    if !id.starts_with("col_") {
+        return Err(ApiStoreError::InvalidArgument(format!(
+            "collection id must start with `col_`, got {id:?}"
+        )));
+    }
+    if id.len() > 128
+        || !id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '_' || character == '-'
+        })
+    {
+        return Err(ApiStoreError::InvalidArgument(format!(
+            "invalid collection id {id:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn new_collection_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u128(now_nanos());
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    format!("col_{:016x}", hasher.finish())
+}
+
+fn new_history_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "hist_{:x}_{:x}",
+        now_nanos(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn file_modified_ms(path: &Path) -> Option<i64> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis() as i64)
+}
+
+/// Write via a sibling temporary file and rename, so a crash can never leave a
+/// half-written collection behind.
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ApiStoreError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| ApiStoreError::Internal(format!("{} has no parent", path.display())))?;
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("collection.json");
+    let temporary = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        now_nanos()
+    ));
+    {
+        let mut file = File::create(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "htk-api-store-{name}-{}-{}",
+            std::process::id(),
+            now_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn collection(document: &str) -> CollectionDocument {
+        CollectionDocument {
+            id: String::new(),
+            name: String::new(),
+            document: document.to_string(),
+            updated_at_unix_ms: 0,
+        }
+    }
+
+    #[test]
+    fn creates_updates_lists_and_deletes_collections() {
+        let root = temp_root("crud");
+        let store = ApiStore::open(&root).expect("open");
+
+        let created = store
+            .save_collection(collection(r#"{"name":"Payments","items":[]}"#))
+            .expect("create");
+        assert!(created.id.starts_with("col_"));
+        assert_eq!(created.name, "Payments");
+        assert!(created.updated_at_unix_ms > 0);
+
+        let listed = store.list_collections().expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, created.id);
+
+        let mut update = created.clone();
+        update.document = r#"{"name":"Payments v2","items":[{"type":"request"}]}"#.to_string();
+        update.name.clear();
+        let updated = store.save_collection(update).expect("update");
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.name, "Payments v2");
+        assert!(updated.updated_at_unix_ms >= created.updated_at_unix_ms);
+        assert_eq!(store.list_collections().expect("list").len(), 1);
+
+        // A malformed document is rejected before anything is written.
+        let bad = store
+            .save_collection(collection("{not json"))
+            .expect_err("malformed document");
+        assert!(matches!(bad, ApiStoreError::InvalidArgument(_)));
+        assert_eq!(store.list_collections().expect("list").len(), 1);
+
+        // Updating an unknown id is NOT_FOUND.
+        let missing = CollectionDocument {
+            id: "col_does_not_exist".to_string(),
+            ..collection("{}")
+        };
+        assert!(matches!(
+            store.save_collection(missing),
+            Err(ApiStoreError::NotFound(_))
+        ));
+
+        assert!(store.delete_collection(&created.id).expect("delete"));
+        assert!(!store.delete_collection(&created.id).expect("delete"));
+        assert!(store.list_collections().expect("list").is_empty());
+        assert!(matches!(
+            store.delete_collection("../escape"),
+            Err(ApiStoreError::InvalidArgument(_))
+        ));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn list_skips_malformed_collection_files() {
+        let root = temp_root("malformed");
+        let store = ApiStore::open(&root).expect("open");
+        store
+            .save_collection(collection(r#"{"name":"good"}"#))
+            .expect("create");
+        fs::write(root.join("collections").join("col_broken.json"), b"{oops").expect("write");
+
+        let listed = store.list_collections().expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "good");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn history_is_newest_first_capped_and_clearable() {
+        let root = temp_root("history");
+        let store = ApiStore::open(&root).expect("open");
+
+        for index in 0..(HISTORY_CAP + 5) {
+            store
+                .record_history(HistoryInsert {
+                    method: "GET".to_string(),
+                    url: format!("https://example.test/{index}"),
+                    status: 200,
+                    duration_ms: index as u64,
+                    started_at_unix_ms: index as i64,
+                    request_document: format!(r#"{{"index":{index}}}"#),
+                })
+                .expect("record");
+        }
+
+        let page = store.list_history(0, 10).expect("page");
+        assert_eq!(page.total as usize, HISTORY_CAP);
+        assert_eq!(page.entries.len(), 10);
+        assert_eq!(page.entries[0].url, "https://example.test/1004");
+        assert_eq!(page.entries[0].duration_ms, 1004);
+
+        let second = store.list_history(10, 5).expect("page");
+        assert_eq!(second.entries[0].url, "https://example.test/994");
+        assert_eq!(second.total as usize, HISTORY_CAP);
+
+        store.clear_history().expect("clear");
+        let empty = store.list_history(0, 10).expect("empty");
+        assert_eq!(empty.total, 0);
+        assert!(empty.entries.is_empty());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn keeps_explicitly_named_collection_documents() {
+        let root = temp_root("name");
+        let store = ApiStore::open(&root).expect("open");
+        let saved = store
+            .save_collection(CollectionDocument {
+                id: String::new(),
+                name: "  Explicit  ".to_string(),
+                document: r#"{"name":"ignored"}"#.to_string(),
+                updated_at_unix_ms: 0,
+            })
+            .expect("save");
+        assert_eq!(saved.name, "Explicit");
+        let _ = fs::remove_dir_all(root);
+    }
+}
