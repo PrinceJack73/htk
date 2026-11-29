@@ -209,6 +209,15 @@ const CaptureEvent$json = {
       '9': 0,
       '10': 'stats'
     },
+    {
+      '1': 'sse',
+      '3': 16,
+      '4': 1,
+      '5': 11,
+      '6': '.htk.v1.SseEvent',
+      '9': 0,
+      '10': 'sse'
+    },
   ],
   '8': [
     {'1': 'event'},
@@ -223,8 +232,8 @@ final $typed_data.Uint8List captureEventDescriptor = $convert.base64Decode(
     'JzSABSB2hlYWRlcnMSKwoEYm9keRgMIAEoCzIVLmh0ay52MS5Cb2R5QXZhaWxhYmxlSABSBGJv'
     'ZHkSOQoJY29tcGxldGVkGA0gASgLMhkuaHRrLnYxLkV4Y2hhbmdlQ29tcGxldGVkSABSCWNvbX'
     'BsZXRlZBIwCgZmYWlsZWQYDiABKAsyFi5odGsudjEuRXhjaGFuZ2VGYWlsZWRIAFIGZmFpbGVk'
-    'EiwKBXN0YXRzGA8gASgLMhQuaHRrLnYxLkNhcHR1cmVTdGF0c0gAUgVzdGF0c0IHCgVldmVudA'
-    '==');
+    'EiwKBXN0YXRzGA8gASgLMhQuaHRrLnYxLkNhcHR1cmVTdGF0c0gAUgVzdGF0cxIkCgNzc2UYEC'
+    'ABKAsyEC5odGsudjEuU3NlRXZlbnRIAFIDc3NlQgcKBWV2ZW50');
 
 @$core.Deprecated('Use exchangeStartedDescriptor instead')
 const ExchangeStarted$json = {
@@ -947,6 +956,74 @@ final $typed_data.Uint8List webSocketFramesResponseDescriptor = $convert.base64D
     'ChdXZWJTb2NrZXRGcmFtZXNSZXNwb25zZRIuCgZmcmFtZXMYASADKAsyFi5odGsudjEuV2ViU2'
     '9ja2V0RnJhbWVSBmZyYW1lcxIYCgdtYXRjaGVkGAIgASgEUgdtYXRjaGVkEhQKBXRvdGFsGAMg'
     'ASgEUgV0b3RhbA==');
+
+@$core.Deprecated('Use sseEventDescriptor instead')
+const SseEvent$json = {
+  '1': 'SseEvent',
+  '2': [
+    {'1': 'exchange_id', '3': 1, '4': 1, '5': 9, '10': 'exchangeId'},
+    {'1': 'sequence', '3': 2, '4': 1, '5': 4, '10': 'sequence'},
+    {'1': 'event', '3': 3, '4': 1, '5': 9, '10': 'event'},
+    {'1': 'id', '3': 4, '4': 1, '5': 9, '10': 'id'},
+    {'1': 'retry', '3': 5, '4': 1, '5': 4, '9': 0, '10': 'retry', '17': true},
+    {'1': 'data_preview', '3': 6, '4': 1, '5': 12, '10': 'dataPreview'},
+    {'1': 'data_blob_id', '3': 7, '4': 1, '5': 9, '10': 'dataBlobId'},
+    {'1': 'data_size', '3': 8, '4': 1, '5': 4, '10': 'dataSize'},
+    {'1': 'data_bytes', '3': 9, '4': 1, '5': 4, '10': 'dataBytes'},
+    {'1': 'truncated', '3': 10, '4': 1, '5': 8, '10': 'truncated'},
+    {'1': 'timestamp_ms', '3': 11, '4': 1, '5': 3, '10': 'timestampMs'},
+    {'1': 'data', '3': 12, '4': 1, '5': 12, '10': 'data'},
+  ],
+  '8': [
+    {'1': '_retry'},
+  ],
+};
+
+/// Descriptor for `SseEvent`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List sseEventDescriptor = $convert.base64Decode(
+    'CghTc2VFdmVudBIfCgtleGNoYW5nZV9pZBgBIAEoCVIKZXhjaGFuZ2VJZBIaCghzZXF1ZW5jZR'
+    'gCIAEoBFIIc2VxdWVuY2USFAoFZXZlbnQYAyABKAlSBWV2ZW50Eg4KAmlkGAQgASgJUgJpZBIZ'
+    'CgVyZXRyeRgFIAEoBEgAUgVyZXRyeYgBARIhCgxkYXRhX3ByZXZpZXcYBiABKAxSC2RhdGFQcm'
+    'V2aWV3EiAKDGRhdGFfYmxvYl9pZBgHIAEoCVIKZGF0YUJsb2JJZBIbCglkYXRhX3NpemUYCCAB'
+    'KARSCGRhdGFTaXplEh0KCmRhdGFfYnl0ZXMYCSABKARSCWRhdGFCeXRlcxIcCgl0cnVuY2F0ZW'
+    'QYCiABKAhSCXRydW5jYXRlZBIhCgx0aW1lc3RhbXBfbXMYCyABKANSC3RpbWVzdGFtcE1zEhIK'
+    'BGRhdGEYDCABKAxSBGRhdGFCCAoGX3JldHJ5');
+
+@$core.Deprecated('Use getSseEventsRequestDescriptor instead')
+const GetSseEventsRequest$json = {
+  '1': 'GetSseEventsRequest',
+  '2': [
+    {'1': 'exchange_id', '3': 1, '4': 1, '5': 9, '10': 'exchangeId'},
+    {'1': 'offset', '3': 2, '4': 1, '5': 13, '10': 'offset'},
+    {'1': 'limit', '3': 3, '4': 1, '5': 13, '10': 'limit'},
+  ],
+};
+
+/// Descriptor for `GetSseEventsRequest`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List getSseEventsRequestDescriptor = $convert.base64Decode(
+    'ChNHZXRTc2VFdmVudHNSZXF1ZXN0Eh8KC2V4Y2hhbmdlX2lkGAEgASgJUgpleGNoYW5nZUlkEh'
+    'YKBm9mZnNldBgCIAEoDVIGb2Zmc2V0EhQKBWxpbWl0GAMgASgNUgVsaW1pdA==');
+
+@$core.Deprecated('Use getSseEventsResponseDescriptor instead')
+const GetSseEventsResponse$json = {
+  '1': 'GetSseEventsResponse',
+  '2': [
+    {
+      '1': 'events',
+      '3': 1,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.SseEvent',
+      '10': 'events'
+    },
+    {'1': 'total', '3': 2, '4': 1, '5': 4, '10': 'total'},
+  ],
+};
+
+/// Descriptor for `GetSseEventsResponse`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List getSseEventsResponseDescriptor = $convert.base64Decode(
+    'ChRHZXRTc2VFdmVudHNSZXNwb25zZRIoCgZldmVudHMYASADKAsyEC5odGsudjEuU3NlRXZlbn'
+    'RSBmV2ZW50cxIUCgV0b3RhbBgCIAEoBFIFdG90YWw=');
 
 @$core.Deprecated('Use storedExchangeDescriptor instead')
 const StoredExchange$json = {

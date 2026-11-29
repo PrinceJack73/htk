@@ -24,14 +24,14 @@ use htk_proto::v1::{
     BlobChunk, CaptureEvent, CaptureStats, DaemonStatus, DeleteSessionRequest, Empty,
     ExchangeCompleted, ExchangeHeaders, ExchangeStarted, ExportFormat, ExportSessionRequest,
     ExportSessionResponse, Filter, GetBlobRangeRequest, GetRulesRequest, GetSettingsRequest,
-    Header as ProtoHeader, ImportHarRequest, ListPausedRequest, ListPausedResponse,
-    ListSessionsRequest, ListSessionsResponse, PauseAction, PauseDirection, PausedRequest,
-    RenameSessionRequest, ReplayExchangeRequest, ReplayResult, ResolvePausedRequest, RulesDocument,
-    SearchExchangesRequest, SearchExchangesResponse, Session, SessionControlRequest,
-    SessionExchangesRequest, SessionExchangesResponse, SessionState, SetRulesRequest,
-    SetSettingsRequest, SettingsDocument, StartSessionRequest, StopSessionRequest, StoredExchange,
-    StreamEventsRequest, Timing, UpdateFilterRequest, WebSocketFrame, WebSocketFramesRequest,
-    WebSocketFramesResponse,
+    GetSseEventsRequest, GetSseEventsResponse, Header as ProtoHeader, ImportHarRequest,
+    ListPausedRequest, ListPausedResponse, ListSessionsRequest, ListSessionsResponse, PauseAction,
+    PauseDirection, PausedRequest, RenameSessionRequest, ReplayExchangeRequest, ReplayResult,
+    ResolvePausedRequest, RulesDocument, SearchExchangesRequest, SearchExchangesResponse, Session,
+    SessionControlRequest, SessionExchangesRequest, SessionExchangesResponse, SessionState,
+    SetRulesRequest, SetSettingsRequest, SettingsDocument, SseEvent as ProtoSseEvent,
+    StartSessionRequest, StopSessionRequest, StoredExchange, StreamEventsRequest, Timing,
+    UpdateFilterRequest, WebSocketFrame, WebSocketFramesRequest, WebSocketFramesResponse,
 };
 use tokio::net::TcpStream;
 use tokio_stream::{Stream, StreamExt};
@@ -501,6 +501,49 @@ fn stats_event(dropped: u64, session: &str, sequence: &AtomicU64) -> CaptureEven
     }
 }
 
+fn live_sse_event(
+    envelope: &htk_core::SseEventEnvelope,
+    session: &str,
+    sequence: &AtomicU64,
+) -> CaptureEvent {
+    let event = &envelope.event;
+    CaptureEvent {
+        session_id: session.to_string(),
+        sequence: sequence.fetch_add(1, Ordering::Relaxed),
+        event: Some(capture_event::Event::Sse(ProtoSseEvent {
+            exchange_id: envelope.exchange_id.clone(),
+            sequence: event.sequence,
+            event: event.name.clone(),
+            id: event.id.clone(),
+            retry: event.retry,
+            data_preview: event.preview(htk_core::store::SSE_PREVIEW_BYTES),
+            data_blob_id: String::new(),
+            data_size: event.data.len() as u64,
+            data_bytes: event.data_bytes,
+            truncated: event.truncated,
+            timestamp_ms: event.timestamp_ms,
+            data: event.data.clone(),
+        })),
+    }
+}
+
+fn stored_sse_event(exchange_id: &str, row: &htk_core::SseEventRow) -> ProtoSseEvent {
+    ProtoSseEvent {
+        exchange_id: exchange_id.to_string(),
+        sequence: row.sequence,
+        event: row.event.clone(),
+        id: row.id.clone(),
+        retry: row.retry,
+        data_preview: row.preview.clone(),
+        data_blob_id: row.data_blob.clone().unwrap_or_default(),
+        data_size: row.data_size,
+        data_bytes: row.data_bytes,
+        truncated: row.truncated,
+        timestamp_ms: row.timestamp_ms,
+        data: Vec::new(),
+    }
+}
+
 #[tonic::async_trait]
 impl CaptureService for Daemon {
     type StreamEventsStream =
@@ -629,26 +672,41 @@ impl CaptureService for Daemon {
         let session_id = session.id;
         let filter = request.filter.unwrap_or_default();
         let mut receiver = self.capture.subscribe();
+        let mut sse_receiver = self.capture.subscribe_sse();
         let sequence = Arc::clone(&self.sequence);
 
         let stream = async_stream::stream! {
             loop {
-                match receiver.recv().await {
-                    Ok(exchange) => {
-                        if exchange.session_id.as_deref() != Some(session_id.as_str()) {
-                            continue;
+                tokio::select! {
+                    result = receiver.recv() => match result {
+                        Ok(exchange) => {
+                            if exchange.session_id.as_deref() != Some(session_id.as_str()) {
+                                continue;
+                            }
+                            if !matches_filter(&filter, &exchange) {
+                                continue;
+                            }
+                            yield Ok(started_event(&exchange, &session_id, &sequence));
+                            yield Ok(headers_event(&exchange, &session_id, &sequence));
+                            yield Ok(completed_event(&exchange, &session_id, &sequence));
                         }
-                        if !matches_filter(&filter, &exchange) {
-                            continue;
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            yield Ok(stats_event(skipped, &session_id, &sequence));
                         }
-                        yield Ok(started_event(&exchange, &session_id, &sequence));
-                        yield Ok(headers_event(&exchange, &session_id, &sequence));
-                        yield Ok(completed_event(&exchange, &session_id, &sequence));
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        yield Ok(stats_event(skipped, &session_id, &sequence));
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    result = sse_receiver.recv() => match result {
+                        Ok(envelope) => {
+                            if envelope.session_id.as_deref() != Some(session_id.as_str()) {
+                                continue;
+                            }
+                            yield Ok(live_sse_event(&envelope, &session_id, &sequence));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            yield Ok(stats_event(skipped, &session_id, &sequence));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
                 }
             }
         };
@@ -964,6 +1022,30 @@ impl CaptureService for Daemon {
                 })
                 .collect(),
             matched: page.matched,
+            total: page.total,
+        }))
+    }
+
+    async fn get_sse_events(
+        &self,
+        request: Request<GetSseEventsRequest>,
+    ) -> Result<Response<GetSseEventsResponse>, Status> {
+        authorize(&request, &self.token)?;
+        let request = request.into_inner();
+        if request.exchange_id.is_empty() {
+            return Err(Status::invalid_argument("exchange_id is required"));
+        }
+        let limit = request.limit.min(10_000) as usize;
+        let page = self
+            .capture
+            .sse_events(&request.exchange_id, request.offset as usize, limit)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(GetSseEventsResponse {
+            events: page
+                .events
+                .iter()
+                .map(|event| stored_sse_event(&request.exchange_id, event))
+                .collect(),
             total: page.total,
         }))
     }

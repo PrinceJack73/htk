@@ -66,6 +66,10 @@ class _FakeClient implements CaptureClient {
   Object? searchError;
   List<WebSocketFrame> wsFramesResult = const [];
   List<WebSocketFrame> wsSearchResult = const [];
+  List<SseEvent> sseEventsResult = const [];
+  String? lastSseExchangeId;
+  int sseEventsCalls = 0;
+  Object? sseEventsError;
   String? lastWsSearchQuery;
   int wsSearchCalls = 0;
   String rulesJson = '{"rules": []}';
@@ -256,6 +260,19 @@ class _FakeClient implements CaptureClient {
       total: wsFramesResult.length,
       matched: wsSearchResult.length,
     );
+  }
+
+  @override
+  Future<SseEventPage> sseEvents(
+    String exchangeId, {
+    int offset = 0,
+    int limit = 10000,
+  }) async {
+    lastSseExchangeId = exchangeId;
+    sseEventsCalls++;
+    final error = sseEventsError;
+    if (error != null) throw error;
+    return SseEventPage(events: sseEventsResult, total: sseEventsResult.length);
   }
 
   @override
@@ -1767,6 +1784,204 @@ void main() {
     expect(find.text('ping'), findsOneWidget);
     expect(find.text('hello'), findsOneWidget);
     expect(find.text('Select a frame to inspect the payload'), findsOneWidget);
+  });
+
+  testWidgets('shows SSE events, keeps selection and appends live events', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..sseEventsResult = [
+        SseEvent(
+          exchangeId: 'sse_1',
+          sequence: Int64(0),
+          event: 'tick',
+          id: '7',
+          dataPreview: Uint8List.fromList(utf8.encode('one')),
+          dataBlobId: 'blob_one',
+          dataSize: Int64(3),
+          dataBytes: Int64(3),
+          timestampMs: Int64(1764342130000),
+        ),
+        SseEvent(
+          exchangeId: 'sse_1',
+          sequence: Int64(1),
+          event: '',
+          dataPreview: Uint8List.fromList(utf8.encode('hello world')),
+          dataBlobId: 'blob_two',
+          dataSize: Int64(11),
+          dataBytes: Int64(11),
+          timestampMs: Int64(1764342130100),
+        ),
+      ]
+      ..blobs['blob_one'] = Uint8List.fromList(utf8.encode('one'))
+      ..blobs['blob_two'] = Uint8List.fromList(utf8.encode('hello world'));
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    client.controller.add(
+      _started('sse_1', 'GET', 'https://api.example.com/events'),
+    );
+    client.controller.add(
+      _headers(
+        'sse_1',
+        200,
+        responseHeaders: [
+          Header(
+            name: 'content-type',
+            value: 'text/event-stream; charset=utf-8',
+          ),
+        ],
+      ),
+    );
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.textContaining('api.example.com/events').last);
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('sse-tab')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('sse-tab')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(client.lastSseExchangeId, 'sse_1');
+    expect(find.text('2 events'), findsOneWidget);
+    expect(find.text('tick'), findsOneWidget);
+    expect(find.text('message'), findsOneWidget);
+    expect(find.text('one'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('sse-row-1')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('sse-detail-name')), findsOneWidget);
+    expect(find.text('hello world'), findsWidgets);
+
+    // A live event arrives for the same exchange while the tab is open.
+    client.controller.add(
+      CaptureEvent(
+        sessionId: 'sess_test',
+        sequence: Int64(9),
+        sse: SseEvent(
+          exchangeId: 'sse_1',
+          sequence: Int64(2),
+          event: 'update',
+          id: '8',
+          dataPreview: Uint8List.fromList(utf8.encode('live data')),
+          data: Uint8List.fromList(utf8.encode('live data')),
+          dataSize: Int64(9),
+          dataBytes: Int64(9),
+          timestampMs: Int64(1764342130200),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 40));
+    await tester.pump();
+
+    expect(source.liveSseEvents('sse_1').length, 1);
+    expect(source.sseRevision, greaterThan(0));
+    expect(find.text('3 events'), findsOneWidget);
+    expect(find.text('live data'), findsWidgets);
+    expect(find.byKey(const ValueKey('sse-live-2')), findsOneWidget);
+    // Selection survives the live append.
+    expect(find.byKey(const ValueKey('sse-detail-1')), findsOneWidget);
+    expect(find.text('hello world'), findsWidgets);
+
+    // Refresh keeps the selection too.
+    await tester.tap(find.byKey(const ValueKey('sse-refresh')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('sse-detail-1')), findsOneWidget);
+  });
+
+  testWidgets('SSE empty and error states', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    Future<LiveCaptureSource> pumpSource(_FakeClient client) async {
+      final source = LiveCaptureSource(client);
+      await source.start();
+      client.controller.add(
+        _started('sse_empty', 'GET', 'https://api.example.com/events'),
+      );
+      client.controller.add(
+        _headers(
+          'sse_empty',
+          200,
+          responseHeaders: [
+            Header(name: 'content-type', value: 'text/event-stream'),
+          ],
+        ),
+      );
+      await tester.pumpWidget(_liveScreen(source));
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.textContaining('api.example.com/events').last);
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('sse-tab')));
+      await tester.pump();
+      await tester.pump();
+      return source;
+    }
+
+    final client = _FakeClient();
+    await pumpSource(client);
+    expect(find.text('No events captured yet'), findsOneWidget);
+
+    // A failed refresh on an empty list surfaces the error state.
+    client.sseEventsError = StateError('daemon offline');
+    await tester.tap(find.byKey(const ValueKey('sse-refresh')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Could not load events'), findsOneWidget);
+    expect(find.textContaining('daemon offline'), findsOneWidget);
+  });
+
+  testWidgets('plain exchanges keep the Body tab and hide Events', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started('plain_1', 'GET', 'https://api.example.com/plain'),
+    );
+    client.controller.add(
+      _headers(
+        'plain_1',
+        200,
+        responseHeaders: [
+          Header(name: 'content-type', value: 'application/json'),
+        ],
+      ),
+    );
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.textContaining('api.example.com/plain').last);
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('sse-tab')), findsNothing);
+    expect(find.text('Body'), findsOneWidget);
+    await tester.tap(find.text('Body'));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('body-side-response')), findsOneWidget);
   });
 
   testWidgets('WebSocket frames filter by direction, kind and preview', (

@@ -280,6 +280,7 @@ enum CaptureEvent_Event {
   completed,
   failed,
   stats,
+  sse,
   notSet
 }
 
@@ -294,6 +295,7 @@ class CaptureEvent extends $pb.GeneratedMessage {
     ExchangeCompleted? completed,
     ExchangeFailed? failed,
     CaptureStats? stats,
+    SseEvent? sse,
   }) {
     final result = CaptureEvent._();
     if (sessionId != null) result.sessionId = sessionId;
@@ -304,6 +306,7 @@ class CaptureEvent extends $pb.GeneratedMessage {
     if (completed != null) result.completed = completed;
     if (failed != null) result.failed = failed;
     if (stats != null) result.stats = stats;
+    if (sse != null) result.sse = sse;
     return result;
   }
 
@@ -324,13 +327,14 @@ class CaptureEvent extends $pb.GeneratedMessage {
     13: CaptureEvent_Event.completed,
     14: CaptureEvent_Event.failed,
     15: CaptureEvent_Event.stats,
+    16: CaptureEvent_Event.sse,
     0: CaptureEvent_Event.notSet
   };
   static final $pb.BuilderInfo _i = $pb.BuilderInfo(
       _omitMessageNames ? '' : 'CaptureEvent',
       package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
       createEmptyInstance: CaptureEvent.$_createMessage)
-    ..oo(0, [10, 11, 12, 13, 14, 15])
+    ..oo(0, [10, 11, 12, 13, 14, 15, 16])
     ..aOS(1, _omitFieldNames ? '' : 'sessionId')
     ..a<$fixnum.Int64>(
         2, _omitFieldNames ? '' : 'sequence', $pb.PbFieldType.OU6,
@@ -347,6 +351,8 @@ class CaptureEvent extends $pb.GeneratedMessage {
         subBuilder: ExchangeFailed.$_createMessage)
     ..aOM<CaptureStats>(15, _omitFieldNames ? '' : 'stats',
         subBuilder: CaptureStats.$_createMessage)
+    ..aOM<SseEvent>(16, _omitFieldNames ? '' : 'sse',
+        subBuilder: SseEvent.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -377,6 +383,7 @@ class CaptureEvent extends $pb.GeneratedMessage {
   @$pb.TagNumber(13)
   @$pb.TagNumber(14)
   @$pb.TagNumber(15)
+  @$pb.TagNumber(16)
   CaptureEvent_Event whichEvent() => _CaptureEvent_EventByTag[$_whichOneof(0)]!;
   @$pb.TagNumber(10)
   @$pb.TagNumber(11)
@@ -384,6 +391,7 @@ class CaptureEvent extends $pb.GeneratedMessage {
   @$pb.TagNumber(13)
   @$pb.TagNumber(14)
   @$pb.TagNumber(15)
+  @$pb.TagNumber(16)
   void clearEvent() => $_clearField($_whichOneof(0));
 
   @$pb.TagNumber(1)
@@ -469,6 +477,19 @@ class CaptureEvent extends $pb.GeneratedMessage {
   void clearStats() => $_clearField(15);
   @$pb.TagNumber(15)
   CaptureStats ensureStats() => $_ensure(7);
+
+  /// One completed Server-Sent Event, streamed live while the response body
+  /// is still open. Additive.
+  @$pb.TagNumber(16)
+  SseEvent get sse => $_getN(8);
+  @$pb.TagNumber(16)
+  set sse(SseEvent value) => $_setField(16, value);
+  @$pb.TagNumber(16)
+  $core.bool hasSse() => $_has(8);
+  @$pb.TagNumber(16)
+  void clearSse() => $_clearField(16);
+  @$pb.TagNumber(16)
+  SseEvent ensureSse() => $_ensure(8);
 }
 
 class ExchangeStarted extends $pb.GeneratedMessage {
@@ -3319,6 +3340,372 @@ class WebSocketFramesResponse extends $pb.GeneratedMessage {
   $core.bool hasTotal() => $_has(2);
   @$pb.TagNumber(3)
   void clearTotal() => $_clearField(3);
+}
+
+/// One captured Server-Sent Event.
+///
+/// Storage design: the complete (bounded) event data is a content-addressed
+/// blob, exactly like WebSocket frame payloads; `data_preview` keeps the first
+/// 256 B inline so lists need no blob fetch. Live events streamed on
+/// `CaptureEvent.sse` carry the complete bounded `data` inline (the blob id is
+/// assigned asynchronously by the storage writer) and leave `data` empty when
+/// read back through GetSseEvents.
+class SseEvent extends $pb.GeneratedMessage {
+  factory SseEvent({
+    $core.String? exchangeId,
+    $fixnum.Int64? sequence,
+    $core.String? event,
+    $core.String? id,
+    $fixnum.Int64? retry,
+    $core.List<$core.int>? dataPreview,
+    $core.String? dataBlobId,
+    $fixnum.Int64? dataSize,
+    $fixnum.Int64? dataBytes,
+    $core.bool? truncated,
+    $fixnum.Int64? timestampMs,
+    $core.List<$core.int>? data,
+  }) {
+    final result = SseEvent._();
+    if (exchangeId != null) result.exchangeId = exchangeId;
+    if (sequence != null) result.sequence = sequence;
+    if (event != null) result.event = event;
+    if (id != null) result.id = id;
+    if (retry != null) result.retry = retry;
+    if (dataPreview != null) result.dataPreview = dataPreview;
+    if (dataBlobId != null) result.dataBlobId = dataBlobId;
+    if (dataSize != null) result.dataSize = dataSize;
+    if (dataBytes != null) result.dataBytes = dataBytes;
+    if (truncated != null) result.truncated = truncated;
+    if (timestampMs != null) result.timestampMs = timestampMs;
+    if (data != null) result.data = data;
+    return result;
+  }
+
+  SseEvent._();
+
+  factory SseEvent.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SseEvent()..mergeFromBuffer(data, registry);
+  factory SseEvent.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SseEvent()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SseEvent',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: SseEvent.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'exchangeId')
+    ..a<$fixnum.Int64>(
+        2, _omitFieldNames ? '' : 'sequence', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..aOS(3, _omitFieldNames ? '' : 'event')
+    ..aOS(4, _omitFieldNames ? '' : 'id')
+    ..a<$fixnum.Int64>(5, _omitFieldNames ? '' : 'retry', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..a<$core.List<$core.int>>(
+        6, _omitFieldNames ? '' : 'dataPreview', $pb.PbFieldType.OY)
+    ..aOS(7, _omitFieldNames ? '' : 'dataBlobId')
+    ..a<$fixnum.Int64>(
+        8, _omitFieldNames ? '' : 'dataSize', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..a<$fixnum.Int64>(
+        9, _omitFieldNames ? '' : 'dataBytes', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..aOB(10, _omitFieldNames ? '' : 'truncated')
+    ..aInt64(11, _omitFieldNames ? '' : 'timestampMs')
+    ..a<$core.List<$core.int>>(
+        12, _omitFieldNames ? '' : 'data', $pb.PbFieldType.OY)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SseEvent clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SseEvent copyWith(void Function(SseEvent) updates) =>
+      super.copyWith((message) => updates(message as SseEvent)) as SseEvent;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use SseEvent() / SseEvent.new instead')
+  static SseEvent create() => SseEvent._();
+  static $pb.GeneratedMessage $_createMessage() => SseEvent._();
+  @$core.override
+  SseEvent createEmptyInstance() => SseEvent._();
+  @$core.pragma('dart2js:noInline')
+  static SseEvent getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<SseEvent>(SseEvent.$_createMessage);
+  static SseEvent? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get exchangeId => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set exchangeId($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasExchangeId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearExchangeId() => $_clearField(1);
+
+  /// Per-exchange wire order, starting at 0.
+  @$pb.TagNumber(2)
+  $fixnum.Int64 get sequence => $_getI64(1);
+  @$pb.TagNumber(2)
+  set sequence($fixnum.Int64 value) => $_setInt64(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasSequence() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearSequence() => $_clearField(2);
+
+  /// Event name; `message` when the stream did not set one.
+  @$pb.TagNumber(3)
+  $core.String get event => $_getSZ(2);
+  @$pb.TagNumber(3)
+  set event($core.String value) => $_setString(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasEvent() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearEvent() => $_clearField(3);
+
+  /// Last event id seen (SSE ids persist across events).
+  @$pb.TagNumber(4)
+  $core.String get id => $_getSZ(3);
+  @$pb.TagNumber(4)
+  set id($core.String value) => $_setString(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasId() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearId() => $_clearField(4);
+
+  /// Retry hint in milliseconds, when the stream sent one.
+  @$pb.TagNumber(5)
+  $fixnum.Int64 get retry => $_getI64(4);
+  @$pb.TagNumber(5)
+  set retry($fixnum.Int64 value) => $_setInt64(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasRetry() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearRetry() => $_clearField(5);
+
+  /// First 256 B of the data, inline.
+  @$pb.TagNumber(6)
+  $core.List<$core.int> get dataPreview => $_getN(5);
+  @$pb.TagNumber(6)
+  set dataPreview($core.List<$core.int> value) => $_setBytes(5, value);
+  @$pb.TagNumber(6)
+  $core.bool hasDataPreview() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearDataPreview() => $_clearField(6);
+
+  /// Content-addressed blob with the complete event data (stored reads).
+  @$pb.TagNumber(7)
+  $core.String get dataBlobId => $_getSZ(6);
+  @$pb.TagNumber(7)
+  set dataBlobId($core.String value) => $_setString(6, value);
+  @$pb.TagNumber(7)
+  $core.bool hasDataBlobId() => $_has(6);
+  @$pb.TagNumber(7)
+  void clearDataBlobId() => $_clearField(7);
+
+  /// Bytes stored in `data_blob`, or inline bytes for a live event.
+  @$pb.TagNumber(8)
+  $fixnum.Int64 get dataSize => $_getI64(7);
+  @$pb.TagNumber(8)
+  set dataSize($fixnum.Int64 value) => $_setInt64(7, value);
+  @$pb.TagNumber(8)
+  $core.bool hasDataSize() => $_has(7);
+  @$pb.TagNumber(8)
+  void clearDataSize() => $_clearField(8);
+
+  /// Data bytes before the per-event cap (>= data_size when truncated).
+  @$pb.TagNumber(9)
+  $fixnum.Int64 get dataBytes => $_getI64(8);
+  @$pb.TagNumber(9)
+  set dataBytes($fixnum.Int64 value) => $_setInt64(8, value);
+  @$pb.TagNumber(9)
+  $core.bool hasDataBytes() => $_has(8);
+  @$pb.TagNumber(9)
+  void clearDataBytes() => $_clearField(9);
+
+  /// The parser capped the event data (1 MiB / max_body_bytes).
+  @$pb.TagNumber(10)
+  $core.bool get truncated => $_getBF(9);
+  @$pb.TagNumber(10)
+  set truncated($core.bool value) => $_setBool(9, value);
+  @$pb.TagNumber(10)
+  $core.bool hasTruncated() => $_has(9);
+  @$pb.TagNumber(10)
+  void clearTruncated() => $_clearField(10);
+
+  /// Dispatch time, Unix milliseconds.
+  @$pb.TagNumber(11)
+  $fixnum.Int64 get timestampMs => $_getI64(10);
+  @$pb.TagNumber(11)
+  set timestampMs($fixnum.Int64 value) => $_setInt64(10, value);
+  @$pb.TagNumber(11)
+  $core.bool hasTimestampMs() => $_has(10);
+  @$pb.TagNumber(11)
+  void clearTimestampMs() => $_clearField(11);
+
+  /// Complete bounded data for a live event; empty when read from the store.
+  @$pb.TagNumber(12)
+  $core.List<$core.int> get data => $_getN(11);
+  @$pb.TagNumber(12)
+  set data($core.List<$core.int> value) => $_setBytes(11, value);
+  @$pb.TagNumber(12)
+  $core.bool hasData() => $_has(11);
+  @$pb.TagNumber(12)
+  void clearData() => $_clearField(12);
+}
+
+class GetSseEventsRequest extends $pb.GeneratedMessage {
+  factory GetSseEventsRequest({
+    $core.String? exchangeId,
+    $core.int? offset,
+    $core.int? limit,
+  }) {
+    final result = GetSseEventsRequest._();
+    if (exchangeId != null) result.exchangeId = exchangeId;
+    if (offset != null) result.offset = offset;
+    if (limit != null) result.limit = limit;
+    return result;
+  }
+
+  GetSseEventsRequest._();
+
+  factory GetSseEventsRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      GetSseEventsRequest()..mergeFromBuffer(data, registry);
+  factory GetSseEventsRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      GetSseEventsRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'GetSseEventsRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: GetSseEventsRequest.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'exchangeId')
+    ..aI(2, _omitFieldNames ? '' : 'offset', fieldType: $pb.PbFieldType.OU3)
+    ..aI(3, _omitFieldNames ? '' : 'limit', fieldType: $pb.PbFieldType.OU3)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  GetSseEventsRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  GetSseEventsRequest copyWith(void Function(GetSseEventsRequest) updates) =>
+      super.copyWith((message) => updates(message as GetSseEventsRequest))
+          as GetSseEventsRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core
+      .Deprecated('Use GetSseEventsRequest() / GetSseEventsRequest.new instead')
+  static GetSseEventsRequest create() => GetSseEventsRequest._();
+  static $pb.GeneratedMessage $_createMessage() => GetSseEventsRequest._();
+  @$core.override
+  GetSseEventsRequest createEmptyInstance() => GetSseEventsRequest._();
+  @$core.pragma('dart2js:noInline')
+  static GetSseEventsRequest getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<GetSseEventsRequest>(
+          GetSseEventsRequest.$_createMessage);
+  static GetSseEventsRequest? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get exchangeId => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set exchangeId($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasExchangeId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearExchangeId() => $_clearField(1);
+
+  /// Events to skip, oldest first.
+  @$pb.TagNumber(2)
+  $core.int get offset => $_getIZ(1);
+  @$pb.TagNumber(2)
+  set offset($core.int value) => $_setUnsignedInt32(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasOffset() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearOffset() => $_clearField(2);
+
+  /// Maximum events to return (0 returns none, only the total).
+  @$pb.TagNumber(3)
+  $core.int get limit => $_getIZ(2);
+  @$pb.TagNumber(3)
+  set limit($core.int value) => $_setUnsignedInt32(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasLimit() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearLimit() => $_clearField(3);
+}
+
+class GetSseEventsResponse extends $pb.GeneratedMessage {
+  factory GetSseEventsResponse({
+    $core.Iterable<SseEvent>? events,
+    $fixnum.Int64? total,
+  }) {
+    final result = GetSseEventsResponse._();
+    if (events != null) result.events.addAll(events);
+    if (total != null) result.total = total;
+    return result;
+  }
+
+  GetSseEventsResponse._();
+
+  factory GetSseEventsResponse.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      GetSseEventsResponse()..mergeFromBuffer(data, registry);
+  factory GetSseEventsResponse.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      GetSseEventsResponse()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'GetSseEventsResponse',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: GetSseEventsResponse.$_createMessage)
+    ..pPM<SseEvent>(1, _omitFieldNames ? '' : 'events',
+        subBuilder: SseEvent.$_createMessage)
+    ..a<$fixnum.Int64>(2, _omitFieldNames ? '' : 'total', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  GetSseEventsResponse clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  GetSseEventsResponse copyWith(void Function(GetSseEventsResponse) updates) =>
+      super.copyWith((message) => updates(message as GetSseEventsResponse))
+          as GetSseEventsResponse;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated(
+      'Use GetSseEventsResponse() / GetSseEventsResponse.new instead')
+  static GetSseEventsResponse create() => GetSseEventsResponse._();
+  static $pb.GeneratedMessage $_createMessage() => GetSseEventsResponse._();
+  @$core.override
+  GetSseEventsResponse createEmptyInstance() => GetSseEventsResponse._();
+  @$core.pragma('dart2js:noInline')
+  static GetSseEventsResponse getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<GetSseEventsResponse>(
+          GetSseEventsResponse.$_createMessage);
+  static GetSseEventsResponse? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $pb.PbList<SseEvent> get events => $_getList(0);
+
+  /// Every event captured for the exchange, independent of offset/limit.
+  @$pb.TagNumber(2)
+  $fixnum.Int64 get total => $_getI64(1);
+  @$pb.TagNumber(2)
+  set total($fixnum.Int64 value) => $_setInt64(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasTotal() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearTotal() => $_clearField(2);
 }
 
 /// A captured exchange read back from the store (no live-only fields).

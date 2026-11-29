@@ -124,6 +124,13 @@ class _FakeClient implements CaptureClient {
   }) => throw UnimplementedError();
 
   @override
+  Future<SseEventPage> sseEvents(
+    String exchangeId, {
+    int offset = 0,
+    int limit = 10000,
+  }) => throw UnimplementedError();
+
+  @override
   Future<String> getRules() => throw UnimplementedError();
 
   @override

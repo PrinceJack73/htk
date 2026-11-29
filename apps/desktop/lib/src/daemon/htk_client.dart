@@ -54,6 +54,14 @@ class WsFramePage {
   final int matched;
 }
 
+/// Stored Server-Sent Events for one exchange plus the total event count.
+class SseEventPage {
+  const SseEventPage({required this.events, required this.total});
+
+  final List<SseEvent> events;
+  final int total;
+}
+
 /// Token file written by `htk daemon` (0600).
 const _defaultTokenRelativePath = '.htk/daemon-token';
 
@@ -91,6 +99,9 @@ abstract class CaptureClient {
     String query, {
     int limit,
   });
+
+  /// Stored SSE events for one exchange, oldest first.
+  Future<SseEventPage> sseEvents(String exchangeId, {int offset, int limit});
   Future<String> getRules();
   Future<String> setRules(String json);
   Future<String> getSettings();
@@ -360,6 +371,19 @@ class HtkClient implements CaptureClient {
       total: response.total.toInt(),
       matched: response.matched.toInt(),
     );
+  }
+
+  @override
+  Future<SseEventPage> sseEvents(
+    String exchangeId, {
+    int offset = 0,
+    int limit = 10000,
+  }) async {
+    final response = await _stub.getSseEvents(
+      GetSseEventsRequest(exchangeId: exchangeId, offset: offset, limit: limit),
+      options: _options,
+    );
+    return SseEventPage(events: response.events, total: response.total.toInt());
   }
 
   @override

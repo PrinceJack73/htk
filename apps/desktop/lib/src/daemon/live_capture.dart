@@ -84,6 +84,17 @@ class LiveCaptureSource extends ChangeNotifier {
   final Map<String, int> _index = {};
   final List<CapturedExchange> _rows = [];
 
+  /// Live SSE events per exchange, oldest first, bounded per exchange. The
+  /// Events tab merges these with the stored page so a never-closing stream
+  /// keeps updating without an RPC per event.
+  final Map<String, List<SseEvent>> _liveSse = {};
+  static const int _maxLiveSseEvents = 10000;
+  int _sseRevision = 0;
+
+  /// Bumped on every live SSE event so the inspector can rebuild just the
+  /// Events tab.
+  int get sseRevision => _sseRevision;
+
   /// Stable read-only view of [_rows] so getters never copy the whole list.
   late final UnmodifiableListView<CapturedExchange> _rowsView =
       UnmodifiableListView(_rows);
@@ -572,12 +583,27 @@ class LiveCaptureSource extends ChangeNotifier {
     _exchanges.clear();
     _index.clear();
     _rows.clear();
+    _liveSse.clear();
+    _sseRevision++;
     _revision++;
   }
 
   /// WebSocket frames recorded for an exchange (captured up to ~100 ms ago).
   Future<List<WebSocketFrame>> frames(String exchangeId) =>
       client.wsFrames(exchangeId);
+
+  /// Stored Server-Sent Events for an exchange, oldest first.
+  Future<SseEventPage> sseEvents(
+    String exchangeId, {
+    int offset = 0,
+    int limit = 10000,
+  }) => client.sseEvents(exchangeId, offset: offset, limit: limit);
+
+  /// Live SSE events seen since the session attached, oldest first. Bounded per
+  /// exchange; the Events tab dedupes these against the stored page by
+  /// sequence.
+  List<SseEvent> liveSseEvents(String exchangeId) =>
+      List.unmodifiable(_liveSse[exchangeId] ?? const <SseEvent>[]);
 
   /// Frames of one exchange filtered by full-payload search. The daemon
   /// searches complete text messages, or binary messages when the query is
@@ -883,6 +909,14 @@ class LiveCaptureSource extends ChangeNotifier {
       case CaptureEvent_Event.stats:
         droppedEvents += event.stats.droppedEvents;
         _notifySoon();
+      case CaptureEvent_Event.sse:
+        final sse = event.sse;
+        if (sse.exchangeId.isEmpty) return;
+        final list = _liveSse.putIfAbsent(sse.exchangeId, () => <SseEvent>[]);
+        if (list.length >= _maxLiveSseEvents) list.removeAt(0);
+        list.add(sse);
+        _sseRevision++;
+        if (selectedId == sse.exchangeId) _notifySoon();
       default:
         break;
     }

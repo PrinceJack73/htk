@@ -1190,6 +1190,7 @@ async fn relay_response(
     let mut status = status;
     let original_content_type = header(&response_headers, "content-type");
     actions.apply_response_headers(matched, &mut response_headers);
+    let mut sse = crate::proxy::sse_capture(config, &meta.id, &response_headers);
 
     let framing = response_framing(method, status, &response_headers);
     let empty = framing == Framing::Empty;
@@ -1334,6 +1335,9 @@ async fn relay_response(
                     break;
                 };
                 body_bytes += chunk.len();
+                if let Some(sse) = sse.as_mut() {
+                    sse.push(&chunk);
+                }
                 if config.max_body_bytes > 0 && !overflow {
                     if captured.len() + chunk.len() <= config.max_body_bytes {
                         captured.extend_from_slice(&chunk);
@@ -1349,6 +1353,15 @@ async fn relay_response(
             (body_bytes, captured, trailers)
         }
     };
+
+    if buffering {
+        if let Some(sse) = sse.as_mut() {
+            sse.push(&captured);
+        }
+    }
+    if let Some(sse) = sse.as_mut() {
+        sse.finish();
+    }
 
     let response_body = if captured.is_empty() {
         None

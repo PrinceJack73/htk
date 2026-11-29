@@ -54,6 +54,9 @@ message CaptureEvent {
     ExchangeCompleted completed = 13;
     ExchangeFailed failed = 14;
     CaptureStats stats = 15;
+    // One completed Server-Sent Event, streamed live while the response body
+    // is still open. Additive.
+    SseEvent sse = 16;
   }
 }
 
@@ -178,6 +181,8 @@ service CaptureService {
   rpc ListPaused(ListPausedRequest) returns (ListPausedResponse);
   rpc ResolvePaused(ResolvePausedRequest) returns (Empty);
   rpc GetWebSocketFrames(WebSocketFramesRequest) returns (WebSocketFramesResponse);
+  // Stored Server-Sent Events for one exchange, oldest first. Additive.
+  rpc GetSseEvents(GetSseEventsRequest) returns (GetSseEventsResponse);
   rpc StreamEvents(StreamEventsRequest) returns (stream CaptureEvent);
   rpc GetBlobRange(GetBlobRangeRequest) returns (BlobChunk);
   rpc UpdateFilter(UpdateFilterRequest) returns (Filter);
@@ -368,6 +373,54 @@ message WebSocketFramesResponse {
   // Every frame captured for the exchange, independent of the query/limit.
   // Additive.
   uint64 total = 3;
+}
+
+// One captured Server-Sent Event.
+//
+// Storage design: the complete (bounded) event data is a content-addressed
+// blob, exactly like WebSocket frame payloads; `data_preview` keeps the first
+// 256 B inline so lists need no blob fetch. Live events streamed on
+// `CaptureEvent.sse` carry the complete bounded `data` inline (the blob id is
+// assigned asynchronously by the storage writer) and leave `data` empty when
+// read back through GetSseEvents.
+message SseEvent {
+  string exchange_id = 1;
+  // Per-exchange wire order, starting at 0.
+  uint64 sequence = 2;
+  // Event name; `message` when the stream did not set one.
+  string event = 3;
+  // Last event id seen (SSE ids persist across events).
+  string id = 4;
+  // Retry hint in milliseconds, when the stream sent one.
+  optional uint64 retry = 5;
+  // First 256 B of the data, inline.
+  bytes data_preview = 6;
+  // Content-addressed blob with the complete event data (stored reads).
+  string data_blob_id = 7;
+  // Bytes stored in `data_blob`, or inline bytes for a live event.
+  uint64 data_size = 8;
+  // Data bytes before the per-event cap (>= data_size when truncated).
+  uint64 data_bytes = 9;
+  // The parser capped the event data (1 MiB / max_body_bytes).
+  bool truncated = 10;
+  // Dispatch time, Unix milliseconds.
+  int64 timestamp_ms = 11;
+  // Complete bounded data for a live event; empty when read from the store.
+  bytes data = 12;
+}
+
+message GetSseEventsRequest {
+  string exchange_id = 1;
+  // Events to skip, oldest first.
+  uint32 offset = 2;
+  // Maximum events to return (0 returns none, only the total).
+  uint32 limit = 3;
+}
+
+message GetSseEventsResponse {
+  repeated SseEvent events = 1;
+  // Every event captured for the exchange, independent of offset/limit.
+  uint64 total = 2;
 }
 
 // A captured exchange read back from the store (no live-only fields).

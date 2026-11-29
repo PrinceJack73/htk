@@ -681,6 +681,7 @@ pub async fn relay_body<S>(
     chunked: bool,
     capture_limit: usize,
     timeout: Duration,
+    mut sse: Option<&mut crate::capture::SseCapture>,
 ) -> Result<(usize, Vec<u8>, Vec<(String, String)>)>
 where
     S: AsyncWrite + Unpin,
@@ -702,6 +703,9 @@ where
             continue;
         }
         let data = chunk.copy_to_bytes(length);
+        if let Some(sse) = sse.as_mut() {
+            sse.push(&data);
+        }
 
         body_bytes += length;
         if chunked {

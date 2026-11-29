@@ -77,6 +77,42 @@ pub struct WsFrameRow {
     pub payload_hex_truncated: bool,
 }
 
+/// One stored Server-Sent Event. The event payload lives in the content
+/// addressed blob store (`data_blob`); `preview` keeps the first 256 B inline
+/// so lists never fetch blobs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SseEventRow {
+    pub sequence: u64,
+    /// Event name; `message` when the stream did not set one.
+    pub event: String,
+    /// Last event id at dispatch (may be empty).
+    pub id: String,
+    /// Retry hint in milliseconds, when the stream sent one.
+    pub retry: Option<u64>,
+    /// First [`SSE_PREVIEW_BYTES`] of the data, inline.
+    pub preview: Vec<u8>,
+    /// Content-addressed blob holding the complete (bounded) event data.
+    pub data_blob: Option<String>,
+    /// Bytes stored in `data_blob` (0 when there is no blob).
+    pub data_size: u64,
+    /// Data bytes before the per-event cap.
+    pub data_bytes: u64,
+    /// The parser capped the data (or lost a line to the pending cap).
+    pub truncated: bool,
+    /// Dispatch time, Unix milliseconds.
+    pub timestamp_ms: i64,
+}
+
+/// Inline preview bytes kept for an SSE event.
+pub const SSE_PREVIEW_BYTES: usize = 256;
+
+/// One page of stored SSE events plus the exchange's total event count.
+#[derive(Debug, Default, Clone)]
+pub struct SseEventPage {
+    pub events: Vec<SseEventRow>,
+    pub total: u64,
+}
+
 /// Bytes of a binary message indexed as searchable hex. 64 KiB balanced search
 /// coverage against index size; the message itself is still stored in full
 /// (up to the capture budgets) and flagged when the index is truncated.
@@ -253,6 +289,24 @@ impl Store {
                 request_count INTEGER NOT NULL DEFAULT 0,
                 bytes_captured INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS sse_events (
+                exchange_id TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                event TEXT NOT NULL,
+                id TEXT NOT NULL,
+                retry INTEGER,
+                preview BLOB NOT NULL,
+                data_blob TEXT,
+                data_size INTEGER NOT NULL DEFAULT 0,
+                data_bytes INTEGER NOT NULL DEFAULT 0,
+                truncated INTEGER NOT NULL DEFAULT 0,
+                timestamp_ms INTEGER NOT NULL,
+                PRIMARY KEY (exchange_id, sequence),
+                FOREIGN KEY (exchange_id) REFERENCES exchanges(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS sse_events_exchange
+                ON sse_events(exchange_id, sequence);
             "#,
         )?;
 
@@ -516,6 +570,11 @@ impl Store {
                 SELECT id FROM exchanges WHERE session_id = ?1)",
             params![id],
         )?;
+        transaction.execute(
+            "DELETE FROM sse_events WHERE exchange_id IN (
+                SELECT id FROM exchanges WHERE session_id = ?1)",
+            params![id],
+        )?;
         report.exchanges_removed =
             transaction.execute("DELETE FROM exchanges WHERE session_id = ?1", params![id])?;
         transaction.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
@@ -667,6 +726,71 @@ impl Store {
             frames,
             total,
             matched: matched as u64,
+        })
+    }
+
+    /// Append SSE event metadata and payload blob references for an exchange.
+    /// Payload bytes are written through [`Store::put_blob`] before this call;
+    /// rows only carry the blob id, size and an inline preview.
+    pub fn insert_sse_events(&self, exchange_id: &str, events: &[SseEventRow]) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.db.lock().expect("store mutex");
+        let transaction = connection.transaction()?;
+        insert_sse_event_rows(&transaction, exchange_id, events)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Insert event rows for several exchanges in one transaction (background
+    /// SSE writer).
+    pub fn insert_sse_events_batch(&self, batches: &[(String, Vec<SseEventRow>)]) -> Result<()> {
+        if batches.iter().all(|(_, events)| events.is_empty()) {
+            return Ok(());
+        }
+        let mut connection = self.db.lock().expect("store mutex");
+        let transaction = connection.transaction()?;
+        for (exchange_id, events) in batches {
+            insert_sse_event_rows(&transaction, exchange_id, events)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// One page of an exchange's SSE events, oldest sequence first, plus the
+    /// exchange's total event count.
+    pub fn sse_events(
+        &self,
+        exchange_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<SseEventPage> {
+        let connection = self.db.lock().expect("store mutex");
+        let total: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM sse_events WHERE exchange_id = ?1",
+            params![exchange_id],
+            |row| row.get(0),
+        )?;
+        if limit == 0 {
+            return Ok(SseEventPage {
+                events: Vec::new(),
+                total: total as u64,
+            });
+        }
+        let mut statement = connection.prepare(
+            "SELECT sequence, event, id, retry, preview, data_blob, data_size,
+                    data_bytes, truncated, timestamp_ms
+             FROM sse_events WHERE exchange_id = ?1
+             ORDER BY sequence ASC LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = statement.query_map(
+            params![exchange_id, limit as i64, offset as i64],
+            row_to_sse_event,
+        )?;
+        Ok(SseEventPage {
+            events: rows.filter_map(Result::ok).collect(),
+            total: total as u64,
         })
     }
 
@@ -1168,6 +1292,10 @@ impl Store {
                 [],
             )?;
             transaction.execute(
+                "DELETE FROM sse_events WHERE exchange_id NOT IN (SELECT id FROM exchanges)",
+                [],
+            )?;
+            transaction.execute(
                 "UPDATE sessions SET
                     request_count = (
                         SELECT COUNT(*) FROM exchanges e WHERE e.session_id = sessions.id),
@@ -1314,6 +1442,53 @@ fn insert_ws_frame_rows(
     Ok(())
 }
 
+/// Bind and execute SSE event rows inside an open transaction.
+fn insert_sse_event_rows(
+    connection: &Connection,
+    exchange_id: &str,
+    events: &[SseEventRow],
+) -> Result<()> {
+    let mut statement = connection.prepare(
+        "INSERT OR REPLACE INTO sse_events
+         (exchange_id, sequence, event, id, retry, preview, data_blob,
+          data_size, data_bytes, truncated, timestamp_ms)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+    )?;
+    for event in events {
+        statement.execute(params![
+            exchange_id,
+            event.sequence as i64,
+            event.event,
+            event.id,
+            event.retry.map(|retry| retry as i64),
+            event.preview,
+            event.data_blob,
+            event.data_size as i64,
+            event.data_bytes as i64,
+            event.truncated as i64,
+            event.timestamp_ms,
+        ])?;
+    }
+    Ok(())
+}
+
+fn row_to_sse_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<SseEventRow> {
+    Ok(SseEventRow {
+        sequence: row.get::<_, i64>(0)? as u64,
+        event: row.get(1)?,
+        id: row.get(2)?,
+        retry: row
+            .get::<_, Option<i64>>(3)?
+            .map(|retry| retry.max(0) as u64),
+        preview: row.get(4)?,
+        data_blob: row.get(5)?,
+        data_size: row.get::<_, i64>(6)? as u64,
+        data_bytes: row.get::<_, i64>(7)? as u64,
+        truncated: row.get::<_, i64>(8)? != 0,
+        timestamp_ms: row.get(9)?,
+    })
+}
+
 const WS_FRAME_COLUMNS: &str = "w.sequence, w.client_to_server, w.opcode, w.length,
         w.timestamp_ms, w.preview, w.truncated, w.payload_blob,
         w.payload_truncated, w.payload_size, w.message_first_sequence,
@@ -1378,7 +1553,9 @@ fn gc_blobs(connection: &Connection, cutoff: Option<&str>) -> Result<Vec<String>
              UNION
              SELECT response_blob FROM exchanges WHERE response_blob IS NOT NULL
              UNION
-             SELECT payload_blob FROM ws_frames WHERE payload_blob IS NOT NULL)",
+             SELECT payload_blob FROM ws_frames WHERE payload_blob IS NOT NULL
+             UNION
+             SELECT data_blob FROM sse_events WHERE data_blob IS NOT NULL)",
     )?;
     let rows = statement.query_map(params![cutoff], |row| row.get::<_, String>(0))?;
     let orphans: Vec<String> = rows.filter_map(Result::ok).collect();
@@ -2819,6 +2996,44 @@ mod tests {
                 .as_deref(),
             Some(shared.id.as_str())
         );
+    }
+
+    #[test]
+    fn stores_and_pages_sse_events_and_cascades_on_session_delete() {
+        let store = temp_store("sse-events");
+        let session = store.create_session("sse").expect("session");
+        let mut ex = exchange("ex_sse");
+        ex.session_id = Some(session.id.clone());
+        store.insert(&ex).expect("exchange");
+        let blob = store.put_blob(b"first payload").expect("blob");
+        let row = |sequence: u64, data: &str| SseEventRow {
+            sequence,
+            event: if sequence == 0 { "tick" } else { "message" }.to_string(),
+            id: "7".to_string(),
+            retry: (sequence == 0).then_some(1500),
+            preview: data.as_bytes().to_vec(),
+            data_blob: Some(blob.id.clone()),
+            data_size: data.len() as u64,
+            data_bytes: data.len() as u64,
+            truncated: false,
+            timestamp_ms: sequence as i64,
+        };
+        store
+            .insert_sse_events("ex_sse", &[row(0, "first payload"), row(1, "second")])
+            .expect("insert");
+
+        let page = store.sse_events("ex_sse", 0, 1).expect("page");
+        assert_eq!(page.total, 2);
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].event, "tick");
+        assert_eq!(page.events[0].retry, Some(1500));
+        let second = store.sse_events("ex_sse", 1, 10).expect("offset");
+        assert_eq!(second.events[0].sequence, 1);
+        assert_eq!(second.events[0].event, "message");
+
+        store.delete_session(&session.id).expect("delete");
+        assert!(store.sse_events("ex_sse", 0, 10).expect("gone").total == 0);
+        assert!(store.get_blob(&blob.id).expect("blob").is_none());
     }
 
     #[test]

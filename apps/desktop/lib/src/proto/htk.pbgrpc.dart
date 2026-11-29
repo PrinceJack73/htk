@@ -144,6 +144,14 @@ class CaptureServiceClient extends $grpc.Client {
     return $createUnaryCall(_$getWebSocketFrames, request, options: options);
   }
 
+  /// Stored Server-Sent Events for one exchange, oldest first. Additive.
+  $grpc.ResponseFuture<$0.GetSseEventsResponse> getSseEvents(
+    $0.GetSseEventsRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$getSseEvents, request, options: options);
+  }
+
   $grpc.ResponseStream<$0.CaptureEvent> streamEvents(
     $0.StreamEventsRequest request, {
     $grpc.CallOptions? options,
@@ -282,6 +290,11 @@ class CaptureServiceClient extends $grpc.Client {
           '/htk.v1.CaptureService/GetWebSocketFrames',
           ($0.WebSocketFramesRequest value) => value.writeToBuffer(),
           $0.WebSocketFramesResponse.fromBuffer);
+  static final _$getSseEvents =
+      $grpc.ClientMethod<$0.GetSseEventsRequest, $0.GetSseEventsResponse>(
+          '/htk.v1.CaptureService/GetSseEvents',
+          ($0.GetSseEventsRequest value) => value.writeToBuffer(),
+          $0.GetSseEventsResponse.fromBuffer);
   static final _$streamEvents =
       $grpc.ClientMethod<$0.StreamEventsRequest, $0.CaptureEvent>(
           '/htk.v1.CaptureService/StreamEvents',
@@ -449,6 +462,15 @@ abstract class CaptureServiceBase extends $grpc.Service {
         ($core.List<$core.int> value) =>
             $0.WebSocketFramesRequest.fromBuffer(value),
         ($0.WebSocketFramesResponse value) => value.writeToBuffer()));
+    $addMethod(
+        $grpc.ServiceMethod<$0.GetSseEventsRequest, $0.GetSseEventsResponse>(
+            'GetSseEvents',
+            getSseEvents_Pre,
+            false,
+            false,
+            ($core.List<$core.int> value) =>
+                $0.GetSseEventsRequest.fromBuffer(value),
+            ($0.GetSseEventsResponse value) => value.writeToBuffer()));
     $addMethod($grpc.ServiceMethod<$0.StreamEventsRequest, $0.CaptureEvent>(
         'StreamEvents',
         streamEvents_Pre,
@@ -638,6 +660,15 @@ abstract class CaptureServiceBase extends $grpc.Service {
 
   $async.Future<$0.WebSocketFramesResponse> getWebSocketFrames(
       $grpc.ServiceCall call, $0.WebSocketFramesRequest request);
+
+  $async.Future<$0.GetSseEventsResponse> getSseEvents_Pre(
+      $grpc.ServiceCall $call,
+      $async.Future<$0.GetSseEventsRequest> $request) async {
+    return getSseEvents($call, await $request);
+  }
+
+  $async.Future<$0.GetSseEventsResponse> getSseEvents(
+      $grpc.ServiceCall call, $0.GetSseEventsRequest request);
 
   $async.Stream<$0.CaptureEvent> streamEvents_Pre($grpc.ServiceCall $call,
       $async.Future<$0.StreamEventsRequest> $request) async* {

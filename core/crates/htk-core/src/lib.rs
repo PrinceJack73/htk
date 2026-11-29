@@ -15,20 +15,22 @@ pub mod pause;
 pub mod proxy;
 pub mod replay;
 pub mod rules;
+pub mod sse;
 pub mod store;
 pub mod upstream;
 pub mod ws;
 
 pub use bench::{run as run_bench, BenchConfig, BenchReport, Stats};
 pub use ca::Ca;
-pub use capture::{CaptureBus, CaptureSink, Exchange};
+pub use capture::{CaptureBus, CaptureSink, Exchange, SseCapture, SseEventEnvelope};
 pub use har_import::{import as import_har, ImportOptions, ImportOutcome};
 pub use pause::{
     PauseDecision, PauseDirection, PauseError, PauseOutcome, PauseStore, PausedRequest,
 };
 pub use proxy::{run, ProxyConfig};
 pub use rules::{Rule, RuleSet, RuleStore};
-pub use store::{BlobRef, SessionRow, Store, WsFrameRow};
+pub use sse::{is_event_stream, SseEvent, SseLimits, SseParser};
+pub use store::{BlobRef, SessionRow, SseEventPage, SseEventRow, Store, WsFrameRow};
 pub use upstream::{Upstream, UpstreamKey, UpstreamPool};
 pub use ws::{
     CapturedFrame, FrameLimits, FrameObserver, FrameParser, MAX_EXCHANGE_PAYLOAD,

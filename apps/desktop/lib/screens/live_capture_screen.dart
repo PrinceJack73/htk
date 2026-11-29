@@ -39,10 +39,11 @@ import 'command_palette.dart';
 import 'daemon_connect_panel.dart';
 import 'har_import_page.dart';
 import 'frame_list.dart';
+import 'sse_event_list.dart';
 import 'rules_overlay.dart';
 import 'paused_overlay.dart';
 
-enum _InspectorTab { overview, headers, body, frames }
+enum _InspectorTab { overview, headers, body, frames, events }
 
 /// Which captured body the Body tab shows.
 enum _BodySide { request, response }
@@ -125,6 +126,12 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   List<WebSocketFrame> _frames = const [];
   bool _framesLoading = false;
   String? _framesError;
+  List<SseEvent> _sseEvents = const [];
+  bool _sseLoading = false;
+  String? _sseError;
+  int _sseTotal = 0;
+  String? _sseExchangeId;
+  int _inspectorSseRevision = 0;
   late final MonacoController _bodyController =
       widget.bodyController ?? MonacoController();
 
@@ -485,6 +492,16 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     final requestLoading = source?.selectedRequestBodyLoading ?? false;
     final requestError = source?.selectedRequestBodyError;
     final requestBytes = source?.selectedRequestBodyBytes;
+    final sseRevision = source?.sseRevision ?? 0;
+    final sseChanged = sseRevision != _inspectorSseRevision;
+    _inspectorSseRevision = sseRevision;
+    if (sseChanged &&
+        _tab == _InspectorTab.events &&
+        id != null &&
+        id == _sseExchangeId &&
+        source != null) {
+      _sseEvents = _mergeSse(_sseEvents, source.liveSseEvents(id));
+    }
     final changed =
         id != _inspectorId ||
         !identical(exchange, _inspectorExchange) ||
@@ -493,7 +510,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         !identical(bodyBytes, _inspectorBodyBytes) ||
         requestLoading != _inspectorRequestBodyLoading ||
         requestError != _inspectorRequestBodyError ||
-        !identical(requestBytes, _inspectorRequestBodyBytes);
+        !identical(requestBytes, _inspectorRequestBodyBytes) ||
+        (sseChanged && _tab == _InspectorTab.events);
     if (!changed) return;
     _inspectorId = id;
     _inspectorExchange = exchange;
@@ -1302,7 +1320,13 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       _replayStatus = null;
       _frames = const [];
       _framesError = null;
-      if (_tab == _InspectorTab.frames) _tab = _InspectorTab.body;
+      _sseEvents = const [];
+      _sseError = null;
+      _sseLoading = false;
+      _sseTotal = 0;
+      if (_tab == _InspectorTab.frames || _tab == _InspectorTab.events) {
+        _tab = _InspectorTab.body;
+      }
     });
     await _source?.select(index);
   }
@@ -1321,10 +1345,19 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       exchange.status == 101 ||
       exchange.responseHeaders['upgrade']?.toLowerCase() == 'websocket';
 
+  static bool _isEventStream(CapturedExchange exchange) {
+    final contentType = exchange.responseHeaders['content-type'];
+    if (contentType == null) return false;
+    final media = contentType.split(';').first.trim().toLowerCase();
+    return media == 'text/event-stream';
+  }
+
   void _selectTab(_InspectorTab tab, CapturedExchange exchange) {
     setState(() => _tab = tab);
     if (tab == _InspectorTab.frames) {
       unawaited(_loadFrames());
+    } else if (tab == _InspectorTab.events) {
+      unawaited(_loadSse());
     }
   }
 
@@ -1333,6 +1366,13 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   /// selection changes and session switches without rebuilding during build.
   void _syncBodyExchange() {
     final id = _source?.selectedId;
+    if (id != _sseExchangeId) {
+      _sseExchangeId = id;
+      _sseEvents = const [];
+      _sseError = null;
+      _sseLoading = false;
+      _sseTotal = 0;
+    }
     if (id == _bodyExchangeId) return;
     _bodyExchangeId = id;
     _bodySide = _BodySide.response;
@@ -1388,6 +1428,49 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         _framesLoading = false;
       });
     }
+  }
+
+  /// Refresh the Events tab from the store and merge any live events already
+  /// seen for this exchange. Live appends do not need an RPC.
+  Future<void> _loadSse() async {
+    final source = _source;
+    final id = source?.selectedId;
+    if (source == null || id == null) return;
+
+    setState(() {
+      _sseExchangeId = id;
+      _sseLoading = true;
+      _sseError = null;
+    });
+    try {
+      final page = await source.sseEvents(id);
+      if (!mounted || _source?.selectedId != id) return;
+      setState(() {
+        _sseEvents = _mergeSse(page.events, source.liveSseEvents(id));
+        _sseTotal = page.total;
+        _sseLoading = false;
+      });
+    } catch (exception) {
+      if (!mounted || _source?.selectedId != id) return;
+      setState(() {
+        _sseError = '$exception';
+        _sseLoading = false;
+      });
+    }
+  }
+
+  /// Merge stored events with live ones by sequence, keeping the stored object
+  /// (it carries the blob ref) and ordering oldest first.
+  static List<SseEvent> _mergeSse(List<SseEvent> stored, List<SseEvent> live) {
+    if (live.isEmpty) return stored;
+    final bySequence = <int, SseEvent>{
+      for (final event in stored) event.sequence.toInt(): event,
+    };
+    for (final event in live) {
+      bySequence.putIfAbsent(event.sequence.toInt(), () => event);
+    }
+    final sequences = bySequence.keys.toList()..sort();
+    return [for (final sequence in sequences) bySequence[sequence]!];
   }
 
   /// Disposes a draft after the frame that replaces its widgets, so unmounting
@@ -2151,6 +2234,18 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                     onTap: () => _selectTab(_InspectorTab.frames, exchange),
                   ),
                 ],
+                if (_isEventStream(exchange)) ...[
+                  const SizedBox(width: HtkSpace.x4),
+                  HtkTab(
+                    key: const ValueKey('sse-tab'),
+                    label: 'Events',
+                    selected: _tab == _InspectorTab.events,
+                    count: _sseEvents.length > _sseTotal
+                        ? _sseEvents.length
+                        : _sseTotal,
+                    onTap: () => _selectTab(_InspectorTab.events, exchange),
+                  ),
+                ],
               ],
             ),
           ),
@@ -2171,7 +2266,21 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         return _buildBody(source, exchange);
       case _InspectorTab.frames:
         return _buildFrames(source);
+      case _InspectorTab.events:
+        return _buildSse(source);
     }
+  }
+
+  Widget _buildSse(LiveCaptureSource source) {
+    return SseEventList(
+      exchangeId: source.selectedId ?? '',
+      events: _sseEvents,
+      total: _sseTotal,
+      loading: _sseLoading,
+      error: _sseError,
+      onRefresh: () => unawaited(_loadSse()),
+      loadPayload: source.client.blob,
+    );
   }
 
   Widget _buildFrames(LiveCaptureSource source) {

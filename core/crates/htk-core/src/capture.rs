@@ -36,8 +36,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::sse::{SseEvent, SseLimits, SseParser};
 use crate::store::{
-    ws_hex_index, BlobRef, SessionPage, SessionRow, Store, WsFrameRow, MAX_WS_HEX_INDEX_BYTES,
+    ws_hex_index, BlobRef, SessionPage, SessionRow, SseEventPage, SseEventRow, Store, WsFrameRow,
+    MAX_WS_HEX_INDEX_BYTES, SSE_PREVIEW_BYTES,
 };
 use crate::ws::{CapturedFrame, FrameLimits};
 
@@ -263,9 +265,16 @@ struct FrameBatch {
     frames: Vec<CapturedFrame>,
 }
 
+/// One flush window of parsed SSE events for a single exchange.
+struct SseBatch {
+    exchange_id: String,
+    events: Vec<SseEvent>,
+}
+
 /// Message sent to the frame writer.
 enum FrameCommand {
     Frames(FrameBatch),
+    Sse(SseBatch),
     Flush(FlushAck),
 }
 
@@ -282,6 +291,14 @@ impl FrameWriter {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => self.drops.note("frame queue full"),
             Err(mpsc::error::TrySendError::Closed(_)) => self.drops.note("frame writer stopped"),
+        }
+    }
+
+    fn enqueue_sse(&self, batch: SseBatch) {
+        match self.sender.try_send(FrameCommand::Sse(batch)) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => self.drops.note("sse queue full"),
+            Err(mpsc::error::TrySendError::Closed(_)) => self.drops.note("sse writer stopped"),
         }
     }
 
@@ -482,12 +499,21 @@ fn flush_blocking<T>(
     }
 }
 
+/// A live SSE event together with the exchange/session it belongs to.
+#[derive(Debug, Clone)]
+pub struct SseEventEnvelope {
+    pub exchange_id: String,
+    pub session_id: Option<String>,
+    pub event: SseEvent,
+}
+
 /// Fan-out for live consumers (daemon, tests) alongside the JSONL sink.
 #[derive(Clone)]
 pub struct CaptureBus {
     sink: CaptureSink,
     store: Option<Arc<Store>>,
     sender: broadcast::Sender<Exchange>,
+    sse_sender: broadcast::Sender<SseEventEnvelope>,
     active: Arc<Mutex<Option<SessionRow>>>,
     recording: Arc<AtomicBool>,
     writer: Option<Arc<WriterHandle>>,
@@ -558,6 +584,7 @@ impl CaptureBus {
         frame_limits: FrameLimits,
     ) -> Self {
         let (sender, _) = broadcast::channel(1024);
+        let (sse_sender, _) = broadcast::channel(1024);
 
         // Without a runtime there is nothing to drive the writer task, so fall
         // back to synchronous writes (spike/CLI embedding outside Tokio).
@@ -575,6 +602,7 @@ impl CaptureBus {
             sink,
             store,
             sender,
+            sse_sender,
             active: Arc::new(Mutex::new(None)),
             recording: Arc::new(AtomicBool::new(true)),
             writer,
@@ -761,6 +789,55 @@ impl CaptureBus {
         }
     }
 
+    /// Hand captured Server-Sent Events to live subscribers and the background
+    /// writer. Events are already bounded by the parser; `events` is drained.
+    pub fn record_sse_events(&self, exchange_id: &str, events: &mut Vec<SseEvent>) {
+        for event in events.drain(..) {
+            self.record_sse_event(exchange_id, event);
+        }
+    }
+
+    /// Record one SSE event: broadcast it live (when recording) and enqueue it
+    /// for storage. Live subscribers see the complete bounded event data;
+    /// stored rows keep a 256 B preview plus a blob for the full payload.
+    pub fn record_sse_event(&self, exchange_id: &str, event: SseEvent) {
+        if !self.is_recording() {
+            return;
+        }
+        let session_id = self.active_session().map(|session| session.id);
+        let _ = self.sse_sender.send(SseEventEnvelope {
+            exchange_id: exchange_id.to_string(),
+            session_id,
+            event: event.clone(),
+        });
+
+        let Some(store) = &self.store else {
+            return;
+        };
+        let batch = SseBatch {
+            exchange_id: exchange_id.to_string(),
+            events: vec![event],
+        };
+        match &self.frame_writer {
+            Some(writer) => writer.enqueue_sse(batch),
+            // No Tokio runtime: embedders keep the synchronous behavior.
+            None => commit_sse_now(store, vec![batch]),
+        }
+    }
+
+    /// Stored SSE events for one exchange, oldest first, plus the total count.
+    pub fn sse_events(
+        &self,
+        exchange_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> anyhow::Result<SseEventPage> {
+        match &self.store {
+            Some(store) => store.sse_events(exchange_id, offset, limit),
+            None => Ok(SseEventPage::default()),
+        }
+    }
+
     pub fn session_exchanges(&self, session_id: &str) -> anyhow::Result<Vec<Exchange>> {
         match &self.store {
             Some(store) => store.session_exchanges(session_id),
@@ -802,6 +879,11 @@ impl CaptureBus {
 
     pub fn subscribe(&self) -> broadcast::Receiver<Exchange> {
         self.sender.subscribe()
+    }
+
+    /// Live SSE events for every recording exchange (daemon fan-out).
+    pub fn subscribe_sse(&self) -> broadcast::Receiver<SseEventEnvelope> {
+        self.sse_sender.subscribe()
     }
 
     /// Hand a captured HTTP body to the background writer and return its
@@ -1007,6 +1089,78 @@ impl CaptureBus {
     }
 }
 
+/// Live SSE capture for one exchange: feeds relayed response bytes through the
+/// parser, broadcasts completed events, and enforces the per-exchange event cap.
+/// Creating one only when the response is an event stream keeps the hot path
+/// free of parser state for ordinary responses.
+pub struct SseCapture {
+    bus: CaptureBus,
+    exchange_id: String,
+    parser: SseParser,
+    limits: SseLimits,
+    emitted: u64,
+    dropped: u64,
+    warned: bool,
+    events: Vec<SseEvent>,
+}
+
+impl SseCapture {
+    pub fn new(bus: CaptureBus, exchange_id: &str, limits: SseLimits) -> Self {
+        Self {
+            bus,
+            exchange_id: exchange_id.to_string(),
+            parser: SseParser::new(limits),
+            limits,
+            emitted: 0,
+            dropped: 0,
+            warned: false,
+            events: Vec::new(),
+        }
+    }
+
+    /// Feed relayed response bytes; completed events are emitted immediately.
+    pub fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.parser.push(bytes, &mut self.events);
+        self.emit_pending();
+    }
+
+    /// Flush the final partial event when the stream closes.
+    pub fn finish(&mut self) {
+        self.parser.finish(&mut self.events);
+        self.emit_pending();
+    }
+
+    /// Events dropped after [`SseLimits::max_events_per_exchange`].
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    fn emit_pending(&mut self) {
+        if self.events.is_empty() {
+            return;
+        }
+        for event in self.events.drain(..) {
+            if self.emitted >= self.limits.max_events_per_exchange as u64 {
+                self.dropped = self.dropped.saturating_add(1);
+                if !self.warned {
+                    self.warned = true;
+                    tracing::warn!(
+                        exchange = %self.exchange_id,
+                        cap = self.limits.max_events_per_exchange,
+                        "SSE event cap reached; further events are dropped"
+                    );
+                }
+                continue;
+            }
+            self.emitted += 1;
+            self.bus.record_sse_event(&self.exchange_id, event);
+        }
+    }
+}
+
 /// Owns the JSONL file and store connection for writes. Commits the first
 /// event with up to [`BATCH_MAX`] peers or after [`BATCH_INTERVAL`], and
 /// acknowledges flushes only after both sinks are durable. The actual file and
@@ -1081,6 +1235,7 @@ async fn commit(batch: &mut Vec<Exchange>, sink: &CaptureSink, store: Option<Arc
 /// proxy worker.
 async fn frame_writer_loop(mut queue: mpsc::Receiver<FrameCommand>, store: Arc<Store>) {
     let mut batches: Vec<FrameBatch> = Vec::with_capacity(FRAME_BATCH_MAX);
+    let mut sse_batches: Vec<SseBatch> = Vec::with_capacity(FRAME_BATCH_MAX);
 
     loop {
         let Some(first) = queue.recv().await else {
@@ -1089,37 +1244,48 @@ async fn frame_writer_loop(mut queue: mpsc::Receiver<FrameCommand>, store: Arc<S
 
         match first {
             FrameCommand::Frames(batch) => batches.push(batch),
+            FrameCommand::Sse(batch) => sse_batches.push(batch),
             FrameCommand::Flush(ack) => {
-                commit_frames(&mut batches, &store).await;
+                commit_frames(&mut batches, &mut sse_batches, &store).await;
                 ack.complete();
                 continue;
             }
         }
 
-        while batches.len() < FRAME_BATCH_MAX {
+        while batches.len() + sse_batches.len() < FRAME_BATCH_MAX {
             match queue.try_recv() {
                 Ok(FrameCommand::Frames(batch)) => batches.push(batch),
+                Ok(FrameCommand::Sse(batch)) => sse_batches.push(batch),
                 Ok(FrameCommand::Flush(ack)) => {
-                    commit_frames(&mut batches, &store).await;
+                    commit_frames(&mut batches, &mut sse_batches, &store).await;
                     ack.complete();
                     break;
                 }
                 Err(_) => break,
             }
         }
-        commit_frames(&mut batches, &store).await;
+        commit_frames(&mut batches, &mut sse_batches, &store).await;
     }
 
-    commit_frames(&mut batches, &store).await;
+    commit_frames(&mut batches, &mut sse_batches, &store).await;
 }
 
-async fn commit_frames(batches: &mut Vec<FrameBatch>, store: &Arc<Store>) {
-    if batches.is_empty() {
+async fn commit_frames(
+    batches: &mut Vec<FrameBatch>,
+    sse_batches: &mut Vec<SseBatch>,
+    store: &Arc<Store>,
+) {
+    if batches.is_empty() && sse_batches.is_empty() {
         return;
     }
     let batches = std::mem::take(batches);
+    let sse_batches = std::mem::take(sse_batches);
     let store = Arc::clone(store);
-    let result = tokio::task::spawn_blocking(move || commit_frames_now(&store, batches)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        commit_frames_now(&store, batches);
+        commit_sse_now(&store, sse_batches);
+    })
+    .await;
     if let Err(error) = result {
         tracing::warn!(%error, "frame commit task failed");
     }
@@ -1168,6 +1334,47 @@ fn commit_frames_now(store: &Store, batches: Vec<FrameBatch>) {
 
     if let Err(error) = store.insert_ws_frames_batch(&rows) {
         tracing::warn!(%error, exchanges = rows.len(), "store websocket frames failed");
+    }
+}
+
+/// Synchronous SSE commit: store each bounded event payload as a blob, then
+/// insert every row batch in one transaction. An empty payload needs no blob
+/// (the inline preview is empty too, and `data_size` stays 0).
+fn commit_sse_now(store: &Store, batches: Vec<SseBatch>) {
+    let mut rows: Vec<(String, Vec<SseEventRow>)> = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let mut event_rows = Vec::with_capacity(batch.events.len());
+        for event in batch.events {
+            let preview = event.preview(SSE_PREVIEW_BYTES);
+            let (data_blob, data_size) = if event.data.is_empty() {
+                (None, 0)
+            } else {
+                match store.put_blob(&event.data) {
+                    Ok(blob) => (Some(blob.id), blob.size),
+                    Err(error) => {
+                        tracing::warn!(%error, "store SSE event data failed");
+                        (None, 0)
+                    }
+                }
+            };
+            event_rows.push(SseEventRow {
+                sequence: event.sequence,
+                event: event.name,
+                id: event.id,
+                retry: event.retry,
+                preview,
+                data_blob,
+                data_size,
+                data_bytes: event.data_bytes,
+                truncated: event.truncated,
+                timestamp_ms: event.timestamp_ms,
+            });
+        }
+        rows.push((batch.exchange_id, event_rows));
+    }
+
+    if let Err(error) = store.insert_sse_events_batch(&rows) {
+        tracing::warn!(%error, exchanges = rows.len(), "store SSE events failed");
     }
 }
 

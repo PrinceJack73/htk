@@ -468,6 +468,7 @@ async fn handle_stream(
     let mut response_headers = fetched.headers;
     let mut body = fetched.body;
     let mut replaced_body = false;
+    let mut sse = super::sse_capture(config, &meta.id, &response_headers);
 
     let framing = response_framing(&method, status, &response_headers);
     let pause_rule = actions
@@ -624,6 +625,9 @@ async fn handle_stream(
                     break;
                 };
                 body_bytes += chunk.len();
+                if let Some(sse) = sse.as_mut() {
+                    sse.push(&chunk);
+                }
                 if config.max_body_bytes > 0 && !overflow {
                     if captured.len() + chunk.len() <= config.max_body_bytes {
                         captured.extend_from_slice(&chunk);
@@ -649,6 +653,15 @@ async fn handle_stream(
             },
             upstream,
         );
+    }
+
+    if buffering {
+        if let Some(sse) = sse.as_mut() {
+            sse.push(&captured);
+        }
+    }
+    if let Some(sse) = sse.as_mut() {
+        sse.finish();
     }
 
     let response_body = if captured.is_empty() {

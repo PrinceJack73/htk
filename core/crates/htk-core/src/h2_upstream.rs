@@ -340,6 +340,7 @@ pub async fn relay_body<S>(
     chunked: bool,
     capture_limit: usize,
     timeout: Duration,
+    mut sse: Option<&mut crate::capture::SseCapture>,
 ) -> Result<(usize, Vec<u8>, Vec<(String, String)>)>
 where
     S: AsyncWrite + Unpin,
@@ -359,6 +360,9 @@ where
         let length = data.len();
         if length == 0 {
             continue;
+        }
+        if let Some(sse) = sse.as_mut() {
+            sse.push(&data);
         }
 
         body_bytes += length;
@@ -525,6 +529,7 @@ mod tests {
             false,
             1024,
             Duration::from_secs(5),
+            None,
         )
         .await
         .expect("relay");
@@ -579,6 +584,7 @@ mod tests {
             false,
             1024,
             Duration::from_secs(5),
+            None,
         )
         .await
         .expect("relay");
@@ -653,6 +659,7 @@ mod tests {
             false,
             1024,
             Duration::from_secs(5),
+            None,
         )
         .await
         .expect("relay");
@@ -717,6 +724,7 @@ mod tests {
             true,
             1024,
             Duration::from_secs(5),
+            None,
         )
         .await
         .expect("relay");
@@ -764,6 +772,7 @@ mod tests {
             true,
             1024,
             Duration::from_secs(5),
+            None,
         )
         .await
         .expect("relay");

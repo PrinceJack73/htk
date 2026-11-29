@@ -26,9 +26,10 @@ pub(crate) mod h2_server;
 
 use crate::{
     ca::{client_config, Ca},
-    capture::{CaptureBus, Exchange},
+    capture::{CaptureBus, Exchange, SseCapture},
     h2_upstream, h3_upstream,
     rules::{MockWebSocket, Rule, RuleActions},
+    sse::{is_event_stream, SseLimits},
     store::BlobRef,
     upstream::{FramedReader, Upstream, UpstreamKey, UpstreamPool},
     ws::{CapturedFrame, FrameFlushPolicy, FrameObserver},
@@ -833,6 +834,7 @@ where
     let framing = response_framing(&meta.method, status, &response_headers);
     let mut keep_alive = client_keep_alive && framing != Framing::UntilClose && !upstream_close;
     let rebuild_head = !matched.is_empty();
+    let mut sse = sse_capture(config, &meta.id, &response_headers);
 
     // A body override or breakpoint must be buffered before the head is
     // written, because the replacement changes Content-Length and drops
@@ -871,6 +873,7 @@ where
             pause_rule.as_deref(),
             client_keep_alive && !upstream_close,
             config,
+            sse.as_mut(),
         )
         .await?;
         if relayed.aborted {
@@ -891,9 +894,14 @@ where
             rebuild_head,
             keep_alive,
             config,
+            sse.as_mut(),
         )
         .await?
     };
+
+    if let Some(sse) = sse.as_mut() {
+        sse.finish();
+    }
 
     if framing != Framing::UntilClose && !upstream_close && !is_upgrade {
         config.pool.put(key, upstream);
@@ -1426,6 +1434,7 @@ where
     };
     let keep_alive = client_keep_alive;
     let mut replaced_body = false;
+    let mut sse = sse_capture(config, &meta.id, &response_headers);
 
     let pause_rule = actions
         .pause_response
@@ -1586,6 +1595,7 @@ where
                 framing == Framing::Chunked,
                 config.max_body_bytes,
                 config.timeout,
+                sse.as_mut(),
             )
             .await?;
             if framing == Framing::Chunked {
@@ -1622,6 +1632,15 @@ where
             _ => keep_alive,
         }
     };
+
+    if buffering {
+        if let Some(sse) = sse.as_mut() {
+            sse.push(&captured);
+        }
+    }
+    if let Some(sse) = sse.as_mut() {
+        sse.finish();
+    }
 
     let response_body = if captured.is_empty() {
         None
@@ -1685,6 +1704,7 @@ where
     };
     let keep_alive = client_keep_alive;
     let mut replaced_body = false;
+    let mut sse = sse_capture(config, &meta.id, &response_headers);
 
     let pause_rule = actions
         .pause_response
@@ -1840,6 +1860,7 @@ where
                 framing == Framing::Chunked,
                 config.max_body_bytes,
                 config.timeout,
+                sse.as_mut(),
             )
             .await?;
             if framing == Framing::Chunked {
@@ -1873,6 +1894,15 @@ where
             _ => keep_alive,
         }
     };
+
+    if buffering {
+        if let Some(sse) = sse.as_mut() {
+            sse.push(&captured);
+        }
+    }
+    if let Some(sse) = sse.as_mut() {
+        sse.finish();
+    }
 
     let response_body = if captured.is_empty() {
         None
@@ -1947,6 +1977,7 @@ async fn relay_body<S, U>(
     leftover: Vec<u8>,
     framing: Framing,
     capture_limit: usize,
+    mut sse: Option<&mut SseCapture>,
 ) -> Result<(usize, Vec<u8>, Vec<(String, String)>)>
 where
     S: AsyncWrite + Unpin,
@@ -1967,6 +1998,7 @@ where
                 if chunk.is_empty() {
                     break;
                 }
+                feed_sse(&mut sse, &chunk);
                 client.write_all(&chunk).await?;
                 body_bytes += chunk.len();
                 remaining -= chunk.len();
@@ -2003,6 +2035,7 @@ where
             }
 
             let data = reader.read_exact_vec(size + 2).await?;
+            feed_sse(&mut sse, &data[..size]);
             client.write_all(&data).await?;
             body_bytes += data.len();
             capture.push(&data);
@@ -2012,6 +2045,7 @@ where
             if chunk.is_empty() {
                 break;
             }
+            feed_sse(&mut sse, &chunk);
             client.write_all(&chunk).await?;
             body_bytes += chunk.len();
             capture.push(&chunk);
@@ -2020,6 +2054,14 @@ where
 
     client.flush().await?;
     Ok((body_bytes, capture.finish(), trailers))
+}
+
+/// Feed a relayed response chunk to the SSE parser, when this response is an
+/// event stream. The parser is otherwise absent and this is one branch check.
+fn feed_sse(sse: &mut Option<&mut SseCapture>, bytes: &[u8]) {
+    if let Some(sse) = sse.as_mut() {
+        sse.push(bytes);
+    }
 }
 
 /// Upper bound on an upstream body buffered for a rule override. Larger
@@ -2194,6 +2236,7 @@ async fn relay_normal_h1<S, U>(
     rebuilt: bool,
     keep_alive: bool,
     config: &ProxyConfig,
+    sse: Option<&mut SseCapture>,
 ) -> Result<(usize, Vec<u8>, Vec<(String, String)>)>
 where
     S: AsyncWrite + Unpin,
@@ -2209,7 +2252,14 @@ where
     // Both builders finish after the last CRLF, so one more closes the head.
     client.write_all(b"\r\n").await?;
 
-    let relay = relay_body(client, upstream, leftover, framing, config.max_body_bytes);
+    let relay = relay_body(
+        client,
+        upstream,
+        leftover,
+        framing,
+        config.max_body_bytes,
+        sse,
+    );
     match tokio::time::timeout(config.timeout, relay).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(err)) => {
@@ -2239,6 +2289,7 @@ async fn relay_body_buffered<S, U>(
     pause_rule: Option<&str>,
     keep_alive: bool,
     config: &ProxyConfig,
+    mut sse: Option<&mut SseCapture>,
 ) -> Result<OverrideRelay>
 where
     S: AsyncWrite + Unpin,
@@ -2261,6 +2312,7 @@ where
                 }
                 remaining -= chunk.len();
                 total += chunk.len();
+                feed_sse(&mut sse, &chunk);
                 payload.extend_from_slice(&chunk);
             }
         }
@@ -2290,6 +2342,7 @@ where
             let mut data = reader.read_exact_vec(size + 2).await?;
             data.truncate(size);
             total += data.len();
+            feed_sse(&mut sse, &data);
             if !overflow && payload.len() + data.len() > MAX_OVERRIDE_BODY {
                 overflow = true;
                 warn!("response body exceeds the override cap; streaming it untouched");
@@ -2308,6 +2361,7 @@ where
                 break;
             }
             total += chunk.len();
+            feed_sse(&mut sse, &chunk);
             if !overflow && payload.len() + chunk.len() > MAX_OVERRIDE_BODY {
                 overflow = true;
                 warn!("response body exceeds the override cap; streaming it untouched");
@@ -2649,6 +2703,37 @@ impl BodyTee {
 
 pub(crate) fn capture_streamed_body(tee: BodyTee, config: &ProxyConfig) -> Option<BlobRef> {
     tee.finish().and_then(|body| config.capture.put_body(&body))
+}
+
+/// Start live SSE capture for a response, or `None` for everything else.
+///
+/// Detection uses the final (rule-edited) response `content-type`; parameters
+/// such as `charset` are allowed. A non-identity `content-encoding` disables
+/// the parser because the relayed bytes are compressed, and splitting them
+/// without a streaming decompressor would produce garbage.
+pub(crate) fn sse_capture(
+    config: &ProxyConfig,
+    exchange_id: &str,
+    headers: &[(String, String)],
+) -> Option<SseCapture> {
+    if !is_event_stream(header(headers, "content-type").as_deref()) {
+        return None;
+    }
+    if let Some(encoding) = header(headers, "content-encoding") {
+        let encoding = encoding.trim();
+        if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity") {
+            debug!(
+                encoding,
+                "event stream is content-encoded; skipping live SSE parsing"
+            );
+            return None;
+        }
+    }
+    Some(SseCapture::new(
+        config.capture.clone(),
+        exchange_id,
+        SseLimits::for_body_cap(config.max_body_bytes),
+    ))
 }
 
 /// The upstream request as it is being written; the response is read once the
@@ -3699,10 +3784,16 @@ mod tests {
     async fn relays_chunked_trailers_and_captures_them() {
         let mut input: &[u8] = b"2\r\nhi\r\n0\r\ngrpc-status: 0\r\n\r\n";
         let mut output = Vec::new();
-        let (_, captured, trailers) =
-            relay_body(&mut output, &mut input, Vec::new(), Framing::Chunked, 1024)
-                .await
-                .expect("relay");
+        let (_, captured, trailers) = relay_body(
+            &mut output,
+            &mut input,
+            Vec::new(),
+            Framing::Chunked,
+            1024,
+            None,
+        )
+        .await
+        .expect("relay");
         assert_eq!(captured, b"hi");
         assert_eq!(trailers, [("grpc-status".to_string(), "0".to_string())]);
         assert_eq!(output, b"2\r\nhi\r\n0\r\ngrpc-status: 0\r\n\r\n");
