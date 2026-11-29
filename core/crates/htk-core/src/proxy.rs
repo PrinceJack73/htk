@@ -26,7 +26,7 @@ mod h2_server;
 use crate::{
     ca::{client_config, Ca},
     capture::{CaptureBus, Exchange},
-    h2_upstream,
+    h2_upstream, h3_upstream,
     rules::{MockWebSocket, Rule, RuleActions},
     store::BlobRef,
     upstream::{FramedReader, Upstream, UpstreamKey, UpstreamPool},
@@ -271,7 +271,13 @@ where
     }
     // A rule can turn the request into an upgrade; those always buffer because
     // the WebSocket tunnel takes over the connection after the handshake.
-    let streaming = early_actions.is_some() && !is_upgrade_request(&headers);
+    //
+    // HTTP/3 v1 buffers request bodies, so an origin with a fresh Alt-Svc entry
+    // takes the buffered path even when its body would otherwise stream to
+    // h1/h2. Requests without an advertisement keep the existing streaming path.
+    let h3_candidate = tls && !is_upgrade_request(&headers) && !rules_block_h3(&matched);
+    let h3_ready = h3_candidate && config.pool.h3().fresh_target(&host, port).is_some();
+    let streaming = early_actions.is_some() && !is_upgrade_request(&headers) && !h3_ready;
 
     let meta: ExchangeMeta;
     let actions: RuleActions;
@@ -343,6 +349,10 @@ where
 
         match pending {
             UpstreamResponse::H2(pending) => {
+                config
+                    .pool
+                    .h3()
+                    .observe_alt_svc(&host, port, &pending.headers);
                 return proxy_h2_response(
                     client,
                     pending,
@@ -547,6 +557,60 @@ where
 
         let origin_tls = config.origin_tls()?;
 
+        // An origin with a fresh Alt-Svc advertisement is reached over QUIC.
+        // Rules that need a buffered request/response stay on h1/h2 (as do
+        // upgrades), but their Alt-Svc headers were still recorded above.
+        let h3_target = if tls && !is_upgrade && !rules_block_h3(&matched) {
+            config.pool.h3().fresh_target(&host, port)
+        } else {
+            None
+        };
+        if let Some(target) = h3_target {
+            match config
+                .pool
+                .h3()
+                .send_request(
+                    &origin_tls,
+                    h3_upstream::H3Request {
+                        method: &meta.method,
+                        host: &host,
+                        port,
+                        connect_host: &target.host,
+                        connect_port: target.port,
+                        path: &path,
+                        headers: &meta.headers,
+                        body: &body,
+                        trailers: &meta.request_trailers,
+                        timeout: config.timeout,
+                    },
+                )
+                .await
+            {
+                Ok(Some(pending)) => {
+                    config
+                        .pool
+                        .h3()
+                        .observe_alt_svc(&host, port, &pending.headers);
+                    return proxy_h3_response(
+                        client,
+                        pending,
+                        client_keep_alive,
+                        &meta,
+                        &matched,
+                        &actions,
+                        config,
+                    )
+                    .await;
+                }
+                // Nothing was sent: forget the advertisement and use h1/h2 once.
+                Ok(None) => {
+                    config.pool.h3().evict_origin(&host, port);
+                    debug!(url = %meta.url, "h3 unavailable; falling back to h1/h2");
+                }
+                Err(error) => return fail_upstream(client, error).await,
+            }
+        }
+
         // A pooled HTTP/2 connection can carry this request without a handshake.
         // WebSocket upgrades stay on HTTP/1.1.
         if tls && !is_upgrade {
@@ -567,6 +631,10 @@ where
                 .await
                 {
                     Ok(Some(pending)) => {
+                        config
+                            .pool
+                            .h3()
+                            .observe_alt_svc(&host, port, &pending.headers);
                         return proxy_h2_response(
                             client,
                             pending,
@@ -632,6 +700,10 @@ where
                     .await
                     {
                         Ok(Some(pending)) => {
+                            config
+                                .pool
+                                .h3()
+                                .observe_alt_svc(&host, port, &pending.headers);
                             return proxy_h2_response(
                                 client,
                                 pending,
@@ -691,6 +763,12 @@ where
     }
 
     let (mut status, mut response_headers) = parse_status_line(&response_head)?;
+    if tls {
+        config
+            .pool
+            .h3()
+            .observe_alt_svc(&host, port, &response_headers);
+    }
     let original_content_type = header(&response_headers, "content-type");
     actions.apply_response_headers(&matched, &mut response_headers);
     let upstream_close = header(&response_headers, "connection")
@@ -1020,6 +1098,26 @@ fn request_body_needs_buffer(matched: &[Rule], websocket: bool) -> bool {
                 || rule.mock_websocket.is_some()
                 || rule.pause_request
         })
+}
+
+/// Rules that keep v1 traffic on h1/h2.
+///
+/// h3 v1 buffers request bodies and has no breakpoint/override machinery, so a
+/// request matched by a buffering rule (request-body rewrite, mock, pause) or a
+/// response override (status/body) must not use it. Header edits, redirects and
+/// delays do not need buffering and still apply on the h3 path.
+fn rules_block_h3(matched: &[Rule]) -> bool {
+    matched.iter().any(|rule| {
+        rule.request_body.is_some()
+            || rule.request_body_base64.is_some()
+            || rule.mock.is_some()
+            || rule.mock_websocket.is_some()
+            || rule.pause_request
+            || rule.pause_response
+            || rule.response_status.is_some()
+            || rule.response_body.is_some()
+            || rule.response_body_base64.is_some()
+    })
 }
 
 /// RFC 6455 accept value: base64(SHA-1(key + GUID)).
@@ -1479,6 +1577,105 @@ where
             body: response_body,
             trailers: &trailers,
             protocol: "h2",
+        },
+        config,
+    );
+
+    Ok(keep_alive)
+}
+
+/// Write an h3 response back to the HTTP/1.1 client.
+///
+/// Rules that need a buffered response (overrides, breakpoints) never reach
+/// this path, so the body always streams: DATA is relayed as-is when the
+/// response carries a Content-Length, otherwise with chunked framing, and
+/// trailers become chunked trailers.
+async fn proxy_h3_response<S>(
+    client: &mut S,
+    pending: h3_upstream::PendingResponse,
+    client_keep_alive: bool,
+    meta: &ExchangeMeta,
+    matched: &[crate::rules::Rule],
+    actions: &crate::rules::RuleActions,
+    config: &ProxyConfig,
+) -> Result<bool>
+where
+    S: AsyncWrite + Unpin,
+{
+    let h3_upstream::PendingResponse {
+        status,
+        headers: mut response_headers,
+        mut body,
+    } = pending;
+    actions.apply_response_headers(matched, &mut response_headers);
+
+    let framing = match response_framing(&meta.method, status, &response_headers) {
+        Framing::Empty => Framing::Empty,
+        Framing::Length(length) => Framing::Length(length),
+        _ => Framing::Chunked,
+    };
+    let keep_alive = client_keep_alive;
+
+    let head = h2_client_head(status, &response_headers, framing, keep_alive);
+    client.write_all(head.as_bytes()).await?;
+
+    let (body_bytes, captured, trailers) = if framing == Framing::Empty {
+        client.flush().await?;
+        (0usize, Vec::new(), Vec::new())
+    } else {
+        let relayed = h3_upstream::relay_body(
+            client,
+            &mut body,
+            framing == Framing::Chunked,
+            config.max_body_bytes,
+            config.timeout,
+        )
+        .await?;
+        if framing == Framing::Chunked {
+            // Close the h1 body, carrying h3 trailers as chunked trailers.
+            client.write_all(b"0\r\n").await?;
+            for (name, value) in &relayed.2 {
+                client.write_all(name.as_bytes()).await?;
+                client.write_all(b": ").await?;
+                client.write_all(value.as_bytes()).await?;
+                client.write_all(b"\r\n").await?;
+            }
+            client.write_all(b"\r\n").await?;
+            client.flush().await?;
+        } else if !relayed.2.is_empty() {
+            // A Content-Length response cannot carry h1 trailers; keep the
+            // metadata in the capture instead.
+            debug!(
+                trailers = relayed.2.len(),
+                "dropped trailers for length-framed h1 client"
+            );
+        }
+        relayed
+    };
+
+    let keep_alive = match framing {
+        Framing::Length(length) => keep_alive && body_bytes == length,
+        _ => keep_alive,
+    };
+
+    let response_body = if captured.is_empty() {
+        None
+    } else {
+        let decoded = decode_content_encoding(
+            captured,
+            header(&response_headers, "content-encoding").as_deref(),
+        );
+        config.capture.put_body(&decoded)
+    };
+    record_exchange(
+        meta,
+        RecordedResponse {
+            status,
+            headers: &response_headers,
+            body_bytes,
+            body: response_body,
+            trailers: &trailers,
+            protocol: "h3",
         },
         config,
     );

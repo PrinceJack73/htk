@@ -1,0 +1,660 @@
+//! HTTP/3 upstream client for origins advertised through `Alt-Svc`.
+//!
+//! The proxy never discovers HTTP/3 on its own: RFC 9110 leaves protocol
+//! selection to `Alt-Svc`, and a browser only starts QUIC after an origin
+//! advertises it. That matches what we want here — the first request to an
+//! origin goes over TCP (h1/h2), and later requests use the advertised h3
+//! endpoint while the advertisement is fresh.
+//!
+//! One QUIC endpoint is shared by every origin (per address family), and one
+//! h3 connection is pooled per alternate authority. TLS is 1.3 with ALPN `h3`,
+//! reusing the proxy's existing webpki + `--upstream-ca` roots; 0-RTT is
+//! disabled so a replayed early-data request can never reach an origin.
+//!
+//! v1 buffers request bodies before sending (a QUIC stream cannot be handed to
+//! the client-body relay without restructuring the h1 path), while response
+//! bodies stream back to the client as they arrive.
+
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use anyhow::{anyhow, Context, Result};
+use bytes::{Buf, Bytes};
+use h3::client::RequestStream;
+use h3_quinn::BidiStream;
+use http::{HeaderName, HeaderValue, Method, Request};
+use quinn::{Endpoint, TransportConfig};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+use crate::upstream::UpstreamKey;
+
+/// Headers that must not cross an HTTP/3 boundary. `content-length` is
+/// recomputed from the buffered body and `host` becomes `:authority`.
+const REQUEST_SKIP: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+    "content-length",
+    "expect",
+    "te",
+    "proxy-authorization",
+];
+
+/// RFC 9110 default when `Alt-Svc` omits `ma`: 24 hours.
+const DEFAULT_ALT_SVC_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The h3 request/response stream returned by `SendRequest::send_request`.
+pub type H3Stream = RequestStream<BidiStream<Bytes>, Bytes>;
+
+struct PooledConnection {
+    sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    connection: quinn::Connection,
+}
+
+#[derive(Debug, Clone)]
+struct AltSvcEntry {
+    host: String,
+    port: u16,
+    expires: Instant,
+}
+
+/// A resolved alternate service for one origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AltSvcTarget {
+    pub host: String,
+    pub port: u16,
+    pub max_age: Duration,
+}
+
+/// Everything needed to send one upstream request over h3.
+pub struct H3Request<'a> {
+    pub method: &'a str,
+    /// Origin authority host (`:authority`, SNI for the default service).
+    pub host: &'a str,
+    /// Origin authority port; may differ from the alternate service port.
+    pub port: u16,
+    /// Host the QUIC connection is actually opened to (Alt-Svc authority).
+    pub connect_host: &'a str,
+    /// UDP port of the alternate service.
+    pub connect_port: u16,
+    pub path: &'a str,
+    pub headers: &'a [(String, String)],
+    pub body: &'a [u8],
+    pub trailers: &'a [(String, String)],
+    pub timeout: Duration,
+}
+
+/// A response whose headers have arrived; the body still needs relaying.
+pub struct PendingResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: H3Stream,
+}
+
+/// QUIC endpoints, h3 connections and Alt-Svc advertisements.
+///
+/// Lives inside [`crate::upstream::UpstreamPool`] so every proxy connection
+/// shares the same QUIC state and Alt-Svc cache.
+#[derive(Default)]
+pub struct H3Pool {
+    connections: Mutex<HashMap<UpstreamKey, PooledConnection>>,
+    endpoints: Mutex<HashMap<bool, Endpoint>>,
+    alt_svc: Mutex<HashMap<(String, u16), AltSvcEntry>>,
+}
+
+impl H3Pool {
+    /// The fresh h3 target for an origin, if an unexpired `Alt-Svc` entry
+    /// exists. Expired entries are dropped on inspection.
+    pub fn fresh_target(&self, host: &str, port: u16) -> Option<AltSvcTarget> {
+        let key = (host.to_ascii_lowercase(), port);
+        let mut entries = self.alt_svc.lock().expect("alt-svc mutex");
+        let entry = entries.get(&key)?;
+        if entry.expires <= Instant::now() {
+            entries.remove(&key);
+            return None;
+        }
+        Some(AltSvcTarget {
+            host: entry.host.clone(),
+            port: entry.port,
+            max_age: entry.expires.saturating_duration_since(Instant::now()),
+        })
+    }
+
+    /// Record `Alt-Svc` advertisements from an h1/h2/h3 response.
+    ///
+    /// `clear` is deliberately ignored (the proxy keeps using a known service
+    /// until it expires); other protocols such as `h2="..."` are ignored too.
+    pub fn observe_alt_svc(&self, host: &str, port: u16, headers: &[(String, String)]) {
+        let Some((target, max_age)) = parse_alt_svc(host, headers) else {
+            return;
+        };
+        let key = (host.to_ascii_lowercase(), port);
+        let mut entries = self.alt_svc.lock().expect("alt-svc mutex");
+        if max_age.is_zero() {
+            // `ma=0` means "do not cache"; it must not select h3.
+            entries.remove(&key);
+            return;
+        }
+        entries.insert(
+            key,
+            AltSvcEntry {
+                host: target.host,
+                port: target.port,
+                expires: Instant::now() + max_age,
+            },
+        );
+    }
+
+    /// Forget an origin's advertisement after an h3 attempt failed before the
+    /// request was sent.
+    pub fn evict_origin(&self, host: &str, port: u16) {
+        self.alt_svc
+            .lock()
+            .expect("alt-svc mutex")
+            .remove(&(host.to_ascii_lowercase(), port));
+    }
+
+    fn evict_connection(&self, key: &UpstreamKey) {
+        self.connections.lock().expect("h3 pool mutex").remove(key);
+    }
+
+    /// Send one request over a pooled (or freshly opened) h3 connection.
+    ///
+    /// `Ok(None)` means the connection could not be used before the request
+    /// HEADERS went out. The caller may retry once over h1/h2 and should drop
+    /// the Alt-Svc entry. Errors after the request was sent are returned as
+    /// `Err` so a POST is never replayed.
+    pub async fn send_request(
+        &self,
+        origin_tls: &rustls::ClientConfig,
+        request: H3Request<'_>,
+    ) -> Result<Option<PendingResponse>> {
+        let H3Request {
+            method,
+            host,
+            port,
+            connect_host,
+            connect_port,
+            path,
+            headers,
+            body,
+            trailers,
+            timeout,
+        } = request;
+        let content_length = (!body.is_empty()).then_some(body.len());
+        let request = build_request(method, host, port, path, headers, content_length)?;
+
+        let key = UpstreamKey {
+            tls: true,
+            host: connect_host.to_ascii_lowercase(),
+            port: connect_port,
+        };
+        let mut pooled = self
+            .connections
+            .lock()
+            .expect("h3 pool mutex")
+            .get(&key)
+            .map(|connection| (connection.sender.clone(), connection.connection.clone()));
+        if pooled
+            .as_ref()
+            .is_some_and(|(_, connection)| connection.close_reason().is_some())
+        {
+            self.evict_connection(&key);
+            pooled = None;
+        }
+
+        let (sender, _connection) = match pooled {
+            Some(pooled) => pooled,
+            None => {
+                let client_config = quic_client_config(origin_tls)?;
+                let connection = match self
+                    .connect(&client_config, connect_host, connect_port, timeout)
+                    .await
+                {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        tracing::debug!(%error, host = %connect_host, port = connect_port,
+                            "h3 connection unavailable");
+                        return Ok(None);
+                    }
+                };
+                self.connections
+                    .lock()
+                    .expect("h3 pool mutex")
+                    .entry(key.clone())
+                    .or_insert(connection);
+                let pooled = self.connections.lock().expect("h3 pool mutex");
+                let Some(connection) = pooled.get(&key) else {
+                    return Ok(None);
+                };
+                (connection.sender.clone(), connection.connection.clone())
+            }
+        };
+
+        let mut sender = sender;
+        let mut stream = match tokio::time::timeout(timeout, sender.send_request(request)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "h3 request could not be sent");
+                self.evict_connection(&key);
+                return Ok(None);
+            }
+            Err(_) => {
+                self.evict_connection(&key);
+                return Ok(None);
+            }
+        };
+
+        if !body.is_empty() {
+            tokio::time::timeout(timeout, stream.send_data(Bytes::copy_from_slice(body)))
+                .await
+                .map_err(|_| anyhow!("h3 request body timed out"))?
+                .context("send h3 request body")?;
+        }
+        if trailers.is_empty() {
+            tokio::time::timeout(timeout, stream.finish())
+                .await
+                .map_err(|_| anyhow!("h3 request finish timed out"))?
+                .context("finish h3 request stream")?;
+        } else {
+            let mut map = http::HeaderMap::new();
+            for (name, value) in trailers {
+                let (Ok(name), Ok(value)) = (
+                    HeaderName::from_bytes(name.as_bytes()),
+                    HeaderValue::from_str(value),
+                ) else {
+                    continue;
+                };
+                map.append(name, value);
+            }
+            tokio::time::timeout(timeout, stream.send_trailers(map))
+                .await
+                .map_err(|_| anyhow!("h3 request trailers timed out"))?
+                .context("send h3 request trailers")?;
+        }
+
+        let response = tokio::time::timeout(timeout, stream.recv_response())
+            .await
+            .map_err(|_| anyhow!("h3 response timed out"))?
+            .context("read h3 response headers")?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        Ok(Some(PendingResponse {
+            status,
+            headers,
+            body: stream,
+        }))
+    }
+
+    async fn connect(
+        &self,
+        client_config: &quinn::ClientConfig,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<PooledConnection> {
+        let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .with_context(|| format!("resolve h3 origin {host}:{port}"))?
+            .collect();
+        if addresses.is_empty() {
+            return Err(anyhow!("no addresses for h3 origin {host}:{port}"));
+        }
+
+        let mut last_error = None;
+        for address in addresses {
+            let endpoint = self.endpoint_for(address)?;
+            let connecting = match endpoint.connect_with(client_config.clone(), address, host) {
+                Ok(connecting) => connecting,
+                Err(error) => {
+                    last_error = Some(anyhow!("open QUIC connection to {address}: {error}"));
+                    continue;
+                }
+            };
+            let connection = match tokio::time::timeout(timeout, connecting).await {
+                Ok(Ok(connection)) => connection,
+                Ok(Err(error)) => {
+                    last_error = Some(anyhow!("QUIC handshake with {host}:{port}: {error}"));
+                    continue;
+                }
+                Err(_) => {
+                    last_error = Some(anyhow!("QUIC handshake with {host}:{port} timed out"));
+                    continue;
+                }
+            };
+
+            let (mut driver, sender) =
+                h3::client::new(h3_quinn::Connection::new(connection.clone()))
+                    .await
+                    .context("h3 client handshake")?;
+            // The h3 driver maintains control streams and QPACK state; it must
+            // be polled for the lifetime of the connection.
+            tokio::spawn(async move {
+                let _ = driver.wait_idle().await;
+            });
+            return Ok(PooledConnection { sender, connection });
+        }
+
+        Err(last_error.unwrap_or_else(|| anyhow!("no QUIC endpoint for {host}:{port}")))
+    }
+
+    /// One QUIC endpoint per address family, created on first use.
+    fn endpoint_for(&self, address: SocketAddr) -> Result<Endpoint> {
+        let family = address.is_ipv6();
+        let mut endpoints = self.endpoints.lock().expect("endpoint mutex");
+        if let Some(endpoint) = endpoints.get(&family) {
+            return Ok(endpoint.clone());
+        }
+        let bind: SocketAddr = if family {
+            "[::]:0".parse().expect("ipv6 wildcard")
+        } else {
+            "0.0.0.0:0".parse().expect("ipv4 wildcard")
+        };
+        let endpoint = Endpoint::client(bind).context("bind QUIC client endpoint")?;
+        endpoints.insert(family, endpoint.clone());
+        Ok(endpoint)
+    }
+}
+
+/// Translate the proxy's origin TLS config into a QUIC config: ALPN `h3`,
+/// TLS 1.3 only, no 0-RTT, same roots and verifier.
+fn quic_client_config(origin: &rustls::ClientConfig) -> Result<quinn::ClientConfig> {
+    crate::init_crypto();
+    let mut config = origin.clone();
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    config.enable_early_data = false;
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(config)
+        .map_err(|error| anyhow!("build QUIC TLS config: {error}"))?;
+    let mut client = quinn::ClientConfig::new(Arc::new(crypto));
+    let mut transport = TransportConfig::default();
+    // Idle connections are cheap to reopen; a modest keep-alive keeps a pooled
+    // connection alive across browser think-time without pinning it forever.
+    transport.keep_alive_interval(Some(Duration::from_secs(10)));
+    client.transport_config(Arc::new(transport));
+    Ok(client)
+}
+
+/// Build the HEADERS request for one upstream exchange.
+fn build_request(
+    method: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[(String, String)],
+    content_length: Option<usize>,
+) -> Result<Request<()>> {
+    let authority = if port == 443 {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    };
+    let uri = format!("https://{authority}{path}")
+        .parse::<http::Uri>()
+        .with_context(|| format!("build h3 URI for {host}{path}"))?;
+    let method = Method::from_bytes(method.as_bytes()).context("invalid request method")?;
+
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(())
+        .context("build h3 request")?;
+    {
+        let map = request.headers_mut();
+        for (name, value) in headers {
+            if REQUEST_SKIP.contains(&name.to_ascii_lowercase().as_str()) {
+                continue;
+            }
+            let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {
+                continue;
+            };
+            let Ok(value) = HeaderValue::from_str(value) else {
+                continue;
+            };
+            map.append(name, value);
+        }
+        if let Some(length) = content_length.filter(|length| *length > 0) {
+            map.insert("content-length", HeaderValue::from(length as u64));
+        }
+    }
+    Ok(request)
+}
+
+/// Relay the response DATA (and trailers) to the HTTP/1.1 client, optionally
+/// wrapped in chunked framing. Returns the payload size, the capture-limited
+/// copy, and any trailers.
+pub async fn relay_body<S>(
+    client: &mut S,
+    body: &mut H3Stream,
+    chunked: bool,
+    capture_limit: usize,
+    timeout: Duration,
+) -> Result<(usize, Vec<u8>, Vec<(String, String)>)>
+where
+    S: AsyncWrite + Unpin,
+{
+    let mut captured = Vec::new();
+    let mut overflow = false;
+    let mut body_bytes = 0usize;
+
+    loop {
+        let chunk = tokio::time::timeout(timeout, body.recv_data())
+            .await
+            .map_err(|_| anyhow!("h3 response body timed out"))?
+            .context("read h3 response body")?;
+        let Some(mut chunk) = chunk else {
+            break;
+        };
+        let length = chunk.remaining();
+        if length == 0 {
+            continue;
+        }
+        let data = chunk.copy_to_bytes(length);
+
+        body_bytes += length;
+        if chunked {
+            client
+                .write_all(format!("{length:x}\r\n").as_bytes())
+                .await?;
+            client.write_all(&data).await?;
+            client.write_all(b"\r\n").await?;
+        } else {
+            client.write_all(&data).await?;
+        }
+
+        if capture_limit > 0 && !overflow {
+            if captured.len() + length <= capture_limit {
+                captured.extend_from_slice(&data);
+            } else {
+                overflow = true;
+                captured.clear();
+            }
+        }
+    }
+
+    let trailers = match tokio::time::timeout(timeout, body.recv_trailers()).await {
+        Ok(Ok(Some(headers))) => headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect(),
+        Ok(Ok(None)) => Vec::new(),
+        Ok(Err(error)) => return Err(error).context("read h3 response trailers"),
+        Err(_) => return Err(anyhow!("h3 response trailers timed out")),
+    };
+
+    client.flush().await?;
+    Ok((body_bytes, captured, trailers))
+}
+
+/// Parse the h3 alternative out of every `Alt-Svc` header line.
+///
+/// Returns the origin-resolved target (`:port` means "same host") and its
+/// max-age. `clear` and non-h3 protocols are ignored; the last h3 alternative
+/// with a usable authority wins.
+fn parse_alt_svc(
+    origin_host: &str,
+    headers: &[(String, String)],
+) -> Option<(AltSvcTarget, Duration)> {
+    let mut found = None;
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("alt-svc") {
+            continue;
+        }
+        for alternative in value.split(',') {
+            let alternative = alternative.trim();
+            if alternative.is_empty() || alternative.eq_ignore_ascii_case("clear") {
+                continue;
+            }
+            let mut parts = alternative.split(';');
+            let Some((protocol, authority)) = parts.next().and_then(|part| part.split_once('='))
+            else {
+                continue;
+            };
+            if !protocol.trim().eq_ignore_ascii_case("h3") {
+                continue;
+            }
+            let authority = authority.trim().trim_matches('"').trim();
+            let Some((host, port)) = parse_authority(origin_host, authority) else {
+                continue;
+            };
+
+            let mut max_age = DEFAULT_ALT_SVC_MAX_AGE;
+            for parameter in parts {
+                let Some((key, value)) = parameter.split_once('=') else {
+                    continue;
+                };
+                if key.trim().eq_ignore_ascii_case("ma") {
+                    if let Ok(seconds) = value.trim().trim_matches('"').parse::<u64>() {
+                        max_age = Duration::from_secs(seconds);
+                    }
+                }
+            }
+            found = Some((
+                AltSvcTarget {
+                    host,
+                    port,
+                    max_age,
+                },
+                max_age,
+            ));
+        }
+    }
+    found
+}
+
+/// `:PORT` (same host) or `HOST:PORT`. IPv6 literals are not supported by
+/// Alt-Svc's authority form here and are skipped.
+fn parse_authority(origin_host: &str, authority: &str) -> Option<(String, u16)> {
+    if let Some(port) = authority.strip_prefix(':') {
+        return Some((origin_host.to_string(), port.parse().ok()?));
+    }
+    let (host, port) = authority.rsplit_once(':')?;
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(value: &str) -> Vec<(String, String)> {
+        vec![("alt-svc".to_string(), value.to_string())]
+    }
+
+    #[test]
+    fn parses_same_host_alt_svc_with_max_age() {
+        let (target, max_age) =
+            parse_alt_svc("example.test", &headers(r#"h3=":443"; ma=120"#)).expect("parsed");
+        assert_eq!(target.host, "example.test");
+        assert_eq!(target.port, 443);
+        assert_eq!(max_age, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn parses_alternate_host_and_defaults_to_a_day() {
+        let (target, max_age) =
+            parse_alt_svc("example.test", &headers(r#"h3="alt.example.test:8443""#))
+                .expect("parsed");
+        assert_eq!(target.host, "alt.example.test");
+        assert_eq!(target.port, 8443);
+        assert_eq!(max_age, DEFAULT_ALT_SVC_MAX_AGE);
+    }
+
+    #[test]
+    fn ignores_clear_other_protocols_and_bad_ports() {
+        assert!(parse_alt_svc("example.test", &headers("clear")).is_none());
+        assert!(parse_alt_svc("example.test", &headers(r#"h2=":443""#)).is_none());
+        assert!(parse_alt_svc("example.test", &headers(r#"h3=":nope""#)).is_none());
+        let (target, _) = parse_alt_svc(
+            "example.test",
+            &headers(r#"h2=":443", h3=":8443"; ma=30, h3=":9443""#),
+        )
+        .expect("parsed");
+        assert_eq!(target.port, 9443);
+    }
+
+    #[test]
+    fn drops_entries_whose_max_age_has_passed() {
+        let pool = H3Pool::default();
+        pool.alt_svc.lock().expect("alt-svc mutex").insert(
+            ("example.test".to_string(), 443),
+            AltSvcEntry {
+                host: "example.test".to_string(),
+                port: 8443,
+                expires: Instant::now() - Duration::from_secs(1),
+            },
+        );
+        assert!(pool.fresh_target("example.test", 443).is_none());
+        assert!(
+            !pool
+                .alt_svc
+                .lock()
+                .expect("alt-svc mutex")
+                .contains_key(&("example.test".to_string(), 443)),
+            "expired entries are dropped on inspection"
+        );
+    }
+
+    #[test]
+    fn only_caches_unexpired_advertisements() {
+        let pool = H3Pool::default();
+        assert!(pool.fresh_target("example.test", 443).is_none());
+
+        pool.observe_alt_svc("example.test", 443, &headers(r#"h3=":8443"; ma=60"#));
+        let target = pool.fresh_target("example.test", 443).expect("target");
+        assert_eq!(target.port, 8443);
+        // Ports are part of the origin key.
+        assert!(pool.fresh_target("example.test", 80).is_none());
+
+        // `ma=0` is not cacheable and removes any previous entry.
+        pool.observe_alt_svc("example.test", 443, &headers(r#"h3=":8443"; ma=0"#));
+        assert!(pool.fresh_target("example.test", 443).is_none());
+
+        // `clear` is ignored, so a fresh entry survives it.
+        pool.observe_alt_svc("example.test", 443, &headers(r#"h3=":8443"; ma=60"#));
+        pool.observe_alt_svc("example.test", 443, &headers("clear"));
+        assert!(pool.fresh_target("example.test", 443).is_some());
+    }
+}

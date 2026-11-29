@@ -22,6 +22,8 @@ use tokio::{
 };
 use tokio_rustls::client::TlsStream;
 
+use crate::h3_upstream::H3Pool;
+
 /// Idle pooled connections older than this are discarded.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Per-origin cap; browsers open ~6 connections per host, this covers a few
@@ -91,6 +93,9 @@ pub struct UpstreamPool {
     /// One HTTP/2 sender per origin. Clones share the multiplexed connection;
     /// the driver task is spawned when the connection is negotiated.
     h2: Mutex<HashMap<UpstreamKey, SendRequest<Bytes>>>,
+    /// QUIC endpoints, pooled h3 connections and the Alt-Svc cache. One set is
+    /// shared process-wide through this pool.
+    h3: H3Pool,
 }
 
 impl UpstreamPool {
@@ -116,6 +121,11 @@ impl UpstreamPool {
 
     pub fn evict_h2(&self, key: &UpstreamKey) {
         self.h2.lock().expect("pool mutex").remove(key);
+    }
+
+    /// Shared HTTP/3 transport and Alt-Svc cache.
+    pub fn h3(&self) -> &H3Pool {
+        &self.h3
     }
 
     pub fn put(&self, key: UpstreamKey, stream: Upstream) {
