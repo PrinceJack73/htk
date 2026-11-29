@@ -3,7 +3,34 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.3.0] — 2026-11-29
+
+### HTTP/3
+
+- HTTPS/SVCB DNS discovery (RFC 9460): `HTTPS` then `SVCB`, ALPN `h3`, port and
+  IPv4/IPv6 hints, alias chasing, priority, TTL and negative caching. SVCB is
+  preferred over Alt-Svc; failures fall back to a fresh Alt-Svc entry, then h1/h2.
+  Controlled by `--h3-svcb` / `h3_svcb` (Settings).
+- 0-RTT for bodyless `GET`/`HEAD` when a resumption ticket is available, with a
+  single 1-RTT retry on rejection. Non-idempotent requests, bodies and WebSockets
+  stay at 1-RTT. Controlled by `--h3-0rtt` / `h3_0rtt` (Settings).
+- Safe PUSH_PROMISE handling: the proxy never advertises `MAX_PUSH_ID`, ignores
+  pushes without corrupting the main response, and fixes a vendored-h3
+  double-encoding bug. Capturing pushed responses as child exchanges remains
+  unimplemented (documented in `core/vendor/h3/PATCHES.md`).
+
+### WebSocket frame editing
+
+- Live `SendWebSocketFrame` RPC for h1, RFC 8441 and RFC 9220 tunnels, in both
+  directions, with transport-correct masking/framing, frame-boundary
+  back-pressure and clear status codes.
+- Frames-tab composer: direction, Text/Binary (base64)/Ping/Pong, ⌘↵ send,
+  Edit & send from a captured frame, disabled once the socket closes.
+- Injected frames are captured live with an `injected` marker and flow through
+  reassembly, blob storage and FTS like relayed frames.
+
 ## [0.2.0] — 2026-11-29
+
 
 First packaged desktop release: a macOS app with the daemon inside the bundle.
 
@@ -71,8 +98,10 @@ First packaged desktop release: a macOS app with the daemon inside the bundle.
 - Builds are ad-hoc signed by default; notarized Developer ID builds require the
   documented secrets. There is no auto-update/Sparkle feed and no Mac App Store path.
 - The app is macOS-only for now; Windows/Linux and the mobile companions are later work.
-- WebSockets over HTTP/3 rely on a one-change vendored `h3` 0.0.8 fork until upstream adds the
-  protocol; SVCB discovery, h3 server push/0-RTT and frame-level WebSocket editing remain deferred.
+- WebSockets over HTTP/3 and push handling rely on the vendored `h3` 0.0.8 fork until upstream
+  adds the protocol/push APIs. Pushed responses are not captured as child exchanges, and leading
+  dots in SVCB target names are treated as absolute rather than searched in the parent domain.
+- SVCB discovery uses the system resolver (no DoH/DoT configuration of its own).
 - See [`docs/phase-2/README.md`](docs/phase-2/README.md#gaps) for remaining product gaps.
 
 ## [0.1.0] — Phase 0/1 development
