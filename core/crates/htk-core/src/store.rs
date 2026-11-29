@@ -51,11 +51,57 @@ pub struct WsFrameRow {
     pub payload_size: u64,
     /// UTF-8 text of a stored text frame, kept for full-payload search.
     ///
-    /// Populated at storage time for opcode 1 frames only; binary frames and
-    /// frames written before payload search existed leave this `None`. Never
-    /// read back through [`Store::ws_frames`].
+    /// Populated at storage time for the first frame of an opcode 1 message
+    /// only (continuations carry no payload); binary messages leave this
+    /// `None`. Never read back through [`Store::ws_frames`].
     #[serde(default)]
     pub payload_text: Option<String>,
+    /// Sequence of the first frame of the message this frame belongs to.
+    /// Equal to `sequence` for standalone frames and message starts.
+    #[serde(default)]
+    pub message_first_sequence: u64,
+    /// Declared payload bytes of the whole message (the sum of its fragments).
+    #[serde(default)]
+    pub message_bytes: u64,
+    /// This frame belongs to a message that arrived in more than one fragment.
+    /// Continuation frames are marked too; they carry metadata/preview only.
+    #[serde(default)]
+    pub reassembled: bool,
+    /// Lowercase hex of the complete binary message, byte pairs separated by a
+    /// space (`"de ad be ef"`), capped at [`MAX_WS_HEX_INDEX_BYTES`]. Search
+    /// only; never read back through [`Store::ws_frames`].
+    #[serde(default)]
+    pub payload_hex: Option<String>,
+    /// The hex representation stops before the end of the binary message.
+    #[serde(default)]
+    pub payload_hex_truncated: bool,
+}
+
+/// Bytes of a binary message indexed as searchable hex. 64 KiB balanced search
+/// coverage against index size; the message itself is still stored in full
+/// (up to the capture budgets) and flagged when the index is truncated.
+pub const MAX_WS_HEX_INDEX_BYTES: usize = 64 * 1024;
+
+/// True when a search query is a hex byte string: ASCII hex, even length.
+/// Such queries search binary messages; everything else searches text.
+pub fn is_hex_query(raw: &str) -> bool {
+    let raw = raw.trim();
+    !raw.is_empty()
+        && raw.len().is_multiple_of(2)
+        && raw.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Render bytes as the indexed hex form: lowercase byte pairs, space separated.
+pub fn ws_hex_index(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for (index, byte) in bytes.iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +237,11 @@ impl Store {
                 payload_truncated INTEGER NOT NULL DEFAULT 0,
                 payload_size INTEGER NOT NULL DEFAULT 0,
                 payload_text TEXT,
+                message_first_sequence INTEGER,
+                message_bytes INTEGER NOT NULL DEFAULT 0,
+                reassembled INTEGER NOT NULL DEFAULT 0,
+                payload_hex TEXT,
+                payload_hex_truncated INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (exchange_id, sequence)
             );
 
@@ -295,6 +346,36 @@ impl Store {
         // existed have no indexed text (the payload blobs are not scanned).
         if !ws_columns.iter().any(|name| name == "payload_text") {
             db.execute_batch("ALTER TABLE ws_frames ADD COLUMN payload_text TEXT")?;
+        }
+        // Fragmented-message identity + binary hex search. Legacy rows keep
+        // NULL/zero/0 and read back as standalone frames of their own length.
+        if !ws_columns
+            .iter()
+            .any(|name| name == "message_first_sequence")
+        {
+            db.execute_batch("ALTER TABLE ws_frames ADD COLUMN message_first_sequence INTEGER")?;
+        }
+        if !ws_columns.iter().any(|name| name == "message_bytes") {
+            db.execute_batch(
+                "ALTER TABLE ws_frames ADD COLUMN message_bytes INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        if !ws_columns.iter().any(|name| name == "reassembled") {
+            db.execute_batch(
+                "ALTER TABLE ws_frames ADD COLUMN reassembled INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        if !ws_columns.iter().any(|name| name == "payload_hex") {
+            db.execute_batch("ALTER TABLE ws_frames ADD COLUMN payload_hex TEXT")?;
+        }
+        if !ws_columns
+            .iter()
+            .any(|name| name == "payload_hex_truncated")
+        {
+            db.execute_batch(
+                "ALTER TABLE ws_frames
+                 ADD COLUMN payload_hex_truncated INTEGER NOT NULL DEFAULT 0",
+            )?;
         }
 
         // REPLACE on an existing exchange must fire the search index's delete
@@ -494,14 +575,18 @@ impl Store {
         ws_frame_rows(&connection, exchange_id, limit)
     }
 
-    /// Search the stored text payloads of one exchange, oldest frame first.
+    /// Search the stored payloads of one exchange, oldest frame first.
     ///
-    /// Only text frames (opcode 1) are indexed at storage time; binary frames
-    /// and frames captured before the index existed have no payload text and
+    /// A query that is an even-length ASCII hex string (see [`is_hex_query`])
+    /// searches the indexed hex of complete binary messages (opcode 2), at byte
+    /// boundaries. Every other query searches indexed text messages (opcode 1)
+    /// with FTS5 token-prefix matching. In both modes only the first frame of a
+    /// reassembled message is indexed, so a fragmented message is returned
+    /// once; continuation frames and frames captured before the index existed
     /// never match. An empty query returns the ordinary frame list with
-    /// `matched == total`. FTS5 token-prefix matching is used when available,
-    /// otherwise a case-insensitive `instr` scan of the indexed text column
-    /// (never the payload blobs).
+    /// `matched == total`. FTS5 is used when available, otherwise a
+    /// case-insensitive `instr` scan of the indexed column (never the payload
+    /// blobs).
     pub fn search_ws_frames(
         &self,
         exchange_id: &str,
@@ -523,8 +608,17 @@ impl Store {
             });
         }
 
+        // Hex-looking queries search the binary-message index; all other
+        // queries keep the historical text semantics. Continuation frames
+        // never match: their indexed columns are empty.
+        let hex = is_hex_query(query);
+        let opcode = if hex { 2 } else { 1 };
         let fts_query = if self.ws_fts {
-            fts_match_query(query)
+            if hex {
+                Some(hex_match_query(query))
+            } else {
+                fts_match_query(query)
+            }
         } else {
             None
         };
@@ -533,6 +627,11 @@ impl Store {
                 "ws_frame_search f JOIN ws_frames w ON w.rowid = f.rowid",
                 "ws_frame_search MATCH ?",
                 rusqlite::types::Value::Text(match_query),
+            ),
+            None if hex => (
+                "ws_frames w",
+                "instr(lower(w.payload_hex), lower(?)) > 0",
+                rusqlite::types::Value::Text(ws_hex_index(&hex_bytes(query))),
             ),
             None => (
                 "ws_frames w",
@@ -543,9 +642,9 @@ impl Store {
         let matched: i64 = connection.query_row(
             &format!(
                 "SELECT COUNT(*) FROM {from}
-                 WHERE {predicate} AND w.exchange_id = ? AND w.opcode = 1"
+                 WHERE {predicate} AND w.exchange_id = ? AND w.opcode = ?"
             ),
-            params![value, exchange_id],
+            params![value, exchange_id, opcode],
             |row| row.get(0),
         )?;
 
@@ -555,11 +654,13 @@ impl Store {
             let mut statement = connection.prepare(&format!(
                 "SELECT {WS_FRAME_COLUMNS}
                  FROM {from}
-                 WHERE {predicate} AND w.exchange_id = ? AND w.opcode = 1
+                 WHERE {predicate} AND w.exchange_id = ? AND w.opcode = ?
                  ORDER BY w.sequence ASC LIMIT ?"
             ))?;
-            let rows =
-                statement.query_map(params![value, exchange_id, limit as i64], row_to_ws_frame)?;
+            let rows = statement.query_map(
+                params![value, exchange_id, opcode, limit as i64],
+                row_to_ws_frame,
+            )?;
             rows.filter_map(Result::ok).collect()
         };
         Ok(WsFramePage {
@@ -1176,15 +1277,19 @@ fn insert_ws_frame_rows(
         "INSERT OR REPLACE INTO ws_frames
          (exchange_id, sequence, client_to_server, opcode, length, timestamp_ms,
           preview, truncated, payload_blob, payload_truncated, payload_size,
-          payload_text)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+          payload_text, message_first_sequence, message_bytes, reassembled,
+          payload_hex, payload_hex_truncated)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
     )?;
     for frame in frames {
-        // Only text frames are searchable. Binding `None` for every other
-        // opcode keeps binary payloads out of the index even if a caller sets
-        // `payload_text` by mistake.
+        // Only message starts are searchable. Binding `None` for every other
+        // opcode keeps continuations (opcode 0) out of the index even if a
+        // caller sets an indexed representation by mistake.
         let payload_text = (frame.opcode == 1)
             .then_some(frame.payload_text.as_deref())
+            .flatten();
+        let payload_hex = (frame.opcode == 2)
+            .then_some(frame.payload_hex.as_deref())
             .flatten();
         statement.execute(params![
             exchange_id,
@@ -1199,6 +1304,11 @@ fn insert_ws_frame_rows(
             frame.payload_truncated as i64,
             frame.payload_size as i64,
             payload_text,
+            frame.message_first_sequence as i64,
+            frame.message_bytes as i64,
+            frame.reassembled as i64,
+            payload_hex,
+            frame.payload_hex_truncated as i64,
         ])?;
     }
     Ok(())
@@ -1206,7 +1316,8 @@ fn insert_ws_frame_rows(
 
 const WS_FRAME_COLUMNS: &str = "w.sequence, w.client_to_server, w.opcode, w.length,
         w.timestamp_ms, w.preview, w.truncated, w.payload_blob,
-        w.payload_truncated, w.payload_size";
+        w.payload_truncated, w.payload_size, w.message_first_sequence,
+        w.message_bytes, w.reassembled, w.payload_hex_truncated";
 
 /// Frame metadata for one exchange, oldest first (no payload blobs).
 fn ws_frame_rows(
@@ -1224,11 +1335,13 @@ fn ws_frame_rows(
 }
 
 fn row_to_ws_frame(row: &rusqlite::Row<'_>) -> rusqlite::Result<WsFrameRow> {
+    let sequence = row.get::<_, i64>(0)? as u64;
+    let length = row.get::<_, i64>(3)? as u64;
     Ok(WsFrameRow {
-        sequence: row.get::<_, i64>(0)? as u64,
+        sequence,
         client_to_server: row.get::<_, i64>(1)? != 0,
         opcode: row.get::<_, i64>(2)? as u8,
-        length: row.get::<_, i64>(3)? as u64,
+        length,
         timestamp_ms: row.get(4)?,
         preview: row.get(5)?,
         truncated: row.get::<_, i64>(6)? != 0,
@@ -1236,6 +1349,18 @@ fn row_to_ws_frame(row: &rusqlite::Row<'_>) -> rusqlite::Result<WsFrameRow> {
         payload_truncated: row.get::<_, i64>(8)? != 0,
         payload_size: row.get::<_, i64>(9)? as u64,
         payload_text: None,
+        // Legacy rows predate reassembly: treat them as standalone messages.
+        message_first_sequence: row
+            .get::<_, Option<i64>>(10)?
+            .map(|value| value as u64)
+            .unwrap_or(sequence),
+        message_bytes: match row.get::<_, i64>(11)? as u64 {
+            0 => length,
+            value => value,
+        },
+        reassembled: row.get::<_, i64>(12)? != 0,
+        payload_hex: None,
+        payload_hex_truncated: row.get::<_, i64>(13)? != 0,
     })
 }
 
@@ -1353,10 +1478,10 @@ fn setup_search_index(db: &Connection) -> Result<()> {
 }
 
 /// (Re)build the WebSocket payload index. External-content FTS5 over the
-/// `payload_text` column keeps the index in step with frame rows (including
-/// REPLACE/delete via triggers). `ws_fts_version` changes when the indexed
-/// shape does; older stores rebuild once, which indexes whatever text frames
-/// were captured after the column existed (older frames stay `NULL`).
+/// `payload_text` and `payload_hex` columns keeps the index in step with frame
+/// rows (including REPLACE/delete via triggers). `ws_fts_version` changes when
+/// the indexed shape does; older stores rebuild once, which indexes whatever
+/// payloads were captured after the columns existed (older frames stay `NULL`).
 fn setup_ws_search_index(db: &Connection) -> Result<()> {
     let version: Option<String> = db
         .query_row(
@@ -1365,7 +1490,7 @@ fn setup_ws_search_index(db: &Connection) -> Result<()> {
             |row| row.get(0),
         )
         .optional()?;
-    let upgrade = version.as_deref() != Some("1");
+    let upgrade = version.as_deref() != Some("2");
     if upgrade {
         db.execute_batch(
             "DROP TRIGGER IF EXISTS ws_frames_search_insert;
@@ -1379,24 +1504,25 @@ fn setup_ws_search_index(db: &Connection) -> Result<()> {
         r#"
         CREATE VIRTUAL TABLE IF NOT EXISTS ws_frame_search USING fts5(
             payload_text,
+            payload_hex,
             content='ws_frames', content_rowid='rowid'
         );
         CREATE TRIGGER IF NOT EXISTS ws_frames_search_insert
         AFTER INSERT ON ws_frames BEGIN
-            INSERT INTO ws_frame_search(rowid, payload_text)
-            VALUES (new.rowid, new.payload_text);
+            INSERT INTO ws_frame_search(rowid, payload_text, payload_hex)
+            VALUES (new.rowid, new.payload_text, new.payload_hex);
         END;
         CREATE TRIGGER IF NOT EXISTS ws_frames_search_delete
         AFTER DELETE ON ws_frames BEGIN
-            INSERT INTO ws_frame_search(ws_frame_search, rowid, payload_text)
-            VALUES ('delete', old.rowid, old.payload_text);
+            INSERT INTO ws_frame_search(ws_frame_search, rowid, payload_text, payload_hex)
+            VALUES ('delete', old.rowid, old.payload_text, old.payload_hex);
         END;
         CREATE TRIGGER IF NOT EXISTS ws_frames_search_update
         AFTER UPDATE ON ws_frames BEGIN
-            INSERT INTO ws_frame_search(ws_frame_search, rowid, payload_text)
-            VALUES ('delete', old.rowid, old.payload_text);
-            INSERT INTO ws_frame_search(rowid, payload_text)
-            VALUES (new.rowid, new.payload_text);
+            INSERT INTO ws_frame_search(ws_frame_search, rowid, payload_text, payload_hex)
+            VALUES ('delete', old.rowid, old.payload_text, old.payload_hex);
+            INSERT INTO ws_frame_search(rowid, payload_text, payload_hex)
+            VALUES (new.rowid, new.payload_text, new.payload_hex);
         END;
         "#,
     )?;
@@ -1404,7 +1530,7 @@ fn setup_ws_search_index(db: &Connection) -> Result<()> {
     if upgrade {
         db.execute_batch(
             "INSERT INTO ws_frame_search(ws_frame_search) VALUES('rebuild');
-             INSERT OR REPLACE INTO meta(key, value) VALUES ('ws_fts_version', '1');",
+             INSERT OR REPLACE INTO meta(key, value) VALUES ('ws_fts_version', '2');",
         )?;
     }
     Ok(())
@@ -1424,6 +1550,30 @@ const EXCHANGE_COLUMNS_ALIASED: &str = "e.id, e.started_at, e.duration_ms, e.tls
 /// Turn free text into an FTS5 query: every whitespace token becomes a quoted
 /// prefix phrase, AND-ed together. Punctuation-only tokens are dropped; `None`
 /// means there is nothing searchable (the caller falls back to LIKE).
+/// Decode an even-length ASCII hex query into bytes. [`is_hex_query`] must be
+/// checked first; invalid nibbles are treated as zero here.
+fn hex_bytes(raw: &str) -> Vec<u8> {
+    let (pairs, _) = raw.trim().as_bytes().as_chunks::<2>();
+    pairs
+        .iter()
+        .map(|pair| {
+            let high = (pair[0] as char).to_digit(16).unwrap_or(0) as u8;
+            let low = (pair[1] as char).to_digit(16).unwrap_or(0) as u8;
+            high << 4 | low
+        })
+        .collect()
+}
+
+/// FTS5 phrase for a hex query: the indexed byte tokens must be adjacent, so
+/// `"de ad be ef"` matches that byte sequence anywhere in the message.
+fn hex_match_query(raw: &str) -> String {
+    let words: Vec<String> = hex_bytes(raw)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("\"{}\"", words.join(" "))
+}
+
 fn fts_match_query(raw: &str) -> Option<String> {
     let mut terms = Vec::new();
     for token in raw.split_whitespace() {
@@ -1523,6 +1673,11 @@ mod tests {
             payload_truncated,
             payload_size: payload.map_or(0, |blob| blob.size),
             payload_text: None,
+            message_first_sequence: sequence,
+            message_bytes: 0,
+            reassembled: false,
+            payload_hex: None,
+            payload_hex_truncated: false,
         }
     }
 
@@ -1984,6 +2139,11 @@ mod tests {
             payload_truncated: false,
             payload_size: 0,
             payload_text: None,
+            message_first_sequence: 0,
+            message_bytes: 0,
+            reassembled: false,
+            payload_hex: None,
+            payload_hex_truncated: false,
         }];
         store
             .insert_ws_frames("ex_gone_a", &frames)
@@ -2038,6 +2198,11 @@ mod tests {
                 payload_truncated: false,
                 payload_size: 0,
                 payload_text: None,
+                message_first_sequence: 0,
+                message_bytes: 0,
+                reassembled: false,
+                payload_hex: None,
+                payload_hex_truncated: false,
             },
             WsFrameRow {
                 sequence: 1,
@@ -2051,6 +2216,11 @@ mod tests {
                 payload_truncated: false,
                 payload_size: 0,
                 payload_text: None,
+                message_first_sequence: 1,
+                message_bytes: 0,
+                reassembled: false,
+                payload_hex: None,
+                payload_hex_truncated: false,
             },
         ];
         store
@@ -2201,6 +2371,139 @@ mod tests {
     }
 
     #[test]
+    fn reassembled_text_message_is_searchable_once() {
+        let store = temp_store("ws-frame-reassembled-search");
+        let mut start = frame_row(0, None, false);
+        start.length = 5;
+        start.payload_text = Some("hello world".to_string());
+        start.message_bytes = 11;
+        start.reassembled = true;
+        let mut continuation = frame_row(1, None, false);
+        continuation.opcode = 0;
+        continuation.length = 6;
+        continuation.preview = b"world".to_vec();
+        continuation.message_first_sequence = 0;
+        continuation.message_bytes = 11;
+        continuation.reassembled = true;
+        store
+            .insert_ws_frames("ex_frag", &[start, continuation])
+            .expect("frames");
+
+        let hit = store
+            .search_ws_frames("ex_frag", "world", 100)
+            .expect("search");
+        assert_eq!(hit.total, 2);
+        assert_eq!(hit.matched, 1, "the complete message matches once");
+        assert_eq!(hit.frames.len(), 1);
+        assert_eq!(hit.frames[0].sequence, 0);
+        assert!(hit.frames[0].reassembled);
+        assert_eq!(hit.frames[0].message_bytes, 11);
+
+        // The continuation's preview does not create a second hit.
+        assert_eq!(
+            store
+                .search_ws_frames("ex_frag", "wor", 100)
+                .expect("prefix")
+                .matched,
+            1
+        );
+    }
+
+    #[test]
+    fn hex_queries_search_complete_binary_messages() {
+        let store = temp_store("ws-frame-hex-search");
+        let mut binary = frame_row(0, None, false);
+        binary.opcode = 2;
+        binary.length = 2;
+        binary.payload_hex = Some(ws_hex_index(&[0xde, 0xad, 0xbe, 0xef]));
+        binary.message_bytes = 4;
+        binary.reassembled = true;
+        let mut continuation = frame_row(1, None, false);
+        continuation.opcode = 0;
+        continuation.message_first_sequence = 0;
+        continuation.message_bytes = 4;
+        continuation.reassembled = true;
+        let mut text = frame_row(2, None, false);
+        text.payload_text = Some("deadbeef is also text".to_string());
+        store
+            .insert_ws_frames("ex_hex", &[binary, continuation, text])
+            .expect("frames");
+
+        for query in ["deadbeef", "DEAD", "beef", "adbe"] {
+            let hit = store
+                .search_ws_frames("ex_hex", query, 100)
+                .expect("hex search");
+            assert_eq!(hit.matched, 1, "{query} should match the binary message");
+            assert_eq!(hit.frames[0].sequence, 0);
+        }
+        // Byte-boundary only: `ad be` is adjacent, `da be` is not.
+        assert_eq!(
+            store
+                .search_ws_frames("ex_hex", "adbe", 100)
+                .expect("adjacent")
+                .matched,
+            1
+        );
+        assert_eq!(
+            store
+                .search_ws_frames("ex_hex", "dabe", 100)
+                .expect("straddling")
+                .matched,
+            0
+        );
+        // Hex queries never search text, and odd-length "hex" is text.
+        assert_eq!(
+            store
+                .search_ws_frames("ex_hex", "9965", 100)
+                .expect("no hit")
+                .matched,
+            0
+        );
+        assert_eq!(
+            store
+                .search_ws_frames("ex_hex", "deadbee", 100)
+                .expect("odd is text")
+                .matched,
+            1,
+            "odd-length queries keep text semantics"
+        );
+    }
+
+    #[test]
+    fn hex_query_detection_is_even_and_ascii_hex() {
+        assert!(is_hex_query("deadbeef"));
+        assert!(is_hex_query("DEAD"));
+        assert!(is_hex_query("00"));
+        assert!(!is_hex_query(""));
+        assert!(!is_hex_query("abc"));
+        assert!(!is_hex_query("hello"));
+        assert!(!is_hex_query("de ad"));
+        assert!(!is_hex_query("0x12"));
+    }
+
+    #[test]
+    fn hex_index_cap_and_truncation_round_trip() {
+        let store = temp_store("ws-frame-hex-cap");
+        let payload: Vec<u8> = (0..MAX_WS_HEX_INDEX_BYTES + 8)
+            .map(|index| index as u8)
+            .collect();
+        let mut binary = frame_row(0, None, false);
+        binary.opcode = 2;
+        binary.length = payload.len() as u64;
+        binary.message_bytes = payload.len() as u64;
+        binary.payload_size = payload.len() as u64;
+        binary.payload_hex = Some(ws_hex_index(&payload[..MAX_WS_HEX_INDEX_BYTES]));
+        binary.payload_hex_truncated = true;
+        store
+            .insert_ws_frames("ex_hex_cap", &[binary])
+            .expect("frames");
+
+        let loaded = store.ws_frames("ex_hex_cap", 10).expect("frames");
+        assert!(loaded[0].payload_hex_truncated);
+        assert_eq!(loaded[0].message_bytes, payload.len() as u64);
+    }
+
+    #[test]
     fn replacing_a_frame_refreshes_the_payload_index() {
         let store = temp_store("ws-frame-search-replace");
         let mut first = frame_row(0, None, false);
@@ -2271,6 +2574,9 @@ mod tests {
         let frames = store.ws_frames("ex_old", 10).expect("old frames");
         assert_eq!(frames.len(), 1, "legacy metadata survives");
         assert_eq!(frames[0].preview, b"old");
+        assert_eq!(frames[0].message_first_sequence, 0);
+        assert_eq!(frames[0].message_bytes, 5);
+        assert!(!frames[0].reassembled);
         assert_eq!(
             store
                 .search_ws_frames("ex_old", "old", 10)
@@ -2412,6 +2718,11 @@ mod tests {
         assert!(frames[0].payload_blob.is_none());
         assert!(!frames[0].payload_truncated);
         assert_eq!(frames[0].payload_size, 0);
+        // Legacy rows read back as standalone messages of their own length.
+        assert_eq!(frames[0].message_first_sequence, 0);
+        assert_eq!(frames[0].message_bytes, 4);
+        assert!(!frames[0].reassembled);
+        assert!(!frames[0].payload_hex_truncated);
 
         // New payload rows work after the in-place migration.
         let blob = store.put_blob(b"pong").expect("blob");

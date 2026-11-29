@@ -489,6 +489,9 @@ WebSocketFrame _wsFrame(
   required int opcode,
   required List<int> preview,
   int? payloadSize,
+  int? messageFirstSequence,
+  int? messageBytes,
+  bool reassembled = false,
 }) => WebSocketFrame(
   sequence: Int64(sequence),
   clientToServer: clientToServer,
@@ -497,6 +500,9 @@ WebSocketFrame _wsFrame(
   preview: Uint8List.fromList(preview),
   truncated: false,
   payloadSize: Int64(payloadSize ?? preview.length),
+  messageFirstSequence: Int64(messageFirstSequence ?? sequence),
+  messageBytes: Int64(messageBytes ?? (payloadSize ?? preview.length)),
+  reassembled: reassembled,
 );
 
 void _addWsExchange(_FakeClient client, String id, String url) {
@@ -2012,6 +2018,104 @@ void main() {
       expect(find.byKey(const ValueKey('frame-payload-count')), findsNothing);
     },
   );
+
+  testWidgets('WebSocket reassembled messages are tagged and searched once', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final textStart = _wsFrame(
+      0,
+      clientToServer: false,
+      opcode: 1,
+      preview: utf8.encode('hello'),
+      payloadSize: 11,
+      messageBytes: 11,
+      reassembled: true,
+    );
+    final textContinuation = _wsFrame(
+      1,
+      clientToServer: false,
+      opcode: 0,
+      preview: utf8.encode('world'),
+      payloadSize: 0,
+      messageFirstSequence: 0,
+      messageBytes: 11,
+      reassembled: true,
+    );
+    final binaryStart = _wsFrame(
+      2,
+      clientToServer: true,
+      opcode: 2,
+      preview: [0xde, 0xad],
+      payloadSize: 4,
+      messageBytes: 4,
+      reassembled: true,
+    );
+    final binaryContinuation = _wsFrame(
+      3,
+      clientToServer: true,
+      opcode: 0,
+      preview: [0xbe, 0xef],
+      payloadSize: 0,
+      messageFirstSequence: 2,
+      messageBytes: 4,
+      reassembled: true,
+    );
+    final client = _FakeClient()
+      ..wsFramesResult = [
+        textStart,
+        textContinuation,
+        binaryStart,
+        binaryContinuation,
+      ]
+      ..wsSearchResult = [textStart];
+    final source = LiveCaptureSource(client);
+    await source.start();
+    _addWsExchange(client, 'ws_1', 'https://api.example.com/socket');
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.textContaining('api.example.com/socket').last);
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.text('Frames'));
+    await tester.pump();
+    await tester.pump();
+
+    // Only the message start is tagged; the continuation rows are not.
+    expect(find.byKey(const ValueKey('frame-reassembled-0')), findsOneWidget);
+    expect(find.byKey(const ValueKey('frame-reassembled-1')), findsNothing);
+    expect(find.byKey(const ValueKey('frame-reassembled-2')), findsOneWidget);
+    expect(find.text('4 frames'), findsOneWidget);
+
+    // Text search returns the complete message once, not its fragment.
+    await tester.enterText(find.byKey(const ValueKey('frame-search')), 'world');
+    await tester.tap(find.byKey(const ValueKey('frame-scope-payload')));
+    await tester.pump();
+    await tester.pump();
+    expect(client.lastWsSearchQuery, 'world');
+    expect(find.text('1 of 4 matching'), findsOneWidget);
+    expect(find.byKey(const ValueKey('frame-row-0')), findsOneWidget);
+    expect(find.byKey(const ValueKey('frame-row-1')), findsNothing);
+
+    // Hex search is forwarded unchanged and shows the binary message start.
+    client.wsSearchResult = [binaryStart];
+    await tester.enterText(
+      find.byKey(const ValueKey('frame-search')),
+      'DEADBEEF',
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    expect(client.lastWsSearchQuery, 'DEADBEEF');
+    expect(find.text('1 of 4 matching'), findsOneWidget);
+    expect(find.byKey(const ValueKey('frame-row-2')), findsOneWidget);
+    expect(find.byKey(const ValueKey('frame-row-3')), findsNothing);
+  });
 
   testWidgets('WebSocket frame filters show a no-matches state with Clear', (
     tester,

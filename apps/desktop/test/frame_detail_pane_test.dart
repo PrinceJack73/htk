@@ -19,6 +19,9 @@ WebSocketFrame _frame({
   String blobId = '',
   bool payloadTruncated = false,
   int? payloadSize,
+  int? messageFirstSequence,
+  int? messageBytes,
+  bool reassembled = false,
 }) {
   return WebSocketFrame(
     sequence: Int64(sequence),
@@ -31,6 +34,9 @@ WebSocketFrame _frame({
     payloadBlobId: blobId,
     payloadTruncated: payloadTruncated,
     payloadSize: payloadSize == null ? null : Int64(payloadSize),
+    messageFirstSequence: Int64(messageFirstSequence ?? sequence),
+    messageBytes: Int64(messageBytes ?? length),
+    reassembled: reassembled,
   );
 }
 
@@ -102,10 +108,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('frame-tab-json')));
     await tester.pump();
 
-    expect(
-      find.textContaining('"a": [\n    1,\n    2\n  ]'),
-      findsOneWidget,
-    );
+    expect(find.textContaining('"a": [\n    1,\n    2\n  ]'), findsOneWidget);
     expect(find.textContaining('"b": 2'), findsOneWidget);
 
     // A non-JSON frame hides the tab and falls back to Text.
@@ -281,11 +284,86 @@ void main() {
     await tester.pump();
     await tester.pump();
 
-    expect(
-      find.textContaining('Stored first 5 B of 100 B'),
-      findsOneWidget,
-    );
+    expect(find.textContaining('Stored first 5 B of 100 B'), findsOneWidget);
     expect(find.byKey(const ValueKey('frame-truncated-note')), findsOneWidget);
     expect(find.text('first'), findsOneWidget);
+  });
+
+  testWidgets('shows the complete payload and tag for a reassembled message', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _pane(
+        _frame(
+          sequence: 0,
+          opcode: 1,
+          length: 5,
+          blobId: 'blob-message',
+          payloadSize: 11,
+          messageBytes: 11,
+          reassembled: true,
+        ),
+        loadPayload: _returns('hello world'),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('reassembled'), findsOneWidget);
+    expect(find.text('message 11 B'), findsOneWidget);
+    expect(find.text('5 B'), findsOneWidget);
+    expect(find.textContaining('hello world'), findsOneWidget);
+    expect(find.byKey(const ValueKey('frame-truncated-note')), findsNothing);
+  });
+
+  testWidgets('notes a reassembled message truncated by the capture budget', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _pane(
+        _frame(
+          sequence: 0,
+          opcode: 1,
+          length: 4,
+          blobId: 'blob-cut-message',
+          payloadSize: 4,
+          payloadTruncated: true,
+          messageBytes: 8,
+          reassembled: true,
+        ),
+        loadPayload: (_) async => Uint8List.fromList(utf8.encode('abcd')),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.textContaining('Stored first 4 B of 8 B'), findsOneWidget);
+  });
+
+  testWidgets('continuation frames point at the message payload', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _pane(
+        _frame(
+          sequence: 1,
+          opcode: 0,
+          length: 5,
+          preview: 'world',
+          messageFirstSequence: 0,
+          messageBytes: 11,
+          reassembled: true,
+        ),
+        loadPayload: _returns('unused'),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.text('Continuation fragment'), findsOneWidget);
+    expect(find.textContaining('message #0'), findsWidgets);
+    expect(find.textContaining('complete 11 B payload'), findsOneWidget);
+    expect(find.textContaining('partial preview'), findsNothing);
+    expect(find.text('world'), findsOneWidget);
+    expect(find.byKey(const ValueKey('frame-copy')), findsNothing);
   });
 }

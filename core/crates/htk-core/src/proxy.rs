@@ -31,7 +31,7 @@ use crate::{
     rules::{MockWebSocket, Rule, RuleActions},
     store::BlobRef,
     upstream::{FramedReader, Upstream, UpstreamKey, UpstreamPool},
-    ws::{CapturedFrame, FrameObserver},
+    ws::{CapturedFrame, FrameFlushPolicy, FrameObserver},
 };
 
 #[derive(Clone)]
@@ -2368,8 +2368,8 @@ where
 }
 
 /// Relay the tunnel in both directions while observing frames. Frames flush to
-/// the store about twice a second so the UI can show them before the socket
-/// closes.
+/// the store on a short idle interval ([`WS_FRAME_FLUSH_INTERVAL`]) or at the
+/// 200-frame cap, so the UI sees live frames within ~150 ms.
 async fn splice_websocket<S, U>(
     client: &mut S,
     upstream: &mut U,
@@ -2424,9 +2424,13 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut parser = observer.parser(client_to_server);
+    let policy = FrameFlushPolicy::default();
     let mut pending: Vec<CapturedFrame> = Vec::new();
     let mut buffer = vec![0u8; 16 * 1024];
     let mut total = 0u64;
+    // The flush policy needs only the time since the last flush; reads are
+    // bounded by the same deadline so a steady trickle still flushes on time.
+    let mut last_flush = tokio::time::Instant::now();
 
     // Bytes that arrived in the same read as the 101 head were already sent to
     // the peer; they only need to be parsed here.
@@ -2442,20 +2446,27 @@ where
     };
 
     loop {
-        match tokio::time::timeout(Duration::from_millis(500), read.read(&mut buffer)).await {
-            Err(_) => flush(&mut pending),
+        let deadline = last_flush + policy.interval();
+        match tokio::time::timeout_at(deadline, read.read(&mut buffer)).await {
+            Err(_) => {
+                flush(&mut pending);
+                last_flush = tokio::time::Instant::now();
+            }
             Ok(Ok(0)) | Ok(Err(_)) => break,
             Ok(Ok(n)) => {
                 write.write_all(&buffer[..n]).await?;
                 total += n as u64;
                 parser.push(&buffer[..n], &mut pending);
-                if pending.len() >= 200 {
+                if policy.should_flush(pending.len(), last_flush.elapsed()) {
                     flush(&mut pending);
+                    last_flush = tokio::time::Instant::now();
                 }
             }
         }
     }
 
+    // Connection closed: finalize any partial fragmented message, then flush.
+    parser.flush(&mut pending);
     flush(&mut pending);
     let _ = write.shutdown().await;
     Ok(total)

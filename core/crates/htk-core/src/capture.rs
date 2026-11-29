@@ -36,7 +36,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::store::{BlobRef, SessionPage, SessionRow, Store, WsFrameRow};
+use crate::store::{
+    ws_hex_index, BlobRef, SessionPage, SessionRow, Store, WsFrameRow, MAX_WS_HEX_INDEX_BYTES,
+};
 use crate::ws::{CapturedFrame, FrameLimits};
 
 /// Events buffered between the request path and the writer task.
@@ -1130,15 +1132,19 @@ fn commit_frames_now(store: &Store, batches: Vec<FrameBatch>) {
     for batch in batches {
         let mut frame_rows = Vec::with_capacity(batch.frames.len());
         for frame in batch.frames {
-            // Only text payloads are searchable; binary frames keep the blob
-            // but never reach the FTS index.
-            let payload_text = if frame.row.opcode == 1 && !frame.payload.is_empty() {
-                std::str::from_utf8(&frame.payload).ok().map(str::to_owned)
-            } else {
-                None
-            };
+            // Only message starts carry an indexed representation. Text
+            // messages index their (possibly truncated) UTF-8 prefix; binary
+            // messages index a bounded lowercase-hex byte string. Continuation
+            // frames have no payload and stay out of the index.
+            let opcode = frame.row.opcode;
             let mut row = frame.row;
-            row.payload_text = payload_text;
+            if opcode == 1 && !frame.payload.is_empty() {
+                row.payload_text = Some(String::from_utf8_lossy(&frame.payload).into_owned());
+            } else if opcode == 2 && !frame.payload.is_empty() {
+                let indexed = &frame.payload[..frame.payload.len().min(MAX_WS_HEX_INDEX_BYTES)];
+                row.payload_hex = Some(ws_hex_index(indexed));
+                row.payload_hex_truncated = indexed.len() < frame.payload.len();
+            }
             if frame.payload.is_empty() {
                 frame_rows.push(row);
                 continue;
@@ -1419,6 +1425,11 @@ mod tests {
                 payload_truncated: false,
                 payload_size: payload.len() as u64,
                 payload_text: None,
+                message_first_sequence: sequence,
+                message_bytes: 0,
+                reassembled: false,
+                payload_hex: None,
+                payload_hex_truncated: false,
             },
             payload: payload.to_vec(),
         }
@@ -1457,6 +1468,51 @@ mod tests {
             store.get_blob(server_blob).expect("server payload"),
             Some(b"hello".to_vec())
         );
+    }
+
+    #[tokio::test]
+    async fn binary_frames_index_a_bounded_hex_representation() {
+        let dir = temp_dir("frames-hex");
+        let bus = CaptureBus::open_with_store(&dir.join("capture.jsonl"), &dir.join("store"))
+            .expect("bus");
+
+        let mut payload: Vec<u8> = (0..MAX_WS_HEX_INDEX_BYTES + 8)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        // A tail that cannot occur inside the indexed prefix.
+        let end = payload.len();
+        payload[end - 4..].copy_from_slice(&[0xfb, 0xfc, 0xfd, 0xfe]);
+        let mut frame = captured_frame(0, false, &payload);
+        frame.row.opcode = 2;
+        frame.row.message_bytes = payload.len() as u64;
+        let mut frames = vec![frame];
+        bus.record_frames("ex_hex", &mut frames);
+        bus.flush().await;
+
+        let store = Store::open(&dir.join("store")).expect("store");
+        let rows = store.ws_frames("ex_hex", 10).expect("frames");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].payload_hex_truncated);
+        assert_eq!(rows[0].message_bytes, payload.len() as u64);
+        // The stored payload blob is complete; only the index is capped.
+        assert_eq!(rows[0].payload_size, payload.len() as u64);
+
+        assert_eq!(
+            store
+                .search_ws_frames("ex_hex", "000102", 10)
+                .expect("hex hit")
+                .matched,
+            1
+        );
+        // Bytes past the 64 KiB index cap are not searchable.
+        assert_eq!(
+            store
+                .search_ws_frames("ex_hex", "fbfcfdfe", 10)
+                .expect("past cap")
+                .matched,
+            0
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

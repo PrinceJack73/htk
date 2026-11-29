@@ -2985,8 +2985,11 @@ class WebSocketFramesRequest extends $pb.GeneratedMessage {
   @$pb.TagNumber(2)
   void clearLimit() => $_clearField(2);
 
-  /// Case-insensitive search over indexed text-frame payloads. Empty keeps the
-  /// ordinary frame list (metadata + preview only).
+  /// Payload search over complete messages. An even-length ASCII hex query
+  /// ([0-9a-fA-F]+) searches binary messages by byte sequence; any other query
+  /// is a case-insensitive text search. Fragmented messages match once, on
+  /// their first frame. Empty keeps the ordinary frame list (metadata + preview
+  /// only).
   @$pb.TagNumber(3)
   $core.String get query => $_getSZ(2);
   @$pb.TagNumber(3)
@@ -3009,6 +3012,10 @@ class WebSocketFrame extends $pb.GeneratedMessage {
     $core.String? payloadBlobId,
     $core.bool? payloadTruncated,
     $fixnum.Int64? payloadSize,
+    $fixnum.Int64? messageFirstSequence,
+    $fixnum.Int64? messageBytes,
+    $core.bool? reassembled,
+    $core.bool? payloadHexTruncated,
   }) {
     final result = WebSocketFrame._();
     if (sequence != null) result.sequence = sequence;
@@ -3021,6 +3028,12 @@ class WebSocketFrame extends $pb.GeneratedMessage {
     if (payloadBlobId != null) result.payloadBlobId = payloadBlobId;
     if (payloadTruncated != null) result.payloadTruncated = payloadTruncated;
     if (payloadSize != null) result.payloadSize = payloadSize;
+    if (messageFirstSequence != null)
+      result.messageFirstSequence = messageFirstSequence;
+    if (messageBytes != null) result.messageBytes = messageBytes;
+    if (reassembled != null) result.reassembled = reassembled;
+    if (payloadHexTruncated != null)
+      result.payloadHexTruncated = payloadHexTruncated;
     return result;
   }
 
@@ -3053,6 +3066,14 @@ class WebSocketFrame extends $pb.GeneratedMessage {
     ..a<$fixnum.Int64>(
         10, _omitFieldNames ? '' : 'payloadSize', $pb.PbFieldType.OU6,
         defaultOrMaker: $fixnum.Int64.ZERO)
+    ..a<$fixnum.Int64>(
+        11, _omitFieldNames ? '' : 'messageFirstSequence', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..a<$fixnum.Int64>(
+        12, _omitFieldNames ? '' : 'messageBytes', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..aOB(13, _omitFieldNames ? '' : 'reassembled')
+    ..aOB(14, _omitFieldNames ? '' : 'payloadHexTruncated')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -3169,6 +3190,51 @@ class WebSocketFrame extends $pb.GeneratedMessage {
   $core.bool hasPayloadSize() => $_has(9);
   @$pb.TagNumber(10)
   void clearPayloadSize() => $_clearField(10);
+
+  /// Sequence of the first frame of the message this frame belongs to. Equal
+  /// to `sequence` for standalone frames and message starts. Additive.
+  @$pb.TagNumber(11)
+  $fixnum.Int64 get messageFirstSequence => $_getI64(10);
+  @$pb.TagNumber(11)
+  set messageFirstSequence($fixnum.Int64 value) => $_setInt64(10, value);
+  @$pb.TagNumber(11)
+  $core.bool hasMessageFirstSequence() => $_has(10);
+  @$pb.TagNumber(11)
+  void clearMessageFirstSequence() => $_clearField(11);
+
+  /// Declared payload bytes of the whole message (sum of its fragments).
+  /// Additive.
+  @$pb.TagNumber(12)
+  $fixnum.Int64 get messageBytes => $_getI64(11);
+  @$pb.TagNumber(12)
+  set messageBytes($fixnum.Int64 value) => $_setInt64(11, value);
+  @$pb.TagNumber(12)
+  $core.bool hasMessageBytes() => $_has(11);
+  @$pb.TagNumber(12)
+  void clearMessageBytes() => $_clearField(12);
+
+  /// The message arrived in more than one fragment; the first frame carries
+  /// the complete reassembled payload and the others are metadata/preview only.
+  /// Additive.
+  @$pb.TagNumber(13)
+  $core.bool get reassembled => $_getBF(12);
+  @$pb.TagNumber(13)
+  set reassembled($core.bool value) => $_setBool(12, value);
+  @$pb.TagNumber(13)
+  $core.bool hasReassembled() => $_has(12);
+  @$pb.TagNumber(13)
+  void clearReassembled() => $_clearField(13);
+
+  /// The binary hex search index stopped before the end of the message (64 KiB
+  /// cap); the stored payload itself may still be complete. Additive.
+  @$pb.TagNumber(14)
+  $core.bool get payloadHexTruncated => $_getBF(13);
+  @$pb.TagNumber(14)
+  set payloadHexTruncated($core.bool value) => $_setBool(13, value);
+  @$pb.TagNumber(14)
+  $core.bool hasPayloadHexTruncated() => $_has(13);
+  @$pb.TagNumber(14)
+  void clearPayloadHexTruncated() => $_clearField(14);
 }
 
 class WebSocketFramesResponse extends $pb.GeneratedMessage {
