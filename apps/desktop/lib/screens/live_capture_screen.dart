@@ -7,6 +7,7 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/services.dart';
@@ -35,6 +36,7 @@ import '../src/ui/capture_actions.dart';
 import '../src/ui/capture_filter.dart';
 import '../src/ui/saved_views.dart';
 import '../src/daemon/htk_client.dart';
+import '../src/diagnostics/diagnostics_report.dart';
 import 'body_inspector_view.dart';
 import 'api_client_page.dart';
 import 'capture_filter_bar.dart';
@@ -81,6 +83,8 @@ class LiveCaptureScreen extends StatefulWidget {
     this.appShell,
     this.daemonSupervisor,
     this.appearance,
+    this.diagnosticsDirectory,
+    this.appLogPath,
   });
 
   /// Overridable for tests and for pointing at a different daemon.
@@ -111,6 +115,14 @@ class LiveCaptureScreen extends StatefulWidget {
   /// Overrides `~/.htk/views.json`; tests point this at a temp directory.
   final String? viewsPath;
 
+  /// Where **Export diagnostics** writes. Defaults to `~/Downloads`; tests
+  /// point this at a temp directory.
+  final String? diagnosticsDirectory;
+
+  /// Overrides `~/.htk/app.log` for diagnostics; tests point this at a temp
+  /// file so the report is deterministic.
+  final String? appLogPath;
+
   @override
   State<LiveCaptureScreen> createState() => _LiveCaptureScreenState();
 }
@@ -138,6 +150,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool _orphanProxy = false;
   bool _sessionsOpen = false;
   bool _startingDaemon = false;
+  bool _restartingDaemon = false;
+  String? _restartStatus;
+  String? _restartError;
   bool _onboardingDismissed = false;
   List<PausedRequest> _paused = const [];
   int _pausedCount = 0;
@@ -901,6 +916,14 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         onInvoke: () => unawaited(_retry()),
       ),
       PaletteAction(
+        id: 'restart-daemon',
+        label: 'Restart daemon',
+        group: 'System',
+        icon: HtkIcon.replay,
+        enabled: !_restartingDaemon && !_startingDaemon && !_connecting,
+        onInvoke: () => unawaited(_restartDaemon()),
+      ),
+      PaletteAction(
         id: 'section-devices',
         label: 'Go to Devices',
         group: 'Devices',
@@ -1120,6 +1143,119 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     if (started.started) {
       await _retry();
     }
+  }
+
+  /// Stop an owned daemon, start a fresh one and reconnect. External daemons
+  /// are never signalled; the supervisor result carries that message.
+  Future<void> _restartDaemon() async {
+    if (_restartingDaemon) return;
+    setState(() {
+      _restartingDaemon = true;
+      _restartStatus = null;
+      _restartError = null;
+      _setupError = null;
+    });
+    final DaemonRestartResult result;
+    try {
+      result = await _supervisor.restart();
+    } catch (exception) {
+      if (!mounted) return;
+      setState(() {
+        _restartingDaemon = false;
+        _restartError = 'Could not restart the daemon: $exception';
+        _restartStatus = _restartError;
+      });
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _restartingDaemon = false;
+      _restartStatus = result.message;
+      // An external daemon is a clear refusal, not a failure: keep the notice
+      // neutral and reserve the danger color for real restart errors.
+      _restartError = result.restarted || result.external
+          ? null
+          : result.message;
+    });
+    if (!result.restarted) return;
+    _supervisorRetried = false;
+    unawaited(_loadDaemonVersion());
+    await _retry();
+  }
+
+  /// Everything the Diagnostics block reports. Reads the settings document and
+  /// log tails lazily when the user copies or exports.
+  Future<DiagnosticsReport> _buildDiagnosticsReport() async {
+    final source = _source;
+    final daemon = source?.daemon;
+    final supervisor = _supervisor;
+    final home = Platform.environment['HOME'];
+
+    String? settingsJson;
+    String? settingsError;
+    if (source?.connected == true) {
+      try {
+        settingsJson = await source!.client.getSettings();
+      } catch (exception) {
+        settingsError = '$exception';
+      }
+    } else {
+      settingsError = 'not connected to the daemon';
+    }
+
+    final ownership = supervisor.ownership;
+    final state = switch (ownership) {
+      DaemonOwnership.owned => 'Managed by HTK (pid ${supervisor.pid ?? '?'})',
+      DaemonOwnership.external => 'External (started outside HTK)',
+      DaemonOwnership.none => switch (supervisor.phase) {
+        DaemonSupervisorPhase.starting => 'Starting',
+        DaemonSupervisorPhase.failed => 'Failed',
+        DaemonSupervisorPhase.stopped => 'Stopped',
+        _ => 'Not running',
+      },
+    };
+    final storePath = daemon?.storePath.isNotEmpty == true
+        ? daemon!.storePath
+        : home == null || home.isEmpty
+        ? 'unknown'
+        : '$home/.htk/store';
+
+    return DiagnosticsReport(
+      generatedAt: DateTime.now(),
+      appVersion: htkAppVersion,
+      appBuild: htkAppBuildNumber,
+      daemonVersion: _daemonVersion,
+      daemonState: state,
+      daemonPid: supervisor.pid,
+      connected: source?.connected ?? false,
+      reconnecting: source?.reconnecting ?? false,
+      recording: source?.recording ?? false,
+      sessionId: source?.activeSessionId ?? source?.sessionId,
+      sessionCount: source?.sessions.length ?? 0,
+      rowCount: source?.rows.length ?? 0,
+      pausedCount: _pausedCount,
+      droppedEvents: source?.droppedEvents ?? 0,
+      grpcEndpoint:
+          '${supervisor.host ?? '127.0.0.1'}:${supervisor.port ?? 8090}',
+      proxyEndpoint: daemon == null
+          ? null
+          : '${daemon.proxyHost}:${daemon.proxyPort}',
+      h3Endpoint: daemon?.h3Address,
+      paths: {
+        'App log': widget.appLogPath ?? defaultAppLogPath,
+        'Daemon log': supervisor.logPath,
+        'Store': storePath,
+        'CA certificate': daemon == null || daemon.caPath.isEmpty
+            ? 'not reported'
+            : daemon.caPath,
+        'Saved views': _viewsStore.path,
+      },
+      settingsJson: settingsJson,
+      settingsError: settingsError,
+      appLogPath: widget.appLogPath ?? defaultAppLogPath,
+      daemonLogPath: supervisor.logPath,
+      home: home,
+    );
   }
 
   @override
@@ -1968,6 +2104,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           onRefresh: _refreshSystem,
           onClose: _showCapture,
           embedded: true,
+          restartBusy: _restartingDaemon,
+          restartStatus: _restartStatus,
+          restartError: _restartError,
+          onRestartDaemon: () => unawaited(_restartDaemon()),
         );
       case _Section.devices:
         return const _DevicesPage();
@@ -1985,6 +2125,12 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           daemonManaged: _supervisor.owned,
           daemonPid: _supervisor.pid,
           appearance: _appearance,
+          buildDiagnostics: _buildDiagnosticsReport,
+          diagnosticsDirectory: widget.diagnosticsDirectory,
+          restartBusy: _restartingDaemon,
+          restartStatus: _restartStatus,
+          restartError: _restartError,
+          onRestartDaemon: () => unawaited(_restartDaemon()),
         );
     }
   }
@@ -2122,33 +2268,29 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         ],
         Expanded(
           child: rows.isEmpty
-              ? _EmptyState(
-                  title: source.searching
-                      ? 'No matches'
-                      : paused
-                      ? 'Capture paused'
-                      : 'Waiting for traffic',
-                  detail: source.searching
-                      ? 'Nothing stored matches that query yet.'
-                      : paused
-                      ? 'Recording is paused. Resume to capture new traffic.'
-                      : 'Send a request through the proxy to see it here.',
-                  action: source.searching
-                      ? HtkButton(
-                          label: 'Clear search',
-                          kind: HtkButtonKind.outline,
-                          onPressed: _clearSearch,
-                        )
-                      : paused
-                      ? HtkButton(
+              ? (paused
+                    ? _EmptyState(
+                        title: 'Capture paused',
+                        detail: 'Recording is paused. Resume to capture new traffic.',
+                        action: HtkButton(
                           key: const ValueKey('resume-capture'),
                           label: 'Resume',
                           icon: HtkIcon.play,
                           kind: HtkButtonKind.signal,
                           onPressed: () => unawaited(source.resume()),
-                        )
-                      : null,
-                )
+                        ),
+                      )
+                    : source.searching
+                    ? _EmptyState(
+                        title: 'No matches',
+                        detail: 'Nothing stored matches that query yet.',
+                        action: HtkButton(
+                          label: 'Clear search',
+                          kind: HtkButtonKind.outline,
+                          onPressed: _clearSearch,
+                        ),
+                      )
+                    : _buildTrafficEmpty(source, proxyOn: proxyOn))
               : filtered != null && filtered.isEmpty
               ? _EmptyState(
                   title: 'No requests match the filters',
@@ -2195,6 +2337,87 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                 ),
         ),
       ],
+    );
+  }
+
+  /// The empty capture pane when setup is done (Waiting for traffic) or when
+  /// the user dismissed onboarding while the CA/proxy are still incomplete.
+  /// The compact strip always offers **Open setup**, so Skip/Dismiss is
+  /// reversible without hunting through the rail.
+  Widget _buildTrafficEmpty(LiveCaptureSource source, {required bool proxyOn}) {
+    final c = HtkTheme.of(context).c;
+    final needsTrust = (_trusted ?? false) != true;
+    final needsProxy = !proxyOn;
+    final openSetup = HtkButton(
+      key: const ValueKey('empty-open-setup'),
+      label: 'Open setup',
+      icon: HtkIcon.settings,
+      kind: needsTrust || needsProxy
+          ? HtkButtonKind.outline
+          : HtkButtonKind.quiet,
+      onPressed: () => unawaited(_openSystem()),
+    );
+    if (!needsTrust && !needsProxy) {
+      return _EmptyState(
+        title: 'Waiting for traffic',
+        detail: 'Send a request through the proxy to see it here.',
+        action: openSetup,
+      );
+    }
+
+    final detail = _service == null
+        ? 'No primary network service was found. Open setup to check the '
+              'proxy and certificate, or send a request through the proxy.'
+        : switch ((needsTrust, needsProxy)) {
+            (true, true) =>
+              'Trust the CA and enable the system proxy, or send a request '
+                  'through the proxy to see it here.',
+            (true, false) =>
+              'Trust the certificate to capture HTTPS, or send a request '
+                  'through the proxy to see it here.',
+            _ =>
+              'Enable the system proxy, or send a request through the proxy, '
+                  'to see traffic here.',
+          };
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(HtkSpace.x3),
+        child: Container(
+          key: const ValueKey('capture-ready-strip'),
+          constraints: const BoxConstraints(maxWidth: 560),
+          padding: const EdgeInsets.all(HtkSpace.x3),
+          decoration: BoxDecoration(
+            color: c.surface,
+            border: Border.all(color: c.hairline),
+            borderRadius: const BorderRadius.all(HtkRadius.panel),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              HtkGlyph(HtkIcon.logo, size: 20, color: c.signal),
+              const SizedBox(width: HtkSpace.x3),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Capture is ready',
+                      style: HtkType.bodyMedium.copyWith(color: c.textPrimary),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      detail,
+                      style: HtkType.numeric.copyWith(color: c.textTertiary),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: HtkSpace.x3),
+              openSetup,
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -3851,6 +4074,10 @@ class _SetupOverlay extends StatelessWidget {
     required this.onRefresh,
     required this.onClose,
     this.embedded = false,
+    this.restartBusy = false,
+    this.restartStatus,
+    this.restartError,
+    this.onRestartDaemon,
   });
 
   final String? service;
@@ -3867,6 +4094,13 @@ class _SetupOverlay extends StatelessWidget {
   /// Fills the content area as the System page instead of a modal dialog.
   final bool embedded;
 
+  /// Restart is a supervisor operation owned by the screen; the System page
+  /// only renders its state.
+  final bool restartBusy;
+  final String? restartStatus;
+  final String? restartError;
+  final VoidCallback? onRestartDaemon;
+
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
@@ -3882,6 +4116,38 @@ class _SetupOverlay extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        _SetupRow(
+          title: 'Daemon process',
+          value: target,
+          status: restartBusy
+              ? 'Restarting'
+              : daemon == null
+              ? 'Offline'
+              : 'Running',
+          statusColor: restartBusy
+              ? c.warn
+              : daemon == null
+              ? c.textTertiary
+              : c.signal,
+          action: HtkButton(
+            key: const ValueKey('system-restart-daemon'),
+            label: restartBusy ? 'Restarting…' : 'Restart daemon',
+            icon: HtkIcon.replay,
+            kind: HtkButtonKind.outline,
+            onPressed: restartBusy ? null : onRestartDaemon,
+          ),
+        ),
+        if (restartStatus != null) ...[
+          const SizedBox(height: HtkSpace.x1),
+          Text(
+            restartStatus!,
+            key: const ValueKey('system-restart-status'),
+            style: HtkType.numeric.copyWith(
+              color: restartError == null ? c.textSecondary : c.danger,
+            ),
+          ),
+        ],
+        const SizedBox(height: HtkSpace.x4),
         _SetupRow(
           title: 'System proxy',
           value: service == null
@@ -4198,6 +4464,12 @@ class _SettingsPage extends StatefulWidget {
     required this.daemonManaged,
     required this.daemonPid,
     required this.appearance,
+    this.buildDiagnostics,
+    this.diagnosticsDirectory,
+    this.restartBusy = false,
+    this.restartStatus,
+    this.restartError,
+    this.onRestartDaemon,
   });
 
   final String? proxyHost;
@@ -4212,6 +4484,17 @@ class _SettingsPage extends StatefulWidget {
   final bool daemonManaged;
   final int? daemonPid;
   final AppearanceController appearance;
+
+  /// Builds a redacted report on demand; null in embedded previews.
+  final Future<DiagnosticsReport> Function()? buildDiagnostics;
+
+  /// Where **Export diagnostics** writes; defaults to `~/Downloads`.
+  final String? diagnosticsDirectory;
+
+  final bool restartBusy;
+  final String? restartStatus;
+  final String? restartError;
+  final VoidCallback? onRestartDaemon;
 
   @override
   State<_SettingsPage> createState() => _SettingsPageState();
@@ -4232,8 +4515,11 @@ class _SettingsPageState extends State<_SettingsPage> {
   bool _h3Push = true;
   bool _loading = false;
   bool _saving = false;
+  bool _diagnosticsBusy = false;
   String? _error;
   String? _status;
+  String? _diagnosticsStatus;
+  String? _diagnosticsError;
 
   @override
   void initState() {
@@ -4303,6 +4589,65 @@ class _SettingsPageState extends State<_SettingsPage> {
       setState(() {
         _loading = false;
         _error = 'Could not load settings: $exception';
+      });
+    }
+  }
+
+  /// Copy a redacted report to the clipboard. File reads happen before the
+  /// status update, never during build.
+  Future<void> _copyDiagnostics() async {
+    final build = widget.buildDiagnostics;
+    if (build == null || _diagnosticsBusy) return;
+    setState(() {
+      _diagnosticsBusy = true;
+      _diagnosticsStatus = null;
+      _diagnosticsError = null;
+    });
+    try {
+      final report = await build();
+      final text = await report.render();
+      await Clipboard.setData(ClipboardData(text: text));
+      if (!mounted) return;
+      setState(() {
+        _diagnosticsBusy = false;
+        _diagnosticsStatus = 'Diagnostics copied to the clipboard.';
+      });
+    } catch (exception) {
+      if (!mounted) return;
+      setState(() {
+        _diagnosticsBusy = false;
+        _diagnosticsError = 'Could not copy diagnostics: $exception';
+      });
+    }
+  }
+
+  /// Write the redacted report next to the user's other HTK exports.
+  Future<void> _exportDiagnostics() async {
+    final build = widget.buildDiagnostics;
+    if (build == null || _diagnosticsBusy) return;
+    setState(() {
+      _diagnosticsBusy = true;
+      _diagnosticsStatus = null;
+      _diagnosticsError = null;
+    });
+    try {
+      final report = await build();
+      final text = await report.render();
+      final path = await writeDiagnosticsFile(
+        directory: widget.diagnosticsDirectory ?? defaultDiagnosticsDirectory(),
+        generatedAt: report.generatedAt,
+        text: text,
+      );
+      if (!mounted) return;
+      setState(() {
+        _diagnosticsBusy = false;
+        _diagnosticsStatus = 'Saved $path';
+      });
+    } catch (exception) {
+      if (!mounted) return;
+      setState(() {
+        _diagnosticsBusy = false;
+        _diagnosticsError = 'Could not export diagnostics: $exception';
       });
     }
   }
@@ -4462,6 +4807,114 @@ class _SettingsPageState extends State<_SettingsPage> {
                             ? c.signal
                             : c.textTertiary,
                       ),
+                      const SizedBox(height: HtkSpace.x4),
+                      Text(
+                        'Daemon control',
+                        style: HtkType.title.copyWith(color: c.textPrimary),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Restart stops the daemon this app started, starts a '
+                        'fresh one and reconnects. A daemon started outside '
+                        'HTK is never stopped.',
+                        style: HtkType.body.copyWith(color: c.textTertiary),
+                      ),
+                      const SizedBox(height: HtkSpace.x3),
+                      Row(
+                        children: [
+                          HtkButton(
+                            key: const ValueKey('settings-restart-daemon'),
+                            label: widget.restartBusy
+                                ? 'Restarting…'
+                                : 'Restart daemon',
+                            icon: HtkIcon.replay,
+                            kind: HtkButtonKind.outline,
+                            onPressed:
+                                widget.restartBusy ||
+                                    widget.onRestartDaemon == null
+                                ? null
+                                : widget.onRestartDaemon,
+                          ),
+                          if (widget.restartBusy) ...[
+                            const SizedBox(width: HtkSpace.x2),
+                            const HtkSpinner(
+                              key: ValueKey('settings-restart-spinner'),
+                              size: 12,
+                            ),
+                          ],
+                        ],
+                      ),
+                      if (widget.restartStatus != null) ...[
+                        const SizedBox(height: HtkSpace.x1),
+                        Text(
+                          widget.restartStatus!,
+                          key: const ValueKey('settings-restart-status'),
+                          style: HtkType.numeric.copyWith(
+                            color: widget.restartError == null
+                                ? c.textSecondary
+                                : c.danger,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: HtkSpace.x4),
+                      Text(
+                        'Diagnostics',
+                        style: HtkType.title.copyWith(color: c.textPrimary),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Copy a report for a bug report, or save it to '
+                        '~/Downloads. Tokens, cookies, passwords and other '
+                        'credential values are redacted; logs are capped at the '
+                        'last 200 lines.',
+                        style: HtkType.body.copyWith(color: c.textTertiary),
+                      ),
+                      const SizedBox(height: HtkSpace.x3),
+                      Row(
+                        children: [
+                          HtkButton(
+                            key: const ValueKey('settings-copy-diagnostics'),
+                            label: _diagnosticsBusy
+                                ? 'Preparing…'
+                                : 'Copy diagnostics',
+                            icon: HtkIcon.copy,
+                            kind: HtkButtonKind.outline,
+                            onPressed:
+                                _diagnosticsBusy ||
+                                    widget.buildDiagnostics == null
+                                ? null
+                                : () => unawaited(_copyDiagnostics()),
+                          ),
+                          const SizedBox(width: HtkSpace.x2),
+                          HtkButton(
+                            key: const ValueKey('settings-export-diagnostics'),
+                            label: 'Export diagnostics',
+                            icon: HtkIcon.folder,
+                            kind: HtkButtonKind.outline,
+                            onPressed:
+                                _diagnosticsBusy ||
+                                    widget.buildDiagnostics == null
+                                ? null
+                                : () => unawaited(_exportDiagnostics()),
+                          ),
+                        ],
+                      ),
+                      if (_diagnosticsStatus != null) ...[
+                        const SizedBox(height: HtkSpace.x1),
+                        Text(
+                          _diagnosticsStatus!,
+                          key: const ValueKey('settings-diagnostics-status'),
+                          style: HtkType.numeric.copyWith(color: c.signal),
+                        ),
+                      ],
+                      if (_diagnosticsError != null) ...[
+                        const SizedBox(height: HtkSpace.x1),
+                        Text(
+                          _diagnosticsError!,
+                          key: const ValueKey('settings-diagnostics-error'),
+                          style: HtkType.numeric.copyWith(color: c.danger),
+                        ),
+                      ],
                       const SizedBox(height: HtkSpace.x4),
                       Text(
                         'Appearance',

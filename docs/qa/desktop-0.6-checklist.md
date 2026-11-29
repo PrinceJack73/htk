@@ -17,7 +17,7 @@ must be reverted.
 - [ ] **Q0.2** Quit and relaunch; resize/move the window first.
   Expected: the previous frame is restored and clamped on-screen.
 - [ ] **Q0.3** Open **Settings** → About.
-  Expected: app version `0.6.0+7`, daemon version `0.6.0`, and the daemon/CA/store
+  Expected: app version `0.6.3+10`, daemon version `0.6.3`, and the daemon/CA/store
   paths are visible.
 
 ## 1. Capture and HTTPS
@@ -290,7 +290,41 @@ must be reverted.
   Expected: the owned daemon stops, the proxy is disabled when the app enabled it,
   and no orphan `htk` process remains.
 
-## 16. Gates (record before sign-off)
+## 16. Diagnostics, restart and empty states
+
+- [ ] **D1** Open **Settings → Diagnostics** and press **Copy diagnostics**.
+  Expected: a status confirms the copy; the clipboard report names the app/daemon
+  versions, OS, daemon ownership/pid, connection and session, endpoints, counts,
+  paths and the settings JSON. Credential-named settings are `[redacted]`, bearer/
+  cookie/token/password text in the log tails is scrubbed, and HOME paths are
+  shown as `~`. `~/.htk/app.log` and `~/.htk/daemon.managed.log` contribute at
+  most their last 200 lines each.
+- [ ] **D2** Press **Export diagnostics**.
+  Expected: `~/Downloads/htk-diagnostics-<UTC>.txt` is written with the same
+  content and the page shows the saved path. The app stays responsive while the
+  report is prepared.
+- [ ] **D3** Rename `~/.htk/app.log` away, then copy diagnostics again; repeat with
+  a log larger than 256 KiB.
+  Expected: copying still succeeds, the missing log section is explicit, and the
+  large log is truncated by bytes/lines rather than blocking or exhausting memory.
+- [ ] **D4** With the bundled/managed daemon running, press **Restart daemon** in
+  Settings and observe System.
+  Expected: a spinner/disabled state, the pid changes, the process restarts once,
+  the app reconnects, and the status names the new daemon. No second daemon is
+  spawned.
+- [ ] **D5** Start `htk daemon --grpc 127.0.0.1:8090` yourself (quit the app's
+  daemon first), connect, then press **Restart daemon**.
+  Expected: a clear “started outside HTK” message; the external process survives,
+  the app does not reconnect-loop or kill it, and **Retry** remains available.
+- [ ] **D6** On a first run with the CA/proxy incomplete, press **Skip**.
+  Expected: a compact **Capture is ready** strip explains the missing step and
+  offers **Open setup**, which returns to System. With CA/proxy complete the
+  empty state is **Waiting for traffic**, also with an **Open setup** action.
+- [ ] **D7** Cold-start the app while the daemon is still binding.
+  Expected: the connect panel shows **Connecting** with the spinner instead of
+  flashing the first gRPC error, then lands on capture.
+
+## 17. Gates (record before sign-off)
 
 - [ ] `cargo fmt --check`
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`

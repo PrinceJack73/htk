@@ -347,6 +347,76 @@ void main() {
     });
   });
 
+  group('restart', () {
+    test('restarts an owned daemon and starts a fresh process', () async {
+      final root = Directory.systemTemp.createTempSync('htk-restart-action');
+      addTearDown(() => root.deleteSync(recursive: true));
+      final binary = File('${root.path}/htk')..writeAsStringSync('#!/bin/sh\n');
+      final processes = <_FakeProcess>[];
+      final supervisor = DaemonSupervisor(
+        resolvedExecutable: '${root.path}/htk_desktop',
+        environment: {'HOME': root.path, 'HTK_BIN': binary.path},
+        home: root.path,
+        readinessPollInterval: const Duration(milliseconds: 1),
+        probePort: (_, _) async =>
+            processes.isNotEmpty && !processes.last.exited,
+        startProcess: (_, _) async {
+          final process = _FakeProcess(500 + processes.length);
+          processes.add(process);
+          return process;
+        },
+        logPath: '${root.path}/daemon.managed.log',
+      );
+      addTearDown(supervisor.dispose);
+
+      final first = await supervisor.ensureRunning(port: 8097);
+      expect(first.owned, isTrue);
+      final firstPid = supervisor.pid;
+      expect(processes, hasLength(1));
+
+      final result = await supervisor.restart(port: 8097);
+
+      expect(result.restarted, isTrue);
+      expect(result.owned, isTrue);
+      expect(result.external, isFalse);
+      expect(processes, hasLength(2));
+      expect(processes.first.signals, contains(ProcessSignal.sigterm));
+      expect(supervisor.pid, isNot(firstPid));
+      expect(supervisor.ownership, DaemonOwnership.owned);
+      expect(supervisor.phase, DaemonSupervisorPhase.runningOwned);
+      expect(supervisor.restartCount, 0);
+    });
+
+    test('never kills an external daemon', () async {
+      var starts = 0;
+      final supervisor = DaemonSupervisor(
+        resolvedExecutable: '/Applications/HTK.app/Contents/MacOS/htk_desktop',
+        environment: {'HOME': '/tmp/none'},
+        home: '/tmp/none',
+        probePort: (_, _) async => true,
+        startProcess: (_, _) async {
+          starts++;
+          throw StateError('must not spawn');
+        },
+        logPath: '${Directory.systemTemp.path}/htk-test-restart-unused.log',
+      );
+      addTearDown(supervisor.dispose);
+
+      await supervisor.ensureRunning(host: '127.0.0.1', port: 8098);
+      expect(supervisor.ownership, DaemonOwnership.external);
+
+      final result = await supervisor.restart(port: 8098);
+
+      expect(result.restarted, isFalse);
+      expect(result.external, isTrue);
+      expect(result.message, contains('outside HTK'));
+      expect(result.message, contains('does not stop external daemons'));
+      expect(starts, 0);
+      expect(supervisor.ownership, DaemonOwnership.external);
+      expect(supervisor.phase, DaemonSupervisorPhase.runningExternal);
+    });
+  });
+
   group('versions and shutdown', () {
     test('parses the binary --version output', () async {
       final root = Directory.systemTemp.createTempSync('htk-version');
