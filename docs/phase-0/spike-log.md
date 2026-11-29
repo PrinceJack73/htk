@@ -11,6 +11,45 @@ Recorded measurements and findings. Update after every spike run.
 | Flutter / Dart | 3.50.1 / 3.14.0 |
 | Date | 2026-11-28 |
 
+## S1v — Async HTTP body blobs and h1 request trailers: **PASS**
+
+- **Bodies off the proxy task.** `CaptureBus::put_body` now only hashes the body (SHA-256), does a
+  best-effort store dedupe (`Store::try_blob_ref`, skips when the store lock is busy), suppresses
+  duplicates already in flight, copies the bytes into a bounded queue and returns the final `BlobRef`.
+  A dedicated body writer (64 bodies / 256 MiB, coalescing 16 per commit) zstd-compresses, writes the
+  blob file and inserts the `blobs` row on `spawn_blocking`. `flush`, `flush_blocking` and shutdown
+  drain it; a full queue drops the capture, counts it in `dropped_bodies()` and warns at most once per
+  second, while the exchange keeps its real `request_body_bytes`/`response_body_bytes` and simply has
+  no body ref.
+- **Compression policy.** The ref must name the representation before the write, so the policy depends
+  only on size: raw below 256 B, zstd at or above. The writer stores exactly what the ref advertises;
+  the trade-off is that incompressible bodies above 256 B do not fall back to raw. Existing rows win:
+  a body stored earlier by replay/HAR still reports the compression on disk.
+- **Reader wait.** `CaptureBus::get_blob_range` retries once after waiting up to 3 s for an in-flight
+  body, because exchange rows can be committed before their blob. Direct `Store` users are unchanged.
+  The writer marks bodies finished from its blocking commit thread, so the wait does not depend on the
+  caller's runtime being free.
+- **h1 trailer fix.** An h2 client that declares `Content-Length` and then sends trailers used to lose
+  them on an h1 upstream. The streaming path now re-frames the h1 request as `Transfer-Encoding:
+  chunked` (dropping `Content-Length`) whenever trailers may follow; when the whole body arrived in the
+  peeked DATA frame with END_STREAM (no trailers) `Content-Length` is kept. h2 upstreams keep the
+  declared length and use `send_trailers` either way.
+- **Measured (release, shared laptop).** Caller-side body write for 1 KiB bodies: p50 **91.5 µs →
+  9.6 µs**, p95 **252 µs → 52 µs**, p99 **846 µs → 81 µs** (temporary A/B harness; `Store::put_blob`
+  vs `CaptureBus::put_body`, 1,000 bodies). Loopback bench (JSONL capture, 1 KiB responses, no bodies
+  captured): 0 ms c32 4k → proxied p50 1.44–1.47 ms, ~21–22k req/s; 20 ms c16 2k → p50 overhead
+  **+4.8% (INFO)** and **+3.4/+3.5/+5.1% across three warn runs**, ~640 req/s. Scale test unchanged:
+  50k exchanges 2.9–3.1 s, page 2.7–2.8 ms, FTS 147 ms, 10k frame rows 20.5–20.7 ms.
+- Verified: new capture tests (return-before-write, both compression policies, dedupe with a one-slot
+  queue, count/byte shedding, in-flight reader wait, `Drop` drain) and proxy integration tests (a
+  512 KiB upload fetched through the live event before a flush; h2 `Content-Length`+trailers to an h1
+  origin, with and without trailers). `cargo test --workspace` 146 passed, 1 ignored (scale);
+  `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --check` clean.
+- Caveats: the proxy task still hashes and copies each body under `max_body_bytes`; a full body queue
+  loses captures (visible via `dropped_bodies()`); `get_blob_range` blocks its thread for up to 3 s and
+  should be called from `spawn_blocking` on a current-thread runtime; h2→h1 uploads larger than one
+  DATA frame use chunked framing even without trailers (h2 gives no advance trailer signal).
+
 ## S1t — Request-body streaming end to end: **PASS**
 
 - **Decision before the body is read.** Both client paths collect `matching_rules(method, host, path)` first
@@ -23,17 +62,19 @@ Recorded measurements and findings. Update after every spike run.
   otherwise.
 - **HTTP/2 client.** The first DATA frame is peeked (a bodyless request falls back to the buffered path),
   then DATA streams to the origin with capacity waits; h2 upstream accepts it as DATA and request trailers
-  via `send_trailers`, h1 upstream gets chunked framing (or `Content-Length` when the client declared one).
+  via `send_trailers`, h1 upstream gets chunked framing (or `Content-Length` when the client declared one and
+  no trailers can follow; see S1v).
 - **Capture.** A bounded tee keeps at most `max_body_bytes` of the decoded payload. Over the cap the bytes
   stop being retained but the upload continues; `request_body_bytes` still reports the full length and no
-  body blob is stored. Under the cap the body is stored through the existing `put_body` after the upload.
+  body blob is stored. Under the cap the body is stored through `put_body` after the upload (asynchronously
+  since S1v).
 - Verified: 8 MiB h1→h1 `Content-Length` upload with a 1 KiB cap (origin got 8 MiB, capture had no body,
   `request_body_bytes` = 8 MiB); 2 MiB chunked upload with trailers forwarded; 4 MiB h1→h2; 3 MiB h2→h1 and
   h2→h2. Body-rewrite and request-breakpoint tests still buffer and behave exactly as before.
   `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test --workspace` 125 passed.
-- Caveats: an h2 client that declares `Content-Length` *and* sends trailers loses the trailers on an h1
-  upstream (h1 cannot express both; h2 upstream keeps them). Request bodies are stored one exchange at a
-  time after upload rather than before it starts.
+- Caveats: at the time an h2 client that declared `Content-Length` *and* sent trailers lost the trailers
+  on an h1 upstream (fixed in S1v: chunked re-framing); request bodies were stored one exchange at a time
+  after upload rather than before it started.
 
 ## S1s3 — Breakpoint badge, auto-open and configurable timeout: **PASS**
 
@@ -560,8 +601,8 @@ Known limit: `Expect: 100-continue` is still unhandled, and chunked trailers are
 - `record()` p99: **4216 µs → 22.5 µs** (JSONL) and **8355 µs → 14.3 µs** (SQLite, 32-thread harness).
 - End-to-end loopback p50/throughput unchanged within host noise (host was heavily loaded); the tail lived in
   `record()`, which is now sub-microsecond. Written up in `docs/phase-1/batching.md`.
-- Follow-ups: `put_body` is still synchronous on the request path; no signal handler, so SIGINT can lose up to
-  one batch.
+- Follow-ups at the time: `put_body` was still synchronous on the request path (moved to the async body
+  writer in S1v); no signal handler, so SIGINT could lose up to one batch.
 
 ## S1i — Session control: **PASS**
 

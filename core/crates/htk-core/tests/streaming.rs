@@ -31,7 +31,7 @@ async fn h1_client_streams_large_content_length_upload() {
     init_crypto();
     let dir = temp_dir("stream-h1-length");
     let (origin_addr, seen) = start_h1_origin().await;
-    let proxy_addr = start_proxy(&dir, None, None, MAX_BODY).await;
+    let (proxy_addr, _capture) = start_proxy(&dir, None, None, MAX_BODY).await;
 
     const LEN: usize = 8 * 1024 * 1024;
     let request = format!(
@@ -66,7 +66,7 @@ async fn h1_client_streams_chunked_upload_with_trailers() {
     init_crypto();
     let dir = temp_dir("stream-h1-chunked");
     let (origin_addr, seen) = start_h1_origin().await;
-    let proxy_addr = start_proxy(&dir, None, None, MAX_BODY).await;
+    let (proxy_addr, _capture) = start_proxy(&dir, None, None, MAX_BODY).await;
 
     const CHUNK: usize = 16 * 1024;
     const CHUNKS: usize = 128;
@@ -133,7 +133,7 @@ async fn h1_client_streams_large_upload_to_h2_origin() {
     let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
     let (origin_addr, seen) = start_h2_origin(Arc::clone(&origin_ca)).await;
     let upstream_tls = trust_origin(&origin_ca);
-    let proxy_addr = start_proxy(&dir, None, Some(upstream_tls), MAX_BODY).await;
+    let (proxy_addr, _capture) = start_proxy(&dir, None, Some(upstream_tls), MAX_BODY).await;
 
     const LEN: usize = 4 * 1024 * 1024;
     let request = format!(
@@ -168,7 +168,7 @@ async fn body_rewrite_rule_still_buffers_and_rewrites() {
                  "request_body":"replacement"}]}"#,
         )
         .expect("save rules");
-    let proxy_addr = start_proxy(&dir, Some(Arc::new(rules)), None, MAX_BODY).await;
+    let (proxy_addr, _capture) = start_proxy(&dir, Some(Arc::new(rules)), None, MAX_BODY).await;
 
     let request = format!(
         "POST http://127.0.0.1:{}/upload HTTP/1.1\r\nHost: 127.0.0.1\r\n\
@@ -191,6 +191,57 @@ async fn body_rewrite_rule_still_buffers_and_rewrites() {
     let exchange = wait_for_exchange(dir.join("store"), "/upload").await;
     assert_eq!(exchange.request_body_bytes, 11);
     assert!(exchange.request_body.is_some());
+}
+
+/// A captured body is readable through the capture bus as soon as the live
+/// exchange event arrives, even if the body writer has not committed it yet:
+/// `get_blob_range` waits for the in-flight body. This is the UI/gRPC path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn captured_bodies_are_fetchable_immediately() {
+    init_crypto();
+    let dir = temp_dir("stream-body-fetch");
+    let (origin_addr, _seen) = start_h1_origin().await;
+    const LIMIT: usize = 1024 * 1024;
+    let (proxy_addr, capture) = start_proxy(&dir, None, None, LIMIT).await;
+    let mut events = capture.subscribe();
+
+    const LEN: usize = 512 * 1024;
+    let request = format!(
+        "POST http://127.0.0.1:{}/fetch HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Content-Length: {LEN}\r\nConnection: close\r\n\r\n",
+        origin_addr.port()
+    );
+    let upload = tokio::spawn(async move { upload(&proxy_addr, request, b'u', LEN).await });
+
+    let exchange = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Ok(exchange) if exchange.url.ends_with("/fetch") => return exchange,
+                Ok(_) => {}
+                Err(error) => panic!("capture event stream failed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("exchange event");
+    assert_eq!(exchange.request_body_bytes, LEN);
+
+    let request_body = exchange.request_body.expect("request body ref");
+    assert_eq!(request_body.size, LEN as u64);
+    let fetched = capture
+        .get_blob_range(&request_body.id, 0, request_body.size)
+        .expect("request body readable");
+    assert_eq!(fetched.len(), LEN);
+    assert!(fetched.iter().all(|byte| *byte == b'u'));
+
+    let response_body = exchange.response_body.expect("response body ref");
+    assert_eq!(
+        capture.get_blob_range(&response_body.id, 0, response_body.size),
+        Some(b"ok".to_vec())
+    );
+
+    let response = upload.await.expect("upload task");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
 }
 
 /// Write `request` then `len` copies of `byte`, and read the response to EOF.
@@ -366,7 +417,7 @@ async fn start_proxy(
     rules: Option<Arc<htk_core::RuleStore>>,
     upstream_tls: Option<Arc<rustls::ClientConfig>>,
     max_body_bytes: usize,
-) -> SocketAddr {
+) -> (SocketAddr, CaptureBus) {
     let probe = TcpListener::bind("127.0.0.1:0").await.expect("reserve");
     let addr = probe.local_addr().expect("addr");
     drop(probe);
@@ -374,6 +425,7 @@ async fn start_proxy(
     let ca = Arc::new(Ca::load_or_create(&dir.join("mitm-ca")).expect("MITM CA"));
     let capture = CaptureBus::open_with_store(&dir.join("capture.jsonl"), &dir.join("store"))
         .expect("capture");
+    let bus = capture.clone();
 
     tokio::spawn(async move {
         let _ = htk_core::run(ProxyConfig {
@@ -392,7 +444,7 @@ async fn start_proxy(
 
     for _ in 0..200 {
         if TcpStream::connect(addr).await.is_ok() {
-            return addr;
+            return (addr, bus);
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

@@ -285,9 +285,9 @@ where
         let applied = early_actions.take().expect("streaming rules");
         is_upgrade = false;
         let framing = if chunked {
-            StreamingFraming::Chunked
+            StreamingFraming::chunked()
         } else {
-            StreamingFraming::Length(content_length)
+            StreamingFraming::length(content_length)
         };
 
         // Connect first: the origin sees the request head while the body is
@@ -2135,11 +2135,41 @@ where
 
 /// How the client framed the request body that is being streamed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreamingFraming {
-    /// `Content-Length` bytes follow.
-    Length(usize),
-    /// Chunked framing, length unknown until the terminating chunk.
-    Chunked,
+struct StreamingFraming {
+    /// Body length the client declared, when it announced one. Kept for h2
+    /// upstreams even when the h1 upstream is re-framed as chunked.
+    length: Option<usize>,
+    /// The h1 upstream must use `Transfer-Encoding: chunked`: the client sent
+    /// chunked, or trailers may follow an h2 `Content-Length` body (h2 can
+    /// express both, h1 cannot).
+    h1_chunked: bool,
+}
+
+impl StreamingFraming {
+    /// `Content-Length` known and no trailers possible.
+    const fn length(length: usize) -> Self {
+        Self {
+            length: Some(length),
+            h1_chunked: false,
+        }
+    }
+
+    /// Length unknown/chunked.
+    const fn chunked() -> Self {
+        Self {
+            length: None,
+            h1_chunked: true,
+        }
+    }
+
+    /// `Content-Length` known, but an h2 client may still append trailers:
+    /// h1 gets chunked framing so they can be forwarded.
+    const fn length_with_trailers(length: usize) -> Self {
+        Self {
+            length: Some(length),
+            h1_chunked: true,
+        }
+    }
 }
 
 /// Keeps a bounded copy of a streamed body for capture. Once the cap is
@@ -2269,7 +2299,9 @@ impl StreamingBody {
                     .map_err(|_| anyhow!("upstream write timed out"))??;
                 } else {
                     if !trailers.is_empty() {
-                        // A Content-Length body cannot carry h1 trailers.
+                        // Defensive: a length-framed request cannot carry h1
+                        // trailers. The h2 client path selects chunked framing
+                        // whenever trailers may follow a Content-Length body.
                         debug!(
                             trailers = trailers.len(),
                             "dropped request trailers for length-framed h1 upstream"
@@ -2314,11 +2346,8 @@ async fn open_streaming(
         port,
     };
     let origin_tls = config.origin_tls()?;
-    let body_length = match framing {
-        StreamingFraming::Length(length) => Some(length),
-        StreamingFraming::Chunked => None,
-    };
-    let h1_chunked = framing == StreamingFraming::Chunked;
+    let body_length = framing.length;
+    let h1_chunked = framing.h1_chunked;
 
     if tls {
         if let Some(sender) = config.pool.h2(&key) {
@@ -2462,60 +2491,57 @@ where
     S: AsyncRead + Unpin,
 {
     let mut buffered = VecDeque::from(leftover);
-    match framing {
-        StreamingFraming::Length(length) => {
-            let mut remaining = length;
+    if !framing.h1_chunked {
+        let mut remaining = framing.length.unwrap_or(0);
+        while remaining > 0 {
+            let want = remaining.min(16 * 1024);
+            let chunk = read_body_upto(client, &mut buffered, want).await?;
+            if chunk.is_empty() {
+                bail!("client closed before the request body completed");
+            }
+            sink.send(&chunk, timeout).await?;
+            tee.push(&chunk);
+            remaining -= chunk.len();
+        }
+        Ok(Vec::new())
+    } else {
+        let mut trailers = Vec::new();
+        loop {
+            let line = read_crlf_line(client, &mut buffered).await?;
+            let size_text = line.trim().split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_text, 16)
+                .with_context(|| format!("invalid chunk size {size_text:?}"))?;
+            if size == 0 {
+                loop {
+                    let trailer = read_crlf_line(client, &mut buffered).await?;
+                    if trailer.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = trailer.split_once(':') {
+                        trailers.push((name.trim().to_string(), value.trim().to_string()));
+                    }
+                }
+                break;
+            }
+
+            let mut remaining = size;
             while remaining > 0 {
                 let want = remaining.min(16 * 1024);
                 let chunk = read_body_upto(client, &mut buffered, want).await?;
                 if chunk.is_empty() {
-                    bail!("client closed before the request body completed");
+                    bail!("client closed inside a chunked request body");
                 }
                 sink.send(&chunk, timeout).await?;
                 tee.push(&chunk);
                 remaining -= chunk.len();
             }
-            Ok(Vec::new())
-        }
-        StreamingFraming::Chunked => {
-            let mut trailers = Vec::new();
-            loop {
-                let line = read_crlf_line(client, &mut buffered).await?;
-                let size_text = line.trim().split(';').next().unwrap_or("").trim();
-                let size = usize::from_str_radix(size_text, 16)
-                    .with_context(|| format!("invalid chunk size {size_text:?}"))?;
-                if size == 0 {
-                    loop {
-                        let trailer = read_crlf_line(client, &mut buffered).await?;
-                        if trailer.trim().is_empty() {
-                            break;
-                        }
-                        if let Some((name, value)) = trailer.split_once(':') {
-                            trailers.push((name.trim().to_string(), value.trim().to_string()));
-                        }
-                    }
-                    break;
-                }
 
-                let mut remaining = size;
-                while remaining > 0 {
-                    let want = remaining.min(16 * 1024);
-                    let chunk = read_body_upto(client, &mut buffered, want).await?;
-                    if chunk.is_empty() {
-                        bail!("client closed inside a chunked request body");
-                    }
-                    sink.send(&chunk, timeout).await?;
-                    tee.push(&chunk);
-                    remaining -= chunk.len();
-                }
-
-                let terminator = read_crlf_line(client, &mut buffered).await?;
-                if !terminator.trim().is_empty() {
-                    bail!("malformed chunk terminator");
-                }
+            let terminator = read_crlf_line(client, &mut buffered).await?;
+            if !terminator.trim().is_empty() {
+                bail!("malformed chunk terminator");
             }
-            Ok(trailers)
         }
+        Ok(trailers)
     }
 }
 

@@ -1,8 +1,8 @@
-# Phase 1 performance — async frame capture, budgets, scale evidence
+# Phase 1 performance — async frame/body capture, budgets, scale evidence
 
 Companion to `batching.md` (exchange batching). This note covers WebSocket frame
-capture, the configurable payload budgets, and the scale/benchmark numbers used
-as evidence for the Phase 1 performance slice.
+capture, async HTTP body blobs, the configurable payload budgets, and the
+scale/benchmark numbers used as evidence for the Phase 1 performance slice.
 
 ## Async frame capture
 
@@ -51,6 +51,70 @@ pump_websocket / h2 tunnel  --(frames moved into a batch)-->  bounded queue (512
 Frame capture remains strictly observational: parser semantics, previews,
 truncation flags and the per-frame/exchange caps are unchanged.
 
+## Async HTTP body blobs
+
+`put_body` used to run on the proxy task and did all of the work there: SHA-256,
+dedupe lookup, zstd, the blob file write and the `blobs` row insert. A response
+body under `max_body_bytes` therefore paid a file write and a SQLite commit
+before the exchange was recorded. Now the proxy task only hashes, dedupes and
+copies:
+
+```
+proxy task  --(hash + size + dedupe, bytes moved)-->  bounded queue (64 bodies / 256 MiB)
+                                                                |
+                                                      body writer task
+                                                                |
+                              spawn_blocking (batches of 16): zstd + file + blobs row
+```
+
+| Concern | Behaviour |
+|---|---|
+| Caller work | SHA-256, `try_blob_ref` (best-effort, never waits on a busy store), in-flight dedupe, one copy of the bytes; returns the final `BlobRef` |
+| Queue | bounded `mpsc`, 64 bodies **and** 256 MiB of uncompressed bytes (`BODY_QUEUE_CAPACITY`, `BODY_QUEUE_MAX_BYTES`) |
+| Batching | up to 16 bodies per blocking commit (`BODY_BATCH_MAX`) |
+| Queue full | `try_send` drops the body, `dropped_bodies()` increments, one warning per second; the exchange still records the real byte length and has no body ref |
+| In-flight dedupe | a content-hash set shared by the proxy tasks; a duplicate returns the same ref without a second queue slot |
+| Store dedupe | the caller tries `Store::try_blob_ref` (skips the lookup when the store lock is busy) and the writer repeats the authoritative dedupe before writing |
+| Reader | `CaptureBus::get_blob_range` retries once after waiting up to 3 s (`BODY_INFLIGHT_WAIT`) for an in-flight body; direct `Store` reads are unchanged |
+| Flush/shutdown | `flush`, `flush_blocking` and the writer handle's `Drop` drain the body queue like the other writers |
+| No Tokio runtime | `put_body` falls back to synchronous `Store::put_blob` (embedding outside Tokio) |
+
+### Compression policy
+
+`put_body` must name `BlobRef.compression` before the writer runs, so the
+choice cannot depend on the compression ratio:
+
+- bodies **< 256 bytes** (`BODY_ZSTD_MIN_BYTES`) are stored raw (`compression:
+  "none"`),
+- bodies **≥ 256 bytes** are always stored zstd (`compression: "zstd"`).
+
+The writer stores exactly the advertised representation, so the ref always
+matches the row. Trade-off: an incompressible body above the threshold pays the
+zstd frame overhead (a few bytes to a few percent) instead of falling back to
+raw; small bodies stay raw because the frame overhead would dominate. Existing
+store rows win over the policy: when the caller's best-effort lookup finds the
+body already stored, its ref reports the compression actually on disk (a
+locked store defers that check to the writer).
+
+### Body-write measurements
+
+The loopback benchmark captures no HTTP bodies (its bus is JSONL-only and
+`max_body_bytes = 0`), so it cannot show this change. A temporary release-build
+harness (deleted after the run) measured 1,000 distinct 1 KiB bodies on the same
+host, comparing the old caller-side cost (`Store::put_blob`) with the new
+`CaptureBus::put_body`; bodies were enqueued in batches of 8 with a 10 ms drain
+between batches, and the run shed zero bodies:
+
+| Path | p50 | p95 | p99 | mean |
+|---|---|---|---|---|
+| before — synchronous `Store::put_blob` | 91.5 µs | 252.3 µs | 846.4 µs | 142.7 µs |
+| after — `CaptureBus::put_body` | 9.6 µs | 51.8 µs | 81.0 µs | 15.2 µs |
+
+`flush()` drained the 1,000 queued bodies in 0.1 ms (the commits had already
+run in the background during the drain windows). The caller still pays hashing
+and a copy; it no longer pays compression, file I/O or the SQLite commit, and
+its tail is no longer coupled to disk latency.
+
 ## Configurable budgets
 
 | Flag | Default | Meaning |
@@ -75,10 +139,10 @@ macOS laptop, 50,000 exchanges × 2 headers per direction; 10,000 frame rows.
 
 | Operation | Wall time |
 |---|---|
-| Insert 50k exchanges (100 × 500-row batches) | 2.7–2.9 s (~17–18.5k exchanges/s) |
-| `session_exchanges_limited(500)` over 50k rows | 2.8 ms |
-| FTS search `api.example.com`, 500 hits | 140–146 ms |
-| Insert 10k frame metadata rows (10 × 1k batches) | 19.7–20.0 ms |
+| Insert 50k exchanges (100 × 500-row batches) | 2.9–3.1 s (~16.4–17.0k exchanges/s) |
+| `session_exchanges_limited(500)` over 50k rows | 2.7–2.8 ms |
+| FTS search `api.example.com`, 500 hits | 147 ms |
+| Insert 10k frame metadata rows (10 × 1k batches) | 20.5–20.7 ms |
 
 The session page is served by a new composite index on
 `(session_id, started_at)`; the daemon's `GetSessionExchanges` now asks for the
@@ -99,27 +163,36 @@ Default logging (`HTK_LOG` unset → `info`):
 
 | Run | Direct p50 | Proxied p50 | Overhead p50 | Proxied p95 | Proxied p99 | Proxied req/s |
 |---|---|---|---|---|---|---|
-| 4k req, 32 workers, 0 ms origin delay | 0.650 ms | 1.450 ms | +123% (+0.800 ms) | 1.654 ms | 1.765 ms | 21,813 |
-| 2k req, 16 workers, 20 ms origin delay | 23.948 ms | 25.213 ms | +5.3% (+1.265 ms) | 26.693 ms | 31.792 ms | 634 (direct 670) |
+| 4k req, 32 workers, 0 ms origin delay | 0.696 ms | 1.467 ms | +111% (+0.771 ms) | 1.800 ms | 2.034 ms | 21,301 |
+| 2k req, 16 workers, 20 ms origin delay | 23.713 ms | 24.850 ms | +4.8% (+1.137 ms) | 26.194 ms | 28.215 ms | 643 (direct 673) |
 
 With per-exchange logging off (`HTK_LOG=warn`):
 
 | Run | Direct p50 | Proxied p50 | Overhead p50 | Proxied p95 | Proxied req/s |
 |---|---|---|---|---|---|
-| 4k req, 32 workers, 0 ms origin delay | 0.732 ms | 1.392 ms | +90% (+0.659 ms) | 1.643 ms | 22,530 |
-| 2k req, 16 workers, 20 ms origin delay | 23.798 ms | 24.730 ms | +3.9% (+0.931 ms) | 26.488 ms | 646 (direct 668) |
+| 4k req, 32 workers, 0 ms origin delay | 0.610 ms | 1.440 ms | +136% (+0.830 ms) | 1.695 ms | 21,729 |
+| 2k req, 16 workers, 20 ms origin delay | 23.942 ms | 24.764 ms | +3.4% (+0.822 ms) | 26.201 ms | 644 (direct 670) |
+
+Three back-to-back `HTK_LOG=warn` runs at 20 ms measured +3.4%, +3.5% and
++5.1% p50 overhead, which is the noise band for this host.
 
 Reading the numbers:
 
+- This is a fresh run on a shared host, and it was busier than the run behind
+  the previous slice (the direct 0 ms p50 moved between 0.61 and 0.70 ms while
+  the proxied p99 spread widened), so the percentages are not directly
+  comparable across documents. The absolute 0 ms overhead stays under one
+  millisecond.
 - The 0 ms run measures fixed per-exchange cost (accept, TLS-less CONNECT,
   store insert, JSONL line), so the percentage looks large while the absolute
-  overhead is under a millisecond. This was true before the frame work; frame
-  capture only runs for WebSocket exchanges and does not appear here.
-- At a 20 ms RTT — the gate condition — p50 overhead is 3.9–5.3%, around the
-  ≤ 5% reminder and within run-to-run noise. Throughput is connection-bound
-  (the harness opens a new TCP connection per request), 21.8–22.5k req/s
-  proxied against ~39–46k req/s direct, comfortably above the ≥ 8k req/s
-  reminder. Neither reminder is a CI gate.
+  overhead is under a millisecond. Frame and body capture run only when those
+  payloads exist; this benchmark sends no bodies, so the async body writer is
+  not on its path at all.
+- At a 20 ms RTT — the gate condition — p50 overhead is 3.4–5.1% across runs,
+  around the ≤ 5% reminder and within run-to-run noise. Throughput is
+  connection-bound (the harness opens a new TCP connection per request),
+  ~20–22k req/s proxied at 0 ms and ~640 req/s at 20 ms (origin-bound),
+  comfortably above the ≥ 8k req/s reminder. Neither reminder is a CI gate.
 - The two logging modes bracket the real daemon: the desktop app consumes the
   gRPC stream instead of writing a log line per exchange.
 
@@ -131,7 +204,15 @@ Reading the numbers:
 - Frame batches are dropped whole when the queue is full. During an
   IO stall the store keeps the metadata rows of earlier batches only; the drop
   counter and the once-per-second warning make the loss visible.
-- `put_body` for HTTP exchange bodies is still synchronous on the request path
-  (unchanged here; listed under “Next” in the phase README).
-- Shutdown drains are best effort: a frame commit that exceeds 500 ms (for
-  example a full disk) is abandoned rather than delaying process exit.
+- HTTP bodies are hashed and copied on the proxy task (the `BlobRef` needs both
+  before the writer runs). Bodies are still dropped when the body queue is full
+  or over 256 MiB; `dropped_bodies()` and the throttled warning make that
+  visible, and the exchange keeps its real byte counters without a body ref.
+- The compression policy is size-based rather than ratio-based (see above), so
+  incompressible bodies above 256 B can be slightly larger on disk.
+- `get_blob_range` waits for an in-flight body by blocking the calling thread
+  (up to 3 s). The daemon serves it from a multi-thread runtime worker; other
+  embeddings on a current-thread runtime should call it from
+  `spawn_blocking`.
+- Shutdown drains are best effort: a commit that exceeds 500 ms (for example a
+  full disk) is abandoned rather than delaying process exit.

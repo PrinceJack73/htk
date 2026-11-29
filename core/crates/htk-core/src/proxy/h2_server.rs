@@ -178,9 +178,20 @@ async fn handle_stream(
         let url = format_url(&host, port, tls, &path);
         let content_length =
             header(&headers, "content-length").and_then(|value| value.trim().parse::<usize>().ok());
+        // h2 allows trailers after a Content-Length body; h1 cannot express
+        // both. When the whole body arrived in the peeked frame with
+        // END_STREAM no trailers can follow, so Content-Length is safe;
+        // otherwise the h1 upstream is re-framed as chunked and the trailers
+        // reach the origin. h2 upstreams keep the declared length either way.
         let framing = match content_length {
-            Some(length) if length > 0 => StreamingFraming::Length(length),
-            _ => StreamingFraming::Chunked,
+            Some(length) if length > 0 => {
+                if first.len() >= length && incoming.is_end_stream() {
+                    StreamingFraming::length(length)
+                } else {
+                    StreamingFraming::length_with_trailers(length)
+                }
+            }
+            _ => StreamingFraming::chunked(),
         };
 
         let mut sink =

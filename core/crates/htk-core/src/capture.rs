@@ -1,34 +1,39 @@
 //! Append-only JSONL capture sink plus durable storage fan-out.
 //!
-//! `CaptureBus::record` and `CaptureBus::record_frames` only enqueue onto a
-//! bounded channel. Two background writer tasks own the JSONL file, the SQLite
-//! write path and the frame blob store: the exchange writer commits batches (up
-//! to 256 events or 50 ms, whichever comes first) and advances per-session
-//! counters in the same transaction as the exchange rows, while the frame
-//! writer compresses frame payloads and inserts frame rows in coalesced
-//! blocking commits.
+//! `CaptureBus::record`, `CaptureBus::record_frames` and `CaptureBus::put_body`
+//! only enqueue onto bounded channels. Three background writer tasks own the
+//! JSONL file, the SQLite write path and the content-addressed blob store: the
+//! exchange writer commits batches (up to 256 events or 50 ms, whichever comes
+//! first) and advances per-session counters in the same transaction as the
+//! exchange rows, the frame writer compresses frame payloads and inserts frame
+//! rows in coalesced blocking commits, and the body writer compresses HTTP
+//! bodies and inserts their `blobs` rows.
 //!
-//! The request path never waits on the file or the database. If a queue is
-//! full the event or frame batch is dropped, counted and logged at most once
-//! per second. Call [`CaptureBus::flush`] before reading what was just
-//! recorded, and rely on the batch writer's per-batch flush for crash safety
-//! (at most one batch is at risk). See `docs/phase-1/batching.md` for the
-//! design and `docs/phase-1/performance.md` for the frame-writer details and
-//! measurements.
+//! The request path never waits on the file or the database. HTTP bodies are
+//! hashed and copied on the caller (the hash and size are needed for an
+//! immediate [`BlobRef`]) but compression, the file write and the row insert
+//! happen on the body writer. If a queue is full the event, frame batch or body
+//! is dropped, counted and logged at most once per second. Call
+//! [`CaptureBus::flush`] before reading what was just recorded, and rely on the
+//! batch writer's per-batch flush for crash safety (at most one batch is at
+//! risk). See `docs/phase-1/batching.md` for the design and
+//! `docs/phase-1/performance.md` for the writer details and measurements.
 
 use std::{
+    collections::HashMap,
     fs::File,
     io::Write,
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::store::{BlobRef, SessionRow, Store, WsFrameRow};
@@ -47,6 +52,20 @@ const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 const FRAME_QUEUE_CAPACITY: usize = 512;
 /// Frame batches coalesced into one blocking commit.
 const FRAME_BATCH_MAX: usize = 32;
+/// HTTP bodies buffered between the proxy path and the body writer.
+const BODY_QUEUE_CAPACITY: usize = 64;
+/// Total uncompressed body bytes buffered for the body writer. A single body
+/// larger than this is dropped rather than blocking the proxy.
+const BODY_QUEUE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Bodies coalesced into one blocking commit.
+const BODY_BATCH_MAX: usize = 16;
+/// Bodies at or above this size are stored zstd-compressed. The policy depends
+/// only on the size so the [`BlobRef`] returned by `put_body` can name the
+/// representation before the writer runs (see `body_compression`).
+const BODY_ZSTD_MIN_BYTES: usize = 256;
+/// How long [`CaptureBus::get_blob_range`] waits for a body that is still
+/// queued or being written before reporting it as missing.
+const BODY_INFLIGHT_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Exchange {
@@ -277,6 +296,162 @@ impl Drop for FrameWriter {
     }
 }
 
+/// Queue limits for the body writer. The daemon always uses the constants;
+/// tests inject smaller limits to exercise shedding deterministically.
+#[derive(Debug, Clone, Copy)]
+struct BodyLimits {
+    queue: usize,
+    max_bytes: u64,
+}
+
+impl Default for BodyLimits {
+    fn default() -> Self {
+        Self {
+            queue: BODY_QUEUE_CAPACITY,
+            max_bytes: BODY_QUEUE_MAX_BYTES,
+        }
+    }
+}
+
+/// One HTTP body queued for the writer. The id and compression policy were
+/// computed on the caller so the returned [`BlobRef`] is already final.
+struct BodyJob {
+    id: String,
+    bytes: Vec<u8>,
+    compression: &'static str,
+}
+
+/// Message sent to the body writer.
+enum BodyCommand {
+    Body(BodyJob),
+    Flush(FlushAck),
+}
+
+/// A body currently queued or being written, used by `get_blob_range` to wait
+/// for a ref the UI already received (exchange rows can be committed before
+/// their body blob).
+#[derive(Default)]
+struct InflightBody {
+    done: Mutex<bool>,
+    signal: Condvar,
+}
+
+/// Bodies owned by the writer, keyed by content hash. Also deduplicates
+/// concurrent `put_body` calls for the same bytes.
+#[derive(Default)]
+struct InflightBodies {
+    entries: Mutex<HashMap<String, Arc<InflightBody>>>,
+}
+
+impl InflightBodies {
+    /// Register a body for writing. `None` means an identical body is already
+    /// queued: the caller returns its ref without enqueueing twice.
+    fn begin(&self, id: &str) -> Option<Arc<InflightBody>> {
+        let mut entries = self.entries.lock().expect("inflight bodies lock");
+        if entries.contains_key(id) {
+            return None;
+        }
+        let entry = Arc::new(InflightBody::default());
+        entries.insert(id.to_string(), Arc::clone(&entry));
+        Some(entry)
+    }
+
+    /// Mark a body finished (written or failed) and wake every waiter.
+    fn finish(&self, id: &str) {
+        let entry = self
+            .entries
+            .lock()
+            .expect("inflight bodies lock")
+            .remove(id);
+        if let Some(entry) = entry {
+            *entry.done.lock().expect("inflight body lock") = true;
+            entry.signal.notify_all();
+        }
+    }
+
+    /// Wait up to `timeout` for `id` to finish. Returns immediately when the
+    /// body is not tracked (it was written before, or never queued).
+    fn wait(&self, id: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let entry = {
+                let entries = self.entries.lock().expect("inflight bodies lock");
+                match entries.get(id) {
+                    Some(entry) => Arc::clone(entry),
+                    None => return true,
+                }
+            };
+
+            let mut done = entry.done.lock().expect("inflight body lock");
+            if *done {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, _) = entry
+                .signal
+                .wait_timeout(done, remaining)
+                .expect("inflight body wait");
+            done = guard;
+            if *done {
+                return true;
+            }
+        }
+    }
+}
+
+/// Same contract as [`FrameWriter`], for HTTP body blobs.
+struct BodyWriter {
+    sender: mpsc::Sender<BodyCommand>,
+    drops: DropCounter,
+    /// Uncompressed bytes accepted but not committed yet.
+    queued_bytes: Arc<AtomicU64>,
+    max_bytes: u64,
+    inflight: Arc<InflightBodies>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl BodyWriter {
+    /// Enqueue a body. Returns `false` (and counts the drop) when the count or
+    /// byte budget is exhausted, or the writer is gone; never blocks.
+    fn enqueue(&self, job: BodyJob) -> bool {
+        let size = job.bytes.len() as u64;
+        let queued = self.queued_bytes.fetch_add(size, Ordering::Relaxed) + size;
+        if queued > self.max_bytes {
+            self.queued_bytes.fetch_sub(size, Ordering::Relaxed);
+            self.drops.note("body queue full (bytes)");
+            return false;
+        }
+        match self.sender.try_send(BodyCommand::Body(job)) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.queued_bytes.fetch_sub(size, Ordering::Relaxed);
+                self.drops.note("body queue full");
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.queued_bytes.fetch_sub(size, Ordering::Relaxed);
+                self.drops.note("body writer stopped");
+                false
+            }
+        }
+    }
+
+    fn flush_blocking(&self, timeout: Duration) -> bool {
+        flush_blocking(&self.sender, timeout, BodyCommand::Flush)
+    }
+}
+
+impl Drop for BodyWriter {
+    fn drop(&mut self) {
+        if can_block_for_flush() {
+            self.flush_blocking(SHUTDOWN_FLUSH_TIMEOUT);
+        }
+    }
+}
+
 /// Send a `Flush` marker after every earlier command and wait (blocking) for
 /// the writer to acknowledge it. Retries while the queue is momentarily full
 /// and gives up at `timeout`.
@@ -315,6 +490,7 @@ pub struct CaptureBus {
     recording: Arc<AtomicBool>,
     writer: Option<Arc<WriterHandle>>,
     frame_writer: Option<Arc<FrameWriter>>,
+    body_writer: Option<Arc<BodyWriter>>,
     frame_limits: FrameLimits,
 }
 
@@ -350,9 +526,26 @@ impl CaptureBus {
         capacity: usize,
         frame_limits: FrameLimits,
     ) -> Result<Self> {
+        Self::open_inner_with_body_limits(
+            path,
+            store,
+            capacity,
+            frame_limits,
+            BodyLimits::default(),
+        )
+    }
+
+    fn open_inner_with_body_limits(
+        path: &Path,
+        store: Option<Arc<Store>>,
+        capacity: usize,
+        frame_limits: FrameLimits,
+        body_limits: BodyLimits,
+    ) -> Result<Self> {
         let mut bus =
             Self::from_sink_inner(CaptureSink::open(path)?, store, capacity, frame_limits);
         bus.start_frame_writer();
+        bus.start_body_writer(body_limits);
         Ok(bus)
     }
 
@@ -384,6 +577,7 @@ impl CaptureBus {
             recording: Arc::new(AtomicBool::new(true)),
             writer,
             frame_writer: None,
+            body_writer: None,
             frame_limits,
         }
     }
@@ -402,6 +596,34 @@ impl CaptureBus {
         self.frame_writer = Some(Arc::new(FrameWriter {
             sender: queue,
             drops: DropCounter::new("capture frame batch dropped"),
+            _task: task,
+        }));
+    }
+
+    /// Spawn the body writer next to the frame writer. Bodies enqueued before
+    /// it exists (no runtime) fall back to synchronous storage.
+    fn start_body_writer(&mut self, limits: BodyLimits) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (queue, receiver) = mpsc::channel(limits.queue.max(1));
+        let queued_bytes = Arc::new(AtomicU64::new(0));
+        let inflight = Arc::new(InflightBodies::default());
+        let task = handle.spawn(body_writer_loop(
+            receiver,
+            store,
+            Arc::clone(&inflight),
+            Arc::clone(&queued_bytes),
+        ));
+        self.body_writer = Some(Arc::new(BodyWriter {
+            sender: queue,
+            drops: DropCounter::new("capture body dropped"),
+            queued_bytes,
+            max_bytes: limits.max_bytes,
+            inflight,
             _task: task,
         }));
     }
@@ -567,22 +789,89 @@ impl CaptureBus {
         self.sender.subscribe()
     }
 
+    /// Hand a captured HTTP body to the background writer and return its
+    /// content-addressed ref immediately.
+    ///
+    /// The caller pays for the SHA-256 hash and one copy of the bytes (the
+    /// exchange record needs both before the writer runs); compression, the
+    /// file write and the `blobs` row happen on the body writer. Identical
+    /// content is deduplicated against the store and against bodies already in
+    /// flight, so it is never queued twice. When the queue is full the body is
+    /// dropped (counted, logged at most once per second) and `None` is
+    /// returned; the exchange still records the real body length.
     pub fn put_body(&self, bytes: &[u8]) -> Option<BlobRef> {
         if !self.is_recording() {
             return None;
         }
         let store = self.store.as_ref()?;
-        match store.put_blob(bytes) {
-            Ok(blob) => Some(blob),
-            Err(error) => {
-                tracing::warn!(%error, "store body failed");
-                None
-            }
+
+        let id = hex::encode(Sha256::digest(bytes));
+        if let Some(blob) = store.try_blob_ref(&id) {
+            return Some(blob);
+        }
+
+        let compression = body_compression(bytes.len());
+        let blob = BlobRef {
+            id: id.clone(),
+            size: bytes.len() as u64,
+            compression: compression.to_string(),
+        };
+
+        let Some(writer) = &self.body_writer else {
+            // No Tokio runtime: embedders keep the synchronous behavior.
+            return match store.put_blob(bytes) {
+                Ok(blob) => Some(blob),
+                Err(error) => {
+                    tracing::warn!(%error, "store body failed");
+                    None
+                }
+            };
+        };
+
+        if writer.inflight.begin(&id).is_none() {
+            // The same content is already queued: share its ref, do not
+            // enqueue a second copy.
+            return Some(blob);
+        }
+
+        let job = BodyJob {
+            id: id.clone(),
+            bytes: bytes.to_vec(),
+            compression,
+        };
+        if writer.enqueue(job) {
+            Some(blob)
+        } else {
+            writer.inflight.finish(&id);
+            None
         }
     }
 
+    /// Read a byte range of a stored body. When `id` is still in the body
+    /// writer's queue (exchange rows can be committed before their blob), wait
+    /// up to [`BODY_INFLIGHT_WAIT`] for it to land, then retry once. Returns
+    /// `None` when the body is unknown or the wait expires.
+    ///
+    /// This blocks the calling thread. The daemon calls it from a multi-thread
+    /// runtime worker; a task on a current-thread runtime should wrap it in
+    /// `spawn_blocking`. The writer completes and notifies from its blocking
+    /// commit task, so the wait itself never needs the caller's runtime.
     pub fn get_blob_range(&self, id: &str, offset: u64, length: u64) -> Option<Vec<u8>> {
         let store = self.store.as_ref()?;
+        match store.get_blob_range(id, offset, length) {
+            Ok(Some(bytes)) => return Some(bytes),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "read blob failed");
+                return None;
+            }
+        }
+
+        let writer = self.body_writer.as_ref()?;
+        if !writer.inflight.wait(id, BODY_INFLIGHT_WAIT) {
+            tracing::warn!(%id, "body still in flight; giving up");
+            return None;
+        }
         match store.get_blob_range(id, offset, length) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -611,12 +900,20 @@ impl CaptureBus {
             .as_ref()
             .map_or(0, |writer| writer.drops.count())
     }
+
+    /// HTTP bodies dropped because the writer queue was full or had stopped.
+    /// The exchange keeps its byte counters but has no body blob.
+    pub fn dropped_bodies(&self) -> u64 {
+        self.body_writer
+            .as_ref()
+            .map_or(0, |writer| writer.drops.count())
+    }
 }
 
 impl CaptureBus {
-    /// Wait until every event and frame batch enqueued before this call has
-    /// been written to JSONL and committed to SQLite (if configured). Safe to
-    /// call repeatedly.
+    /// Wait until every event, frame batch and HTTP body enqueued before this
+    /// call has been written to JSONL and committed to SQLite (if configured).
+    /// Safe to call repeatedly.
     pub async fn flush(&self) {
         if let Some(writer) = &self.writer {
             let (ack, wait) = oneshot::channel();
@@ -640,6 +937,17 @@ impl CaptureBus {
                 let _ = wait.await;
             }
         }
+        if let Some(writer) = &self.body_writer {
+            let (ack, wait) = oneshot::channel();
+            if writer
+                .sender
+                .send(BodyCommand::Flush(FlushAck::Async(ack)))
+                .await
+                .is_ok()
+            {
+                let _ = wait.await;
+            }
+        }
     }
 
     /// Blocking [`CaptureBus::flush`] for shutdown paths. Returns `false` if a
@@ -654,7 +962,11 @@ impl CaptureBus {
             Some(writer) => writer.flush_blocking(timeout),
             None => true,
         };
-        events && frames
+        let bodies = match &self.body_writer {
+            Some(writer) => writer.flush_blocking(timeout),
+            None => true,
+        };
+        events && frames && bodies
     }
 
     pub fn record(&self, exchange: &Exchange) {
@@ -829,6 +1141,136 @@ fn commit_frames_now(store: &Store, batches: Vec<FrameBatch>) {
 
     if let Err(error) = store.insert_ws_frames_batch(&rows) {
         tracing::warn!(%error, exchanges = rows.len(), "store websocket frames failed");
+    }
+}
+
+/// Deterministic storage policy for HTTP bodies: zstd at or above
+/// [`BODY_ZSTD_MIN_BYTES`], raw below. `put_body` must name the representation
+/// before the writer runs, so the choice cannot depend on the compression
+/// result. The trade-off is that incompressible bodies above the threshold are
+/// stored slightly larger than raw (zstd frame overhead) instead of falling
+/// back to `"none"`; small bodies stay raw because the frame overhead would
+/// dominate.
+fn body_compression(size: usize) -> &'static str {
+    if size >= BODY_ZSTD_MIN_BYTES {
+        "zstd"
+    } else {
+        "none"
+    }
+}
+
+/// Body writer task: coalesce queued bodies and commit them on the blocking
+/// pool. Hashing already happened on the caller; this task compresses, writes
+/// the blob file and inserts the `blobs` row.
+async fn body_writer_loop(
+    mut queue: mpsc::Receiver<BodyCommand>,
+    store: Arc<Store>,
+    inflight: Arc<InflightBodies>,
+    queued_bytes: Arc<AtomicU64>,
+) {
+    let mut batch: Vec<BodyJob> = Vec::with_capacity(BODY_BATCH_MAX);
+
+    loop {
+        let Some(first) = queue.recv().await else {
+            break;
+        };
+
+        match first {
+            BodyCommand::Body(job) => batch.push(job),
+            BodyCommand::Flush(ack) => {
+                commit_bodies(&mut batch, &store, &inflight, &queued_bytes).await;
+                ack.complete();
+                continue;
+            }
+        }
+
+        while batch.len() < BODY_BATCH_MAX {
+            match queue.try_recv() {
+                Ok(BodyCommand::Body(job)) => batch.push(job),
+                Ok(BodyCommand::Flush(ack)) => {
+                    commit_bodies(&mut batch, &store, &inflight, &queued_bytes).await;
+                    ack.complete();
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        commit_bodies(&mut batch, &store, &inflight, &queued_bytes).await;
+    }
+
+    commit_bodies(&mut batch, &store, &inflight, &queued_bytes).await;
+}
+
+async fn commit_bodies(
+    batch: &mut Vec<BodyJob>,
+    store: &Arc<Store>,
+    inflight: &Arc<InflightBodies>,
+    queued_bytes: &Arc<AtomicU64>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+
+    let jobs = std::mem::take(batch);
+    let completion = BodyCompletion {
+        inflight: Arc::clone(inflight),
+        queued_bytes: Arc::clone(queued_bytes),
+        pending: jobs
+            .iter()
+            .map(|job| (job.id.clone(), job.bytes.len() as u64))
+            .collect(),
+    };
+
+    let store = Arc::clone(store);
+    let result = tokio::task::spawn_blocking(move || {
+        let mut completion = completion;
+        for job in jobs {
+            if let Err(error) = store.put_blob_prepared(&job.id, &job.bytes, job.compression) {
+                tracing::warn!(%error, id = %job.id, "store body failed");
+            }
+            // Wake readers from the blocking thread: `get_blob_range` may be
+            // blocking the only worker of a current-thread runtime, so the
+            // async writer task cannot be the one to notify it.
+            completion.complete(&job.id);
+        }
+    })
+    .await;
+
+    if let Err(error) = result {
+        tracing::warn!(%error, "body commit task failed");
+    }
+}
+
+/// Marks bodies as finished as the blocking commit reaches them. `Drop` runs
+/// for any ids left over when the commit task panics, so a waiter and later
+/// dedupe checks are never wedged on a leaked in-flight entry.
+struct BodyCompletion {
+    inflight: Arc<InflightBodies>,
+    queued_bytes: Arc<AtomicU64>,
+    pending: Vec<(String, u64)>,
+}
+
+impl BodyCompletion {
+    fn complete(&mut self, id: &str) {
+        let Some(index) = self.pending.iter().position(|(pending, _)| pending == id) else {
+            return;
+        };
+        let (id, size) = self.pending.remove(index);
+        self.finish(&id, size);
+    }
+
+    fn finish(&self, id: &str, size: u64) {
+        self.queued_bytes.fetch_sub(size, Ordering::Relaxed);
+        self.inflight.finish(id);
+    }
+}
+
+impl Drop for BodyCompletion {
+    fn drop(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        for (id, size) in pending {
+            self.finish(&id, size);
+        }
     }
 }
 
@@ -1033,6 +1475,177 @@ mod tests {
         let rows = store.ws_frames("ex_shutdown", 10).expect("frames");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].preview, b"bye");
+    }
+
+    fn body_bus(dir: &Path, limits: BodyLimits) -> CaptureBus {
+        let store = Arc::new(Store::open(&dir.join("store")).expect("store"));
+        CaptureBus::open_inner_with_body_limits(
+            &dir.join("capture.jsonl"),
+            Some(store),
+            QUEUE_CAPACITY,
+            FrameLimits::default(),
+            limits,
+        )
+        .expect("bus")
+    }
+
+    fn blob_path(dir: &Path, id: &str) -> PathBuf {
+        dir.join("store").join("blobs").join(&id[..2]).join(id)
+    }
+
+    #[tokio::test]
+    async fn put_body_returns_before_the_file_exists_then_drains() {
+        let dir = temp_dir("body-async");
+        let bus = body_bus(&dir, BodyLimits::default());
+
+        // Below the zstd threshold: raw, written by the writer.
+        let small = bus.put_body(b"tiny body").expect("small blob");
+        assert_eq!(small.compression, "none");
+        // At/above the threshold the ref advertises zstd before compression.
+        let large = vec![b'x'; 1024];
+        let compressed = bus.put_body(&large).expect("large blob");
+        assert_eq!(compressed.compression, "zstd");
+        assert_eq!(compressed.size, large.len() as u64);
+
+        // On this current-thread runtime the writer task cannot have run yet.
+        assert!(
+            !blob_path(&dir, &small.id).exists(),
+            "put_body must return before the blob file is written"
+        );
+        assert!(!blob_path(&dir, &compressed.id).exists());
+
+        bus.flush().await;
+
+        assert!(blob_path(&dir, &small.id).exists());
+        assert_eq!(
+            bus.get_blob_range(&small.id, 0, small.size),
+            Some(b"tiny body".to_vec())
+        );
+        let stored = std::fs::metadata(blob_path(&dir, &compressed.id)).expect("blob file");
+        assert!(
+            stored.len() < large.len() as u64,
+            "zstd body should be smaller on disk"
+        );
+        assert_eq!(bus.get_blob_range(&compressed.id, 0, 4096), Some(large));
+        assert_eq!(bus.get_blob_range("missing", 0, 10), None);
+    }
+
+    #[tokio::test]
+    async fn duplicate_bodies_are_enqueued_once() {
+        let dir = temp_dir("body-dupe");
+        // One queue slot: a duplicate must not consume it.
+        let bus = body_bus(
+            &dir,
+            BodyLimits {
+                queue: 1,
+                max_bytes: BODY_QUEUE_MAX_BYTES,
+            },
+        );
+
+        let first = bus.put_body(b"same").expect("first");
+        let again = bus.put_body(b"same").expect("duplicate ref");
+        assert_eq!(first, again);
+        // A different body can only be accepted if the duplicate did not
+        // enqueue a second copy; the full queue then sheds it.
+        assert!(bus.put_body(b"other").is_none());
+        assert_eq!(bus.dropped_bodies(), 1);
+
+        bus.flush().await;
+        assert_eq!(bus.get_blob_range(&first.id, 0, 4), Some(b"same".to_vec()));
+        assert_eq!(bus.dropped_bodies(), 1);
+    }
+
+    #[tokio::test]
+    async fn full_body_queue_drops_capture_without_blocking() {
+        let dir = temp_dir("body-full");
+        let bus = body_bus(
+            &dir,
+            BodyLimits {
+                queue: 2,
+                max_bytes: BODY_QUEUE_MAX_BYTES,
+            },
+        );
+
+        // No await between puts: on a current-thread runtime the writer cannot
+        // drain, so the bounded queue fills deterministically.
+        let first = bus.put_body(b"one").expect("first");
+        let second = bus.put_body(b"two").expect("second");
+        assert!(bus.put_body(b"three").is_none());
+        assert_eq!(bus.dropped_bodies(), 1);
+
+        bus.flush().await;
+        assert!(bus.get_blob_range(&first.id, 0, 3).is_some());
+        assert!(bus.get_blob_range(&second.id, 0, 3).is_some());
+    }
+
+    #[tokio::test]
+    async fn body_byte_budget_sheds_oversized_capture() {
+        let dir = temp_dir("body-bytes");
+        let bus = body_bus(
+            &dir,
+            BodyLimits {
+                queue: 8,
+                max_bytes: 4096,
+            },
+        );
+
+        assert!(bus.put_body(&vec![b'x'; 8192]).is_none());
+        assert_eq!(bus.dropped_bodies(), 1);
+        let fits = bus.put_body(&vec![b'y'; 2048]).expect("fits");
+        assert_eq!(bus.dropped_bodies(), 1);
+
+        bus.flush().await;
+        assert!(bus.get_blob_range(&fits.id, 0, 2048).is_some());
+    }
+
+    #[tokio::test]
+    async fn reader_waits_for_an_inflight_body() {
+        let dir = temp_dir("body-inflight");
+        let bus = body_bus(&dir, BodyLimits::default());
+        let body = vec![b'w'; 4096];
+        let blob = bus.put_body(&body).expect("blob");
+        assert!(!blob_path(&dir, &blob.id).exists());
+
+        // The reader blocks on another OS thread while this current-thread
+        // runtime drives the writer (spawn_blocking) and notifies it.
+        let (started, is_started) = std::sync::mpsc::channel();
+        let reader_bus = bus.clone();
+        let reader_id = blob.id.clone();
+        let reader_size = blob.size;
+        let reader = std::thread::spawn(move || {
+            started.send(()).expect("signal start");
+            reader_bus.get_blob_range(&reader_id, 0, reader_size)
+        });
+        is_started.recv().expect("reader started");
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(reader.join().expect("reader result"), Some(body));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_bus_drains_pending_bodies() {
+        let dir = temp_dir("body-shutdown");
+        let store_dir = dir.join("store");
+        let id = {
+            let store = Arc::new(Store::open(&store_dir).expect("store"));
+            let bus = CaptureBus::open_inner_with_body_limits(
+                &dir.join("capture.jsonl"),
+                Some(store),
+                QUEUE_CAPACITY,
+                FrameLimits::default(),
+                BodyLimits::default(),
+            )
+            .expect("bus");
+            let blob = bus.put_body(b"bye body").expect("body");
+            blob.id
+        };
+
+        // The writer handle's best-effort Drop flush committed the body.
+        let store = Store::open(&store_dir).expect("store");
+        assert_eq!(
+            store.get_blob(&id).expect("read body"),
+            Some(b"bye body".to_vec())
+        );
     }
 
     #[test]

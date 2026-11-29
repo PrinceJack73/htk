@@ -4,7 +4,9 @@
 
 Moves the JSONL sink and the SQLite insert off the request path. `CaptureBus`'s
 public surface is unchanged for the proxy/daemon (`record`, sessions, blobs,
-subscriptions); `flush`, `flush_blocking` and `dropped` are new.
+subscriptions); `flush`, `flush_blocking` and `dropped` are new. HTTP body
+blobs joined the same pattern later (`put_body` → body writer; see
+`performance.md`).
 
 ## Problem
 
@@ -44,6 +46,26 @@ the last handle flushes the queue. `main.rs`/`daemon.rs` still have no signal
 handler, so SIGINT/SIGTERM (default termination) cannot run that drop; adding
 one is a follow-up.
 
+## Companion writers (frames and HTTP bodies)
+
+The same lifecycle pattern covers the other two payload stores. All three
+writers are drained by `flush` / `flush_blocking` and by the last handle's
+500 ms best-effort `Drop`.
+
+| Concern | WebSocket frames | HTTP bodies |
+|---|---|---|
+| Caller work | move the flush-window batch into the queue | SHA-256 + size, best-effort store dedupe, in-flight dedupe, one copy |
+| Queue | 512 batches (one batch = ≤ 200 frames of one exchange) | 64 bodies and 256 MiB uncompressed |
+| Batching | up to 32 batches per commit | up to 16 bodies per commit |
+| Queue full | batch dropped, `dropped_frames()`, once-per-second warning | body dropped, `dropped_bodies()`, once-per-second warning; byte counters stay accurate |
+| Dedupe | content-addressed by the store, per frame payload | caller in-flight set + `Store::try_blob_ref`, repeated by the writer |
+| Ordering | per exchange, enqueue order | none required (content-addressed, idempotent) |
+| Reader | metadata rows only | `get_blob_range` waits up to 3 s for an in-flight body, then retries once |
+
+Body compression is policy-driven rather than ratio-driven (the ref must name it
+before the write): raw below 256 B, zstd at or above. See `performance.md` for
+the queue/compression rationale and the caller-latency measurements.
+
 ## Tests
 
 ```sh
@@ -63,9 +85,23 @@ cargo fmt --all -- --check
   8-slot queue: 22 counted drops, 8 lines after flush, no blocking.
 - `capture::tests::closed_writer_drops_instead_of_panicking` — aborted writer:
   drops counted, `flush()` returns.
-- Existing 16 unit tests remain green; 5 new ones cover batching, drops and
-  flush. The 25-fixture HAR conformance suite passes and completes in ~1.8 s
-  with its 20 ms JSONL polling, far inside the ~2 s budget.
+- `capture::tests::put_body_returns_before_the_file_exists_then_drains` — the
+  ref is returned before the blob file exists, both compression policies, then
+  `flush()` makes both readable.
+- `capture::tests::duplicate_bodies_are_enqueued_once` — a one-slot queue still
+  accepts the duplicate ref without enqueueing it, then sheds a distinct body.
+- `capture::tests::full_body_queue_drops_capture_without_blocking` and
+  `body_byte_budget_sheds_oversized_capture` — count and byte caps drop, count
+  `dropped_bodies()`, and still drain what was accepted.
+- `capture::tests::reader_waits_for_an_inflight_body` — a reader on another
+  thread observes the blob once the writer lands it.
+- `capture::tests::dropping_the_bus_drains_pending_bodies`.
+- Existing 16 unit tests remain green; the body writer adds six capture tests
+  (async return, dedupe, count/byte shedding, in-flight read, shutdown drain) and
+  the proxy paths add two integration tests (immediate blob fetch, h2
+  `Content-Length` + trailers to an h1 origin). The 25-fixture HAR conformance
+  suite passes and completes in ~1.8 s with its 20 ms JSONL polling, far inside
+  the ~2 s budget.
 
 ## Measurements
 
@@ -157,11 +193,18 @@ scheduling, not capture.
 - The single writer serialises total capture throughput. Sustained input above
   the writer's drain rate is shed at the queue (counted, logged) rather than
   exerting backpressure — the intended policy for a debugging proxy.
-- Bodies still take the synchronous path: `put_body` writes a blob file and a
-  SQLite metadata row inline from `proxy.rs`. Moving blobs to the batch writer
-  is the next follow-up; that path can still block on the store mutex during a
-  batch commit. WebSocket frame payloads no longer do this: they use the
-  separate frame writer described in `performance.md`.
+- HTTP body writes use a separate body writer (see above): the proxy task only
+  hashes, dedupes and copies. A full body queue drops the capture, counted and
+  logged; the exchange keeps its real byte length. Handing a body to the writer
+  is best-effort only — the writer still owns the file and row.
+- WebSocket frame payloads use the frame writer described in
+  `performance.md`.
+- Compression for HTTP bodies is chosen by size before the write, so the ref
+  and the stored row always agree; the trade-off is that incompressible bodies
+  above 256 B do not fall back to raw.
+- `get_blob_range` blocks its thread for up to 3 s when a body is in flight. The
+  daemon is multi-threaded, but an embedding on a current-thread runtime should
+  call it from `spawn_blocking`.
 - Session counters can lag by up to 50 ms; `stop_session` flushes to avoid a
   stale `htk stop`, but `htk sessions` while recording can trail.
 - The daemon now selects on SIGINT/SIGTERM and drains both writers (≤ 500 ms,

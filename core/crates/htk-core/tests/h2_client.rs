@@ -288,6 +288,174 @@ async fn run(kind: OriginKind, expected_protocol: &str) {
 }
 
 #[tokio::test]
+async fn h2_content_length_body_with_trailers_reaches_h1_origin() {
+    init_crypto();
+    let dir = temp_dir("h2-client-trailers-h1");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let origin_addr = start_h1_trailer_origin(Arc::clone(&origin_ca)).await;
+
+    let proxy_ca = Arc::new(Ca::load_or_create(&dir.join("mitm-ca")).expect("MITM CA"));
+    let origin_tls = trust(origin_ca.ca_pem(), &[b"h2", b"http/1.1"]);
+    let proxy_addr = start_proxy(&dir, Arc::clone(&proxy_ca), origin_tls, None, None).await;
+
+    let mut tcp = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    tcp.write_all(
+        format!(
+            "CONNECT localhost:{} HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        )
+        .as_bytes(),
+    )
+    .await
+    .expect("CONNECT");
+    tcp.flush().await.expect("flush");
+    assert!(read_head(&mut tcp).await.starts_with("HTTP/1.1 200"));
+
+    let client_tls = trust(proxy_ca.ca_pem(), &[b"h2"]);
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+    let tls = TlsConnector::from(client_tls)
+        .connect(name, tcp)
+        .await
+        .expect("TLS to proxy");
+    let (sender, connection) = h2::client::handshake(tls).await.expect("h2 handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let url = format!("https://localhost:{}/echo", origin_addr.port());
+
+    // A Content-Length body with trailers cannot stay length-framed on h1:
+    // the upstream gets chunked framing and the trailer block.
+    let body = b"trailer upload";
+    let (status, _, reply, _) = request_with_trailers(
+        &sender,
+        "POST",
+        &url,
+        &[("content-length", "14"), ("trailer", "x-req-trailer")],
+        body,
+        &[("x-req-trailer", "abc")],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        reply, b"chunked|abc|14",
+        "trailers must survive a Content-Length h2 body over an h1 upstream"
+    );
+
+    // No trailers: the whole body is in the peeked frame with END_STREAM, so
+    // Content-Length is kept on the h1 upstream.
+    let (status, _, reply, _) = request_with_trailers(
+        &sender,
+        "POST",
+        &url,
+        &[("content-length", "4")],
+        b"full",
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(reply, b"length||4");
+
+    // A body without Content-Length keeps the existing chunked + trailer path.
+    let (status, _, reply, _) = request_with_trailers(
+        &sender,
+        "POST",
+        &url,
+        &[],
+        b"streamed",
+        &[("x-req-trailer", "xyz")],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(reply, b"chunked|xyz|8");
+}
+
+/// h1 TLS origin that echoes how the request body was framed and the value of
+/// its `x-req-trailer` trailer, so the proxy's re-framing is observable.
+async fn start_h1_trailer_origin(ca: Arc<Ca>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let addr = listener.local_addr().expect("origin addr");
+    let acceptor = ca.acceptor_with_alpn(&[b"http/1.1"]).expect("h1 acceptor");
+
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(socket).await else {
+                    return;
+                };
+                loop {
+                    let head = read_head(&mut tls).await;
+                    if head.is_empty() {
+                        return;
+                    }
+                    let lower = head.to_ascii_lowercase();
+                    let chunked = lower.contains("transfer-encoding: chunked");
+                    let mut body = Vec::new();
+                    let mut trailer_value = String::new();
+
+                    if chunked {
+                        loop {
+                            let line = read_crlf_line(&mut tls).await;
+                            let size = usize::from_str_radix(
+                                line.trim().split(';').next().unwrap_or(""),
+                                16,
+                            )
+                            .unwrap_or(0);
+                            if size == 0 {
+                                loop {
+                                    let trailer = read_crlf_line(&mut tls).await;
+                                    if trailer.trim().is_empty() {
+                                        break;
+                                    }
+                                    if let Some((name, value)) = trailer.split_once(':') {
+                                        if name.trim().eq_ignore_ascii_case("x-req-trailer") {
+                                            trailer_value = value.trim().to_string();
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            let mut chunk = vec![0u8; size + 2];
+                            tls.read_exact(&mut chunk).await.expect("origin chunk");
+                            chunk.truncate(size);
+                            body.extend_from_slice(&chunk);
+                        }
+                    } else {
+                        let length = head
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, value)| value.trim().parse().ok())
+                            .unwrap_or(0);
+                        body = vec![0u8; length];
+                        if length > 0 {
+                            tls.read_exact(&mut body).await.expect("origin body");
+                        }
+                    }
+
+                    let framing = if chunked { "chunked" } else { "length" };
+                    let reply = format!("{framing}|{trailer_value}|{}", body.len());
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\
+                         Connection: keep-alive\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    if tls.write_all(response.as_bytes()).await.is_err()
+                        || tls.flush().await.is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    addr
+}
+
+#[tokio::test]
 async fn h2_client_rules_can_mock_a_response() {
     init_crypto();
     let dir = temp_dir("h2-client-rules");

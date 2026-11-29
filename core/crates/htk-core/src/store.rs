@@ -579,6 +579,117 @@ impl Store {
         })
     }
 
+    /// Store a body whose SHA-256 id and compression policy are already known.
+    ///
+    /// The capture body writer hashes on the proxy task (so it can return a
+    /// [`BlobRef`] immediately) and picks the representation from the body
+    /// size; this method writes exactly that representation off the proxy
+    /// task. Existing content wins: if another path (replay/HAR, a WebSocket
+    /// frame, or a concurrent writer) already stored the id, its row and
+    /// compression are returned and the file is not rewritten.
+    ///
+    /// `compression` must be `"zstd"` or `"none"`; the returned ref reports the
+    /// representation actually stored.
+    pub fn put_blob_prepared(&self, id: &str, bytes: &[u8], compression: &str) -> Result<BlobRef> {
+        if let Some(existing) = self.blob_ref(id)? {
+            return Ok(existing);
+        }
+
+        // Compress outside the database lock: the capture bus reads this
+        // database on proxy tasks and must not wait behind zstd.
+        let data = if compression == "zstd" {
+            zstd::bulk::compress(bytes, 3)?
+        } else {
+            bytes.to_vec()
+        };
+
+        let connection = self.db.lock().expect("store mutex");
+
+        // Another path (replay/HAR, a frame payload, a concurrent writer) may
+        // have stored the content while we compressed.
+        {
+            let mut statement =
+                connection.prepare_cached("SELECT size, compression FROM blobs WHERE id = ?1")?;
+            if let Some((size, existing)) = statement
+                .query_row(params![id], |row| {
+                    Ok((row.get::<_, i64>(0)? as u64, row.get::<_, String>(1)?))
+                })
+                .optional()?
+            {
+                return Ok(BlobRef {
+                    id: id.to_string(),
+                    size,
+                    compression: existing,
+                });
+            }
+        }
+
+        let prefix = &id[..2];
+        let dir = self.blobs.join(prefix);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(id), &data).with_context(|| format!("write blob {id}"))?;
+
+        connection.execute(
+            "INSERT OR REPLACE INTO blobs (id, size, stored_bytes, compression, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                id,
+                bytes.len() as i64,
+                data.len() as i64,
+                compression,
+                chrono::Utc::now().to_rfc3339(),
+            ],
+        )?;
+
+        Ok(BlobRef {
+            id: id.to_string(),
+            size: bytes.len() as u64,
+            compression: compression.to_string(),
+        })
+    }
+
+    /// Metadata for a stored body, if present. Used by the capture bus to
+    /// deduplicate a body without reading it.
+    pub fn blob_ref(&self, id: &str) -> Result<Option<BlobRef>> {
+        let connection = self.db.lock().expect("store mutex");
+        let mut statement =
+            connection.prepare_cached("SELECT size, compression FROM blobs WHERE id = ?1")?;
+        Ok(statement
+            .query_row(params![id], |row| {
+                Ok(BlobRef {
+                    id: id.to_string(),
+                    size: row.get::<_, i64>(0)? as u64,
+                    compression: row.get(1)?,
+                })
+            })
+            .optional()?)
+    }
+
+    /// Best-effort [`Store::blob_ref`] that never waits for a busy writer.
+    ///
+    /// Returns `None` both when the id is absent and when another task
+    /// currently holds the store lock. The capture body writer repeats the
+    /// dedupe when it drains its queue, so skipping the lookup costs at most
+    /// one redundant queue slot, never correctness, and keeps `put_body` from
+    /// blocking behind a commit.
+    pub fn try_blob_ref(&self, id: &str) -> Option<BlobRef> {
+        let connection = self.db.try_lock().ok()?;
+        let mut statement = connection
+            .prepare_cached("SELECT size, compression FROM blobs WHERE id = ?1")
+            .ok()?;
+        statement
+            .query_row(params![id], |row| {
+                Ok(BlobRef {
+                    id: id.to_string(),
+                    size: row.get::<_, i64>(0)? as u64,
+                    compression: row.get(1)?,
+                })
+            })
+            .optional()
+            .ok()
+            .flatten()
+    }
+
     /// Read a byte range of a stored blob. Decompresses the whole body first;
     /// large-blob chunked reads are a later optimization.
     pub fn get_blob_range(&self, id: &str, offset: u64, length: u64) -> Result<Option<Vec<u8>>> {
