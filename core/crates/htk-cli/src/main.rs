@@ -12,6 +12,19 @@ mod system_proxy;
 /// Default breakpoint wait, shared with `htk_core::pause::PAUSE_TIMEOUT`.
 const DEFAULT_PAUSE_TIMEOUT_SECS: u64 = htk_core::pause::PAUSE_TIMEOUT.as_secs();
 
+/// A boolean switch whose CLI spelling is `on` / `off`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
+impl OnOff {
+    fn enabled(self) -> bool {
+        self == OnOff::On
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "htk",
@@ -86,6 +99,14 @@ enum Command {
         /// explicitly and trust the generated CA. `off` disables the listener.
         #[arg(long)]
         h3_listen: Option<String>,
+        /// Discover upstream HTTP/3 through HTTPS/SVCB DNS records (`on`/`off`,
+        /// default `on`).
+        #[arg(long, value_enum)]
+        h3_svcb: Option<OnOff>,
+        /// Allow 0-RTT for idempotent upstream HTTP/3 requests (`on`/`off`,
+        /// default `on`). Non-idempotent requests never use 0-RTT.
+        #[arg(long, value_enum)]
+        h3_0rtt: Option<OnOff>,
         /// Directory for the generated CA.
         #[arg(long, default_value = "~/.htk/ca")]
         ca_dir: String,
@@ -409,13 +430,16 @@ async fn main() -> Result<()> {
                 ca_dir.display()
             );
 
+            let pool = std::sync::Arc::new(htk_core::UpstreamPool::default());
+            pool.h3()
+                .configure(htk_core::h3_upstream::H3Options::default());
             htk_core::run(ProxyConfig {
                 listen,
                 ca,
                 capture: sink,
                 timeout: Duration::from_secs(timeout),
                 max_body_bytes: 1024 * 1024,
-                pool: std::sync::Arc::new(htk_core::UpstreamPool::default()),
+                pool,
                 upstream_tls: None,
                 rules: None,
                 pause: None,
@@ -454,6 +478,8 @@ async fn main() -> Result<()> {
             grpc,
             proxy,
             h3_listen,
+            h3_svcb,
+            h3_0rtt,
             ca_dir,
             capture,
             store_dir,
@@ -479,6 +505,14 @@ async fn main() -> Result<()> {
             });
             let h3_listen =
                 parse_h3_listen(h3_listen.as_deref().unwrap_or(settings.h3_listen.as_str()))?;
+            let h3_svcb = match h3_svcb {
+                Some(value) => value.enabled(),
+                None => settings::parse_switch("h3_svcb", &settings.h3_svcb)?,
+            };
+            let h3_0rtt = match h3_0rtt {
+                Some(value) => value.enabled(),
+                None => settings::parse_switch("h3_0rtt", &settings.h3_0rtt)?,
+            };
             let max_sessions = max_sessions.unwrap_or(settings.max_sessions);
             let max_session_exchanges =
                 max_session_exchanges.unwrap_or(settings.max_session_exchanges);
@@ -506,6 +540,8 @@ async fn main() -> Result<()> {
                 transport,
                 proxy,
                 h3_listen,
+                h3_svcb,
+                h3_0rtt,
                 ca_dir: expand(ca_dir),
                 capture: expand(capture),
                 store_dir: expand(store_dir),
@@ -1027,6 +1063,22 @@ mod tests {
             _ => panic!("expected an import command"),
         }
         assert!(Cli::try_parse_from(["htk", "import"]).is_err());
+    }
+
+    #[test]
+    fn daemon_accepts_h3_switches() {
+        let cli = Cli::try_parse_from(["htk", "daemon", "--h3-svcb", "off", "--h3-0rtt", "on"])
+            .expect("parse");
+        match cli.command {
+            Command::Daemon {
+                h3_svcb, h3_0rtt, ..
+            } => {
+                assert_eq!(h3_svcb, Some(OnOff::Off));
+                assert_eq!(h3_0rtt, Some(OnOff::On));
+            }
+            _ => panic!("expected a daemon command"),
+        }
+        assert!(Cli::try_parse_from(["htk", "daemon", "--h3-svcb", "maybe"]).is_err());
     }
 
     fn daemon_h3_listen(args: &[&str]) -> Option<std::net::SocketAddr> {

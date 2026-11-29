@@ -56,6 +56,10 @@ pub struct DaemonConfig {
     pub proxy: SocketAddr,
     /// Direct UDP/QUIC endpoint for HTTP/3 clients; `None` disables it.
     pub h3_listen: Option<SocketAddr>,
+    /// Query HTTPS/SVCB records to discover upstream HTTP/3.
+    pub h3_svcb: bool,
+    /// Allow 0-RTT for idempotent upstream HTTP/3 requests.
+    pub h3_0rtt: bool,
     pub ca_dir: PathBuf,
     pub capture: PathBuf,
     pub store_dir: PathBuf,
@@ -144,13 +148,18 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         Duration::from_secs(config.pause_timeout_secs),
         config.pause_body_limit_bytes,
     ));
+    let pool = std::sync::Arc::new(htk_core::UpstreamPool::default());
+    pool.h3().configure(htk_core::h3_upstream::H3Options {
+        svcb: config.h3_svcb,
+        zero_rtt: config.h3_0rtt,
+    });
     let proxy_config = ProxyConfig {
         listen: config.proxy,
         ca,
         capture: capture.clone(),
         timeout: Duration::from_secs(120),
         max_body_bytes: config.max_body_bytes,
-        pool: std::sync::Arc::new(htk_core::UpstreamPool::default()),
+        pool,
         upstream_tls,
         rules: Some(Arc::clone(&rules)),
         pause: Some(Arc::clone(&pause)),

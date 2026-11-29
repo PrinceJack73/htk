@@ -13,6 +13,7 @@ use crate::{
     buf::BufList,
     error::{internal_error::InternalConnectionError, Code},
     frame::FrameStream,
+    proto::push::PushId,
     proto::{
         coding::{Decode as _, Encode},
         frame::{Frame, Settings},
@@ -120,6 +121,7 @@ where
 
 pub enum UniStreamHeader {
     Control(Settings),
+    Push(PushId),
     WebTransportUni(SessionId),
     Encoder,
     Decoder,
@@ -131,6 +133,10 @@ impl Encode for UniStreamHeader {
             Self::Control(settings) => {
                 StreamType::CONTROL.encode(buf);
                 settings.encode(buf);
+            }
+            Self::Push(push_id) => {
+                StreamType::PUSH.encode(buf);
+                VarInt::from(*push_id).encode(buf);
             }
             Self::WebTransportUni(session_id) => {
                 StreamType::WEBTRANSPORT_UNI.encode(buf);

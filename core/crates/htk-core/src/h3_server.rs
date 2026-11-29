@@ -302,14 +302,14 @@ async fn handle_request(
             Some(length) if length > 0 => StreamingFraming::length(length),
             _ => StreamingFraming::chunked(),
         };
-        let h3_target = if tls && !rules_block_h3(&matched) {
-            config.pool.h3().fresh_target(&host, port)
+        let h3_targets = if tls && !rules_block_h3(&matched) {
+            config.pool.h3().targets(&host, port).await
         } else {
-            None
+            Vec::new()
         };
 
         let mut sink = match open_streaming(
-            config, &method, &host, port, tls, &path, &headers, framing, h3_target,
+            config, &method, &host, port, tls, &path, &headers, framing, h3_targets,
         )
         .await
         {
@@ -689,11 +689,11 @@ async fn handle_websocket(
         return respond_websocket_mock(stream, mock, &matched, &actions, &meta, config).await;
     }
 
-    // A fresh Alt-Svc entry means the origin speaks h3: open an extended CONNECT
-    // directly. `Ok(None)` falls back to the h1 upgrade, as for ordinary
+    // A fresh SVCB/Alt-Svc target means the origin speaks h3: open an extended
+    // CONNECT directly. `Ok(None)` falls back to the h1 upgrade, as for ordinary
     // requests; errors after HEADERS are never retried.
     if tls && !rules_block_h3(&matched) {
-        if let Some(target) = config.pool.h3().fresh_target(&host, port) {
+        for target in config.pool.h3().targets(&host, port).await {
             let origin_tls = config.origin_tls()?;
             let attempt = config
                 .pool
@@ -705,6 +705,7 @@ async fn handle_websocket(
                         port,
                         connect_host: &target.host,
                         connect_port: target.port,
+                        connect_addresses: &target.addresses,
                         path: &path,
                         headers: &headers,
                         timeout: config.timeout,
@@ -747,8 +748,8 @@ async fn handle_websocket(
                     return tunnel_websocket_h3(stream, upstream, &meta.id, config).await;
                 }
                 Ok(None) => {
-                    config.pool.h3().evict_origin(&host, port);
-                    debug!(url = %meta.url, "h3 unavailable for websocket; falling back to h1");
+                    config.pool.h3().evict_target(&host, port, &target);
+                    debug!(url = %meta.url, "h3 target unavailable for websocket; trying the next path");
                 }
                 Err(error) => {
                     let _ =

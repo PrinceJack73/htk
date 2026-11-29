@@ -28,6 +28,8 @@ sha1.workspace = true
 h3.workspace = true
 h3-quinn.workspace = true
 quinn.workspace = true
+# RFC 9460 HTTPS/SVCB discovery for HTTP/3 origins (async, system resolver).
+hickory-resolver = { version = "=0.26.3", default-features = false, features = ["tokio", "system-config"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 zstd = "0.13"
 flate2 = "1"
