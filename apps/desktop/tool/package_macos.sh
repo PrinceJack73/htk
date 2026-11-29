@@ -4,15 +4,16 @@
 #
 #   ./apps/desktop/tool/package_macos.sh
 #
-# The daemon (core/crates/htk-cli, binary `htk`) is built for the host arch and
-# copied into the app at Contents/Resources/bin/htk. The app bundle is signed
-# ad-hoc by default, which is enough to run locally but does not satisfy
-# Gatekeeper on other machines. Set CODESIGN_IDENTITY (and notarization
-# variables) for a Developer ID build — see docs/packaging.md.
+# The daemon (core/crates/htk-cli, binary `htk`) is built for both Apple
+# Silicon and Intel and lipo'd into a universal binary at
+# Contents/Resources/bin/htk. The Flutter macOS app is already universal. The
+# app bundle is signed ad-hoc by default, which is enough to run locally but
+# does not satisfy Gatekeeper on other machines. Set CODESIGN_IDENTITY (and
+# notarization variables) for a Developer ID build — see docs/packaging.md.
 #
 # Environment:
 #   SKIP_BUILD=1          Reuse build/macos/Build/Products/Release/*.app and
-#                         an existing core/target/release/htk.
+#                         existing daemon binaries.
 #   SKIP_DMG=1            Stop after signing; do not create a DMG.
 #   KEEP_SYMBOLS=1        Do not strip the bundled daemon.
 #   CODESIGN_IDENTITY=…   Signing identity, e.g.
@@ -26,12 +27,17 @@
 #   BUILD_NAME=…          Override the marketing version (default: pubspec.yaml).
 #   BUILD_NUMBER=…        Override the build number (default: pubspec.yaml).
 #   DIST_DIR=…            Output directory (default: <repo>/dist).
-#   CARGO_TARGET_DIR=…    Honoured by cargo; the release binary is read from it.
+#   CARGO_TARGET_DIR=…    Honoured by cargo; release binaries are read from it.
+#   DAEMON_ARCHS=…        "universal" (default: arm64 + x86_64) or "host".
+#   SKIP_DMG_LAYOUT=1     Create the DMG without Finder icon/background layout.
 #   VERIFY_DMG=0          Skip the mount check after creating the DMG.
 #
 # Artifacts (DIST_DIR):
 #   htk-<version>-<build>-macos-<arch>.dmg
 #   htk-<version>-<build>-macos-<arch>.dmg.sha256
+#
+# <arch> is "universal" for the default build and the host arch when
+# DAEMON_ARCHS=host.
 #
 set -euo pipefail
 
@@ -42,6 +48,7 @@ PUBSPEC="$APP_DIR/pubspec.yaml"
 APP_INFO="$APP_DIR/macos/Runner/Configs/AppInfo.xcconfig"
 ENTITLEMENTS="$APP_DIR/macos/Runner/Release.entitlements"
 PRODUCTS_DIR="$APP_DIR/build/macos/Build/Products/Release"
+DMG_ASSETS_DIR="$APP_DIR/macos/dmg"
 DIST_DIR="${DIST_DIR:-$REPO_ROOT/dist}"
 
 log() { printf '==> %s\n' "$*"; }
@@ -52,7 +59,12 @@ die() {
 }
 
 cleanup_paths=()
+mounted_volume=""
 cleanup() {
+	if [[ -n "$mounted_volume" ]]; then
+		hdiutil detach "$mounted_volume" -force -quiet 2>/dev/null || true
+		mounted_volume=""
+	fi
 	for path in "${cleanup_paths[@]:-}"; do
 		[[ -n "$path" ]] && rm -rf "$path"
 	done
@@ -65,7 +77,7 @@ trap cleanup EXIT
 [[ "$(uname -s)" == "Darwin" ]] ||
 	die "packaging the macOS app requires macOS (found $(uname -s)); use a macOS host or CI runner."
 
-for tool in cargo flutter codesign hdiutil xcrun strip ditto shasum; do
+for tool in cargo flutter codesign hdiutil xcrun strip ditto lipo shasum; do
 	command -v "$tool" >/dev/null 2>&1 || die "missing required tool: $tool"
 done
 [[ -x /usr/libexec/PlistBuddy ]] || die "missing /usr/libexec/PlistBuddy (Xcode command line tools)"
@@ -73,7 +85,22 @@ done
 [[ -f "$APP_INFO" ]] || die "missing $APP_INFO"
 [[ -f "$ENTITLEMENTS" ]] || die "missing $ENTITLEMENTS"
 
-ARCH="$(uname -m)"
+HOST_ARCH="$(uname -m)"
+
+DAEMON_ARCHS="${DAEMON_ARCHS:-universal}"
+case "$DAEMON_ARCHS" in
+universal)
+	DAEMON_TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
+	RELEASE_ARCH="universal"
+	;;
+host)
+	DAEMON_TARGETS=()
+	RELEASE_ARCH="$HOST_ARCH"
+	;;
+*)
+	die "invalid DAEMON_ARCHS '$DAEMON_ARCHS' (expected 'universal' or 'host')"
+	;;
+esac
 
 # ---------------------------------------------------------------------------
 # Version metadata (pubspec.yaml: `version: <name>+<build>`)
@@ -98,7 +125,7 @@ BUILD_NUMBER="${BUILD_NUMBER:-$DEFAULT_BUILD_NUMBER}"
 [[ "$BUILD_NUMBER" != *.* ]] ||
 	warn "BUILD_NUMBER '$BUILD_NUMBER' contains dots; CFBundleVersion works best as a monotonic integer"
 
-log "packaging HTK desktop $BUILD_NAME ($BUILD_NUMBER) for $ARCH"
+log "packaging HTK desktop $BUILD_NAME ($BUILD_NUMBER) for $RELEASE_ARCH"
 
 # Keep the checked-in xcconfig in sync with pubspec so a plain Xcode build
 # stamps the same version as this script.
@@ -114,14 +141,37 @@ set_xcconfig_value FLUTTER_BUILD_NAME "$BUILD_NAME" "$APP_INFO"
 set_xcconfig_value FLUTTER_BUILD_NUMBER "$BUILD_NUMBER" "$APP_INFO"
 
 # ---------------------------------------------------------------------------
-# Build
+# Rust targets and build
 # ---------------------------------------------------------------------------
+ensure_rust_target() {
+	local target="$1" installed
+	command -v rustup >/dev/null 2>&1 ||
+		die "DAEMON_ARCHS=universal needs rustup; install it or use DAEMON_ARCHS=host"
+	installed="$(rustup target list --installed 2>/dev/null || true)"
+	if ! grep -qx "$target" <<<"$installed"; then
+		log "installing missing Rust target $target"
+		rustup target add "$target" ||
+			die "could not add Rust target $target; run 'rustup target add $target' or use DAEMON_ARCHS=host"
+	fi
+}
+
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
-	log "building htk-cli (release)"
-	(
-		cd "$REPO_ROOT/core"
-		cargo build --release -p htk-cli
-	)
+	if ((${#DAEMON_TARGETS[@]})); then
+		for target in "${DAEMON_TARGETS[@]}"; do
+			ensure_rust_target "$target"
+			log "building htk-cli (release) for $target"
+			(
+				cd "$REPO_ROOT/core"
+				cargo build --release -p htk-cli --target "$target"
+			)
+		done
+	else
+		log "building htk-cli (release) for the host ($HOST_ARCH)"
+		(
+			cd "$REPO_ROOT/core"
+			cargo build --release -p htk-cli
+		)
+	fi
 
 	log "building Flutter macOS app (release)"
 	(
@@ -144,9 +194,22 @@ if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
 else
 	CARGO_TARGET="$REPO_ROOT/core/target"
 fi
-DAEMON_SRC="$CARGO_TARGET/release/htk"
-[[ -x "$DAEMON_SRC" ]] ||
-	die "daemon binary not found at $DAEMON_SRC (build core/crates/htk-cli first, or unset SKIP_BUILD)"
+
+# Collect the daemon slices to lipo (or the single host binary).
+DAEMON_INPUTS=()
+if ((${#DAEMON_TARGETS[@]})); then
+	for target in "${DAEMON_TARGETS[@]}"; do
+		slice="$CARGO_TARGET/$target/release/htk"
+		[[ -x "$slice" ]] ||
+			die "daemon binary not found at $slice (build core/crates/htk-cli --target $target first, or use DAEMON_ARCHS=host)"
+		DAEMON_INPUTS+=("$slice")
+	done
+else
+	DAEMON_SRC="$CARGO_TARGET/release/htk"
+	[[ -x "$DAEMON_SRC" ]] ||
+		die "daemon binary not found at $DAEMON_SRC (build core/crates/htk-cli first, or unset SKIP_BUILD)"
+	DAEMON_INPUTS+=("$DAEMON_SRC")
+fi
 
 # Prefer the product named in AppInfo.xcconfig, but accept any single .app —
 # generated Flutter products have historically used both Runner.app and
@@ -172,12 +235,25 @@ APP_EXE="$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecut
 # ---------------------------------------------------------------------------
 # Bundle the daemon
 # ---------------------------------------------------------------------------
-log "bundling daemon into $APP_NAME/Contents/Resources/bin/htk"
 BIN_DIR="$APP/Contents/Resources/bin"
 BIN_DST="$BIN_DIR/htk"
 mkdir -p "$BIN_DIR"
+
+if ((${#DAEMON_INPUTS[@]})); then
+	LIPO_DIR="$(mktemp -d "${TMPDIR:-/tmp}/htk-lipo.XXXXXX")"
+	cleanup_paths+=("$LIPO_DIR")
+	log "creating universal daemon from ${#DAEMON_INPUTS[@]} slice(s)"
+	lipo -create "${DAEMON_INPUTS[@]}" -output "$LIPO_DIR/htk"
+	DAEMON_BUILT="$LIPO_DIR/htk"
+else
+	DAEMON_BUILT="${DAEMON_INPUTS[0]}"
+fi
+
+lipo -info "$DAEMON_BUILT" || warn "lipo -info failed for the daemon"
+
+log "bundling daemon into $APP_NAME/Contents/Resources/bin/htk"
 rm -f "$BIN_DST"
-ditto "$DAEMON_SRC" "$BIN_DST"
+ditto "$DAEMON_BUILT" "$BIN_DST"
 chmod 755 "$BIN_DST"
 
 if [[ "${KEEP_SYMBOLS:-0}" == "1" ]]; then
@@ -186,6 +262,18 @@ else
 	strip -x "$BIN_DST" 2>/dev/null || warn "strip failed; bundling the daemon unstripped"
 fi
 chmod 755 "$BIN_DST"
+
+DAEMON_ARCHS_OUT="$(lipo -archs "$BIN_DST" 2>/dev/null || true)"
+log "bundled daemon architectures: ${DAEMON_ARCHS_OUT:-unknown}"
+if [[ "$RELEASE_ARCH" == "universal" ]]; then
+	[[ "$DAEMON_ARCHS_OUT" == *arm64* && "$DAEMON_ARCHS_OUT" == *x86_64* ]] ||
+		die "bundled daemon is not universal (lipo -archs: ${DAEMON_ARCHS_OUT:-unknown})"
+fi
+
+APP_ARCHS_OUT="$(lipo -archs "$APP_EXE" 2>/dev/null || true)"
+if [[ "$RELEASE_ARCH" == "universal" && "$APP_ARCHS_OUT" != *x86_64* ]]; then
+	warn "the Flutter app executable is not universal (lipo -archs: ${APP_ARCHS_OUT:-unknown}); the release DMG is still named universal because the daemon is"
+fi
 
 # Stamp versions after the build (flutter build normally does this already;
 # this also covers SKIP_BUILD=1 and keeps the app and pubspec in lockstep).
@@ -225,7 +313,7 @@ log "verifying code signature"
 codesign --verify --deep --strict --verbose=2 "$APP"
 
 # ---------------------------------------------------------------------------
-# DMG
+# DMG helpers
 # ---------------------------------------------------------------------------
 notary_mode=""
 if [[ -n "${NOTARY_PROFILE:-}" ]]; then
@@ -258,6 +346,106 @@ notarize_file() {
 	xcrun stapler validate "$target"
 }
 
+# Apply the Finder presentation to a mounted read-write image. Finder needs a
+# GUI session, so headless CI is expected to fail here; that is not fatal and
+# the image is still converted into a valid DMG below.
+layout_dmg() {
+	local volume="$1" app_name="$2"
+	/usr/bin/osascript - "$volume" "$app_name" <<'APPLESCRIPT'
+on run argv
+  set volumeName to item 1 of argv
+  set appName to item 2 of argv
+  with timeout of 20 seconds
+    tell application "Finder"
+      tell disk volumeName
+        open
+        set current view of container window to icon view
+        set toolbar visible of container window to false
+        set statusbar visible of container window to false
+        set the bounds of container window to {200, 120, 840, 540}
+        set theViewOptions to the icon view options of container window
+        set arrangement of theViewOptions to not arranged
+        set icon size of theViewOptions to 128
+        set text size of theViewOptions to 12
+        set background picture of theViewOptions to file ".background:background.png"
+        set position of item appName of container window to {150, 196}
+        set position of item "Applications" of container window to {490, 196}
+        close
+        open
+        update without registering applications
+        delay 1
+      end tell
+    end tell
+  end timeout
+end run
+APPLESCRIPT
+}
+
+create_styled_dmg() {
+	local stage="$1" volume="$2" app_name="$3" output="$4"
+	local rw_dir rw_dmg mount_point
+	rw_dir="$(mktemp -d "${TMPDIR:-/tmp}/htk-dmg-rw.XXXXXX")"
+	cleanup_paths+=("$rw_dir")
+	rw_dmg="$rw_dir/htk-layout.dmg"
+	mount_point=""
+
+	log "creating read-write DMG for Finder layout"
+	hdiutil create \
+		-volname "$volume" \
+		-srcfolder "$stage" \
+		-fs HFS+ \
+		-format UDRW \
+		-ov \
+		-quiet \
+		"$rw_dmg" >/dev/null
+
+	if [[ "${SKIP_DMG_LAYOUT:-0}" == "1" ]]; then
+		log "SKIP_DMG_LAYOUT=1: keeping the default icon layout"
+	elif [[ ! -f "$DMG_ASSETS_DIR/background.png" ]]; then
+		warn "missing $DMG_ASSETS_DIR/background.png; creating an unstyled DMG"
+	else
+		log "attaching read-write DMG for Finder layout"
+		# Finder only sees images mounted under /Volumes, so do not use a
+		# custom mountpoint here (the AppleScript looks the disk up by name).
+		if attach_output="$(hdiutil attach -nobrowse "$rw_dmg" 2>/dev/null)"; then
+			mount_point="$(printf '%s\n' "$attach_output" | awk -F'\t' '$3 ~ /^\/Volumes\// { print $3; exit }')"
+			[[ -n "$mount_point" ]] || mount_point="/Volumes/$volume"
+			mounted_volume="$mount_point"
+			if layout_dmg "$volume" "$app_name"; then
+				log "applied Finder window/icon layout"
+			else
+				warn "Finder layout failed (headless session?); continuing with the default layout"
+			fi
+			sync
+			for _ in 1 2 3 4 5; do
+				if hdiutil detach "$mount_point" -quiet; then
+					mounted_volume=""
+					break
+				fi
+				sleep 1
+			done
+			if [[ -n "$mounted_volume" ]]; then
+				warn "could not detach $mount_point cleanly; forcing it"
+				hdiutil detach "$mount_point" -force -quiet 2>/dev/null || true
+				mounted_volume=""
+			fi
+		else
+			warn "could not attach the read-write DMG; continuing without Finder layout"
+		fi
+	fi
+
+	log "converting DMG to compressed read-only"
+	hdiutil convert "$rw_dmg" \
+		-format UDZO \
+		-imagekey zlib-level=9 \
+		-ov \
+		-quiet \
+		-o "$output" >/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# DMG
+# ---------------------------------------------------------------------------
 DMG=""
 if [[ "${SKIP_DMG:-0}" == "1" ]]; then
 	if [[ -n "$notary_mode" ]]; then
@@ -275,26 +463,27 @@ else
 	command -v hdiutil >/dev/null 2>&1 || die "missing hdiutil"
 
 	mkdir -p "$DIST_DIR"
-	DMG="$DIST_DIR/htk-${BUILD_NAME}-${BUILD_NUMBER}-macos-${ARCH}.dmg"
+	DMG="$DIST_DIR/htk-${BUILD_NAME}-${BUILD_NUMBER}-macos-${RELEASE_ARCH}.dmg"
 	CHECKSUM="$DMG.sha256"
 	rm -f "$DMG" "$CHECKSUM"
 
 	STAGE="$(mktemp -d "${TMPDIR:-/tmp}/htk-dmg.XXXXXX")"
 	cleanup_paths+=("$STAGE")
 
-	log "staging $APP_NAME and an /Applications symlink"
+	log "staging $APP_NAME, an /Applications symlink and the DMG background"
 	ditto "$APP" "$STAGE/$APP_NAME"
 	ln -s /Applications "$STAGE/Applications"
+	mkdir -p "$STAGE/.background"
+	if [[ -f "$DMG_ASSETS_DIR/background.png" ]]; then
+		ditto "$DMG_ASSETS_DIR/background.png" "$STAGE/.background/background.png"
+	fi
+	if [[ -f "$DMG_ASSETS_DIR/background@2x.png" ]]; then
+		ditto "$DMG_ASSETS_DIR/background@2x.png" "$STAGE/.background/background@2x.png"
+	fi
+	# Hidden in Finder; still addressable for the background picture alias.
+	chflags hidden "$STAGE/.background" 2>/dev/null || true
 
-	log "creating compressed DMG"
-	hdiutil create \
-		-volname "HTK $BUILD_NAME" \
-		-srcfolder "$STAGE" \
-		-fs HFS+ \
-		-format UDZO \
-		-ov \
-		-quiet \
-		"$DMG" >/dev/null
+	create_styled_dmg "$STAGE" "HTK $BUILD_NAME" "$APP_NAME" "$DMG"
 	hdiutil verify "$DMG" >/dev/null
 	log "DMG created: $DMG"
 
@@ -309,6 +498,7 @@ else
 		MOUNT_POINT="$(mktemp -d "${TMPDIR:-/tmp}/htk-mnt.XXXXXX")"
 		cleanup_paths+=("$MOUNT_POINT")
 		if hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT_POINT" "$DMG" >/dev/null; then
+			mounted_volume="$MOUNT_POINT"
 			[[ -d "$MOUNT_POINT/$APP_NAME" ]] || {
 				hdiutil detach "$MOUNT_POINT" -quiet || true
 				die "DMG does not contain $APP_NAME"
@@ -321,7 +511,10 @@ else
 				hdiutil detach "$MOUNT_POINT" -quiet || true
 				die "bundled daemon is missing or not executable inside the DMG"
 			}
+			[[ -f "$MOUNT_POINT/.background/background.png" ]] ||
+				warn "DMG has no background image (created without layout assets?)"
 			hdiutil detach "$MOUNT_POINT" -quiet
+			mounted_volume=""
 			log "DMG contents verified"
 		else
 			warn "could not mount $DMG for verification; run 'hdiutil verify $DMG' manually"
@@ -343,7 +536,10 @@ fi
 printf '\n'
 log "build summary"
 printf '    app:      %s\n' "$APP"
-printf '    daemon:   %s (%s)\n' "$BIN_DST" "$(/usr/bin/du -h "$BIN_DST" | awk '{print $1}')"
+printf '    daemon:   %s (%s; %s)\n' \
+	"$BIN_DST" \
+	"$(/usr/bin/du -h "$BIN_DST" | awk '{print $1}')" \
+	"${DAEMON_ARCHS_OUT:-unknown archs}"
 printf '    version:  %s (%s)\n' "$BUILD_NAME" "$BUILD_NUMBER"
 printf '    identity: %s\n' "$IDENTITY"
 if [[ -n "$DMG" ]]; then

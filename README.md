@@ -2,8 +2,39 @@
 
 Cross-platform HTTP/TLS debugging proxy: Rust core, Flutter UI, Android + iOS companions.
 
-**Status:** Phase 0 — discovery & spikes.
-**Plan:** [`PLAN.md`](PLAN.md) (Plan B: small team, desktop-first) · **Scope:** [`docs/scope/v1-cut-line.md`](docs/scope/v1-cut-line.md)
+**Status:** v0.2.0 — desktop v1 feature-complete. The macOS app (Flutter UI + bundled
+universal `htk` daemon), live capture/inspection, rules, breakpoints, sessions/HAR,
+WebSocket tooling and system proxy/CA integration are working. The mobile companions
+remain a later track.
+**Plan:** [`PLAN.md`](PLAN.md) (Plan B: small team, desktop-first) · **Scope:** [`docs/scope/v1-cut-line.md`](docs/scope/v1-cut-line.md) · **Changelog:** [`CHANGELOG.md`](CHANGELOG.md)
+
+## macOS app
+
+The release artifact is a DMG containing `htk_desktop.app` and an `/Applications`
+symlink. The app bundle ships the `htk` daemon (universal arm64 + x86_64) and starts
+it on launch, so there is nothing else to install.
+
+1. Open `htk-0.2.0-2-macos-universal.dmg` and drag **HTK** (`htk_desktop`) into
+   Applications.
+2. Launch it from Applications. Builds are ad-hoc signed by default, so on first
+   launch macOS may block it: right-click the app → **Open**, or allow it under
+   **System Settings → Privacy & Security**. Developer ID/notarized builds do not
+   need this step.
+3. Use **System** in the app to trust the CA and enable the system proxy. If the
+   proxy is ever left on after the daemon stops, run
+   `htk system-proxy off` from a terminal.
+
+Build the DMG locally (macOS, Xcode command line tools, Rust + Flutter):
+
+```sh
+make package-macos          # dist/htk-0.2.0-2-macos-universal.dmg + .sha256
+make package-macos-unsigned # explicit ad-hoc signature
+```
+
+Full bundle layout, signing/notarization variables and verification commands:
+[`docs/packaging.md`](docs/packaging.md). Icons, the menu-bar template glyph and the
+DMG background are generated from the design tokens with
+`make brand-assets` (`apps/desktop/tool/generate_brand_assets.swift`).
 
 ## Layout
 
@@ -102,9 +133,9 @@ cargo run -p htk-cli -- get-blob --id <sha256> --out /tmp/body.bin
 
 Session control, replay and HAR export are implemented ([`docs/phase-1`](docs/phase-1/README.md)).
 
-## Live desktop UI (Phase 2 spike)
+## Desktop UI
 
-The Flutter app can read live traffic from the daemon:
+The Flutter app reads live traffic from the daemon:
 
 ```sh
 # terminal 1 — grpc-dart has no Unix-socket transport, so expose TCP
@@ -119,13 +150,21 @@ administrator prompt). If the proxy is ever left on after the daemon stops, brow
 
 ```sh
 cd core && cargo run -p htk-cli -- system-proxy off
-``` `lib/main.dart` remains the static design spike. See
-[`docs/phase-2`](docs/phase-2/README.md).
+```
+
+`lib/main.dart` is the live UI entrypoint; the Phase 0 design spike lives in
+`lib/design_main.dart` (golden test only). See
+[`docs/phase-2`](docs/phase-2/README.md) for the connected surface and remaining gaps.
 
 ## Documents
 
 - [`PLAN.md`](PLAN.md) — phased plan, gates, risks, staffing
+- [`CHANGELOG.md`](CHANGELOG.md) — release history
+- [`LICENSE`](LICENSE) — AGPL-3.0-or-later
 - [`docs/phase-0/README.md`](docs/phase-0/README.md) — Phase 0 checklist
+- [`docs/phase-1/README.md`](docs/phase-1/README.md) — daemon, sessions, replay, HAR export
+- [`docs/phase-2/README.md`](docs/phase-2/README.md) — desktop UI status, gaps and next steps
+- [`docs/packaging.md`](docs/packaging.md) — macOS bundle, DMG, signing and notarization
 - [`docs/scope/v1-cut-line.md`](docs/scope/v1-cut-line.md) — what ships in v1 and what doesn't
 - [`docs/design/ui-direction.md`](docs/design/ui-direction.md) — the design language (deliberately not stock Material)
 - [`docs/adr/`](docs/adr) — architecture decision records

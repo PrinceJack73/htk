@@ -212,35 +212,44 @@ always re-check inside the built `.app`.
 
 ## Packaging
 
-`apps/desktop/tool/package_macos.sh` (or `make package-macos`) builds the
-release daemon and Flutter app, bundles the daemon at
+`apps/desktop/tool/package_macos.sh` (or `make package-macos`) builds a
+universal release daemon and Flutter app, bundles the daemon at
 `Contents/Resources/bin/htk`, stamps both versions from `pubspec.yaml`, signs,
-and writes a checksummed DMG to `dist/`:
+and writes a checksummed, styled DMG to `dist/`:
 
 ```sh
 make package-macos
-# dist/htk-0.1.0-1-macos-arm64.dmg
-# dist/htk-0.1.0-1-macos-arm64.dmg.sha256
+# dist/htk-0.2.0-2-macos-universal.dmg
+# dist/htk-0.2.0-2-macos-universal.dmg.sha256
 ```
 
-- The default signature is ad-hoc (`codesign --sign -`, hardened runtime),
-  verified with `codesign --verify --deep --strict`. It runs on the build
-  machine but does not satisfy Gatekeeper elsewhere.
+- The default signature is ad-hoc (`codesign --sign -`), verified with
+  `codesign --verify --deep --strict`. It runs on the build machine but does not
+  satisfy Gatekeeper elsewhere.
+- `aarch64-apple-darwin` and `x86_64-apple-darwin` are built and `lipo`'d into
+  one daemon (Flutter's macOS app is already universal); `DAEMON_ARCHS=host` is
+  the single-architecture escape hatch.
+- The DMG has a dark canvas background (1×/2×) with fixed window bounds and
+  app/`/Applications` icon positions. Finder layout is skipped gracefully on
+  headless CI; the image is still valid and checksummed.
+- The app icon and menu-bar template glyph are generated from the design tokens
+  (`make brand-assets`) and checked in.
 - `CODESIGN_IDENTITY` selects a Developer ID; `APPLE_ID` + `TEAM_ID` +
   `NOTARY_PASSWORD` or `NOTARY_PROFILE` additionally submit with `notarytool`,
   staple the ticket and run `spctl`.
-- `SKIP_BUILD=1`, `SKIP_DMG=1`, `KEEP_SYMBOLS=1`, `BUILD_NAME`/`BUILD_NUMBER`
-  and `CARGO_TARGET_DIR` are supported; the script refuses non-macOS hosts.
+- `SKIP_BUILD=1`, `SKIP_DMG=1`, `SKIP_DMG_LAYOUT=1`, `KEEP_SYMBOLS=1`,
+  `BUILD_NAME`/`BUILD_NUMBER` and `CARGO_TARGET_DIR` are supported; the script
+  refuses non-macOS hosts.
 - Full layout, signing/notarization variables, verification commands and the
   unsigned-install caveat live in [`docs/packaging.md`](../packaging.md).
-- Manual CI: `.github/workflows/release-macos.yml` (`workflow_dispatch`) runs
-  the same script and uploads `dist/*`; no secrets are needed for unsigned.
+- Manual CI: `.github/workflows/release-macos.yml` (`workflow_dispatch`) installs
+  both Rust targets, runs the same script and uploads `dist/*`; no secrets are
+  needed for unsigned.
 
-Remaining distribution limits: builds are **unsigned by default**, Apple
-Silicon/Intel artifacts are built separately (no universal binary), the app is
-macOS-only, and there is no auto-update, Sparkle feed, DMG background/licence
-pane or Mac App Store path. The app is not sandboxed and the bundle is not
-hardened against tampering beyond the code signature.
+Remaining distribution limits: builds are **unsigned by default**, the app is
+macOS-only, and there is no auto-update, Sparkle feed or Mac App Store path. The
+app is not sandboxed and the bundle is not hardened against tampering beyond the
+code signature.
 
 ## Gaps
 
@@ -263,39 +272,49 @@ hardened against tampering beyond the code signature.
   `close_after=false` an h1 mock socket stays open until the peer closes or 60 s idle.
 - Captured duplicate header names are already collapsed by the model (last wins); added names are matched
   case-insensitively by the daemon.
-- Session history loads up to 500 exchanges per session; no pagination yet. Historical sessions can be
-  renamed, deleted or exported HAR from the picker (the active session cannot be deleted). The HAR
-  import page ships standalone; mounting it in the picker is the next integration step.
+- Session history opens with the newest 500 exchanges and **Load older** prepends another 500 at a time;
+  there is no random page jump or deep link to a specific exchange. Historical sessions can be renamed,
+  deleted or exported HAR from the picker (the active session cannot be deleted). HAR 1.2 import is
+  mounted from the session picker (paste a document or a path; no native file picker), creates a closed
+  session and selects it.
 - Daemon `ImportHar` accepts up to 50 MiB of JSON and stores bodies up to 1 MiB each; larger bodies
   keep their real byte counts but have no blob (the same policy as live capture).
-- A daemon restart still needs Retry (or the first-run panel); there is no background reconnect loop.
+- Reconnect covers a dropped event stream or RPC: exponential backoff (1 s → 30 s) reattaches to the
+  active session and keeps a single subscription. If the daemon process itself is gone, the supervisor
+  restarts only a daemon it owns; an externally started daemon still needs **Retry** or the first-run
+  panel. There is no infinite reconnect across an explicit user disconnect.
 - The inspector's Overview is read-only; request-header edits are not persisted to the capture.
-- Search returns up to 500 matches and ignores live events until cleared; retention has no in-app controls
-  yet (daemon flags only) and never trims the active session while it records.
+- Search pages 100 daemon matches at a time with **Load more** and ignores live events until cleared;
+  retention has no in-app controls yet (daemon flags only) and never trims the active session while it
+  records.
 - Filters are client-side over the rows already loaded (live window or the search result batch); they do
   not query the whole store, and saved views do not include the text-search query.
 - Capture is best-effort under memory pressure: frame batches and body blobs are dropped whole when their
   bounded queues are full (`dropped_frames()` / `dropped_bodies()` + throttled warnings), and exchanges
   keep accurate byte counters without a body ref.
-- System integration is macOS-only. The self-contained app shell (bundled daemon supervisor, menu bar/tray, login item, close-to-tray) is documented in [app-shell.md](app-shell.md). Packaging runs through `make package-macos` ([packaging.md](../packaging.md)); builds are ad-hoc signed by default and become signed/notarized only when the release env vars are supplied. There is no auto-update, universal binary or Mac App Store path yet.
+- System integration is macOS-only. The self-contained app shell (bundled daemon supervisor, menu bar/tray, login item, close-to-tray) is documented in [app-shell.md](app-shell.md). Packaging runs through `make package-macos` ([packaging.md](../packaging.md)); builds are ad-hoc signed by default and become signed/notarized only when the release env vars are supplied. The app and bundled daemon are universal, the window restores its frame, and there is no auto-update or Mac App Store path yet.
 - HTTP/3 is a **direct QUIC endpoint**, not a system-proxy path: request bodies stream with a `max_body_bytes` capture tee, breakpoints and response overrides work, and upstream h3 relies on Alt-Svc (no SVCB; bracketed IPv6 authorities are supported). WebSockets work over RFC 9220 extended CONNECT (`CONNECT` + `:protocol=websocket`): the listener answers 200 and relays DATA with the normal frame capture, `mock_websocket` answers locally, and the origin is reached over h3 when Alt-Svc is fresh or over h1 otherwise. A plain `CONNECT`, another `:protocol`, or `Upgrade: websocket` answers 501, and there is no server push/0-RTT. This relies on a one-change vendored `h3` 0.0.8 fork (`core/vendor/h3/PATCHES.md`) that should be dropped when upstream adds `Protocol::WEBSOCKET`. The Settings page shows the endpoint (`DaemonStatus.h3_address`).
 - The mobile companion is a separate track, not part of desktop v1.
 
 ## App shell
 
-`apps/desktop/lib/main.dart` now starts a `DaemonSupervisor` against
-`HTK.app/Contents/Resources/bin/htk` (falling back to `HTK_BIN`/cargo/homebrew),
+`apps/desktop/lib/main.dart` starts a `DaemonSupervisor` against the bundled
+`Contents/Resources/bin/htk` (falling back to `HTK_BIN`/cargo/homebrew),
 adopts a user-started daemon instead of duplicating it, restarts only an owned
 daemon after a crash, and stops that daemon on quit. The native `htk/shell`
-channel adds the status-item menu, `SMAppService` launch-at-login, menu-bar mode
-(Dock icon hidden) and close-to-tray; Settings exposes the toggles plus read-only
-app/daemon versions. Details, ownership table and manual verification steps:
-[app-shell.md](app-shell.md).
+channel adds the status-item menu (brand template glyph), `SMAppService`
+launch-at-login, menu-bar mode (Dock icon hidden) and close-to-tray; Settings
+exposes the toggles plus read-only app/daemon versions. The main window restores
+its last frame from `UserDefaults`, clamps it on-screen after display changes,
+defaults to 1280×820 and enforces a 960×600 minimum. Details, ownership table
+and manual verification steps: [app-shell.md](app-shell.md).
 
 ## Next
 
-1. Wire `htk start/stop` and session switching into the command bar.
-2. Pagination for long sessions.
-3. Monaco-in-WebView for bodies/editing (S5).
-4. Replace TCP with a UDS-capable transport (or accept TCP as the desktop transport and update ADR-0001).
-5. Onboarding/cert wizard to reach parity with the design document.
+1. Expose explicit new-session / stop-session actions in the command bar; the current session is
+   created on connect, and the picker already switches between existing sessions.
+2. Random-access paging (or a jump-to-exchange control) for very long sessions beyond the 500-row
+   **Load older** pages.
+3. Replace TCP with a UDS-capable transport (or accept TCP as the desktop transport and update ADR-0001).
+4. Onboarding/certificate wizard to reach parity with the design document.
+5. Device companion transport for the Devices page.
