@@ -17,8 +17,10 @@
 //!
 //! Stored request trailers are replayed by default. HTTP/1.1 cannot carry
 //! trailers with `Content-Length`, so a request with trailers is framed as
-//! `Transfer-Encoding: chunked` with a trailer block. HTTP/2 is not used by
-//! replay (the TLS connector offers only `http/1.1`).
+//! `Transfer-Encoding: chunked` with a trailer block. Response trailers from a
+//! chunked origin (for example `grpc-status`) are parsed and returned on
+//! [`ReplayResponse::trailers`] and the recorded exchange. HTTP/2 is not used
+//! by replay (the TLS connector offers only `http/1.1`).
 
 use std::{
     io::ErrorKind,
@@ -101,6 +103,8 @@ pub struct ReplayResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Trailers received after a chunked response body (gRPC status etc.).
+    pub trailers: Vec<(String, String)>,
     pub duration_ms: u64,
 }
 
@@ -327,11 +331,12 @@ where
         }
     }
 
-    let body = response_body(&headers, raw, spec.method.eq_ignore_ascii_case("HEAD"))?;
+    let (body, trailers) = response_body(&headers, raw, spec.method.eq_ignore_ascii_case("HEAD"))?;
     Ok(ReplayResponse {
         status,
         headers,
         body,
+        trailers,
         duration_ms: started.elapsed().as_millis() as u64,
     })
 }
@@ -577,9 +582,16 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
-fn response_body(headers: &[(String, String)], raw: Vec<u8>, head_only: bool) -> Result<Vec<u8>> {
+/// A de-chunked body plus the trailers that followed the final chunk.
+type DecodedBody = (Vec<u8>, Vec<(String, String)>);
+
+fn response_body(
+    headers: &[(String, String)],
+    raw: Vec<u8>,
+    head_only: bool,
+) -> Result<DecodedBody> {
     if head_only {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let chunked = header(headers, "transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
@@ -589,13 +601,14 @@ fn response_body(headers: &[(String, String)], raw: Vec<u8>, head_only: bool) ->
     if let Some(length) = header(headers, "content-length").and_then(|value| value.parse().ok()) {
         let mut raw = raw;
         raw.truncate(length);
-        return Ok(raw);
+        return Ok((raw, Vec::new()));
     }
-    Ok(raw)
+    Ok((raw, Vec::new()))
 }
 
-/// Join the payload chunks of a chunked response; trailers are ignored.
-fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>> {
+/// Join the payload chunks of a chunked response and parse the trailer block
+/// after the last chunk.
+fn decode_chunked(raw: &[u8]) -> Result<DecodedBody> {
     let mut body = Vec::new();
     let mut cursor = 0usize;
     loop {
@@ -610,7 +623,7 @@ fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>> {
             .with_context(|| format!("invalid chunk size {size_text:?}"))?;
         cursor = line_end + 2;
         if size == 0 {
-            return Ok(body);
+            return Ok((body, parse_trailers(raw, cursor)));
         }
         let end = cursor
             .checked_add(size)
@@ -619,6 +632,30 @@ fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>> {
         body.extend_from_slice(&raw[cursor..end]);
         cursor = end + 2;
     }
+}
+
+/// Read `name: value` lines up to the blank line that ends the trailer block.
+/// A truncated or malformed block yields whatever parsed cleanly.
+fn parse_trailers(raw: &[u8], mut cursor: usize) -> Vec<(String, String)> {
+    let mut trailers = Vec::new();
+    while cursor < raw.len() {
+        let line_end = raw[cursor..]
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .map(|position| position + cursor);
+        let Some(line_end) = line_end else {
+            break;
+        };
+        let line = String::from_utf8_lossy(&raw[cursor..line_end]);
+        cursor = line_end + 2;
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            trailers.push((name.trim().to_string(), value.trim().to_string()));
+        }
+    }
+    trailers
 }
 
 /// Resolve and connect, preferring IPv4 so a broken IPv6 route cannot stall
@@ -1142,6 +1179,44 @@ mod tests {
             Some("chunked".to_string())
         );
         assert!(seen[0].header("content-length").is_none());
+    }
+
+    #[tokio::test]
+    async fn reads_response_trailers_from_a_chunked_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let origin = tokio::spawn(serve_origin(listener, 1, |_| {
+            "HTTP/1.1 200 OK\r\nContent-Type: application/grpc\r\n\
+             Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+             5\r\nhello\r\n0\r\ngrpc-status: 0\r\ngrpc-message: OK\r\n\r\n"
+                .to_string()
+        }));
+
+        let store = temp_store("response-trailers");
+        let ex = exchange(&format!("http://{addr}/grpc"));
+        store.insert(&ex).expect("insert");
+
+        let outcome = replay(
+            &store,
+            "ex_replay",
+            &ReplayOverrides::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("replay")
+        .expect("exists");
+
+        assert_eq!(outcome.response.body, b"hello");
+        assert_eq!(
+            outcome.response.trailers,
+            [
+                ("grpc-status".to_string(), "0".to_string()),
+                ("grpc-message".to_string(), "OK".to_string())
+            ]
+        );
+        // The module header promises the trailers are on the response; keep
+        // the origin honest too.
+        assert_eq!(await_origin(origin).await.len(), 1);
     }
 
     #[test]

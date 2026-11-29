@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -480,6 +481,111 @@ void main() {
       expect(body.web, isFalse);
       expect(body.messages.single.payload, [4, 5]);
       expect(body.trailers, isEmpty);
+    });
+  });
+
+  group('gRPC compression', () {
+    test('inflates gzip messages and notes the encoding', () {
+      final plain = utf8.encode('{"message":"hello grpc"}');
+      final compressed = gzip.encode(plain);
+      final body = decodeGrpcBody(
+        'application/grpc+proto',
+        Uint8List.fromList(_frame(compressed, compressed: true)),
+        encoding: 'gzip',
+      );
+
+      expect(body.error, isNull);
+      expect(body.compressionError, isNull);
+      expect(body.encoding, 'gzip');
+      expect(body.decompressed, isTrue);
+      expect(body.messages.single.compressed, isTrue);
+      expect(body.messages.single.decompressed, isTrue);
+      expect(body.messages.single.decompressionError, isNull);
+      expect(utf8.decode(body.messages.single.payload), utf8.decode(plain));
+    });
+
+    test('inflates deflate (zlib) messages', () {
+      final plain = utf8.encode('deflated grpc payload');
+      final compressed = zlib.encode(plain);
+      final body = decodeGrpcBody(
+        'application/grpc-web+proto',
+        Uint8List.fromList([
+          ..._frame(compressed, compressed: true),
+          ..._frame(utf8.encode('plain')),
+        ]),
+        encoding: 'deflate',
+      );
+
+      expect(body.compressionError, isNull);
+      expect(body.decompressed, isTrue);
+      expect(utf8.decode(body.messages[0].payload), utf8.decode(plain));
+      expect(body.messages[0].decompressed, isTrue);
+      // Unflagged messages are left alone.
+      expect(body.messages[1].compressed, isFalse);
+      expect(body.messages[1].decompressed, isFalse);
+      expect(utf8.decode(body.messages[1].payload), 'plain');
+    });
+
+    test('identity and an absent header treat flagged bytes as plain', () {
+      for (final encoding in [null, 'identity']) {
+        final body = decodeGrpcBody(
+          'application/grpc+proto',
+          Uint8List.fromList(_frame(utf8.encode('plain'), compressed: true)),
+          encoding: encoding,
+        );
+        expect(body.compressionError, isNull, reason: '$encoding');
+        expect(body.decompressed, isFalse, reason: '$encoding');
+        expect(utf8.decode(body.messages.single.payload), 'plain');
+      }
+    });
+
+    test('unsupported encodings keep raw bytes and explain why', () {
+      final payload = [0x1B, 0x2E, 0x00, 0xFF];
+      final body = decodeGrpcBody(
+        'application/grpc+proto',
+        Uint8List.fromList(_frame(payload, compressed: true)),
+        encoding: 'br',
+      );
+
+      expect(body.encoding, 'br');
+      expect(body.decompressed, isFalse);
+      expect(body.compressionError, contains('br'));
+      expect(body.compressionError, contains('gzip'));
+      expect(body.messages.single.compressed, isTrue);
+      expect(body.messages.single.decompressed, isFalse);
+      expect(body.messages.single.payload, payload);
+    });
+
+    test('malformed compressed data does not throw', () {
+      final payload = [0x01, 0x02, 0x03, 0x04, 0x05];
+      final body = decodeGrpcBody(
+        'application/grpc+proto',
+        Uint8List.fromList(_frame(payload, compressed: true)),
+        encoding: 'gzip',
+      );
+
+      expect(body.error, isNull);
+      expect(body.decompressed, isFalse);
+      expect(body.messages.single.decompressed, isFalse);
+      expect(body.messages.single.decompressionError, contains('gzip'));
+      expect(body.messages.single.payload, payload);
+    });
+
+    test('a bad message does not hide good ones in the same body', () {
+      final good = gzip.encode(utf8.encode('good'));
+      final body = decodeGrpcBody(
+        'application/grpc+proto',
+        Uint8List.fromList([
+          ..._frame(good, compressed: true),
+          ..._frame([0xFF, 0x00], compressed: true),
+        ]),
+        encoding: 'gzip',
+      );
+
+      expect(body.decompressed, isTrue);
+      expect(utf8.decode(body.messages[0].payload), 'good');
+      expect(body.messages[1].decompressionError, isNotNull);
+      expect(body.messages[1].payload, [0xFF, 0x00]);
     });
   });
 

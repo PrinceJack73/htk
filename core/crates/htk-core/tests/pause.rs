@@ -458,6 +458,126 @@ async fn response_pause_buffers_only_the_configured_limit() {
     );
 }
 
+#[tokio::test]
+async fn request_pause_uses_the_pause_body_limit_but_captures_in_full() {
+    init_crypto();
+    let dir = temp_dir("request-pause-body-limit");
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = origin.local_addr().expect("origin addr");
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = origin.accept().await {
+            let recorded = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let head = read_head(&mut socket).await;
+                let length = head
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; length];
+                if length > 0 {
+                    socket.read_exact(&mut body).await.expect("origin body");
+                }
+                recorded
+                    .lock()
+                    .expect("seen")
+                    .push(String::from_utf8_lossy(&body).into_owned());
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\
+                          Connection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let rules = RuleStore::open(&dir.join("rules.json")).expect("rules");
+    rules
+        .replace_json(
+            &serde_json::json!({
+                "rules": [{
+                    "name": "req-cap",
+                    "host": "127.0.0.1",
+                    "path_contains": "/reqcap",
+                    "pause_request": true
+                }]
+            })
+            .to_string(),
+        )
+        .expect("save rules");
+    // A 5 B pause budget truncates the preview; capture still allows 1 KiB.
+    let pause = Arc::new(PauseStore::with_body_limit(Duration::from_millis(300), 5));
+    let proxy_addr =
+        start_proxy_with_max_body(&dir, Arc::new(rules), Arc::clone(&pause), 1024).await;
+
+    let task = tokio::spawn(request(
+        proxy_addr,
+        format!(
+            "POST http://127.0.0.1:{}/reqcap HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Content-Length: 13\r\nConnection: close\r\n\r\noriginal body",
+            origin_addr.port()
+        ),
+    ));
+    let paused = wait_for_pause(&pause, "req-cap").await;
+    assert_eq!(paused.body, b"origi");
+    assert_eq!(paused.body_len, b"original body".len());
+    assert!(paused.body_truncated, "the panel sees a truncated prefix");
+
+    // Continue without an override releases the full buffered request body.
+    pause
+        .resolve(
+            &paused.id,
+            htk_core::PauseDecision {
+                continue_request: true,
+                ..Default::default()
+            },
+        )
+        .expect("resolve");
+    let response = task.await.expect("task");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(body) = seen.lock().expect("seen").first() {
+            assert_eq!(body, "original body");
+            break;
+        }
+        assert!(Instant::now() < deadline, "origin did not receive the body");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Capture storage still uses `max_body_bytes`, not the pause budget: the
+    // stored row keeps the complete 13 B blob.
+    let store = htk_core::Store::open(&dir.join("store")).expect("store");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let recent = store.recent(10).expect("recent");
+        if let Some(exchange) = recent
+            .iter()
+            .find(|exchange| exchange.url.contains("/reqcap"))
+        {
+            assert_eq!(exchange.request_body_bytes, 13);
+            let blob = exchange.request_body.as_ref().expect("stored request body");
+            assert_eq!(
+                store.get_blob(&blob.id).expect("blob").as_deref(),
+                Some(&b"original body"[..])
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "request-pause exchange not captured"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn wait_for_pause(pause: &PauseStore, rule: &str) -> htk_core::PausedRequest {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -478,6 +598,15 @@ async fn start_proxy(
     rules: Arc<RuleStore>,
     pause: Arc<PauseStore>,
 ) -> SocketAddr {
+    start_proxy_with_max_body(dir, rules, pause, 1024 * 1024).await
+}
+
+async fn start_proxy_with_max_body(
+    dir: &std::path::Path,
+    rules: Arc<RuleStore>,
+    pause: Arc<PauseStore>,
+    max_body_bytes: usize,
+) -> SocketAddr {
     let probe = TcpListener::bind("127.0.0.1:0").await.expect("reserve");
     let addr = probe.local_addr().expect("addr");
     drop(probe);
@@ -491,7 +620,7 @@ async fn start_proxy(
             ca,
             capture,
             timeout: Duration::from_secs(10),
-            max_body_bytes: 1024 * 1024,
+            max_body_bytes,
             pool: Arc::new(UpstreamPool::default()),
             upstream_tls: None,
             rules: Some(rules),

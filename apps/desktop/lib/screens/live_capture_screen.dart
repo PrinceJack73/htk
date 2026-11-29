@@ -1900,6 +1900,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         key: ValueKey('request-body-${source.selectedId}'),
         bytes: bytes,
         contentType: exchange.requestHeaders['content-type'],
+        contentEncoding: exchange.requestHeaders['grpc-encoding'],
       );
     }
     if (!source.selectedHasRequestBody) {
@@ -1954,6 +1955,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         key: ValueKey('response-body-${source.selectedId}'),
         bytes: bytes ?? Uint8List.fromList(utf8.encode(body)),
         contentType: exchange.responseHeaders['content-type'],
+        contentEncoding: exchange.responseHeaders['grpc-encoding'],
       );
     }
 

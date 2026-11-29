@@ -66,6 +66,7 @@ List<int> _pbBytesField(int number, List<int> bytes) => [
 Widget _view(
   Uint8List bytes, {
   String? contentType,
+  String? contentEncoding,
   String? saveDirectory,
   bool allowSave = true,
 }) => HtkThemeScope(
@@ -80,6 +81,7 @@ Widget _view(
         child: BodyInspectorView(
           bytes: bytes,
           contentType: contentType,
+          contentEncoding: contentEncoding,
           saveDirectory: saveDirectory,
           allowSave: allowSave,
         ),
@@ -264,6 +266,61 @@ void main() {
     expect(find.byKey(const ValueKey('grpc-message-1')), findsOneWidget);
     expect(find.textContaining('"ok"'), findsOneWidget);
     expect(find.textContaining('No trailer frame'), findsOneWidget);
+  });
+
+  testWidgets('gRPC gzip messages are decompressed with a note', (
+    tester,
+  ) async {
+    final compressed = gzip.encode(utf8.encode('{"message":"hello grpc"}'));
+    await tester.pumpWidget(
+      _view(
+        Uint8List.fromList(_frame(compressed, compressed: true)),
+        contentType: 'application/grpc+proto',
+        contentEncoding: 'gzip',
+      ),
+    );
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('grpc-decompressed')), findsOneWidget);
+    expect(find.textContaining('grpc-encoding: gzip'), findsOneWidget);
+    expect(find.text('decompressed'), findsOneWidget);
+    expect(find.textContaining('"message"'), findsOneWidget);
+    expect(find.textContaining('hello grpc'), findsOneWidget);
+  });
+
+  testWidgets('gRPC unsupported encoding falls back to hex with a note', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _view(
+        Uint8List.fromList(_frame([0x1B, 0x2E, 0x00, 0xFF], compressed: true)),
+        contentType: 'application/grpc+proto',
+        contentEncoding: 'br',
+      ),
+    );
+    await tester.pump();
+
+    expect(
+      find.textContaining('Unsupported grpc-encoding "br"'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('1b 2e 00 ff'), findsOneWidget);
+  });
+
+  testWidgets('gRPC malformed compressed data shows hex, not an exception', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _view(
+        Uint8List.fromList(_frame([1, 2, 3, 4, 5], compressed: true)),
+        contentType: 'application/grpc+proto',
+        contentEncoding: 'gzip',
+      ),
+    );
+    await tester.pump();
+
+    expect(find.textContaining('Could not decompress'), findsOneWidget);
+    expect(find.textContaining('01 02 03 04 05'), findsOneWidget);
   });
 
   testWidgets('gRPC-Web trailer frames render as a field table', (

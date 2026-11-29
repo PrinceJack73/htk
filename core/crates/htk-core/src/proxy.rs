@@ -453,7 +453,11 @@ where
         // continue unchanged; only the client's decision can edit or abort it.
         if let (Some(rule_name), Some(pause)) = (&actions.pause, config.pause.as_ref()) {
             if actions.mock.is_none() && actions.mock_websocket.is_none() {
-                let limit = config.max_body_bytes;
+                // The panel preview follows the configured pause budget, the
+                // same as response pauses. Capture storage remains bounded by
+                // `max_body_bytes`; Continue without edits forwards the full
+                // buffered body, not the truncated preview.
+                let limit = pause.body_limit();
                 let preview_len = if limit == 0 { 0 } else { body.len().min(limit) };
                 let outcome = pause
                     .pause(crate::pause::PausedRequest {

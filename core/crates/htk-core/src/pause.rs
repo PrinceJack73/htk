@@ -17,12 +17,13 @@ use tokio::sync::Notify;
 /// Default time an exchange waits for a decision before continuing unchanged.
 pub const PAUSE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Default bytes buffered for a paused response body (10 MiB). A response
-/// larger than this is still paused, but the panel sees a truncated prefix and
-/// Continue sends the original bytes unchanged unless the body was edited.
+/// Default bytes buffered for a paused exchange body (10 MiB), request or
+/// response. A body larger than this is still paused, but the panel sees a
+/// truncated prefix and Continue sends the original bytes unchanged unless the
+/// body was edited.
 pub const PAUSE_BODY_LIMIT: usize = 10 * 1024 * 1024;
 
-/// Upper bound accepted for a configurable paused-response buffer.
+/// Upper bound accepted for a configurable paused-exchange buffer.
 pub const MAX_PAUSE_BODY_LIMIT: usize = 256 * 1024 * 1024;
 
 /// Which side of the exchange a breakpoint holds.
@@ -49,8 +50,8 @@ pub struct PausedRequest {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    /// Body preview for requests; the full buffered body for responses (up to
-    /// the daemon's configured `pause_body_limit_bytes`, 10 MiB by default).
+    /// Body preview for requests; the full buffered body for responses (both
+    /// capped by the daemon's `pause_body_limit_bytes`, 10 MiB by default).
     pub body: Vec<u8>,
     /// Original body length, even when `body` was truncated.
     pub body_len: usize,
@@ -111,7 +112,8 @@ impl PauseStore {
         Self::with_body_limit(timeout, PAUSE_BODY_LIMIT)
     }
 
-    /// Pause store with a configurable response-body budget (0 keeps no body).
+    /// Pause store with a configurable request/response body budget (0 keeps no
+    /// body).
     pub fn with_body_limit(timeout: Duration, body_limit: usize) -> Self {
         Self {
             pending: Mutex::new(HashMap::new()),
@@ -125,7 +127,8 @@ impl PauseStore {
         self.timeout
     }
 
-    /// Bytes of a paused response body the proxy buffers for the panel.
+    /// Bytes of a paused request or response body the proxy buffers for the
+    /// panel.
     pub fn body_limit(&self) -> usize {
         self.body_limit
     }

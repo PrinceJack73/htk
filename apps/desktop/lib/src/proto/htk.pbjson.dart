@@ -1188,6 +1188,14 @@ const ReplayResult$json = {
       '10': 'completed'
     },
     {'1': 'redirect_count', '3': 3, '4': 1, '5': 13, '10': 'redirectCount'},
+    {
+      '1': 'trailers',
+      '3': 4,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.Header',
+      '10': 'trailers'
+    },
   ],
 };
 
@@ -1195,7 +1203,8 @@ const ReplayResult$json = {
 final $typed_data.Uint8List replayResultDescriptor = $convert.base64Decode(
     'CgxSZXBsYXlSZXN1bHQSMQoHc3RhcnRlZBgBIAEoCzIXLmh0ay52MS5FeGNoYW5nZVN0YXJ0ZW'
     'RSB3N0YXJ0ZWQSNwoJY29tcGxldGVkGAIgASgLMhkuaHRrLnYxLkV4Y2hhbmdlQ29tcGxldGVk'
-    'Ugljb21wbGV0ZWQSJQoOcmVkaXJlY3RfY291bnQYAyABKA1SDXJlZGlyZWN0Q291bnQ=');
+    'Ugljb21wbGV0ZWQSJQoOcmVkaXJlY3RfY291bnQYAyABKA1SDXJlZGlyZWN0Q291bnQSKgoIdH'
+    'JhaWxlcnMYBCADKAsyDi5odGsudjEuSGVhZGVyUgh0cmFpbGVycw==');
 
 @$core.Deprecated('Use exportSessionRequestDescriptor instead')
 const ExportSessionRequest$json = {

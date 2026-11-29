@@ -16,7 +16,8 @@
 //! "_trailers": [{ "name": "grpc-status", "value": "0" }]
 //! ```
 //!
-//! Export remains unchanged (`har.rs`): trailers are not written back out.
+//! Export (`har.rs`) writes the same extension, so export → import
+//! round-trips both trailer sets.
 
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;

@@ -112,6 +112,10 @@ pub struct Request {
     pub body_size: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_data: Option<PostData>,
+    /// HTK extension: trailers sent after the request body. Import reads the
+    /// same `_trailers` field, so export → import round-trips them.
+    #[serde(default, rename = "_trailers", skip_serializing_if = "Vec::is_empty")]
+    pub trailers: Vec<NameValue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -137,6 +141,10 @@ pub struct Response {
     pub body_size: i64,
     #[serde(default)]
     pub cookies: Vec<NameValue>,
+    /// HTK extension: trailers received after the response body (gRPC status,
+    /// checksums). Omitted when the exchange had none.
+    #[serde(default, rename = "_trailers", skip_serializing_if = "Vec::is_empty")]
+    pub trailers: Vec<NameValue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -210,6 +218,7 @@ fn entry(exchange: &Exchange, page_id: &str, store: &Store) -> Result<Entry> {
             headers_size: -1,
             body_size: request_body.len() as i64,
             post_data,
+            trailers: name_values(&exchange.request_trailers),
         },
         response: Response {
             status: exchange.status,
@@ -232,6 +241,7 @@ fn entry(exchange: &Exchange, page_id: &str, store: &Store) -> Result<Entry> {
                     .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
                     .map(|(_, value)| value.as_str()),
             ),
+            trailers: name_values(&exchange.trailers),
         },
         cache: Cache {},
         timings: Timings {
@@ -579,5 +589,74 @@ mod tests {
         assert_eq!(decoded, binary);
         assert_eq!(content["size"], 5);
         assert_eq!(content["mimeType"], "application/octet-stream");
+    }
+
+    #[test]
+    fn exports_trailers_as_the_import_extension() {
+        let store = temp_store("trailers");
+        let mut ex = exchange("https://grpc.test/Call");
+        ex.request_trailers = vec![("x-checksum".to_string(), "abc".to_string())];
+        ex.trailers = vec![
+            ("grpc-status".to_string(), "0".to_string()),
+            ("grpc-message".to_string(), "OK".to_string()),
+        ];
+
+        let json = parsed(&export(&session("sess_demo"), &[ex], &store).expect("export"));
+        let entry = &json["log"]["entries"][0];
+        assert_eq!(
+            entry["request"]["_trailers"],
+            serde_json::json!([{"name": "x-checksum", "value": "abc"}])
+        );
+        assert_eq!(
+            entry["response"]["_trailers"],
+            serde_json::json!([
+                {"name": "grpc-status", "value": "0"},
+                {"name": "grpc-message", "value": "OK"}
+            ])
+        );
+    }
+
+    #[test]
+    fn entries_without_trailers_omit_the_extension() {
+        let store = temp_store("no-trailers");
+        let mut ex = exchange("https://example.com/plain");
+        attach(&store, &mut ex, None, None);
+
+        let json = parsed(&export(&session("sess_demo"), &[ex], &store).expect("export"));
+        let entry = &json["log"]["entries"][0];
+        assert!(entry["request"].get("_trailers").is_none());
+        assert!(entry["response"].get("_trailers").is_none());
+    }
+
+    #[test]
+    fn exported_trailers_round_trip_through_import() {
+        let store = temp_store("trailer-round-trip");
+        let mut ex = exchange("https://grpc.test/Call");
+        ex.method = "POST".to_string();
+        ex.request_trailers = vec![("x-checksum".to_string(), "abc".to_string())];
+        ex.trailers = vec![("grpc-status".to_string(), "0".to_string())];
+        attach(&store, &mut ex, None, None);
+
+        let bytes = export(&session("sess_demo"), &[ex], &store).expect("export");
+        let outcome = crate::har_import::import(
+            &bytes,
+            "round trip",
+            &store,
+            crate::har_import::ImportOptions::default(),
+        )
+        .expect("import exported HAR");
+        let imported = store
+            .session_exchanges(&outcome.session.id)
+            .expect("exchanges")
+            .remove(0);
+
+        assert_eq!(
+            imported.request_trailers,
+            [("x-checksum".to_string(), "abc".to_string())]
+        );
+        assert_eq!(
+            imported.trailers,
+            [("grpc-status".to_string(), "0".to_string())]
+        );
     }
 }

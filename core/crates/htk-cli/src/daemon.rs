@@ -1042,7 +1042,7 @@ impl CaptureService for Daemon {
                     .map_err(|error| Status::internal(error.to_string()))?,
             )
         };
-        let trailers: Vec<(String, String)> = Vec::new();
+        let trailers = outcome.response.trailers.clone();
         let completed = ExchangeCompleted {
             exchange_id: replay_id.clone(),
             ended_at_unix_ms: now_ms + outcome.response.duration_ms as i64,
@@ -1074,7 +1074,7 @@ impl CaptureService for Daemon {
             protocol: "http/1.1".to_string(),
             request_headers: outcome.request_headers.clone(),
             response_headers: outcome.response.headers.clone(),
-            trailers: Vec::new(),
+            trailers: outcome.response.trailers.clone(),
             request_trailers: outcome.request_trailers.clone(),
             request_body_bytes: outcome.request_body.len(),
             response_body_bytes: outcome.response.body.len(),
@@ -1088,6 +1088,7 @@ impl CaptureService for Daemon {
             started: Some(started),
             completed: Some(completed),
             redirect_count: outcome.redirects.len() as u32,
+            trailers: to_proto_headers(&outcome.response.trailers),
         }))
     }
 
@@ -2085,6 +2086,92 @@ mod tests {
         assert_eq!(missing.code(), tonic::Code::InvalidArgument);
         assert!(missing.message().contains("log.entries"), "{missing:?}");
         assert_eq!(daemon.store.list_sessions(10).expect("sessions").len(), 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn replay_rpc_returns_and_records_response_trailers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            // Drain the request head; the replayed request has no body.
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                let read = socket.read(&mut byte).await.expect("read");
+                if read == 0 {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/grpc\r\n\
+                      Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                      5\r\nhello\r\n0\r\ngrpc-status: 0\r\ngrpc-message: OK\r\n\r\n",
+                )
+                .await
+                .expect("response");
+            let _ = socket.shutdown().await;
+        });
+
+        let (daemon, token, dir) = test_daemon("replay-trailers");
+        let mut ex = exchange("POST", &format!("http://{addr}/grpc"), 200);
+        ex.id = "ex_replay_trailers".to_string();
+        daemon.store.insert(&ex).expect("insert");
+
+        let result = daemon
+            .replay_exchange(
+                authorized(
+                    ReplayExchangeRequest {
+                        exchange_id: "ex_replay_trailers".to_string(),
+                        ..Default::default()
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("replay")
+            .into_inner();
+
+        assert_eq!(
+            result
+                .trailers
+                .iter()
+                .map(|header| (header.name.as_str(), header.value.as_str()))
+                .collect::<Vec<_>>(),
+            [("grpc-status", "0"), ("grpc-message", "OK")]
+        );
+        let completed = result.completed.expect("completed");
+        assert_eq!(completed.trailers.len(), 2);
+        assert_eq!(completed.trailers[0].name, "grpc-status");
+
+        // The replay is recorded as a first-class row with the trailers.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let recent = daemon.store.recent(20).expect("recent");
+            if let Some(recorded) = recent.iter().find(|row| row.client == "replay") {
+                assert_eq!(
+                    recorded.trailers,
+                    [
+                        ("grpc-status".to_string(), "0".to_string()),
+                        ("grpc-message".to_string(), "OK".to_string())
+                    ]
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "replay exchange was not recorded"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
 
         let _ = std::fs::remove_dir_all(dir);
     }

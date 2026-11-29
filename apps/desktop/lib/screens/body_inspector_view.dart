@@ -40,12 +40,16 @@ class BodyInspectorView extends StatefulWidget {
     super.key,
     required this.bytes,
     required this.contentType,
+    this.contentEncoding,
     this.saveDirectory,
     this.allowSave = true,
   });
 
   final Uint8List bytes;
   final String? contentType;
+
+  /// `grpc-encoding` for gRPC bodies, used to inflate compressed messages.
+  final String? contentEncoding;
   final String? saveDirectory;
   final bool allowSave;
 
@@ -454,7 +458,11 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
   }
 
   Widget _buildGrpc(HtkPalette c) {
-    final decoded = decodeGrpcBody(widget.contentType, widget.bytes);
+    final decoded = decodeGrpcBody(
+      widget.contentType,
+      widget.bytes,
+      encoding: widget.contentEncoding,
+    );
     final messages = decoded.messages;
 
     if (decoded.error != null) {
@@ -511,6 +519,19 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
               key: const ValueKey('grpc-web-text'),
               style: HtkType.dataStyle.copyWith(color: c.textTertiary),
             ),
+            const SizedBox(height: HtkSpace.x2),
+          ],
+          if (decoded.decompressed) ...[
+            Text(
+              'Compressed messages decompressed · '
+              'grpc-encoding: ${decoded.encoding}',
+              key: const ValueKey('grpc-decompressed'),
+              style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+            ),
+            const SizedBox(height: HtkSpace.x2),
+          ],
+          if (decoded.compressionError != null) ...[
+            _TruncationNote(decoded.compressionError!),
             const SizedBox(height: HtkSpace.x2),
           ],
           for (var i = 0; i < shown; i++) ...[
@@ -1560,7 +1581,8 @@ class _GrpcMessageCard extends StatelessWidget {
     final pretty = isJsonPayload ? prettyPrintJson(text) : null;
 
     ProtobufDecode? protobuf;
-    if (pretty == null && text == null && !message.compressed) {
+    final decompressedOrPlain = !message.compressed || message.decompressed;
+    if (pretty == null && text == null && decompressedOrPlain) {
       final decoded = decodeProtobuf(
         body,
         maxDepth: _maxProtobufDepth,
@@ -1590,8 +1612,16 @@ class _GrpcMessageCard extends StatelessWidget {
               ),
               const SizedBox(width: HtkSpace.x2),
               _InlineTag(
-                label: message.compressed ? 'compressed' : 'uncompressed',
-                color: message.compressed ? c.warn : c.textTertiary,
+                label: message.decompressed
+                    ? 'decompressed'
+                    : message.compressed
+                    ? 'compressed'
+                    : 'uncompressed',
+                color: message.decompressionError != null
+                    ? c.danger
+                    : message.compressed && !message.decompressed
+                    ? c.warn
+                    : c.textTertiary,
               ),
               const SizedBox(width: HtkSpace.x2),
               Text(
@@ -1611,7 +1641,10 @@ class _GrpcMessageCard extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: HtkSpace.x2),
+          if (message.decompressionError != null) ...[
+            _TruncationNote(message.decompressionError!),
+            const SizedBox(height: HtkSpace.x2),
+          ],
           Container(
             padding: const EdgeInsets.all(HtkSpace.x2),
             decoration: BoxDecoration(

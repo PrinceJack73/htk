@@ -159,7 +159,7 @@ never routes h3 through `CONNECT`.
 | Upstream | h1/h2 through the shared forwarder, or the pooled h3 transport when Alt-Svc has a fresh entry; captured as `protocol=h3` when h3 carried it |
 | Response | headers stream immediately, DATA is flow-controlled, h3 trailers are relayed as h3 trailers |
 | Response overrides | buffered up to the existing 10 MiB cap; a larger body relays untouched (same warning as h1/h2) |
-| Breakpoints | `pause_request`/`pause_response` at the h1/h2 points: CONTINUE may replace headers/body (and status for responses), ABORT answers 403/502 and is captured as `protocol=aborted` |
+| Breakpoints | `pause_request`/`pause_response` at the h1/h2 points: CONTINUE may replace headers/body (and status for responses), ABORT answers 403/502 and is captured as `protocol=aborted`. Bodies buffered for the panel use `pause_body_limit_bytes` for both directions; capture storage stays at `max_body_bytes` |
 | Rules | same matching/order as the other client paths; delay, header set/remove, redirect, HTTP mock, request-body rewrite and response status/body overrides apply |
 | WebSockets | **not supported**: `h3` 0.0.8 cannot represent `:protocol=websocket`, so CONNECT/upgrade requests answer 501 (tested); h1/h2 WebSockets are unchanged |
 | Not supported | upstream h3 without Alt-Svc, DNS/SVCB discovery |

@@ -779,14 +779,26 @@ async fn main() -> Result<()> {
                 .as_ref()
                 .map(|blob| format!(", body blob {}", blob.blob_id))
                 .unwrap_or_default();
+            let trailers = if result.trailers.is_empty() {
+                String::new()
+            } else {
+                let list = result
+                    .trailers
+                    .iter()
+                    .map(|header| format!("{}={}", header.name, header.value))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(", trailers {list}")
+            };
             println!(
-                "replayed {} {} -> {} ({} B, {} ms{})",
+                "replayed {} {} -> {} ({} B, {} ms{}{})",
                 started.method,
                 started.url,
                 completed.status_code,
                 completed.response_body_bytes,
                 elapsed,
-                blob
+                blob,
+                trailers
             );
             Ok(())
         }

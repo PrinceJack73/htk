@@ -1,12 +1,15 @@
 /// Content-aware body helpers.
 ///
 /// Pure Dart only: no Flutter widgets, no platform channels and no new
-/// packages. The body inspector uses these to decide how to render a captured
+/// packages. Decompression of gzip/deflate gRPC messages uses `dart:io`
+/// (`gzip`/`zlib`), so this library is for native desktop/mobile, not web.
+/// The body inspector uses these to decide how to render a captured
 /// request or response body and to turn common encodings (JSON, multipart,
 /// gRPC frames) into inspectable values.
 library;
 
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 /// How a captured body should be presented.
@@ -216,13 +219,26 @@ List<MultipartPart> parseMultipart(String contentType, Uint8List bytes) {
 
 /// One gRPC length-prefixed message.
 class GrpcMessage {
-  const GrpcMessage({required this.compressed, required this.payload});
+  const GrpcMessage({
+    required this.compressed,
+    required this.payload,
+    this.decompressed = false,
+    this.decompressionError,
+  });
 
   /// Whether bit 0 of the frame flag was set (the payload may be compressed).
   final bool compressed;
 
-  /// Message bytes, excluding the five-byte frame header.
+  /// Message bytes, excluding the five-byte frame header. When
+  /// [decompressed] is true these are the inflated bytes.
   final Uint8List payload;
+
+  /// Whether [payload] was inflated according to `grpc-encoding`.
+  final bool decompressed;
+
+  /// Why inflation failed for a compressed message, or null. The payload
+  /// stays compressed so the caller can fall back to hex.
+  final String? decompressionError;
 }
 
 /// Splits a gRPC body into messages.
@@ -277,6 +293,9 @@ class GrpcBody {
     this.trailingBytes = 0,
     this.web = false,
     this.textEncoded = false,
+    this.encoding,
+    this.decompressed = false,
+    this.compressionError,
     this.error,
   });
 
@@ -296,6 +315,17 @@ class GrpcBody {
   /// Whether the body was base64 (`gRPC-Web text`) and decoded first.
   final bool textEncoded;
 
+  /// Normalized `grpc-encoding` header value (`gzip`, `deflate`, `identity`,
+  /// or an unsupported token), or null when the header was absent.
+  final String? encoding;
+
+  /// True when at least one compressed message was inflated.
+  final bool decompressed;
+
+  /// Why the body could not be inflated (unsupported encoding). Per-message
+  /// failures are on [GrpcMessage.decompressionError].
+  final String? compressionError;
+
   /// Decode failure for `-text` bodies (invalid or URL-safe base64).
   final String? error;
 
@@ -305,9 +335,21 @@ class GrpcBody {
 /// Decodes a native gRPC or gRPC-Web body, including base64 `-text` bodies and
 /// gRPC-Web trailer frames.
 ///
-/// Never throws: malformed base64 becomes [GrpcBody.error], and partial or
+/// [encoding] is the `grpc-encoding` header value. When a message has its
+/// compressed bit set, `gzip` and `deflate` payloads are inflated before they
+/// are returned. `identity` (or no header) means the flagged payload is already
+/// uncompressed. Any other encoding is reported in
+/// [GrpcBody.compressionError] and the compressed bytes are kept, so the
+/// renderer can fall back to hex.
+///
+/// Never throws: malformed base64 becomes [GrpcBody.error], malformed
+/// compressed data becomes [GrpcMessage.decompressionError], and partial or
 /// trailing frames are counted in [GrpcBody.trailingBytes].
-GrpcBody decodeGrpcBody(String? contentType, Uint8List bytes) {
+GrpcBody decodeGrpcBody(
+  String? contentType,
+  Uint8List bytes, {
+  String? encoding,
+}) {
   final web = isGrpcWebContentType(contentType);
   final textEncoded = isGrpcTextContentType(contentType);
   var framing = bytes;
@@ -319,14 +361,18 @@ GrpcBody decodeGrpcBody(String? contentType, Uint8List bytes) {
         messages: const [],
         web: web,
         textEncoded: true,
+        encoding: _normalizeGrpcEncoding(encoding),
         error: decoded.error,
       );
     }
     framing = decoded.bytes ?? Uint8List(0);
   }
 
+  final normalized = _normalizeGrpcEncoding(encoding);
+  final inflation = _grpcInflater(normalized);
   final messages = <GrpcMessage>[];
   final trailers = <String, String>{};
+  var anyDecompressed = false;
   var offset = 0;
   while (offset + 5 <= framing.length) {
     final flag = framing[offset];
@@ -338,9 +384,32 @@ GrpcBody decodeGrpcBody(String? contentType, Uint8List bytes) {
     if (web && (flag & 0x80) != 0) {
       _parseGrpcTrailerBlock(payload, trailers);
     } else {
-      messages.add(
-        GrpcMessage(compressed: (flag & 0x01) != 0, payload: payload),
-      );
+      final compressed = (flag & 0x01) != 0;
+      if (compressed && inflation != null) {
+        final inflated = _inflateGrpcMessage(payload, normalized!, inflation);
+        if (inflated.error == null) {
+          anyDecompressed = true;
+          messages.add(
+            GrpcMessage(
+              compressed: true,
+              payload: inflated.bytes!,
+              decompressed: true,
+            ),
+          );
+        } else {
+          messages.add(
+            GrpcMessage(
+              compressed: true,
+              payload: payload,
+              decompressionError: inflated.error,
+            ),
+          );
+        }
+      } else {
+        // identity/absent means the flag is a no-op; unsupported encodings
+        // keep the raw bytes and carry the body-level error.
+        messages.add(GrpcMessage(compressed: compressed, payload: payload));
+      }
     }
     offset = end;
   }
@@ -351,7 +420,52 @@ GrpcBody decodeGrpcBody(String? contentType, Uint8List bytes) {
     trailingBytes: framing.length - offset,
     web: web,
     textEncoded: textEncoded,
+    encoding: normalized,
+    decompressed: anyDecompressed,
+    compressionError: _grpcEncodingError(normalized, inflation),
   );
+}
+
+String? _normalizeGrpcEncoding(String? encoding) {
+  final value = encoding?.split(';').first.trim().toLowerCase();
+  if (value == null || value.isEmpty) return null;
+  return value;
+}
+
+typedef _GrpcInflater = List<int> Function(List<int> bytes);
+
+_GrpcInflater? _grpcInflater(String? encoding) {
+  return switch (encoding) {
+    'gzip' => gzip.decode,
+    'deflate' => zlib.decode,
+    _ => null,
+  };
+}
+
+String? _grpcEncodingError(String? encoding, _GrpcInflater? inflation) {
+  if (encoding == null || inflation != null) return null;
+  if (encoding == 'identity') return null;
+  return 'Unsupported grpc-encoding "$encoding"; showing the compressed '
+      'bytes. gzip and deflate are supported.';
+}
+
+({Uint8List? bytes, String? error}) _inflateGrpcMessage(
+  Uint8List payload,
+  String encoding,
+  _GrpcInflater inflater,
+) {
+  try {
+    return (bytes: Uint8List.fromList(inflater(payload)), error: null);
+  } catch (_) {
+    // A body is untrusted input; a broken compressed message must not break
+    // the viewer.
+    return (
+      bytes: null,
+      error:
+          'Could not decompress the gRPC message with "$encoding"; '
+          'showing the compressed bytes.',
+    );
+  }
 }
 
 /// Decodes the standard-base64 body of a `gRPC-Web text` request.

@@ -4010,11 +4010,13 @@ class ReplayResult extends $pb.GeneratedMessage {
     ExchangeStarted? started,
     ExchangeCompleted? completed,
     $core.int? redirectCount,
+    $core.Iterable<Header>? trailers,
   }) {
     final result = ReplayResult._();
     if (started != null) result.started = started;
     if (completed != null) result.completed = completed;
     if (redirectCount != null) result.redirectCount = redirectCount;
+    if (trailers != null) result.trailers.addAll(trailers);
     return result;
   }
 
@@ -4037,6 +4039,8 @@ class ReplayResult extends $pb.GeneratedMessage {
         subBuilder: ExchangeCompleted.$_createMessage)
     ..aI(3, _omitFieldNames ? '' : 'redirectCount',
         fieldType: $pb.PbFieldType.OU3)
+    ..pPM<Header>(4, _omitFieldNames ? '' : 'trailers',
+        subBuilder: Header.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -4093,6 +4097,12 @@ class ReplayResult extends $pb.GeneratedMessage {
   $core.bool hasRedirectCount() => $_has(2);
   @$pb.TagNumber(3)
   void clearRedirectCount() => $_clearField(3);
+
+  /// Trailers received after the final response body (for example gRPC
+  /// status). Empty when the origin sent none or did not use chunked framing.
+  /// Additive; 3 is already taken by redirect_count.
+  @$pb.TagNumber(4)
+  $pb.PbList<Header> get trailers => $_getList(3);
 }
 
 class ExportSessionRequest extends $pb.GeneratedMessage {

@@ -428,6 +428,10 @@ message ReplayResult {
   // Number of 301/302/303/307/308 hops followed before the final response.
   // Additive.
   uint32 redirect_count = 3;
+  // Trailers received after the final response body (for example gRPC
+  // status). Empty when the origin sent none or did not use chunked framing.
+  // Additive; 3 is already taken by redirect_count.
+  repeated Header trailers = 4;
 }
 
 message ExportSessionRequest {

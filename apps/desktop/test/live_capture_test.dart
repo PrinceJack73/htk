@@ -130,6 +130,7 @@ class _FakeClient implements CaptureClient {
         responseBodyBytes: Int64(2),
         timing: Timing(ttfbMs: 5),
       ),
+      trailers: [Header(name: 'grpc-status', value: '0')],
     );
   }
 
