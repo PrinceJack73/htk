@@ -6,19 +6,23 @@
 //! at explicitly (`https://127.0.0.1:8443`), with the proxy CA trusted. It is
 //! not reachable through `CONNECT` and does not replace the TCP proxy.
 //!
-//! Each h3 request becomes one captured exchange. Request bodies (and request
-//! trailers) are buffered for v1, and upstream selection reuses the ordinary
-//! h1/h2 forwarder; an origin with a fresh `Alt-Svc: h3` entry is reached over
-//! the pooled [`crate::h3_upstream`] transport instead and captured as `h3`.
+//! Each h3 request becomes one captured exchange. Request bodies stream to the
+//! upstream (h1, h2 or h3) as they arrive, with a capture tee bounded by the
+//! proxy's `max_body_bytes`; a matched rule that needs the whole body (body
+//! rewrite, mock, request breakpoint) buffers it instead. Upstream selection
+//! reuses the ordinary forwarder; an origin with a fresh `Alt-Svc: h3` entry is
+//! reached over the pooled [`crate::h3_upstream`] transport instead and
+//! captured as `h3`.
 //!
 //! v1 limitations, deliberately shared with the upstream h3 path:
-//! * request bodies are buffered in memory before forwarding;
-//! * breakpoints (`pause_request`/`pause_response`) are not supported;
-//! * WebSocket upgrades (RFC 8441 extended CONNECT over h3) are not supported;
+//! * WebSocket upgrades (RFC 9220 extended CONNECT) are not supported: `h3`
+//!   0.0.8 cannot represent `:protocol=websocket`, so a plain `CONNECT` and
+//!   `Upgrade: websocket` are answered `501` and an extended CONNECT stream is
+//!   reset by the crate before this listener sees it;
 //! * upstream h3 is only selected through Alt-Svc (no DNS/SVCB or manual).
 //!
-//! Response bodies still stream back to the client, and response overrides are
-//! buffered up to the same 10 MiB cap as the h1/h2 paths.
+//! Response bodies stream back to the client. Response overrides and response
+//! breakpoints buffer up to the same 10 MiB cap as the h1/h2 paths.
 
 use std::{net::SocketAddr, sync::Arc, time::Instant};
 
@@ -31,11 +35,13 @@ use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 use crate::{
-    proxy::h2_server::{fetch_with_h3, Fetched},
+    proxy::h2_server::{fetch_with_h3, Body, Fetched, H1Body},
     proxy::{
-        decode_content_encoding, format_url, header, record_exchange,
-        replace_multipart_content_type, response_framing, rewrite_response_for_rules,
-        split_host_port, ExchangeMeta, Framing, ProxyConfig, RecordedResponse, RewrittenBody,
+        apply_response_decision, capture_streamed_body, decode_content_encoding, format_url,
+        header, is_multipart, open_streaming, parse_status_line, pause_response, record_exchange,
+        replace_multipart_content_type, request_body_needs_buffer, response_framing,
+        rewrite_response_for_rules, rules_block_h3, split_host_port, BodyTee, ExchangeMeta,
+        Framing, ProxyConfig, RecordedResponse, RewrittenBody, StreamingFraming, UpstreamResponse,
         MAX_OVERRIDE_BODY,
     },
     rules::{apply_request_body_rewrite, apply_request_rules, MockResponse, RuleActions},
@@ -138,6 +144,10 @@ async fn handle_request(
     debug!(method = %method, uri = %request.uri(), "h3 client request");
 
     if method.eq_ignore_ascii_case("CONNECT") {
+        // RFC 9220 needs `:protocol=websocket`, which h3 0.0.8 cannot encode or
+        // decode (it only understands webtransport/connect-udp), so extended
+        // CONNECT never reaches this handler intact. Answer any CONNECT that
+        // does with a clear 501 instead of half-implementing the upgrade.
         return respond_error(
             &mut stream,
             501,
@@ -194,109 +204,343 @@ async fn handle_request(
         .await;
     }
 
-    let (mut body, mut request_trailers) = match read_request_body(&mut stream).await {
-        Ok(body) => body,
-        Err(error) => {
-            let _ = respond_error(&mut stream, 400, "invalid HTTP/3 request body").await;
-            return Err(error);
-        }
-    };
-
+    let exchange_id = format!(
+        "ex_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
     let matched = config
         .rules
         .as_ref()
         .map(|store| store.matching_rules(&method, &host, &path))
         .unwrap_or_default();
-    let actions = match apply_request_rules(
-        &matched,
-        &mut host,
-        &mut port,
-        &mut tls,
-        &mut path,
-        &mut headers,
-    ) {
-        Ok(actions) => actions,
-        Err(error) => {
-            let _ = respond_error(&mut stream, 502, "invalid interception rule").await;
-            return Err(error);
+    let needs_buffer = request_body_needs_buffer(&matched, false);
+
+    // Peek at the first DATA frame: a bodyless request keeps the buffered path
+    // (and its full-body rule machinery), while any body streams upstream as it
+    // arrives. The held frame stays under h3's stream flow-control window.
+    let mut first_chunk = None;
+    if !needs_buffer {
+        match stream.recv_data().await {
+            Ok(Some(mut chunk)) => {
+                let length = chunk.remaining();
+                first_chunk = Some(chunk.copy_to_bytes(length).to_vec());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = respond_error(&mut stream, 400, "invalid HTTP/3 request body").await;
+                return Err(error).context("read h3 request body");
+            }
         }
-    };
-    if !actions.delay.is_zero() {
-        tokio::time::sleep(actions.delay).await;
-    }
-    if let Some(replacement) = &actions.request_body_bytes {
-        apply_request_body_rewrite(&mut headers, &mut body, &mut request_trailers, replacement);
     }
 
-    let url = format_url(&host, port, tls, &path);
-    let exchange_id = format!(
-        "ex_{}",
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    );
-    let request_body =
-        if body.is_empty() || config.max_body_bytes == 0 || body.len() > config.max_body_bytes {
+    let meta: ExchangeMeta;
+    let actions: RuleActions;
+    let fetched: Fetched;
+    let response_host: String;
+    let response_tls: bool;
+
+    if let Some(first) = first_chunk {
+        let applied = match apply_request_rules(
+            &matched,
+            &mut host,
+            &mut port,
+            &mut tls,
+            &mut path,
+            &mut headers,
+        ) {
+            Ok(applied) => applied,
+            Err(error) => {
+                let _ = respond_error(&mut stream, 502, "invalid interception rule").await;
+                return Err(error);
+            }
+        };
+        if !applied.delay.is_zero() {
+            tokio::time::sleep(applied.delay).await;
+        }
+        actions = applied;
+
+        let url = format_url(&host, port, tls, &path);
+        let content_length =
+            header(&headers, "content-length").and_then(|value| value.trim().parse::<usize>().ok());
+        // h3 has no introspection into whether a length-framed body is followed
+        // by trailers. A declared length keeps h1 `Content-Length` framing; if
+        // trailers do follow, h1 cannot carry them (they are logged and kept in
+        // the capture) while h2/h3 upstreams still receive them at finish.
+        let framing = match content_length {
+            Some(length) if length > 0 => StreamingFraming::length(length),
+            _ => StreamingFraming::chunked(),
+        };
+        let h3_target = if tls && !rules_block_h3(&matched) {
+            config.pool.h3().fresh_target(&host, port)
+        } else {
+            None
+        };
+
+        let mut sink = match open_streaming(
+            config, &method, &host, port, tls, &path, &headers, framing, h3_target,
+        )
+        .await
+        {
+            Ok(sink) => sink,
+            Err(error) => {
+                let _ =
+                    respond_error(&mut stream, 502, &format!("HTK2 upstream error: {error}")).await;
+                return Err(error);
+            }
+        };
+
+        let mut tee = BodyTee::new(config.max_body_bytes);
+        if let Err(error) = sink.send(&first, config.timeout).await {
+            let _ = respond_error(&mut stream, 502, "HTK2 upstream error").await;
+            return Err(error);
+        }
+        tee.push(&first);
+
+        loop {
+            match stream.recv_data().await {
+                Ok(Some(mut chunk)) => {
+                    let length = chunk.remaining();
+                    if length == 0 {
+                        continue;
+                    }
+                    let data = chunk.copy_to_bytes(length);
+                    if let Err(error) = sink.send(&data, config.timeout).await {
+                        let _ = respond_error(&mut stream, 502, "HTK2 upstream error").await;
+                        return Err(error);
+                    }
+                    tee.push(&data);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = respond_error(&mut stream, 400, "invalid HTTP/3 request body").await;
+                    return Err(error).context("read h3 request body");
+                }
+            }
+        }
+        let request_trailers = match read_request_trailers(&mut stream).await {
+            Ok(trailers) => trailers,
+            Err(error) => {
+                let _ = respond_error(&mut stream, 400, "invalid HTTP/3 request trailers").await;
+                return Err(error);
+            }
+        };
+        let request_body_len = tee.total();
+        let request_body = capture_streamed_body(tee, config);
+        let pending = match sink.finish(&request_trailers, config.timeout).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                let _ =
+                    respond_error(&mut stream, 502, &format!("HTK2 upstream error: {error}")).await;
+                return Err(error);
+            }
+        };
+
+        meta = ExchangeMeta {
+            id: exchange_id,
+            started_at,
+            started,
+            method: method.clone(),
+            url,
+            tls,
+            peer,
+            headers,
+            request_body,
+            request_body_len,
+            request_trailers,
+        };
+
+        fetched = match pending {
+            UpstreamResponse::H2(pending) => Fetched {
+                status: pending.status,
+                headers: pending.headers,
+                body: Body::H2(pending.body),
+                protocol: "h2",
+            },
+            UpstreamResponse::H3(pending) => Fetched {
+                status: pending.status,
+                headers: pending.headers,
+                body: Body::H3(Box::new(pending.body)),
+                protocol: "h3",
+            },
+            UpstreamResponse::H1 {
+                upstream,
+                head,
+                leftover,
+            } => {
+                let (status, response_headers) = parse_status_line(&head)?;
+                let framing = response_framing(&method, status, &response_headers);
+                Fetched {
+                    status,
+                    headers: response_headers,
+                    body: Body::H1(H1Body::new(upstream, leftover, framing)),
+                    protocol: "http/1.1",
+                }
+            }
+        };
+        response_host = host;
+        response_tls = tls;
+    } else {
+        let (mut body, mut request_trailers) = match read_request_body(&mut stream).await {
+            Ok(body) => body,
+            Err(error) => {
+                let _ = respond_error(&mut stream, 400, "invalid HTTP/3 request body").await;
+                return Err(error);
+            }
+        };
+
+        let applied = match apply_request_rules(
+            &matched,
+            &mut host,
+            &mut port,
+            &mut tls,
+            &mut path,
+            &mut headers,
+        ) {
+            Ok(applied) => applied,
+            Err(error) => {
+                let _ = respond_error(&mut stream, 502, "invalid interception rule").await;
+                return Err(error);
+            }
+        };
+        if !applied.delay.is_zero() {
+            tokio::time::sleep(applied.delay).await;
+        }
+        actions = applied;
+
+        if let Some(replacement) = &actions.request_body_bytes {
+            apply_request_body_rewrite(&mut headers, &mut body, &mut request_trailers, replacement);
+        }
+
+        let url = format_url(&host, port, tls, &path);
+
+        // A breakpoint pauses the request before it reaches the upstream. The
+        // whole body was read above, so the preview is bounded by max_body_bytes.
+        if let (Some(rule_name), Some(pause)) = (&actions.pause, config.pause.as_ref()) {
+            if actions.mock.is_none() {
+                let limit = config.max_body_bytes;
+                let preview_len = if limit == 0 { 0 } else { body.len().min(limit) };
+                let outcome = pause
+                    .pause(crate::pause::PausedRequest {
+                        id: exchange_id.clone(),
+                        direction: crate::pause::PauseDirection::Request,
+                        method: method.clone(),
+                        url: url.clone(),
+                        headers: headers.clone(),
+                        body: body[..preview_len].to_vec(),
+                        body_len: body.len(),
+                        body_truncated: preview_len < body.len(),
+                        rule_name: rule_name.clone(),
+                        paused_at_unix_ms: chrono::Utc::now().timestamp_millis(),
+                        status: None,
+                    })
+                    .await;
+                match outcome {
+                    crate::pause::PauseOutcome::Continue(decision) => {
+                        if let Some(new_headers) = decision.headers {
+                            headers = new_headers;
+                        }
+                        if let Some(new_body) = decision.body {
+                            body = new_body;
+                            request_trailers.clear();
+                        }
+                    }
+                    crate::pause::PauseOutcome::Abort(_) => {
+                        let abort_meta = ExchangeMeta {
+                            id: exchange_id,
+                            started_at,
+                            started,
+                            method: method.clone(),
+                            url,
+                            tls,
+                            peer,
+                            headers,
+                            request_body: None,
+                            request_body_len: body.len(),
+                            request_trailers,
+                        };
+                        return respond_abort(
+                            &mut stream,
+                            &abort_meta,
+                            config,
+                            403,
+                            b"Request aborted by breakpoint\n",
+                        )
+                        .await;
+                    }
+                    crate::pause::PauseOutcome::Timeout => {}
+                }
+            }
+        }
+
+        let request_body = if body.is_empty()
+            || config.max_body_bytes == 0
+            || body.len() > config.max_body_bytes
+        {
             None
         } else {
             config.capture.put_body(&body)
         };
-    let meta = ExchangeMeta {
-        id: exchange_id,
-        started_at,
-        started,
-        method: method.clone(),
-        url,
-        tls,
-        peer,
-        headers,
-        request_body,
-        request_body_len: body.len(),
-        request_trailers,
-    };
+        meta = ExchangeMeta {
+            id: exchange_id,
+            started_at,
+            started,
+            method: method.clone(),
+            url,
+            tls,
+            peer,
+            headers,
+            request_body,
+            request_body_len: body.len(),
+            request_trailers,
+        };
 
-    if let Some(mock) = actions.mock.clone() {
-        return respond_mock(&mut stream, mock, &meta, config).await;
+        if let Some(mock) = actions.mock.clone() {
+            return respond_mock(&mut stream, mock, &meta, config).await;
+        }
+
+        fetched = match timeout(
+            config.timeout,
+            fetch_with_h3(
+                &host,
+                port,
+                tls,
+                &path,
+                &method,
+                &meta.headers,
+                &body,
+                &meta.request_trailers,
+                config,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(fetched)) => fetched,
+            Ok(Err(error)) => {
+                let _ =
+                    respond_error(&mut stream, 502, &format!("HTK2 upstream error: {error}")).await;
+                return Err(error);
+            }
+            Err(_) => {
+                let _ = respond_error(&mut stream, 504, "HTK2 upstream timeout").await;
+                return Err(anyhow!("upstream timed out"));
+            }
+        };
+        response_host = host;
+        response_tls = tls;
     }
 
-    let fetched = match timeout(
-        config.timeout,
-        fetch_with_h3(
-            &host,
-            port,
-            tls,
-            &path,
-            &method,
-            &meta.headers,
-            &body,
-            &meta.request_trailers,
-            config,
-        ),
-    )
-    .await
-    {
-        Ok(Ok(fetched)) => fetched,
-        Ok(Err(error)) => {
-            let _ = respond_error(&mut stream, 502, &format!("HTK2 upstream error: {error}")).await;
-            return Err(error);
-        }
-        Err(_) => {
-            let _ = respond_error(&mut stream, 504, "HTK2 upstream timeout").await;
-            return Err(anyhow!("upstream timed out"));
-        }
-    };
+    if response_tls {
+        config
+            .pool
+            .h3()
+            .observe_alt_svc(&response_host, port, &fetched.headers);
+    }
 
     relay_response(stream, fetched, &method, &matched, &actions, &meta, config).await
 }
 
-/// Read the whole request body and its trailers; v1 does not stream uploads.
-async fn read_request_body(stream: &mut RequestStream) -> Result<(Vec<u8>, Vec<(String, String)>)> {
-    let mut body = Vec::new();
-    loop {
-        let Some(mut chunk) = stream.recv_data().await.context("read h3 request body")? else {
-            break;
-        };
-        let length = chunk.remaining();
-        body.extend_from_slice(&chunk.copy_to_bytes(length));
-    }
+/// Read the request trailer HEADERS block after the DATA stream.
+async fn read_request_trailers(stream: &mut RequestStream) -> Result<Vec<(String, String)>> {
     let trailers = stream
         .recv_trailers()
         .await
@@ -313,6 +557,21 @@ async fn read_request_body(stream: &mut RequestStream) -> Result<(Vec<u8>, Vec<(
                 .collect()
         })
         .unwrap_or_default();
+    Ok(trailers)
+}
+
+/// Read the whole request body and its trailers; the buffered fallback for
+/// rule/mock cases that need the body in hand.
+async fn read_request_body(stream: &mut RequestStream) -> Result<(Vec<u8>, Vec<(String, String)>)> {
+    let mut body = Vec::new();
+    loop {
+        let Some(mut chunk) = stream.recv_data().await.context("read h3 request body")? else {
+            break;
+        };
+        let length = chunk.remaining();
+        body.extend_from_slice(&chunk.copy_to_bytes(length));
+    }
+    let trailers = read_request_trailers(stream).await?;
     Ok((body, trailers))
 }
 
@@ -337,10 +596,19 @@ async fn relay_response(
 
     let framing = response_framing(method, status, &response_headers);
     let empty = framing == Framing::Empty;
-    let buffering = actions.has_response_override()
+    let pause_rule = actions
+        .pause_response
+        .clone()
+        .filter(|_| config.pause.is_some());
+    let buffering = (actions.has_response_override() || pause_rule.is_some())
         && !matches!(framing, Framing::Length(length) if length > MAX_OVERRIDE_BODY);
-    if actions.has_response_override() && !buffering {
-        warn!(url = %meta.url, "response too large for a rule override; relaying normally");
+    if (actions.has_response_override() || pause_rule.is_some()) && !buffering {
+        if actions.has_response_override() {
+            warn!(url = %meta.url, "response too large for a rule override; relaying normally");
+        }
+        if pause_rule.is_some() {
+            warn!(url = %meta.url, "response too large for a breakpoint; continuing without pausing");
+        }
     }
 
     let mut replaced_body = false;
@@ -385,7 +653,7 @@ async fn relay_response(
             (body_bytes, captured, trailers)
         } else {
             let RewrittenBody {
-                body: new_body,
+                body: mut new_body,
                 replaced,
             } = rewrite_response_for_rules(
                 &mut status,
@@ -399,6 +667,43 @@ async fn relay_response(
             );
             replaced_body = replaced;
             let trailers = body.take_trailers().await?;
+
+            // A response breakpoint shows the rewritten head/body and may edit
+            // the status, headers or body (or abort with a 502).
+            if let (Some(rule_name), Some(pause)) = (pause_rule.as_deref(), config.pause.as_ref()) {
+                let outcome =
+                    pause_response(pause, rule_name, meta, status, &response_headers, &new_body)
+                        .await;
+                match outcome {
+                    crate::pause::PauseOutcome::Continue(decision) => {
+                        let replace =
+                            is_multipart(header(&response_headers, "content-type").as_deref())
+                                && decision.headers.as_ref().is_none_or(|headers| {
+                                    header(headers, "content-type").is_none()
+                                });
+                        apply_response_decision(
+                            decision,
+                            &mut status,
+                            &mut response_headers,
+                            &mut new_body,
+                            &mut replaced_body,
+                            replace,
+                        );
+                    }
+                    crate::pause::PauseOutcome::Abort(_) => {
+                        return respond_abort(
+                            &mut stream,
+                            meta,
+                            config,
+                            502,
+                            b"Response aborted by breakpoint\n",
+                        )
+                        .await;
+                    }
+                    crate::pause::PauseOutcome::Timeout => {}
+                }
+            }
+
             let no_body = method.eq_ignore_ascii_case("HEAD")
                 || status == 204
                 || status == 304
@@ -525,6 +830,42 @@ async fn respond_mock(
             body: response_body,
             trailers: &[],
             protocol: "mock",
+        },
+        config,
+    );
+    Ok(())
+}
+
+/// Answer a paused exchange that the client aborted: request aborts use 403,
+/// response aborts 502. The exchange is recorded as `protocol=aborted`.
+async fn respond_abort(
+    stream: &mut RequestStream,
+    meta: &ExchangeMeta,
+    config: &ProxyConfig,
+    status: u16,
+    message: &[u8],
+) -> Result<()> {
+    let headers = vec![
+        (
+            "content-type".to_string(),
+            "text/plain; charset=utf-8".to_string(),
+        ),
+        ("content-length".to_string(), message.len().to_string()),
+    ];
+    send_head(stream, status, &headers).await?;
+    if !message.is_empty() {
+        send_data(stream, message.to_vec()).await?;
+    }
+    send_trailers(stream, &[]).await?;
+    record_exchange(
+        meta,
+        RecordedResponse {
+            status,
+            headers: &headers,
+            body_bytes: message.len(),
+            body: None,
+            trailers: &[],
+            protocol: "aborted",
         },
         config,
     );

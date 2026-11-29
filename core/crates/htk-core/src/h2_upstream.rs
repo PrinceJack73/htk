@@ -66,11 +66,7 @@ fn build_request(
     headers: &[(String, String)],
     content_length: Option<usize>,
 ) -> Result<Request<()>> {
-    let authority = if port == 443 {
-        host.to_string()
-    } else {
-        format!("{host}:{port}")
-    };
+    let authority = crate::proxy::host_authority(host, port, 443);
     // An absolute URI lets h2 derive :scheme, :authority and :path.
     let uri = format!("https://{authority}{path}")
         .parse::<http::Uri>()

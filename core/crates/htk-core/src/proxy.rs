@@ -13,6 +13,7 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
+use bytes::Buf;
 use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -273,12 +274,9 @@ where
     // A rule can turn the request into an upgrade; those always buffer because
     // the WebSocket tunnel takes over the connection after the handshake.
     //
-    // HTTP/3 v1 buffers request bodies, so an origin with a fresh Alt-Svc entry
-    // takes the buffered path even when its body would otherwise stream to
-    // h1/h2. Requests without an advertisement keep the existing streaming path.
-    let h3_candidate = tls && !is_upgrade_request(&headers) && !rules_block_h3(&matched);
-    let h3_ready = h3_candidate && config.pool.h3().fresh_target(&host, port).is_some();
-    let streaming = early_actions.is_some() && !is_upgrade_request(&headers) && !h3_ready;
+    // A fresh Alt-Svc entry no longer forces buffering: the streaming path can
+    // open an upstream h3 stream and relay request DATA over it.
+    let streaming = early_actions.is_some() && !is_upgrade_request(&headers);
 
     let meta: ExchangeMeta;
     let actions: RuleActions;
@@ -298,13 +296,21 @@ where
         };
 
         // Connect first: the origin sees the request head while the body is
-        // still arriving from the client.
-        let mut sink =
-            match open_streaming(config, &method, &host, port, tls, &path, &headers, framing).await
-            {
-                Ok(sink) => sink,
-                Err(error) => return fail_upstream(client, error).await,
-            };
+        // still arriving from the client. A fresh Alt-Svc entry opens an h3
+        // stream instead of h1/h2; a failure before HEADERS falls back once.
+        let h3_target = if tls && !rules_block_h3(&matched) {
+            config.pool.h3().fresh_target(&host, port)
+        } else {
+            None
+        };
+        let mut sink = match open_streaming(
+            config, &method, &host, port, tls, &path, &headers, framing, h3_target,
+        )
+        .await
+        {
+            Ok(sink) => sink,
+            Err(error) => return fail_upstream(client, error).await,
+        };
 
         let mut tee = BodyTee::new(config.max_body_bytes);
         let request_trailers = match stream_h1_body(
@@ -357,6 +363,22 @@ where
                 return proxy_h2_response(
                     client,
                     pending,
+                    client_keep_alive,
+                    &meta,
+                    &matched,
+                    &actions,
+                    config,
+                )
+                .await;
+            }
+            UpstreamResponse::H3(pending) => {
+                config
+                    .pool
+                    .h3()
+                    .observe_alt_svc(&host, port, &pending.headers);
+                return proxy_h3_response(
+                    client,
+                    *pending,
                     client_keep_alive,
                     &meta,
                     &matched,
@@ -1090,7 +1112,7 @@ fn is_upgrade_request(headers: &[(String, String)]) -> bool {
 ///
 /// Upgrades always buffer too: the WebSocket tunnel takes over the connection
 /// after the handshake and has no request body to stream.
-fn request_body_needs_buffer(matched: &[Rule], websocket: bool) -> bool {
+pub(crate) fn request_body_needs_buffer(matched: &[Rule], websocket: bool) -> bool {
     websocket
         || matched.iter().any(|rule| {
             rule.request_body.is_some()
@@ -1101,24 +1123,16 @@ fn request_body_needs_buffer(matched: &[Rule], websocket: bool) -> bool {
         })
 }
 
-/// Rules that keep v1 traffic on h1/h2.
+/// Rules that keep traffic on h1/h2.
 ///
-/// h3 v1 buffers request bodies and has no breakpoint/override machinery, so a
-/// request matched by a buffering rule (request-body rewrite, mock, pause) or a
-/// response override (status/body) must not use it. Header edits, redirects and
-/// delays do not need buffering and still apply on the h3 path.
-fn rules_block_h3(matched: &[Rule]) -> bool {
-    matched.iter().any(|rule| {
-        rule.request_body.is_some()
-            || rule.request_body_base64.is_some()
-            || rule.mock.is_some()
-            || rule.mock_websocket.is_some()
-            || rule.pause_request
-            || rule.pause_response
-            || rule.response_status.is_some()
-            || rule.response_body.is_some()
-            || rule.response_body_base64.is_some()
-    })
+/// Only local mock responses (HTTP `mock` / `mock_websocket`) do: they never
+/// reach an origin, so there is nothing to carry over h3. WebSocket upgrades are
+/// excluded by the callers. Buffered request/response work (body rewrites,
+/// breakpoints and response overrides) is supported on the h3 path.
+pub(crate) fn rules_block_h3(matched: &[Rule]) -> bool {
+    matched
+        .iter()
+        .any(|rule| rule.mock.is_some() || rule.mock_websocket.is_some())
 }
 
 /// RFC 6455 accept value: base64(SHA-1(key + GUID)).
@@ -1587,10 +1601,10 @@ where
 
 /// Write an h3 response back to the HTTP/1.1 client.
 ///
-/// Rules that need a buffered response (overrides, breakpoints) never reach
-/// this path, so the body always streams: DATA is relayed as-is when the
-/// response carries a Content-Length, otherwise with chunked framing, and
-/// trailers become chunked trailers.
+/// Response bodies stream: DATA is relayed as-is when the response carries a
+/// Content-Length, otherwise with chunked framing, and trailers become chunked
+/// trailers. Rule overrides and response breakpoints buffer up to
+/// [`MAX_OVERRIDE_BODY`] first so the head can be rewritten.
 async fn proxy_h3_response<S>(
     client: &mut S,
     pending: h3_upstream::PendingResponse,
@@ -1604,10 +1618,11 @@ where
     S: AsyncWrite + Unpin,
 {
     let h3_upstream::PendingResponse {
-        status,
+        mut status,
         headers: mut response_headers,
         mut body,
     } = pending;
+    let original_content_type = header(&response_headers, "content-type");
     actions.apply_response_headers(matched, &mut response_headers);
 
     let framing = match response_framing(&meta.method, status, &response_headers) {
@@ -1616,26 +1631,62 @@ where
         _ => Framing::Chunked,
     };
     let keep_alive = client_keep_alive;
+    let mut replaced_body = false;
 
-    let head = h2_client_head(status, &response_headers, framing, keep_alive);
-    client.write_all(head.as_bytes()).await?;
+    let pause_rule = actions
+        .pause_response
+        .clone()
+        .filter(|_| config.pause.is_some());
+    let buffering = (actions.has_response_override() || pause_rule.is_some())
+        && !matches!(framing, Framing::Length(length) if length > MAX_OVERRIDE_BODY);
+    if (actions.has_response_override() || pause_rule.is_some()) && !buffering {
+        if actions.has_response_override() {
+            warn!(url = %meta.url, "response too large for a rule override; relaying normally");
+        }
+        if pause_rule.is_some() {
+            warn!(url = %meta.url, "response too large for a breakpoint; continuing without pausing");
+        }
+    }
 
-    let (body_bytes, captured, trailers) = if framing == Framing::Empty {
-        client.flush().await?;
-        (0usize, Vec::new(), Vec::new())
-    } else {
-        let relayed = h3_upstream::relay_body(
-            client,
-            &mut body,
-            framing == Framing::Chunked,
-            config.max_body_bytes,
-            config.timeout,
-        )
-        .await?;
-        if framing == Framing::Chunked {
-            // Close the h1 body, carrying h3 trailers as chunked trailers.
+    let (body_bytes, captured, trailers) = if buffering {
+        // Read every DATA frame before sending headers: h3 has no way to
+        // revise Content-Length once the response head is out.
+        let mut buffered = Vec::new();
+        while buffered.len() <= MAX_OVERRIDE_BODY {
+            let chunk = tokio::time::timeout(config.timeout, body.recv_data())
+                .await
+                .map_err(|_| anyhow!("upstream body timed out"))?
+                .context("read h3 response body")?;
+            let Some(mut chunk) = chunk else {
+                break;
+            };
+            let length = chunk.remaining();
+            buffered.extend_from_slice(&chunk.copy_to_bytes(length));
+        }
+
+        if buffered.len() > MAX_OVERRIDE_BODY {
+            warn!(url = %meta.url, "response body exceeds the override cap; streaming it untouched");
+            let head = h2_client_head(status, &response_headers, Framing::Chunked, keep_alive);
+            client.write_all(head.as_bytes()).await?;
+            let mut captured = buffered.clone();
+            captured.truncate(config.max_body_bytes);
+            let mut body_bytes = buffered.len();
+            write_http_chunk(client, &buffered).await?;
+            loop {
+                let chunk = tokio::time::timeout(config.timeout, body.recv_data())
+                    .await
+                    .map_err(|_| anyhow!("upstream body timed out"))?
+                    .context("read h3 response body")?;
+                let Some(mut chunk) = chunk else {
+                    break;
+                };
+                let length = chunk.remaining();
+                body_bytes += length;
+                write_http_chunk(client, &chunk.copy_to_bytes(length)).await?;
+            }
+            let trailers = h3_upstream::read_trailers(&mut body).await?;
             client.write_all(b"0\r\n").await?;
-            for (name, value) in &relayed.2 {
+            for (name, value) in &trailers {
                 client.write_all(name.as_bytes()).await?;
                 client.write_all(b": ").await?;
                 client.write_all(value.as_bytes()).await?;
@@ -1643,29 +1694,144 @@ where
             }
             client.write_all(b"\r\n").await?;
             client.flush().await?;
-        } else if !relayed.2.is_empty() {
-            // A Content-Length response cannot carry h1 trailers; keep the
-            // metadata in the capture instead.
-            debug!(
-                trailers = relayed.2.len(),
-                "dropped trailers for length-framed h1 client"
+            (body_bytes, captured, trailers)
+        } else {
+            let RewrittenBody {
+                body: mut new_body,
+                replaced,
+            } = rewrite_response_for_rules(
+                &mut status,
+                &mut response_headers,
+                buffered,
+                actions,
+                replace_multipart_content_type(
+                    original_content_type.as_deref(),
+                    actions.response_content_type_override,
+                ),
             );
+            replaced_body = replaced;
+            // Drain any trailers before deciding: the whole body is in hand.
+            let trailers = h3_upstream::read_trailers(&mut body).await?;
+
+            if let (Some(rule_name), Some(pause)) = (pause_rule.as_deref(), config.pause.as_ref()) {
+                let outcome =
+                    pause_response(pause, rule_name, meta, status, &response_headers, &new_body)
+                        .await;
+                match outcome {
+                    crate::pause::PauseOutcome::Continue(decision) => {
+                        let replace =
+                            is_multipart(header(&response_headers, "content-type").as_deref())
+                                && decision.headers.as_ref().is_none_or(|headers| {
+                                    header(headers, "content-type").is_none()
+                                });
+                        apply_response_decision(
+                            decision,
+                            &mut status,
+                            &mut response_headers,
+                            &mut new_body,
+                            &mut replaced_body,
+                            replace,
+                        );
+                    }
+                    crate::pause::PauseOutcome::Abort(_) => {
+                        let keep_alive = respond_abort_h1(
+                            client,
+                            meta,
+                            keep_alive,
+                            config,
+                            502,
+                            b"Response aborted by breakpoint\n",
+                        )
+                        .await?;
+                        return Ok(keep_alive);
+                    }
+                    crate::pause::PauseOutcome::Timeout => {}
+                }
+            }
+
+            let no_body_status = status == 204 || status == 304 || (100..200).contains(&status);
+            let head_only = meta.method.eq_ignore_ascii_case("HEAD");
+            let head = h2_client_head(
+                status,
+                &response_headers,
+                Framing::Length(new_body.len()),
+                keep_alive,
+            );
+            client.write_all(head.as_bytes()).await?;
+            if !head_only && !no_body_status && !new_body.is_empty() {
+                client.write_all(&new_body).await?;
+            }
+            client.flush().await?;
+            let body_bytes = new_body.len();
+            let captured = if head_only || no_body_status {
+                Vec::new()
+            } else {
+                new_body
+            };
+            (body_bytes, captured, trailers)
         }
-        relayed
+    } else {
+        if let Some(new_status) = actions.response_status {
+            status = new_status;
+        }
+        let head = h2_client_head(status, &response_headers, framing, keep_alive);
+        client.write_all(head.as_bytes()).await?;
+
+        if framing == Framing::Empty {
+            client.flush().await?;
+            (0usize, Vec::new(), Vec::new())
+        } else {
+            let relayed = h3_upstream::relay_body(
+                client,
+                &mut body,
+                framing == Framing::Chunked,
+                config.max_body_bytes,
+                config.timeout,
+            )
+            .await?;
+            if framing == Framing::Chunked {
+                // Close the h1 body, carrying h3 trailers as chunked trailers.
+                client.write_all(b"0\r\n").await?;
+                for (name, value) in &relayed.2 {
+                    client.write_all(name.as_bytes()).await?;
+                    client.write_all(b": ").await?;
+                    client.write_all(value.as_bytes()).await?;
+                    client.write_all(b"\r\n").await?;
+                }
+                client.write_all(b"\r\n").await?;
+                client.flush().await?;
+            } else if !relayed.2.is_empty() {
+                // A Content-Length response cannot carry h1 trailers; keep the
+                // metadata in the capture instead.
+                debug!(
+                    trailers = relayed.2.len(),
+                    "dropped trailers for length-framed h1 client"
+                );
+            }
+            relayed
+        }
     };
 
-    let keep_alive = match framing {
-        Framing::Length(length) => keep_alive && body_bytes == length,
-        _ => keep_alive,
+    let keep_alive = if buffering {
+        keep_alive
+    } else {
+        match framing {
+            Framing::Length(length) => keep_alive && body_bytes == length,
+            _ => keep_alive,
+        }
     };
 
     let response_body = if captured.is_empty() {
         None
     } else {
-        let decoded = decode_content_encoding(
-            captured,
-            header(&response_headers, "content-encoding").as_deref(),
-        );
+        let decoded = if replaced_body {
+            captured
+        } else {
+            decode_content_encoding(
+                captured,
+                header(&response_headers, "content-encoding").as_deref(),
+            )
+        };
         config.capture.put_body(&decoded)
     };
     record_exchange(
@@ -1825,7 +1991,7 @@ pub(crate) struct RewrittenBody {
     pub(crate) replaced: bool,
 }
 
-fn is_multipart(content_type: Option<&str>) -> bool {
+pub(crate) fn is_multipart(content_type: Option<&str>) -> bool {
     content_type.is_some_and(|value| {
         value
             .trim_start()
@@ -1889,7 +2055,7 @@ pub(crate) fn rewrite_response_for_rules(
 }
 
 /// Apply a pause decision to an already rule-rewritten response.
-fn apply_response_decision(
+pub(crate) fn apply_response_decision(
     decision: crate::pause::PauseDecision,
     status: &mut u16,
     headers: &mut Vec<(String, String)>,
@@ -1921,7 +2087,7 @@ fn apply_response_decision(
 }
 
 /// Pause a buffered response and report whether the client aborted it.
-async fn pause_response(
+pub(crate) async fn pause_response(
     pause: &crate::pause::PauseStore,
     rule_name: &str,
     meta: &ExchangeMeta,
@@ -2333,7 +2499,7 @@ where
 
 /// How the client framed the request body that is being streamed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct StreamingFraming {
+pub(crate) struct StreamingFraming {
     /// Body length the client declared, when it announced one. Kept for h2
     /// upstreams even when the h1 upstream is re-framed as chunked.
     length: Option<usize>,
@@ -2345,7 +2511,7 @@ struct StreamingFraming {
 
 impl StreamingFraming {
     /// `Content-Length` known and no trailers possible.
-    const fn length(length: usize) -> Self {
+    pub(crate) const fn length(length: usize) -> Self {
         Self {
             length: Some(length),
             h1_chunked: false,
@@ -2353,7 +2519,7 @@ impl StreamingFraming {
     }
 
     /// Length unknown/chunked.
-    const fn chunked() -> Self {
+    pub(crate) const fn chunked() -> Self {
         Self {
             length: None,
             h1_chunked: true,
@@ -2362,7 +2528,7 @@ impl StreamingFraming {
 
     /// `Content-Length` known, but an h2 client may still append trailers:
     /// h1 gets chunked framing so they can be forwarded.
-    const fn length_with_trailers(length: usize) -> Self {
+    pub(crate) const fn length_with_trailers(length: usize) -> Self {
         Self {
             length: Some(length),
             h1_chunked: true,
@@ -2372,7 +2538,7 @@ impl StreamingFraming {
 
 /// Keeps a bounded copy of a streamed body for capture. Once the cap is
 /// exceeded the bytes are dropped, but the stream itself continues untouched.
-struct BodyTee {
+pub(crate) struct BodyTee {
     limit: usize,
     total: usize,
     buffer: Vec<u8>,
@@ -2380,7 +2546,7 @@ struct BodyTee {
 }
 
 impl BodyTee {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
             limit,
             total: 0,
@@ -2389,7 +2555,7 @@ impl BodyTee {
         }
     }
 
-    fn push(&mut self, bytes: &[u8]) {
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.total += bytes.len();
         if self.limit == 0 || self.overflow {
             return;
@@ -2402,7 +2568,7 @@ impl BodyTee {
         }
     }
 
-    fn total(&self) -> usize {
+    pub(crate) fn total(&self) -> usize {
         self.total
     }
 
@@ -2416,33 +2582,35 @@ impl BodyTee {
     }
 }
 
-fn capture_streamed_body(tee: BodyTee, config: &ProxyConfig) -> Option<BlobRef> {
+pub(crate) fn capture_streamed_body(tee: BodyTee, config: &ProxyConfig) -> Option<BlobRef> {
     tee.finish().and_then(|body| config.capture.put_body(&body))
 }
 
 /// The upstream request as it is being written; the response is read once the
 /// body (and any trailers) has been sent.
-enum StreamingBody {
+pub(crate) enum StreamingBody {
     H1 {
         upstream: Upstream,
         /// The request head announced `Transfer-Encoding: chunked`.
         chunked: bool,
     },
     H2(h2_upstream::StreamingRequest),
+    H3(Box<h3_upstream::StreamingRequest>),
 }
 
 /// A response whose headers are available, over either upstream protocol.
-enum UpstreamResponse {
+pub(crate) enum UpstreamResponse {
     H1 {
         upstream: Upstream,
         head: String,
         leftover: Vec<u8>,
     },
     H2(h2_upstream::PendingResponse),
+    H3(Box<h3_upstream::PendingResponse>),
 }
 
 impl StreamingBody {
-    async fn send(&mut self, chunk: &[u8], timeout: Duration) -> Result<()> {
+    pub(crate) async fn send(&mut self, chunk: &[u8], timeout: Duration) -> Result<()> {
         if chunk.is_empty() {
             return Ok(());
         }
@@ -2466,12 +2634,17 @@ impl StreamingBody {
                 .await
                 .map_err(|_| anyhow!("upstream write timed out"))??;
             }
+            StreamingBody::H3(request) => {
+                request
+                    .send_data(bytes::Bytes::copy_from_slice(chunk), timeout)
+                    .await?;
+            }
         }
         Ok(())
     }
 
     /// Close the request body, forwarding trailers, then read the response head.
-    async fn finish(
+    pub(crate) async fn finish(
         self,
         trailers: &[(String, String)],
         timeout: Duration,
@@ -2521,14 +2694,18 @@ impl StreamingBody {
             StreamingBody::H2(request) => Ok(UpstreamResponse::H2(
                 request.finish(trailers, timeout).await?,
             )),
+            StreamingBody::H3(request) => Ok(UpstreamResponse::H3(Box::new(
+                request.finish(trailers, timeout).await?,
+            ))),
         }
     }
 }
 
 /// Connect to the origin and write the request head, ready for streamed body
-/// chunks. HTTP/2 is preferred for TLS origins, as on the buffered path.
+/// chunks. A fresh Alt-Svc target wins (h3), then HTTP/2 is preferred for TLS
+/// origins, as on the buffered path.
 #[allow(clippy::too_many_arguments)]
-async fn open_streaming(
+pub(crate) async fn open_streaming(
     config: &ProxyConfig,
     method: &str,
     host: &str,
@@ -2537,6 +2714,7 @@ async fn open_streaming(
     path: &str,
     headers: &[(String, String)],
     framing: StreamingFraming,
+    h3_target: Option<h3_upstream::AltSvcTarget>,
 ) -> Result<StreamingBody> {
     let key = UpstreamKey {
         tls,
@@ -2546,6 +2724,36 @@ async fn open_streaming(
     let origin_tls = config.origin_tls()?;
     let body_length = framing.length;
     let h1_chunked = framing.h1_chunked;
+
+    if let Some(target) = h3_target {
+        match config
+            .pool
+            .h3()
+            .send_request_streaming(
+                &origin_tls,
+                h3_upstream::H3StreamRequest {
+                    method,
+                    host,
+                    port,
+                    connect_host: &target.host,
+                    connect_port: target.port,
+                    path,
+                    headers,
+                    content_length: body_length,
+                    timeout: config.timeout,
+                },
+            )
+            .await
+        {
+            Ok(Some(request)) => return Ok(StreamingBody::H3(Box::new(request))),
+            // Nothing was sent: forget the advertisement and use h2/h1.
+            Ok(None) => {
+                config.pool.h3().evict_origin(host, port);
+                debug!(host, port, "h3 unavailable; falling back to h1/h2");
+            }
+            Err(error) => return Err(error),
+        }
+    }
 
     if tls {
         if let Some(sender) = config.pool.h2(&key) {
@@ -3104,11 +3312,10 @@ pub(crate) fn build_upstream_request(
     }
     if !has_host {
         let default_port = if tls { 443 } else { 80 };
-        if port == default_port {
-            out.push_str(&format!("Host: {host}\r\n"));
-        } else {
-            out.push_str(&format!("Host: {host}:{port}\r\n"));
-        }
+        out.push_str(&format!(
+            "Host: {}\r\n",
+            host_authority(host, port, default_port)
+        ));
     }
     if chunked_trailers {
         out.push_str("Transfer-Encoding: chunked\r\n");
@@ -3280,10 +3487,30 @@ pub(crate) fn split_host_port(authority: &str, default_port: u16) -> (String, u1
 pub(crate) fn format_url(host: &str, port: u16, tls: bool, path: &str) -> String {
     let scheme = if tls { "https" } else { "http" };
     let default_port = if tls { 443 } else { 80 };
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
     if port == default_port {
         format!("{scheme}://{host}{path}")
     } else {
         format!("{scheme}://{host}:{port}{path}")
+    }
+}
+
+/// `host:port` for a Host header/URI authority, bracketing IPv6 literals and
+/// omitting the scheme's default port.
+pub(crate) fn host_authority(host: &str, port: u16, default_port: u16) -> String {
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == default_port {
+        host
+    } else {
+        format!("{host}:{port}")
     }
 }
 
@@ -3330,7 +3557,7 @@ fn parse_request_line(head: &str) -> Result<(String, String, String)> {
     Ok((method.to_string(), target.to_string(), version.to_string()))
 }
 
-fn parse_status_line(head: &str) -> Result<(u16, Vec<(String, String)>)> {
+pub(crate) fn parse_status_line(head: &str) -> Result<(u16, Vec<(String, String)>)> {
     let line = head
         .lines()
         .next()

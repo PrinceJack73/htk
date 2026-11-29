@@ -27,14 +27,14 @@ Recorded measurements and findings. Update after every spike run.
   connection and the Alt-Svc entry, then retries the request once over h1/h2. Anything after HEADERS is
   returned as an error, so a POST is never replayed. A pooled h3 connection with a QUIC close reason, a
   GOAWAY or a stream-open failure is evicted and re-opened on the next request.
-- **Relay.** v1 buffers the request body for h3 (no request streaming); the response body streams back
-  and h3 trailers become h1 chunked trailers (Content-Length responses keep them in the capture, as on
-  h2). Exchanges are captured with `protocol="h3"` and the real byte counters/body blobs. Header edits,
-  redirects and delays apply before the h3 attempt.
-- **Rule boundary.** Requests matched by a rule that needs buffering (request-body rewrite,
+- **Relay.** v1 buffered the request body for h3; S1ae replaced that with streaming (the buffered entry
+  point remains for rule/mock cases). The response body streams back and h3 trailers become h1 chunked
+  trailers (Content-Length responses keep them in the capture, as on h2). Exchanges are captured with
+  `protocol="h3"` and the real byte counters/body blobs. Header edits, redirects and delays apply before
+  the h3 attempt.
+- **Rule boundary (v1).** Requests matched by a rule that needed buffering (request-body rewrite,
   `mock`, `mock_websocket`, `pause_request`, `pause_response`) or a response override
-  (`response_status`/`response_body`) stay on h1/h2 for v1. Their responses still record Alt-Svc, so
-  plain traffic after them uses h3.
+  (`response_status`/`response_body`) stayed on h1/h2. S1ae narrows this to HTTP/WS mocks and upgrades.
 - Verified: `tests/h3_upstream.rs`: a local h2 origin advertising Alt-Svc followed by a local
   QUIC/h3 origin (certificate from `Ca`, trusted through the injected upstream TLS config) covering
   discovery, connection reuse, POST body with response trailers, a 1 MiB response + capture, `ma=0`
@@ -44,9 +44,40 @@ Recorded measurements and findings. Update after every spike run.
   frame rows 39 ms. `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --check`
   clean.
 - Caveats: upstream only — there is no client-facing QUIC listener yet (client side remains h1/h2);
-  discovery requires Alt-Svc (no DNS/SVCB or manual h3 endpoint); request bodies are buffered with no
-  cap before the h3 send; Alt-Svc authorities must be `host:port` (IPv6 literals are skipped); `clear`
-  is ignored; 0-RTT and h3 server push are disabled.
+  discovery requires Alt-Svc (no DNS/SVCB or manual h3 endpoint); request bodies were buffered with no
+  cap before the h3 send (superseded by S1ae); Alt-Svc authorities were `host:port` only (IPv6 literals
+  skipped; superseded by S1ae); `clear` is ignored; 0-RTT and h3 server push are disabled.
+
+## S1ae — HTTP/3 parity: streaming, breakpoints, discovery, WebSockets: **PASS (with a documented WS limit)**
+
+- **Request streaming.** Both h3 paths stream request DATA to the upstream after HEADERS. The h3 client
+  listener peeks one DATA frame: bodyless requests keep the buffered path, any body opens an h1, h2 or
+  h3 upstream stream and relays DATA as it arrives. `h3_upstream::StreamingRequest` sends QUIC DATA and
+  request trailers, then reads the response; the buffered `send_request` stays for rules that need the
+  whole body. The h1/h2 client paths now stream to a fresh Alt-Svc h3 target too (`open_streaming` tries
+  h3, then h2, then h1). A `BodyTee` keeps at most `max_body_bytes` for capture while the stream itself
+  is uncapped; `request_body_bytes` always reports the real length. Request trailers reach h2/h3
+  upstreams at `finish`, and an h1 upstream when the client used chunked framing.
+- **Breakpoints and overrides.** `pause_request` and `pause_response` work on the h3 client listener and
+  for h3 upstream responses, at the same points as h1/h2. Request body rewriting, request/response
+  breakpoints and response status/body overrides buffer the same way (10 MiB override cap, `max_body_bytes`
+  preview for requests). CONTINUE may replace headers/body (and status for responses); ABORT answers 403
+  for a request and 502 for a response and is captured as `protocol="aborted"`. The rule boundary is now
+  only HTTP/WS mocks (`mock`, `mock_websocket`) and WebSocket upgrades; everything else may use h3.
+- **Discovery polish.** Alt-Svc authorities may be bracketed IPv6 literals (`h3="[::1]:443"`); the host
+  is stored unbracketed, bracketed again for URIs and used unbracketed for SNI. `ma=0` still evicts,
+  `clear` stays ignored. DNS/SVCB discovery remains out of scope.
+- **WebSockets over h3.** `h3` 0.0.8 cannot represent `:protocol=websocket`: its `Protocol` type parses
+  only `webtransport`/`connect-udp`, so an RFC 9220 extended CONNECT is rejected at the header layer
+  (stream reset) before the listener sees it, and the client cannot construct one either. The listener
+  answers every `CONNECT` and every `Upgrade: websocket` request with a clear 501 and the limitation is
+  tested; no protocol hack was added. h1/h2 WebSockets are unchanged.
+- Verified: `tests/h3_client.rs` (3 MiB POST to h1/h2/h3 with a 64 KiB cap, trailers to h1/h3, request
+  pause continue/abort, response pause override/abort, CONNECT/extended CONNECT/upgrade 501s),
+  `tests/h3_upstream.rs` (h1 client streaming 3 MiB to h3, h3 response breakpoint + override, updated
+  rule boundary), `h3_upstream` IPv6 parse/cache/expiry unit tests. `cargo fmt --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` are clean; the
+  ignored scale run was executed once.
 
 ## S1v — Async HTTP body blobs and h1 request trailers: **PASS**
 
