@@ -32,6 +32,7 @@ class HtkTextField extends StatefulWidget {
       vertical: 4,
     ),
     this.minHeight = HtkSize.hitTarget,
+    this.selectAllOnDoubleTap = false,
   });
 
   /// Owned by the caller, so resets can rewrite the text in place.
@@ -66,12 +67,33 @@ class HtkTextField extends StatefulWidget {
   final EdgeInsets padding;
   final double minHeight;
 
+  /// Select the whole value on click/tap (including double-click). Used by
+  /// small rename prompts where replacing the default name is the common action.
+  final bool selectAllOnDoubleTap;
+
   @override
   State<HtkTextField> createState() => _HtkTextFieldState();
 }
 
 class _HtkTextFieldState extends State<HtkTextField> {
   FocusNode? _ownedFocus;
+
+  void _handleTapDown(PointerDownEvent event) {
+    if (widget.readOnly) return;
+    _focus.requestFocus();
+    if (!widget.selectAllOnDoubleTap) return;
+    // Rename-style fields select the whole value on click (and therefore on
+    // double-click) so typing replaces the default name. The editable text
+    // places its own selection on pointer-up, so apply ours after that.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final text = widget.controller.text;
+      widget.controller.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: text.length,
+      );
+    });
+  }
 
   FocusNode get _focus => widget.focusNode ?? (_ownedFocus ??= FocusNode());
 
@@ -115,9 +137,9 @@ class _HtkTextFieldState extends State<HtkTextField> {
         cursor: widget.readOnly
             ? SystemMouseCursors.basic
             : SystemMouseCursors.text,
-        child: GestureDetector(
+        child: Listener(
           behavior: HitTestBehavior.opaque,
-          onTap: widget.readOnly ? null : _focus.requestFocus,
+          onPointerDown: widget.readOnly ? null : _handleTapDown,
           child: Container(
             constraints: BoxConstraints(minHeight: widget.minHeight),
             padding: widget.padding,

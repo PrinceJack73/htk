@@ -311,7 +311,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
   }) {
     _prompt
       ..text = initial
-      ..selection = TextSelection.collapsed(offset: initial.length);
+      ..selection = TextSelection(baseOffset: 0, extentOffset: initial.length);
     setState(() {
       _promptTitle = title;
       _promptApplyLabel = applyLabel;
@@ -2259,6 +2259,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
                     key: const ValueKey('api-prompt-input'),
                     controller: _prompt,
                     autofocus: true,
+                    selectAllOnDoubleTap: true,
                     onSubmitted: (_) => _applyPrompt(),
                     onCancel: _closePrompt,
                   ),

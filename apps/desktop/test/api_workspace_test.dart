@@ -45,8 +45,15 @@ class _FakeApiClient implements CaptureClient {
   ) async {
     saved.add(document);
     final index = documents.indexWhere((item) => item.id == document.id);
+    if (document.id.isNotEmpty && index < 0) {
+      // Match the daemon: a non-empty unknown id is NOT_FOUND.
+      throw StateError('unknown collection ${document.id}');
+    }
+    final id = document.id.isEmpty
+        ? 'col_server_${documents.length + 1}'
+        : document.id;
     final savedDocument = proto.ApiCollectionDocument(
-      id: document.id,
+      id: id,
       name: document.name,
       document: document.document,
       updatedAtUnixMs: Int64(10),
@@ -108,6 +115,26 @@ ApiCollection _collection({int requests = 1}) => ApiCollection(
 );
 
 void main() {
+  test(
+    'creating a collection sends an empty id and adopts the server id',
+    () async {
+      final client = _FakeApiClient();
+      final controller = ApiWorkspaceController();
+      addTearDown(controller.dispose);
+      controller.setClient(client, connected: true);
+      await controller.loadCollections();
+
+      final created = await controller.createCollection('New one');
+
+      expect(client.saved, hasLength(1));
+      expect(client.saved.single.id, isEmpty);
+      expect(created.id, startsWith('col_server_'));
+      expect(controller.collections.single.id, created.id);
+      expect(controller.selectedCollectionId, created.id);
+      expect(controller.collectionsError, isNull);
+    },
+  );
+
   test('loads collections from the daemon document', () async {
     final client = _FakeApiClient(collections: [_collection()]);
     final controller = ApiWorkspaceController();

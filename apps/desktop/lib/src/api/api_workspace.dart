@@ -685,6 +685,9 @@ class ApiWorkspaceController extends ChangeNotifier {
     final collection = ApiCollection(
       name: name.trim().isEmpty ? 'New collection' : name.trim(),
     );
+    // Empty id means "create"; the daemon assigns `col_...` and returns it.
+    // A locally generated id would be rejected as an unknown collection.
+    collection.id = '';
     collections = [...collections, collection];
     _savedJson.remove(collection.id);
     selectedCollectionId = collection.id;
@@ -703,9 +706,14 @@ class ApiWorkspaceController extends ChangeNotifier {
     }
     collectionsError = null;
     try {
+      // Unsaved collections (and legacy drafts with a generated id) must be
+      // sent with an empty id so the daemon creates them instead of returning
+      // NOT_FOUND for an id it has never seen.
+      final creating =
+          collection.id.isEmpty || !_savedJson.containsKey(collection.id);
       final saved = await client.saveApiCollection(
         ApiCollectionDocument(
-          id: collection.id,
+          id: creating ? '' : collection.id,
           name: collection.name,
           document: collection.toJsonString(),
         ),

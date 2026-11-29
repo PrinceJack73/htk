@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:htk_desktop/design/primitives.dart';
+import 'package:htk_desktop/design/text_field.dart';
 import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/api_client_page.dart';
 import 'package:htk_desktop/src/api/api_environment_store.dart';
@@ -283,6 +284,24 @@ void main() {
 
     expect(find.byKey(const ValueKey('api-tests-pass')), findsOneWidget);
     expect(find.text('1 passed / 0 failed'), findsOneWidget);
+  });
+
+  testWidgets('new-collection prompt starts with the full name selected', (
+    tester,
+  ) async {
+    final client = _FakeApiClient();
+    final controller = await _controller(tester, client);
+    await _pump(tester, _page(controller));
+
+    await _tap(tester, find.byKey(const ValueKey('api-new-collection')));
+    final field = tester.widget<HtkTextField>(
+      find.byKey(const ValueKey('api-prompt-input')),
+    );
+    expect(field.controller.text, 'Collection');
+    expect(
+      field.controller.selection,
+      const TextSelection(baseOffset: 0, extentOffset: 10),
+    );
   });
 
   testWidgets('a failed send shows an inline error', (tester) async {
