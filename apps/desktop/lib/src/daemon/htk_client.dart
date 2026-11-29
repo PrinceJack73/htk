@@ -161,6 +161,14 @@ abstract class CaptureClient {
   Future<void> deleteSession(String sessionId);
   Future<ExportSessionResponse> exportSession(String sessionId);
   Future<Session> importHar(String json, {String name});
+  Future<ApiSendResponse> sendApiRequest(String document);
+  Future<List<ApiCollectionDocument>> listApiCollections();
+  Future<ApiCollectionDocument> saveApiCollection(
+    ApiCollectionDocument document,
+  );
+  Future<void> deleteApiCollection(String id);
+  Future<ApiHistoryResponse> listApiHistory({int offset, int limit});
+  Future<void> clearApiHistory();
   Stream<CaptureEvent> events({Filter? filter, String sessionId});
   Future<Uint8List> blob(String blobId, {int offset, int length});
   Future<void> close();
@@ -516,6 +524,47 @@ class HtkClient implements CaptureClient {
       ImportHarRequest(json: utf8.encode(json), name: name),
       options: _options,
     );
+  }
+
+  /// Send one API testing request. The daemon treats the document as an opaque
+  /// RequestSpec and reports transport errors inside the response.
+  @override
+  Future<ApiSendResponse> sendApiRequest(String document) {
+    return _stub.sendApiRequest(
+      ApiSendRequest(document: document),
+      options: _options,
+    );
+  }
+
+  @override
+  Future<List<ApiCollectionDocument>> listApiCollections() async {
+    final response = await _stub.listApiCollections(Empty(), options: _options);
+    return response.collections;
+  }
+
+  @override
+  Future<ApiCollectionDocument> saveApiCollection(
+    ApiCollectionDocument document,
+  ) {
+    return _stub.saveApiCollection(document, options: _options);
+  }
+
+  @override
+  Future<void> deleteApiCollection(String id) async {
+    await _stub.deleteApiCollection(ApiDocumentId(id: id), options: _options);
+  }
+
+  @override
+  Future<ApiHistoryResponse> listApiHistory({int offset = 0, int limit = 100}) {
+    return _stub.listApiHistory(
+      ApiHistoryRequest(offset: offset, limit: limit),
+      options: _options,
+    );
+  }
+
+  @override
+  Future<void> clearApiHistory() async {
+    await _stub.clearApiHistory(Empty(), options: _options);
   }
 
   @override

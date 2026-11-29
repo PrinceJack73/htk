@@ -23,6 +23,8 @@ enum HtkIcon {
   certificate,
   device,
   contrast,
+  send,
+  folder,
 }
 
 class HtkGlyph extends StatelessWidget {
@@ -203,6 +205,25 @@ class _GlyphPainter extends CustomPainter {
             ..color = color
             ..style = PaintingStyle.fill,
         );
+      case HtkIcon.send:
+        path
+          ..moveTo(2.2 * s, 8 * s)
+          ..lineTo(13.8 * s, 2.8 * s)
+          ..lineTo(10.4 * s, 13.2 * s)
+          ..lineTo(7.8 * s, 9.2 * s)
+          ..close();
+        canvas.drawPath(path, p);
+        line(7.8, 9.2, 13.8, 2.8);
+      case HtkIcon.folder:
+        path
+          ..moveTo(2.2 * s, 4 * s)
+          ..lineTo(6.4 * s, 4 * s)
+          ..lineTo(7.8 * s, 6 * s)
+          ..lineTo(13.8 * s, 6 * s)
+          ..lineTo(13.8 * s, 12.8 * s)
+          ..lineTo(2.2 * s, 12.8 * s)
+          ..close();
+        canvas.drawPath(path, p);
     }
   }
 

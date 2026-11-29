@@ -250,22 +250,32 @@ class _HtkButtonState extends State<HtkButton> {
             border: Border.all(color: border),
           ),
           child: ExcludeSemantics(
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (widget.icon != null) ...[
-                  HtkGlyph(widget.icon!, size: 14, color: fg),
-                  const SizedBox(width: 6),
-                ],
-                Text(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final label = Text(
                   widget.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: HtkType.bodyMedium.copyWith(color: fg),
-                ),
-                if (widget.trailing != null) ...[
-                  const SizedBox(width: 8),
-                  widget.trailing!,
-                ],
-              ],
+                );
+                return Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (widget.icon != null) ...[
+                      HtkGlyph(widget.icon!, size: 14, color: fg),
+                      const SizedBox(width: 6),
+                    ],
+                    if (constraints.hasBoundedWidth)
+                      Flexible(child: label)
+                    else
+                      label,
+                    if (widget.trailing != null) ...[
+                      const SizedBox(width: 8),
+                      widget.trailing!,
+                    ],
+                  ],
+                );
+              },
             ),
           ),
         ),

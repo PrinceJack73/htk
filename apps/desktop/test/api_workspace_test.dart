@@ -1,0 +1,302 @@
+import 'dart:convert';
+
+import 'package:fixnum/fixnum.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:htk_desktop/src/api/api_history.dart' as history;
+import 'package:htk_desktop/src/api/api_models.dart';
+import 'package:htk_desktop/src/api/api_workspace.dart';
+import 'package:htk_desktop/src/daemon/htk_client.dart';
+import 'package:htk_desktop/src/proto/htk.pb.dart' as proto;
+
+class _FakeApiClient implements CaptureClient {
+  _FakeApiClient({List<ApiCollection>? collections}) {
+    if (collections != null) {
+      documents = [
+        for (final collection in collections)
+          proto.ApiCollectionDocument(
+            id: collection.id,
+            name: collection.name,
+            document: collection.toJsonString(),
+          ),
+      ];
+    }
+  }
+
+  List<proto.ApiCollectionDocument> documents = [];
+  final List<proto.ApiCollectionDocument> saved = [];
+  final List<int> historyOffsets = [];
+  String? deleted;
+  String? lastSendDocument;
+  bool clearedHistory = false;
+
+  List<proto.ApiHistoryEntry> historyEntries = [];
+  proto.ApiSendResponse sendResult = proto.ApiSendResponse(
+    status: 200,
+    body: [1, 2, 3],
+  );
+
+  @override
+  Future<List<proto.ApiCollectionDocument>> listApiCollections() async =>
+      documents;
+
+  @override
+  Future<proto.ApiCollectionDocument> saveApiCollection(
+    proto.ApiCollectionDocument document,
+  ) async {
+    saved.add(document);
+    final index = documents.indexWhere((item) => item.id == document.id);
+    final savedDocument = proto.ApiCollectionDocument(
+      id: document.id,
+      name: document.name,
+      document: document.document,
+      updatedAtUnixMs: Int64(10),
+    );
+    if (index < 0) {
+      documents.add(savedDocument);
+    } else {
+      documents[index] = savedDocument;
+    }
+    return savedDocument;
+  }
+
+  @override
+  Future<void> deleteApiCollection(String id) async {
+    deleted = id;
+    documents = documents.where((item) => item.id != id).toList();
+  }
+
+  @override
+  Future<proto.ApiHistoryResponse> listApiHistory({
+    int offset = 0,
+    int limit = 100,
+  }) async {
+    historyOffsets.add(offset);
+    final page = historyEntries.skip(offset).take(limit).toList();
+    return proto.ApiHistoryResponse(
+      entries: page,
+      total: historyEntries.length,
+    );
+  }
+
+  @override
+  Future<void> clearApiHistory() async {
+    clearedHistory = true;
+    historyEntries = [];
+  }
+
+  @override
+  Future<proto.ApiSendResponse> sendApiRequest(String document) async {
+    lastSendDocument = document;
+    return sendResult;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+ApiCollection _collection({int requests = 1}) => ApiCollection(
+  id: 'col_1',
+  name: 'Payments',
+  items: [
+    for (var i = 0; i < requests; i++)
+      ApiRequest(
+        id: 'req_$i',
+        name: 'Request $i',
+        spec: ApiRequestSpec(method: 'GET', url: 'https://api.test/v1/$i'),
+      ),
+  ],
+);
+
+void main() {
+  test('loads collections from the daemon document', () async {
+    final client = _FakeApiClient(collections: [_collection()]);
+    final controller = ApiWorkspaceController();
+    addTearDown(controller.dispose);
+    controller.setClient(client, connected: true);
+
+    await controller.loadCollections();
+
+    expect(controller.collections.single.name, 'Payments');
+    expect(controller.selectedCollectionId, 'col_1');
+    expect(controller.collectionsError, isNull);
+  });
+
+  test('renames and deletes a collection through the daemon', () async {
+    final client = _FakeApiClient(collections: [_collection()]);
+    final controller = ApiWorkspaceController();
+    addTearDown(controller.dispose);
+    controller.setClient(client, connected: true);
+    await controller.loadCollections();
+
+    final collection = controller.collections.single;
+    await controller.renameCollection(collection, 'Renamed');
+    expect(collection.name, 'Renamed');
+    expect(client.saved.single.name, 'Renamed');
+    expect(jsonDecode(client.saved.single.document)['name'], 'Renamed');
+
+    await controller.deleteCollection(collection);
+    expect(client.deleted, 'col_1');
+    expect(controller.collections, isEmpty);
+    expect(controller.selectedCollectionId, isNull);
+  });
+
+  test('saves a request draft into the collection document', () async {
+    final client = _FakeApiClient(collections: [_collection()]);
+    final controller = ApiWorkspaceController();
+    addTearDown(controller.dispose);
+    controller.setClient(client, connected: true);
+    await controller.loadCollections();
+    controller.selectCollection(controller.collections.single);
+
+    final collection = controller.collections.single;
+    final draft = collection.requests.single.copy();
+    draft.spec.method = 'POST';
+    draft.spec.body = ApiBody(mode: ApiBodyMode.json, text: '{"a":1}');
+    controller.updateDraft(draft);
+    expect(controller.isRequestDirty(draft), isTrue);
+
+    await controller.saveRequest(draft);
+    expect(controller.isRequestDirty(draft), isFalse);
+    final document = jsonDecode(client.saved.last.document) as Map;
+    final request = (document['items'] as List).single as Map;
+    expect(request['method'], 'POST');
+    expect(request['body']['mode'], 'json');
+  });
+
+  test(
+    'send uses the exact RequestSpec contract and stores a response',
+    () async {
+      final client = _FakeApiClient(collections: [_collection()]);
+      client.sendResult = proto.ApiSendResponse(
+        status: 201,
+        headers: [
+          proto.Header(name: 'content-type', value: 'application/json'),
+        ],
+        trailers: [proto.Header(name: 'grpc-status', value: '0')],
+        body: utf8.encode('{"ok":true}'),
+        durationMs: Int64(12),
+        finalUrl: 'https://api.test/v1/0',
+        redirectCount: 1,
+        protocol: 'h2',
+      );
+      final controller = ApiWorkspaceController();
+      addTearDown(controller.dispose);
+      controller.setClient(client, connected: true);
+      await controller.loadCollections();
+      final collection = controller.collections.single;
+      controller.selectCollection(collection);
+
+      final request = collection.requests.single.copy();
+      request.spec.headers = [ApiKeyValue(key: 'Accept', value: '*/*')];
+      request.params = [ApiKeyValue(key: 'q', value: 'x')];
+      controller.updateDraft(request);
+
+      await controller.send(request, collection);
+
+      final sent = jsonDecode(client.lastSendDocument!) as Map;
+      expect(sent['method'], 'GET');
+      expect(sent['url'], 'https://api.test/v1/0?q=x');
+      expect(sent['headers'], [
+        {'name': 'Accept', 'value': '*/*'},
+      ]);
+      expect(sent['body'], {'mode': 'none', 'text': '', 'base64': ''});
+      expect(sent['settings']['timeout_ms'], 30000);
+
+      expect(controller.response!.status, 201);
+      expect(controller.response!.protocol, 'h2');
+      expect(
+        controller.response!.headerValue('Content-Type'),
+        'application/json',
+      );
+      expect(controller.response!.trailers.single.key, 'grpc-status');
+      expect(utf8.decode(controller.response!.body), '{"ok":true}');
+      expect(controller.sendError, isNull);
+    },
+  );
+
+  test('history pages by offset and dedupes appends', () async {
+    final client = _FakeApiClient(collections: [_collection()]);
+    client.historyEntries = [
+      for (var i = 0; i < 3; i++)
+        proto.ApiHistoryEntry(
+          id: 'h$i',
+          method: 'GET',
+          url: 'https://api.test/h$i',
+          status: 200,
+          durationMs: Int64(i),
+          startedAtUnixMs: Int64(1000 + i),
+          requestDocument: jsonEncode({
+            'method': 'GET',
+            'url': 'https://api.test/h$i',
+          }),
+        ),
+    ];
+    final controller = ApiWorkspaceController();
+    addTearDown(controller.dispose);
+    controller.setClient(client, connected: true);
+
+    await controller.loadHistory(limit: 2);
+    expect(controller.history.map((entry) => entry.id), ['h0', 'h1']);
+    expect(controller.historyTotal, 3);
+    expect(client.historyOffsets, [0]);
+
+    await controller.loadHistory(append: true, limit: 2);
+    expect(controller.history.map((entry) => entry.id), ['h0', 'h1', 'h2']);
+    expect(client.historyOffsets, [0, 2]);
+
+    await controller.clearHistory();
+    expect(client.clearedHistory, isTrue);
+    expect(controller.history, isEmpty);
+    expect(controller.historyTotal, 0);
+  });
+
+  test('history entry reopens as a request draft', () {
+    final entry = history.ApiHistoryEntry(
+      id: 'h1',
+      method: 'POST',
+      url: 'https://api.test/v1',
+      status: 200,
+      durationMs: 4,
+      startedAtUnixMs: 1,
+      requestDocument: jsonEncode({
+        'method': 'POST',
+        'url': 'https://api.test/v1?x=1',
+        'headers': [
+          {'name': 'Accept', 'value': '*/*'},
+        ],
+        'body': {'mode': 'raw', 'text': 'hello'},
+        'settings': {'timeout_ms': 1000},
+      }),
+    );
+    final request = entry.toRequest();
+    expect(request, isNotNull);
+    expect(request!.spec.method, 'POST');
+    expect(request.params.single.key, 'x');
+    expect(request.spec.body.text, 'hello');
+    expect(request.spec.settings.timeoutMs, 1000);
+    expect(entry.label, '/v1');
+  });
+
+  test('history page reports whether another page exists', () {
+    final page = history.ApiHistoryPage.fromProto(
+      proto.ApiHistoryResponse(
+        entries: [
+          proto.ApiHistoryEntry(id: 'a', method: 'GET', url: 'https://a'),
+          proto.ApiHistoryEntry(id: 'b', method: 'GET', url: 'https://b'),
+        ],
+        total: 5,
+      ),
+      offset: 0,
+      limit: 2,
+    );
+    expect(page.hasMore, isTrue);
+    expect(page.entries.length, 2);
+
+    final last = history.ApiHistoryPage.fromProto(
+      proto.ApiHistoryResponse(total: 2),
+      offset: 2,
+      limit: 2,
+    );
+    expect(last.hasMore, isFalse);
+  });
+}
