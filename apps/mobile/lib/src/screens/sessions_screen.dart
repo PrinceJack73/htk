@@ -9,7 +9,7 @@ import '../util/format.dart';
 import 'connection_banner.dart';
 import 'har_feedback_banner.dart';
 
-class SessionsScreen extends StatelessWidget {
+class SessionsScreen extends StatefulWidget {
   const SessionsScreen({
     super.key,
     required this.controller,
@@ -18,6 +18,49 @@ class SessionsScreen extends StatelessWidget {
 
   final CompanionController controller;
   final ValueChanged<SessionInfo> onOpenSession;
+
+  @override
+  State<SessionsScreen> createState() => _SessionsScreenState();
+}
+
+class _SessionsScreenState extends State<SessionsScreen> {
+  final TextEditingController _filterController = TextEditingController();
+  String _filter = '';
+
+  CompanionController get controller => widget.controller;
+
+  @override
+  void dispose() {
+    _filterController.dispose();
+    super.dispose();
+  }
+
+  void _onFilterChanged(String value) {
+    final next = value.trim().toLowerCase();
+    if (next == _filter) return;
+    setState(() => _filter = next);
+  }
+
+  void _clearFilter() {
+    if (_filterController.text.isEmpty && _filter.isEmpty) return;
+    _filterController.clear();
+    setState(() => _filter = '');
+  }
+
+  List<SessionInfo> _visibleSessions() {
+    final sessions = controller.sessions;
+    if (_filter.isEmpty) return sessions;
+    return sessions
+        .where((session) => _matchesFilter(session, _filter))
+        .toList(growable: false);
+  }
+
+  /// Matches the session name, or the start of its state label (`reco…`,
+  /// `paus…`, `clos…`), so one field covers both name and state filtering.
+  static bool _matchesFilter(SessionInfo session, String query) {
+    if (session.name.toLowerCase().contains(query)) return true;
+    return session.stateLabel.toLowerCase().startsWith(query);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -29,6 +72,13 @@ class SessionsScreen extends StatelessWidget {
           _Header(controller: controller),
           ConnectionBanner(controller: controller),
           HarFeedbackBanner(controller: controller),
+          if (controller.sessions.isNotEmpty)
+            _SessionFilter(
+              textController: _filterController,
+              active: _filter.isNotEmpty,
+              onChanged: _onFilterChanged,
+              onClear: _clearFilter,
+            ),
           if (controller.sessionsError != null &&
               controller.sessions.isNotEmpty)
             HtkBanner(
@@ -57,46 +107,63 @@ class SessionsScreen extends StatelessWidget {
   }
 
   Widget _body(BuildContext context) {
-    final sessions = controller.sessions;
+    final sessions = _visibleSessions();
     if (sessions.isEmpty) {
-      if (controller.sessionsLoading) {
-        return _scrollable(const HtkLoading(label: 'Loading sessions'));
-      }
-      if (controller.status == CompanionStatus.reconnecting) {
+      final all = controller.sessions;
+      if (all.isEmpty) {
+        if (controller.sessionsLoading) {
+          return _scrollable(const HtkLoading(label: 'Loading sessions'));
+        }
+        if (controller.status == CompanionStatus.reconnecting) {
+          return _scrollable(
+            const HtkLoading(label: 'Reconnecting to the desktop'),
+          );
+        }
+        if (controller.status == CompanionStatus.offline ||
+            (!controller.isConnected &&
+                controller.status != CompanionStatus.connecting)) {
+          return _scrollable(
+            HtkErrorState(
+              title: 'Desktop offline',
+              message:
+                  controller.lastError ??
+                  'The companion cannot reach the desktop. Check remote '
+                      'access and that both devices are on the same network.',
+              onRetry: controller.retryNow,
+            ),
+          );
+        }
+        if (controller.sessionsError != null) {
+          return _scrollable(
+            HtkErrorState(
+              title: 'Could not load sessions',
+              message: controller.sessionsError!,
+              onRetry: () => controller.refreshSessions(),
+            ),
+          );
+        }
         return _scrollable(
-          const HtkLoading(label: 'Reconnecting to the desktop'),
-        );
-      }
-      if (controller.status == CompanionStatus.offline ||
-          (!controller.isConnected &&
-              controller.status != CompanionStatus.connecting)) {
-        return _scrollable(
-          HtkErrorState(
-            title: 'Desktop offline',
+          const HtkEmptyState(
+            icon: Icons.list_alt_rounded,
+            title: 'No sessions yet',
             message:
-                controller.lastError ??
-                'The companion cannot reach the desktop. Check remote access '
-                    'and that both devices are on the same network.',
-            onRetry: controller.retryNow,
-          ),
-        );
-      }
-      if (controller.sessionsError != null) {
-        return _scrollable(
-          HtkErrorState(
-            title: 'Could not load sessions',
-            message: controller.sessionsError!,
-            onRetry: () => controller.refreshSessions(),
+                'Start a capture in the desktop app. New sessions '
+                'appear here automatically.',
           ),
         );
       }
       return _scrollable(
-        const HtkEmptyState(
-          icon: Icons.list_alt_rounded,
-          title: 'No sessions yet',
+        HtkEmptyState(
+          icon: Icons.filter_alt_off_rounded,
+          title: 'No sessions match',
           message:
-              'Start a capture in the desktop app. New sessions '
-              'appear here automatically.',
+              'No session name or state matches the current filter. Clear '
+              'it to see every session again.',
+          action: HtkButton(
+            label: 'Clear filter',
+            icon: Icons.close_rounded,
+            onPressed: _clearFilter,
+          ),
         ),
       );
     }
@@ -109,7 +176,7 @@ class SessionsScreen extends StatelessWidget {
         final session = sessions[index];
         return _SessionRow(
           session: session,
-          onTap: () => onOpenSession(session),
+          onTap: () => widget.onOpenSession(session),
           onShareHar: () => controller.shareSessionHar(session),
           sharing: controller.exportingSessionId == session.id,
         );
@@ -125,6 +192,75 @@ class SessionsScreen extends StatelessWidget {
           child: SizedBox(height: constraints.maxHeight, child: child),
         );
       },
+    );
+  }
+}
+
+class _SessionFilter extends StatelessWidget {
+  const _SessionFilter({
+    required this.textController,
+    required this.active,
+    required this.onChanged,
+    required this.onClear,
+  });
+
+  final TextEditingController textController;
+  final bool active;
+  final ValueChanged<String> onChanged;
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        HtkSpace.x4,
+        0,
+        HtkSpace.x4,
+        HtkSpace.x2,
+      ),
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 40),
+        padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+        decoration: BoxDecoration(
+          color: c.surface,
+          borderRadius: const BorderRadius.all(HtkRadius.control),
+          border: Border.all(color: active ? c.borderStrong : c.hairline),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.filter_alt_rounded, size: 18, color: c.textTertiary),
+            const SizedBox(width: HtkSpace.x2),
+            Expanded(
+              child: TextField(
+                key: const Key('sessions-filter-field'),
+                controller: textController,
+                onChanged: onChanged,
+                textInputAction: TextInputAction.search,
+                autocorrect: false,
+                enableSuggestions: false,
+                style: HtkType.body.copyWith(color: c.textPrimary),
+                cursorColor: c.signal,
+                decoration: InputDecoration(
+                  isDense: true,
+                  border: InputBorder.none,
+                  hintText: 'Filter by name or state',
+                  hintStyle: HtkType.body.copyWith(color: c.textTertiary),
+                  contentPadding: const EdgeInsets.symmetric(
+                    vertical: HtkSpace.x2,
+                  ),
+                ),
+              ),
+            ),
+            if (active)
+              HtkIconButton(
+                icon: Icons.close_rounded,
+                label: 'Clear session filter',
+                onPressed: onClear,
+              ),
+          ],
+        ),
+      ),
     );
   }
 }

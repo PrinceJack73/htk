@@ -16,6 +16,9 @@ import '../storage/companion_store.dart';
 import '../util/body_render.dart';
 import '../util/har_share.dart';
 
+/// Staged progress for a HAR export so the UI can explain what is happening.
+enum HarExportStage { building, saving, sharing }
+
 enum CompanionStatus {
   starting,
   unpaired,
@@ -82,18 +85,29 @@ class CompanionController extends ChangeNotifier {
   String? _exchangesError;
   CaptureStatsInfo _stats = CaptureStatsInfo.empty;
 
+  static const int _searchPageSize = 200;
+
   String _searchQuery = '';
   String _searchMethod = '';
   int _searchStatusClass = 0;
   String _searchHostContains = '';
   bool _searchErrorsOnly = false;
   List<ExchangeView> _searchResults = const [];
+  final Set<String> _searchResultIds = {};
   int _searchTotal = 0;
+
+  /// Raw rows received from the desktop, used as the next page offset. For the
+  /// client-side **Errors** filter this can be larger than the visible count.
+  int _searchLoadedCount = 0;
+  bool _searchHasMore = false;
   bool _searchLoading = false;
+  bool _searchLoadingMore = false;
   String? _searchError;
+  String? _searchMoreError;
   int _searchGeneration = 0;
 
   String? _harSessionId;
+  HarExportStage? _harStage;
   String? _harError;
   String? _harNotice;
 
@@ -138,8 +152,14 @@ class CompanionController extends ChangeNotifier {
   bool get searchErrorsOnly => _searchErrorsOnly;
   List<ExchangeView> get searchResults => List.unmodifiable(_searchResults);
   int get searchTotal => _searchTotal;
+
+  /// Raw rows fetched so far, which is also the next page offset.
+  int get searchLoadedCount => _searchLoadedCount;
+  bool get searchHasMore => _searchHasMore;
   bool get searchLoading => _searchLoading;
+  bool get searchLoadingMore => _searchLoadingMore;
   String? get searchError => _searchError;
+  String? get searchMoreError => _searchMoreError;
 
   bool get isSearchActive =>
       _searchQuery.isNotEmpty ||
@@ -151,6 +171,16 @@ class CompanionController extends ChangeNotifier {
   /// The session whose HAR export is currently running, if any.
   String? get exportingSessionId => _harSessionId;
   bool get isExportingHar => _harSessionId != null;
+  HarExportStage? get harStage => _harStage;
+
+  /// Human-readable progress for the current HAR export stage, if any.
+  String? get harProgressLabel => switch (_harStage) {
+    HarExportStage.building => 'Building HAR export…',
+    HarExportStage.saving => 'Saving HAR file…',
+    HarExportStage.sharing => 'Opening share sheet…',
+    null => null,
+  };
+
   String? get harError => _harError;
   String? get harNotice => _harNotice;
 
@@ -517,9 +547,14 @@ class CompanionController extends ChangeNotifier {
     _searchHostContains = (hostContains ?? '').trim();
     _searchErrorsOnly = errorsOnly;
     _searchResults = const [];
+    _searchResultIds.clear();
     _searchTotal = 0;
-    _searchError = null;
+    _searchLoadedCount = 0;
+    _searchHasMore = false;
     _searchLoading = true;
+    _searchLoadingMore = false;
+    _searchError = null;
+    _searchMoreError = null;
     _notify();
 
     try {
@@ -529,16 +564,16 @@ class CompanionController extends ChangeNotifier {
         method: _searchMethod,
         statusClass: _searchStatusClass,
         hostContains: _searchHostContains,
-        limit: 200,
+        limit: _searchPageSize,
       );
       if (generation != _searchGeneration || _disposed) return;
-      final results = _searchErrorsOnly
-          ? page.exchanges
-                .where((exchange) => exchange.failed || exchange.status >= 400)
-                .toList(growable: false)
-          : page.exchanges;
+      final results = _filterSearchPage(page.exchanges);
       _searchResults = results;
-      _searchTotal = _searchErrorsOnly ? results.length : page.total;
+      _searchResultIds.addAll(results.map((view) => view.id));
+      _searchLoadedCount = page.exchanges.length;
+      _searchTotal = page.total;
+      _searchHasMore =
+          page.exchanges.isNotEmpty && _searchLoadedCount < _searchTotal;
       _searchError = null;
     } on Object catch (error) {
       if (generation != _searchGeneration || _disposed) return;
@@ -551,6 +586,66 @@ class CompanionController extends ChangeNotifier {
         _notify();
       }
     }
+  }
+
+  /// Appends the next search page, if the desktop reported more matches.
+  ///
+  /// The offset advances by the number of raw rows received, so the **Errors**
+  /// filter keeps paging through matches even when a page has no errors to
+  /// append. Results are de-duplicated by exchange id and a newer search or
+  /// [clearSearch] makes this response stale.
+  Future<void> loadMoreSearch() async {
+    if (!_searchHasMore || _searchLoading || _searchLoadingMore) return;
+    final client = _client;
+    final session = _selectedSession;
+    if (client == null || session == null) return;
+
+    final generation = _searchGeneration;
+    _searchLoadingMore = true;
+    _searchMoreError = null;
+    _notify();
+
+    try {
+      final page = await client.searchExchanges(
+        _searchQuery,
+        sessionId: session.id,
+        method: _searchMethod,
+        statusClass: _searchStatusClass,
+        hostContains: _searchHostContains,
+        offset: _searchLoadedCount,
+        limit: _searchPageSize,
+      );
+      if (generation != _searchGeneration || _disposed) return;
+      final appended = <ExchangeView>[];
+      for (final view in _filterSearchPage(page.exchanges)) {
+        if (_searchResultIds.add(view.id)) appended.add(view);
+      }
+      if (appended.isNotEmpty) {
+        _searchResults = [..._searchResults, ...appended];
+      }
+      _searchLoadedCount += page.exchanges.length;
+      if (page.total > _searchTotal) _searchTotal = page.total;
+      _searchHasMore =
+          page.exchanges.isNotEmpty && _searchLoadedCount < _searchTotal;
+      _searchMoreError = null;
+    } on Object catch (error) {
+      if (generation != _searchGeneration || _disposed) return;
+      final failure = classifyError(error);
+      _searchMoreError = failure.message;
+      await _handleFailure(failure, autoReconnect: true);
+    } finally {
+      if (generation == _searchGeneration && !_disposed) {
+        _searchLoadingMore = false;
+        _notify();
+      }
+    }
+  }
+
+  List<ExchangeView> _filterSearchPage(List<ExchangeView> exchanges) {
+    if (!_searchErrorsOnly) return exchanges;
+    return exchanges
+        .where((exchange) => exchange.failed || exchange.status >= 400)
+        .toList(growable: false);
   }
 
   /// Re-runs the active search, or refreshes the live list when none is set.
@@ -585,9 +680,14 @@ class CompanionController extends ChangeNotifier {
     _searchHostContains = '';
     _searchErrorsOnly = false;
     _searchResults = const [];
+    _searchResultIds.clear();
     _searchTotal = 0;
+    _searchLoadedCount = 0;
+    _searchHasMore = false;
     _searchLoading = false;
+    _searchLoadingMore = false;
     _searchError = null;
+    _searchMoreError = null;
   }
 
   // ---------------------------------------------------------------- export
@@ -604,15 +704,20 @@ class CompanionController extends ChangeNotifier {
     if (_harSessionId != null) return false;
 
     _harSessionId = session.id;
+    _harStage = HarExportStage.building;
     _harError = null;
     _harNotice = null;
     _notify();
     try {
       final bytes = await client.exportSession(session.id);
       if (_disposed) return false;
+      _harStage = HarExportStage.saving;
+      _notify();
       final fileName = harFileName(session.name);
       final path = await _harWriter(fileName, bytes);
       if (_disposed) return false;
+      _harStage = HarExportStage.sharing;
+      _notify();
       await _harSharer(path, fileName);
       if (_disposed) return false;
       _harNotice = 'HAR ready to share: $fileName';
@@ -628,6 +733,7 @@ class CompanionController extends ChangeNotifier {
     } finally {
       if (!_disposed) {
         _harSessionId = null;
+        _harStage = null;
         _notify();
       }
     }

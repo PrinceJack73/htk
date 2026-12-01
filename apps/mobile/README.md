@@ -50,15 +50,28 @@ Open a session from **Sessions** to stream new exchanges. The list keeps
 updating while capture records; pause/resume and the live counters stay
 available.
 
+- **Session filter:** the Sessions list has a local filter field above the
+  rows. Type part of a session name, or a state (`recording`, `paused`,
+  `closed`), to narrow the list. It is entirely on-device: no RPC is sent,
+  refresh and the HAR menu keep working, and **Clear filter** (or the field's
+  clear button) restores every session.
 - **Search:** type in the search field and submit. Search runs on the desktop
   with `SearchExchanges`, scoped to the open session, and replaces the live
   rows with stored matches until you clear it. Stale responses from a previous
-  query are ignored.
+  query, filter or session are ignored.
+- **Paging:** each search loads up to 200 newest matches and a footer shows
+  `Loaded N of M`. **Load more** requests the next page at the loaded row
+  offset, appends de-duplicated results and stops when the desktop's total is
+  reached. Changing the query, filter or session, or clearing search, resets
+  paging to the first page.
 - **Filters:** **All**, **2xx**, **3xx**, **4xx**, **5xx** and **Errors**.
-  Status classes are applied by the desktop query. **Errors** shows 4xx/5xx
-  rows from the loaded result page. Selecting a filter runs it immediately;
-  **Clear search** returns to the live view.
-- Search covers up to 200 newest matches per request on mobile. The live event
+  Status classes are applied by the desktop query. **Errors** is matched on
+  this device from the 4xx/5xx (and failed) rows in pages loaded so far, so it
+  can never claim a filtered server-side total: its footer reads
+  `N errors in M matches loaded`, and **Load more** keeps fetching pages and
+  appends only errors. Selecting a filter runs it immediately; **Clear search**
+  returns to the live view.
+- Search covers the desktop's stored exchanges, 200 per page. The live event
   stream keeps running in the background, so clearing search shows the current
   live list again.
 - Search and HAR export use the desktop's `SearchExchanges` / `ExportSession`
@@ -70,9 +83,11 @@ available.
 Use **Share HAR** from the live session top bar, or the row overflow menu in
 **Sessions**. The app asks the desktop to build a HAR (`ExportSession`), fetches
 the complete document with `GetBlobRange`, writes a sanitized `<session>.har`
-to the app temporary directory, and opens the system share sheet. Progress,
-success and error states appear above the list. File writing and sharing are
-injected in tests, so no platform channel is used there.
+to the app temporary directory, and opens the system share sheet. The progress
+banner names each stage: **Building HAR export…**, **Saving HAR file…**, then
+**Opening share sheet…**. Success and error states appear above the list. File
+writing and sharing are injected in tests, so no platform channel is used
+there.
 
 ## Android on-device capture
 

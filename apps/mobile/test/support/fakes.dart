@@ -128,6 +128,8 @@ class FakeCompanionClient implements CompanionClient {
   final List<String> searchMethods = [];
   final List<int> searchStatusClasses = [];
   final List<String> searchHostContains = [];
+  final List<int> searchOffsets = [];
+  final List<int> searchLimits = [];
   final List<String> exportedSessionIds = [];
   bool closed = false;
 
@@ -207,6 +209,8 @@ class FakeCompanionClient implements CompanionClient {
     searchMethods.add(method);
     searchStatusClasses.add(statusClass);
     searchHostContains.add(hostContains);
+    searchOffsets.add(offset);
+    searchLimits.add(limit);
     final error = searchError;
     if (error != null) throw error;
     final handler = searchHandler;
