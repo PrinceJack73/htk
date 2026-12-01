@@ -3,6 +3,22 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.9.3] — 2026-12-01
+
+### Desktop
+
+- Fixed intermittent **502 Bad Gateway** responses when proxying to HTTP/1.0
+  origins that close the connection after each response (for example
+  `python3 -m http.server`). The proxy now only reuses an HTTP/1.0 upstream
+  when it explicitly advertises keep-alive, and a failed pooled connection is
+  retried on a fresh connection instead of another stale one. Added a
+  real-daemon regression test with two concurrent request waves.
+- Fixed a session-start event gap: the live event stream is now attached
+  before the initial session page is fetched, and page rows are prepended in
+  one batch so a request captured during the load cannot disappear and large
+  sessions stay fast.
+- Desktop suite: 586 passed, 4 skipped; Rust workspace: 401 passed.
+
 ## [0.9.2] — 2026-12-01
 
 ### Desktop
