@@ -151,6 +151,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool _setupBusy = false;
   bool _orphanProxy = false;
   bool _sessionsOpen = false;
+  bool _confirmNewSession = false;
   bool _startingDaemon = false;
   bool _restartingDaemon = false;
   String? _restartStatus;
@@ -217,6 +218,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   int _lastRowCount = 0;
   final ScrollController _scroll = ScrollController();
   final TextEditingController _searchController = TextEditingController();
+  final TextEditingController _jumpController = TextEditingController();
 
   /// Rebuild scopes: live row updates touch the list, command bar and status
   /// bar, not the inspector. Follow only rebuilds the command-bar toggle.
@@ -898,6 +900,13 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         onInvoke: () => unawaited(_openSystem()),
       ),
       PaletteAction(
+        id: 'open-setup',
+        label: 'Open setup',
+        group: 'System',
+        icon: HtkIcon.settings,
+        onInvoke: () => unawaited(_openSystem()),
+      ),
+      PaletteAction(
         id: 'toggle-proxy',
         label: proxyOn ? 'Turn off system proxy' : 'Turn on system proxy',
         group: 'System',
@@ -964,6 +973,22 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         group: 'Sessions',
         enabled: connected,
         onInvoke: () => unawaited(_openSessions()),
+      ),
+      PaletteAction(
+        id: 'session-new',
+        label: 'New session',
+        group: 'Sessions',
+        icon: HtkIcon.play,
+        enabled: connected && !(source?.sessionBusy ?? false),
+        onInvoke: _requestNewSession,
+      ),
+      PaletteAction(
+        id: 'session-stop',
+        label: 'Stop session',
+        group: 'Sessions',
+        icon: HtkIcon.close,
+        enabled: canControl && !(source?.sessionBusy ?? false),
+        onInvoke: () => unawaited(_stopSession()),
       ),
       PaletteAction(
         id: 'import-har',
@@ -1282,6 +1307,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _searchDebounce?.cancel();
     _pausePoll?.cancel();
     _searchController.dispose();
+    _jumpController.dispose();
     _hostFilterController.dispose();
     _hostFilterFocus.dispose();
     _viewNameController.dispose();
@@ -1833,6 +1859,40 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     if (mounted) setState(() => _sessionsOpen = true);
   }
 
+  /// Stop the daemon's active session. The selected rows stay on screen and
+  /// the session reads `closed`; New starts a fresh session afterwards.
+  Future<void> _stopSession() async {
+    await _source?.stopSession();
+  }
+
+  /// Start a fresh session. When one is recording, confirm first: stopping it
+  /// closes the session's capture even though its rows stay available.
+  void _requestNewSession() {
+    final source = _source;
+    if (source == null || !source.connected || source.sessionBusy) return;
+    if (source.activeSessionId != null) {
+      setState(() => _confirmNewSession = true);
+      return;
+    }
+    unawaited(source.newSession());
+  }
+
+  Future<void> _startNewSession() async {
+    if (mounted) setState(() => _confirmNewSession = false);
+    await _source?.newSession();
+  }
+
+  /// Jump to the 1-based stored request number (oldest = 1), loading older
+  /// pages as needed, then reveal the row in the list.
+  Future<void> _jumpToRequest(int oneBased) async {
+    final source = _source;
+    if (source == null) return;
+    if (_filter.isActive) _setFilter(const CaptureFilter());
+    final jumped = await source.jumpToSession(oneBased);
+    if (!mounted || !jumped) return;
+    _revealRow(source.selected);
+  }
+
   Future<void> _refreshSystem() async {
     try {
       final service = _service ?? await _system.primaryService();
@@ -1932,6 +1992,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                       onToggleFollow: _toggleFollow,
                       onOpenSetup: () => unawaited(_openSystem()),
                       onOpenSessions: _openSessions,
+                      onStopSession: () => unawaited(_stopSession()),
+                      onNewSession: _requestNewSession,
                       searchController: _searchController,
                       searchFocus: _searchFocus,
                       searching: _source?.searching ?? false,
@@ -2002,6 +2064,14 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                   onApply: _applyView,
                   onDelete: (view) => unawaited(_deleteView(view)),
                   onClose: _closeViews,
+                ),
+              ),
+            if (_confirmNewSession)
+              Positioned.fill(
+                child: _NewSessionDialog(
+                  sessionLabel: _source?.sessionLabel ?? '',
+                  onCancel: () => setState(() => _confirmNewSession = false),
+                  onConfirm: () => unawaited(_startNewSession()),
                 ),
               ),
           ],
@@ -2277,15 +2347,18 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
             onPressed: () => unawaited(source.loadMoreSearch()),
           ),
           const Hairline(),
-        ] else if (!source.searching &&
-            (source.hasOlderSession || source.sessionLoadingOlder)) ...[
+        ] else if (!source.searching && source.sessionTotal > 500) ...[
           _PagingBar(
             buttonKey: const ValueKey('session-load-older'),
             busy: source.sessionLoadingOlder,
+            showLoad: source.hasOlderSession || source.sessionLoadingOlder,
             label: 'Load older',
             detail:
                 '${source.sessionLoaded} of ${source.sessionTotal} stored requests',
             onPressed: () => unawaited(source.loadOlderSession()),
+            jumpController: _jumpController,
+            jumpTotal: source.sessionTotal,
+            onJump: (value) => unawaited(_jumpToRequest(value)),
           ),
           const Hairline(),
         ],
@@ -3362,6 +3435,8 @@ class _CommandBar extends StatelessWidget {
     this.onToggleFollow,
     this.onOpenSetup,
     this.onOpenSessions,
+    this.onStopSession,
+    this.onNewSession,
     this.searchController,
     this.searchFocus,
     this.searching = false,
@@ -3379,6 +3454,8 @@ class _CommandBar extends StatelessWidget {
   final VoidCallback? onToggleFollow;
   final VoidCallback? onOpenSetup;
   final VoidCallback? onOpenSessions;
+  final VoidCallback? onStopSession;
+  final VoidCallback? onNewSession;
   final TextEditingController? searchController;
   final FocusNode? searchFocus;
   final bool searching;
@@ -3445,10 +3522,37 @@ class _CommandBar extends StatelessWidget {
               ),
             ),
           ],
+          if (source?.stateLabel == 'closed') ...[
+            const SizedBox(width: HtkSpace.x1),
+            Text(
+              'closed',
+              key: const ValueKey('session-state-closed'),
+              style: HtkType.numeric.copyWith(color: c.textTertiary),
+            ),
+          ],
+          if (connected && source != null) ...[
+            const SizedBox(width: HtkSpace.x2),
+            if (source!.canControl)
+              _SessionIconButton(
+                key: const ValueKey('session-stop'),
+                icon: HtkIcon.close,
+                tooltip: 'Stop session',
+                color: c.danger,
+                onTap: source!.sessionBusy ? null : onStopSession,
+              ),
+            const SizedBox(width: 2),
+            _SessionIconButton(
+              key: const ValueKey('session-new'),
+              icon: HtkIcon.play,
+              tooltip: 'New session',
+              color: c.signal,
+              onTap: source!.sessionBusy ? null : onNewSession,
+            ),
+          ],
           const Spacer(),
           if (capture && searchController != null)
             Container(
-              width: 250,
+              width: 200,
               height: 26,
               padding: const EdgeInsets.symmetric(horizontal: 6),
               decoration: BoxDecoration(
@@ -3601,41 +3705,134 @@ class _SearchBanner extends StatelessWidget {
   }
 }
 
-/// A compact page-navigation bar above the capture list.
+/// A compact page-navigation bar above the capture list. Session history also
+/// carries a "Go to request #" field so a long session can jump straight to a
+/// stored row (older pages load as needed).
 class _PagingBar extends StatelessWidget {
   const _PagingBar({
     this.buttonKey,
     required this.busy,
+    this.showLoad = true,
     required this.label,
     required this.detail,
     required this.onPressed,
+    this.jumpController,
+    this.jumpTotal,
+    this.onJump,
   });
 
   final Key? buttonKey;
   final bool busy;
+  final bool showLoad;
   final String label;
   final String detail;
   final VoidCallback onPressed;
+  final TextEditingController? jumpController;
+  final int? jumpTotal;
+  final ValueChanged<int>? onJump;
+
+  void _submitJump() {
+    final value = int.tryParse(jumpController?.text.trim() ?? '');
+    if (value == null || onJump == null) return;
+    onJump!(value);
+  }
 
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
-    return Container(
-      height: 32,
-      padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
-      color: c.canvas,
-      child: Row(
-        children: [
-          Text(detail, style: HtkType.numeric.copyWith(color: c.textTertiary)),
-          const Spacer(),
-          HtkButton(
+    final total = jumpTotal;
+    final showJump = jumpController != null && total != null && onJump != null;
+    final detailText = Text(
+      detail,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: HtkType.numeric.copyWith(color: c.textTertiary),
+    );
+    final loadButton = showLoad
+        ? HtkButton(
             key: buttonKey,
             label: busy ? 'Loading…' : label,
             kind: HtkButtonKind.quiet,
             onPressed: busy ? null : onPressed,
-          ),
-        ],
-      ),
+          )
+        : null;
+    final jumpControls = showJump
+        ? Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                'Go to request #',
+                style: HtkType.numeric.copyWith(color: c.textTertiary),
+              ),
+              const SizedBox(width: 6),
+              Container(
+                width: 64,
+                height: 22,
+                decoration: BoxDecoration(
+                  color: c.surface,
+                  border: Border.all(color: c.hairline),
+                  borderRadius: const BorderRadius.all(HtkRadius.control),
+                ),
+                child: HtkTextField(
+                  key: const ValueKey('session-jump'),
+                  controller: jumpController!,
+                  placeholder: '1',
+                  textAlign: TextAlign.right,
+                  style: HtkType.numeric.copyWith(color: c.textPrimary),
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  minHeight: 20,
+                  onSubmitted: (_) => _submitJump(),
+                ),
+              ),
+              const SizedBox(width: 4),
+              HtkButton(
+                key: const ValueKey('session-jump-go'),
+                label: 'Go',
+                kind: HtkButtonKind.quiet,
+                onPressed: busy ? null : _submitJump,
+              ),
+              const SizedBox(width: HtkSpace.x2),
+              Text(
+                'of $total',
+                key: const ValueKey('session-jump-total'),
+                style: HtkType.numeric.copyWith(color: c.textTertiary),
+              ),
+            ],
+          )
+        : null;
+    return Container(
+      color: c.canvas,
+      padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3, vertical: 2),
+      // Long sessions get a second row for the jump field so the bar still
+      // fits beside the inspector at the 960 px window minimum.
+      child: showJump
+          ? Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
+                  height: 28,
+                  child: Row(
+                    children: [
+                      Expanded(child: detailText),
+                      ?loadButton,
+                    ],
+                  ),
+                ),
+                SizedBox(
+                  height: 28,
+                  child: Row(children: [const Spacer(), jumpControls!]),
+                ),
+              ],
+            )
+          : SizedBox(
+              height: 28,
+              child: Row(
+                children: [
+                  Expanded(child: detailText),
+                  ?loadButton,
+                ],
+              ),
+            ),
     );
   }
 }
@@ -5370,6 +5567,76 @@ class _OrphanProxyBanner extends StatelessWidget {
             onPressed: busy ? null : onDisable,
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// Confirmation shown before New session closes a recording session.
+class _NewSessionDialog extends StatelessWidget {
+  const _NewSessionDialog({
+    required this.sessionLabel,
+    required this.onCancel,
+    required this.onConfirm,
+  });
+
+  final String sessionLabel;
+  final VoidCallback onCancel;
+  final VoidCallback onConfirm;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final label = sessionLabel.isEmpty
+        ? 'the current session'
+        : '“$sessionLabel”';
+    return ColoredBox(
+      color: c.canvas.withValues(alpha: 0.72),
+      child: Center(
+        child: Container(
+          key: const ValueKey('session-new-confirm'),
+          width: 440,
+          padding: const EdgeInsets.all(HtkSpace.x4),
+          decoration: BoxDecoration(
+            color: c.surface,
+            border: Border.all(color: c.borderStrong),
+            borderRadius: const BorderRadius.all(HtkRadius.panel),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Start a new session?',
+                style: HtkType.title.copyWith(color: c.textPrimary),
+              ),
+              const SizedBox(height: HtkSpace.x2),
+              Text(
+                'This stops $label. Its captured requests stay available from '
+                'the session picker.',
+                style: HtkType.body.copyWith(color: c.textSecondary),
+              ),
+              const SizedBox(height: HtkSpace.x3),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  HtkButton(
+                    key: const ValueKey('session-new-confirm-cancel'),
+                    label: 'Cancel',
+                    onPressed: onCancel,
+                  ),
+                  const SizedBox(width: HtkSpace.x1),
+                  HtkButton(
+                    key: const ValueKey('session-new-confirm-yes'),
+                    label: 'Stop & start',
+                    kind: HtkButtonKind.signal,
+                    onPressed: onConfirm,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

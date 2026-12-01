@@ -1,14 +1,15 @@
 # Phase 2 — desktop UI on the daemon
 
 Status: **desktop v1 feature-complete** — live capture, inspection, search, filters, replay,
-rules/mocks, breakpoints, sessions/export and WebSocket/body tooling are wired; the remaining items
-below are follow-ups rather than missing core flows.
+rules/mocks, breakpoints, explicit session control, jump-to-request paging, sessions/export and
+WebSocket/body tooling are wired; the remaining items below are follow-ups rather than missing core
+flows.
 
 ## What is connected
 
 | Piece | State |
 |---|---|
-| Dart gRPC client (`lib/src/daemon/htk_client.dart`) | connect + bearer token, `StartSession`, `StreamEvents`, `GetBlobRange`, `RenameSession`, `DeleteSession`, `ExportSession`; `PairingService` covers `GetRemoteStatus`, `SetRemoteAccess`, `BeginPairing`, `ListDevices` and `RevokeDevice` |
+| Dart gRPC client (`lib/src/daemon/htk_client.dart`) | connect + bearer token, `StartSession`, `StopSession`, `StreamEvents`, `GetBlobRange`, `RenameSession`, `DeleteSession`, `ExportSession`; `PairingService` covers `GetRemoteStatus`, `SetRemoteAccess`, `BeginPairing`, `ListDevices` and `RevokeDevice` |
 | Live model (`lib/src/daemon/live_capture.dart`) | maps events onto rows, lazy request/response body fetch, raw body bytes, dropped-event counter |
 | Live screen (`lib/screens/live_capture_screen.dart`) | virtualised list, header/body/overview inspector, connection states |
 | Entry point (`lib/main.dart`) | plain `flutter run -d macos` starts the live UI; `-t lib/live_main.dart` is an alias |
@@ -25,7 +26,8 @@ below are follow-ups rather than missing core flows.
 | WebSocket frame composer | the Frames header's **Compose** panel (and **Edit & send** in the frame detail for a captured text/binary/ping/pong frame) sends a frame into the **live** tunnel through `SendWebSocketFrame`, or a **Fragments** message through `SendWebSocketFrames`: direction Client→Server / Server→Client, kind Text / Binary (base64, validated) / Ping / Pong, a single-line payload editor with inline validation (base64, 125 B control cap, daemon cap), Send (⌘↵) and Close (Esc). Fragments mode splits the payload into 2–256 frames (count field; text/binary only) as one atomic message — the first keeps the opcode, continuations follow, only the last sets FIN — and the capture shows one reassembled injected message. Sends are enabled only while the daemon reports the socket live (`WebSocketFramesResponse.live`); a closed exchange shows a clear disabled state and the detail pane hides **Edit & send**. The returned captured frame is appended to the list in sequence order (deduped against Refresh) with the selection kept, direction/kind filters applied, and errors shown inline. **Edit & send** copies the payload (blob when available) into the editor and never mutates the stored capture; injected rows carry the `injected` flag and flow through reassembly, the payload budget and full-payload search like relayed frames |
 | Server-Sent Events tab | an exchange whose response `content-type` is `text/event-stream` (parameters allowed) gets an **Events** tab beside Overview/Headers/Body; Frames stays WebSocket-only. `SseEventList` lists events oldest-first with sequence / event name / id / size / data preview, a LIVE badge for events delivered inline on the capture stream, and a per-event truncated marker. The tab loads stored events on open and merges live `CaptureEvent.sse` updates by sequence, so a stream that never closes keeps appending; stored events are capped at 10k per exchange (oldest rows evicted, live updates unaffected), and selection is keyed by sequence and survives appends and Refresh. Selecting an event shows its full data through the existing `BodyInspectorView` (Pretty/Raw/Hex + Copy/Save) with event name/id/retry/size metadata; stored events fetch their blob lazily, live events render their inline bounded data. Empty, loading and refresh-error states are explicit, and the normal Body tab keeps showing the final buffered body (or the partial body while the stream is open) |
 | Search | command-bar search over stored captures (method, URL, host, status, headers) backed by SQLite FTS5; the active method/status/host filter dimensions are forwarded to the daemon with the query and the first page is 100 results. A **Load more** bar appends the next page (newest results stay at the bottom), the banner and command bar show `N of total`, duplicates are suppressed, the selection follows its row, and Clear reloads the session |
-| Session history paging | a session loads its newest 500 exchanges as before; when the daemon reports more, a **Load older** bar above the list prepends the next 500 while preserving order, selection, filters and live follow for the active session |
+| Session history paging | a session loads its newest 500 exchanges as before; when the daemon reports more, a **Load older** bar above the list prepends the next 500 while preserving order, selection, filters and live follow for the active session. The same bar carries **Go to request #**: entering a 1-based number (oldest = 1) loads older 500-row pages until that row exists, selects it, clears the client filter if needed and scrolls it into view; the daemon total is shown beside the field. The jump is a no-op while searching, out of range, or after the session changed mid-load, and live rows keep appending for the active session. |
+| Session control | the command bar has compact **Stop** and **New session** actions (tooltips; keys `session-stop`/`session-new`). **Stop** calls `StopSession`, cancels the event subscription and leaves the selected rows visible while the header/status bar reads `closed`; it is hidden for historical sessions and idempotent when nothing is recording. **New session** starts a fresh `desktop HH:mm` session; when one is recording it first asks for confirmation, then stops the old session, refreshes the picker and attaches the live subscription to the new one. A start already in flight ignores further taps, and a failed stop leaves the active session and subscription untouched. Both actions and **Open setup** are also in `⌘K` |
 | Settings | the rail's settings page shows read-only daemon/store/CA/views paths plus editable daemon settings (`max_sessions`, `max_session_exchanges`, WS frame/exchange payload budgets, breakpoint timeout, HTTP/3 listener, upstream CA paths, body budget). Values load through `GetSettings`, Save validates locally and persists through `SetSettings` to `~/.htk/config.json`, and the page states that a daemon restart is required. Numeric fields reject non-numbers and out-of-range values before an RPC. The same page offers **Appearance** (System / Dark / Light), applied immediately and saved to `~/.htk/ui.json`; System follows macOS, and the rail contrast button is a quick dark/light toggle |
 | Daemon restart | **Settings → Daemon control** and **System → Daemon process** expose **Restart daemon** (also in `⌘K`): it cancels any queued crash restart, stops only a daemon this app owns, waits for the process to exit, calls `ensureRunning`, then retries the connection. An external daemon is never signalled; the action reports that it must be restarted from its own terminal/app and leaves the connection alone. A spinner and status/error text cover the whole attempt |
 | Diagnostics | **Settings → Diagnostics** builds a report with app/daemon versions, OS and Dart version, daemon ownership/pid/state, connection/session/recording state, gRPC/proxy/HTTP/3 endpoints, counts (rows, sessions, paused, dropped events), paths with HOME abbreviated to `~`, the settings JSON (credential-named keys are `[redacted]`; invalid documents are omitted), and the last 200 lines (max 256 KiB) of `~/.htk/app.log` and `~/.htk/daemon.managed.log` with bearer/cookie/token/password shapes scrubbed. **Copy diagnostics** puts it on the clipboard; **Export diagnostics** writes `~/Downloads/htk-diagnostics-<UTC>.txt` (directory injectable for tests). Logs are read asynchronously and defensively; missing or huge files never block the UI or fail the action, and a status line confirms the result |
@@ -42,9 +44,9 @@ below are follow-ups rather than missing core flows.
 | Pause/resume + auto-follow | toolbar toggle; pause keeps the session and subscription, resume continues it; Follow is scroll-aware (turns off when you scroll away from the bottom and back on when you return) and scrolls to new rows |
 | Keyboard navigation | Cmd/Ctrl+F focuses search, Escape clears it, Up/Down step the row selection (clamped) and keep the row visible; arrows are ignored while a text field has focus. `j`/`k` mirror Up/Down when the capture list owns focus; Cmd/Ctrl+1…8 jump to Capture, Rules, Paused, System, Devices, Settings, Import HAR and API; `?` opens the shortcut reference. See **Command palette** for `⌘K` |
 | Text selection | every editable field and read-only text surface supports mouse drag selection: `HtkTextField` (single-line and multiline), Raw/Hex/pretty body text, JSON tree values, form/multipart/gRPC/header tables, Overview key/value values, WebSocket frame payloads and previews, API response headers/errors, and paused/rule preview text. Double/triple-click select a word/line where the platform provides it. Selection comes from a widgets-layer `TextSelectionGestureDetectorBuilder` (no Material `SelectionArea`, handles, toolbar or Overlay); `rendererIgnoresPointer` hands taps to that builder so RenderEditable's internal tap recognisers do not steal double/triple clicks. ⌘/Ctrl+A selects all, ⌘/Ctrl+C copies, and fields also support ⌘/Ctrl+X/V; there is no Material context menu. The design system's colours and layout are unchanged |
-| Command palette | `⌘K` / `Ctrl+K` opens an overlay palette (the app's own Overlay, no second navigator) over the current page: search, grouped real actions (Capture, API, Rules, Paused, System, Devices, Settings, Sessions, Appearance), Up/Down highlight (disabled actions skipped), Enter runs, Escape (or `⌘K`) closes. Actions carry `KeyHint` shortcut chips where one exists: Capture/Rules/Paused/System/Devices/Settings/Import HAR/API, Focus search, Clear search, Follow, Pause/Resume capture, Toggle system proxy, Trust/Remove CA, Retry connection, Open sessions, Pair a phone, New API request, API request history, System/Dark/Light appearance and the shortcut reference. Every entry is wired to an existing action; nothing is a placeholder. Built from product primitives only, with the design system's single blur surface. The System group includes **Restart daemon** beside **Retry connection** |
+| Command palette | `⌘K` / `Ctrl+K` opens an overlay palette (the app's own Overlay, no second navigator) over the current page: search, grouped real actions (Capture, API, Rules, Paused, System, Devices, Settings, Sessions, Appearance), Up/Down highlight (disabled actions skipped), Enter runs, Escape (or `⌘K`) closes. Actions carry `KeyHint` shortcut chips where one exists: Capture/Rules/Paused/System/Devices/Settings/Import HAR/API, Focus search, Clear search, Follow, Pause/Resume capture, Toggle system proxy, Trust/Remove CA, Retry connection, Open sessions, New session, Stop session, Open setup, Pair a phone, New API request, API request history, System/Dark/Light appearance and the shortcut reference. Every entry is wired to an existing action; nothing is a placeholder. Built from product primitives only, with the design system's single blur surface. The System group includes **Restart daemon** beside **Retry connection** |
 | Trailers | the Headers tab shows read-only `Request trailers` / `Response trailers` tables when present (gRPC status, checksums); the command-bar search covers them |
-| First-run / offline panel | when the daemon is missing or the CA/proxy are not set up, the list pane shows numbered steps with **Start daemon** (probes `HTK_BIN`, `~/.cargo/bin/htk`, `/opt/homebrew/bin`, `/usr/local/bin`), Retry, Trust certificate and Enable proxy; once traffic arrives or both steps are done it gives way to the capture list. **System settings** is always available from the panel, and Skip/Dismiss with setup still incomplete leaves a compact **Capture is ready** strip (incomplete CA/proxy guidance plus **Open setup**) instead of a bare “Waiting for traffic”, so the dismissed path is reversible |
+| First-run / offline panel | when the daemon is missing or the CA/proxy are not set up, the list pane shows numbered steps with **Start daemon** (probes `HTK_BIN`, `~/.cargo/bin/htk`, `/opt/homebrew/bin`, `/usr/local/bin`), Retry, Trust certificate and Enable proxy; once traffic arrives or both steps are done it gives way to the capture list. **System settings** is always available from the panel, and Skip/Dismiss with setup still incomplete leaves a compact **Capture is ready** strip (incomplete CA/proxy guidance plus **Open setup**) instead of a bare “Waiting for traffic”, so the dismissed path is reversible. This panel is the desktop onboarding/certificate wizard (daemon → CA trust → system proxy); the same three steps live on the System page, and `⌘K → Open setup` reaches it from anywhere. There is deliberately no separate onboarding route |
 | Tooltips | `HtkTooltip` shows a palette-styled hint after 350 ms of hover, immediately when the control takes keyboard focus (the bubble stays while focused): every rail button names its section (and doubles as its semantic label), overlay close buttons explain themselves, header-row reset/remove actions use their action text, and search clear shows `esc`. Rail sections, the appearance toggle and palette actions carry `shortcut` chips. `HtkButton`/`HtkToggle`/`HtkTab` accept optional `tooltip`/`shortcut` hints |
 | Rail navigation | the 48 px rail selects the main content: Capture (list + inspector), API, Rules, Paused, System, Devices and Settings, with a contrast button between Devices and Settings that switches dark/light. A rail click replaces the content pane, keeps the capture state (rows/selection/search/filters and scroll offset), shows the selected indicator, and never opens a scrim/modal. Keyboard: Tab reaches every rail button (Enter/Space activates, the section tooltip shows the `⌘1`…`⌘6`/`⌘8` chip), Cmd/Ctrl+1…8 switch sections, Cmd/Ctrl+F, Up/Down and the search/follow controls act only in Capture. The command-bar session picker remains an overlay because it is not a rail option |
 | Rules screen | the rail's rules button switches the content pane to the full-pane rules editor: match on exact/`*.suffix`/`*` host, `host_regex`, method, `path_contains`, `path_regex` and delay; request actions (header set/remove, redirect, UTF-8/**base64** body replacement with an explicit base64 toggle, pause breakpoint); mock responses (status/body); scripted **WebSocket mocks** (subprotocol, ordered text/base64 frames, close-after); and response actions (header set/remove, status, UTF-8/base64 body replacement, response pause). The list has position numbers and move up/down (saved array order is evaluation order), **Export** copies the full document to the clipboard, and **Import** validates a pasted document before replacing the list in memory. Save persists via `SetRules`; nothing is written until Save. A **Match tester** panel evaluates method/host/path with the daemon's semantics and lists matching rules in order with their actions (first mock stops later rules) |
@@ -110,17 +112,22 @@ targets:
   tests and embedded previews without an Overlay get the same panel inline.
   No second Navigator is created, and focus returns to the screen on close.
 
-## Transport decision (important)
+## Transport decision (accepted)
 
-`grpc-dart` does not support Unix domain sockets, so the desktop app connects over **TCP loopback**
-with the existing bearer token:
+`grpc-dart` has no Unix-domain-socket transport. TCP loopback with the existing bearer token is therefore
+**accepted for the Flutter desktop client**, not a temporary spike:
 
 ```sh
 htk daemon --grpc 127.0.0.1:8090
 ```
 
-UDS remains the default for the CLI. Revisiting this needs either a small Rust shim or an FFI
-transport; tracked below, not done.
+UDS remains the default for the CLI, agents and headless use (`~/.htk/htk.sock`), and the daemon treats
+UDS as its normal local transport. This exception is also recorded in
+[ADR-0001](../adr/0001-daemon-architecture.md) (desktop transport exception, 2026-12-01).
+
+Revisit when either **grpc-dart gains UDS support** or a **small Rust shim/FFI transport** is added (for
+example for peer-credential auth on Unix). Switching transports must not change the protobuf contract or
+the bearer-token handshake; the desktop client is the only piece that would move.
 
 ## Verified
 
@@ -148,7 +155,7 @@ offer code/link/QR, expiry and refresh, revoke confirmation, offline/error state
 segmentation, scope precedence, recursive/secret resolution, the controller's span styles and the
 Monaco payload live in `test/api_variable_text_test.dart`; builder highlighting, hover bubbles,
 masked secrets, undefined states and unchanged send semantics in `test/api_variable_ui_test.dart`.
-Full suite: **555 passed, 1 skipped**; `flutter analyze` is clean.
+Full suite: **585 passed, 1 skipped**; `flutter analyze` is clean.
 
 ## Performance at scale
 
@@ -280,9 +287,11 @@ code signature.
 ## Gaps
 
 - Navigation is a single rail selecting content pages (Capture, Rules, Paused, System, Devices,
-  Settings) plus the sessions overlay; there is still no separate onboarding route or certificate
-  wizard beyond System. Devices now owns remote access and pairing on the desktop side; the phone
-  companion that claims offers and streams capture lands separately.
+  Settings) plus the sessions overlay. The inline first-run/offline panel is the onboarding and
+  certificate wizard (daemon → CA trust → system proxy), reachable later as System or `⌘K → Open setup`;
+  there is deliberately no separate onboarding route or modal. Devices now owns remote access and
+  pairing on the desktop side; the phone companion that claims offers and streams capture lands
+  separately.
 - Breakpoint badge polls `ListPaused` every 1 s, so a pause that arrives while another page is open can
   lag by one tick; opening Paused and resolving a breakpoint refresh immediately. Paused requests and
   responses buffer up to `pause_body_limit_bytes` (10 MiB default, 256 MiB ceiling, set in
@@ -332,10 +341,12 @@ code signature.
 - Captured duplicate header names are already collapsed by the model (last wins); added names are matched
   case-insensitively by the daemon.
 - Session history opens with the newest 500 exchanges and **Load older** prepends another 500 at a time;
-  there is no random page jump or deep link to a specific exchange. Historical sessions can be renamed,
-  deleted or exported HAR from the picker (the active session cannot be deleted). HAR 1.2 import is
-  mounted from the session picker (paste a document or a path; no native file picker), creates a closed
-  session and selects it.
+  **Go to request #** loads pages until the chosen 1-based row is present and scrolls to it, so long
+  sessions can be navigated directly. There is still no URL/deep link to a specific exchange, and the
+  jump is unavailable while daemon search is active. Historical sessions can be renamed, deleted or
+  exported HAR from the picker (the active session cannot be deleted). HAR 1.2 import is mounted from
+  the session picker (paste a document or a path; no native file picker), creates a closed session and
+  selects it.
 - Daemon `ImportHar` accepts up to 50 MiB of JSON and stores bodies up to 1 MiB each; larger bodies
   keep their real byte counts but have no blob (the same policy as live capture).
 - Reconnect covers a dropped event stream or RPC: exponential backoff (1 s → 30 s) reattaches to the

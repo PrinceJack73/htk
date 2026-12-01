@@ -49,6 +49,10 @@ class _FakeClient implements CaptureClient {
   int statusFailures = 0;
   int statusCalls = 0;
   int startSessionCalls = 0;
+  int stopSessionCalls = 0;
+  String? lastStoppedSessionId;
+  Object? stopSessionError;
+  Completer<void>? startGate;
   List<StoredExchange> searchResults = const [];
   String? lastSearchQuery;
   String? lastSearchMethod;
@@ -112,8 +116,50 @@ class _FakeClient implements CaptureClient {
 
   @override
   Future<Session> startSession({String name = 'desktop'}) async {
+    final gate = startGate;
+    if (gate != null) await gate.future;
     startSessionCalls++;
-    return Session(id: 'sess_test', name: name);
+    if (startSessionCalls == 1) {
+      final index = sessions.indexWhere((session) => session.id == 'sess_test');
+      if (index >= 0) {
+        // The seeded session stands in for the daemon's recording session;
+        // keep its fixture name so existing picker tests stay stable.
+        return sessions[index].clone();
+      }
+    }
+    final id = 'sess_test_$startSessionCalls';
+    final started = Session(
+      id: id,
+      name: name,
+      state: SessionState.SESSION_STATE_RECORDING,
+      startedAtUnixMs: Int64(1764342130000 + startSessionCalls * 1000),
+    );
+    sessions = [
+      for (final session in sessions)
+        session.endedAtUnixMs == 0
+            ? (session.clone()
+                ..state = SessionState.SESSION_STATE_CLOSED
+                ..endedAtUnixMs = Int64(1764342190000))
+            : session,
+      started,
+    ];
+    return started;
+  }
+
+  @override
+  Future<Session> stopSession({String sessionId = ''}) async {
+    stopSessionCalls++;
+    lastStoppedSessionId = sessionId;
+    final failure = stopSessionError;
+    if (failure != null) throw failure;
+    final index = sessions.indexWhere((session) => session.id == sessionId);
+    if (index < 0) throw StateError('unknown session');
+    final closed = sessions[index].clone()
+      ..state = SessionState.SESSION_STATE_CLOSED
+      ..endedAtUnixMs = Int64(1764342190000);
+    paused = false;
+    sessions = [...sessions]..[index] = closed;
+    return closed;
   }
 
   @override
@@ -696,6 +742,19 @@ Future<void> _pumpQueue() async {
   await Future<void>.delayed(Duration.zero);
 }
 
+/// Meta/Ctrl+key shortcut used by palette tests declared before the local
+/// `sendCommand` helper near the end of `main`.
+Future<void> _sendKeyCommand(
+  WidgetTester tester,
+  LogicalKeyboardKey key,
+) async {
+  await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+  await tester.sendKeyDownEvent(key);
+  await tester.sendKeyUpEvent(key);
+  await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+  await tester.pump();
+}
+
 Widget _liveScreen(
   LiveCaptureSource source, {
   _FakeSystem? system,
@@ -1104,6 +1163,156 @@ void main() {
 
     await source.selectSession('sess_test');
     expect(source.rows, hasLength(1));
+
+    source.dispose();
+  });
+
+  test('stops the active session and keeps its rows visible', () async {
+    final client = _FakeClient()..storedExchanges = _storedRows(2);
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started('ex_live', 'GET', 'https://api.example.com/live'),
+    );
+    await _pumpQueue();
+    expect(source.rows, hasLength(3));
+
+    final selected = source.sessionId;
+    await source.stopSession();
+
+    expect(client.stopSessionCalls, 1);
+    expect(client.lastStoppedSessionId, selected);
+    expect(source.activeSessionId, isNull);
+    expect(source.recording, isFalse);
+    expect(source.sessionId, selected);
+    expect(source.rows, hasLength(3));
+    expect(source.stateLabel, 'closed');
+
+    // The subscription was cancelled: a later event cannot add a row.
+    client.controller.add(
+      _started('ex_after', 'GET', 'https://api.example.com/after'),
+    );
+    await _pumpQueue();
+    expect(source.rows, hasLength(3));
+
+    // Stopping again is a no-op rather than a daemon error.
+    await source.stopSession();
+    expect(client.stopSessionCalls, 1);
+    expect(source.error, isNull);
+
+    source.dispose();
+  });
+
+  test('a failed stop keeps the active session attached', () async {
+    final client = _FakeClient()..stopSessionError = StateError('stop failed');
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await source.stopSession();
+
+    expect(source.activeSessionId, 'sess_test');
+    expect(source.recording, isTrue);
+    expect(source.error, contains('stop failed'));
+    client.controller.add(
+      _started('ex_still', 'GET', 'https://api.example.com/still'),
+    );
+    await _pumpQueue();
+    expect(source.rows, hasLength(1));
+
+    source.dispose();
+  });
+
+  test(
+    'newSession stops the old session and attaches to the new one',
+    () async {
+      final client = _FakeClient()..storedExchanges = _storedRows(2);
+      final source = LiveCaptureSource(client);
+      await source.start();
+      expect(source.activeSessionId, 'sess_test');
+
+      await source.newSession(name: 'fresh');
+
+      expect(client.stopSessionCalls, 1);
+      expect(client.lastStoppedSessionId, 'sess_test');
+      expect(client.startSessionCalls, 2);
+      expect(source.activeSessionId, 'sess_test_2');
+      expect(source.sessionId, 'sess_test_2');
+      expect(source.recording, isTrue);
+      expect(source.canControl, isTrue);
+      expect(source.sessionBusy, isFalse);
+      expect(
+        source.sessions.map((session) => session.id),
+        contains('sess_test_2'),
+      );
+      expect(source.rows, hasLength(2));
+
+      client.controller.add(
+        _started('ex_new', 'GET', 'https://api.example.com/new'),
+      );
+      await _pumpQueue();
+      expect(source.rows, hasLength(3));
+      expect(source.sessionId, 'sess_test_2');
+
+      source.dispose();
+    },
+  );
+
+  test('newSession starts directly when no session is recording', () async {
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    await source.stopSession();
+    expect(client.stopSessionCalls, 1);
+
+    await source.newSession();
+
+    expect(client.stopSessionCalls, 1);
+    expect(client.startSessionCalls, 2);
+    expect(source.activeSessionId, 'sess_test_2');
+    expect(source.recording, isTrue);
+
+    source.dispose();
+  });
+
+  test(
+    'newSession ignores overlapping attempts while a start is in flight',
+    () async {
+      final client = _FakeClient();
+      final source = LiveCaptureSource(client);
+      await source.start();
+
+      final gate = Completer<void>();
+      client.startGate = gate;
+      final first = source.newSession(name: 'one');
+      final second = source.newSession(name: 'two');
+      await _pumpQueue();
+      expect(source.sessionBusy, isTrue);
+      expect(client.startSessionCalls, 1);
+
+      gate.complete();
+      await first;
+      await second;
+
+      expect(client.startSessionCalls, 2);
+      expect(source.activeSessionId, 'sess_test_2');
+      expect(source.recording, isTrue);
+
+      client.startGate = null;
+      source.dispose();
+    },
+  );
+
+  test('a failed stop leaves no new session half-started', () async {
+    final client = _FakeClient()..stopSessionError = StateError('stop failed');
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await source.newSession();
+
+    expect(client.startSessionCalls, 1);
+    expect(source.activeSessionId, 'sess_test');
+    expect(source.recording, isTrue);
+    expect(source.error, contains('stop failed'));
 
     source.dispose();
   });
@@ -4800,6 +5009,76 @@ void main() {
     source.dispose();
   });
 
+  test('jumpToSession loads the pages that hold the target row', () async {
+    final client = _FakeClient()
+      ..paginateSessions = true
+      ..storedExchanges = _storedRows(1200);
+    final source = LiveCaptureSource(client);
+    await source.start();
+    expect(source.sessionLoaded, 500);
+
+    // Row 100 (0-based 99) lives in the oldest page, so every older page is
+    // needed before it can be selected.
+    final jumped = await source.jumpToSession(100);
+    expect(jumped, isTrue);
+    expect(client.sessionOffsets, [0, 500, 1000]);
+    expect(source.sessionLoaded, 1200);
+    expect(source.selected, 99);
+    expect(source.selectedExchange?.path, '/item/99');
+    expect(source.hasOlderSession, isFalse);
+
+    source.dispose();
+  });
+
+  test('jumpToSession selects a row already in the newest page', () async {
+    final client = _FakeClient()
+      ..paginateSessions = true
+      ..storedExchanges = _storedRows(1200);
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    // Row 1100 is in the newest 500 rows; no older page is required.
+    final jumped = await source.jumpToSession(1100);
+    expect(jumped, isTrue);
+    expect(client.sessionOffsets, [0]);
+    expect(source.selected, 399);
+    expect(source.selectedExchange?.path, '/item/1099');
+
+    source.dispose();
+  });
+
+  test('jumpToSession validates the 1-based range', () async {
+    final client = _FakeClient()
+      ..paginateSessions = true
+      ..storedExchanges = _storedRows(700);
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    expect(await source.jumpToSession(0), isFalse);
+    expect(await source.jumpToSession(701), isFalse);
+    expect(await source.jumpToSession(-3), isFalse);
+    expect(client.sessionOffsets, [0]);
+    expect(source.selected, -1);
+
+    source.dispose();
+  });
+
+  test('jumpToSession does not intermix with a newer session switch', () async {
+    final client = _FakeClient()
+      ..paginateSessions = true
+      ..storedExchanges = _storedRows(1200);
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    final jump = source.jumpToSession(100);
+    // Drop the selection while the older-page request is in flight.
+    await source.selectSession('sess_test');
+    expect(await jump, isFalse);
+    expect(source.selected, -1);
+
+    source.dispose();
+  });
+
   testWidgets('imports a HAR from the session picker', (tester) async {
     tester.view.physicalSize = const Size(1440, 900);
     tester.view.devicePixelRatio = 1.0;
@@ -4870,6 +5149,200 @@ void main() {
     expect(client.sessionOffsets, [0, 500]);
     expect(source.sessionLoaded, 700);
     expect(find.byKey(const ValueKey('session-load-older')), findsNothing);
+  });
+
+  testWidgets('session history jumps to a request and reveals it', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..paginateSessions = true
+      ..storedExchanges = _storedRows(700);
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('session-jump')), findsOneWidget);
+    expect(find.text('of 700'), findsOneWidget);
+
+    await tester.enterText(find.byKey(const ValueKey('session-jump')), '650');
+    await tester.tap(find.byKey(const ValueKey('session-jump-go')));
+    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump();
+
+    expect(client.sessionOffsets, [0]);
+    expect(source.sessionLoaded, 500);
+    expect(source.selected, 449);
+    expect(source.selectedExchange?.path, '/item/649');
+    // The row is scrolled into view, not merely selected.
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('capture-list')),
+        matching: find.textContaining('/item/649'),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('Stop and New session control the recording session', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()..storedExchanges = _storedRows(2);
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('session-stop')), findsOneWidget);
+    expect(find.byKey(const ValueKey('session-new')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('session-stop')));
+    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump();
+
+    expect(client.stopSessionCalls, 1);
+    expect(client.lastStoppedSessionId, 'sess_test');
+    expect(client.sessions.single.endedAtUnixMs > 0, isTrue);
+    expect(source.error, isNull);
+    expect(source.activeSessionId, isNull);
+    expect(source.recording, isFalse);
+    // Rows stay visible and the header reports the closed session.
+    expect(source.rows, hasLength(2));
+    expect(find.byKey(const ValueKey('session-state-closed')), findsOneWidget);
+    expect(find.byKey(const ValueKey('session-stop')), findsNothing);
+
+    // No active session: New starts immediately, without a confirmation.
+    await tester.tap(find.byKey(const ValueKey('session-new')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('session-new-confirm')), findsNothing);
+    expect(client.startSessionCalls, 2);
+    expect(source.activeSessionId, 'sess_test_2');
+    expect(source.recording, isTrue);
+    expect(find.byKey(const ValueKey('session-stop')), findsOneWidget);
+  });
+
+  testWidgets('New session confirms before stopping an active session', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('session-new')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('session-new-confirm')), findsOneWidget);
+    expect(find.textContaining('“test”'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('session-new-confirm-cancel')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('session-new-confirm')), findsNothing);
+    expect(client.stopSessionCalls, 0);
+    expect(source.activeSessionId, 'sess_test');
+
+    await tester.tap(find.byKey(const ValueKey('session-new')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('session-new-confirm-yes')));
+    await tester.pumpAndSettle();
+
+    expect(client.stopSessionCalls, 1);
+    expect(client.startSessionCalls, 2);
+    expect(source.activeSessionId, 'sess_test_2');
+    expect(find.byKey(const ValueKey('session-new-confirm')), findsNothing);
+  });
+
+  testWidgets('palette New/Stop session act on the active session', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await _sendKeyCommand(tester, LogicalKeyboardKey.keyK);
+    await tester.enterText(
+      find.byKey(const ValueKey('command-palette-search')),
+      'new session',
+    );
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    // The palette closes and the confirmation asks before stopping.
+    expect(find.byKey(const ValueKey('session-new-confirm')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('session-new-confirm-cancel')));
+    await tester.pump();
+
+    await _sendKeyCommand(tester, LogicalKeyboardKey.keyK);
+    await tester.enterText(
+      find.byKey(const ValueKey('command-palette-search')),
+      'stop session',
+    );
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+
+    expect(client.stopSessionCalls, 1);
+    expect(source.activeSessionId, isNull);
+    expect(source.recording, isFalse);
+    expect(find.byKey(const ValueKey('session-state-closed')), findsOneWidget);
+  });
+
+  testWidgets('palette Open setup opens the System page', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    await _sendKeyCommand(tester, LogicalKeyboardKey.keyK);
+    await tester.enterText(
+      find.byKey(const ValueKey('command-palette-search')),
+      'open setup',
+    );
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('system-page')), findsOneWidget);
   });
 
   testWidgets('settings load, validate and save through the daemon', (

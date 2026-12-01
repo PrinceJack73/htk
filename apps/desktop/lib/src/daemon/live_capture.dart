@@ -205,6 +205,170 @@ class LiveCaptureSource extends ChangeNotifier {
 
   Future<void> selectSession(String id) => _loadSession(id, subscribe: true);
 
+  /// True while [newSession] is stopping the old session or starting the new
+  /// one. The UI disables Stop/New so a double tap cannot start two sessions.
+  bool get sessionBusy => _sessionActionBusy;
+  bool _sessionActionBusy = false;
+
+  /// Default name for a fresh desktop session, e.g. `desktop 14:32`.
+  static String defaultSessionName({DateTime? now}) {
+    final time = now ?? DateTime.now();
+    String two(int value) => value.toString().padLeft(2, '0');
+    return 'desktop ${two(time.hour)}:${two(time.minute)}';
+  }
+
+  /// Stop the daemon's active session and close it in the store.
+  ///
+  /// The selected session and its rows stay visible (the header reads
+  /// `closed`), but no new events are applied and the subscription is
+  /// cancelled. Idempotent when nothing is recording; a failed RPC leaves the
+  /// active session and subscription untouched so the daemon state and the UI
+  /// cannot disagree.
+  Future<void> stopSession() async {
+    final id = activeSessionId;
+    if (id == null) return;
+    try {
+      await client.stopSession(sessionId: id);
+    } catch (exception) {
+      error = '$exception';
+      notifyListeners();
+      return;
+    }
+    _detachStoppedSession(id);
+    await _refreshSessionsAfterStop();
+  }
+
+  void _detachStoppedSession(String id) {
+    if (sessionId == id) {
+      final subscription = _subscription;
+      _subscription = null;
+      // Cancellation takes effect immediately; the returned future is only a
+      // cleanup completion and must not delay the UI state below.
+      if (subscription != null) unawaited(subscription.cancel());
+    }
+    recording = false;
+    activeSessionId = null;
+  }
+
+  Future<void> _refreshSessionsAfterStop() async {
+    try {
+      await refreshSessions();
+    } catch (exception) {
+      // The stop succeeded; keep the local closed state even if the picker
+      // refresh fails.
+      error = '$exception';
+    }
+    notifyListeners();
+  }
+
+  /// Stop the active session (when there is one), start a fresh one and
+  /// attach to it. Ignored while another new-session attempt is in flight or
+  /// when the daemon is offline.
+  Future<void> newSession({String? name}) async {
+    if (_sessionActionBusy || !connected) return;
+    _sessionActionBusy = true;
+    try {
+      final previous = activeSessionId;
+      if (previous != null) {
+        try {
+          await client.stopSession(sessionId: previous);
+        } catch (exception) {
+          error = '$exception';
+          notifyListeners();
+          return;
+        }
+        _detachStoppedSession(previous);
+        await _refreshSessionsAfterStop();
+      }
+
+      final started = await client.startSession(
+        name: (name == null || name.trim().isEmpty)
+            ? defaultSessionName()
+            : name.trim(),
+      );
+      if (_disposed) return;
+      recording = true;
+      reconnecting = false;
+      error = null;
+      activeSessionId = started.id;
+      try {
+        await refreshSessions();
+      } catch (exception) {
+        error = '$exception';
+      }
+      if (_disposed) return;
+      // Keep the returned session authoritative when the picker list lags the
+      // start RPC.
+      if (!sessions.any((session) => session.id == started.id)) {
+        sessions = [started, ...sessions];
+      }
+      activeSessionId = started.id;
+      await _loadSession(started.id, subscribe: true);
+    } catch (exception) {
+      if (_disposed) return;
+      error = '$exception';
+      if (activeSessionId == null) recording = false;
+      notifyListeners();
+    } finally {
+      _sessionActionBusy = false;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  /// Load older history pages until the [oneBased] row (oldest = 1) is
+  /// present, then select it. No-op when searching, out of range or when the
+  /// session changed while the pages were loading. Live rows keep appending
+  /// for the active session while the older pages are prepended.
+  Future<bool> jumpToSession(int oneBased) async {
+    final id = sessionId;
+    if (id == null ||
+        searching ||
+        oneBased < 1 ||
+        oneBased > sessionTotal ||
+        sessionTotal == 0) {
+      return false;
+    }
+    final target = oneBased - 1;
+    final request = ++_searchRequest;
+    sessionLoadingOlder = true;
+    sessionOlderError = null;
+    notifyListeners();
+    var jumped = false;
+    try {
+      while (_sessionLoaded < sessionTotal &&
+          target < sessionTotal - _sessionLoaded) {
+        final offset = _sessionLoaded;
+        final page = await client.sessionExchanges(
+          id,
+          offset: offset,
+          limit: 500,
+        );
+        if (request != _searchRequest || id != sessionId || searching) {
+          return false;
+        }
+        final added = _prependStored(page.exchanges);
+        sessionTotal = page.total;
+        if (added == 0) break;
+        _sessionLoaded += added;
+      }
+      // The loaded window covers [sessionTotal - sessionLoaded, sessionTotal).
+      final firstLoaded = sessionTotal - _sessionLoaded;
+      if (target < firstLoaded) return false;
+      final rowIndex = target - firstLoaded;
+      await select(rowIndex);
+      jumped = selected == rowIndex;
+    } catch (exception) {
+      if (request != _searchRequest) return false;
+      sessionOlderError = '$exception';
+    } finally {
+      if (request == _searchRequest) {
+        sessionLoadingOlder = false;
+        notifyListeners();
+      }
+    }
+    return jumped;
+  }
+
   Future<void> _loadSession(String id, {required bool subscribe}) async {
     await _subscription?.cancel();
     _subscription = null;
