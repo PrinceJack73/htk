@@ -188,6 +188,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   ContractRequest? _contractRequest;
   OpenApiContract? _contract;
   String? _contractSource;
+  String? _harInitialSource;
+  bool _harAutoImport = false;
   late final MockStore _mockStore;
   List<MockEntry> _mocks = const [];
   bool _mocksOpen = false;
@@ -1089,7 +1091,21 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         group: 'Sessions',
         shortcut: '⌘7',
         enabled: connected,
-        onInvoke: () => _selectSection(_Section.harImport),
+        onInvoke: () {
+          setState(() {
+            _harInitialSource = null;
+            _harAutoImport = false;
+          });
+          _selectSection(_Section.harImport);
+        },
+      ),
+      PaletteAction(
+        id: 'import-har-clipboard',
+        label: 'Import HAR from clipboard',
+        group: 'Sessions',
+        icon: HtkIcon.download,
+        enabled: connected,
+        onInvoke: () => unawaited(_importHarFromClipboard()),
       ),
       PaletteAction(
         id: 'theme-system',
@@ -1123,6 +1139,20 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         onInvoke: _openHelp,
       ),
     ];
+  }
+
+  /// Read a HAR copied from Chrome DevTools (Copy all as HAR) and open the
+  /// import page prefilled, importing immediately when the clipboard is text.
+  Future<void> _importHarFromClipboard() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text?.trim() ?? '';
+    if (!mounted) return;
+    _rememberCaptureScroll();
+    setState(() {
+      _harInitialSource = text;
+      _harAutoImport = text.isNotEmpty;
+      _section = _Section.harImport;
+    });
   }
 
   Future<void> _selectImportedSession(
@@ -2554,11 +2584,17 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         }
         return HarImportPage(
           key: const ValueKey('har-import-page'),
+          initialSource: _harInitialSource,
+          autoImport: _harAutoImport,
           onImport: (request) => importHarWithClient(source.client, request),
           onImported: (outcome) {
             // Leave the import page immediately; the new session loads in the
             // background so a slow refresh cannot strand the user here.
-            setState(() => _section = _Section.capture);
+            setState(() {
+              _section = _Section.capture;
+              _harInitialSource = null;
+              _harAutoImport = false;
+            });
             unawaited(_selectImportedSession(source, outcome.sessionId));
           },
         );

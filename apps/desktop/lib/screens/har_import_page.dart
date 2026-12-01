@@ -6,6 +6,7 @@
 /// [importHarWithClient] read it.
 library;
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/widgets.dart';
@@ -74,12 +75,24 @@ Future<HarImportOutcome> importHarWithClient(
 }
 
 class HarImportPage extends StatefulWidget {
-  const HarImportPage({super.key, required this.onImport, this.onImported});
+  const HarImportPage({
+    super.key,
+    required this.onImport,
+    this.onImported,
+    this.initialSource,
+    this.autoImport = false,
+  });
 
   final HarImportCallback onImport;
 
   /// Called after a successful import, e.g. to select the new session.
   final ValueChanged<HarImportOutcome>? onImported;
+
+  /// Prefills the paste field (for example with a HAR copied from DevTools).
+  final String? initialSource;
+
+  /// Import [initialSource] automatically once the page is mounted.
+  final bool autoImport;
 
   @override
   State<HarImportPage> createState() => _HarImportPageState();
@@ -94,6 +107,34 @@ class _HarImportPageState extends State<HarImportPage> {
   String? _status;
 
   @override
+  void initState() {
+    super.initState();
+    final initial = widget.initialSource?.trim() ?? '';
+    if (initial.isNotEmpty) {
+      _source.text = initial;
+      if (widget.autoImport) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_import());
+        });
+      }
+    }
+  }
+
+  @override
+  void didUpdateWidget(HarImportPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final next = widget.initialSource?.trim() ?? '';
+    if (next.isNotEmpty && next != (oldWidget.initialSource?.trim() ?? '')) {
+      _source.text = next;
+      if (widget.autoImport) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_import());
+        });
+      }
+    }
+  }
+
+  @override
   void dispose() {
     _source.dispose();
     _name.dispose();
@@ -101,6 +142,7 @@ class _HarImportPageState extends State<HarImportPage> {
   }
 
   Future<void> _import() async {
+    if (_busy) return;
     final source = _source.text.trim();
     if (source.isEmpty) {
       setState(() {

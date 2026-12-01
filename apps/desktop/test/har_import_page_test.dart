@@ -7,6 +7,8 @@ Future<void> _pumpPage(
   WidgetTester tester, {
   required HarImportCallback onImport,
   ValueChanged<HarImportOutcome>? onImported,
+  String? initialSource,
+  bool autoImport = false,
 }) async {
   tester.view.physicalSize = const Size(1200, 900);
   tester.view.devicePixelRatio = 1.0;
@@ -19,7 +21,12 @@ Future<void> _pumpPage(
         textDirection: TextDirection.ltr,
         child: MediaQuery(
           data: const MediaQueryData(size: Size(1200, 900)),
-          child: HarImportPage(onImport: onImport, onImported: onImported),
+          child: HarImportPage(
+            onImport: onImport,
+            onImported: onImported,
+            initialSource: initialSource,
+            autoImport: autoImport,
+          ),
         ),
       ),
     ),
@@ -68,6 +75,29 @@ void main() {
       findsOneWidget,
     );
     expect(find.byKey(const ValueKey('har-import-error')), findsNothing);
+  });
+
+  testWidgets('auto-imports a HAR supplied from the clipboard', (tester) async {
+    HarImportRequest? seen;
+    await _pumpPage(
+      tester,
+      initialSource: '{"log":{"version":"1.2","entries":[]}}',
+      autoImport: true,
+      onImport: (request) async {
+        seen = request;
+        return const HarImportOutcome(
+          sessionId: 'sess_clip',
+          sessionName: 'DevTools import',
+          requestCount: 0,
+        );
+      },
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(seen, isNotNull);
+    expect(seen!.isPaste, isTrue);
+    expect(seen!.source, contains('"entries"'));
   });
 
   testWidgets('a path source is passed through for the host to read', (

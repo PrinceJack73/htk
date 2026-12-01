@@ -53,6 +53,10 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
   conditional responses, headless CI mock server.
 - [x] **6. Request chaining and collections** — already implemented; added
   JUnit XML and SARIF 2.1.0 report exports for CI (2026-12-01).
+- [x] **7a. Browser/DevTools import** — implemented 2026-12-01.
+  One-click “Import HAR from clipboard” prefills and auto-imports a DevTools
+  HAR; Postman/OpenAPI/HAR imports already existed.
+- [ ] **7b. `.http` and Insomnia import** — deferred.
 
 ## P0 — highest daily impact
 
