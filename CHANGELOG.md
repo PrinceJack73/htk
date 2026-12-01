@@ -3,6 +3,36 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.9.2] — 2026-12-01
+
+### Desktop
+
+- Explicit **Stop session** / **New session** actions in the command bar and
+  `⌘K`: stopping closes the active session and keeps its rows visible; starting
+  a new one confirms first, closes the old session and attaches a fresh
+  `desktop HH:mm` session.
+- **Go to request #** for long sessions: older 500-row pages load until the
+  requested row is present, then it is selected and scrolled into view.
+- TCP loopback is now formally accepted for the Flutter desktop client
+  (`grpc-dart` has no UDS support); UDS remains the CLI/headless default. The
+  existing first-run panel is documented as the onboarding/certificate wizard
+  and is reachable via `⌘K → Open setup`.
+- Remote companion access now exposes read-only `SearchExchanges` and
+  `ExportSession` (HAR blob fetched through `GetBlobRange`), so mobile search
+  and **Share HAR** work over the paired TLS link.
+
+### Companion
+
+- Live session search with All / 2xx / 3xx / 4xx / 5xx / Errors filters; results
+  replace the live rows until cleared. Search is scoped to the selected
+  session and guards against stale responses.
+- **Share HAR** from a session row or the live session top bar using the system
+  share sheet.
+- Reconnect banner now shows the attempt count and reason with one Retry
+  action. Capture includes Android 11+ CA install help and **Open Settings
+  again**.
+- 0.2.3 companion APK.
+
 ## [0.9.1] — 2026-12-01
 
 ### Desktop

@@ -79,9 +79,9 @@ class CaptureScreen extends StatelessWidget {
         return Dialog(
           backgroundColor: c.overlay,
           insetPadding: const EdgeInsets.all(HtkSpace.x5),
-          shape: const RoundedRectangleBorder(
-            borderRadius: BorderRadius.all(HtkRadius.panel),
-            side: BorderSide(color: Color(0xFF333941)),
+          shape: RoundedRectangleBorder(
+            borderRadius: const BorderRadius.all(HtkRadius.panel),
+            side: BorderSide(color: c.hairline),
           ),
           child: Padding(
             padding: const EdgeInsets.all(HtkSpace.x5),
