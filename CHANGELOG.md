@@ -33,6 +33,16 @@ All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.
   again**.
 - 0.2.3 companion APK.
 
+### Companion 0.2.4
+
+- Search results now page with **Load more** (200 per page), append/dedupe by
+  exchange id, and guard against stale responses. The **Errors** filter pages
+  through raw matches and labels its count as “matches loaded”.
+- **Sessions** has a local name/state filter with a clear action and an explicit
+  no-match state.
+- HAR sharing shows staged progress: building → saving → opening the share
+  sheet.
+
 ## [0.9.1] — 2026-12-01
 
 ### Desktop
