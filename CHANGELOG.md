@@ -3,6 +3,25 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.0] — 2026-12-01
+
+### Desktop
+
+- **Share report:** redacted, previewable Markdown/HTML reports for the selected
+  request, with Copy and Save to Downloads. Auth/cookie/token/API-key headers,
+  sensitive query/JSON/form fields and Bearer/JWT text are replaced first.
+- **Copy as…:** cURL, HTTPie, JavaScript `fetch`, Python `requests`/`httpx`,
+  Go, Rust, raw HTTP, plus pytest/Jest/Go test snippets with the captured body.
+- **Timeline, diagnosis and diff:** phase timing bar, plain-language failure
+  hints, and a unified comparison with the previous matching response.
+- **OpenAPI contract:** load a 3.0/3.1 JSON/YAML spec and validate path/method,
+  required parameters, media types and JSON bodies.
+- **Mocks:** turn a captured response into a persistent mock, merge it into the
+  daemon rules and manage it from the Mocks panel.
+- **DevTools import:** one-click **Import HAR from clipboard** for a HAR copied
+  from Chrome DevTools.
+- **CI reports:** collection runs export JSON, JUnit XML or SARIF 2.1.0.
+
 ## [0.9.3] — 2026-12-01
 
 ### Desktop
