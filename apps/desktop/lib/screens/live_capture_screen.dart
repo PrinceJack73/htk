@@ -32,6 +32,7 @@ import '../src/daemon/daemon_launcher.dart';
 import '../src/daemon/daemon_supervisor.dart';
 import '../src/daemon/live_capture.dart';
 import '../src/editor/monaco_pane.dart';
+import '../src/grpc/proto_schema_store.dart';
 import '../src/rules/mock_model.dart';
 import '../src/rules/rules_model.dart';
 import '../src/share/share_report.dart';
@@ -58,6 +59,7 @@ import 'daemon_connect_panel.dart';
 import 'devices_page.dart';
 import 'har_import_page.dart';
 import 'frame_list.dart';
+import 'proto_schema_dialog.dart';
 import 'mocks_overlay.dart';
 import 'sse_event_list.dart';
 import 'rules_overlay.dart';
@@ -1071,6 +1073,19 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         icon: HtkIcon.certificate,
         enabled: source?.selectedExchange != null,
         onInvoke: _openContractDialog,
+      ),
+      PaletteAction(
+        id: 'import-proto-schema',
+        label: 'Import gRPC .proto schema',
+        group: 'Capture',
+        icon: HtkIcon.download,
+        enabled: true,
+        onInvoke: () => unawaited(
+          showProtoSchemaDialog(
+            context,
+            initialSource: ProtoSchemaStore.instance.source,
+          ),
+        ),
       ),
       PaletteAction(
         id: 'mock-response',

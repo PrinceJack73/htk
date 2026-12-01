@@ -17,6 +17,9 @@ import '../design/primitives.dart';
 import '../design/selectable_text.dart';
 import '../design/tokens.dart';
 import '../src/body/body_content.dart';
+import '../src/grpc/proto_schema.dart';
+import '../src/grpc/proto_schema_store.dart';
+import 'proto_schema_dialog.dart';
 
 /// Caps that keep a multi-megabyte body from freezing the UI. Copy and Save
 /// always operate on the complete body.
@@ -102,9 +105,12 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
           _buildHeader(c),
           const Hairline(),
           Expanded(
-            child: KeyedSubtree(
-              key: ValueKey('body-content-$_generation'),
-              child: _buildContent(c),
+            child: ListenableBuilder(
+              listenable: ProtoSchemaStore.instance,
+              builder: (context, _) => KeyedSubtree(
+                key: ValueKey('body-content-$_generation'),
+                child: _buildContent(c),
+              ),
             ),
           ),
         ],
@@ -458,7 +464,105 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
     );
   }
 
+  Widget _buildProtoSchemaBar(HtkPalette c) {
+    final store = ProtoSchemaStore.instance;
+    final schema = store.schema;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        HtkSpace.x3,
+        HtkSpace.x2,
+        HtkSpace.x3,
+        0,
+      ),
+      child: Container(
+        key: const ValueKey('proto-schema-bar'),
+        padding: const EdgeInsets.fromLTRB(HtkSpace.x2, 2, HtkSpace.x1, 2),
+        decoration: BoxDecoration(
+          color: c.surface,
+          borderRadius: const BorderRadius.all(HtkRadius.control),
+          border: Border.all(color: c.hairline),
+        ),
+        child: Row(
+          children: [
+            _InlineTag(
+              label: schema == null ? 'generic wire' : 'proto schema',
+              color: schema == null ? c.textTertiary : c.signal,
+            ),
+            const SizedBox(width: HtkSpace.x2),
+            Expanded(
+              child: Text(
+                schema == null
+                    ? 'Import a .proto file to decode field names, types and '
+                          'enums. Without one, field numbers and raw values are '
+                          'shown.'
+                    : '${store.sourceName.isEmpty ? 'imported .proto' : store.sourceName}'
+                          ' · ${_protoShortName(schema, store.message)}',
+                key: const ValueKey('proto-schema-label'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: HtkType.dataStyle.copyWith(
+                  color: schema == null ? c.textTertiary : c.textSecondary,
+                ),
+              ),
+            ),
+            if (schema == null)
+              HtkButton(
+                key: const ValueKey('proto-schema-import'),
+                label: 'Load .proto',
+                icon: HtkIcon.download,
+                onPressed: _openProtoDialog,
+              )
+            else ...[
+              HtkButton(
+                key: const ValueKey('proto-schema-change'),
+                label: 'Change',
+                icon: HtkIcon.edit,
+                onPressed: _openProtoDialog,
+              ),
+              HtkButton(
+                key: const ValueKey('proto-schema-clear'),
+                label: 'Clear',
+                icon: HtkIcon.close,
+                onPressed: store.clear,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openProtoDialog() {
+    unawaited(
+      showProtoSchemaDialog(
+        context,
+        initialSource: ProtoSchemaStore.instance.source,
+      ),
+    );
+  }
+
+  static String _protoShortName(ProtoSchema schema, String fullName) {
+    final prefix = schema.package.isEmpty ? '' : '${schema.package}.';
+    return fullName.startsWith(prefix)
+        ? fullName.substring(prefix.length)
+        : fullName;
+  }
+
   Widget _buildGrpc(HtkPalette c) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildProtoSchemaBar(c),
+        const SizedBox(height: HtkSpace.x2),
+        Expanded(child: _buildGrpcBody(c)),
+      ],
+    );
+  }
+
+  Widget _buildGrpcBody(HtkPalette c) {
+    final store = ProtoSchemaStore.instance;
+    final schema = store.schema;
+    final protoMessage = store.message.isEmpty ? null : store.message;
     final decoded = decodeGrpcBody(
       widget.contentType,
       widget.bytes,
@@ -542,6 +646,8 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
               index: i,
               message: messages[i],
               pathPrefix: 'grpc-$i',
+              protoSchema: schema,
+              protoMessage: protoMessage,
             ),
           ],
           if (messages.length > shown) ...[
@@ -582,6 +688,17 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
   }
 
   Widget _buildProtobuf(HtkPalette c) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildProtoSchemaBar(c),
+        const SizedBox(height: HtkSpace.x2),
+        Expanded(child: _buildProtobufBody(c)),
+      ],
+    );
+  }
+
+  Widget _buildProtobufBody(HtkPalette c) {
     if (widget.bytes.isEmpty) return _EmptyBody(c);
     // A declared protobuf body that is actually text (or JSON) stays readable.
     if (isProbablyText(widget.bytes)) {
@@ -589,6 +706,78 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
       return _buildText(c);
     }
 
+    final store = ProtoSchemaStore.instance;
+    final schema = store.schema;
+    final protoMessage = store.message;
+    if (schema != null && protoMessage.isNotEmpty) {
+      String? transcript;
+      String? error;
+      try {
+        transcript = schema.decodeToString(widget.bytes, protoMessage);
+      } on Object catch (failure) {
+        error = failure.toString();
+      }
+      if (transcript != null) {
+        return _BodyScroll(
+          children: [
+            Row(
+              children: [
+                _InlineTag(label: 'proto', color: c.signal),
+                const SizedBox(width: HtkSpace.x2),
+                Text(
+                  _protoShortName(schema, protoMessage),
+                  key: const ValueKey('protobuf-schema-message'),
+                  style: HtkType.dataStyle.copyWith(color: c.textSecondary),
+                ),
+                const Spacer(),
+                Text(
+                  describeBytes(widget.bytes.length),
+                  style: HtkType.numeric.copyWith(color: c.textTertiary),
+                ),
+              ],
+            ),
+            const SizedBox(height: HtkSpace.x2),
+            Container(
+              padding: const EdgeInsets.all(HtkSpace.x2),
+              decoration: BoxDecoration(
+                color: c.surface,
+                borderRadius: const BorderRadius.all(HtkRadius.panel),
+                border: Border.all(color: c.hairline),
+              ),
+              child: HtkSelectableText(
+                transcript.isEmpty
+                    ? '(empty ${_protoShortName(schema, protoMessage)})'
+                    : transcript,
+                key: const ValueKey('protobuf-schema-text'),
+                style: HtkType.dataStyle.copyWith(
+                  color: c.textPrimary,
+                  height: 1.4,
+                ),
+              ),
+            ),
+          ],
+        );
+      }
+      // A mismatched root message should fall back to the generic wire tree
+      // instead of hiding the body.
+      if (error != null) {
+        return _BodyScroll(
+          children: [
+            _TruncationNote(
+              'Could not decode as ${_protoShortName(schema, protoMessage)}: '
+              '$error',
+            ),
+            const SizedBox(height: HtkSpace.x2),
+            _buildGenericProtobuf(c),
+          ],
+        );
+      }
+    }
+
+    return _buildGenericProtobuf(c);
+  }
+
+  Widget _buildGenericProtobuf(HtkPalette c) {
     final decoded = decodeProtobuf(
       widget.bytes,
       maxDepth: _maxProtobufDepth,
@@ -1502,11 +1691,15 @@ class _GrpcMessageCard extends StatelessWidget {
     required this.index,
     required this.message,
     this.pathPrefix,
+    this.protoSchema,
+    this.protoMessage,
   });
 
   final int index;
   final GrpcMessage message;
   final String? pathPrefix;
+  final ProtoSchema? protoSchema;
+  final String? protoMessage;
 
   @override
   Widget build(BuildContext context) {
@@ -1526,7 +1719,21 @@ class _GrpcMessageCard extends StatelessWidget {
 
     ProtobufDecode? protobuf;
     final decompressedOrPlain = !message.compressed || message.decompressed;
-    if (pretty == null && text == null && decompressedOrPlain) {
+    String? transcript;
+    String? schemaError;
+    final schema = protoSchema;
+    final schemaMessage = protoMessage;
+    if (schema != null && schemaMessage != null && decompressedOrPlain) {
+      try {
+        transcript = schema.decodeToString(body, schemaMessage);
+      } on Object catch (failure) {
+        schemaError = failure.toString();
+      }
+    }
+    if (transcript == null &&
+        pretty == null &&
+        text == null &&
+        decompressedOrPlain) {
       final decoded = decodeProtobuf(
         body,
         maxDepth: _maxProtobufDepth,
@@ -1538,6 +1745,9 @@ class _GrpcMessageCard extends StatelessWidget {
     }
 
     final preview = pretty ?? text;
+    final schemaLabel = schema == null || schemaMessage == null
+        ? null
+        : _BodyInspectorViewState._protoShortName(schema, schemaMessage);
     return Container(
       padding: const EdgeInsets.all(HtkSpace.x3),
       decoration: BoxDecoration(
@@ -1555,6 +1765,10 @@ class _GrpcMessageCard extends StatelessWidget {
                 style: HtkType.bodyMedium.copyWith(color: c.textPrimary),
               ),
               const SizedBox(width: HtkSpace.x2),
+              if (schemaLabel != null) ...[
+                _InlineTag(label: schemaLabel, color: c.signal),
+                const SizedBox(width: HtkSpace.x2),
+              ],
               _InlineTag(
                 label: message.decompressed
                     ? 'decompressed'
@@ -1574,19 +1788,28 @@ class _GrpcMessageCard extends StatelessWidget {
               ),
               const Spacer(),
               HtkLabel(
-                isJsonPayload
+                transcript != null
+                    ? 'proto'
+                    : isJsonPayload
                     ? 'json'
                     : text != null
                     ? 'utf-8'
                     : protobuf != null
                     ? 'wire'
                     : 'hex',
-                color: c.textTertiary,
+                color: transcript != null ? c.signal : c.textTertiary,
               ),
             ],
           ),
           if (message.decompressionError != null) ...[
             _TruncationNote(message.decompressionError!),
+            const SizedBox(height: HtkSpace.x2),
+          ],
+          if (schemaError != null) ...[
+            _TruncationNote(
+              'Could not decode as ${schemaLabel ?? 'the selected message'}: '
+              '$schemaError',
+            ),
             const SizedBox(height: HtkSpace.x2),
           ],
           Container(
@@ -1595,7 +1818,18 @@ class _GrpcMessageCard extends StatelessWidget {
               color: c.canvas,
               borderRadius: const BorderRadius.all(HtkRadius.control),
             ),
-            child: protobuf != null
+            child: transcript != null
+                ? HtkSelectableText(
+                    transcript.isEmpty
+                        ? '(empty ${schemaLabel ?? 'message'})'
+                        : transcript,
+                    key: const ValueKey('grpc-schema-text'),
+                    style: HtkType.dataStyle.copyWith(
+                      color: c.textPrimary,
+                      height: 1.4,
+                    ),
+                  )
+                : protobuf != null
                 ? _WireTree(
                     fields: protobuf.fields,
                     path: pathPrefix ?? 'grpc-$index',

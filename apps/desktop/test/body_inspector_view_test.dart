@@ -7,6 +7,8 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/body_inspector_view.dart';
+import 'package:htk_desktop/src/grpc/proto_schema.dart';
+import 'package:htk_desktop/src/grpc/proto_schema_store.dart';
 
 const String _onePixelPngBase64 =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUA'
@@ -579,5 +581,109 @@ void main() {
     expect(find.byKey(const ValueKey('body-empty')), findsOneWidget);
     expect(find.text('TEXT'), findsOneWidget);
     expect(find.text('0 B'), findsOneWidget);
+  });
+
+  testWidgets('gRPC messages decode with an imported proto schema', (
+    tester,
+  ) async {
+    const source = '''
+      syntax = "proto3";
+      message Ping {
+        string text = 1;
+        int32 count = 2;
+      }
+    ''';
+    final schema = ProtoSchema.parse(source);
+    ProtoSchemaStore.instance.apply(
+      schema,
+      'Ping',
+      sourceName: 'ping.proto',
+      source: source,
+    );
+    addTearDown(ProtoSchemaStore.instance.clear);
+
+    final bytes = Uint8List.fromList(
+      _frame([
+        ..._pbBytesField(1, utf8.encode('hello grpc')),
+        ..._pbVarintField(2, 3),
+      ]),
+    );
+    await tester.pumpWidget(
+      _view(bytes, contentType: 'application/grpc+proto'),
+    );
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('proto-schema-bar')), findsOneWidget);
+    expect(find.text('proto schema'), findsOneWidget);
+    expect(find.textContaining('ping.proto'), findsOneWidget);
+    expect(find.textContaining('Ping'), findsWidgets);
+    expect(find.byKey(const ValueKey('grpc-schema-text')), findsOneWidget);
+    expect(find.textContaining('text: "hello grpc"'), findsOneWidget);
+    expect(find.textContaining('count: 3'), findsOneWidget);
+    expect(find.text('WIRE'), findsNothing);
+  });
+
+  testWidgets('protobuf bodies decode with an imported proto schema', (
+    tester,
+  ) async {
+    const source = '''
+      syntax = "proto3";
+      package demo;
+      message Item {
+        string id = 1;
+        bool active = 2;
+      }
+    ''';
+    ProtoSchemaStore.instance.apply(
+      ProtoSchema.parse(source),
+      'demo.Item',
+      sourceName: 'item.proto',
+      source: source,
+    );
+    addTearDown(ProtoSchemaStore.instance.clear);
+
+    final bytes = Uint8List.fromList([
+      ..._pbBytesField(1, utf8.encode('abc')),
+      ..._pbVarintField(2, 1),
+    ]);
+    await tester.pumpWidget(
+      _view(bytes, contentType: 'application/x-protobuf'),
+    );
+    await tester.pump();
+
+    expect(
+      find.byKey(const ValueKey('protobuf-schema-message')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Item'), findsWidgets);
+    expect(find.byKey(const ValueKey('protobuf-schema-text')), findsOneWidget);
+    expect(find.textContaining('id: "abc"'), findsOneWidget);
+    expect(find.textContaining('active: true'), findsOneWidget);
+    expect(find.text('field 1'), findsNothing);
+  });
+
+  testWidgets('clearing the schema falls back to the generic wire tree', (
+    tester,
+  ) async {
+    const source = 'message Ping { string text = 1; }';
+    final schema = ProtoSchema.parse(source);
+    ProtoSchemaStore.instance.apply(schema, 'Ping', sourceName: 'ping.proto');
+    addTearDown(ProtoSchemaStore.instance.clear);
+
+    final bytes = Uint8List.fromList(
+      _frame([..._pbBytesField(1, utf8.encode('hello'))]),
+    );
+    await tester.pumpWidget(
+      _view(bytes, contentType: 'application/grpc+proto'),
+    );
+    await tester.pump();
+    expect(find.byKey(const ValueKey('grpc-schema-text')), findsOneWidget);
+
+    ProtoSchemaStore.instance.clear();
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('grpc-schema-text')), findsNothing);
+    expect(find.byKey(const ValueKey('proto-schema-import')), findsOneWidget);
+    expect(find.text('WIRE'), findsOneWidget);
   });
 }

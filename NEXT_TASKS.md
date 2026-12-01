@@ -68,6 +68,12 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
   Fetch schema through the saved request and complete fields/types/enums in
   Monaco.
 - [ ] **GraphQL persisted queries and response validation** — deferred.
+- [x] **gRPC `.proto` import + schema-aware decoding** — implemented 2026-12-01.
+  Paste a `.proto` (or a path) and choose the root message; field names, scalar
+  types, enums, nested messages, maps and packed repeated fields decode in gRPC
+  message cards and raw protobuf bodies. Imported schemas are session-local.
+- [ ] **gRPC server reflection and streaming/duplex UI** — deferred. Reflection
+  needs a bidirectional descriptor stream; the API send path is unary.
 
 ## P0 — highest daily impact
 
@@ -178,7 +184,7 @@ system proxy just to inspect one request.
 - **Saved views/tags/notes:** pin requests, color-code, save filter presets and
   search queries.
 - **GraphQL:** schema introspection, query autocomplete, persisted queries.
-- **gRPC:** reflection, proto import, streaming/duplex UI.
+- **gRPC:** proto import (shipped), server reflection and streaming/duplex UI (deferred).
 - **AI assist:** explain an error, generate a mock or test, summarize a session.
   Keep processing local or explicitly opt-in; redact secrets before any remote
   call.
