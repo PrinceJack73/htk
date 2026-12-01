@@ -3,6 +3,17 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.2] — 2026-12-01
+
+### Desktop
+
+- **GraphQL schema introspection:** the GraphQL body's **Fetch schema** runs
+  the standard introspection query through the saved request's URL, headers
+  and auth, then reports the type count.
+- **GraphQL completion:** the bundled Monaco editor completes field names and
+  suggests types/enums after `:` from the fetched schema. Persisted queries
+  and response validation remain follow-ups.
+
 ## [0.10.1] — 2026-12-01
 
 ### Desktop
