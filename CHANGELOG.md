@@ -3,6 +3,20 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.5] — 2026-12-01
+
+### Desktop
+
+- **Local explain:** the Overview and command palette explain the selected
+  exchange without any network call. The dialog shows a headline, summary,
+  likely cause, safe evidence and up to six next checks derived from the
+  captured status, headers, timing and existing diagnosis rules.
+- **Privacy boundary:** sensitive query values and `Location` URLs are
+  redacted, Authorization and cookie values are never included, and **Copy**
+  produces shareable text that states no data left the Mac. This is the
+  local-only foundation for the AI-assist track; an opt-in model provider and
+  generated mocks/tests remain follow-ups.
+
 ## [0.10.4] — 2026-12-01
 
 ### Desktop
