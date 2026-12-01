@@ -43,6 +43,7 @@ class MonacoPane extends StatefulWidget {
     this.onReady,
     this.onChanged,
     this.variables = const {},
+    this.graphqlSchema,
   });
 
   final String text;
@@ -55,6 +56,9 @@ class MonacoPane extends StatefulWidget {
   /// Display-only `{{name}}` previews for the hover provider and decorations.
   /// This never changes the edited text or send-time resolution.
   final Map<String, MonacoVariable> variables;
+
+  /// Introspection payload for GraphQL completion; null disables schema hints.
+  final Map<String, Object?>? graphqlSchema;
 
   @override
   State<MonacoPane> createState() => _MonacoPaneState();
@@ -82,6 +86,7 @@ class _MonacoPaneState extends State<MonacoPane> {
             _ready = true;
             writeValue(widget.text);
             unawaited(_applyVariables());
+            unawaited(_applyGraphqlSchema());
             widget.onReady?.call();
           } else if (message.message == 'change') {
             widget.onChanged?.call();
@@ -137,6 +142,9 @@ class _MonacoPaneState extends State<MonacoPane> {
     if (!mapEquals(widget.variables, oldWidget.variables) && _ready) {
       unawaited(_applyVariables());
     }
+    if (!mapEquals(widget.graphqlSchema, oldWidget.graphqlSchema) && _ready) {
+      unawaited(_applyGraphqlSchema());
+    }
   }
 
   @override
@@ -149,6 +157,14 @@ class _MonacoPaneState extends State<MonacoPane> {
     final payload = buildMonacoVariablePayload(widget.variables.values);
     await _web.runJavaScript(
       'window.setVariables && window.setVariables(${jsonEncode(payload)});',
+    );
+  }
+
+  Future<void> _applyGraphqlSchema() async {
+    final schema = widget.graphqlSchema;
+    if (schema == null) return;
+    await _web.runJavaScript(
+      'window.setGraphqlSchema && window.setGraphqlSchema(${jsonEncode(schema)});',
     );
   }
 

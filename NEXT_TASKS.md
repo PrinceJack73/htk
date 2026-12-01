@@ -64,6 +64,10 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
   Per-request note and tag editor persisted in `~/.htk/annotations.json`;
   saved views already existed.
 - [ ] **9b. Tag filtering and shared annotations** — deferred.
+- [x] **GraphQL schema introspection + completion** — implemented 2026-12-01.
+  Fetch schema through the saved request and complete fields/types/enums in
+  Monaco.
+- [ ] **GraphQL persisted queries and response validation** — deferred.
 
 ## P0 — highest daily impact
 

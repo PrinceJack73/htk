@@ -25,6 +25,7 @@ import '../src/api/api_workspace.dart';
 import '../src/body/body_content.dart';
 import '../src/editor/monaco_pane.dart';
 import '../src/editor/monaco_variables.dart';
+import '../src/graphql/schema.dart';
 import 'api_environment_panel.dart';
 import 'api_runner_view.dart';
 import 'openapi_import_page.dart';
@@ -109,6 +110,9 @@ class _ApiClientPageState extends State<ApiClientPage> {
 
   bool _environmentPanelOpen = false;
   bool _graphqlMonacoReady = false;
+  GraphqlSchema? _graphqlSchema;
+  String? _graphqlSchemaError;
+  bool _graphqlSchemaBusy = false;
 
   bool _exportOpen = false;
   bool _exportBusy = false;
@@ -176,6 +180,9 @@ class _ApiClientPageState extends State<ApiClientPage> {
       _methodMenuOpen = false;
       _monacoReady = false;
       _graphqlMonacoReady = false;
+      _graphqlSchema = null;
+      _graphqlSchemaError = null;
+      _graphqlSchemaBusy = false;
       _monacoKeySuffix = null;
       _url.text = draft.spec.url;
       _bodyText.text = draft.spec.body.text;
@@ -1758,12 +1765,64 @@ class _ApiClientPageState extends State<ApiClientPage> {
     );
   }
 
+  Future<void> _fetchGraphqlSchema(ApiRequest draft) async {
+    final collection = widget.controller.selectedCollection;
+    if (collection == null || _graphqlSchemaBusy) return;
+    setState(() {
+      _graphqlSchemaBusy = true;
+      _graphqlSchemaError = null;
+    });
+    try {
+      final schema = await widget.controller.fetchGraphqlSchema(
+        draft,
+        collection,
+      );
+      if (!mounted) return;
+      setState(() => _graphqlSchema = schema);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _graphqlSchemaError = _describe(error));
+    } finally {
+      if (mounted) setState(() => _graphqlSchemaBusy = false);
+    }
+  }
+
   Widget _buildGraphqlBody(ApiRequest draft, HtkPalette c) {
     final body = draft.spec.body;
     return ListView(
       padding: const EdgeInsets.all(HtkSpace.x3),
       children: [
-        const HtkLabel('Query'),
+        Row(
+          children: [
+            const HtkLabel('Query'),
+            const Spacer(),
+            if (_graphqlSchema != null)
+              Text(
+                '${_graphqlSchema!.typeCount} types',
+                key: const ValueKey('api-graphql-schema-count'),
+                style: HtkType.label.copyWith(color: c.signal),
+              ),
+            const SizedBox(width: HtkSpace.x2),
+            HtkButton(
+              key: const ValueKey('api-graphql-schema'),
+              label: _graphqlSchemaBusy ? 'Fetching…' : 'Fetch schema',
+              icon: HtkIcon.download,
+              kind: HtkButtonKind.quiet,
+              onPressed: _graphqlSchemaBusy
+                  ? null
+                  : () => unawaited(_fetchGraphqlSchema(draft)),
+            ),
+          ],
+        ),
+        if (_graphqlSchemaError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Text(
+              _graphqlSchemaError!,
+              key: const ValueKey('api-graphql-schema-error'),
+              style: HtkType.body.copyWith(color: c.danger, fontSize: 11),
+            ),
+          ),
         const SizedBox(height: HtkSpace.x1),
         Container(
           height: 220,
@@ -1779,6 +1838,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
                   language: 'graphql',
                   controller: _monaco,
                   variables: _monacoVariables(),
+                  graphqlSchema: _graphqlSchema?.toMonacoPayload(),
                   onReady: () => _monacoReady = true,
                   onChanged: () => unawaited(_flushBody()),
                 )

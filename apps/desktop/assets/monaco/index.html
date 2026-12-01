@@ -61,6 +61,7 @@
   var variableMap = {};
   var variableDecorationIds = [];
   var variableDecorationTimer = null;
+  var graphqlSchema = { types: [], fields: [], enums: [] };
 
   function post(message) {
     if (window.HtkMonaco) window.HtkMonaco.postMessage(message);
@@ -190,6 +191,72 @@
     return null;
   }
 
+
+  // Receives the compact introspection payload from Flutter.
+  window.setGraphqlSchema = function (schema) {
+    graphqlSchema = schema || { types: [], fields: [], enums: [] };
+  };
+
+  function registerGraphqlCompletion(language) {
+    monaco.languages.registerCompletionItemProvider(language, {
+      triggerCharacters: ['{', ' ', ':', '$'],
+      provideCompletionItems: function (model, position) {
+        var word = model.getWordUntilPosition(position);
+        var range = {
+          startLineNumber: position.lineNumber,
+          endLineNumber: position.lineNumber,
+          startColumn: word.startColumn,
+          endColumn: word.endColumn
+        };
+        var line = model.getLineContent(position.lineNumber);
+        var prefix = line.substring(0, position.column - 1);
+        var typeContext = /:\s*[A-Za-z_]*$/.test(prefix);
+        var suggestions = [];
+        if (typeContext) {
+          var kindMap = {
+            OBJECT: monaco.languages.CompletionItemKind.Class,
+            INPUT_OBJECT: monaco.languages.CompletionItemKind.Struct,
+            ENUM: monaco.languages.CompletionItemKind.Enum,
+            INTERFACE: monaco.languages.CompletionItemKind.Interface,
+            UNION: monaco.languages.CompletionItemKind.Interface
+          };
+          (graphqlSchema.types || []).forEach(function (type) {
+            if (!type || !type.name) return;
+            suggestions.push({
+              label: type.name,
+              kind: kindMap[type.kind] || monaco.languages.CompletionItemKind.Keyword,
+              detail: type.kind,
+              insertText: type.name,
+              range: range
+            });
+          });
+          (graphqlSchema.enums || []).forEach(function (entry) {
+            (entry.values || []).forEach(function (value) {
+              suggestions.push({
+                label: value,
+                kind: monaco.languages.CompletionItemKind.EnumMember,
+                detail: entry.name,
+                insertText: value,
+                range: range
+              });
+            });
+          });
+        } else {
+          (graphqlSchema.fields || []).forEach(function (field) {
+            if (!field || !field.name) return;
+            suggestions.push({
+              label: field.name,
+              kind: monaco.languages.CompletionItemKind.Field,
+              detail: (field.parent ? field.parent + ' · ' : '') + (field.detail || ''),
+              insertText: field.name,
+              range: range
+            });
+          });
+        }
+        return { suggestions: suggestions };
+      }
+    });
+  }
   // Receives masked previews from Flutter (MonacoVariable payload).
   window.setVariables = function (list) {
     variableMap = {};
@@ -228,6 +295,9 @@
     monaco.languages.registerHoverProvider(config.language || 'plaintext', {
       provideHover: provideVariableHover
     });
+    if ((config.language || '') === 'graphql') {
+      registerGraphqlCompletion('graphql');
+    }
     updateVariableDecorations();
 
     window.setValue = function (text) {

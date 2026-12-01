@@ -16,6 +16,7 @@ import '../proto/htk.pb.dart' hide ApiHistoryEntry;
 import 'api_environment_store.dart';
 import 'api_history.dart';
 import 'api_runner.dart';
+import '../graphql/schema.dart';
 import 'assertions.dart';
 import 'api_models.dart';
 import 'api_oauth.dart';
@@ -557,6 +558,47 @@ class ApiWorkspaceController extends ChangeNotifier {
       throw OAuth2Exception('Connect to the daemon to obtain a token.');
     }
     return ApiResponseView.fromProto(await client.sendApiRequest(document));
+  }
+
+  /// Run the standard introspection query through the saved request's URL,
+  /// headers and auth, then return a compact schema for editor completion.
+  Future<GraphqlSchema> fetchGraphqlSchema(
+    ApiRequest draft,
+    ApiCollection collection,
+  ) async {
+    final client = _client;
+    if (client == null || !_connected) {
+      throw const GraphqlSchemaException(
+        'Connect to the daemon before fetching a GraphQL schema.',
+      );
+    }
+    final probe = draft.copy()
+      ..spec.body = ApiBody(
+        mode: ApiBodyMode.graphql,
+        text: graphqlIntrospectionQuery,
+        graphqlVariables: '{}',
+      )
+      ..tests = []
+      ..extract = [];
+    final document = jsonEncode(await buildSendDocument(probe, collection));
+    final result = await client.sendApiRequest(document);
+    if (result.error.isNotEmpty) {
+      throw GraphqlSchemaException(result.error);
+    }
+    if (result.status < 200 || result.status >= 300) {
+      throw GraphqlSchemaException(
+        'Introspection returned HTTP ${result.status}.',
+      );
+    }
+    Object? decoded;
+    try {
+      decoded = jsonDecode(utf8.decode(result.body));
+    } on Object {
+      throw const GraphqlSchemaException(
+        'Introspection returned a non-JSON response.',
+      );
+    }
+    return GraphqlSchema.fromIntrospection(decoded);
   }
 
   /// Validate multipart rows before a send so a missing file is a clear error
