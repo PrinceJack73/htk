@@ -3,6 +3,23 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.4] — 2026-12-01
+
+### Desktop
+
+- **gRPC server reflection:** the schema dialog now has **Server reflection**.
+  Enter a `host:port`, choose TLS or insecure, optionally add `key: value`
+  metadata, and fetch the server's services and method descriptors through
+  `grpc.reflection.v1` (with `v1alpha` fallback). Descriptors become the same
+  schema model as `.proto` import, so field names, types, enums, nested messages
+  and maps decode immediately.
+- **Method type shortcuts:** reflection lists each service and method; tap an
+  input or output type to decode as that message. The command palette prefills
+  the selected gRPC exchange's authority.
+- Reflection connects directly to the target, outside the capture proxy, and
+  schemas remain session-local. Streaming/duplex invocation UI remains a
+  follow-up.
+
 ## [0.10.3] — 2026-12-01
 
 ### Desktop
