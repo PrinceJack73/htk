@@ -492,9 +492,9 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
             Expanded(
               child: Text(
                 schema == null
-                    ? 'Import a .proto file to decode field names, types and '
-                          'enums. Without one, field numbers and raw values are '
-                          'shown.'
+                    ? 'Import a .proto file or fetch server reflection to '
+                          'decode field names, types and enums. Without a '
+                          'schema, field numbers and raw values are shown.'
                     : '${store.sourceName.isEmpty ? 'imported .proto' : store.sourceName}'
                           ' · ${_protoShortName(schema, store.message)}',
                 key: const ValueKey('proto-schema-label'),
@@ -508,7 +508,7 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
             if (schema == null)
               HtkButton(
                 key: const ValueKey('proto-schema-import'),
-                label: 'Load .proto',
+                label: 'Load schema',
                 icon: HtkIcon.download,
                 onPressed: _openProtoDialog,
               )
@@ -537,6 +537,7 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
       showProtoSchemaDialog(
         context,
         initialSource: ProtoSchemaStore.instance.source,
+        initialTarget: ProtoSchemaStore.instance.target,
       ),
     );
   }

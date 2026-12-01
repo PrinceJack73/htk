@@ -72,8 +72,12 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
   Paste a `.proto` (or a path) and choose the root message; field names, scalar
   types, enums, nested messages, maps and packed repeated fields decode in gRPC
   message cards and raw protobuf bodies. Imported schemas are session-local.
-- [ ] **gRPC server reflection and streaming/duplex UI** — deferred. Reflection
-  needs a bidirectional descriptor stream; the API send path is unary.
+- [x] **gRPC server reflection** — implemented 2026-12-01.
+  The schema dialog lists services, fetches `FileDescriptorProto` files through
+  `grpc.reflection.v1`/`v1alpha`, and converts them into the same schema model.
+  Optional metadata and TLS/insecure targets are supported; reflection connects
+  directly, outside the capture proxy.
+- [ ] **gRPC streaming/duplex invocation UI** — deferred.
 
 ## P0 — highest daily impact
 
@@ -184,7 +188,7 @@ system proxy just to inspect one request.
 - **Saved views/tags/notes:** pin requests, color-code, save filter presets and
   search queries.
 - **GraphQL:** schema introspection, query autocomplete, persisted queries.
-- **gRPC:** proto import (shipped), server reflection and streaming/duplex UI (deferred).
+- **gRPC:** proto import and server reflection (shipped), streaming/duplex UI (deferred).
 - **AI assist:** explain an error, generate a mock or test, summarize a session.
   Keep processing local or explicitly opt-in; redact secrets before any remote
   call.

@@ -32,12 +32,24 @@ class ProtoSchema {
     final parsed = _ProtoParser(tokens).parse();
     // `.proto` files routinely reference the well-known types without
     // shipping their definitions; user-defined types still win by name.
-    return ProtoSchema(
+    return ProtoSchema.withWellKnownTypes(
       package: parsed.package,
-      messages: {..._wellKnownMessages(), ...parsed.messages},
-      enums: {..._wellKnownEnums(), ...parsed.enums},
+      messages: parsed.messages,
+      enums: parsed.enums,
     );
   }
+
+  /// Build a schema from descriptors or other generated sources while keeping
+  /// the built-in `google.protobuf` types available for resolution.
+  factory ProtoSchema.withWellKnownTypes({
+    required String package,
+    required Map<String, ProtoMessage> messages,
+    required Map<String, ProtoEnum> enums,
+  }) => ProtoSchema(
+    package: package,
+    messages: {..._wellKnownMessages(), ...messages},
+    enums: {..._wellKnownEnums(), ...enums},
+  );
 
   final String package;
   final Map<String, ProtoMessage> messages;
@@ -51,8 +63,9 @@ class ProtoSchema {
     (message) => !message.fullName.startsWith(wellKnownPrefix),
   );
 
-  Iterable<ProtoEnum> get userEnums =>
-      enums.values.where((value) => !value.fullName.startsWith(wellKnownPrefix));
+  Iterable<ProtoEnum> get userEnums => enums.values.where(
+    (value) => !value.fullName.startsWith(wellKnownPrefix),
+  );
 
   ProtoMessage? message(String name) {
     final clean = name.startsWith('.') ? name.substring(1) : name;
@@ -454,10 +467,17 @@ class ProtoSchema {
 }
 
 class ProtoMessage {
-  ProtoMessage({required this.fullName, required this.name});
+  ProtoMessage({
+    required this.fullName,
+    required this.name,
+    this.parent = '',
+  });
 
   final String fullName;
   final String name;
+
+  /// Enclosing message full name, or empty for a top-level message.
+  final String parent;
   final Map<int, ProtoField> fieldsByNumber = {};
 
   void addField(ProtoField field) {
@@ -527,18 +547,18 @@ class _ProtoParser {
     return ProtoSchema(package: package, messages: messages, enums: enums);
   }
 
-  void _parseMessage(String scope) {
+  void _parseMessage(String scope, {String parent = ''}) {
     final name = _next();
     if (name.isEmpty) return;
     final full = scope.isEmpty ? name : '$scope.$name';
-    final message = ProtoMessage(fullName: full, name: name);
+    final message = ProtoMessage(fullName: full, name: name, parent: parent);
     messages[full] = message;
     _expect('{');
     while (!_done && _peek() != '}') {
       final token = _peek();
       if (token == 'message') {
         _next();
-        _parseMessage(full);
+        _parseMessage(full, parent: full);
       } else if (token == 'enum') {
         _next();
         _parseEnum(full);

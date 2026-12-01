@@ -8,6 +8,13 @@ import '../design/text_field.dart';
 import '../design/tokens.dart';
 import '../src/grpc/proto_schema.dart';
 import '../src/grpc/proto_schema_store.dart';
+import '../src/grpc/reflection.dart';
+
+typedef GrpcReflectionFetcher = Future<GrpcReflectionResult> Function(
+  String target,
+  bool secure,
+  Map<String, String> metadata,
+);
 
 /// Push the `.proto` import dialog above the current screen.
 ///
@@ -17,6 +24,7 @@ import '../src/grpc/proto_schema_store.dart';
 Future<void> showProtoSchemaDialog(
   BuildContext context, {
   String initialSource = '',
+  String initialTarget = '',
 }) {
   final theme = HtkTheme.of(context);
   final brightness = theme.brightness;
@@ -33,6 +41,7 @@ Future<void> showProtoSchemaDialog(
           style: HtkType.body.copyWith(color: palette.textPrimary),
           child: ProtoSchemaDialog(
             initialSource: initialSource,
+            initialTarget: initialTarget,
             onClose: () => Navigator.of(routeContext).pop(),
           ),
         ),
@@ -43,17 +52,25 @@ Future<void> showProtoSchemaDialog(
   );
 }
 
-/// Paste a `.proto` file (or its path) and choose the root message used to
-/// decode gRPC/protobuf bodies.
+enum _SchemaMode { paste, reflection }
+
+/// Load a `.proto` file (paste or path) or fetch descriptors from a server's
+/// gRPC reflection service, then choose the root message used for decoding.
 class ProtoSchemaDialog extends StatefulWidget {
   const ProtoSchemaDialog({
     super.key,
     required this.onClose,
     this.initialSource = '',
+    this.initialTarget = '',
+    this.reflectionFetcher,
   });
 
   final String initialSource;
+  final String initialTarget;
   final VoidCallback onClose;
+
+  /// Test seam; defaults to [GrpcReflectionClient.fetch].
+  final GrpcReflectionFetcher? reflectionFetcher;
 
   @override
   State<ProtoSchemaDialog> createState() => _ProtoSchemaDialogState();
@@ -63,15 +80,29 @@ class _ProtoSchemaDialogState extends State<ProtoSchemaDialog> {
   late final TextEditingController _source = TextEditingController(
     text: widget.initialSource,
   );
+  late final TextEditingController _target = TextEditingController(
+    text: widget.initialTarget,
+  );
+  late final TextEditingController _metadata = TextEditingController();
+  late _SchemaMode _mode =
+      widget.initialSource.trim().isEmpty &&
+          widget.initialTarget.trim().isNotEmpty
+      ? _SchemaMode.reflection
+      : _SchemaMode.paste;
   ProtoSchema? _schema;
   String? _selected;
   String? _sourceName;
   String? _error;
   bool _busy = false;
+  bool _fetching = false;
+  bool _secure = true;
+  GrpcReflectionResult? _reflection;
 
   @override
   void dispose() {
     _source.dispose();
+    _target.dispose();
+    _metadata.dispose();
     super.dispose();
   }
 
@@ -114,6 +145,85 @@ class _ProtoSchemaDialogState extends State<ProtoSchemaDialog> {
     }
   }
 
+  Future<void> _fetchReflection() async {
+    if (_fetching) return;
+    final target = _target.text.trim();
+    if (target.isEmpty) {
+      setState(
+        () => _error = 'Enter a gRPC target, for example localhost:50051.',
+      );
+      return;
+    }
+    final Map<String, String> metadata;
+    try {
+      metadata = _parseMetadata(_metadata.text);
+    } on GrpcReflectionException catch (error) {
+      setState(() => _error = error.message);
+      return;
+    }
+    setState(() {
+      _fetching = true;
+      _error = null;
+    });
+    try {
+      final fetch =
+          widget.reflectionFetcher ??
+          (target, secure, metadata) => GrpcReflectionClient.fetch(
+            target: target,
+            secure: secure,
+            metadata: metadata,
+          );
+      final result = await fetch(target, _secure, metadata);
+      if (!mounted) return;
+      final preferred = _firstMethodInput(result);
+      final selected =
+          preferred != null && result.schema.message(preferred) != null
+          ? result.schema.message(preferred)!.fullName
+          : _firstTopLevel(result.schema);
+      setState(() {
+        _schema = result.schema;
+        _selected = selected;
+        _reflection = result;
+        _sourceName = 'reflection · ${result.target}';
+        _fetching = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _fetching = false;
+        _error = _describe(error);
+      });
+    }
+  }
+
+  static String? _firstMethodInput(GrpcReflectionResult result) {
+    for (final service in result.services) {
+      for (final method in service.methods) {
+        final message = result.schema.message(method.inputType);
+        if (message != null) return message.fullName;
+      }
+    }
+    return null;
+  }
+
+  static Map<String, String> _parseMetadata(String text) {
+    final metadata = <String, String>{};
+    for (final line in text.split('\n')) {
+      final trimmed = line.trim();
+      if (trimmed.isEmpty || trimmed.startsWith('#')) continue;
+      final colon = trimmed.indexOf(':');
+      if (colon <= 0) {
+        throw const GrpcReflectionException(
+          'Metadata lines must be "key: value".',
+        );
+      }
+      metadata[trimmed.substring(0, colon).trim()] = trimmed
+          .substring(colon + 1)
+          .trim();
+    }
+    return metadata;
+  }
+
   Future<(String, String)> _readSource(String text) async {
     if (_looksLikeProto(text)) {
       return (text, 'pasted .proto');
@@ -145,12 +255,14 @@ class _ProtoSchemaDialogState extends State<ProtoSchemaDialog> {
 
   static String _firstTopLevel(ProtoSchema schema) {
     for (final message in schema.userMessages) {
-      if (_isTopLevel(schema, message.fullName)) return message.fullName;
+      if (message.parent.isEmpty) return message.fullName;
     }
     return schema.userMessages.first.fullName;
   }
 
   static bool _isTopLevel(ProtoSchema schema, String fullName) {
+    final message = schema.message(fullName);
+    if (message != null) return message.parent.isEmpty;
     final prefix = schema.package.isEmpty ? '' : '${schema.package}.';
     final name = fullName.startsWith(prefix)
         ? fullName.substring(prefix.length)
@@ -175,6 +287,7 @@ class _ProtoSchemaDialogState extends State<ProtoSchemaDialog> {
       selected,
       sourceName: _sourceName ?? '',
       source: _source.text.trim(),
+      target: _target.text.trim(),
     );
     widget.onClose();
   }
@@ -183,7 +296,7 @@ class _ProtoSchemaDialogState extends State<ProtoSchemaDialog> {
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
     final size = MediaQuery.sizeOf(context);
-    final width = size.width < 960 ? size.width - 48 : 920.0;
+    final width = size.width < 1000 ? size.width - 48 : 980.0;
     final height = size.height < 820 ? size.height - 56 : 700.0;
     final schema = _schema;
     final messages = schema == null
@@ -225,17 +338,22 @@ class _ProtoSchemaDialogState extends State<ProtoSchemaDialog> {
                       HtkGlyph(HtkIcon.rules, size: 18, color: c.signal),
                       const SizedBox(width: HtkSpace.x2),
                       Text(
-                        'gRPC .proto schema',
+                        'gRPC schema',
                         style: HtkType.title.copyWith(color: c.textPrimary),
                       ),
                       const SizedBox(width: HtkSpace.x3),
                       if (schema != null)
-                        Text(
-                          '${schema.package.isEmpty ? 'no package' : schema.package} · '
-                          '${schema.userMessages.length} messages · '
-                          '${schema.userEnums.length} enums',
-                          key: const ValueKey('proto-schema-summary'),
-                          style: HtkType.body.copyWith(color: c.textTertiary),
+                        Flexible(
+                          child: Text(
+                            '${schema.package.isEmpty ? 'no package' : schema.package} · '
+                            '${schema.userMessages.length} messages · '
+                            '${schema.userEnums.length} enums'
+                            '${_reflection == null ? '' : ' · ${_reflection!.services.length} services'}',
+                            key: const ValueKey('proto-schema-summary'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: HtkType.body.copyWith(color: c.textTertiary),
+                          ),
                         ),
                       const Spacer(),
                       RailButton(
@@ -248,13 +366,37 @@ class _ProtoSchemaDialogState extends State<ProtoSchemaDialog> {
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    'Paste a .proto file or a path to one. Imported schemas are '
-                    'local to this session and decode gRPC/protobuf bodies by '
-                    'field name, type, enum labels and nested messages. This is '
-                    'not live server reflection.',
+                    'Paste a .proto file, or fetch descriptors from a server '
+                    'that exposes gRPC reflection. Schemas are local to this '
+                    'session and decode bodies by field name, type, enum labels '
+                    'and nested messages.',
                     style: HtkType.body.copyWith(color: c.textSecondary),
                   ),
-                  const SizedBox(height: HtkSpace.x3),
+                  const SizedBox(height: HtkSpace.x2),
+                  Row(
+                    children: [
+                      HtkTab(
+                        key: const ValueKey('proto-schema-tab-paste'),
+                        label: 'Paste / path',
+                        selected: _mode == _SchemaMode.paste,
+                        onTap: () => setState(() {
+                          _mode = _SchemaMode.paste;
+                          _error = null;
+                        }),
+                      ),
+                      const SizedBox(width: HtkSpace.x3),
+                      HtkTab(
+                        key: const ValueKey('proto-schema-tab-reflection'),
+                        label: 'Server reflection',
+                        selected: _mode == _SchemaMode.reflection,
+                        onTap: () => setState(() {
+                          _mode = _SchemaMode.reflection;
+                          _error = null;
+                        }),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: HtkSpace.x2),
                   Expanded(
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -262,10 +404,12 @@ class _ProtoSchemaDialogState extends State<ProtoSchemaDialog> {
                         Expanded(
                           flex: 3,
                           child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: HtkSpace.x2,
-                              vertical: HtkSpace.x1,
-                            ),
+                            padding: _mode == _SchemaMode.paste
+                                ? const EdgeInsets.symmetric(
+                                    horizontal: HtkSpace.x2,
+                                    vertical: HtkSpace.x1,
+                                  )
+                                : EdgeInsets.zero,
                             decoration: BoxDecoration(
                               color: c.canvas,
                               border: Border.all(color: c.hairline),
@@ -273,19 +417,21 @@ class _ProtoSchemaDialogState extends State<ProtoSchemaDialog> {
                                 HtkRadius.control,
                               ),
                             ),
-                            child: HtkTextField(
-                              key: const ValueKey('proto-schema-source'),
-                              controller: _source,
-                              placeholder:
-                                  'syntax = "proto3";\n\nmessage User {\n  '
-                                  'string id = 1;\n}\n\nor /path/to/service.proto',
-                              maxLines: 24,
-                              minHeight: 360,
-                              style: HtkType.dataStyle.copyWith(
-                                color: c.textPrimary,
-                                fontSize: 11.5,
-                              ),
-                            ),
+                            child: _mode == _SchemaMode.paste
+                                ? HtkTextField(
+                                    key: const ValueKey('proto-schema-source'),
+                                    controller: _source,
+                                    placeholder:
+                                        'syntax = "proto3";\n\nmessage User {\n  '
+                                        'string id = 1;\n}\n\nor /path/to/service.proto',
+                                    maxLines: 24,
+                                    minHeight: 360,
+                                    style: HtkType.dataStyle.copyWith(
+                                      color: c.textPrimary,
+                                      fontSize: 11.5,
+                                    ),
+                                  )
+                                : _buildReflectionPane(c),
                           ),
                         ),
                         const SizedBox(width: HtkSpace.x3),
@@ -380,19 +526,30 @@ class _ProtoSchemaDialogState extends State<ProtoSchemaDialog> {
                   const SizedBox(height: HtkSpace.x2),
                   Row(
                     children: [
-                      HtkButton(
-                        key: const ValueKey('proto-schema-load'),
-                        label: _busy ? 'Parsing…' : 'Parse',
-                        icon: HtkIcon.play,
-                        onPressed: _busy ? null : _load,
-                      ),
+                      if (_mode == _SchemaMode.paste)
+                        HtkButton(
+                          key: const ValueKey('proto-schema-load'),
+                          label: _busy ? 'Parsing…' : 'Parse',
+                          icon: HtkIcon.play,
+                          onPressed: _busy ? null : _load,
+                        )
+                      else
+                        HtkButton(
+                          key: const ValueKey('proto-schema-fetch'),
+                          label: _fetching ? 'Fetching…' : 'Fetch schema',
+                          icon: HtkIcon.download,
+                          kind: HtkButtonKind.signal,
+                          onPressed: _fetching ? null : _fetchReflection,
+                        ),
                       const SizedBox(width: HtkSpace.x2),
                       HtkButton(
                         key: const ValueKey('proto-schema-apply'),
                         label: 'Apply',
                         icon: HtkIcon.certificate,
                         kind: HtkButtonKind.signal,
-                        onPressed: _schema == null || _busy ? null : _apply,
+                        onPressed: _schema == null || _busy || _fetching
+                            ? null
+                            : _apply,
                       ),
                       const SizedBox(width: HtkSpace.x3),
                       Expanded(
@@ -432,6 +589,151 @@ class _ProtoSchemaDialogState extends State<ProtoSchemaDialog> {
     );
   }
 
+  Widget _buildReflectionPane(HtkPalette c) {
+    final reflection = _reflection;
+    return Padding(
+      padding: const EdgeInsets.all(HtkSpace.x2),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: HtkTextField(
+                  key: const ValueKey('proto-reflect-target'),
+                  controller: _target,
+                  placeholder: 'localhost:50051',
+                  onSubmitted: (_) => _fetchReflection(),
+                  style: HtkType.dataStyle.copyWith(
+                    color: c.textPrimary,
+                    fontSize: 11.5,
+                  ),
+                ),
+              ),
+              const SizedBox(width: HtkSpace.x2),
+              Text('TLS', style: HtkType.body.copyWith(color: c.textSecondary)),
+              const SizedBox(width: 4),
+              HtkToggle(
+                key: const ValueKey('proto-reflect-tls'),
+                value: _secure,
+                semanticLabel: 'Use TLS for reflection',
+                onChanged: (value) => setState(() => _secure = value),
+              ),
+            ],
+          ),
+          const SizedBox(height: HtkSpace.x1),
+          Container(
+            height: 52,
+            padding: const EdgeInsets.symmetric(
+              horizontal: HtkSpace.x1,
+              vertical: 2,
+            ),
+            decoration: BoxDecoration(
+              color: c.surface,
+              border: Border.all(color: c.hairline),
+              borderRadius: const BorderRadius.all(HtkRadius.control),
+            ),
+            child: HtkTextField(
+              key: const ValueKey('proto-reflect-metadata'),
+              controller: _metadata,
+              placeholder:
+                  'Optional metadata, one per line:\nauthorization: Bearer …',
+              maxLines: 3,
+              minHeight: 44,
+              style: HtkType.dataStyle.copyWith(
+                color: c.textPrimary,
+                fontSize: 11,
+              ),
+            ),
+          ),
+          const SizedBox(height: HtkSpace.x2),
+          Text(
+            'Connects directly to the target, outside the capture proxy. '
+            'Reflection must be enabled on the server.',
+            style: HtkType.body.copyWith(color: c.textTertiary),
+          ),
+          const SizedBox(height: HtkSpace.x2),
+          Expanded(
+            child: reflection == null
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(HtkSpace.x3),
+                      child: Text(
+                        'Enter a target and fetch its schema. Services and '
+                        'methods appear here; tap an input or output type to '
+                        'decode as that message.',
+                        textAlign: TextAlign.center,
+                        style: HtkType.body.copyWith(color: c.textTertiary),
+                      ),
+                    ),
+                  )
+                : _buildReflectionResults(c, reflection),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildReflectionResults(
+    HtkPalette c,
+    GrpcReflectionResult reflection,
+  ) {
+    return ListView(
+      padding: const EdgeInsets.only(bottom: HtkSpace.x1),
+      children: [
+        for (final service in reflection.services) ...[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(2, HtkSpace.x1, 2, 3),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    service.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: HtkType.dataStyle.copyWith(color: c.signal),
+                  ),
+                ),
+                Text(
+                  '${service.methods.length}',
+                  style: HtkType.numeric.copyWith(color: c.textTertiary),
+                ),
+              ],
+            ),
+          ),
+          for (final method in service.methods)
+            _ReflectionMethodRow(
+              serviceName: service.name,
+              method: method,
+              shortInput: _shortType(reflection.schema, method.inputType),
+              shortOutput: _shortType(reflection.schema, method.outputType),
+              inputSelected:
+                  _selected ==
+                  reflection.schema.message(method.inputType)?.fullName,
+              outputSelected:
+                  _selected ==
+                  reflection.schema.message(method.outputType)?.fullName,
+              onInput: () => _selectType(reflection.schema, method.inputType),
+              onOutput: () => _selectType(reflection.schema, method.outputType),
+            ),
+          const SizedBox(height: HtkSpace.x2),
+        ],
+      ],
+    );
+  }
+
+  void _selectType(ProtoSchema schema, String type) {
+    final message = schema.message(type);
+    if (message == null) return;
+    setState(() => _selected = message.fullName);
+  }
+
+  static String _shortType(ProtoSchema schema, String fullName) {
+    final short = _shortName(schema, fullName);
+    final dot = short.lastIndexOf('.');
+    return dot < 0 ? short : short.substring(dot + 1);
+  }
+
   static String _shortName(ProtoSchema schema, String fullName) {
     final prefix = schema.package.isEmpty ? '' : '${schema.package}.';
     return fullName.startsWith(prefix)
@@ -458,6 +760,108 @@ class _SectionLabel extends StatelessWidget {
       child: Text(
         label.toUpperCase(),
         style: HtkType.label.copyWith(color: c.textTertiary),
+      ),
+    );
+  }
+}
+
+class _ReflectionMethodRow extends StatelessWidget {
+  const _ReflectionMethodRow({
+    required this.serviceName,
+    required this.method,
+    required this.shortInput,
+    required this.shortOutput,
+    required this.inputSelected,
+    required this.outputSelected,
+    required this.onInput,
+    required this.onOutput,
+  });
+
+  final String serviceName;
+  final GrpcMethodInfo method;
+  final String shortInput;
+  final String shortOutput;
+  final bool inputSelected;
+  final bool outputSelected;
+  final VoidCallback onInput;
+  final VoidCallback onOutput;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: c.hairline)),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              method.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: HtkType.dataStyle.copyWith(color: c.textSecondary),
+            ),
+          ),
+          Text(
+            method.streamingLabel,
+            style: HtkType.label.copyWith(color: c.textTertiary),
+          ),
+          const SizedBox(width: HtkSpace.x2),
+          _TypeChip(
+            key: ValueKey('proto-reflect-input-$serviceName-${method.name}'),
+            label: shortInput,
+            selected: inputSelected,
+            onTap: onInput,
+          ),
+          Text(' → ', style: HtkType.dataStyle.copyWith(color: c.textTertiary)),
+          _TypeChip(
+            key: ValueKey('proto-reflect-output-$serviceName-${method.name}'),
+            label: shortOutput,
+            selected: outputSelected,
+            onTap: onOutput,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TypeChip extends StatelessWidget {
+  const _TypeChip({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return GestureDetector(
+      onTap: onTap,
+      behavior: HitTestBehavior.opaque,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        decoration: BoxDecoration(
+          color: selected ? c.signal.withValues(alpha: 0.12) : c.raised,
+          border: Border.all(color: selected ? c.signal : c.hairline),
+          borderRadius: const BorderRadius.all(HtkRadius.pill),
+        ),
+        child: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: HtkType.dataStyle.copyWith(
+            color: selected ? c.signal : c.textSecondary,
+            fontSize: 11,
+          ),
+        ),
       ),
     );
   }

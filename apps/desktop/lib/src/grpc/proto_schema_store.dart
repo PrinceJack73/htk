@@ -18,6 +18,7 @@ class ProtoSchemaStore extends ChangeNotifier {
   String _message = '';
   String _sourceName = '';
   String _source = '';
+  String _target = '';
 
   ProtoSchema? get schema => _schema;
   String get message => _message;
@@ -25,6 +26,9 @@ class ProtoSchemaStore extends ChangeNotifier {
 
   /// The raw `.proto` text, so the import dialog can reopen with its contents.
   String get source => _source;
+
+  /// Last reflection target, so the dialog can prefill it next time.
+  String get target => _target;
   bool get hasSchema => _schema != null;
 
   /// Sorted message names for pickers; top-level messages come first.
@@ -58,6 +62,7 @@ class ProtoSchemaStore extends ChangeNotifier {
     String message, {
     String sourceName = '',
     String source = '',
+    String target = '',
   }) {
     final root = message.isEmpty ? null : schema.message(message);
     _schema = schema;
@@ -66,6 +71,7 @@ class ProtoSchemaStore extends ChangeNotifier {
         : (root?.fullName ?? message);
     _sourceName = sourceName;
     _source = source;
+    _target = target;
     notifyListeners();
   }
 
@@ -81,10 +87,13 @@ class ProtoSchemaStore extends ChangeNotifier {
     _message = '';
     _sourceName = '';
     _source = '';
+    _target = '';
     notifyListeners();
   }
 
   static bool _isTopLevel(ProtoSchema schema, String fullName) {
+    final message = schema.message(fullName);
+    if (message != null) return message.parent.isEmpty;
     final prefix = schema.package.isEmpty ? '' : '${schema.package}.';
     final name = fullName.startsWith(prefix)
         ? fullName.substring(prefix.length)

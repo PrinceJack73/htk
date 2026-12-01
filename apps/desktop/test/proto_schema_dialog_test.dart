@@ -2,7 +2,9 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/proto_schema_dialog.dart';
+import 'package:htk_desktop/src/grpc/proto_schema.dart';
 import 'package:htk_desktop/src/grpc/proto_schema_store.dart';
+import 'package:htk_desktop/src/grpc/reflection.dart';
 
 const _source = '''
 syntax = "proto3";
@@ -20,7 +22,12 @@ message Item {
 message Empty {}
 ''';
 
-Widget _dialog(String initialSource, {VoidCallback? onClose}) => HtkThemeScope(
+Widget _dialog(
+  String initialSource, {
+  String initialTarget = '',
+  GrpcReflectionFetcher? fetcher,
+  VoidCallback? onClose,
+}) => HtkThemeScope(
   brightness: Brightness.dark,
   child: Directionality(
     textDirection: TextDirection.ltr,
@@ -31,6 +38,8 @@ Widget _dialog(String initialSource, {VoidCallback? onClose}) => HtkThemeScope(
         height: 800,
         child: ProtoSchemaDialog(
           initialSource: initialSource,
+          initialTarget: initialTarget,
+          reflectionFetcher: fetcher,
           onClose: onClose ?? () {},
         ),
       ),
@@ -67,7 +76,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const ValueKey('proto-schema-dialog')), findsOneWidget);
-    expect(find.text('gRPC .proto schema'), findsOneWidget);
+    expect(find.text('gRPC schema'), findsOneWidget);
   });
 
   testWidgets('parses a pasted schema and applies the selected message', (
@@ -126,6 +135,76 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('proto-schema-apply')));
     await tester.pump();
     expect(ProtoSchemaStore.instance.hasSchema, isFalse);
+  });
+
+  testWidgets('fetches reflection and selects a method input or output', (
+    tester,
+  ) async {
+    final schema = ProtoSchema.parse('''
+      syntax = "proto3";
+      message Ping { string text = 1; }
+      message Pong { string text = 1; }
+    ''');
+    final result = GrpcReflectionResult(
+      schema: schema,
+      services: [
+        GrpcServiceInfo(
+          name: 'demo.Pinger',
+          methods: [
+            GrpcMethodInfo(name: 'Send', inputType: 'Ping', outputType: 'Pong'),
+          ],
+        ),
+      ],
+      target: 'localhost:50051',
+      descriptorFiles: const ['demo.proto'],
+    );
+    String? seenTarget;
+    bool? seenSecure;
+    Map<String, String>? seenMetadata;
+
+    await tester.pumpWidget(
+      _dialog(
+        '',
+        initialTarget: 'localhost:50051',
+        fetcher: (target, secure, metadata) async {
+          seenTarget = target;
+          seenSecure = secure;
+          seenMetadata = metadata;
+          return result;
+        },
+      ),
+    );
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('proto-schema-source')), findsNothing);
+    expect(find.byKey(const ValueKey('proto-reflect-target')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('proto-schema-fetch')));
+    await tester.pumpAndSettle();
+
+    expect(seenTarget, 'localhost:50051');
+    expect(seenSecure, isTrue);
+    expect(seenMetadata, isEmpty);
+    expect(find.textContaining('1 services'), findsOneWidget);
+    expect(find.textContaining('demo.Pinger'), findsOneWidget);
+    expect(find.textContaining('Decode as Ping'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('proto-reflect-input-demo.Pinger-Send')),
+      findsOneWidget,
+    );
+
+    await tester.tap(
+      find.byKey(const ValueKey('proto-reflect-output-demo.Pinger-Send')),
+    );
+    await tester.pump();
+    expect(find.textContaining('Decode as Pong'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('proto-schema-apply')));
+    await tester.pump();
+
+    expect(ProtoSchemaStore.instance.message, 'Pong');
+    expect(ProtoSchemaStore.instance.target, 'localhost:50051');
+    expect(ProtoSchemaStore.instance.sourceName, contains('reflection'));
   });
 
   testWidgets('rejects input without messages', (tester) async {

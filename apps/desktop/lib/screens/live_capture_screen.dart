@@ -848,6 +848,28 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _screenScope.requestFocus();
   }
 
+  /// Prefill reflection from a selected gRPC exchange's authority.
+  static String? _grpcTarget(CapturedExchange? exchange) {
+    if (exchange == null) return null;
+    final headers = {
+      for (final entry in exchange.requestHeaders.entries)
+        entry.key.toLowerCase(): entry.value,
+    };
+    final contentType = headers['content-type']?.toLowerCase();
+    if (contentType == null || !contentType.contains('grpc')) return null;
+    final authority = headers[':authority'] ?? headers['host'] ?? exchange.host;
+    if (authority.isEmpty) return null;
+    final uri = Uri.tryParse('grpc://$authority');
+    if (uri != null && uri.hasPort) return authority;
+    final host = authority.startsWith('[')
+        ? authority
+        : authority.contains(':')
+        ? '[$authority]'
+        : authority;
+    final defaultPort = exchange.scheme == 'https' ? 443 : 80;
+    return '$host:$defaultPort';
+  }
+
   /// Every entry is a real action on this screen; nothing is listed as a
   /// placeholder. Actions that need the daemon or a macOS service report
   /// themselves disabled instead of failing after the palette closes.
@@ -868,6 +890,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         _searchController.text.trim().isNotEmpty;
     final mode = _appearance.mode;
     final onCapture = _section == _Section.capture;
+    final reflectionTarget =
+        _grpcTarget(source?.selectedExchange) ??
+        ProtoSchemaStore.instance.target;
 
     return [
       PaletteAction(
@@ -1076,7 +1101,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       ),
       PaletteAction(
         id: 'import-proto-schema',
-        label: 'Import gRPC .proto schema',
+        label: 'gRPC schema (import or reflection)',
         group: 'Capture',
         icon: HtkIcon.download,
         enabled: true,
@@ -1084,6 +1109,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           showProtoSchemaDialog(
             context,
             initialSource: ProtoSchemaStore.instance.source,
+            initialTarget: reflectionTarget,
           ),
         ),
       ),
