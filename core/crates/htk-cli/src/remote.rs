@@ -7,7 +7,8 @@
 //! - `PairingService.ClaimPairing` (the only unauthenticated remote RPC, guarded
 //!   by the one-time pairing code), plus explicitly rejected management RPCs.
 //! - the read-only/control subset a companion needs: status, sessions,
-//!   exchanges, event streaming, blobs, pause and resume.
+//!   exchanges, full-text search, event streaming, blobs, HAR export, pause
+//!   and resume.
 //!
 //! Every other remote RPC requires `authorization: Bearer <device token>`.
 //! Administrative/destructive RPCs and pairing management stay local.
@@ -437,6 +438,14 @@ impl CaptureService for RemoteCapture {
         CaptureService::get_session_exchanges(&*self.daemon, request).await
     }
 
+    async fn search_exchanges(
+        &self,
+        mut request: Request<SearchExchangesRequest>,
+    ) -> Result<Response<SearchExchangesResponse>, Status> {
+        self.authenticate(&mut request)?;
+        CaptureService::search_exchanges(&*self.daemon, request).await
+    }
+
     async fn stream_events(
         &self,
         mut request: Request<StreamEventsRequest>,
@@ -477,6 +486,14 @@ impl CaptureService for RemoteCapture {
         CaptureService::get_blob_range(&*self.daemon, request).await
     }
 
+    async fn export_session(
+        &self,
+        mut request: Request<ExportSessionRequest>,
+    ) -> Result<Response<ExportSessionResponse>, Status> {
+        self.authenticate(&mut request)?;
+        CaptureService::export_session(&*self.daemon, request).await
+    }
+
     async fn pause_session(
         &self,
         mut request: Request<SessionControlRequest>,
@@ -506,12 +523,6 @@ impl CaptureService for RemoteCapture {
         &self,
         _request: Request<StopSessionRequest>,
     ) -> Result<Response<htk_proto::v1::Session>, Status> {
-        Err(remote_unavailable())
-    }
-    async fn search_exchanges(
-        &self,
-        _request: Request<SearchExchangesRequest>,
-    ) -> Result<Response<SearchExchangesResponse>, Status> {
         Err(remote_unavailable())
     }
     async fn get_rules(
@@ -584,12 +595,6 @@ impl CaptureService for RemoteCapture {
         &self,
         _request: Request<ReplayExchangeRequest>,
     ) -> Result<Response<ReplayResult>, Status> {
-        Err(remote_unavailable())
-    }
-    async fn export_session(
-        &self,
-        _request: Request<ExportSessionRequest>,
-    ) -> Result<Response<ExportSessionResponse>, Status> {
         Err(remote_unavailable())
     }
     async fn import_har(

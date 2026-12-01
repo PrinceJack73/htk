@@ -5084,6 +5084,67 @@ mod tests {
             Some(capture_event::Event::Started(_))
         ));
 
+        // Companions can search stored exchanges and export a HAR, then fetch
+        // the resulting blob over the same authenticated channel.
+        daemon.capture.flush().await;
+        let searched = capture
+            .search_exchanges(
+                authorized(
+                    SearchExchangesRequest {
+                        query: "remote.test".to_string(),
+                        session_id: session.id.clone(),
+                        ..Default::default()
+                    },
+                    &claimed.access_token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("remote search")
+            .into_inner();
+        assert!(searched.total >= 1);
+        assert!(
+            searched
+                .exchanges
+                .iter()
+                .any(|row| row.url.contains("remote.test")),
+            "remote search returned {:?}",
+            searched.exchanges
+        );
+
+        let exported = capture
+            .export_session(
+                authorized(
+                    ExportSessionRequest {
+                        session_id: session.id.clone(),
+                        format: ExportFormat::Har as i32,
+                    },
+                    &claimed.access_token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("remote export")
+            .into_inner();
+        assert!(!exported.blob_id.is_empty());
+        assert!(exported.size > 0);
+        let har = capture
+            .get_blob_range(
+                authorized(
+                    GetBlobRangeRequest {
+                        blob_id: exported.blob_id,
+                        offset: 0,
+                        length: exported.size,
+                    },
+                    &claimed.access_token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("remote HAR blob")
+            .into_inner();
+        assert!(String::from_utf8_lossy(&har.data).contains("remote.test"));
+
         // Local-only RPCs stay unavailable over the remote listener.
         let rules = capture
             .get_rules(authorized(GetRulesRequest {}, &claimed.access_token).expect("authorized"))

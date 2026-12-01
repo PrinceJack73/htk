@@ -183,9 +183,9 @@ passed 50/50 checks:
   code is a rejected pairing; replaying a claimed session is rejected
 - successful claim, secure-store round trip, and only the token hash in
   `devices.json`
-- authenticated `ListSessions`, `GetSessionExchanges`, `StreamEvents`,
-  `GetBlobRange` over real proxy traffic, pause/resume, and a rejected invalid
-  request
+- authenticated `ListSessions`, `GetSessionExchanges`, `SearchExchanges`,
+  `StreamEvents`, `GetBlobRange`, `ExportSession` over real proxy traffic,
+  pause/resume, and a rejected invalid request
 - stopping the listener ends a live stream promptly; restarting on the same
   port plus a fresh client reconnects with the stored token
 - revoke makes capture RPCs and new streams `UNAUTHENTICATED`

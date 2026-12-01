@@ -448,12 +448,13 @@ TCP transport and `~/.htk/daemon-token`.
 ### Remote RPC boundary
 
 Exposed over TLS: `GetStatus`, `ListSessions`, `GetSessionExchanges`,
-`StreamEvents`, `GetBlobRange`, `PauseSession`, `ResumeSession`, and
-`ClaimPairing`. Everything else — session start/stop/rename/delete, rules,
-settings, pauses resolution, WebSocket injection, replay, HAR import/export,
-API testing/history, device management and remote-access management — answers
-`UNIMPLEMENTED` (or `PERMISSION_DENIED` for pairing management) so the boundary
-is explicit.
+`SearchExchanges`, `StreamEvents`, `GetBlobRange`, `ExportSession`,
+`PauseSession`, `ResumeSession`, and `ClaimPairing`. `ExportSession` returns a
+blob id; companions fetch the HAR through the already-exposed `GetBlobRange`.
+Everything else — session start/stop/rename/delete, rules, settings, pauses
+resolution, WebSocket injection, replay, HAR import, API testing/history,
+device management and remote-access management — answers `UNIMPLEMENTED` (or
+`PERMISSION_DENIED` for pairing management) so the boundary is explicit.
 
 `GetRemoteStatus` reports actual state (`enabled`, listening address,
 fingerprint, certificate PEM, paired-device count, error), while
@@ -463,12 +464,18 @@ CA is persisted so tests (and future trust-on-first-use flows) can verify the
 chain. VPN, `VpnService`, Network Extension and on-device capture remain out of
 scope for v1 (ADR-0007).
 
-## Next
+## Desktop parity closed
 
-1. Expose explicit new-session / stop-session actions in the command bar; the current session is
-   created on connect, and the picker already switches between existing sessions.
-2. Random-access paging (or a jump-to-exchange control) for very long sessions beyond the 500-row
-   **Load older** pages.
-3. Replace TCP with a UDS-capable transport (or accept TCP as the desktop transport and update ADR-0001).
-4. Onboarding/certificate wizard to reach parity with the design document.
-5. Phone companion app that claims a pairing link and streams capture into the desktop. The desktop Devices page, pairing/TLS transport and device management are implemented.
+The Phase 2 parity list is closed:
+
+1. **Session control** — explicit Stop / New session actions ship in the command bar and `⌘K`.
+2. **Long-session navigation** — **Go to request #** loads older pages and reveals the row.
+3. **Desktop transport** — TCP loopback is formally accepted for the Flutter client; UDS remains
+   the CLI/headless default (ADR-0001).
+4. **Onboarding/certificate wizard** — the inline `DaemonConnectPanel` (daemon → CA trust → system
+   proxy) is the wizard; `⌘K → Open setup` reaches it later.
+5. **Phone companion** — pairing, pinned TLS, live sessions, phone capture and HAR export are
+   implemented; companion search/export now work over the remote listener too.
+
+Remaining release work is distribution (signing/notarization, Windows/Linux) and store pipelines,
+tracked in the packaging docs rather than as a desktop parity gap.
