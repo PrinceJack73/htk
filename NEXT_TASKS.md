@@ -1,0 +1,176 @@
+# Next tasks — developer workflow features
+
+**Status:** proposal  
+**Last updated:** 2026-12-01  
+**Baseline:** desktop 0.9.3, companion 0.2.4
+
+The product already has capture, inspect/search, replay, rules, breakpoints,
+an API client, HAR import/export, WebSocket/SSE/gRPC tooling, and Android
+on-device capture. The next round should make those capabilities easier to use
+every day and easier to share with other developers.
+
+Guiding principle: **reduce context switching and make a capture reusable**.
+Prefer features that turn existing traffic into a test, mock, report or
+repeatable workflow.
+
+## Priority summary
+
+| # | Feature | Value | Effort | Priority |
+|---|---|---|---|---|
+| 1 | Redacted shareable bug reports | Very high | S | P0 |
+| 2 | “Copy as…” snippets and tests | Very high | S | P0 |
+| 3 | Response diff, timeline and “why did this fail?” | High | M | P0 |
+| 4 | OpenAPI contract validation | High | M | P1 |
+| 5 | Mock server from traffic | High | M | P1 |
+| 6 | Request chaining and collections | High | L | P1 |
+| 7 | Browser/DevTools import | High | M | P1 |
+| 8 | Auth/session helpers | Medium | M | P2 |
+| 9 | Saved views, tags and notes | Medium | S | P2 |
+| 10 | GraphQL/gRPC depth, plugins, AI assist, team sharing | Medium–high | L | P2 |
+
+Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
+
+## P0 — highest daily impact
+
+### 1. Redacted shareable bug reports
+
+One action: **Share this request**.
+
+- Redact auth headers, cookies, tokens, passwords and common PII by rule.
+- Include request/response headers, bodies, status, timing, environment and a
+  generated cURL command.
+- Export as Markdown, HTML or a self-contained file.
+- Optional “open in HTK” link for another developer.
+- Preview exactly what will be shared before copying.
+- Keep a redaction profile so the same rules apply across exports.
+
+**Why:** removes the “can you send me the HAR?” loop and makes captures useful
+outside the app.
+
+**Acceptance:** one click produces a redacted, self-contained report that a
+teammate can read without HTK; secrets never appear in the output.
+
+### 2. “Copy as…” snippets and tests
+
+Generate from any captured exchange:
+
+- cURL and HTTPie
+- JavaScript `fetch`
+- Python `requests` / `httpx`
+- Go `net/http`
+- Rust `reqwest`
+- Raw HTTP
+
+Also: **Copy as test** → pytest, Jest, Go test or a fixture/regression case.
+
+**Why:** the fastest path from “I saw it in HTK” to “I can reproduce it in my
+codebase or test suite”.
+
+**Acceptance:** snippets match the captured method, URL, headers and body;
+secrets follow the same redaction rules as sharing.
+
+### 3. Response diff, timeline and diagnosis
+
+- Side-by-side diff of two responses (headers, JSON, text, binary hex).
+- Request waterfall: DNS, TCP, TLS, TTFB, download, redirects.
+- Connection-reuse indicator and cache/compression view.
+- Plain-English diagnosis for common failures:
+  - CORS and preflight
+  - mixed content
+  - TLS chain/hostname mismatch
+  - cookie domain/SameSite
+  - auth/token expiry
+  - redirect loops
+- Conditional breakpoints: pause on 4xx/5xx, slow requests, host/path, body
+  size or a header value.
+
+**Why:** this is where a proxy beats browser DevTools. It turns raw traffic
+into an explanation.
+
+**Acceptance:** two captured requests can be compared without exporting; a
+failed request shows a concrete likely cause and the next check to try.
+
+## P1 — API workflow features
+
+### 4. OpenAPI contract validation
+
+- Import OpenAPI 3.x.
+- Validate live requests/responses against the schema.
+- Flag missing fields, wrong types, undocumented endpoints and status codes.
+- Diff captured traffic against the spec.
+- Export a contract-drift/coverage report.
+
+**Why:** API teams need to know when a change breaks the contract before
+clients do.
+
+### 5. Mock server from traffic
+
+- “Mock this endpoint” from a captured exchange.
+- Stateful mocks, latency/error injection and conditional responses.
+- Generate mocks from OpenAPI or HAR.
+- Run the mock server headlessly in CI.
+
+**Why:** unblocks frontend/mobile work when the backend is unavailable or
+unstable, and makes demos reproducible.
+
+### 6. Request chaining and collections
+
+- Extract values from responses with JSONPath/JQ/regex.
+- Use extracted values in later requests.
+- Setup/teardown scripts and environment/secrets handling.
+- Run collections locally or in CI with JUnit/SARIF output.
+
+**Why:** turns HTK from an inspector into a lightweight workflow and regression
+runner.
+
+### 7. Browser/DevTools import
+
+- “Copy as HAR” from Chrome DevTools → paste/import into HTK.
+- Import `.http` files, Postman collections, Insomnia exports and OpenAPI.
+- Optional small browser extension or “Open in HTK” action.
+
+**Why:** lowers adoption friction for developers who do not want to switch the
+system proxy just to inspect one request.
+
+## P2 — polish and depth
+
+- **Auth/session helpers:** OAuth2/OIDC flows, token refresh, JWT decode and
+  expiry, cookie-jar editing.
+- **Saved views/tags/notes:** pin requests, color-code, save filter presets and
+  search queries.
+- **GraphQL:** schema introspection, query autocomplete, persisted queries.
+- **gRPC:** reflection, proto import, streaming/duplex UI.
+- **AI assist:** explain an error, generate a mock or test, summarize a session.
+  Keep processing local or explicitly opt-in; redact secrets before any remote
+  call.
+- **Plugin/JS hooks:** custom request/response transforms, views and exporters.
+- **Team sharing:** optional encrypted session links, comments, shared
+  collections.
+
+## Suggested sequence
+
+1. Redacted share + “Copy as…” — immediate universal value.
+2. Response diff + timeline/diagnosis — visibly better debugging.
+3. OpenAPI validation + mock from traffic — strong API-team pull.
+4. Request chaining + CI runner — daily workflow lock-in.
+5. Browser/DevTools import — adoption.
+6. P2 items based on user feedback.
+
+## Explicitly deferred
+
+- A broad pentesting/exploitation suite.
+- Credential-stuffing or account-checking automation.
+- A full Burp/ZAP clone.
+- Cloud collaboration before local sharing is excellent.
+
+Compliance features (PCI DSS/HIPAA/SOC 2) remain a separate discussion. Any
+future “compliance readiness” view must be framed as technical readiness and
+evidence collection, not as an audit or certification score.
+
+## Success signals
+
+- Time from capture to a shareable report is under one minute.
+- A captured failure can become a test or mock in under a minute.
+- Users keep sessions/collections instead of screenshotting requests.
+- API teams import their spec and run validation regularly.
+- Fewer support requests that start with “please send the HAR”.
