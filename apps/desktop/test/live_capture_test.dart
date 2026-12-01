@@ -1651,6 +1651,57 @@ void main() {
     expect(find.text('Server error (500)'), findsOneWidget);
   });
 
+  testWidgets('compares the selected response with the previous match', (
+    tester,
+  ) async {
+    final client = _FakeClient()
+      ..storedExchanges = [
+        StoredExchange(
+          id: 'ex_old',
+          startedAtUnixMs: Int64(1764342000000),
+          method: 'GET',
+          url: 'https://api.example.com/items',
+          status: 500,
+          durationMs: Int64(30),
+          responseHeaders: [Header(name: 'content-type', value: 'text/plain')],
+          responseBody: BlobRef(blobId: 'blob_old', size: Int64(7)),
+        ),
+        StoredExchange(
+          id: 'ex_new',
+          startedAtUnixMs: Int64(1764342001000),
+          method: 'GET',
+          url: 'https://api.example.com/items',
+          status: 200,
+          durationMs: Int64(12),
+          responseHeaders: [
+            Header(name: 'content-type', value: 'application/json'),
+          ],
+          responseBody: BlobRef(blobId: 'blob_new', size: Int64(7)),
+        ),
+      ];
+    client.blobs['blob_old'] = Uint8List.fromList(utf8.encode('old'));
+    client.blobs['blob_new'] = Uint8List.fromList(utf8.encode('new'));
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(tester, source);
+    await _openRow(tester);
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+    final compare = find.byKey(const ValueKey('response-compare'));
+    await tester.ensureVisible(compare);
+    await tester.tap(compare);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    final preview = tester.widget<HtkSelectableText>(
+      find.byKey(const ValueKey('response-diff-preview')),
+    );
+    expect(preview.text, contains('Status: 500 -> 200'));
+    expect(preview.text, contains('-old'));
+    expect(preview.text, contains('+new'));
+  });
+
   testWidgets('renames, exports and deletes a historical session', (
     tester,
   ) async {

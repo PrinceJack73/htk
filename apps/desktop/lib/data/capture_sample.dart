@@ -6,6 +6,7 @@ import 'dart:math';
 
 class CapturedExchange {
   const CapturedExchange({
+    this.id = '',
     required this.time,
     required this.method,
     required this.status,
@@ -28,6 +29,8 @@ class CapturedExchange {
     required this.responseBody,
   });
 
+  /// Daemon exchange id; empty for sample/design rows.
+  final String id;
   final String time;
   final String method;
   final int status;

@@ -1016,6 +1016,40 @@ class LiveCaptureSource extends ChangeNotifier {
     await _loadResponseBody(exchange);
   }
 
+  /// Nearest earlier row with the same method/host/path, or the immediately
+  /// previous row when no matching endpoint is loaded.
+  CapturedExchange? previousComparableTo(CapturedExchange current) {
+    final index = current.id.isEmpty
+        ? _rows.indexOf(current)
+        : _rows.indexWhere((row) => row.id == current.id);
+    if (index <= 0) return null;
+    for (var i = index - 1; i >= 0; i--) {
+      final row = _rows[i];
+      if (row.method == current.method &&
+          row.host == current.host &&
+          row.path == current.path) {
+        return row;
+      }
+    }
+    return _rows[index - 1];
+  }
+
+  /// Response bytes for any loaded row, fetching its blob on demand.
+  Future<Uint8List?> responseBytesFor(CapturedExchange row) async {
+    final exchange = _exchanges[row.id];
+    if (exchange == null) return null;
+    if (exchange.bodyBytes != null) return exchange.bodyBytes;
+    final blobId = exchange.responseBlobId;
+    if (blobId == null || blobId.isEmpty) return null;
+    try {
+      final bytes = await client.blob(blobId);
+      exchange.bodyBytes = bytes;
+      return bytes;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> _loadResponseBody(_LiveExchange exchange) async {
     if (exchange.responseBlobId == null || exchange.body != null) return;
     if (exchange.bodyLoading) {
@@ -1189,6 +1223,7 @@ class LiveCaptureSource extends ChangeNotifier {
         ? exchange.url
         : (uri.hasQuery ? '${uri.path}?${uri.query}' : uri.path);
     return CapturedExchange(
+      id: exchange.id,
       time: exchange.time,
       method: exchange.method,
       status: exchange.status,

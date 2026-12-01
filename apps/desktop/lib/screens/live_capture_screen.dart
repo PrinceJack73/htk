@@ -38,6 +38,7 @@ import '../src/ui/capture_actions.dart';
 import '../src/ui/capture_filter.dart';
 import '../src/ui/code_snippets.dart';
 import '../src/ui/exchange_diagnosis.dart';
+import '../src/ui/exchange_diff.dart';
 import '../src/ui/exchange_timeline.dart';
 import '../src/ui/saved_views.dart';
 import '../src/daemon/htk_client.dart';
@@ -55,6 +56,7 @@ import 'sse_event_list.dart';
 import 'rules_overlay.dart';
 import 'paused_overlay.dart';
 import 'code_snippet_dialog.dart';
+import 'response_diff_dialog.dart';
 import 'share_report_dialog.dart';
 
 enum _InspectorTab { overview, headers, body, frames, events }
@@ -167,6 +169,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   ShareReport? _shareReport;
   bool _snippetOpen = false;
   SnippetRequest? _snippetRequest;
+  bool _diffOpen = false;
+  String? _diffText;
   bool _startingDaemon = false;
   bool _restartingDaemon = false;
   String? _restartStatus;
@@ -1004,6 +1008,16 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         icon: HtkIcon.copy,
         enabled: source?.selectedExchange != null,
         onInvoke: () => unawaited(_openCopyAs()),
+      ),
+      PaletteAction(
+        id: 'compare-response',
+        label: 'Compare with previous response',
+        group: 'Capture',
+        icon: HtkIcon.rules,
+        enabled:
+            source?.selectedExchange != null &&
+            source?.previousComparableTo(source.selectedExchange!) != null,
+        onInvoke: () => unawaited(_openResponseDiff()),
       ),
       PaletteAction(
         id: 'session-new',
@@ -1974,6 +1988,31 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     });
   }
 
+  /// Compare the selected response with the nearest earlier matching request.
+  Future<void> _openResponseDiff() async {
+    final source = _source;
+    final current = source?.selectedExchange;
+    if (source == null || current == null) return;
+    final previous = source.previousComparableTo(current);
+    if (previous == null) return;
+
+    final previousBytes = await source.responseBytesFor(previous);
+    final currentBytes = await source.responseBytesFor(current);
+    if (!mounted) return;
+    String decode(Uint8List? bytes) => bytes == null
+        ? ''
+        : const Utf8Decoder(allowMalformed: true).convert(bytes);
+    setState(() {
+      _diffText = buildResponseDiff(
+        previous: previous,
+        current: current,
+        previousBody: decode(previousBytes),
+        currentBody: decode(currentBytes),
+      );
+      _diffOpen = true;
+    });
+  }
+
   Future<String> _saveShareReport(
     ShareReport report,
     ShareReportFormat format,
@@ -2209,6 +2248,13 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                 child: CodeSnippetDialog(
                   request: _snippetRequest!,
                   onClose: () => setState(() => _snippetOpen = false),
+                ),
+              ),
+            if (_diffOpen && _diffText != null)
+              Positioned.fill(
+                child: ResponseDiffDialog(
+                  diff: _diffText!,
+                  onClose: () => setState(() => _diffOpen = false),
                 ),
               ),
           ],
@@ -2842,6 +2888,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           onSendToApi: () => unawaited(_sendCapturedToApi()),
           onShare: () => unawaited(_openShareReport()),
           onCopyAs: () => unawaited(_openCopyAs()),
+          onCompare: source.previousComparableTo(exchange) == null
+              ? null
+              : () => unawaited(_openResponseDiff()),
         );
       case _InspectorTab.headers:
         return _buildHeaders(source, exchange);
@@ -4195,12 +4244,14 @@ class _OverviewTab extends StatefulWidget {
     this.onSendToApi,
     this.onShare,
     this.onCopyAs,
+    this.onCompare,
   });
 
   final CapturedExchange exchange;
   final VoidCallback? onSendToApi;
   final VoidCallback? onShare;
   final VoidCallback? onCopyAs;
+  final VoidCallback? onCompare;
 
   @override
   State<_OverviewTab> createState() => _OverviewTabState();
@@ -4279,6 +4330,14 @@ class _OverviewTabState extends State<_OverviewTab> {
                   icon: HtkIcon.copy,
                   kind: HtkButtonKind.quiet,
                   onPressed: widget.onCopyAs,
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                HtkButton(
+                  key: const ValueKey('response-compare'),
+                  label: 'Compare',
+                  icon: HtkIcon.rules,
+                  kind: HtkButtonKind.quiet,
+                  onPressed: widget.onCompare,
                 ),
                 const SizedBox(width: HtkSpace.x2),
                 HtkButton(
