@@ -3,6 +3,20 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.3] — 2026-12-01
+
+### Desktop
+
+- **gRPC `.proto` import:** load a `.proto` file from the gRPC/protobuf body bar
+  (paste or path), pick the root message, and decode bodies with real field
+  names, scalar types, enums, nested messages, maps and packed repeated fields.
+  Common `google.protobuf` well-known types (Timestamp, Duration, Any, Struct,
+  wrappers, etc.) decode without their import files. The same action is in the
+  command palette. Imported schemas are session-local; live server reflection
+  remains a follow-up because it needs a bidirectional streaming client.
+- **Schema-aware transcripts:** gRPC message cards and raw protobuf bodies show a
+  selectable `proto` view, with generic wire decoding as the fallback.
+
 ## [0.10.2] — 2026-12-01
 
 ### Desktop
