@@ -43,6 +43,9 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
   Compare with the previous matching request; status/header/body unified diff.
 - [ ] **3c. Conditional breakpoints** — deferred: needs daemon/core condition
   support (status class, latency, header) before the desktop can pause on them.
+- [x] **4. OpenAPI contract validation** — implemented 2026-12-01.
+  JSON/YAML spec loader, path/method matching, required parameters, media
+  types and JSON-schema body checks in the Contract dialog.
 
 ## P0 — highest daily impact
 

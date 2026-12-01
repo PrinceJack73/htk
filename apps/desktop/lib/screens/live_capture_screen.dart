@@ -24,6 +24,7 @@ import '../src/app_version.dart';
 import '../src/api/api_models.dart';
 import '../src/api/api_secrets.dart';
 import '../src/api/api_workspace.dart';
+import '../src/api/openapi_contract.dart';
 import '../src/daemon/daemon_launcher.dart';
 import '../src/daemon/daemon_supervisor.dart';
 import '../src/daemon/live_capture.dart';
@@ -56,6 +57,7 @@ import 'sse_event_list.dart';
 import 'rules_overlay.dart';
 import 'paused_overlay.dart';
 import 'code_snippet_dialog.dart';
+import 'openapi_contract_dialog.dart';
 import 'response_diff_dialog.dart';
 import 'share_report_dialog.dart';
 
@@ -171,6 +173,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   SnippetRequest? _snippetRequest;
   bool _diffOpen = false;
   String? _diffText;
+  bool _contractOpen = false;
+  ContractRequest? _contractRequest;
+  OpenApiContract? _contract;
+  String? _contractSource;
   bool _startingDaemon = false;
   bool _restartingDaemon = false;
   String? _restartStatus;
@@ -1018,6 +1024,14 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
             source?.selectedExchange != null &&
             source?.previousComparableTo(source.selectedExchange!) != null,
         onInvoke: () => unawaited(_openResponseDiff()),
+      ),
+      PaletteAction(
+        id: 'validate-contract',
+        label: 'Validate against OpenAPI contract',
+        group: 'Capture',
+        icon: HtkIcon.certificate,
+        enabled: source?.selectedExchange != null,
+        onInvoke: _openContractDialog,
       ),
       PaletteAction(
         id: 'session-new',
@@ -2013,6 +2027,33 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     });
   }
 
+  /// Open the OpenAPI contract checker for the selected exchange.
+  void _openContractDialog() {
+    final source = _source;
+    final exchange = source?.selectedExchange;
+    if (source == null || exchange == null) return;
+    final requestBytes = source.selectedRequestBodyBytes;
+    final requestBody = requestBytes == null
+        ? null
+        : const Utf8Decoder(allowMalformed: true).convert(requestBytes);
+    setState(() {
+      _contractRequest = ContractRequest(
+        method: exchange.method,
+        url: capturedUrl(
+          host: exchange.host,
+          path: exchange.path,
+          scheme: exchange.scheme.isEmpty ? null : exchange.scheme,
+        ),
+        status: exchange.status,
+        requestHeaders: exchange.requestHeaders,
+        responseHeaders: exchange.responseHeaders,
+        requestBody: requestBody,
+        responseBody: exchange.responseBody,
+      );
+      _contractOpen = true;
+    });
+  }
+
   Future<String> _saveShareReport(
     ShareReport report,
     ShareReportFormat format,
@@ -2255,6 +2296,19 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                 child: ResponseDiffDialog(
                   diff: _diffText!,
                   onClose: () => setState(() => _diffOpen = false),
+                ),
+              ),
+            if (_contractOpen && _contractRequest != null)
+              Positioned.fill(
+                child: OpenApiContractDialog(
+                  request: _contractRequest!,
+                  initialContract: _contract,
+                  initialSource: _contractSource,
+                  onLoaded: (contract, source) => setState(() {
+                    _contract = contract;
+                    _contractSource = source;
+                  }),
+                  onClose: () => setState(() => _contractOpen = false),
                 ),
               ),
           ],
@@ -2891,6 +2945,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           onCompare: source.previousComparableTo(exchange) == null
               ? null
               : () => unawaited(_openResponseDiff()),
+          onContract: _openContractDialog,
         );
       case _InspectorTab.headers:
         return _buildHeaders(source, exchange);
@@ -4245,6 +4300,7 @@ class _OverviewTab extends StatefulWidget {
     this.onShare,
     this.onCopyAs,
     this.onCompare,
+    this.onContract,
   });
 
   final CapturedExchange exchange;
@@ -4252,6 +4308,7 @@ class _OverviewTab extends StatefulWidget {
   final VoidCallback? onShare;
   final VoidCallback? onCopyAs;
   final VoidCallback? onCompare;
+  final VoidCallback? onContract;
 
   @override
   State<_OverviewTab> createState() => _OverviewTabState();
@@ -4338,6 +4395,14 @@ class _OverviewTabState extends State<_OverviewTab> {
                   icon: HtkIcon.rules,
                   kind: HtkButtonKind.quiet,
                   onPressed: widget.onCompare,
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                HtkButton(
+                  key: const ValueKey('openapi-contract'),
+                  label: 'Contract',
+                  icon: HtkIcon.certificate,
+                  kind: HtkButtonKind.quiet,
+                  onPressed: widget.onContract,
                 ),
                 const SizedBox(width: HtkSpace.x2),
                 HtkButton(

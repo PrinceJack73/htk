@@ -1702,6 +1702,38 @@ void main() {
     expect(preview.text, contains('+new'));
   });
 
+  testWidgets('opens the OpenAPI contract dialog', (tester) async {
+    final client = _FakeClient()
+      ..storedExchanges = [
+        StoredExchange(
+          id: 'ex_contract',
+          startedAtUnixMs: Int64(1764342000000),
+          method: 'GET',
+          url: 'https://api.example.com/items',
+          status: 200,
+          durationMs: Int64(12),
+          responseHeaders: [
+            Header(name: 'content-type', value: 'application/json'),
+          ],
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(tester, source);
+    await _openRow(tester);
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+    final contract = find.byKey(const ValueKey('openapi-contract'));
+    await tester.ensureVisible(contract);
+    await tester.tap(contract);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.byKey(const ValueKey('contract-source')), findsOneWidget);
+    expect(find.text('OpenAPI contract'), findsOneWidget);
+  });
+
   testWidgets('renames, exports and deletes a historical session', (
     tester,
   ) async {
