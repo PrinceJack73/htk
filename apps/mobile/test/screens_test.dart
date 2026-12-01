@@ -56,6 +56,64 @@ void main() {
     expect(find.byTooltip('Pause capture'), findsOneWidget);
   });
 
+  testWidgets('session list filters by name and state, and clears', (
+    tester,
+  ) async {
+    final client = FakeCompanionClient(
+      sessions: [
+        testSession(id: 's1', name: 'Desktop capture'),
+        testSession(
+          id: 's2',
+          name: 'Older capture',
+          phase: SessionPhase.closed,
+        ),
+        testSession(
+          id: 's3',
+          name: 'Paused capture',
+          phase: SessionPhase.paused,
+        ),
+      ],
+    );
+    final controller = CompanionController(
+      store: MemoryCompanionStore(testCompanion()),
+      clientFactory: (_) => client,
+    );
+    addTearDown(controller.dispose);
+    await controller.start();
+    await pumpApp(tester, controller);
+
+    final filter = find.byKey(const Key('sessions-filter-field'));
+    expect(filter, findsOneWidget);
+
+    await tester.enterText(filter, 'older');
+    await tester.pump();
+    expect(find.text('Older capture'), findsOneWidget);
+    expect(find.text('Desktop capture'), findsNothing);
+    expect(find.text('Paused capture'), findsNothing);
+
+    await tester.tap(find.byTooltip('Clear session filter'));
+    await tester.pump();
+    expect(find.text('Desktop capture'), findsOneWidget);
+    expect(find.text('Paused capture'), findsOneWidget);
+
+    await tester.enterText(filter, 'paused');
+    await tester.pump();
+    expect(find.text('Paused capture'), findsOneWidget);
+    expect(find.text('Desktop capture'), findsNothing);
+    expect(find.text('Older capture'), findsNothing);
+
+    await tester.enterText(filter, 'nothing-matches');
+    await tester.pump();
+    expect(find.text('No sessions match'), findsOneWidget);
+    expect(find.widgetWithText(HtkButton, 'Clear filter'), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(HtkButton, 'Clear filter'));
+    await tester.pump();
+    expect(find.text('Desktop capture'), findsOneWidget);
+    expect(find.text('Older capture'), findsOneWidget);
+    expect(find.text('Paused capture'), findsOneWidget);
+  });
+
   testWidgets('live list renders rows and new events', (tester) async {
     final client = FakeCompanionClient(
       pages: {
@@ -397,6 +455,65 @@ void main() {
 
     expect(find.text('No matching exchanges'), findsOneWidget);
     expect(find.widgetWithText(HtkButton, 'Clear search'), findsOneWidget);
+  });
+
+  testWidgets('search shows loaded of total and loads the next page', (
+    tester,
+  ) async {
+    final client = FakeCompanionClient();
+    var calls = 0;
+    client.searchHandler = () async {
+      calls++;
+      if (calls == 1) {
+        return ExchangePage(
+          exchanges: [
+            testExchange(id: 'page-1', url: 'https://one.example.com/first'),
+            testExchange(id: 'page-2', url: 'https://two.example.com/second'),
+          ],
+          total: 3,
+        );
+      }
+      return ExchangePage(
+        exchanges: [
+          testExchange(id: 'page-2', url: 'https://two.example.com/second'),
+          testExchange(id: 'page-3', url: 'https://three.example.com/third'),
+        ],
+        total: 3,
+      );
+    };
+    final controller = CompanionController(
+      store: MemoryCompanionStore(testCompanion()),
+      clientFactory: (_) => client,
+    );
+    addTearDown(controller.dispose);
+    await controller.start();
+    final session = controller.sessions.single;
+    await controller.selectSession(session);
+    await pumpScreen(
+      tester,
+      controller,
+      LiveScreen(controller: controller, session: session),
+    );
+
+    await tester.enterText(find.byKey(const Key('live-search-field')), 'page');
+    await tester.tap(find.byTooltip('Search exchanges'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('one.example.com'), findsOneWidget);
+    expect(find.text('two.example.com'), findsOneWidget);
+    expect(find.text('Loaded 2 of 3'), findsOneWidget);
+
+    final loadMore = find.byKey(const Key('load-more-search'));
+    await tester.ensureVisible(loadMore);
+    await tester.pumpAndSettle();
+    await tester.tap(loadMore);
+    await tester.pumpAndSettle();
+
+    expect(client.searchOffsets, [0, 2]);
+    expect(find.text('three.example.com'), findsOneWidget);
+    expect(find.text('two.example.com'), findsOneWidget);
+    expect(find.text('Loaded 3 of 3'), findsOneWidget);
+    expect(find.byKey(const Key('load-more-search')), findsNothing);
   });
 
   testWidgets('session action shares a .har file and reports success', (

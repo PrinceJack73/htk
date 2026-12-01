@@ -310,6 +310,38 @@ class _LiveScreenState extends State<LiveScreen> {
         );
       }
       if (exchanges.isEmpty) {
+        if (controller.searchMoreError != null) {
+          return _scrollable(
+            HtkErrorState(
+              title: 'Could not load more matches',
+              message: controller.searchMoreError!,
+              onRetry: () => controller.loadMoreSearch(),
+            ),
+          );
+        }
+        if (controller.searchHasMore || controller.searchLoadingMore) {
+          return _scrollable(
+            HtkEmptyState(
+              icon: Icons.expand_more_rounded,
+              title: controller.searchErrorsOnly
+                  ? 'No errors on the loaded pages'
+                  : 'No matches on the loaded pages',
+              message: controller.searchErrorsOnly
+                  ? 'Errors are matched on this device within the pages '
+                        'loaded so far. Load the next page to keep looking.'
+                  : 'Load the next page of stored matches to keep looking.',
+              action: HtkButton(
+                key: const Key('load-more-search-empty'),
+                label: controller.searchLoadingMore ? 'Loading…' : 'Load more',
+                icon: Icons.expand_more_rounded,
+                busy: controller.searchLoadingMore,
+                onPressed: controller.searchLoadingMore
+                    ? null
+                    : () => controller.loadMoreSearch(),
+              ),
+            ),
+          );
+        }
         return _scrollable(
           HtkEmptyState(
             icon: Icons.search_off_rounded,
@@ -382,11 +414,67 @@ class _LiveScreenState extends State<LiveScreen> {
 
     return ListView.builder(
       physics: const AlwaysScrollableScrollPhysics(),
-      itemCount: exchanges.length,
+      itemCount: exchanges.length + (searching ? 1 : 0),
       itemBuilder: (context, index) {
+        if (searching && index == exchanges.length) {
+          return _searchFooter(context, controller);
+        }
         final exchange = exchanges[index];
         return _ExchangeRow(exchange: exchange, onTap: () => _open(exchange));
       },
+    );
+  }
+
+  Widget _searchFooter(BuildContext context, CompanionController controller) {
+    final c = HtkTheme.of(context).c;
+    final loaded = controller.searchResults.length;
+    final countLabel = controller.searchErrorsOnly
+        ? '${formatCount(loaded)} errors in '
+              '${formatCount(controller.searchLoadedCount)} matches loaded'
+        : 'Loaded ${formatCount(loaded)} of '
+              '${formatCount(controller.searchTotal)}';
+    final moreError = controller.searchMoreError;
+    final moreLabel = moreError == null ? 'Load more' : 'Retry';
+    return Container(
+      padding: const EdgeInsets.symmetric(
+        horizontal: HtkSpace.x4,
+        vertical: HtkSpace.x3,
+      ),
+      decoration: BoxDecoration(
+        border: Border(top: BorderSide(color: c.hairline)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  countLabel,
+                  style: HtkType.numeric.copyWith(color: c.textTertiary),
+                ),
+              ),
+              if (controller.searchHasMore)
+                HtkButton(
+                  key: const Key('load-more-search'),
+                  label: controller.searchLoadingMore ? 'Loading…' : moreLabel,
+                  icon: Icons.expand_more_rounded,
+                  busy: controller.searchLoadingMore,
+                  onPressed: controller.searchLoadingMore
+                      ? null
+                      : () => controller.loadMoreSearch(),
+                ),
+            ],
+          ),
+          if (moreError != null) ...[
+            const SizedBox(height: HtkSpace.x1),
+            Text(
+              'Could not load more: $moreError',
+              style: HtkType.label.copyWith(color: c.warn),
+            ),
+          ],
+        ],
+      ),
     );
   }
 
@@ -635,6 +723,11 @@ class _StatsBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
     final stats = controller.stats;
+    final searchSummary = controller.searchErrorsOnly
+        ? '${formatCount(controller.searchResults.length)} errors in '
+              '${formatCount(controller.searchLoadedCount)} loaded'
+        : '${formatCount(controller.searchResults.length)} of '
+              '${formatCount(controller.searchTotal)} found';
     return Container(
       padding: const EdgeInsets.symmetric(
         horizontal: HtkSpace.x4,
@@ -660,8 +753,7 @@ class _StatsBar extends StatelessWidget {
           const SizedBox(width: HtkSpace.x3),
           Text(
             controller.isSearchActive
-                ? '${formatCount(controller.searchResults.length)} '
-                      'of ${formatCount(controller.searchTotal)} found'
+                ? searchSummary
                 : '${formatCount(controller.exchanges.length)} in view',
             style: HtkType.numeric.copyWith(color: c.textTertiary),
           ),

@@ -454,8 +454,150 @@ void main() {
 
       expect(controller.searchErrorsOnly, isTrue);
       expect(controller.searchResults.map((view) => view.id), ['bad']);
-      expect(controller.searchTotal, 1);
+      // The server total covers all matches; Errors are filtered locally.
+      expect(controller.searchTotal, 3);
+      expect(controller.searchLoadedCount, 3);
+      expect(controller.searchHasMore, isFalse);
       expect(client.searchStatusClasses.single, 0);
+    });
+
+    test('pages through results, appends and de-duplicates by id', () async {
+      final client = FakeCompanionClient()
+        ..searchResult = ExchangePage(
+          exchanges: [
+            testExchange(id: 'page-1'),
+            testExchange(id: 'page-2'),
+          ],
+          total: 4,
+        );
+      final controller = CompanionController(
+        store: MemoryCompanionStore(testCompanion()),
+        clientFactory: (_) => client,
+      );
+      await controller.start();
+      await controller.selectSession(controller.sessions.single);
+
+      await controller.searchExchanges('paged');
+
+      expect(controller.searchResults.map((view) => view.id), [
+        'page-1',
+        'page-2',
+      ]);
+      expect(controller.searchLoadedCount, 2);
+      expect(controller.searchTotal, 4);
+      expect(controller.searchHasMore, isTrue);
+      expect(client.searchOffsets, [0]);
+      expect(client.searchLimits, [200]);
+
+      client.searchResult = ExchangePage(
+        exchanges: [
+          testExchange(id: 'page-2'),
+          testExchange(id: 'page-3'),
+        ],
+        total: 4,
+      );
+      await controller.loadMoreSearch();
+
+      expect(client.searchOffsets, [0, 2]);
+      expect(controller.searchResults.map((view) => view.id), [
+        'page-1',
+        'page-2',
+        'page-3',
+      ]);
+      expect(controller.searchLoadedCount, 4);
+      expect(controller.searchTotal, 4);
+      expect(controller.searchHasMore, isFalse);
+      expect(controller.searchLoadingMore, isFalse);
+
+      final calls = client.searchCalls;
+      await controller.loadMoreSearch();
+      expect(client.searchCalls, calls);
+    });
+
+    test(
+      'keeps newer results when a load-more response resolves late',
+      () async {
+        final client = FakeCompanionClient()
+          ..searchResult = ExchangePage(
+            exchanges: [testExchange(id: 'first')],
+            total: 2,
+          );
+        final controller = CompanionController(
+          store: MemoryCompanionStore(testCompanion()),
+          clientFactory: (_) => client,
+        );
+        await controller.start();
+        await controller.selectSession(controller.sessions.single);
+        await controller.searchExchanges('paged');
+
+        final pending = Completer<ExchangePage>();
+        client.searchHandler = () => pending.future;
+        final more = controller.loadMoreSearch();
+        expect(controller.searchLoadingMore, isTrue);
+
+        controller.clearSearch();
+        pending.complete(
+          ExchangePage(exchanges: [testExchange(id: 'stale')], total: 2),
+        );
+        await more;
+
+        expect(controller.isSearchActive, isFalse);
+        expect(controller.searchResults, isEmpty);
+        expect(controller.searchLoadingMore, isFalse);
+      },
+    );
+
+    test('pages Errors results and keeps only failures', () async {
+      final client = FakeCompanionClient()
+        ..searchResult = ExchangePage(
+          exchanges: [
+            testExchange(id: 'ok-1', status: 200),
+            testExchange(id: 'bad-1', status: 500),
+            testExchange(id: 'miss-1', status: 0),
+          ],
+          total: 6,
+        );
+      final controller = CompanionController(
+        store: MemoryCompanionStore(testCompanion()),
+        clientFactory: (_) => client,
+      );
+      await controller.start();
+      await controller.selectSession(controller.sessions.single);
+
+      await controller.searchExchanges('', errorsOnly: true);
+      expect(controller.searchResults.map((view) => view.id), ['bad-1']);
+      expect(controller.searchLoadedCount, 3);
+      expect(controller.searchHasMore, isTrue);
+
+      client.searchResult = ExchangePage(
+        exchanges: [
+          testExchange(id: 'ok-2', status: 200),
+          testExchange(id: 'bad-2', status: 404),
+        ],
+        total: 6,
+      );
+      await controller.loadMoreSearch();
+      expect(controller.searchResults.map((view) => view.id), [
+        'bad-1',
+        'bad-2',
+      ]);
+      expect(controller.searchLoadedCount, 5);
+      expect(controller.searchHasMore, isTrue);
+
+      client.searchResult = ExchangePage(
+        exchanges: [testExchange(id: 'ok-3', status: 200)],
+        total: 6,
+      );
+      await controller.loadMoreSearch();
+      expect(controller.searchResults.map((view) => view.id), [
+        'bad-1',
+        'bad-2',
+      ]);
+      expect(controller.searchLoadedCount, 6);
+      expect(controller.searchHasMore, isFalse);
+      expect(client.searchOffsets, [0, 3, 5]);
+      // No filtered page claims the server total as its own count.
+      expect(controller.searchTotal, 6);
     });
 
     test(
@@ -544,6 +686,35 @@ void main() {
       expect(shared, 0);
       expect(controller.harError, contains('unknown session'));
       expect(controller.isExportingHar, isFalse);
+    });
+
+    test('reports building, saving and sharing stages', () async {
+      HarExportStage? stageAtWrite;
+      HarExportStage? stageAtShare;
+      final client = FakeCompanionClient();
+      late final CompanionController controller;
+      controller = CompanionController(
+        store: MemoryCompanionStore(testCompanion()),
+        clientFactory: (_) => client,
+        harWriter: (name, data) async {
+          stageAtWrite = controller.harStage;
+          return '/tmp/$name';
+        },
+        harSharer: (path, subject) async {
+          stageAtShare = controller.harStage;
+        },
+      );
+      await controller.start();
+
+      final pending = controller.shareSessionHar(controller.sessions.single);
+      expect(controller.harStage, HarExportStage.building);
+      expect(controller.harProgressLabel, contains('Building'));
+      await pending;
+
+      expect(stageAtWrite, HarExportStage.saving);
+      expect(stageAtShare, HarExportStage.sharing);
+      expect(controller.harStage, isNull);
+      expect(controller.harProgressLabel, isNull);
     });
   });
 }

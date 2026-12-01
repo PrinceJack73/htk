@@ -15,7 +15,7 @@ class HarFeedbackBanner extends StatelessWidget {
     final c = HtkTheme.of(context).c;
     if (controller.isExportingHar) {
       return HtkBanner(
-        message: 'Building HAR export…',
+        message: controller.harProgressLabel ?? 'Building HAR export…',
         color: c.info,
         spinner: true,
       );
