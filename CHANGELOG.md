@@ -3,6 +3,18 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.1] — 2026-12-01
+
+### Desktop
+
+- **Session & JWT:** the Overview detects JWTs in Authorization/token headers
+  or cookies and shows algorithm, issuer/subject/audience/scopes and expiry
+  (valid/expired/not-yet-valid). **View** opens a local header/payload decoder
+  with Copy; signatures are not verified. Request cookies and Set-Cookie
+  attributes are listed.
+- **Notes & tags:** a per-request note and comma/space-separated tags are
+  persisted in `~/.htk/annotations.json`, with duplicate tags collapsed.
+
 ## [0.10.0] — 2026-12-01
 
 ### Desktop
