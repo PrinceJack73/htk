@@ -200,6 +200,10 @@ abstract class CaptureClient {
     int? status,
   });
   Future<Session> startSession({String name});
+
+  /// Stop the recording session, closing it in the store. An empty
+  /// [sessionId] stops whichever session is active.
+  Future<Session> stopSession({String sessionId});
   Future<Session> pauseSession();
   Future<Session> resumeSession();
   Future<Session> renameSession(String sessionId, String name);
@@ -304,6 +308,14 @@ class HtkClient implements CaptureClient {
   Future<Session> startSession({String name = 'desktop'}) {
     return _stub.startSession(
       StartSessionRequest(name: name),
+      options: _options,
+    );
+  }
+
+  @override
+  Future<Session> stopSession({String sessionId = ''}) {
+    return _stub.stopSession(
+      StopSessionRequest(sessionId: sessionId),
       options: _options,
     );
   }

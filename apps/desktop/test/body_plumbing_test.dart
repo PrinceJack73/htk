@@ -46,6 +46,10 @@ class _FakeClient implements CaptureClient {
       Session(id: 'sess_test', name: name);
 
   @override
+  Future<Session> stopSession({String sessionId = ''}) async =>
+      Session(id: sessionId.isEmpty ? 'sess_test' : sessionId);
+
+  @override
   Future<List<Session>> listSessions({int limit = 20}) async => sessions;
 
   @override
