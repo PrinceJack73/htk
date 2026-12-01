@@ -25,6 +25,8 @@ import '../src/api/api_models.dart';
 import '../src/api/api_secrets.dart';
 import '../src/api/api_workspace.dart';
 import '../src/api/openapi_contract.dart';
+import '../src/auth/cookies.dart';
+import '../src/auth/jwt.dart';
 import '../src/daemon/daemon_launcher.dart';
 import '../src/daemon/daemon_supervisor.dart';
 import '../src/daemon/live_capture.dart';
@@ -60,6 +62,7 @@ import 'sse_event_list.dart';
 import 'rules_overlay.dart';
 import 'paused_overlay.dart';
 import 'code_snippet_dialog.dart';
+import 'jwt_details_dialog.dart';
 import 'openapi_contract_dialog.dart';
 import 'response_diff_dialog.dart';
 import 'share_report_dialog.dart';
@@ -186,6 +189,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   String? _diffText;
   bool _contractOpen = false;
   ContractRequest? _contractRequest;
+  bool _jwtOpen = false;
+  JwtToken? _jwtToken;
   OpenApiContract? _contract;
   String? _contractSource;
   String? _harInitialSource;
@@ -2488,6 +2493,13 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                   onClose: () => setState(() => _contractOpen = false),
                 ),
               ),
+            if (_jwtOpen && _jwtToken != null)
+              Positioned.fill(
+                child: JwtDetailsDialog(
+                  token: _jwtToken!,
+                  onClose: () => setState(() => _jwtOpen = false),
+                ),
+              ),
             if (_mocksOpen)
               Positioned.fill(
                 child: MocksOverlay(
@@ -3143,6 +3155,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
               : () => unawaited(_openResponseDiff()),
           onContract: _openContractDialog,
           onMock: () => unawaited(_mockSelectedResponse()),
+          onViewJwt: (token) => setState(() {
+            _jwtToken = token;
+            _jwtOpen = true;
+          }),
         );
       case _InspectorTab.headers:
         return _buildHeaders(source, exchange);
@@ -4499,6 +4515,7 @@ class _OverviewTab extends StatefulWidget {
     this.onCompare,
     this.onContract,
     this.onMock,
+    this.onViewJwt,
   });
 
   final CapturedExchange exchange;
@@ -4508,6 +4525,7 @@ class _OverviewTab extends StatefulWidget {
   final VoidCallback? onCompare;
   final VoidCallback? onContract;
   final VoidCallback? onMock;
+  final ValueChanged<JwtToken>? onViewJwt;
 
   @override
   State<_OverviewTab> createState() => _OverviewTabState();
@@ -4655,6 +4673,13 @@ class _OverviewTabState extends State<_OverviewTab> {
               _TimelineSection(exchange: exchange),
               const SizedBox(height: HtkSpace.x3),
               _DiagnosisSection(exchange: exchange),
+              if (_hasSessionDetails(exchange)) ...[
+                const SizedBox(height: HtkSpace.x3),
+                _SessionSection(
+                  exchange: exchange,
+                  onViewJwt: widget.onViewJwt,
+                ),
+              ],
             ],
           ),
         ),
@@ -4873,6 +4898,170 @@ class _DiagnosisSection extends StatelessWidget {
                   ),
               ],
             ),
+    );
+  }
+}
+
+bool _hasSessionDetails(CapturedExchange exchange) =>
+    jwtFromHeaders(exchange.requestHeaders) != null ||
+    requestCookies(exchange.requestHeaders).isNotEmpty ||
+    responseCookies(exchange.responseHeaders).isNotEmpty;
+
+class _SessionSection extends StatelessWidget {
+  const _SessionSection({required this.exchange, this.onViewJwt});
+
+  final CapturedExchange exchange;
+  final ValueChanged<JwtToken>? onViewJwt;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final token = jwtFromHeaders(exchange.requestHeaders);
+    final request = requestCookies(exchange.requestHeaders);
+    final response = responseCookies(exchange.responseHeaders);
+    final now = DateTime.now();
+    return _OverviewCard(
+      title: 'Session',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (token != null) ...[
+            Row(
+              children: [
+                Text(
+                  'JWT',
+                  style: HtkType.bodyMedium.copyWith(color: c.textPrimary),
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                Text(
+                  token.algorithm ?? 'unknown alg',
+                  style: HtkType.numeric.copyWith(color: c.textTertiary),
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                Text(
+                  token.expiryLabel(now),
+                  style: HtkType.label.copyWith(
+                    color: token.validityAt(now) == JwtValidity.expired
+                        ? c.danger
+                        : token.validityAt(now) == JwtValidity.notYetValid
+                        ? c.warn
+                        : c.signal,
+                  ),
+                ),
+                const Spacer(),
+                HtkButton(
+                  key: const ValueKey('jwt-view'),
+                  label: 'View',
+                  icon: HtkIcon.certificate,
+                  kind: HtkButtonKind.quiet,
+                  onPressed: onViewJwt == null ? null : () => onViewJwt!(token),
+                ),
+              ],
+            ),
+            if (token.issuer != null || token.subject != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  [
+                    if (token.issuer != null) 'iss ${token.issuer}',
+                    if (token.subject != null) 'sub ${token.subject}',
+                  ].join(' · '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: HtkType.dataStyle.copyWith(
+                    color: c.textTertiary,
+                    fontSize: 11,
+                  ),
+                ),
+              ),
+            if (token.scopes.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  token.scopes.join(' '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: HtkType.label.copyWith(color: c.textSecondary),
+                ),
+              ),
+          ],
+          if (request.isNotEmpty) ...[
+            const SizedBox(height: HtkSpace.x3),
+            Text(
+              'Request cookies',
+              style: HtkType.label.copyWith(color: c.textTertiary),
+            ),
+            for (final cookie in request)
+              _CookieLine(cookie: cookie, color: c.textPrimary),
+          ],
+          if (response.isNotEmpty) ...[
+            const SizedBox(height: HtkSpace.x3),
+            Text(
+              'Response cookies',
+              style: HtkType.label.copyWith(color: c.textTertiary),
+            ),
+            for (final cookie in response)
+              _CookieLine(
+                cookie: cookie,
+                color: cookie.expired ? c.danger : c.textPrimary,
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _CookieLine extends StatelessWidget {
+  const _CookieLine({required this.cookie, required this.color});
+
+  final SessionCookie cookie;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final value = cookie.value.length > 36
+        ? '${cookie.value.substring(0, 36)}…'
+        : cookie.value;
+    return Padding(
+      padding: const EdgeInsets.only(top: 3),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 120,
+            child: Text(
+              cookie.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: HtkType.dataStyle.copyWith(color: color, fontSize: 11),
+            ),
+          ),
+          Expanded(
+            child: Text(
+              value.isEmpty ? '(empty)' : value,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: HtkType.dataStyle.copyWith(
+                color: c.textSecondary,
+                fontSize: 11,
+              ),
+            ),
+          ),
+          if (cookie.flags.isNotEmpty) ...[
+            const SizedBox(width: HtkSpace.x2),
+            Flexible(
+              child: Text(
+                cookie.flags.join(' · '),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: HtkType.label.copyWith(color: c.textTertiary),
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }

@@ -1810,6 +1810,58 @@ void main() {
     expect(store.saved.single.body, '{"ok":true}');
   });
 
+  testWidgets('shows JWT claims and session cookies in Overview', (
+    tester,
+  ) async {
+    String b64(Map<String, dynamic> value) =>
+        base64Url.encode(utf8.encode(jsonEncode(value))).replaceAll('=', '');
+    final jwt =
+        '${b64({'alg': 'HS256', 'typ': 'JWT'})}.'
+        '${b64({'iss': 'https://auth.test', 'sub': 'user-1', 'scope': 'read', 'exp': 4102444800})}.'
+        'signature';
+    final client = _FakeClient()
+      ..storedExchanges = [
+        StoredExchange(
+          id: 'ex_jwt',
+          startedAtUnixMs: Int64(1764342000000),
+          method: 'GET',
+          url: 'https://api.example.com/me',
+          status: 200,
+          durationMs: Int64(12),
+          requestHeaders: [
+            Header(name: 'authorization', value: 'Bearer $jwt'),
+            Header(name: 'cookie', value: 'theme=dark'),
+          ],
+          responseHeaders: [
+            Header(
+              name: 'set-cookie',
+              value: 'sid=abc; Secure; HttpOnly; SameSite=Lax',
+            ),
+          ],
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(tester, source);
+    await _openRow(tester);
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+
+    final view = find.byKey(const ValueKey('jwt-view'));
+    await tester.ensureVisible(view);
+    expect(find.text('JWT'), findsOneWidget);
+    expect(find.text('theme'), findsOneWidget);
+    expect(find.text('sid'), findsOneWidget);
+    expect(find.textContaining('Secure'), findsWidgets);
+
+    await tester.tap(view);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('jwt-claims')), findsOneWidget);
+    expect(find.textContaining('user-1'), findsWidgets);
+  });
+
   testWidgets('renames, exports and deletes a historical session', (
     tester,
   ) async {

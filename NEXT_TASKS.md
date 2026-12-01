@@ -57,6 +57,9 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
   One-click “Import HAR from clipboard” prefills and auto-imports a DevTools
   HAR; Postman/OpenAPI/HAR imports already existed.
 - [ ] **7b. `.http` and Insomnia import** — deferred.
+- [x] **8a. JWT/session inspection** — implemented 2026-12-01.
+  JWT decode/expiry/claims and request/response cookie attributes in Overview.
+- [ ] **8b. Cookie-jar editing and token refresh/rotation helpers** — deferred.
 
 ## P0 — highest daily impact
 
