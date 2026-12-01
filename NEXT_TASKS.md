@@ -51,6 +51,8 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
   rules, and exposes a Mocks panel with toggles/delete/apply.
 - [ ] **5b. Advanced mocks** — deferred: OpenAPI/HAR generation, stateful and
   conditional responses, headless CI mock server.
+- [x] **6. Request chaining and collections** — already implemented; added
+  JUnit XML and SARIF 2.1.0 report exports for CI (2026-12-01).
 
 ## P0 — highest daily impact
 

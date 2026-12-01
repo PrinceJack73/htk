@@ -1318,7 +1318,9 @@ class ApiWorkspaceController extends ChangeNotifier {
   /// download directory. Only this file persists; the run itself lives in
   /// memory. Runs never overwrite each other: an existing timestamp gets a
   /// `-1`, `-2`, … suffix.
-  Future<String> exportRunReport() async {
+  Future<String> exportRunReport({
+    ApiRunReportFormat format = ApiRunReportFormat.json,
+  }) async {
     final current = run;
     if (current == null) {
       throw StateError('Run a collection before exporting a report.');
@@ -1327,26 +1329,34 @@ class ApiWorkspaceController extends ChangeNotifier {
     final separator = Platform.pathSeparator;
     final existing = current.reportPath;
     String path;
-    if (existing != null && File(existing).existsSync()) {
+    if (format == ApiRunReportFormat.json &&
+        existing != null &&
+        File(existing).existsSync()) {
       path = existing;
     } else {
       final base =
           '$directory$separator'
-          '${apiRunReportFileName(current.collectionName, startedAt: current.startedAt)}';
+          '${apiRunReportFileName(current.collectionName, startedAt: current.startedAt, format: format)}';
       path = base;
       var suffix = 0;
       while (File(path).existsSync()) {
         suffix++;
-        path = base.replaceFirst(RegExp(r'\.json$'), '-$suffix.json');
+        path = base.replaceFirst(
+          RegExp(r'\.' + format.extension + r'$'),
+          '-$suffix.${format.extension}',
+        );
       }
     }
     final file = File(path);
     file.parent.createSync(recursive: true);
-    file.writeAsStringSync(
-      const JsonEncoder.withIndent('  ')
-          .convert(current.toJson(secrets: _sessionSecrets)),
-      flush: true,
-    );
+    final content = switch (format) {
+      ApiRunReportFormat.json => const JsonEncoder.withIndent(
+        '  ',
+      ).convert(current.toJson(secrets: _sessionSecrets)),
+      ApiRunReportFormat.junit => current.toJUnitXml(secrets: _sessionSecrets),
+      ApiRunReportFormat.sarif => current.toSarif(secrets: _sessionSecrets),
+    };
+    file.writeAsStringSync(content, flush: true);
     current.reportPath = path;
     current.reportError = null;
     _notify();

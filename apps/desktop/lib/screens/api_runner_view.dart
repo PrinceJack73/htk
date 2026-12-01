@@ -390,27 +390,60 @@ class _ApiRunnerViewState extends State<ApiRunnerView> {
               ),
             ),
           const SizedBox(height: 3),
-          Row(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Expanded(
-                child: Text(
-                  run.reportPath ?? run.reportError ?? 'Report pending',
-                  key: const ValueKey('api-runner-report'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: HtkType.body.copyWith(
-                    color: run.reportError != null ? c.danger : c.textTertiary,
-                    fontSize: 10,
-                  ),
+              Text(
+                run.reportPath ?? run.reportError ?? 'Report pending',
+                key: const ValueKey('api-runner-report'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: HtkType.body.copyWith(
+                  color: run.reportError != null ? c.danger : c.textTertiary,
+                  fontSize: 10,
                 ),
               ),
-              const SizedBox(width: 4),
-              HtkButton(
-                key: const ValueKey('api-runner-export'),
-                label: 'Export',
-                onPressed: run.rows.isEmpty || controllerRunning()
-                    ? null
-                    : () => unawaited(widget.controller.exportRunReport()),
+              const SizedBox(height: 3),
+              Align(
+                alignment: Alignment.centerRight,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    RailButton(
+                      key: const ValueKey('api-runner-export'),
+                      icon: HtkIcon.download,
+                      tooltip: 'Export JSON report',
+                      onTap: run.rows.isEmpty || controllerRunning()
+                          ? null
+                          : () =>
+                                unawaited(widget.controller.exportRunReport()),
+                    ),
+                    RailButton(
+                      key: const ValueKey('api-runner-export-junit'),
+                      icon: HtkIcon.rules,
+                      tooltip: 'Export JUnit XML',
+                      onTap: run.rows.isEmpty || controllerRunning()
+                          ? null
+                          : () => unawaited(
+                              widget.controller.exportRunReport(
+                                format: ApiRunReportFormat.junit,
+                              ),
+                            ),
+                    ),
+                    RailButton(
+                      key: const ValueKey('api-runner-export-sarif'),
+                      icon: HtkIcon.certificate,
+                      tooltip: 'Export SARIF',
+                      onTap: run.rows.isEmpty || controllerRunning()
+                          ? null
+                          : () => unawaited(
+                              widget.controller.exportRunReport(
+                                format: ApiRunReportFormat.sarif,
+                              ),
+                            ),
+                    ),
+                  ],
+                ),
               ),
             ],
           ),

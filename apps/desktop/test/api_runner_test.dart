@@ -619,6 +619,45 @@ void main() {
       expect(jsonDecode(File(path).readAsStringSync())['summary']['passed'], 1);
     });
 
+    test('exports JUnit and SARIF files for CI', () async {
+      final collection = ApiCollection(
+        id: 'col_ci',
+        name: 'CI',
+        items: [
+          _request(
+            'req_ci',
+            '/one',
+            tests: [
+              ApiAssertion(
+                type: ApiAssertionType.status,
+                operator: ApiAssertionOperator.equals,
+                expected: '500',
+              ),
+            ],
+          ),
+        ],
+      );
+      controller.collections = [collection];
+      controller.selectCollection(collection);
+      await controller.startRun();
+
+      final junitPath = await controller.exportRunReport(
+        format: ApiRunReportFormat.junit,
+      );
+      expect(junitPath, endsWith('.xml'));
+      final junit = File(junitPath).readAsStringSync();
+      expect(junit, contains('<testsuite'));
+      expect(junit, contains('<testcase'));
+
+      final sarifPath = await controller.exportRunReport(
+        format: ApiRunReportFormat.sarif,
+      );
+      expect(sarifPath, endsWith('.sarif'));
+      final sarif = jsonDecode(File(sarifPath).readAsStringSync());
+      expect(sarif['version'], '2.1.0');
+      expect(sarif['runs'], isA<List>());
+    });
+
     test('report redacts secrets and auth/cookie text', () async {
       final run = ApiCollectionRun(
         collectionId: 'col',
@@ -683,5 +722,81 @@ void main() {
       // Request headers/body are never copied into a report.
       expect(report, isNot(contains('"headers"')));
     });
+  });
+
+  test('exports JUnit XML and SARIF for CI', () {
+    final run = ApiCollectionRun(
+      collectionId: 'col',
+      collectionName: 'Payments',
+      folderId: null,
+      folderName: null,
+      requestCount: 1,
+      iterations: 1,
+      dataFileName: null,
+      startedAt: DateTime.utc(2026, 12, 1, 12),
+      expectedRows: 1,
+    );
+    final row =
+        ApiRunRow(
+            iteration: 1,
+            requestId: 'req',
+            name: 'create payment',
+            method: 'POST',
+            url: 'https://api.test/pay?token=secret',
+            folderPath: 'Payments',
+          )
+          ..done = true
+          ..status = 500
+          ..durationMs = 12
+          ..error = 'boom';
+    row.assertions = const [
+      ApiTestResult(
+        assertionId: 'a1',
+        name: 'status',
+        passed: false,
+        expected: '200',
+        actual: '500',
+      ),
+    ];
+    run.rows.add(row);
+
+    final junit = run.toJUnitXml();
+    expect(
+      junit,
+      contains('<testsuite name="Payments" tests="1" failures="1"'),
+    );
+    expect(junit, contains('<testcase classname="Payments / Payments"'));
+    expect(junit, contains('create payment'));
+    expect(junit, contains('boom'));
+    expect(junit, contains('expected 200, got 500'));
+
+    final sarif = jsonDecode(run.toSarif()) as Map<String, dynamic>;
+    expect(sarif['version'], '2.1.0');
+    final results = (sarif['runs'] as List).single['results'] as List;
+    expect(results, hasLength(2));
+    expect(results.first['ruleId'], 'htk-api-run-request');
+    expect(
+      (sarif['runs'] as List).single['invocations'][0]['executionSuccessful'],
+      isFalse,
+    );
+    expect(junit, isNot(contains('secret')));
+    expect(run.toSarif(), isNot(contains('secret')));
+
+    expect(
+      apiRunReportFileName(
+        'Payments',
+        startedAt: DateTime.utc(2026, 12, 1, 12, 0, 0),
+        format: ApiRunReportFormat.junit,
+      ),
+      endsWith('.xml'),
+    );
+    expect(
+      apiRunReportFileName(
+        'Payments',
+        startedAt: DateTime.utc(2026, 12, 1, 12, 0, 0),
+        format: ApiRunReportFormat.sarif,
+      ),
+      endsWith('.sarif'),
+    );
   });
 }

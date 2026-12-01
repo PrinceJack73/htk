@@ -13,6 +13,17 @@ import 'api_models.dart';
 import 'api_variables.dart';
 import 'assertions.dart';
 
+enum ApiRunReportFormat {
+  json('json', 'JSON'),
+  junit('xml', 'JUnit XML'),
+  sarif('sarif', 'SARIF');
+
+  const ApiRunReportFormat(this.extension, this.label);
+
+  final String extension;
+  final String label;
+}
+
 // ---------------------------------------------------------------------------
 // Data files (CSV and JSON object arrays)
 // ---------------------------------------------------------------------------
@@ -587,19 +598,169 @@ class ApiCollectionRun {
       ],
     };
   }
+
+  /// JUnit XML for CI test reporters. Failed requests and failed assertions
+  /// become failure elements; request/assertion names, URLs and errors are
+  /// redacted with the same secret list as the JSON report.
+  String toJUnitXml({Iterable<String> secrets = const []}) {
+    String redact(String value) => redactApiRunText(value, secrets);
+    String redactUrl(String value) => _redactRunUrl(redact(value));
+    final totalSeconds =
+        rows.fold<int>(0, (sum, row) => sum + row.durationMs) / 1000;
+    final out = StringBuffer()
+      ..writeln('<?xml version="1.0" encoding="UTF-8"?>')
+      ..writeln(
+        '<testsuite name="${_xmlEscape(redact(collectionName))}" '
+        'tests="${rows.length}" failures="$failed" skipped="0" '
+        'time="${totalSeconds.toStringAsFixed(3)}">',
+      );
+    for (final row in rows) {
+      final failures = <String>[
+        if (row.error.isNotEmpty) redact(row.error),
+        for (final assertion in row.assertions)
+          if (assertion.failed)
+            '${redact(assertion.name)}: expected '
+                '${redact(assertion.expected)}, got ${redact(assertion.actual)}',
+        for (final name in row.missingVariables)
+          'Missing variable ${redact(name)}',
+      ];
+      final classname = row.folderPath.isEmpty
+          ? redact(collectionName)
+          : '${redact(collectionName)} / ${redact(row.folderPath)}';
+      out.writeln(
+        '  <testcase classname="${_xmlEscape(classname)}" '
+        'name="${_xmlEscape(redact(row.name))}" '
+        'time="${(row.durationMs / 1000).toStringAsFixed(3)}">',
+      );
+      if (failures.isNotEmpty) {
+        out.writeln(
+          '    <failure message="${_xmlEscape(failures.first)}">'
+          '${_xmlEscape(failures.join('\n'))}</failure>',
+        );
+      }
+      out
+        ..writeln(
+          '    <system-out>${_xmlEscape('${row.method} ${redactUrl(row.url)}\n'
+          'status=${row.status} iteration=${row.iteration}')}</system-out>',
+        )
+        ..writeln('  </testcase>');
+    }
+    out.writeln('</testsuite>');
+    return out.toString();
+  }
+
+  /// SARIF 2.1.0 for code-scanning/CI dashboards.
+  String toSarif({Iterable<String> secrets = const []}) {
+    String redact(String value) => redactApiRunText(value, secrets);
+    String redactUrl(String value) => _redactRunUrl(redact(value));
+    final results = <Map<String, dynamic>>[];
+    for (final row in rows) {
+      if (row.error.isNotEmpty) {
+        results.add(
+          _sarifResult(
+            ruleId: 'htk-api-run-request',
+            message: '${redact(row.name)}: ${redact(row.error)}',
+            url: redactUrl(row.url),
+            row: row,
+          ),
+        );
+      }
+      for (final assertion in row.assertions) {
+        if (!assertion.failed) continue;
+        results.add(
+          _sarifResult(
+            ruleId: 'htk-api-run-assertion',
+            message:
+                '${redact(row.name)} / ${redact(assertion.name)}: expected '
+                '${redact(assertion.expected)}, got ${redact(assertion.actual)}',
+            url: redactUrl(row.url),
+            row: row,
+          ),
+        );
+      }
+    }
+    return const JsonEncoder.withIndent('  ').convert({
+      'version': '2.1.0',
+      r'$schema': 'https://json.schemastore.org/sarif-2.1.0.json',
+      'runs': [
+        {
+          'tool': {
+            'driver': {
+              'name': 'HTK API Runner',
+              'informationUri': 'https://httptoolkit.com',
+            },
+          },
+          'invocations': [
+            {
+              'executionSuccessful': failed == 0,
+              'startTimeUtc': startedAt.toUtc().toIso8601String(),
+              if (finishedAt != null)
+                'endTimeUtc': finishedAt!.toUtc().toIso8601String(),
+            },
+          ],
+          'results': results,
+        },
+      ],
+    });
+  }
 }
+
+Map<String, dynamic> _sarifResult({
+  required String ruleId,
+  required String message,
+  required String url,
+  required ApiRunRow row,
+}) => {
+  'ruleId': ruleId,
+  'level': 'error',
+  'message': {'text': message},
+  'locations': [
+    {
+      'physicalLocation': {
+        'artifactLocation': {'uri': url},
+        'region': {'startLine': 1},
+      },
+    },
+  ],
+  'properties': {
+    'iteration': row.iteration,
+    'method': row.method,
+    'status': row.status,
+    'request': row.name,
+  },
+};
+
+String _redactRunUrl(String value) => value.replaceAllMapped(
+  RegExp(
+    r'([?&](?:token|secret|password|passwd|api[_-]?key|access[_-]?token|'
+    r'refresh[_-]?token)=)[^&#]+',
+    caseSensitive: false,
+  ),
+  (match) => '${match.group(1)}[redacted]',
+);
+
+String _xmlEscape(String value) => value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
 
 /// Report filename in the download directory.
 ///
 /// The UTC timestamp keeps separate runs from overwriting each other; the
 /// workspace appends `-1`, `-2`, … if two runs start in the same second.
-String apiRunReportFileName(String collectionName, {DateTime? startedAt}) {
+String apiRunReportFileName(
+  String collectionName, {
+  DateTime? startedAt,
+  ApiRunReportFormat format = ApiRunReportFormat.json,
+}) {
   final at = (startedAt ?? DateTime.now()).toUtc();
   String two(int value) => value.toString().padLeft(2, '0');
   final stamp =
       '${at.year.toString().padLeft(4, '0')}${two(at.month)}${two(at.day)}'
       '-${two(at.hour)}${two(at.minute)}${two(at.second)}';
-  return 'htk-run-${safeApiFileName(collectionName)}-$stamp.json';
+  return 'htk-run-${safeApiFileName(collectionName)}-$stamp.${format.extension}';
 }
 
 /// Extracted response values can be credentials too. Rules whose names look
