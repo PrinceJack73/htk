@@ -30,6 +30,12 @@ repeatable workflow.
 
 Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
 
+## Completed
+
+- [x] **1. Redacted shareable bug reports** — implemented 2026-12-01.
+  Selected request → **Share report** → redacted Markdown/HTML preview, Copy,
+  or Save to Downloads.
+
 ## P0 — highest daily impact
 
 ### 1. Redacted shareable bug reports

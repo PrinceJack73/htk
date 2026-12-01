@@ -55,11 +55,13 @@ String shellQuote(String value) => "'${value.replaceAll("'", r"'\''")}'";
 ///  * values containing a single quote or a line break — escaping them would
 ///    make the copied line harder to read and rarely matches user intent.
 ///
-/// The request body is never included.
+/// [body] is included as `--data-raw` when supplied. Callers that share
+/// reports must pass an already-redacted body.
 String buildCurlCommand({
   required String method,
   required String url,
   Map<String, String> headers = const {},
+  String? body,
 }) {
   final buffer = StringBuffer(
     'curl -X ${method.toUpperCase()} ${shellQuote(url)}',
@@ -74,6 +76,9 @@ String buildCurlCommand({
       continue;
     }
     buffer.write(' -H ${shellQuote('$name: $value')}');
+  }
+  if (body != null && body.isNotEmpty) {
+    buffer.write(' --data-raw ${shellQuote(body)}');
   }
   return buffer.toString();
 }

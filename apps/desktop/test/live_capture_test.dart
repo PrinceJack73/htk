@@ -770,6 +770,7 @@ Widget _liveScreen(
   String? viewsPath,
   String? diagnosticsDirectory,
   String? appLogPath,
+  String? shareDirectory,
   MonacoController? bodyController,
   AppShell? appShell,
   DaemonSupervisor? supervisor,
@@ -789,6 +790,7 @@ Widget _liveScreen(
         viewsPath: viewsPath,
         diagnosticsDirectory: diagnosticsDirectory,
         appLogPath: appLogPath,
+        shareDirectory: shareDirectory,
         appShell: appShell,
         daemonSupervisor: supervisor,
         appearance: appearance,
@@ -889,12 +891,19 @@ Future<void> _pumpLive(
   WidgetTester tester,
   LiveCaptureSource source, {
   MonacoController? bodyController,
+  String? shareDirectory,
 }) async {
   tester.view.physicalSize = const Size(1440, 900);
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
-  await tester.pumpWidget(_liveScreen(source, bodyController: bodyController));
+  await tester.pumpWidget(
+    _liveScreen(
+      source,
+      bodyController: bodyController,
+      shareDirectory: shareDirectory,
+    ),
+  );
   await tester.pump();
   await tester.pump();
 }
@@ -1024,23 +1033,26 @@ void main() {
     source.dispose();
   });
 
-  test('does not lose a live event captured during the initial page load', () async {
-    final client = _FakeClient()..storedExchanges = _storedRows(1);
-    client.beforeSessionExchanges = () async {
-      client.controller.add(
-        _started('ex_gap', 'GET', 'https://api.example.com/gap'),
-      );
-      await Future<void>.delayed(Duration.zero);
-    };
-    final source = LiveCaptureSource(client);
-    addTearDown(source.dispose);
+  test(
+    'does not lose a live event captured during the initial page load',
+    () async {
+      final client = _FakeClient()..storedExchanges = _storedRows(1);
+      client.beforeSessionExchanges = () async {
+        client.controller.add(
+          _started('ex_gap', 'GET', 'https://api.example.com/gap'),
+        );
+        await Future<void>.delayed(Duration.zero);
+      };
+      final source = LiveCaptureSource(client);
+      addTearDown(source.dispose);
 
-    await source.start();
+      await source.start();
 
-    expect(source.rows, hasLength(2));
-    expect(source.rows.first.path, '/item/0');
-    expect(source.rows.last.path, '/gap');
-  });
+      expect(source.rows, hasLength(2));
+      expect(source.rows.first.path, '/item/0');
+      expect(source.rows.last.path, '/gap');
+    },
+  );
 
   test('exposes live frame state and forwards injected frames', () async {
     final client = _FakeClient()
@@ -1480,6 +1492,68 @@ void main() {
     stopwatch.stop();
     expect(stopwatch.elapsed, lessThan(const Duration(seconds: 5)));
   });
+
+  testWidgets('shares a redacted report and saves it without secrets', (
+    tester,
+  ) async {
+    final dir = Directory.systemTemp.createTempSync('htk-share-widget-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+
+    final client = _FakeClient()
+      ..storedExchanges = [
+        StoredExchange(
+          id: 'ex_share',
+          startedAtUnixMs: Int64(1764342000000),
+          method: 'POST',
+          url: 'https://api.example.com/items?token=query-secret',
+          status: 500,
+          durationMs: Int64(12),
+          responseBodyBytes: Int64(39),
+          requestHeaders: [
+            Header(name: 'authorization', value: 'Bearer header-secret'),
+            Header(name: 'content-type', value: 'application/json'),
+          ],
+          responseHeaders: [
+            Header(name: 'content-type', value: 'application/json'),
+            Header(name: 'set-cookie', value: 'session=response-secret'),
+          ],
+          responseBody: BlobRef(blobId: 'blob_share', size: Int64(39)),
+        ),
+      ];
+    client.blobs['blob_share'] = Uint8List.fromList(
+      utf8.encode('{"ok":true,"token":"response-token-secret"}'),
+    );
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(tester, source, shareDirectory: dir.path);
+    await _openRow(tester);
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+    final shareButton = find.byKey(const ValueKey('share-report'));
+    await tester.ensureVisible(shareButton);
+    await tester.tap(shareButton);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.byKey(const ValueKey('share-report-preview')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('share-report-save')));
+    await tester.pump();
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 100)),
+    );
+    await tester.pump();
+
+    final files = dir.listSync().whereType<File>().toList();
+    expect(files, hasLength(1));
+    final text = files.single.readAsStringSync();
+    expect(text, contains('# HTK request report'));
+    expect(text, contains('[redacted]'));
+    expect(text, isNot(contains('header-secret')));
+    expect(text, isNot(contains('query-secret')));
+    expect(text, isNot(contains('response-secret')));
+    expect(text, isNot(contains('response-token-secret')));
+  }, timeout: const Timeout(Duration(seconds: 30)));
 
   testWidgets('renames, exports and deletes a historical session', (
     tester,

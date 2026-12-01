@@ -50,12 +50,27 @@ void main() {
       );
     });
 
-    test('uppercases the method and never includes a body', () {
+    test('uppercases the method and omits a body by default', () {
       final command = buildCurlCommand(
         method: 'post',
         url: 'https://api.example.com/items',
       );
       expect(command, "curl -X POST 'https://api.example.com/items'");
+    });
+
+    test('includes a supplied body as --data-raw', () {
+      final command = buildCurlCommand(
+        method: 'POST',
+        url: 'https://api.example.com/items',
+        headers: {'content-type': 'application/json'},
+        body: '{"name":"it\'s"}',
+      );
+      expect(
+        command,
+        "curl -X POST 'https://api.example.com/items' "
+        "-H 'content-type: application/json' "
+        "--data-raw '{\"name\":\"it'\\''s\"}'",
+      );
     });
 
     test('skips hop-by-hop, pseudo and unsafe headers', () {

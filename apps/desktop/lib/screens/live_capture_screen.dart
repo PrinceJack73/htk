@@ -7,7 +7,7 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show Platform;
+import 'dart:io' show Directory, File, Platform;
 import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/services.dart';
@@ -28,6 +28,7 @@ import '../src/daemon/daemon_launcher.dart';
 import '../src/daemon/daemon_supervisor.dart';
 import '../src/daemon/live_capture.dart';
 import '../src/editor/monaco_pane.dart';
+import '../src/share/share_report.dart';
 import '../src/platform/app_shell.dart';
 import '../src/platform/macos_system.dart';
 import '../src/proto/htk.pb.dart';
@@ -50,6 +51,7 @@ import 'frame_list.dart';
 import 'sse_event_list.dart';
 import 'rules_overlay.dart';
 import 'paused_overlay.dart';
+import 'share_report_dialog.dart';
 
 enum _InspectorTab { overview, headers, body, frames, events }
 
@@ -87,6 +89,7 @@ class LiveCaptureScreen extends StatefulWidget {
     this.appearance,
     this.diagnosticsDirectory,
     this.appLogPath,
+    this.shareDirectory,
   });
 
   /// Overridable for tests and for pointing at a different daemon.
@@ -125,6 +128,10 @@ class LiveCaptureScreen extends StatefulWidget {
   /// file so the report is deterministic.
   final String? appLogPath;
 
+  /// Where **Share report** saves Markdown/HTML. Defaults to `~/Downloads`;
+  /// tests point this at a temp directory.
+  final String? shareDirectory;
+
   @override
   State<LiveCaptureScreen> createState() => _LiveCaptureScreenState();
 }
@@ -152,6 +159,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool _orphanProxy = false;
   bool _sessionsOpen = false;
   bool _confirmNewSession = false;
+  bool _shareOpen = false;
+  ShareReport? _shareReport;
   bool _startingDaemon = false;
   bool _restartingDaemon = false;
   String? _restartStatus;
@@ -973,6 +982,14 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         group: 'Sessions',
         enabled: connected,
         onInvoke: () => unawaited(_openSessions()),
+      ),
+      PaletteAction(
+        id: 'share-report',
+        label: 'Share request report',
+        group: 'Capture',
+        icon: HtkIcon.certificate,
+        enabled: source?.selectedExchange != null,
+        onInvoke: () => unawaited(_openShareReport()),
       ),
       PaletteAction(
         id: 'session-new',
@@ -1865,6 +1882,61 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     await _source?.stopSession();
   }
 
+  /// Build a redacted report for the selected exchange and show its preview.
+  ///
+  /// Bodies arrive asynchronously; do not block the action on a slow blob.
+  /// The report notes a body that is still loading instead.
+  Future<void> _openShareReport() async {
+    final source = _source;
+    final exchange = source?.selectedExchange;
+    if (source == null || exchange == null) return;
+
+    if (source.selectedHasRequestBody &&
+        source.selectedRequestBodyBytes == null) {
+      unawaited(source.loadRequestBody());
+    }
+    unawaited(source.loadSelectedResponseBody());
+
+    final requestBytes = source.selectedRequestBodyBytes;
+    final requestBody = requestBytes == null
+        ? null
+        : const Utf8Decoder(allowMalformed: true).convert(requestBytes);
+    final requestNote = source.selectedHasRequestBody && requestBytes == null
+        ? '(request body not loaded)'
+        : null;
+    final responseBody = source.selectedBodyLoading
+        ? '(response body still loading)'
+        : exchange.responseBody;
+    final report = ShareReport.fromExchange(
+      exchange: exchange,
+      sessionLabel: source.sessionLabel,
+      appVersion: htkAppVersion,
+      appBuild: htkAppBuildNumber,
+      platform:
+          '${Platform.operatingSystem} ${Platform.operatingSystemVersion}',
+      requestBody: requestBody ?? requestNote,
+      responseBody: responseBody,
+      generatedAt: DateTime.now(),
+    );
+    setState(() {
+      _shareReport = report;
+      _shareOpen = true;
+    });
+  }
+
+  Future<String> _saveShareReport(
+    ShareReport report,
+    ShareReportFormat format,
+  ) async {
+    final directory = widget.shareDirectory ?? defaultShareDirectory();
+    Directory(directory).createSync(recursive: true);
+    final file = File(
+      '$directory${Platform.pathSeparator}${report.fileName(format)}',
+    );
+    await file.writeAsString(report.textFor(format), flush: true);
+    return file.path;
+  }
+
   /// Start a fresh session. When one is recording, confirm first: stopping it
   /// closes the session's capture even though its rows stay available.
   void _requestNewSession() {
@@ -2072,6 +2144,14 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                   sessionLabel: _source?.sessionLabel ?? '',
                   onCancel: () => setState(() => _confirmNewSession = false),
                   onConfirm: () => unawaited(_startNewSession()),
+                ),
+              ),
+            if (_shareOpen && _shareReport != null)
+              Positioned.fill(
+                child: ShareReportDialog(
+                  report: _shareReport!,
+                  onClose: () => setState(() => _shareOpen = false),
+                  onSave: (format) => _saveShareReport(_shareReport!, format),
                 ),
               ),
           ],
@@ -2703,6 +2783,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         return _OverviewTab(
           exchange: exchange,
           onSendToApi: () => unawaited(_sendCapturedToApi()),
+          onShare: () => unawaited(_openShareReport()),
         );
       case _InspectorTab.headers:
         return _buildHeaders(source, exchange);
@@ -4051,10 +4132,11 @@ class _HeaderTable extends StatelessWidget {
 ///
 /// Copy confirms inline with a small "Copied" tag for ~1.5 s; no snackbars.
 class _OverviewTab extends StatefulWidget {
-  const _OverviewTab({required this.exchange, this.onSendToApi});
+  const _OverviewTab({required this.exchange, this.onSendToApi, this.onShare});
 
   final CapturedExchange exchange;
   final VoidCallback? onSendToApi;
+  final VoidCallback? onShare;
 
   @override
   State<_OverviewTab> createState() => _OverviewTabState();
@@ -4133,6 +4215,14 @@ class _OverviewTabState extends State<_OverviewTab> {
                   icon: HtkIcon.send,
                   kind: HtkButtonKind.quiet,
                   onPressed: widget.onSendToApi,
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                HtkButton(
+                  key: const ValueKey('share-report'),
+                  label: 'Share report',
+                  icon: HtkIcon.certificate,
+                  kind: HtkButtonKind.quiet,
+                  onPressed: widget.onShare,
                 ),
                 const SizedBox(width: HtkSpace.x2),
                 if (_copied) _HeaderTag(label: 'Copied', color: c.signal),

@@ -1000,7 +1000,25 @@ class LiveCaptureSource extends ChangeNotifier {
     }
     notifyListeners();
     if (exchange == null) return;
+    await _loadResponseBody(exchange);
+  }
+
+  /// Fetch the selected response body if it is not in hand. Waits for an
+  /// in-flight fetch instead of starting a second one.
+  Future<void> loadSelectedResponseBody() async {
+    final exchange = _selectedLive;
+    if (exchange == null) return;
+    await _loadResponseBody(exchange);
+  }
+
+  Future<void> _loadResponseBody(_LiveExchange exchange) async {
     if (exchange.responseBlobId == null || exchange.body != null) return;
+    if (exchange.bodyLoading) {
+      while (exchange.bodyLoading && !_disposed) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      return;
+    }
 
     exchange.bodyLoading = true;
     notifyListeners();
