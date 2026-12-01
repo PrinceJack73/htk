@@ -19,6 +19,7 @@ import 'package:flutter/widgets.dart';
 
 import '../design/icons.dart';
 import '../design/primitives.dart';
+import '../design/selectable_text.dart';
 import '../design/tokens.dart';
 import '../src/proto/htk.pb.dart';
 
@@ -437,7 +438,7 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
               style: HtkType.bodyMedium.copyWith(color: c.danger),
             ),
             const SizedBox(height: HtkSpace.x1),
-            Text(
+            HtkSelectableText(
               error,
               style: HtkType.dataStyle.copyWith(color: c.textTertiary),
             ),
@@ -489,7 +490,7 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
+          HtkSelectableText(
             note,
             key: const ValueKey('frame-preview-note'),
             style: HtkType.bodyMedium.copyWith(
@@ -497,7 +498,7 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
             ),
           ),
           const SizedBox(height: HtkSpace.x1),
-          Text(
+          HtkSelectableText(
             detail,
             style: HtkType.body.copyWith(color: c.textTertiary),
           ),
@@ -686,13 +687,13 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
   }
 }
 
-/// Read-only selectable text built directly on [EditableText].
+/// Read-only selectable payload text.
 ///
 /// `SelectableText`/`SelectionArea` live in Material, so this pane cannot use
-/// them. [EditableText] is a widgets-layer primitive: no ink, no theme, no
-/// Material localisations. Hex content is laid out on one line per row so the
-/// offset/hex/ASCII columns stay aligned.
-class _SelectablePayload extends StatefulWidget {
+/// them. [HtkSelectableText] is a widgets-layer primitive: no ink, no theme,
+/// no Material localisations. Hex content is laid out on one line per row so
+/// the offset/hex/ASCII columns stay aligned.
+class _SelectablePayload extends StatelessWidget {
   const _SelectablePayload({
     required this.text,
     required this.style,
@@ -706,42 +707,15 @@ class _SelectablePayload extends StatefulWidget {
   final bool hex;
 
   @override
-  State<_SelectablePayload> createState() => _SelectablePayloadState();
-}
-
-class _SelectablePayloadState extends State<_SelectablePayload> {
-  late final TextEditingController _controller =
-      TextEditingController(text: widget.text);
-  late final FocusNode _focusNode = FocusNode(
-    debugLabel: 'frame-payload',
-    skipTraversal: true,
-  );
-
-  @override
-  void didUpdateWidget(_SelectablePayload oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.text != widget.text) {
-      _controller.text = widget.text;
-    }
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    _focusNode.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
         // Longest line × a slightly generous mono advance. JetBrains Mono at
         // 12.5 px is ~7.5 px per glyph; the extra room avoids clipping.
         var width = constraints.maxWidth;
-        if (widget.hex) {
+        if (hex) {
           var longest = 0;
-          for (final line in widget.text.split('\n')) {
+          for (final line in text.split('\n')) {
             if (line.length > longest) longest = line.length;
           }
           width = math.max(width, longest * 7.6 + 32);
@@ -753,17 +727,10 @@ class _SelectablePayloadState extends State<_SelectablePayload> {
             height: constraints.maxHeight,
             child: Padding(
               padding: const EdgeInsets.all(HtkSpace.x3),
-              child: EditableText(
-                controller: _controller,
-                focusNode: _focusNode,
-                readOnly: true,
-                showCursor: false,
-                maxLines: null,
-                style: widget.style,
-                cursorColor: const Color(0x00000000),
-                backgroundCursorColor: const Color(0x00000000),
-                selectionColor: widget.selectionColor,
-                enableInteractiveSelection: true,
+              child: HtkSelectableText(
+                text,
+                style: style,
+                selectionColor: selectionColor,
               ),
             ),
           ),

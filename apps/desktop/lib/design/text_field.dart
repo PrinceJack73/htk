@@ -75,8 +75,26 @@ class HtkTextField extends StatefulWidget {
   State<HtkTextField> createState() => _HtkTextFieldState();
 }
 
-class _HtkTextFieldState extends State<HtkTextField> {
+class _HtkTextFieldState extends State<HtkTextField>
+    implements TextSelectionGestureDetectorBuilderDelegate {
   FocusNode? _ownedFocus;
+  final GlobalKey<EditableTextState> _editableKey =
+      GlobalKey<EditableTextState>();
+  late final TextSelectionGestureDetectorBuilder _selectionGestures =
+      TextSelectionGestureDetectorBuilder(delegate: this);
+
+  // [EditableText] has no selection gestures of its own (unlike Material's
+  // TextField, which wraps it in these same gestures). Without this delegate
+  // the field only accepted keyboard editing; mouse drag/tap selection was
+  // never recognised.
+  @override
+  GlobalKey<EditableTextState> get editableTextKey => _editableKey;
+
+  @override
+  bool get forcePressEnabled => false;
+
+  @override
+  bool get selectionEnabled => true;
 
   void _handleTapDown(PointerDownEvent event) {
     if (widget.readOnly) return;
@@ -134,9 +152,7 @@ class _HtkTextFieldState extends State<HtkTextField> {
         return KeyEventResult.ignored;
       },
       child: MouseRegion(
-        cursor: widget.readOnly
-            ? SystemMouseCursors.basic
-            : SystemMouseCursors.text,
+        cursor: SystemMouseCursors.text,
         child: Listener(
           behavior: HitTestBehavior.opaque,
           onPointerDown: widget.readOnly ? null : _handleTapDown,
@@ -161,37 +177,45 @@ class _HtkTextFieldState extends State<HtkTextField> {
                             ),
                           ),
                         ),
-                      EditableText(
-                        controller: widget.controller,
-                        focusNode: _focus,
-                        style: style,
-                        textAlign: widget.textAlign,
-                        cursorColor: widget.cursorColor ?? c.signal,
-                        backgroundCursorColor: c.textTertiary,
-                        selectionColor:
-                            widget.selectionColor ??
-                            c.signal.withValues(alpha: 0.25),
-                        readOnly: widget.readOnly,
-                        autofocus: widget.autofocus,
-                        maxLines: widget.maxLines,
-                        textInputAction: widget.maxLines > 1
-                            ? TextInputAction.newline
-                            : TextInputAction.done,
-                        keyboardType: widget.maxLines > 1
-                            ? TextInputType.multiline
-                            : TextInputType.text,
-                        autocorrect: false,
-                        enableSuggestions: false,
-                        scrollPadding: EdgeInsets.zero,
-                        cursorWidth: 1.5,
-                        cursorHeight: 15,
-                        onChanged: widget.onChanged,
-                        onSubmitted: widget.onSubmitted,
-                        onTapOutside: (_) => _focus.unfocus(),
-                        // No selection overlay: it would require an Overlay
-                        // ancestor and Material/Cupertino selection chrome.
-                        // Keyboard selection still works.
-                        enableInteractiveSelection: true,
+                      _selectionGestures.buildGestureDetector(
+                        behavior: HitTestBehavior.translucent,
+                        child: EditableText(
+                          key: _editableKey,
+                          controller: widget.controller,
+                          focusNode: _focus,
+                          style: style,
+                          textAlign: widget.textAlign,
+                          cursorColor: widget.cursorColor ?? c.signal,
+                          backgroundCursorColor: c.textTertiary,
+                          selectionColor:
+                              widget.selectionColor ??
+                              c.signal.withValues(alpha: 0.25),
+                          readOnly: widget.readOnly,
+                          autofocus: widget.autofocus,
+                          maxLines: widget.maxLines,
+                          textInputAction: widget.maxLines > 1
+                              ? TextInputAction.newline
+                              : TextInputAction.done,
+                          keyboardType: widget.maxLines > 1
+                              ? TextInputType.multiline
+                              : TextInputType.text,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          scrollPadding: EdgeInsets.zero,
+                          cursorWidth: 1.5,
+                          cursorHeight: 15,
+                          onChanged: widget.onChanged,
+                          onSubmitted: widget.onSubmitted,
+                          onTapOutside: (_) => _focus.unfocus(),
+                          // Delegate all pointer handling to the selection
+                          // gesture detector above. Otherwise RenderEditable's
+                          // internal tap recognisers win the arena and
+                          // double/triple-click word/line selection never
+                          // reaches the builder (Material's TextField does the
+                          // same).
+                          rendererIgnoresPointer: true,
+                          enableInteractiveSelection: true,
+                        ),
                       ),
                     ],
                   ),

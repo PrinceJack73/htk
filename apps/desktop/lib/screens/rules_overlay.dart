@@ -13,6 +13,7 @@ import 'package:flutter/widgets.dart';
 
 import '../design/icons.dart';
 import '../design/primitives.dart';
+import '../design/selectable_text.dart';
 import '../design/text_field.dart';
 import '../design/tokens.dart';
 import '../src/daemon/htk_client.dart';
@@ -811,13 +812,12 @@ class _RulesOverlayState extends State<RulesOverlay> {
               const HtkLabel('Match tester'),
               const SizedBox(width: HtkSpace.x2),
               Expanded(
-                child: Text(
+                child: HtkSelectableText(
                   patternProblems.isEmpty
                       ? '${matches.length} matching rule'
                             '${matches.length == 1 ? '' : 's'}'
                       : patternProblems.first,
                   maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
                   style: HtkType.numeric.copyWith(
                     color: patternProblems.isEmpty ? c.textTertiary : c.danger,
                   ),
@@ -902,22 +902,20 @@ class _RulesOverlayState extends State<RulesOverlay> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
+                              HtkSelectableText(
                                 match.rule.name.isEmpty
                                     ? 'Untitled rule'
                                     : match.rule.name,
                                 maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
                                 style: HtkType.body.copyWith(
                                   color: active
                                       ? c.textPrimary
                                       : c.textTertiary,
                                 ),
                               ),
-                              Text(
+                              HtkSelectableText(
                                 '${match.status} · ${match.actions}',
                                 maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
                                 style: HtkType.numeric.copyWith(
                                   color: active
                                       ? c.textSecondary
@@ -1315,10 +1313,9 @@ class _RulesOverlayState extends State<RulesOverlay> {
     if (text == null) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.only(top: HtkSpace.x1),
-      child: Text(
+      child: HtkSelectableText(
         text,
         maxLines: 2,
-        overflow: TextOverflow.ellipsis,
         style: HtkType.numeric.copyWith(
           color: problem != null ? c.danger : c.textTertiary,
         ),
