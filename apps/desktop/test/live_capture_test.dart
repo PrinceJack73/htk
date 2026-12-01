@@ -1620,6 +1620,37 @@ void main() {
     expect(text, contains('x'));
   });
 
+  testWidgets('overview shows the timing bar and diagnosis', (tester) async {
+    final client = _FakeClient()
+      ..storedExchanges = [
+        StoredExchange(
+          id: 'ex_timeline',
+          startedAtUnixMs: Int64(1764342000000),
+          method: 'GET',
+          url: 'https://api.example.com/broken',
+          status: 500,
+          durationMs: Int64(42),
+          responseBodyBytes: Int64(11),
+          responseHeaders: [
+            Header(name: 'content-type', value: 'application/json'),
+          ],
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(tester, source);
+    await _openRow(tester);
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+
+    expect(find.text('Timeline'), findsOneWidget);
+    expect(find.text('42 ms total'), findsOneWidget);
+    expect(find.text('Total 42 ms'), findsOneWidget);
+    expect(find.text('Diagnosis'), findsOneWidget);
+    expect(find.text('Server error (500)'), findsOneWidget);
+  });
+
   testWidgets('renames, exports and deletes a historical session', (
     tester,
   ) async {

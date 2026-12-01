@@ -37,6 +37,8 @@ import '../src/ui/appearance.dart';
 import '../src/ui/capture_actions.dart';
 import '../src/ui/capture_filter.dart';
 import '../src/ui/code_snippets.dart';
+import '../src/ui/exchange_diagnosis.dart';
+import '../src/ui/exchange_timeline.dart';
 import '../src/ui/saved_views.dart';
 import '../src/daemon/htk_client.dart';
 import '../src/diagnostics/diagnostics_report.dart';
@@ -4302,17 +4304,26 @@ class _OverviewTabState extends State<_OverviewTab> {
         ),
         const Hairline(),
         Expanded(
-          child: _KeyValueList(
-            entries: [
-              ('Method', exchange.method),
-              // Shown with the same inferred scheme Copy URL uses.
-              ('URL', _url),
-              ('Status', '${exchange.status}'),
-              ('Protocol', exchange.protocol),
-              if (exchange.parentExchangeId.isNotEmpty)
-                ('Pushed by', exchange.parentExchangeId),
-              ('Duration', '${exchange.durationMs} ms'),
-              ('Size', exchange.size),
+          child: ListView(
+            padding: const EdgeInsets.all(HtkSpace.x3),
+            children: [
+              _KeyValueList(
+                entries: [
+                  ('Method', exchange.method),
+                  // Shown with the same inferred scheme Copy URL uses.
+                  ('URL', _url),
+                  ('Status', '${exchange.status}'),
+                  ('Protocol', exchange.protocol),
+                  if (exchange.parentExchangeId.isNotEmpty)
+                    ('Pushed by', exchange.parentExchangeId),
+                  ('Duration', '${exchange.durationMs} ms'),
+                  ('Size', exchange.size),
+                ],
+              ),
+              const SizedBox(height: HtkSpace.x4),
+              _TimelineSection(exchange: exchange),
+              const SizedBox(height: HtkSpace.x3),
+              _DiagnosisSection(exchange: exchange),
             ],
           ),
         ),
@@ -4329,8 +4340,8 @@ class _KeyValueList extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
-    return ListView(
-      padding: const EdgeInsets.all(HtkSpace.x3),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         for (final (key, value) in entries)
           Padding(
@@ -4355,6 +4366,224 @@ class _KeyValueList extends StatelessWidget {
             ),
           ),
       ],
+    );
+  }
+}
+
+class _TimelineSection extends StatelessWidget {
+  const _TimelineSection({required this.exchange});
+
+  final CapturedExchange exchange;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final segments = timelineSegments(exchange);
+    return _OverviewCard(
+      title: 'Timeline',
+      trailing: Text(
+        '${exchange.durationMs} ms total',
+        style: HtkType.numeric.copyWith(color: c.textTertiary),
+      ),
+      child: segments.isEmpty
+          ? Text(
+              'No timing captured for this exchange.',
+              style: HtkType.body.copyWith(color: c.textTertiary),
+            )
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ClipRRect(
+                  borderRadius: const BorderRadius.all(HtkRadius.control),
+                  child: SizedBox(
+                    height: 12,
+                    child: Row(
+                      children: [
+                        for (final segment in segments)
+                          Expanded(
+                            flex: segment.ms.clamp(1, 1 << 20),
+                            child: Container(
+                              color: _phaseColor(c, segment.phase),
+                              alignment: Alignment.center,
+                              child: segment.ms / exchange.durationMs > 0.12
+                                  ? Text(
+                                      '${segment.ms}',
+                                      style: HtkType.pill.copyWith(
+                                        color: c.canvas,
+                                        fontSize: 8,
+                                      ),
+                                    )
+                                  : null,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: HtkSpace.x2),
+                Wrap(
+                  spacing: HtkSpace.x3,
+                  runSpacing: 4,
+                  children: [
+                    for (final segment in segments)
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 7,
+                            height: 7,
+                            decoration: BoxDecoration(
+                              color: _phaseColor(c, segment.phase),
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            '${segment.label} ${segment.ms} ms',
+                            style: HtkType.label.copyWith(
+                              color: c.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                  ],
+                ),
+              ],
+            ),
+    );
+  }
+
+  static Color _phaseColor(HtkPalette c, TimelinePhase phase) =>
+      switch (phase) {
+        TimelinePhase.dns => c.info,
+        TimelinePhase.connect => c.warn,
+        TimelinePhase.tls => c.signal,
+        TimelinePhase.ttfb => c.signal.withValues(alpha: 0.65),
+        TimelinePhase.download => c.textTertiary,
+        TimelinePhase.total => c.info,
+      };
+}
+
+class _DiagnosisSection extends StatelessWidget {
+  const _DiagnosisSection({required this.exchange});
+
+  final CapturedExchange exchange;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final findings = diagnoseExchange(exchange);
+    return _OverviewCard(
+      title: 'Diagnosis',
+      trailing: findings.isEmpty
+          ? null
+          : Text(
+              '${findings.length}',
+              style: HtkType.numeric.copyWith(
+                color:
+                    findings.any(
+                      (finding) => finding.severity == FindingSeverity.error,
+                    )
+                    ? c.danger
+                    : c.warn,
+              ),
+            ),
+      child: findings.isEmpty
+          ? Text(
+              'No obvious issues detected from the captured status, headers '
+              'and body.',
+              style: HtkType.body.copyWith(color: c.textTertiary),
+            )
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final finding in findings)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: HtkSpace.x2),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Container(
+                          width: 7,
+                          height: 7,
+                          margin: const EdgeInsets.only(top: 5),
+                          decoration: BoxDecoration(
+                            color: switch (finding.severity) {
+                              FindingSeverity.info => c.info,
+                              FindingSeverity.warning => c.warn,
+                              FindingSeverity.error => c.danger,
+                            },
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: HtkSpace.x2),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                finding.title,
+                                style: HtkType.bodyMedium.copyWith(
+                                  color: c.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              HtkSelectableText(
+                                finding.detail,
+                                style: HtkType.body.copyWith(
+                                  color: c.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+    );
+  }
+}
+
+class _OverviewCard extends StatelessWidget {
+  const _OverviewCard({
+    required this.title,
+    required this.child,
+    this.trailing,
+  });
+
+  final String title;
+  final Widget child;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Container(
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      decoration: BoxDecoration(
+        color: c.surface,
+        border: Border.all(color: c.hairline),
+        borderRadius: const BorderRadius.all(HtkRadius.panel),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Text(
+                title,
+                style: HtkType.label.copyWith(color: c.textSecondary),
+              ),
+              const Spacer(),
+              ?trailing,
+            ],
+          ),
+          const SizedBox(height: HtkSpace.x2),
+          child,
+        ],
+      ),
     );
   }
 }

@@ -18,6 +18,11 @@ class CapturedExchange {
     this.parentExchangeId = '',
     required this.size,
     required this.durationMs,
+    this.dnsMs = 0,
+    this.connectMs = 0,
+    this.tlsMs = 0,
+    this.ttfbMs = 0,
+    this.downloadMs = 0,
     required this.requestHeaders,
     required this.responseHeaders,
     required this.responseBody,
@@ -45,6 +50,14 @@ class CapturedExchange {
   final String parentExchangeId;
   final String size;
   final int durationMs;
+
+  /// Upstream timing breakdown when the live daemon reports it. Stored
+  /// sessions from older builds may only have [durationMs].
+  final int dnsMs;
+  final int connectMs;
+  final int tlsMs;
+  final int ttfbMs;
+  final int downloadMs;
   final Map<String, String> requestHeaders;
   final Map<String, String> responseHeaders;
   final String responseBody;

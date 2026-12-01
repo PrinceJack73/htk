@@ -37,6 +37,8 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
   or Save to Downloads.
 - [x] **2. “Copy as…” snippets and tests** — implemented 2026-12-01.
   cURL, HTTPie, fetch, Python, Go, Rust, raw HTTP, pytest, Jest and Go test.
+- [x] **3a. Timeline and diagnosis** — implemented 2026-12-01.
+  Phase timing bar and plain-language failure hints in Overview.
 
 ## P0 — highest daily impact
 

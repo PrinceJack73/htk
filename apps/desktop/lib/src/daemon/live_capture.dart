@@ -37,6 +37,11 @@ class _LiveExchange {
   Map<String, String> trailers = const {};
   int status = 0;
   int durationMs = 0;
+  int dnsMs = 0;
+  int connectMs = 0;
+  int tlsMs = 0;
+  int ttfbMs = 0;
+  int downloadMs = 0;
   int responseBytes = 0;
   Map<String, String> requestHeaders = const {};
   Map<String, String> responseHeaders = const {};
@@ -1119,9 +1124,21 @@ class LiveCaptureSource extends ChangeNotifier {
         exchange.status = completed.statusCode;
         exchange.requestTrailers = _toMap(completed.requestTrailers);
         exchange.trailers = _toMap(completed.trailers);
-        exchange.durationMs = completed.hasTiming()
-            ? completed.timing.ttfbMs
-            : exchange.durationMs;
+        if (completed.hasTiming()) {
+          final timing = completed.timing;
+          exchange.dnsMs = timing.dnsMs;
+          exchange.connectMs = timing.connectMs;
+          exchange.tlsMs = timing.tlsMs;
+          exchange.ttfbMs = timing.ttfbMs;
+          exchange.downloadMs = timing.downloadMs;
+          final total =
+              timing.dnsMs +
+              timing.connectMs +
+              timing.tlsMs +
+              timing.ttfbMs +
+              timing.downloadMs;
+          exchange.durationMs = total > 0 ? total : exchange.durationMs;
+        }
         exchange.responseBytes = completed.responseBodyBytes.toInt();
         final blobId = completed.hasResponseBody()
             ? completed.responseBody.blobId
@@ -1183,6 +1200,11 @@ class LiveCaptureSource extends ChangeNotifier {
       trailers: exchange.trailers,
       size: exchange.responseBytes > 0 ? _bytes(exchange.responseBytes) : '—',
       durationMs: exchange.durationMs,
+      dnsMs: exchange.dnsMs,
+      connectMs: exchange.connectMs,
+      tlsMs: exchange.tlsMs,
+      ttfbMs: exchange.ttfbMs,
+      downloadMs: exchange.downloadMs,
       requestHeaders: exchange.requestHeaders,
       responseHeaders: exchange.responseHeaders,
       responseBody: exchange.body ?? '',
