@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.security.KeyChain
+import android.util.Log
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -109,7 +110,10 @@ class MainActivity : FlutterActivity() {
             result.success(false)
             return
         }
-        maybeRequestNotificationPermission()
+        // Do NOT request POST_NOTIFICATIONS here. The permission dialog can
+        // cancel or race the VPN consent activity, which then returns
+        // RESULT_CANCELED without ever showing the VPN prompt. Request it
+        // after the VPN dialog has finished instead.
         val consent = VpnService.prepare(this)
         if (consent == null) {
             result.success(true)
@@ -121,6 +125,7 @@ class MainActivity : FlutterActivity() {
         }
         pendingVpn = result
         try {
+            Log.i("HTK", "Opening Android VPN consent dialog")
             @Suppress("DEPRECATION")
             startActivityForResult(consent, REQUEST_VPN)
         } catch (failure: Exception) {
@@ -206,7 +211,12 @@ class MainActivity : FlutterActivity() {
         if (requestCode == REQUEST_VPN) {
             val pending = pendingVpn
             pendingVpn = null
-            pending?.success(resultCode == Activity.RESULT_OK)
+            val granted = resultCode == Activity.RESULT_OK
+            Log.i("HTK", "VPN consent result: granted=$granted resultCode=$resultCode")
+            // Now that the VPN dialog has closed, it is safe to ask for the
+            // notification permission needed by the foreground service.
+            if (granted) maybeRequestNotificationPermission()
+            pending?.success(granted)
             return
         }
         @Suppress("DEPRECATION")
