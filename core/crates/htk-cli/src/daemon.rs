@@ -4254,6 +4254,46 @@ mod tests {
         addr
     }
 
+    /// One-request HTTP/1.0 origin. It sends a length-framed response and
+    /// closes without a `Connection` header, which is exactly how a plain
+    /// `python3 -m http.server` behaves. The proxy must not reuse this socket.
+    async fn start_http10_origin(body: &'static str) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("origin bind");
+        let addr = listener.local_addr().expect("origin addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 4096];
+                    let mut head = Vec::new();
+                    loop {
+                        match stream.read(&mut buffer).await {
+                            Ok(0) => return,
+                            Ok(bytes) => {
+                                head.extend_from_slice(&buffer[..bytes]);
+                                if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    let response = format!(
+                        "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
     /// One-request TLS origin signed by the same test CA. The proxy trusts it
     /// through `upstream_tls`, so a CONNECT tunnel can reach it end to end.
     async fn start_tls_origin(ca: Arc<htk_core::Ca>, body: &'static str) -> SocketAddr {
@@ -4464,6 +4504,28 @@ mod tests {
         String::from_utf8_lossy(&response).to_string()
     }
 
+    /// Plain absolute-form GET directly through the proxy, one client
+    /// connection per call, returning the complete response text.
+    async fn proxy_http_get(proxy: SocketAddr, origin: SocketAddr, path: &str) -> String {
+        let mut client = TcpStream::connect(proxy).await.expect("proxy connect");
+        let request = format!(
+            "GET http://127.0.0.1:{}{path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            origin.port(),
+            origin.port()
+        );
+        client
+            .write_all(request.as_bytes())
+            .await
+            .expect("proxy request");
+        client.flush().await.expect("proxy flush");
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("proxy response");
+        String::from_utf8_lossy(&response).to_string()
+    }
+
     #[test]
     fn tunnel_limiter_is_per_device_and_releases_permits() {
         let manager = TunnelManager::new(2, Duration::from_secs(1));
@@ -4573,6 +4635,42 @@ mod tests {
                 .expect("authorized"),
             )
             .await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn http_10_close_origin_does_not_poison_the_upstream_pool() {
+        htk_core::init_crypto();
+        let dir = test_dir("http10-pool");
+        let ca_dir = dir.join("ca");
+        let ca = Arc::new(htk_core::Ca::load_or_create(&ca_dir).expect("ca"));
+        let ca_path = ca_dir.join("ca.pem");
+        let proxy_addr = start_tunnel_proxy(Arc::clone(&ca), &ca_path, &dir).await;
+        // A plain python3 -m http.server sends HTTP/1.0 + Content-Length and
+        // closes without advertising `Connection: close`.
+        let origin = start_http10_origin("hello http/1.0").await;
+
+        // Two concurrent waves are enough: the first fills the pool with
+        // already-closed sockets, the second used to hit a stale socket after
+        // a single retry and return 502.
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(8));
+        let mut tasks = Vec::new();
+        for index in 0..48 {
+            let semaphore = Arc::clone(&semaphore);
+            tasks.push(tokio::spawn(async move {
+                let _permit = semaphore.acquire().await.expect("semaphore");
+                proxy_http_get(proxy_addr, origin, &format!("/?i={index}")).await
+            }));
+        }
+        for (index, task) in tasks.into_iter().enumerate() {
+            let response = task.await.expect("proxy task");
+            assert!(
+                response.starts_with("HTTP/1.0 200") || response.starts_with("HTTP/1.1 200"),
+                "request {index} failed: {}",
+                response.chars().take(200).collect::<String>()
+            );
+            assert!(response.ends_with("hello http/1.0"), "{response}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

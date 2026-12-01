@@ -46,6 +46,10 @@ class _FakeClient implements CaptureClient {
   /// the whole fixture so older tests can seed large lists directly.
   bool paginateSessions = false;
   final List<int> sessionOffsets = [];
+
+  /// Fired once from [sessionExchanges], before the page returns. Lets a test
+  /// emit a live event while the initial page is in flight.
+  Future<void> Function()? beforeSessionExchanges;
   int statusFailures = 0;
   int statusCalls = 0;
   int startSessionCalls = 0;
@@ -209,6 +213,11 @@ class _FakeClient implements CaptureClient {
     int limit = 500,
   }) async {
     sessionOffsets.add(offset);
+    final hook = beforeSessionExchanges;
+    if (hook != null) {
+      beforeSessionExchanges = null;
+      await hook();
+    }
     if (!paginateSessions) {
       return SessionExchangePage(
         exchanges: storedExchanges,
@@ -1013,6 +1022,24 @@ void main() {
     expect(client.paused, isFalse);
 
     source.dispose();
+  });
+
+  test('does not lose a live event captured during the initial page load', () async {
+    final client = _FakeClient()..storedExchanges = _storedRows(1);
+    client.beforeSessionExchanges = () async {
+      client.controller.add(
+        _started('ex_gap', 'GET', 'https://api.example.com/gap'),
+      );
+      await Future<void>.delayed(Duration.zero);
+    };
+    final source = LiveCaptureSource(client);
+    addTearDown(source.dispose);
+
+    await source.start();
+
+    expect(source.rows, hasLength(2));
+    expect(source.rows.first.path, '/item/0');
+    expect(source.rows.last.path, '/gap');
   });
 
   test('exposes live frame state and forwards injected frames', () async {

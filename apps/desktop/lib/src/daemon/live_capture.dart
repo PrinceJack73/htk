@@ -389,13 +389,10 @@ class LiveCaptureSource extends ChangeNotifier {
     _sessionLoaded = 0;
     _resetRows();
 
-    final page = await client.sessionExchanges(id, offset: 0, limit: 500);
-    for (final exchange in page.exchanges) {
-      _applyStored(exchange);
-    }
-    sessionTotal = page.total;
-    _sessionLoaded = page.exchanges.length;
-
+    // Subscribe before the page fetch. A request captured between the page
+    // query and the stream subscription would otherwise be stored but missing
+    // from the live view until the user reloaded. Page rows are prepended so
+    // any events already delivered stay at the newer end of the list.
     if (subscribe && id == activeSessionId) {
       _subscription = client
           .events(sessionId: id)
@@ -418,6 +415,17 @@ class LiveCaptureSource extends ChangeNotifier {
               _scheduleReconnect();
             },
           );
+    }
+
+    try {
+      final page = await client.sessionExchanges(id, offset: 0, limit: 500);
+      _prependStored(page.exchanges);
+      sessionTotal = page.total;
+      _sessionLoaded = page.exchanges.length;
+    } catch (_) {
+      await _subscription?.cancel();
+      _subscription = null;
+      rethrow;
     }
     notifyListeners();
   }
@@ -463,18 +471,23 @@ class LiveCaptureSource extends ChangeNotifier {
   /// Insert [stored] (oldest first) at the top of the list, never duplicating
   /// a row that is already loaded. The selected row keeps its identity.
   int _prependStored(List<StoredExchange> stored) {
-    var added = 0;
-    for (final item in stored.reversed) {
+    // Build the prefix once: inserting each row at index 0 is quadratic for
+    // large pages (and the 50k-row fixture loads in one call).
+    final newIds = <String>[];
+    final newRows = <CapturedExchange>[];
+    for (final item in stored) {
       if (_exchanges.containsKey(item.id)) continue;
       final exchange = _fromStored(item);
       _exchanges[exchange.id] = exchange;
-      _order.insert(0, exchange.id);
-      _rows.insert(0, _rowFor(exchange));
-      added++;
+      newIds.add(exchange.id);
+      newRows.add(_rowFor(exchange));
     }
+    final added = newIds.length;
     if (added == 0) return 0;
-    _reindex();
+    _order.insertAll(0, newIds);
+    _rows.insertAll(0, newRows);
     if (selected >= 0) selected += added;
+    _reindex();
     _revision++;
     return added;
   }

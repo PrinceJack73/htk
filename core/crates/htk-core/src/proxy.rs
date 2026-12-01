@@ -689,8 +689,15 @@ where
         // bodyless GET/HEAD.
         let mut attempt = 0u8;
         let mut force_h1 = !tls || is_upgrade;
+        // After a pooled socket fails, retry on a fresh connection: taking
+        // another idle socket can fail the same way and exhaust the retry.
+        let mut force_fresh = false;
         (upstream, response_head, response_leftover) = loop {
-            let pooled = config.pool.take(&key);
+            let pooled = if force_fresh {
+                None
+            } else {
+                config.pool.take(&key)
+            };
             let from_pool = pooled.is_some();
             let negotiated = match pooled {
                 Some(upstream) => Negotiated::H1(upstream),
@@ -772,6 +779,7 @@ where
                         Ok(Err(err)) => {
                             if from_pool && attempt == 0 && body.is_empty() {
                                 attempt += 1;
+                                force_fresh = true;
                                 continue;
                             }
                             return fail_upstream(client, err).await;
@@ -785,6 +793,7 @@ where
                 Err(err) => {
                     if from_pool && attempt == 0 {
                         attempt += 1;
+                        force_fresh = true;
                         continue;
                     }
                     return fail_upstream(client, err).await;
@@ -802,8 +811,14 @@ where
     }
     let original_content_type = header(&response_headers, "content-type");
     actions.apply_response_headers(&matched, &mut response_headers);
-    let upstream_close = header(&response_headers, "connection")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("close"));
+    let connection_header = header(&response_headers, "connection")
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    // HTTP/1.0 defaults to closing. Only an explicit keep-alive makes that
+    // socket reusable; otherwise the next request would write into a socket
+    // the origin has already closed.
+    let upstream_close = connection_header.contains("close")
+        || (response_is_http_1_0(&response_head) && !connection_header.contains("keep-alive"));
 
     if is_upgrade && status == 101 {
         client.write_all(response_head.as_bytes()).await?;
@@ -3217,8 +3232,13 @@ pub(crate) async fn open_streaming(
 
     let mut attempt = 0u8;
     let mut force_h1 = !tls;
+    let mut force_fresh = false;
     loop {
-        let pooled = config.pool.take(&key);
+        let pooled = if force_fresh {
+            None
+        } else {
+            config.pool.take(&key)
+        };
         let from_pool = pooled.is_some();
         let negotiated = match pooled {
             Some(upstream) => Negotiated::H1(upstream),
@@ -3284,6 +3304,7 @@ pub(crate) async fn open_streaming(
                         // just failed at the transport level.
                         if from_pool && attempt == 0 {
                             attempt += 1;
+                            force_fresh = true;
                             continue;
                         }
                         return Err(error.into());
@@ -3994,6 +4015,13 @@ fn parse_request_line(head: &str) -> Result<(String, String, String)> {
     let target = parts.next().ok_or_else(|| anyhow!("missing target"))?;
     let version = parts.next().unwrap_or("HTTP/1.1");
     Ok((method.to_string(), target.to_string(), version.to_string()))
+}
+
+fn response_is_http_1_0(head: &str) -> bool {
+    head.lines()
+        .next()
+        .and_then(|line| line.split_whitespace().next())
+        .is_some_and(|version| version.eq_ignore_ascii_case("HTTP/1.0"))
 }
 
 pub(crate) fn parse_status_line(head: &str) -> Result<(u16, Vec<(String, String)>)> {
