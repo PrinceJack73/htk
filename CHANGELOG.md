@@ -3,7 +3,29 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.9.1] — 2026-12-01
+
+### Desktop
+
+- API fields now highlight `{{variables}}` inline and show a hover preview with
+  the value and scope (request/environment/collection/globals); secrets stay
+  masked as `••••`, undefined names are marked, escaped `\{{name}}` stays
+  literal, and Monaco gets decorations/hover for JSON/raw/GraphQL.
+- Restored mouse drag text selection everywhere: HtkTextField (single/multi
+  line, double-click word, triple-click line, Cmd/Ctrl+A/C/X/V), body
+  Raw/Hex/pretty text, JSON tree scalars, headers, overview values, frame
+  payloads, paused/rules previews and API response text.
+
+### Companion
+
+- Fixed the Android VPN permission prompt: notification permission is requested
+  only after the VPN consent dialog returns, so the consent dialog is no longer
+  cancelled by the permission activity.
+- 0.2.1 companion APK includes the fix; Android capture verified on an emulator
+  (dialog → consent → proxy-only VPN → traffic captured by the desktop daemon).
+
 ## [0.9.0] — 2026-11-30
+
 
 ### Mobile capture
 

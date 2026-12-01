@@ -1,7 +1,7 @@
 name: htk_companion
 description: "HTK Companion — remote mobile capture for the HTK debugging proxy."
 publish_to: 'none'
-version: 0.2.0+2
+version: 0.2.1+3
 
 environment:
   sdk: ^3.14.0
