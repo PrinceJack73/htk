@@ -4900,6 +4900,10 @@ void main() {
     expect(find.text('127.0.0.1:8081'), findsOneWidget);
     expect(find.text('127.0.0.1:8443'), findsWidgets);
     expect(find.text('HTTP/3 (QUIC)'), findsOneWidget);
+    expect(find.text('AI assist (optional)'), findsOneWidget);
+    expect(find.byKey(const ValueKey('settings-ai-enabled')), findsOneWidget);
+    expect(find.byKey(const ValueKey('settings-ai-base-url')), findsOneWidget);
+    expect(find.byKey(const ValueKey('settings-ai-key')), findsOneWidget);
     expect(rail('rail-settings').selected, isTrue);
 
     await tester.tap(find.byKey(const ValueKey('rail-capture')));

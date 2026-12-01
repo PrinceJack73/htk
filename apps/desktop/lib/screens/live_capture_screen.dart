@@ -20,6 +20,7 @@ import '../design/selectable_text.dart';
 import '../design/text_field.dart';
 import '../design/tokens.dart';
 import '../design/tooltip.dart';
+import '../src/ai/ai_assist_settings.dart';
 import '../src/app_version.dart';
 import '../src/api/api_models.dart';
 import '../src/api/api_secrets.dart';
@@ -204,6 +205,11 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool _jwtOpen = false;
   JwtToken? _jwtToken;
   CapturedExchange? _explainExchange;
+  late final AiAssistSettingsStore _aiSettingsStore = AiAssistSettingsStore(
+    secrets: _shell.canStoreSecrets
+        ? KeychainSecretStore(_shell)
+        : MemorySecretStore(),
+  );
   OpenApiContract? _contract;
   String? _contractSource;
   String? _harInitialSource;
@@ -2602,6 +2608,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
               Positioned.fill(
                 child: ExchangeExplainerDialog(
                   exchange: _explainExchange!,
+                  aiStore: _aiSettingsStore,
                   onClose: () => setState(() => _explainExchange = null),
                 ),
               ),
@@ -5849,6 +5856,16 @@ class _SettingsPageState extends State<_SettingsPage> {
   final _h3Listen = TextEditingController();
   final _upstreamCas = TextEditingController();
   final _maxBodyBytes = TextEditingController();
+  final _aiBaseUrl = TextEditingController();
+  final _aiModel = TextEditingController();
+  final _aiKey = TextEditingController();
+  bool _aiEnabled = false;
+  bool _aiKeyStored = false;
+  bool _aiLoading = false;
+  bool _aiSaving = false;
+  String? _aiStatus;
+  String? _aiError;
+  late final AiAssistSettingsStore _aiStore;
   bool _h3Svcb = true;
   bool _h3ZeroRtt = true;
   bool _h3Push = true;
@@ -5864,9 +5881,15 @@ class _SettingsPageState extends State<_SettingsPage> {
   void initState() {
     super.initState();
     _apply(AppSettings.defaults);
+    _aiStore = AiAssistSettingsStore(
+      secrets: widget.shell.canStoreSecrets
+          ? KeychainSecretStore(widget.shell)
+          : MemorySecretStore(),
+    );
     widget.shell.addListener(_onShellChanged);
     unawaited(widget.shell.refresh());
     unawaited(_load());
+    unawaited(_loadAi());
   }
 
   void _onShellChanged() {
@@ -5886,6 +5909,9 @@ class _SettingsPageState extends State<_SettingsPage> {
       _h3Listen,
       _upstreamCas,
       _maxBodyBytes,
+      _aiBaseUrl,
+      _aiModel,
+      _aiKey,
     ]) {
       controller.dispose();
     }
@@ -5929,6 +5955,97 @@ class _SettingsPageState extends State<_SettingsPage> {
         _loading = false;
         _error = 'Could not load settings: $exception';
       });
+    }
+  }
+
+  Future<void> _loadAi() async {
+    setState(() {
+      _aiLoading = true;
+      _aiError = null;
+    });
+    try {
+      final settings = await _aiStore.load();
+      final key = await _aiStore.readKey();
+      if (!mounted) return;
+      setState(() {
+        _aiBaseUrl.text = settings.baseUrl;
+        _aiModel.text = settings.model;
+        _aiEnabled = settings.enabled;
+        _aiKeyStored = key != null && key.trim().isNotEmpty;
+        _aiKey.text = '';
+        _aiLoading = false;
+        _aiStatus = null;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _aiLoading = false;
+        _aiError = 'Could not load AI settings: $error';
+      });
+    }
+  }
+
+  Future<void> _saveAi() async {
+    if (_aiSaving) return;
+    final settings = AiAssistSettings(
+      enabled: _aiEnabled,
+      baseUrl: _aiBaseUrl.text.trim(),
+      model: _aiModel.text.trim(),
+    );
+    final problem = settings.validate();
+    if (problem != null) {
+      setState(() {
+        _aiError = problem;
+        _aiStatus = null;
+      });
+      return;
+    }
+    setState(() {
+      _aiSaving = true;
+      _aiError = null;
+      _aiStatus = null;
+    });
+    try {
+      await _aiStore.save(settings);
+      final key = _aiKey.text.trim();
+      var stored = _aiKeyStored;
+      if (key.isNotEmpty) {
+        stored = await _aiStore.writeKey(key);
+        if (!stored) {
+          throw const FormatException(
+            'The Keychain did not accept the API key.',
+          );
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _aiSaving = false;
+        _aiKeyStored = stored;
+        _aiKey.text = '';
+        _aiStatus = 'AI settings saved.';
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _aiSaving = false;
+        _aiError = 'Could not save AI settings: $error';
+      });
+    }
+  }
+
+  Future<void> _clearAiKey() async {
+    try {
+      await _aiStore.clearKey();
+      if (!mounted) return;
+      setState(() {
+        _aiKeyStored = false;
+        _aiKey.text = '';
+        _aiStatus = 'API key removed.';
+        _aiError = null;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _aiError = 'Could not remove the API key: $error');
     }
   }
 
@@ -6255,6 +6372,106 @@ class _SettingsPageState extends State<_SettingsPage> {
                         ),
                       ],
                       const SizedBox(height: HtkSpace.x4),
+                      Row(
+                        children: [
+                          Text(
+                            'AI assist (optional)',
+                            style: HtkType.title.copyWith(color: c.textPrimary),
+                          ),
+                          const Spacer(),
+                          if (_aiLoading)
+                            Text(
+                              'Loading…',
+                              style: HtkType.numeric.copyWith(
+                                color: c.textTertiary,
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Local explain always works offline. Enabling a model '
+                        'provider sends only the redacted explanation, after a '
+                        'preview and explicit Send. The API key is stored in '
+                        'the macOS Keychain; the URL and model live in '
+                        '~/.htk/ai_assist.json.',
+                        style: HtkType.body.copyWith(color: c.textTertiary),
+                      ),
+                      const SizedBox(height: HtkSpace.x3),
+                      _SettingsToggle(
+                        key: const ValueKey('settings-ai-enabled'),
+                        label: 'Enable model assist',
+                        hint: 'Off by default; every send shows a preview',
+                        value: _aiEnabled,
+                        enabled: !_aiLoading && !_aiSaving,
+                        onChanged: (value) =>
+                            setState(() => _aiEnabled = value),
+                      ),
+                      _SettingsField(
+                        key: const ValueKey('settings-ai-base-url'),
+                        label: 'Provider base URL',
+                        hint:
+                            'OpenAI-compatible, e.g. https://api.openai.com/v1',
+                        controller: _aiBaseUrl,
+                        enabled: !_aiLoading && !_aiSaving,
+                      ),
+                      _SettingsField(
+                        key: const ValueKey('settings-ai-model'),
+                        label: 'Model',
+                        hint: 'Required when model assist is enabled',
+                        controller: _aiModel,
+                        enabled: !_aiLoading && !_aiSaving,
+                      ),
+                      _SettingsField(
+                        key: const ValueKey('settings-ai-key'),
+                        label: 'API key',
+                        hint: _aiKeyStored
+                            ? 'Stored in Keychain; enter a value to replace it'
+                            : 'Not stored; write-only',
+                        controller: _aiKey,
+                        enabled: !_aiLoading && !_aiSaving,
+                        obscureText: true,
+                      ),
+                      const SizedBox(height: HtkSpace.x1),
+                      Row(
+                        children: [
+                          HtkButton(
+                            key: const ValueKey('settings-ai-save'),
+                            label: _aiSaving ? 'Saving…' : 'Save AI settings',
+                            icon: HtkIcon.certificate,
+                            kind: HtkButtonKind.outline,
+                            onPressed: _aiLoading || _aiSaving
+                                ? null
+                                : () => unawaited(_saveAi()),
+                          ),
+                          const SizedBox(width: HtkSpace.x2),
+                          HtkButton(
+                            key: const ValueKey('settings-ai-clear-key'),
+                            label: 'Remove key',
+                            icon: HtkIcon.trash,
+                            onPressed: !_aiKeyStored || _aiSaving
+                                ? null
+                                : () => unawaited(_clearAiKey()),
+                          ),
+                        ],
+                      ),
+                      if (_aiStatus != null) ...[
+                        const SizedBox(height: HtkSpace.x1),
+                        Text(
+                          _aiStatus!,
+                          key: const ValueKey('settings-ai-status'),
+                          style: HtkType.numeric.copyWith(color: c.signal),
+                        ),
+                      ],
+                      if (_aiError != null) ...[
+                        const SizedBox(height: HtkSpace.x1),
+                        Text(
+                          _aiError!,
+                          key: const ValueKey('settings-ai-error'),
+                          style: HtkType.numeric.copyWith(color: c.danger),
+                        ),
+                      ],
+                      const SizedBox(height: HtkSpace.x4),
                       Text(
                         'Appearance',
                         style: HtkType.title.copyWith(color: c.textPrimary),
@@ -6535,6 +6752,7 @@ class _SettingsField extends StatelessWidget {
     required this.controller,
     required this.enabled,
     this.maxLines = 1,
+    this.obscureText = false,
   });
 
   final String label;
@@ -6542,6 +6760,7 @@ class _SettingsField extends StatelessWidget {
   final TextEditingController controller;
   final bool enabled;
   final int maxLines;
+  final bool obscureText;
 
   @override
   Widget build(BuildContext context) {
@@ -6579,6 +6798,7 @@ class _SettingsField extends StatelessWidget {
               child: HtkTextField(
                 controller: controller,
                 maxLines: maxLines,
+                obscureText: obscureText,
                 readOnly: !enabled,
                 style: HtkType.dataStyle.copyWith(color: c.textPrimary),
                 padding: EdgeInsets.zero,

@@ -83,9 +83,13 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
   likely cause, safe evidence and next checks without a network call. Query
   tokens and `Location` URLs are redacted; authorization/cookie values are
   never included.
-- [ ] **AI assist — opt-in model provider and generated mocks/tests** — deferred.
-  Needs an explicit model/provider and consent design; keep local explain as the
-  default and redact before any remote call.
+- [x] **AI assist — opt-in model provider** — implemented 2026-12-02.
+  Settings store an OpenAI-compatible base URL/model and a Keychain-held API
+  key. Explain → Ask model previews the exact redacted prompt and host before
+  sending; only the local explanation text leaves the app.
+- [ ] **AI assist — model-generated mocks/tests** — deferred.
+  Local mock/test generation already exists; a model-assisted variant should
+  keep the same preview/consent and editable-output rules.
 
 ## P0 — highest daily impact
 
@@ -197,9 +201,9 @@ system proxy just to inspect one request.
   search queries.
 - **GraphQL:** schema introspection, query autocomplete, persisted queries.
 - **gRPC:** proto import and server reflection (shipped), streaming/duplex UI (deferred).
-- **AI assist:** local explain (shipped), opt-in model provider and generated
-  mocks/tests (deferred). Keep local processing the default and redact secrets
-  before any remote call.
+- **AI assist:** local explain and opt-in model provider (shipped),
+  model-generated mocks/tests (deferred). Keep local processing the default
+  and redact secrets before any remote call.
 - **Plugin/JS hooks:** custom request/response transforms, views and exporters.
 - **Team sharing:** optional encrypted session links, comments, shared
   collections.

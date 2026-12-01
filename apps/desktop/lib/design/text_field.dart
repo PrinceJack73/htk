@@ -25,6 +25,7 @@ class HtkTextField extends StatefulWidget {
     this.maxLines = 1,
     this.autofocus = false,
     this.readOnly = false,
+    this.obscureText = false,
     this.cursorColor,
     this.selectionColor,
     this.padding = const EdgeInsets.symmetric(
@@ -62,6 +63,9 @@ class HtkTextField extends StatefulWidget {
 
   final bool autofocus;
   final bool readOnly;
+
+  /// Hides the value (API keys and other secrets).
+  final bool obscureText;
   final Color? cursorColor;
   final Color? selectionColor;
   final EdgeInsets padding;
@@ -191,6 +195,7 @@ class _HtkTextFieldState extends State<HtkTextField>
                               widget.selectionColor ??
                               c.signal.withValues(alpha: 0.25),
                           readOnly: widget.readOnly,
+                          obscureText: widget.obscureText,
                           autofocus: widget.autofocus,
                           maxLines: widget.maxLines,
                           textInputAction: widget.maxLines > 1

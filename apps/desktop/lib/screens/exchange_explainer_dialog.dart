@@ -8,6 +8,8 @@ import '../design/icons.dart';
 import '../design/primitives.dart';
 import '../design/selectable_text.dart';
 import '../design/tokens.dart';
+import '../src/ai/ai_assist_client.dart';
+import '../src/ai/ai_assist_settings.dart';
 import '../src/ui/exchange_explainer.dart';
 
 /// Local-only explanation of the selected exchange.
@@ -19,10 +21,16 @@ class ExchangeExplainerDialog extends StatefulWidget {
     super.key,
     required this.exchange,
     required this.onClose,
+    this.aiStore,
+    this.aiClient = const AiAssistClient(),
   });
 
   final CapturedExchange exchange;
   final VoidCallback onClose;
+
+  /// Optional provider configuration. Null hides the model-assist section.
+  final AiAssistSettingsStore? aiStore;
+  final AiAssistClient aiClient;
 
   @override
   State<ExchangeExplainerDialog> createState() =>
@@ -32,10 +40,21 @@ class ExchangeExplainerDialog extends StatefulWidget {
 class _ExchangeExplainerDialogState extends State<ExchangeExplainerDialog> {
   Timer? _timer;
   bool _copied = false;
+  bool _aiLoading = false;
+  bool _aiBusy = false;
+  bool _aiPreview = false;
+  AiAssistSettings? _aiSettings;
+  String? _aiKey;
+  String? _aiHost;
+  String? _aiResponse;
+  String? _aiError;
+  Timer? _aiTimer;
+  bool _aiCopied = false;
 
   @override
   void dispose() {
     _timer?.cancel();
+    _aiTimer?.cancel();
     super.dispose();
   }
 
@@ -47,6 +66,91 @@ class _ExchangeExplainerDialogState extends State<ExchangeExplainerDialog> {
     _timer = Timer(const Duration(milliseconds: 1600), () {
       if (mounted) setState(() => _copied = false);
     });
+  }
+
+  Future<void> _copyAiResponse() async {
+    final text = _aiResponse;
+    if (text == null) return;
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    _aiTimer?.cancel();
+    setState(() => _aiCopied = true);
+    _aiTimer = Timer(const Duration(milliseconds: 1600), () {
+      if (mounted) setState(() => _aiCopied = false);
+    });
+  }
+
+  Future<void> _prepareAi(ExchangeExplanation explanation) async {
+    final store = widget.aiStore;
+    if (store == null || _aiLoading) return;
+    setState(() {
+      _aiLoading = true;
+      _aiError = null;
+      _aiResponse = null;
+      _aiPreview = false;
+    });
+    try {
+      final settings = await store.load();
+      final key = await store.readKey();
+      if (!mounted) return;
+      if (!settings.enabled) {
+        setState(() {
+          _aiLoading = false;
+          _aiError = 'Enable AI assist in Settings before asking the model.';
+        });
+        return;
+      }
+      if (key == null || key.trim().isEmpty) {
+        setState(() {
+          _aiLoading = false;
+          _aiError = 'Save an API key in Settings before asking the model.';
+        });
+        return;
+      }
+      setState(() {
+        _aiLoading = false;
+        _aiSettings = settings;
+        _aiKey = key;
+        _aiHost = Uri.tryParse(aiAssistEndpoint(settings.baseUrl))?.host;
+        _aiPreview = true;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _aiLoading = false;
+        _aiError = 'Could not load AI settings: $error';
+      });
+    }
+  }
+
+  Future<void> _sendAi(ExchangeExplanation explanation) async {
+    final settings = _aiSettings;
+    final key = _aiKey;
+    if (settings == null || key == null || _aiBusy) return;
+    setState(() {
+      _aiBusy = true;
+      _aiError = null;
+      _aiResponse = null;
+    });
+    try {
+      final response = await widget.aiClient.complete(
+        settings: settings,
+        apiKey: key,
+        prompt: buildAiAssistPrompt(explanation),
+      );
+      if (!mounted) return;
+      setState(() {
+        _aiBusy = false;
+        _aiPreview = false;
+        _aiResponse = response;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _aiBusy = false;
+        _aiError = error.toString();
+      });
+    }
   }
 
   @override
@@ -274,6 +378,10 @@ class _ExchangeExplainerDialogState extends State<ExchangeExplainerDialog> {
                             ],
                           ),
                         ),
+                        if (widget.aiStore != null) ...[
+                          const SizedBox(height: HtkSpace.x3),
+                          _buildAiSection(c, explanation),
+                        ],
                         const SizedBox(height: HtkSpace.x3),
                         Text(
                           'Generated locally from the captured status, headers, '
@@ -290,6 +398,154 @@ class _ExchangeExplainerDialogState extends State<ExchangeExplainerDialog> {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildAiSection(HtkPalette c, ExchangeExplanation explanation) {
+    final host =
+        _aiHost ??
+        Uri.tryParse(_aiSettings?.baseUrl ?? '')?.host ??
+        'the model provider';
+    final model = _aiSettings?.model ?? '';
+    return _Section(
+      title: 'Optional model assist',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'The local explanation stays on this Mac unless you send it. Only '
+            'the redacted text above is sent; request/response bodies and '
+            'header values are never included.',
+            style: HtkType.body.copyWith(color: c.textTertiary),
+          ),
+          const SizedBox(height: HtkSpace.x2),
+          Row(
+            children: [
+              HtkButton(
+                key: const ValueKey('explain-ai-ask'),
+                label: _aiLoading ? 'Loading…' : 'Ask model',
+                icon: HtkIcon.send,
+                kind: HtkButtonKind.outline,
+                onPressed: _aiLoading || _aiBusy
+                    ? null
+                    : () => unawaited(_prepareAi(explanation)),
+              ),
+              if (_aiCopied) ...[
+                const SizedBox(width: HtkSpace.x2),
+                Text('Copied', style: HtkType.label.copyWith(color: c.signal)),
+              ],
+            ],
+          ),
+          if (_aiError != null) ...[
+            const SizedBox(height: HtkSpace.x1),
+            Text(
+              _aiError!,
+              key: const ValueKey('explain-ai-error'),
+              style: HtkType.body.copyWith(color: c.danger),
+            ),
+          ],
+          if (_aiPreview) ...[
+            const SizedBox(height: HtkSpace.x2),
+            Container(
+              key: const ValueKey('explain-ai-preview'),
+              padding: const EdgeInsets.all(HtkSpace.x2),
+              decoration: BoxDecoration(
+                color: c.raised,
+                borderRadius: const BorderRadius.all(HtkRadius.control),
+                border: Border.all(color: c.warn.withValues(alpha: 0.45)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    'Send to $host${model.isEmpty ? '' : ' · $model'}',
+                    style: HtkType.bodyMedium.copyWith(color: c.warn),
+                  ),
+                  const SizedBox(height: HtkSpace.x1),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 220),
+                    child: SingleChildScrollView(
+                      child: HtkSelectableText(
+                        buildAiAssistPrompt(explanation),
+                        key: const ValueKey('explain-ai-prompt'),
+                        style: HtkType.dataStyle.copyWith(
+                          color: c.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: HtkSpace.x2),
+                  Row(
+                    children: [
+                      HtkButton(
+                        key: const ValueKey('explain-ai-send'),
+                        label: _aiBusy ? 'Sending…' : 'Send to model',
+                        icon: HtkIcon.send,
+                        kind: HtkButtonKind.signal,
+                        onPressed: _aiBusy
+                            ? null
+                            : () => unawaited(_sendAi(explanation)),
+                      ),
+                      const SizedBox(width: HtkSpace.x2),
+                      HtkButton(
+                        key: const ValueKey('explain-ai-cancel'),
+                        label: 'Cancel',
+                        onPressed: _aiBusy
+                            ? null
+                            : () => setState(() => _aiPreview = false),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (_aiResponse != null) ...[
+            const SizedBox(height: HtkSpace.x2),
+            Container(
+              key: const ValueKey('explain-ai-response'),
+              padding: const EdgeInsets.all(HtkSpace.x2),
+              decoration: BoxDecoration(
+                color: c.raised,
+                borderRadius: const BorderRadius.all(HtkRadius.control),
+                border: Border.all(color: c.signal.withValues(alpha: 0.45)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Text(
+                        'Model reply · $host',
+                        style: HtkType.bodyMedium.copyWith(color: c.signal),
+                      ),
+                      const Spacer(),
+                      HtkButton(
+                        key: const ValueKey('explain-ai-copy'),
+                        label: 'Copy reply',
+                        icon: HtkIcon.copy,
+                        onPressed: () => unawaited(_copyAiResponse()),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: HtkSpace.x1),
+                  HtkSelectableText(
+                    _aiResponse!,
+                    key: const ValueKey('explain-ai-response-text'),
+                    style: HtkType.body.copyWith(color: c.textPrimary),
+                  ),
+                  const SizedBox(height: HtkSpace.x1),
+                  Text(
+                    'Provider output can be wrong. Verify against the captured '
+                    'exchange before acting.',
+                    style: HtkType.body.copyWith(color: c.textTertiary),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }

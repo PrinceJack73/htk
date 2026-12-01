@@ -38,7 +38,13 @@ class ExchangeExplanation {
 
   bool get localOnly => true;
 
-  String toPlainText() {
+  String toPlainText() => _render(includePrivacyFooter: true);
+
+  /// Prompt body for the optional model provider; already redacted and without
+  /// the "no data left this Mac" footer, which stops being true after sending.
+  String toPromptText() => _render(includePrivacyFooter: false);
+
+  String _render({required bool includePrivacyFooter}) {
     final out = StringBuffer()
       ..writeln('HTK local explanation')
       ..writeln(headline)
@@ -58,12 +64,14 @@ class ExchangeExplanation {
     for (var i = 0; i < nextSteps.length; i++) {
       out.writeln('${i + 1}. ${nextSteps[i]}');
     }
-    out
-      ..writeln()
-      ..writeln(
-        'Generated locally by HTK from the captured request/response. '
-        'No data left this Mac.',
-      );
+    if (includePrivacyFooter) {
+      out
+        ..writeln()
+        ..writeln(
+          'Generated locally by HTK from the captured request/response. '
+          'No data left this Mac.',
+        );
+    }
     return out.toString().trimRight();
   }
 }
