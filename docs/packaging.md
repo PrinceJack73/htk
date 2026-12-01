@@ -277,11 +277,59 @@ spctl -a -vvv -t open --context context:primary-signature \
   dist/htk-0.9.2-20-macos-universal.dmg
 ```
 
+### Automated release verification
+
+`apps/desktop/tool/verify_release.sh` checks a finished image (defaulting to the
+newest `dist/htk-*-macos-*.dmg`):
+
+```sh
+apps/desktop/tool/verify_release.sh
+apps/desktop/tool/verify_release.sh /path/to/htk-0.9.2-20-macos-universal.dmg
+```
+
+It verifies the adjacent `.sha256`, runs `hdiutil verify`, mounts the image
+read-only and detaches it even when a check fails, then checks for exactly one
+`.app`, the `/Applications` symlink, `Contents/Resources/bin/htk`, and the
+`Info.plist`/`AppInfo.xcconfig` versions against `pubspec.yaml`. It also runs the
+bundled `htk --version` and compares it with the workspace version. Each check
+prints PASS/FAIL and the script exits non-zero on any failure. Gatekeeper and
+notarization checks still apply separately to shared builds.
+
 Gatekeeper assessment of a notarized app after installation:
 
 ```sh
 spctl -a -vvv "/Applications/htk_desktop.app"
 ```
+
+## Soak testing
+
+`apps/desktop/tool/soak.sh` starts a temporary daemon and local origin and
+drives proxied requests through them. It samples the session total and capture
+file after each chunk (both must grow monotonically), checks the daemon's RSS
+with `ps -o rss` against `HTK_SOAK_RSS_MB`, and after the load re-runs a status
+RPC, pause/resume and one live request to catch a crash or desync.
+
+```sh
+apps/desktop/tool/soak.sh                       # 2,000 requests, ~10 s
+HTK_SOAK_REQUESTS=10000 apps/desktop/tool/soak.sh
+```
+
+The default is a bounded local gate, not an endurance run. The 1 GB/24 h mode
+paces ~1,024 requests of 1 MiB with one in flight:
+
+```sh
+HTK_SOAK_REQUESTS=0 \
+HTK_SOAK_DURATION_SECS=86400 \
+HTK_SOAK_INTERVAL_MS=84375 \
+HTK_SOAK_CONCURRENCY=1 \
+HTK_SOAK_PAYLOAD_BYTES=1048576 \
+  apps/desktop/tool/soak.sh
+```
+
+`HTK_SOAK_REQUESTS=0` runs until `HTK_SOAK_DURATION_SECS` elapses; concurrency
+above 1 removes the pacing guarantee. The temporary origin is a threaded
+HTTP/1.1 keep-alive server (`tool/serve_origin.py`) so the daemon's pooled
+upstream connections stay valid during concurrent local runs.
 
 ## Installing an unsigned build
 

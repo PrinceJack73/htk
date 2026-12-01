@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Phase 2 smoke: real daemon -> gRPC -> Dart client -> model -> body, plus
-# pause/resume semantics.
+# pause/resume, session stop/new and jump-to-request paging.
+#
+# HTK_SMOKE_ROWS controls how many proxied requests the paging test generates
+# (default 700, minimum 501 so at least one older page exists).
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
 
@@ -31,7 +34,7 @@ echo "==> building htk"
 (cd "$ROOT/core" && cargo build -p htk-cli >/dev/null)
 
 echo "==> starting origin and daemon"
-(cd "$WORK/www" && python3 -m http.server "$ORIGIN_PORT" --bind 127.0.0.1 >/dev/null 2>&1) &
+python3 "$DESKTOP/tool/serve_origin.py" "$ORIGIN_PORT" "$WORK/www" &
 ORIGIN=$!
 HTK_LOG=error "$ROOT/core/target/debug/htk" daemon \
   --grpc "127.0.0.1:$DAEMON_PORT" \
@@ -49,11 +52,14 @@ done
 nc -z 127.0.0.1 "$DAEMON_PORT" || { echo "daemon did not start"; exit 1; }
 nc -z 127.0.0.1 "$ORIGIN_PORT" || { echo "origin did not start"; exit 1; }
 
-echo "==> running live client test"
+echo "==> running live client tests"
 cd "$DESKTOP"
 HTK_LIVE=1 \
 HTK_TOKEN_FILE="$WORK/token" \
 HTK_DAEMON_PORT="$DAEMON_PORT" \
 HTK_PROXY_PORT="$PROXY_PORT" \
 HTK_ORIGIN_URL="http://127.0.0.1:$ORIGIN_PORT/hello.txt" \
-  flutter test test/live_daemon_test.dart
+HTK_SMOKE_ROWS="${HTK_SMOKE_ROWS:-700}" \
+  flutter test --concurrency=1 \
+    test/live_daemon_test.dart \
+    test/live_daemon_sessions_test.dart

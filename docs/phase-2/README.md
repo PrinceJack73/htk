@@ -131,16 +131,26 @@ the bearer-token handshake; the desktop client is the only piece that would move
 
 ## Verified
 
-`apps/desktop/tool/live_smoke.sh` starts a real daemon and a local origin, then runs
-`test/live_daemon_test.dart`:
+`apps/desktop/tool/live_smoke.sh` starts a real daemon and a local origin, then
+runs `test/live_daemon_test.dart` plus `test/live_daemon_sessions_test.dart`
+sequentially against that temporary daemon:
 
-```
-==> running live client test
-00:00 +0: streams a real request through the daemon
-00:00 +1: All tests passed!
+```text
+==> running live client tests
+00:00 +1: streams a real request through the daemon
+00:00 +2: stops and starts sessions against a real daemon
+00:00 +3: jumps through real paged session history
+00:00 +3: All tests passed!
 ```
 
 That path is: Dart `HttpClient` → proxy → core → SQLite/blob → gRPC stream → model → `GetBlobRange`.
+The session test stops a recording session (still connected, rows and selection
+retained, `activeSessionId == null`, state `closed`, subscription detached) and
+starts a fresh named session (new id/name, old rows cleared, a fresh request
+recorded). It then generates 700 real proxied requests (`HTK_SMOKE_ROWS` to
+change) and exercises `jumpToSession`: the oldest jump loads every older 500-row
+page, middle/late jumps select the expected row, and out-of-range jumps are
+no-ops.
 Unit + widget coverage lives in `test/live_capture_test.dart`; the Frames tab has dedicated widget tests
 for direction/kind/preview filtering, the no-matches state, selection across Refresh, selection reset on
 exchange change, the one-second liveness timer (fake timers, stop on close/exchange/dispose) and the
@@ -155,7 +165,13 @@ offer code/link/QR, expiry and refresh, revoke confirmation, offline/error state
 segmentation, scope precedence, recursive/secret resolution, the controller's span styles and the
 Monaco payload live in `test/api_variable_text_test.dart`; builder highlighting, hover bubbles,
 masked secrets, undefined states and unchanged send semantics in `test/api_variable_ui_test.dart`.
-Full suite: **585 passed, 1 skipped**; `flutter analyze` is clean.
+Full suite: **585 passed, 4 skipped**; `flutter analyze` is clean. The live
+files skip unless `HTK_LIVE=1`. `apps/desktop/tool/soak.sh` adds a bounded
+2,000-request local soak (monotonic capture/store growth, an RSS ceiling,
+status and pause/resume after the load), and
+`apps/desktop/tool/verify_release.sh` checks the 0.9.2 DMG end to end
+(checksum, image, read-only mount, bundle layout and plist/xcconfig/daemon
+versions).
 
 ## Performance at scale
 
