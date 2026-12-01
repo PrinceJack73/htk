@@ -36,6 +36,7 @@ import '../src/ui/app_settings.dart';
 import '../src/ui/appearance.dart';
 import '../src/ui/capture_actions.dart';
 import '../src/ui/capture_filter.dart';
+import '../src/ui/code_snippets.dart';
 import '../src/ui/saved_views.dart';
 import '../src/daemon/htk_client.dart';
 import '../src/diagnostics/diagnostics_report.dart';
@@ -51,6 +52,7 @@ import 'frame_list.dart';
 import 'sse_event_list.dart';
 import 'rules_overlay.dart';
 import 'paused_overlay.dart';
+import 'code_snippet_dialog.dart';
 import 'share_report_dialog.dart';
 
 enum _InspectorTab { overview, headers, body, frames, events }
@@ -161,6 +163,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool _confirmNewSession = false;
   bool _shareOpen = false;
   ShareReport? _shareReport;
+  bool _snippetOpen = false;
+  SnippetRequest? _snippetRequest;
   bool _startingDaemon = false;
   bool _restartingDaemon = false;
   String? _restartStatus;
@@ -990,6 +994,14 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         icon: HtkIcon.certificate,
         enabled: source?.selectedExchange != null,
         onInvoke: () => unawaited(_openShareReport()),
+      ),
+      PaletteAction(
+        id: 'copy-as',
+        label: 'Copy request as code',
+        group: 'Capture',
+        icon: HtkIcon.copy,
+        enabled: source?.selectedExchange != null,
+        onInvoke: () => unawaited(_openCopyAs()),
       ),
       PaletteAction(
         id: 'session-new',
@@ -1924,6 +1936,42 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     });
   }
 
+  /// Build a local, unredacted code snippet for the selected request.
+  Future<void> _openCopyAs() async {
+    final source = _source;
+    final exchange = source?.selectedExchange;
+    if (source == null || exchange == null) return;
+
+    if (source.selectedHasRequestBody &&
+        source.selectedRequestBodyBytes == null) {
+      try {
+        await source.loadRequestBody().timeout(const Duration(seconds: 2));
+      } on TimeoutException {
+        // Build the snippet without the body rather than blocking the action.
+      }
+    }
+    if (!mounted) return;
+
+    final bytes = source.selectedRequestBodyBytes;
+    final body = bytes == null
+        ? null
+        : const Utf8Decoder(allowMalformed: true).convert(bytes);
+    setState(() {
+      _snippetRequest = SnippetRequest(
+        method: exchange.method,
+        url: capturedUrl(
+          host: exchange.host,
+          path: exchange.path,
+          scheme: exchange.scheme.isEmpty ? null : exchange.scheme,
+        ),
+        headers: exchange.requestHeaders,
+        body: body,
+        status: exchange.status,
+      );
+      _snippetOpen = true;
+    });
+  }
+
   Future<String> _saveShareReport(
     ShareReport report,
     ShareReportFormat format,
@@ -2152,6 +2200,13 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                   report: _shareReport!,
                   onClose: () => setState(() => _shareOpen = false),
                   onSave: (format) => _saveShareReport(_shareReport!, format),
+                ),
+              ),
+            if (_snippetOpen && _snippetRequest != null)
+              Positioned.fill(
+                child: CodeSnippetDialog(
+                  request: _snippetRequest!,
+                  onClose: () => setState(() => _snippetOpen = false),
                 ),
               ),
           ],
@@ -2784,6 +2839,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           exchange: exchange,
           onSendToApi: () => unawaited(_sendCapturedToApi()),
           onShare: () => unawaited(_openShareReport()),
+          onCopyAs: () => unawaited(_openCopyAs()),
         );
       case _InspectorTab.headers:
         return _buildHeaders(source, exchange);
@@ -4132,11 +4188,17 @@ class _HeaderTable extends StatelessWidget {
 ///
 /// Copy confirms inline with a small "Copied" tag for ~1.5 s; no snackbars.
 class _OverviewTab extends StatefulWidget {
-  const _OverviewTab({required this.exchange, this.onSendToApi, this.onShare});
+  const _OverviewTab({
+    required this.exchange,
+    this.onSendToApi,
+    this.onShare,
+    this.onCopyAs,
+  });
 
   final CapturedExchange exchange;
   final VoidCallback? onSendToApi;
   final VoidCallback? onShare;
+  final VoidCallback? onCopyAs;
 
   @override
   State<_OverviewTab> createState() => _OverviewTabState();
@@ -4207,6 +4269,14 @@ class _OverviewTabState extends State<_OverviewTab> {
                       ),
                     ),
                   ),
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                HtkButton(
+                  key: const ValueKey('copy-as'),
+                  label: 'Copy as…',
+                  icon: HtkIcon.copy,
+                  kind: HtkButtonKind.quiet,
+                  onPressed: widget.onCopyAs,
                 ),
                 const SizedBox(width: HtkSpace.x2),
                 HtkButton(

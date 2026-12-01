@@ -1555,6 +1555,71 @@ void main() {
     expect(text, isNot(contains('response-token-secret')));
   }, timeout: const Timeout(Duration(seconds: 30)));
 
+  testWidgets('copies a request as a Python snippet with its body', (
+    tester,
+  ) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final clipboardCalls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') clipboardCalls.add(call);
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+
+    final client = _FakeClient()
+      ..storedExchanges = [
+        StoredExchange(
+          id: 'ex_copy',
+          startedAtUnixMs: Int64(1764342000000),
+          method: 'POST',
+          url: 'https://api.example.com/items',
+          status: 201,
+          durationMs: Int64(12),
+          requestBodyBytes: Int64(11),
+          requestHeaders: [
+            Header(name: 'content-type', value: 'application/json'),
+          ],
+          responseHeaders: [
+            Header(name: 'content-type', value: 'application/json'),
+          ],
+          requestBody: BlobRef(blobId: 'req_copy', size: Int64(11)),
+          responseBody: BlobRef(blobId: 'blob_copy', size: Int64(11)),
+        ),
+      ];
+    client.blobs['req_copy'] = Uint8List.fromList(utf8.encode('{"x":"y"}'));
+    client.blobs['blob_copy'] = Uint8List.fromList(utf8.encode('{"ok":true}'));
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(tester, source);
+    await _openRow(tester);
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+    final copyAs = find.byKey(const ValueKey('copy-as'));
+    await tester.ensureVisible(copyAs);
+    await tester.tap(copyAs);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.byKey(const ValueKey('snippet-preview')), findsOneWidget);
+    await tester.tap(
+      find.byKey(const ValueKey('snippet-format-pythonRequests')),
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('snippet-copy')));
+    await tester.pump();
+
+    expect(clipboardCalls, hasLength(1));
+    final text = clipboardCalls.single.arguments['text'] as String;
+    expect(text, contains('import requests'));
+    expect(text, contains('requests.request('));
+    expect(text, contains('https://api.example.com/items'));
+    expect(text, contains('data='));
+    expect(text, contains('x'));
+  });
+
   testWidgets('renames, exports and deletes a historical session', (
     tester,
   ) async {
