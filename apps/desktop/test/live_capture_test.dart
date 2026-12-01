@@ -26,6 +26,7 @@ import 'package:htk_desktop/src/editor/monaco_pane.dart';
 import 'package:htk_desktop/src/platform/app_shell.dart';
 import 'package:htk_desktop/src/platform/macos_system.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart';
+import 'package:htk_desktop/src/rules/mock_model.dart';
 import 'package:htk_desktop/src/ui/appearance.dart';
 import 'package:htk_desktop/src/ui/capture_filter.dart';
 
@@ -771,6 +772,8 @@ Widget _liveScreen(
   String? diagnosticsDirectory,
   String? appLogPath,
   String? shareDirectory,
+  String? mocksPath,
+  MockStore? mockStore,
   MonacoController? bodyController,
   AppShell? appShell,
   DaemonSupervisor? supervisor,
@@ -791,6 +794,8 @@ Widget _liveScreen(
         diagnosticsDirectory: diagnosticsDirectory,
         appLogPath: appLogPath,
         shareDirectory: shareDirectory,
+        mocksPath: mocksPath,
+        mockStore: mockStore,
         appShell: appShell,
         daemonSupervisor: supervisor,
         appearance: appearance,
@@ -798,6 +803,20 @@ Widget _liveScreen(
     ),
   ),
 );
+
+class _MemoryMockStore extends MockStore {
+  _MemoryMockStore() : super(path: '/tmp/htk-memory-mocks.json');
+
+  List<MockEntry> saved = [];
+
+  @override
+  Future<List<MockEntry>> load() async => List.of(saved);
+
+  @override
+  Future<void> save(List<MockEntry> mocks) async {
+    saved = List.of(mocks);
+  }
+}
 
 class _FakeSink implements IOSink {
   @override
@@ -892,6 +911,8 @@ Future<void> _pumpLive(
   LiveCaptureSource source, {
   MonacoController? bodyController,
   String? shareDirectory,
+  String? mocksPath,
+  MockStore? mockStore,
 }) async {
   tester.view.physicalSize = const Size(1440, 900);
   tester.view.devicePixelRatio = 1.0;
@@ -902,6 +923,8 @@ Future<void> _pumpLive(
       source,
       bodyController: bodyController,
       shareDirectory: shareDirectory,
+      mocksPath: mocksPath,
+      mockStore: mockStore,
     ),
   );
   await tester.pump();
@@ -1732,6 +1755,59 @@ void main() {
 
     expect(find.byKey(const ValueKey('contract-source')), findsOneWidget);
     expect(find.text('OpenAPI contract'), findsOneWidget);
+  });
+
+  testWidgets('creates a mock from the selected response and applies it', (
+    tester,
+  ) async {
+    final store = _MemoryMockStore();
+    final client = _FakeClient()
+      ..rulesJson = '{"rules":[{"id":"hand","name":"Hand","host":"api.test"}]}'
+      ..storedExchanges = [
+        StoredExchange(
+          id: 'ex_mock',
+          startedAtUnixMs: Int64(1764342000000),
+          method: 'GET',
+          url: 'https://api.example.com/items?x=1',
+          status: 200,
+          durationMs: Int64(12),
+          responseHeaders: [
+            Header(name: 'content-type', value: 'application/json'),
+            Header(name: 'content-length', value: '11'),
+          ],
+          responseBody: BlobRef(blobId: 'blob_mock', size: Int64(11)),
+        ),
+      ];
+    client.blobs['blob_mock'] = Uint8List.fromList(utf8.encode('{"ok":true}'));
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(tester, source, mockStore: store);
+    await _openRow(tester);
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+    final mock = find.byKey(const ValueKey('mock-response'));
+    await tester.ensureVisible(mock);
+    await tester.tap(mock);
+    await tester.pump();
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 200)),
+    );
+    await tester.pump();
+
+    expect(store.saved, hasLength(1));
+    expect(
+      store.saved.single.name,
+      contains('Mock GET api.example.com/items?x=1'),
+    );
+    expect(store.saved.single.status, 200);
+
+    final rules = client.lastRulesJson ?? '';
+    expect(rules, contains('"hand"'));
+    expect(rules, contains('mock:'));
+    expect(rules, contains('/items'));
+    expect(rules, contains('ok'));
+    expect(store.saved.single.body, '{"ok":true}');
   });
 
   testWidgets('renames, exports and deletes a historical session', (

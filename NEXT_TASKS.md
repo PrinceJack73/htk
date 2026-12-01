@@ -46,6 +46,11 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
 - [x] **4. OpenAPI contract validation** — implemented 2026-12-01.
   JSON/YAML spec loader, path/method matching, required parameters, media
   types and JSON-schema body checks in the Contract dialog.
+- [x] **5a. Mock responses from captures** — implemented 2026-12-01.
+  Capture → **Mock** creates a persistent mock, applies it through the daemon
+  rules, and exposes a Mocks panel with toggles/delete/apply.
+- [ ] **5b. Advanced mocks** — deferred: OpenAPI/HAR generation, stateful and
+  conditional responses, headless CI mock server.
 
 ## P0 — highest daily impact
 

@@ -29,6 +29,8 @@ import '../src/daemon/daemon_launcher.dart';
 import '../src/daemon/daemon_supervisor.dart';
 import '../src/daemon/live_capture.dart';
 import '../src/editor/monaco_pane.dart';
+import '../src/rules/mock_model.dart';
+import '../src/rules/rules_model.dart';
 import '../src/share/share_report.dart';
 import '../src/platform/app_shell.dart';
 import '../src/platform/macos_system.dart';
@@ -53,6 +55,7 @@ import 'daemon_connect_panel.dart';
 import 'devices_page.dart';
 import 'har_import_page.dart';
 import 'frame_list.dart';
+import 'mocks_overlay.dart';
 import 'sse_event_list.dart';
 import 'rules_overlay.dart';
 import 'paused_overlay.dart';
@@ -98,6 +101,8 @@ class LiveCaptureScreen extends StatefulWidget {
     this.diagnosticsDirectory,
     this.appLogPath,
     this.shareDirectory,
+    this.mocksPath,
+    this.mockStore,
   });
 
   /// Overridable for tests and for pointing at a different daemon.
@@ -140,6 +145,12 @@ class LiveCaptureScreen extends StatefulWidget {
   /// tests point this at a temp directory.
   final String? shareDirectory;
 
+  /// Overrides `~/.htk/mocks.json`; tests point this at a temp file.
+  final String? mocksPath;
+
+  /// Overrides the store entirely; widget tests use an in-memory copy.
+  final MockStore? mockStore;
+
   @override
   State<LiveCaptureScreen> createState() => _LiveCaptureScreenState();
 }
@@ -177,6 +188,12 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   ContractRequest? _contractRequest;
   OpenApiContract? _contract;
   String? _contractSource;
+  late final MockStore _mockStore;
+  List<MockEntry> _mocks = const [];
+  bool _mocksOpen = false;
+  bool _mocksBusy = false;
+  String? _mocksError;
+  String? _mocksStatus;
   bool _startingDaemon = false;
   bool _restartingDaemon = false;
   String? _restartStatus;
@@ -319,6 +336,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   @override
   void initState() {
     super.initState();
+    _mockStore = widget.mockStore ?? MockStore(path: widget.mocksPath);
     _scroll.addListener(_onScrollChanged);
     _lifecycle = AppLifecycleListener(onExitRequested: _handleExitRequested);
     _shell.onAction = _onShellAction;
@@ -1032,6 +1050,22 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         icon: HtkIcon.certificate,
         enabled: source?.selectedExchange != null,
         onInvoke: _openContractDialog,
+      ),
+      PaletteAction(
+        id: 'mock-response',
+        label: 'Mock selected response',
+        group: 'Capture',
+        icon: HtkIcon.rules,
+        enabled: source?.selectedExchange != null && connected,
+        onInvoke: () => unawaited(_mockSelectedResponse()),
+      ),
+      PaletteAction(
+        id: 'open-mocks',
+        label: 'Open mocks',
+        group: 'Sessions',
+        icon: HtkIcon.rules,
+        enabled: connected,
+        onInvoke: () => unawaited(_openMocks()),
       ),
       PaletteAction(
         id: 'session-new',
@@ -2054,6 +2088,119 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     });
   }
 
+  Future<void> _openMocks() async {
+    setState(() {
+      _mocksOpen = true;
+      _mocksBusy = true;
+      _mocksError = null;
+      _mocksStatus = null;
+    });
+    try {
+      final mocks = await _mockStore.load();
+      if (!mounted) return;
+      setState(() => _mocks = mocks);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _mocksError = 'Could not load mocks: $error');
+    } finally {
+      if (mounted) setState(() => _mocksBusy = false);
+    }
+  }
+
+  /// Turn the selected response into a mock and apply it immediately.
+  Future<void> _mockSelectedResponse() async {
+    final source = _source;
+    final exchange = source?.selectedExchange;
+    if (source == null || exchange == null) return;
+    setState(() {
+      _mocksBusy = true;
+      _mocksError = null;
+      _mocksStatus = null;
+    });
+    try {
+      final bytes = await source.responseBytesFor(exchange);
+      final body = bytes == null
+          ? exchange.responseBody
+          : const Utf8Decoder(allowMalformed: true).convert(bytes);
+      final mocks = await _mockStore.load();
+      final entry = mockFromCapture(
+        id: DateTime.now().microsecondsSinceEpoch.toString(),
+        method: exchange.method,
+        host: exchange.host,
+        path: exchange.path,
+        status: exchange.status,
+        responseHeaders: exchange.responseHeaders,
+        body: body,
+      );
+      final next = [...mocks, entry];
+      await _mockStore.save(next);
+      if (!mounted) return;
+      setState(() {
+        _mocks = next;
+        _mocksOpen = true;
+      });
+      await _applyMocks();
+      if (!mounted) return;
+      setState(() => _mocksStatus = 'Mock added and applied.');
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _mocksError = 'Could not create mock: $error');
+    } finally {
+      if (mounted) setState(() => _mocksBusy = false);
+    }
+  }
+
+  Future<void> _toggleMock(MockEntry mock) async {
+    final next = [
+      for (final entry in _mocks)
+        entry.id == mock.id ? entry.copyWith(enabled: !entry.enabled) : entry,
+    ];
+    await _saveAndApplyMocks(next);
+  }
+
+  Future<void> _deleteMock(MockEntry mock) async {
+    final next = [
+      for (final entry in _mocks)
+        if (entry.id != mock.id) entry,
+    ];
+    await _saveAndApplyMocks(next);
+  }
+
+  Future<void> _saveAndApplyMocks(List<MockEntry> next) async {
+    setState(() {
+      _mocks = next;
+      _mocksBusy = true;
+      _mocksError = null;
+    });
+    try {
+      await _mockStore.save(next);
+      await _applyMocks();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _mocksError = 'Could not save mocks: $error');
+    } finally {
+      if (mounted) setState(() => _mocksBusy = false);
+    }
+  }
+
+  Future<void> _applyMocks() async {
+    final source = _source;
+    if (source == null) {
+      if (mounted) setState(() => _mocksError = 'Connect to the daemon first.');
+      return;
+    }
+    final existing = parseRules(await source.client.getRules());
+    final merged = applyMocksToRules(existing, _mocks);
+    await source.client.setRules(encodeRules(merged));
+    if (!mounted) return;
+    setState(() {
+      _mocksError = null;
+      _mocksStatus =
+          'Applied ${_mocks.where((mock) => mock.enabled).length} mock'
+          '${_mocks.where((mock) => mock.enabled).length == 1 ? '' : 's'}.';
+    });
+  }
+
   Future<String> _saveShareReport(
     ShareReport report,
     ShareReportFormat format,
@@ -2309,6 +2456,19 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                     _contractSource = source;
                   }),
                   onClose: () => setState(() => _contractOpen = false),
+                ),
+              ),
+            if (_mocksOpen)
+              Positioned.fill(
+                child: MocksOverlay(
+                  mocks: _mocks,
+                  busy: _mocksBusy,
+                  error: _mocksError,
+                  status: _mocksStatus,
+                  onToggle: (mock) => unawaited(_toggleMock(mock)),
+                  onDelete: (mock) => unawaited(_deleteMock(mock)),
+                  onApply: () => unawaited(_saveAndApplyMocks(_mocks)),
+                  onClose: () => setState(() => _mocksOpen = false),
                 ),
               ),
           ],
@@ -2946,6 +3106,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
               ? null
               : () => unawaited(_openResponseDiff()),
           onContract: _openContractDialog,
+          onMock: () => unawaited(_mockSelectedResponse()),
         );
       case _InspectorTab.headers:
         return _buildHeaders(source, exchange);
@@ -4301,6 +4462,7 @@ class _OverviewTab extends StatefulWidget {
     this.onCopyAs,
     this.onCompare,
     this.onContract,
+    this.onMock,
   });
 
   final CapturedExchange exchange;
@@ -4309,6 +4471,7 @@ class _OverviewTab extends StatefulWidget {
   final VoidCallback? onCopyAs;
   final VoidCallback? onCompare;
   final VoidCallback? onContract;
+  final VoidCallback? onMock;
 
   @override
   State<_OverviewTab> createState() => _OverviewTabState();
@@ -4403,6 +4566,14 @@ class _OverviewTabState extends State<_OverviewTab> {
                   icon: HtkIcon.certificate,
                   kind: HtkButtonKind.quiet,
                   onPressed: widget.onContract,
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                HtkButton(
+                  key: const ValueKey('mock-response'),
+                  label: 'Mock',
+                  icon: HtkIcon.rules,
+                  kind: HtkButtonKind.quiet,
+                  onPressed: widget.onMock,
                 ),
                 const SizedBox(width: HtkSpace.x2),
                 HtkButton(
