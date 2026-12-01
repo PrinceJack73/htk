@@ -3,6 +3,22 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.6] — 2026-12-02
+
+### Desktop
+
+- **Opt-in model assist:** Settings now has an AI-assist section for an
+  OpenAI-compatible base URL and model. The API key is stored in the macOS
+  Keychain; the URL and model live in `~/.htk/ai_assist.json`. The feature is
+  off by default.
+- **Preview before send:** the local explanation dialog has **Ask model**. It
+  loads the provider, validates the stored key and shows the exact redacted
+  prompt, host and model before **Send**. Only the local explanation text is
+  sent — no bodies or header values.
+- **Failure handling:** provider, authentication, rate-limit, timeout and TLS
+  errors are reported inline without exposing the key. Model replies are marked
+  as fallible and can be copied.
+
 ## [0.10.5] — 2026-12-01
 
 ### Desktop
