@@ -16,6 +16,160 @@ final RegExp apiVariablePattern = RegExp(r'(\\)?\{\{\s*([^{}]+?)\s*\}\}');
 /// Max recursive substitutions for a value that references other variables.
 const int apiVariableMaxDepth = 5;
 
+/// Scope that defined a variable, from highest to lowest precedence.
+enum ApiVariableSource { request, environment, collection, globals }
+
+/// Display-only resolution of one `{{name}}` for the builder.
+///
+/// Built by [apiPreviewVariables] without reading the Keychain or touching a
+/// request document: secrets are reported as [secret] with a masked value so
+/// the UI can show their scope without revealing them. This is the same
+/// precedence the send path uses (request → environment → collection →
+/// globals) and the same recursive depth guard.
+class ApiVariablePreview {
+  const ApiVariablePreview({
+    required this.name,
+    this.value,
+    this.source,
+    this.secret = false,
+    this.environmentName,
+  });
+
+  /// Trimmed name exactly as it appears between the braces.
+  final String name;
+
+  /// Resolved value, or null when no scope defines [name]. Secret values are
+  /// already masked here.
+  final String? value;
+
+  /// Scope that defines [name], or null when it is undefined.
+  final ApiVariableSource? source;
+
+  /// True when the defining variable is a stored secret.
+  final bool secret;
+
+  /// Active environment name, used by [scopeLabel].
+  final String? environmentName;
+
+  bool get defined => source != null;
+
+  /// Value shown in the hover preview; secrets never reveal the real value.
+  String get displayValue => secret ? apiSecretMask : (value ?? '');
+
+  /// Compact scope label for the hover tooltip.
+  String get scopeLabel => switch (source) {
+    ApiVariableSource.request => 'Request',
+    ApiVariableSource.environment =>
+      (environmentName == null || environmentName!.trim().isEmpty)
+          ? 'Environment'
+          : 'Environment “${environmentName!.trim()}”',
+    ApiVariableSource.collection => 'Collection',
+    ApiVariableSource.globals => 'Globals',
+    null => 'Undefined',
+  };
+}
+
+class _ApiPreviewDefinition {
+  const _ApiPreviewDefinition({
+    required this.value,
+    required this.source,
+    required this.secret,
+  });
+
+  final String value;
+  final ApiVariableSource source;
+  final bool secret;
+}
+
+/// Preview every variable visible to one request, without revealing secrets.
+///
+/// Disabled rows and blank names are ignored, mirroring the send-time scope.
+/// Values that reference other variables are expanded with the same depth
+/// guard as [ApiVariableScope.resolve]; a reference to a secret becomes
+/// [apiSecretMask], and a cycle leaves the inner name literal.
+Map<String, ApiVariablePreview> apiPreviewVariables({
+  required ApiRequest request,
+  ApiCollection? collection,
+  ApiEnvironment? environment,
+  ApiGlobals? globals,
+}) {
+  final definitions = <String, _ApiPreviewDefinition>{};
+
+  void addApiVariables(
+    Iterable<ApiVariable> variables,
+    ApiVariableSource source,
+  ) {
+    for (final variable in variables) {
+      if (!variable.enabled || variable.key.trim().isEmpty) continue;
+      final key = variable.key.trim();
+      definitions[key] = _ApiPreviewDefinition(
+        value: variable.value,
+        source: source,
+        secret: variable.secret,
+      );
+    }
+  }
+
+  // Lowest precedence first; each later scope overwrites, like the send path.
+  if (globals != null) {
+    addApiVariables(globals.variables, ApiVariableSource.globals);
+  }
+  if (collection != null) {
+    for (final variable in collection.variables) {
+      if (!variable.enabled || variable.key.trim().isEmpty) continue;
+      definitions[variable.key.trim()] = _ApiPreviewDefinition(
+        value: variable.value,
+        source: ApiVariableSource.collection,
+        secret: false,
+      );
+    }
+  }
+  if (environment != null) {
+    addApiVariables(environment.variables, ApiVariableSource.environment);
+  }
+  addApiVariables(request.variables, ApiVariableSource.request);
+
+  final previews = <String, ApiVariablePreview>{};
+  for (final entry in definitions.entries) {
+    final definition = entry.value;
+    final value = definition.secret
+        ? apiSecretMask
+        : _previewResolve(definition.value, definitions, 1, {entry.key});
+    previews[entry.key] = ApiVariablePreview(
+      name: entry.key,
+      value: value,
+      source: definition.source,
+      secret: definition.secret,
+      environmentName: definition.source == ApiVariableSource.environment
+          ? environment?.name
+          : null,
+    );
+  }
+  return previews;
+}
+
+String _previewResolve(
+  String input,
+  Map<String, _ApiPreviewDefinition> definitions,
+  int depth,
+  Set<String> visiting,
+) {
+  if (!input.contains('{{')) return input;
+  if (depth > apiVariableMaxDepth) return input;
+  return input.replaceAllMapped(apiVariablePattern, (match) {
+    final name = match.group(2)!.trim();
+    if (match.group(1) != null) return '{{$name}}';
+    final definition = definitions[name];
+    if (definition == null) return '{{$name}}';
+    if (definition.secret) return apiSecretMask;
+    if (visiting.contains(name)) return '{{$name}}';
+    return _previewResolve(definition.value, definitions, depth + 1, {
+      ...visiting,
+      name,
+    });
+  });
+}
+
 class ApiVariableScope {
   ApiVariableScope({
     Map<String, String>? values,

@@ -14,6 +14,34 @@
     font: 12px/1.5 Menlo, monospace;
     white-space: pre-wrap;
   }
+  /* {{variable}} previews. The WebView receives masked values only. */
+  .htk-var-resolved {
+    color: #C8F751 !important;
+    background-color: rgba(200, 247, 81, 0.10) !important;
+    border-radius: 2px;
+  }
+  .htk-var-secret {
+    color: #6EA8FE !important;
+    background-color: rgba(110, 168, 254, 0.12) !important;
+    border-radius: 2px;
+  }
+  .htk-var-undefined {
+    color: #F5B65C !important;
+    background-color: rgba(245, 182, 92, 0.12) !important;
+    border-radius: 2px;
+  }
+  body.htk-light .htk-var-resolved {
+    color: #4F7A00 !important;
+    background-color: rgba(79, 122, 0, 0.10) !important;
+  }
+  body.htk-light .htk-var-secret {
+    color: #2563EB !important;
+    background-color: rgba(37, 99, 235, 0.12) !important;
+  }
+  body.htk-light .htk-var-undefined {
+    color: #B45309 !important;
+    background-color: rgba(180, 83, 9, 0.12) !important;
+  }
 </style>
 </head>
 <body>
@@ -30,6 +58,9 @@
   var monacoLoaded = false;
   var pendingConfig = null;
   var editor = null;
+  var variableMap = {};
+  var variableDecorationIds = [];
+  var variableDecorationTimer = null;
 
   function post(message) {
     if (window.HtkMonaco) window.HtkMonaco.postMessage(message);
@@ -70,7 +101,103 @@
     var background = light ? '#F7F8FA' : '#0A0B0D';
     document.documentElement.style.background = background;
     document.body.style.background = background;
+    if (document.body) document.body.classList.toggle('htk-light', light);
     if (editor) monaco.editor.setTheme(light ? 'htk-light' : 'htk-dark');
+  };
+
+  // Same token shape as apiVariablePattern in api_variables.dart; escaped
+  // \{{name}} matches but is skipped.
+  var variablePattern = /(\\)?\{\{\s*([^{}]+?)\s*\}\}/g;
+
+  function variableClass(name) {
+    var entry = variableMap[name];
+    if (!entry || entry.undefined) return 'htk-var-undefined';
+    return entry.secret ? 'htk-var-secret' : 'htk-var-resolved';
+  }
+
+  function updateVariableDecorations() {
+    if (!editor) return;
+    var model = editor.getModel();
+    if (!model) return;
+    var text = model.getValue();
+    var decorations = [];
+    var match;
+    variablePattern.lastIndex = 0;
+    while ((match = variablePattern.exec(text))) {
+      if (match[1]) continue;
+      var start = model.getPositionAt(match.index);
+      var end = model.getPositionAt(match.index + match[0].length);
+      decorations.push({
+        range: new monaco.Range(
+          start.lineNumber,
+          start.column,
+          end.lineNumber,
+          end.column
+        ),
+        options: { inlineClassName: variableClass(match[2].trim()) }
+      });
+    }
+    variableDecorationIds = editor.deltaDecorations(
+      variableDecorationIds,
+      decorations
+    );
+  }
+
+  function scheduleVariableDecorations() {
+    clearTimeout(variableDecorationTimer);
+    variableDecorationTimer = setTimeout(updateVariableDecorations, 120);
+  }
+
+  function provideVariableHover(model, position) {
+    var line = model.getLineContent(position.lineNumber);
+    var column = position.column - 1;
+    var match;
+    variablePattern.lastIndex = 0;
+    while ((match = variablePattern.exec(line))) {
+      if (match[1]) continue;
+      if (column < match.index || column >= match.index + match[0].length) {
+        continue;
+      }
+      var name = match[2].trim();
+      var entry = variableMap[name];
+      var contents;
+      if (!entry || entry.undefined) {
+        contents = [
+          { value: '**' + name + '**' },
+          { value: 'Undefined variable' }
+        ];
+      } else if (entry.secret) {
+        contents = [
+          { value: '**' + name + ' = ••••**' },
+          { value: entry.scope + ' · secret value' }
+        ];
+      } else {
+        contents = [
+          { value: '**' + name + ' = ' + entry.value + '**' },
+          { value: entry.scope }
+        ];
+      }
+      return {
+        range: new monaco.Range(
+          position.lineNumber,
+          match.index + 1,
+          position.lineNumber,
+          match.index + 1 + match[0].length
+        ),
+        contents: contents
+      };
+    }
+    return null;
+  }
+
+  // Receives masked previews from Flutter (MonacoVariable payload).
+  window.setVariables = function (list) {
+    variableMap = {};
+    for (var i = 0; i < (list || []).length; i++) {
+      var entry = list[i];
+      if (entry && entry.name) variableMap[entry.name] = entry;
+    }
+    updateVariableDecorations();
   };
 
   function createEditor(config) {
@@ -93,14 +220,21 @@
 
     var timer = null;
     editor.onDidChangeModelContent(function () {
+      scheduleVariableDecorations();
       clearTimeout(timer);
       timer = setTimeout(function () { post('change'); }, 350);
     });
+
+    monaco.languages.registerHoverProvider(config.language || 'plaintext', {
+      provideHover: provideVariableHover
+    });
+    updateVariableDecorations();
 
     window.setValue = function (text) {
       var position = editor.getPosition();
       editor.setValue(text);
       if (position) editor.setPosition(position);
+      scheduleVariableDecorations();
     };
     window.getValue = function () { return editor.getValue(); };
 
