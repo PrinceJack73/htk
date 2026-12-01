@@ -60,10 +60,9 @@ class ConnectionBanner extends StatelessWidget {
     final attempt = controller.reconnectAttempt;
     final suffix = attempt > 0 ? ' (attempt $attempt)' : '';
     final reason = controller.lastError;
-    if (reason == null || reason.isEmpty) {
-      return 'Reconnecting to the desktop$suffix…';
-    }
-    return 'Reconnecting$suffix…';
+    final base = 'Reconnecting to the desktop$suffix…';
+    if (reason == null || reason.isEmpty) return base;
+    return '$base $reason';
   }
 }
 

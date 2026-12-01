@@ -79,6 +79,9 @@ abstract class CapturePlatform {
   Future<VpnRuntimeStatus> vpnStatus();
   Future<String> cacheDirectory();
   Future<CaInstallResult> installCaCertificate(String path);
+
+  /// Opens the Android Settings page used to install a user CA.
+  Future<void> openCaSettings();
 }
 
 /// Method-channel implementation backed by `MainActivity`/`HtkVpnService`.
@@ -222,6 +225,15 @@ class MethodChannelCapturePlatform implements CapturePlatform {
         manual: raw?['manual'] == true,
         file: raw?['file'] is String ? raw!['file'] as String : null,
       );
+    } on Object catch (error) {
+      throw CapturePlatformException(_messageFor(error), cause: error);
+    }
+  }
+
+  @override
+  Future<void> openCaSettings() async {
+    try {
+      await _channel.invokeMethod<void>('openCaSettings');
     } on Object catch (error) {
       throw CapturePlatformException(_messageFor(error), cause: error);
     }

@@ -291,6 +291,11 @@ void main() {
       expect(controller.notice, contains('Download/htk-companion-ca.crt'));
       expect(controller.notice, contains('Encryption & credentials'));
       expect(platform.installedPath, isNotNull);
+
+      await controller.openCaSettings();
+
+      expect(platform.openSettingsCalls, 1);
+      expect(platform.calls, contains('openCaSettings'));
     });
 
     test('surfaces a CA fetch failure without installing anything', () async {

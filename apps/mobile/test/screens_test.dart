@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:fixnum/fixnum.dart';
@@ -248,9 +249,10 @@ void main() {
     await pumpApp(tester, controller);
 
     expect(controller.status, CompanionStatus.reconnecting);
-    expect(find.text('Desktop offline'), findsOneWidget);
+    expect(find.text('Reconnecting to the desktop'), findsWidgets);
     expect(find.textContaining('Cannot reach the desktop'), findsWidgets);
     expect(find.byTooltip('Retry now'), findsOneWidget);
+    expect(find.text('Desktop offline'), findsNothing);
   });
 
   testWidgets('desktop tab shows the pin and disconnect clears pairing', (
@@ -312,5 +314,123 @@ void main() {
     );
     expect(find.text('Desktop'), findsOneWidget);
     expect(find.text('192.0.2.10:8091'), findsOneWidget);
+  });
+
+  testWidgets('live search swaps in results, filters 5xx and shows no match', (
+    tester,
+  ) async {
+    final client =
+        FakeCompanionClient(
+            pages: {
+              'session-1': ExchangePage(
+                exchanges: [testExchange(id: 'live')],
+                total: 1,
+              ),
+            },
+          )
+          ..searchResult = ExchangePage(
+            exchanges: [
+              testExchange(
+                id: 'hit',
+                url: 'https://search.example.com/found',
+                status: 503,
+              ),
+            ],
+            total: 1,
+          );
+    final controller = CompanionController(
+      store: MemoryCompanionStore(testCompanion()),
+      clientFactory: (_) => client,
+    );
+    addTearDown(controller.dispose);
+    await controller.start();
+    final session = controller.sessions.single;
+    await controller.selectSession(session);
+    await pumpScreen(
+      tester,
+      controller,
+      LiveScreen(controller: controller, session: session),
+    );
+
+    expect(find.text('api.example.com'), findsOneWidget);
+
+    await tester.enterText(find.byKey(const Key('live-search-field')), 'found');
+    await tester.tap(find.byTooltip('Search exchanges'));
+    await tester.pumpAndSettle();
+
+    expect(client.searchQueries.last, 'found');
+    expect(client.searchSessionIds.last, 'session-1');
+    expect(find.text('search.example.com'), findsOneWidget);
+    expect(find.text('api.example.com'), findsNothing);
+    expect(find.text('503'), findsOneWidget);
+
+    client.searchResult = ExchangePage(
+      exchanges: [
+        testExchange(
+          id: 'server',
+          url: 'https://down.example.com/error',
+          status: 502,
+        ),
+      ],
+      total: 1,
+    );
+    await tester.tap(find.text('5xx'));
+    await tester.pumpAndSettle();
+
+    expect(client.searchStatusClasses.last, 5);
+    expect(find.text('down.example.com'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Clear search'));
+    await tester.pumpAndSettle();
+
+    expect(controller.isSearchActive, isFalse);
+    expect(find.text('api.example.com'), findsOneWidget);
+    expect(find.text('down.example.com'), findsNothing);
+
+    client.searchResult = const ExchangePage(exchanges: [], total: 0);
+    await tester.enterText(
+      find.byKey(const Key('live-search-field')),
+      'nothing-matches',
+    );
+    await tester.tap(find.byTooltip('Search exchanges'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('No matching exchanges'), findsOneWidget);
+    expect(find.widgetWithText(HtkButton, 'Clear search'), findsOneWidget);
+  });
+
+  testWidgets('session action shares a .har file and reports success', (
+    tester,
+  ) async {
+    final directory = Directory.systemTemp.createTempSync('htk-har-widget-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final bytes = Uint8List.fromList(utf8.encode('{"log":{"entries":[]}}'));
+    final client = FakeCompanionClient()..harBytes = bytes;
+    final shared = <String>[];
+    final controller = CompanionController(
+      store: MemoryCompanionStore(testCompanion()),
+      clientFactory: (_) => client,
+      harWriter: (name, data) async {
+        final file = File('${directory.path}${Platform.pathSeparator}$name');
+        file.writeAsBytesSync(data, flush: true);
+        return file.path;
+      },
+      harSharer: (path, subject) async => shared.add(path),
+    );
+    addTearDown(controller.dispose);
+    await controller.start();
+    await pumpApp(tester, controller);
+
+    await tester.tap(find.byTooltip('Session actions'));
+    await tester.pumpAndSettle();
+    expect(find.text('Share HAR'), findsOneWidget);
+
+    await tester.tap(find.text('Share HAR'));
+    await tester.pumpAndSettle();
+
+    expect(shared.single, endsWith('.har'));
+    expect(File(shared.single).readAsBytesSync(), bytes);
+    expect(find.textContaining('HAR ready to share'), findsOneWidget);
+    expect(controller.exportingSessionId, isNull);
   });
 }

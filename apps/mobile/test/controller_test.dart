@@ -1,3 +1,8 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grpc/grpc.dart';
@@ -320,6 +325,225 @@ void main() {
       );
       await controller.start();
       expect(controller.exchangeById('missing'), isNull);
+    });
+  });
+
+  group('CompanionController search', () {
+    test(
+      'searches the selected session and exposes results and total',
+      () async {
+        final client = FakeCompanionClient()
+          ..searchResult = ExchangePage(
+            exchanges: [
+              testExchange(id: 'search-1'),
+              testExchange(id: 'search-2', status: 503),
+            ],
+            total: 2,
+          );
+        final controller = CompanionController(
+          store: MemoryCompanionStore(testCompanion()),
+          clientFactory: (_) => client,
+        );
+        await controller.start();
+        await controller.selectSession(controller.sessions.single);
+
+        await controller.searchExchanges(
+          '  example  ',
+          method: 'get',
+          statusClass: 4,
+          hostContains: ' api ',
+        );
+
+        expect(controller.isSearchActive, isTrue);
+        expect(controller.searchLoading, isFalse);
+        expect(controller.searchQuery, 'example');
+        expect(controller.searchMethod, 'GET');
+        expect(controller.searchStatusClass, 4);
+        expect(controller.searchHostContains, 'api');
+        expect(controller.searchTotal, 2);
+        expect(controller.searchResults.map((view) => view.id), [
+          'search-1',
+          'search-2',
+        ]);
+        expect(client.searchQueries, ['example']);
+        expect(client.searchSessionIds, ['session-1']);
+        expect(client.searchMethods, ['GET']);
+        expect(client.searchStatusClasses, [4]);
+        expect(client.searchHostContains, ['api']);
+        expect(controller.exchangeById('search-2')!.status, 503);
+      },
+    );
+
+    test(
+      'keeps the newest results when an older search resolves late',
+      () async {
+        final client = FakeCompanionClient();
+        final first = Completer<ExchangePage>();
+        final second = Completer<ExchangePage>();
+        var calls = 0;
+        client.searchHandler = () {
+          calls++;
+          return calls == 1 ? first.future : second.future;
+        };
+        final controller = CompanionController(
+          store: MemoryCompanionStore(testCompanion()),
+          clientFactory: (_) => client,
+        );
+        await controller.start();
+        await controller.selectSession(controller.sessions.single);
+
+        final older = controller.searchExchanges('older');
+        final newer = controller.searchExchanges('newer');
+        second.complete(
+          ExchangePage(exchanges: [testExchange(id: 'new')], total: 1),
+        );
+        await newer;
+        first.complete(
+          ExchangePage(exchanges: [testExchange(id: 'old')], total: 1),
+        );
+        await older;
+
+        expect(controller.searchQuery, 'newer');
+        expect(controller.searchResults.single.id, 'new');
+        expect(controller.searchLoading, isFalse);
+      },
+    );
+
+    test('clearing search ignores an in-flight response', () async {
+      final client = FakeCompanionClient();
+      final pending = Completer<ExchangePage>();
+      client.searchHandler = () => pending.future;
+      final controller = CompanionController(
+        store: MemoryCompanionStore(testCompanion()),
+        clientFactory: (_) => client,
+      );
+      await controller.start();
+      await controller.selectSession(controller.sessions.single);
+
+      final request = controller.searchExchanges('stale');
+      controller.clearSearch();
+      expect(controller.isSearchActive, isFalse);
+      pending.complete(
+        ExchangePage(exchanges: [testExchange(id: 'stale')], total: 1),
+      );
+      await request;
+
+      expect(controller.isSearchActive, isFalse);
+      expect(controller.searchResults, isEmpty);
+      expect(controller.searchQuery, isEmpty);
+    });
+
+    test('filters server results to errors when asked', () async {
+      final client = FakeCompanionClient()
+        ..searchResult = ExchangePage(
+          exchanges: [
+            testExchange(id: 'ok', status: 200),
+            testExchange(id: 'bad', status: 500),
+            testExchange(id: 'missing', status: 0),
+          ],
+          total: 3,
+        );
+      final controller = CompanionController(
+        store: MemoryCompanionStore(testCompanion()),
+        clientFactory: (_) => client,
+      );
+      await controller.start();
+      await controller.selectSession(controller.sessions.single);
+
+      await controller.searchExchanges('', errorsOnly: true);
+
+      expect(controller.searchErrorsOnly, isTrue);
+      expect(controller.searchResults.map((view) => view.id), ['bad']);
+      expect(controller.searchTotal, 1);
+      expect(client.searchStatusClasses.single, 0);
+    });
+
+    test(
+      'search failures surface an error without dropping the query',
+      () async {
+        final client = FakeCompanionClient()
+          ..searchError = GrpcError.invalidArgument('bad query');
+        final controller = CompanionController(
+          store: MemoryCompanionStore(testCompanion()),
+          clientFactory: (_) => client,
+          backoff: BackoffPolicy(
+            initial: const Duration(seconds: 30),
+            max: const Duration(seconds: 30),
+          ),
+        );
+        await controller.start();
+        await controller.selectSession(controller.sessions.single);
+
+        await controller.searchExchanges('boom');
+
+        expect(controller.searchError, contains('bad query'));
+        expect(controller.searchLoading, isFalse);
+        expect(controller.searchQuery, 'boom');
+        expect(controller.isSearchActive, isTrue);
+      },
+    );
+  });
+
+  group('CompanionController HAR export', () {
+    test(
+      'writes the exact HAR bytes and hands a .har file to the sharer',
+      () async {
+        final directory = await Directory.systemTemp.createTemp('htk-har-');
+        addTearDown(() => directory.delete(recursive: true));
+        final bytes = Uint8List.fromList(utf8.encode('{"log":{"entries":[]}}'));
+        final client = FakeCompanionClient()..harBytes = bytes;
+        final shared = <String>[];
+        final subjects = <String>[];
+        final controller = CompanionController(
+          store: MemoryCompanionStore(testCompanion()),
+          clientFactory: (_) => client,
+          harWriter: (name, data) async {
+            final file = File(
+              '${directory.path}${Platform.pathSeparator}$name',
+            );
+            await file.writeAsBytes(data, flush: true);
+            return file.path;
+          },
+          harSharer: (path, subject) async {
+            shared.add(path);
+            subjects.add(subject);
+          },
+        );
+        await controller.start();
+        final session = controller.sessions.single;
+
+        final ok = await controller.shareSessionHar(session);
+
+        expect(ok, isTrue);
+        expect(client.exportCalls, 1);
+        expect(client.exportedSessionIds, ['session-1']);
+        expect(shared.single, endsWith('.har'));
+        expect(await File(shared.single).readAsBytes(), bytes);
+        expect(subjects.single, endsWith('.har'));
+        expect(controller.harError, isNull);
+        expect(controller.harNotice, contains('.har'));
+        expect(controller.isExportingHar, isFalse);
+      },
+    );
+
+    test('surfaces export failures and does not share a file', () async {
+      final client = FakeCompanionClient()
+        ..exportError = GrpcError.notFound('unknown session');
+      var shared = 0;
+      final controller = CompanionController(
+        store: MemoryCompanionStore(testCompanion()),
+        clientFactory: (_) => client,
+        harWriter: (name, data) async => '/tmp/$name',
+        harSharer: (path, subject) async => shared++,
+      );
+      await controller.start();
+
+      final ok = await controller.shareSessionHar(controller.sessions.single);
+
+      expect(ok, isFalse);
+      expect(shared, 0);
+      expect(controller.harError, contains('unknown session'));
+      expect(controller.isExportingHar, isFalse);
     });
   });
 }
