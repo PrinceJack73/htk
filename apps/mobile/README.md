@@ -61,6 +61,9 @@ available.
 - Search covers up to 200 newest matches per request on mobile. The live event
   stream keeps running in the background, so clearing search shows the current
   live list again.
+- Search and HAR export use the desktop's `SearchExchanges` / `ExportSession`
+  RPCs over the paired TLS link; desktop **0.9.2+** is required. Older desktops
+  report the feature as unsupported and the app asks you to update the desktop.
 
 ## HAR export and sharing
 
