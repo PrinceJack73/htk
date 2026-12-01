@@ -32,6 +32,8 @@ class HtkVpnService : VpnService() {
 
         fun status(): Map<String, Any?> = mapOf(
             "supported" to (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q),
+            "manualCaInstall" to
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R),
             "state" to state,
             "error" to error,
             "port" to port,

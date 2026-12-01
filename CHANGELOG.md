@@ -21,8 +21,13 @@ All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.
 - Fixed the Android VPN permission prompt: notification permission is requested
   only after the VPN consent dialog returns, so the consent dialog is no longer
   cancelled by the permission activity.
-- 0.2.1 companion APK includes the fix; Android capture verified on an emulator
-  (dialog → consent → proxy-only VPN → traffic captured by the desktop daemon).
+- Android 11+ CA setup now works: the app exports `htk-companion-ca.crt` to
+  Downloads and opens Settings, because Android no longer allows apps to start
+  CA installation. Android 10 still uses the direct installer.
+- Android 9 and older are now correctly reported as unsupported instead of
+  showing a VPN-permission error (proxy-only VPN needs API 29+).
+- 0.2.2 companion APK includes these fixes; HTTP and HTTPS capture verified on
+  an Android 37 emulator (VPN consent → user CA → Chrome HTTPS decrypted).
 
 ## [0.9.0] — 2026-11-30
 

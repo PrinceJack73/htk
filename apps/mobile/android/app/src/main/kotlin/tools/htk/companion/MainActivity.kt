@@ -2,16 +2,22 @@ package tools.htk.companion
 
 import android.Manifest
 import android.app.Activity
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.Settings
 import android.security.KeyChain
+import android.util.Base64
 import android.util.Log
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.io.IOException
 
 /**
  * Bridges the companion to Android:
@@ -170,26 +176,109 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    /**
+     * Makes the desktop CA installable.
+     *
+     * Android 11+ refuses app-initiated CA installs (`createInstallIntent` is
+     * rejected unless Settings starts it), so on those versions the CA is
+     * exported to Downloads and Settings is opened for the manual flow. On
+     * Android 10 the direct KeyChain installer still works.
+     */
     private fun installCaCertificate(path: String, result: MethodChannel.Result) {
         try {
-            val pem = File(path).readBytes()
-            if (pem.isEmpty()) {
+            val pem = File(path).readText()
+            if (!pem.contains("BEGIN CERTIFICATE")) {
                 result.error("empty_ca", "The CA file is empty.", null)
+                return
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val file = exportCaToDownloads(pem)
+                openCertificateSettings()
+                result.success(mapOf("manual" to true, "file" to file))
                 return
             }
             val intent = KeyChain.createInstallIntent().apply {
                 putExtra(KeyChain.EXTRA_NAME, "HTK Companion CA")
                 // Android accepts PEM or DER in EXTRA_CERTIFICATE.
-                putExtra(KeyChain.EXTRA_CERTIFICATE, pem)
+                putExtra(KeyChain.EXTRA_CERTIFICATE, pem.toByteArray())
             }
             startActivity(intent)
-            result.success(null)
+            result.success(mapOf("manual" to false, "file" to null))
         } catch (failure: Exception) {
             result.error(
                 "install_failed",
                 failure.message ?: "Android could not open the CA installer.",
                 null,
             )
+        }
+    }
+
+    /**
+     * Writes `htk-companion-ca.crt` (DER) to Downloads so the user can pick it
+     * in Settings. Returns the user-visible path.
+     */
+    private fun exportCaToDownloads(pem: String): String {
+        val base64 = pem
+            .replace("-----BEGIN CERTIFICATE-----", "")
+            .replace("-----END CERTIFICATE-----", "")
+            .replace(Regex("\\s"), "")
+        val der = Base64.decode(base64, Base64.DEFAULT)
+        if (der.isEmpty()) throw IOException("The CA file is not a certificate.")
+
+        val name = "htk-companion-ca.crt"
+        val resolver = contentResolver
+        val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        // Remove earlier exports so the picker shows exactly one file.
+        try {
+            resolver.delete(
+                collection,
+                "${MediaStore.Downloads.DISPLAY_NAME} = ? AND " +
+                    "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?",
+                arrayOf(name, "${Environment.DIRECTORY_DOWNLOADS}%"),
+            )
+        } catch (_: Exception) {
+            // Best effort: a duplicate name is harmless, MediaStore renames it.
+        }
+
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, name)
+            put(MediaStore.Downloads.MIME_TYPE, "application/x-x509-ca-cert")
+            put(
+                MediaStore.Downloads.RELATIVE_PATH,
+                Environment.DIRECTORY_DOWNLOADS,
+            )
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(collection, values)
+            ?: throw IOException("Could not create the CA file in Downloads.")
+        try {
+            resolver.openOutputStream(uri)?.use { it.write(der) }
+                ?: throw IOException("Could not write the CA file in Downloads.")
+            val done = ContentValues().apply {
+                put(MediaStore.Downloads.IS_PENDING, 0)
+            }
+            resolver.update(uri, done, null, null)
+        } catch (failure: Exception) {
+            resolver.delete(uri, null, null)
+            throw failure
+        }
+        return "${Environment.DIRECTORY_DOWNLOADS}/$name"
+    }
+
+    /** Opens the closest Settings page available for user CA installation. */
+    private fun openCertificateSettings() {
+        val candidates = listOf(
+            Intent("com.android.settings.MORE_SECURITY_PRIVACY_SETTINGS"),
+            Intent(Settings.ACTION_SECURITY_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS),
+        )
+        for (intent in candidates) {
+            try {
+                startActivity(intent)
+                return
+            } catch (_: Exception) {
+                // Try the next, more generic page.
+            }
         }
     }
 

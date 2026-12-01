@@ -257,8 +257,40 @@ void main() {
       expect(await file.readAsString(), contains('BEGIN CERTIFICATE'));
       expect(platform.installedPath, file.path);
       expect(controller.caPath, file.path);
-      expect(controller.caFingerprint, contains(':'));
+      expect(
+        controller.caFingerprint,
+        'BD:7F:32:57:8C:72:34:3B:DB:2F:56:A6:B3:20:ED:68:'
+        'A0:8A:3C:31:F7:ED:CE:30:6A:59:5F:55:AA:15:02:E5',
+      );
       expect(platform.calls, contains('installCaCertificate'));
+    });
+
+    test('reports the manual Android 11+ CA install flow', () async {
+      final directory = await Directory.systemTemp.createTemp('htk-ca-test');
+      addTearDown(() => directory.delete(recursive: true));
+      final source = FakeCaptureTunnelSource();
+      final platform =
+          FakeCapturePlatform(cachePath: directory.path, manualCaInstall: true)
+            ..caInstallResult = const CaInstallResult(
+              manual: true,
+              file: 'Download/htk-companion-ca.crt',
+            );
+      final controller = PhoneCaptureController(
+        source: source,
+        platform: platform,
+        statusPollInterval: null,
+        proxyFactory: FakeCaptureProxy.new,
+      );
+      addTearDown(controller.dispose);
+      await controller.initialize();
+
+      await controller.installCaCertificate();
+
+      expect(controller.manualCaInstall, isTrue);
+      expect(controller.caState, CaptureCaState.manualInstall);
+      expect(controller.notice, contains('Download/htk-companion-ca.crt'));
+      expect(controller.notice, contains('Encryption & credentials'));
+      expect(platform.installedPath, isNotNull);
     });
 
     test('surfaces a CA fetch failure without installing anything', () async {

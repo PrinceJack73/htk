@@ -141,6 +141,40 @@ void main() {
     expect(find.text('Install again'), findsOneWidget);
   });
 
+  testWidgets('manual Android 11+ CA install explains the Settings flow', (
+    tester,
+  ) async {
+    final platform =
+        FakeCapturePlatform(cachePath: '/cache', manualCaInstall: true)
+          ..caInstallResult = const CaInstallResult(
+            manual: true,
+            file: 'Download/htk-companion-ca.crt',
+          );
+    final capture = PhoneCaptureController(
+      source: FakeCaptureTunnelSource(),
+      platform: platform,
+      statusPollInterval: null,
+      proxyFactory: FakeCaptureProxy.new,
+      writeCaFile: (path, pem) async {},
+    );
+    addTearDown(capture.dispose);
+    await capture.initialize();
+    await capture.installCaCertificate();
+
+    await pumpScreen(tester, null, CaptureScreen(capture: capture));
+
+    expect(capture.caState, CaptureCaState.manualInstall);
+    expect(
+      find.textContaining('Android 11+ only installs CA certificates'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('Download/htk-companion-ca.crt'),
+      findsOneWidget,
+    );
+    expect(find.text('Save CA & open Settings again'), findsOneWidget);
+  });
+
   testWidgets('a failed enable shows a clear error', (tester) async {
     final capture = PhoneCaptureController(
       source: FakeCaptureTunnelSource(),

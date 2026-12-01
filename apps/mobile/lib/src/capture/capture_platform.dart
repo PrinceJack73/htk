@@ -7,26 +7,55 @@ class CaptureCapabilities {
   const CaptureCapabilities({
     required this.android,
     required this.supported,
+    this.manualCaInstall = false,
     this.message,
   });
 
   final bool android;
   final bool supported;
+
+  /// Android 11+ refuses app-initiated CA installs, so the app exports the
+  /// certificate and the user installs it from Settings.
+  final bool manualCaInstall;
   final String? message;
 }
 
 enum VpnRuntimeState { disabled, starting, active, error, unsupported }
 
 class VpnRuntimeStatus {
-  const VpnRuntimeStatus({required this.state, this.error, this.port});
+  const VpnRuntimeStatus({
+    required this.state,
+    this.supported = true,
+    this.manualCaInstall = false,
+    this.error,
+    this.port,
+  });
 
   static const disabled = VpnRuntimeStatus(state: VpnRuntimeState.disabled);
 
   final VpnRuntimeState state;
+
+  /// False on Android 9 and older, where `Builder.setHttpProxy` is missing.
+  /// The native status reports this even while the service is stopped.
+  final bool supported;
+
+  /// Android 11+ needs the user to install the CA from Settings.
+  final bool manualCaInstall;
   final String? error;
   final int? port;
 
   bool get isActive => state == VpnRuntimeState.active;
+}
+
+/// Result of making the desktop CA installable.
+class CaInstallResult {
+  const CaInstallResult({required this.manual, this.file});
+
+  /// True when Android requires the user to install the CA from Settings.
+  final bool manual;
+
+  /// User-visible file path when the CA was exported to Downloads.
+  final String? file;
 }
 
 class CapturePlatformException implements Exception {
@@ -49,19 +78,22 @@ abstract class CapturePlatform {
   Future<void> stopVpn();
   Future<VpnRuntimeStatus> vpnStatus();
   Future<String> cacheDirectory();
-  Future<void> installCaCertificate(String path);
+  Future<CaInstallResult> installCaCertificate(String path);
 }
 
 /// Method-channel implementation backed by `MainActivity`/`HtkVpnService`.
 class MethodChannelCapturePlatform implements CapturePlatform {
   const MethodChannelCapturePlatform({
     MethodChannel channel = const MethodChannel('htk/capture'),
-  }) : _channel = channel;
+    bool? isAndroidOverride,
+  }) : _channel = channel,
+       _isAndroidOverride = isAndroidOverride;
 
   final MethodChannel _channel;
+  final bool? _isAndroidOverride;
 
   @override
-  bool get isAndroid => Platform.isAndroid;
+  bool get isAndroid => _isAndroidOverride ?? Platform.isAndroid;
 
   @override
   Future<CaptureCapabilities> capabilities() async {
@@ -76,14 +108,21 @@ class MethodChannelCapturePlatform implements CapturePlatform {
     }
     try {
       final status = await vpnStatus();
-      if (status.state == VpnRuntimeState.unsupported) {
+      if (!status.supported || status.state == VpnRuntimeState.unsupported) {
         return const CaptureCapabilities(
           android: true,
           supported: false,
-          message: 'On-device capture needs Android 10 (API 29) or newer.',
+          message:
+              'On-device capture needs Android 10 (API 29) or newer. Android '
+              '9 and older cannot redirect apps to the local proxy, so capture '
+              'is disabled on this device. Remote sessions still work.',
         );
       }
-      return const CaptureCapabilities(android: true, supported: true);
+      return CaptureCapabilities(
+        android: true,
+        supported: true,
+        manualCaInstall: status.manualCaInstall,
+      );
     } on Object catch (error) {
       return CaptureCapabilities(
         android: true,
@@ -145,6 +184,8 @@ class MethodChannelCapturePlatform implements CapturePlatform {
       final port = raw['port'];
       return VpnRuntimeStatus(
         state: state,
+        supported: raw['supported'] != false,
+        manualCaInstall: raw['manualCaInstall'] == true,
         error: raw['error'] is String ? raw['error'] as String : null,
         port: port is int ? port : null,
       );
@@ -171,9 +212,16 @@ class MethodChannelCapturePlatform implements CapturePlatform {
   }
 
   @override
-  Future<void> installCaCertificate(String path) async {
+  Future<CaInstallResult> installCaCertificate(String path) async {
     try {
-      await _channel.invokeMethod<void>('installCaCertificate', {'path': path});
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'installCaCertificate',
+        {'path': path},
+      );
+      return CaInstallResult(
+        manual: raw?['manual'] == true,
+        file: raw?['file'] is String ? raw!['file'] as String : null,
+      );
     } on Object catch (error) {
       throw CapturePlatformException(_messageFor(error), cause: error);
     }

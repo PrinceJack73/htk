@@ -170,9 +170,20 @@ class CaptureScreen extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                'Android must trust the desktop CA to decrypt HTTPS. Fetch it '
-                'from the paired desktop, then confirm the Android installer.',
+                capture.manualCaInstall
+                    ? 'Android 11+ only installs CA certificates from Settings. '
+                          'Save the desktop CA below, install it from Downloads '
+                          'as a user CA, then reload HTTPS pages.'
+                    : 'Android must trust the desktop CA to decrypt HTTPS. Fetch '
+                          'it from the paired desktop, then confirm the Android '
+                          'installer.',
                 style: HtkType.body.copyWith(color: c.textSecondary),
+              ),
+              const SizedBox(height: HtkSpace.x2),
+              Text(
+                'HTTPS pages show a certificate warning until this CA is '
+                'trusted.',
+                style: HtkType.body.copyWith(color: c.textTertiary),
               ),
               const SizedBox(height: HtkSpace.x3),
               _caStatus(c),
@@ -188,9 +199,15 @@ class CaptureScreen extends StatelessWidget {
               ],
               const SizedBox(height: HtkSpace.x3),
               HtkButton(
-                label: capture.caState == CaptureCaState.promptOpened
-                    ? 'Install again'
-                    : 'Install CA certificate',
+                label: switch (capture.caState) {
+                  CaptureCaState.promptOpened => 'Install again',
+                  CaptureCaState.manualInstall =>
+                    'Save CA & open Settings again',
+                  _ =>
+                    capture.manualCaInstall
+                        ? 'Save CA certificate'
+                        : 'Install CA certificate',
+                },
                 icon: Icons.verified_user_outlined,
                 busy: capture.caState == CaptureCaState.fetching,
                 expand: true,
@@ -221,9 +238,17 @@ class CaptureScreen extends StatelessWidget {
                 c,
                 '2',
                 'Install the CA',
-                'The desktop CA is installed as an Android user CA. Android '
-                    'shows a warning because user CAs can be used to inspect '
-                    'traffic — that is exactly what this feature does.',
+                capture.manualCaInstall
+                    ? 'Android 11+ requires CA certificates to be installed '
+                          'from Settings. Save the CA, then choose Encryption & '
+                          'credentials → Install a certificate → CA certificate '
+                          'and pick the saved file. Android shows a warning '
+                          'because user CAs can inspect traffic — that is '
+                          'exactly what this feature does.'
+                    : 'The desktop CA is installed as an Android user CA. '
+                          'Android shows a warning because user CAs can be used '
+                          'to inspect traffic — that is exactly what this '
+                          'feature does.',
               ),
               const SizedBox(height: HtkSpace.x3),
               _step(
@@ -304,6 +329,11 @@ class CaptureScreen extends StatelessWidget {
       CaptureCaState.promptOpened => (
         'Installer opened. Confirm it in Android Settings if it is not '
             'already trusted.',
+        c.signal,
+      ),
+      CaptureCaState.manualInstall => (
+        'Saved to Downloads. Finish installing it from Settings, then reload '
+            'the page.',
         c.signal,
       ),
       CaptureCaState.error => (

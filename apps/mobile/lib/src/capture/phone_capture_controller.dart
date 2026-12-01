@@ -20,7 +20,7 @@ enum CapturePhase {
   error,
 }
 
-enum CaptureCaState { unknown, fetching, promptOpened, error }
+enum CaptureCaState { unknown, fetching, promptOpened, manualInstall, error }
 
 /// Writes the fetched PEM to the app cache before the Android installer opens.
 typedef CaFileWriter = Future<void> Function(String path, String pem);
@@ -84,6 +84,7 @@ class PhoneCaptureController extends ChangeNotifier {
 
   bool get isAndroid => _platform.isAndroid;
   bool get isSupported => _capabilities?.supported == true;
+  bool get manualCaInstall => _capabilities?.manualCaInstall == true;
   bool get isChecking => _phase == CapturePhase.probing;
   CapturePhase get phase => _phase;
   CaptureCaState get caState => _caState;
@@ -248,8 +249,9 @@ class PhoneCaptureController extends ChangeNotifier {
     }
   }
 
-  /// Fetches the desktop CA, writes it to the app cache, and opens Android's
-  /// user-CA install prompt.
+  /// Fetches the desktop CA and makes it installable: Android 10 opens the
+  /// KeyChain installer, while Android 11+ exports it to Downloads and opens
+  /// Settings because the OS refuses app-initiated CA installs.
   Future<void> installCaCertificate() async {
     if (_disposed) return;
     await initialize();
@@ -285,12 +287,20 @@ class PhoneCaptureController extends ChangeNotifier {
       await _writeCaFile(file.path, '$pem\n');
       _caPath = file.path;
       _caFingerprint = _pemFingerprint(pem);
-      await _platform.installCaCertificate(file.path);
+      final result = await _platform.installCaCertificate(file.path);
       if (_disposed) return;
-      _caState = CaptureCaState.promptOpened;
-      _notice =
-          'Android opened the certificate installer. Choose "CA certificate", '
-          'confirm the warning, and install it as a user CA.';
+      if (result.manual) {
+        _caState = CaptureCaState.manualInstall;
+        _notice =
+            'CA saved to ${result.file ?? 'Downloads'}. Settings is open: go '
+            'to Encryption & credentials → Install a certificate → CA '
+            'certificate, then pick the saved file.';
+      } else {
+        _caState = CaptureCaState.promptOpened;
+        _notice =
+            'Android opened the certificate installer. Choose "CA '
+            'certificate", confirm the warning, and install it as a user CA.';
+      }
       notifyListeners();
     } on Object catch (error) {
       if (_disposed) return;
@@ -399,7 +409,11 @@ class PhoneCaptureController extends ChangeNotifier {
   }
 
   static String _pemFingerprint(String pem) {
-    final digest = sha256.convert(utf8.encode(pem));
+    final body = pem
+        .replaceAll('-----BEGIN CERTIFICATE-----', '')
+        .replaceAll('-----END CERTIFICATE-----', '')
+        .replaceAll(RegExp(r'\s'), '');
+    final digest = sha256.convert(base64Decode(body));
     return [
       for (final byte in digest.bytes)
         byte.toRadixString(16).padLeft(2, '0').toUpperCase(),

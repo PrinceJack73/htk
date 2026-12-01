@@ -16,7 +16,8 @@ authenticated link.
 - **Android on-device capture:** a phone-local HTTP proxy relays raw HTTP and
   `CONNECT` bytes through one authenticated `ProxyTunnel` gRPC stream per
   client socket, while a proxy-only `VpnService` points Android apps at it
-- Install the desktop CA as an Android **user CA** from inside the app
+- Install the desktop CA as an Android **user CA** (direct installer on
+  Android 10, Downloads + Settings guidance on Android 11+)
 - Read-only remote view: no rules, replay or breakpoints yet
 
 ## Pairing
@@ -44,14 +45,23 @@ actually bound to loopback (simulator or port-forwarded setups).
 
 Open the **Capture** tab after pairing. Capture needs Android 10 (API 29) or
 newer and a desktop build that serves `ProxyTunnel` and `GetCaCertificate`.
-Remote sessions keep working when capture is off; iOS shows “Android only for
-now”.
+Android 9 and older are reported as unsupported because `VpnService.Builder`
+has no `setHttpProxy` before API 29. Remote sessions keep working when capture
+is off; iOS shows “Android only for now”.
 
 1. **Install the CA.** Tap **Install CA certificate**. The app fetches the
-   desktop CA with `GetCaCertificate`, writes the PEM to the app cache, and
-   opens Android's certificate installer (`KeyChain.createInstallIntent`).
-   Choose **CA certificate**, accept the warning, and confirm. Android stores
-   it as a **user CA**, not a system CA.
+   desktop CA with `GetCaCertificate` and writes the PEM to the app cache.
+   - **Android 10:** Android's installer opens directly
+     (`KeyChain.createInstallIntent`). Choose **CA certificate**, accept the
+     warning, and confirm.
+   - **Android 11+:** apps are no longer allowed to start CA installation. The
+     app exports `htk-companion-ca.crt` to **Downloads** and opens Settings. Go
+     to **Security & privacy → More security & privacy → Encryption &
+     credentials → Install a certificate → CA certificate**, accept the
+     warning, and pick the saved file.
+
+   Android stores it as a **user CA**, not a system CA. HTTPS pages show a
+   certificate warning until this is done.
 2. **Enable capture.** The app starts the local proxy on `127.0.0.1` and waits
    for it to listen, then starts the VPN. Android asks for VPN consent once.
 3. Use any app that honours the system HTTP proxy. Captured exchanges appear in
@@ -99,9 +109,10 @@ capture is on.
   but cannot be decrypted.
 - A proxy-only VPN only covers apps that use the system HTTP proxy. Apps with
   their own networking stack, raw sockets or QUIC/HTTP/3 may bypass it.
-- Android never lets an app silently confirm a user-CA install. The UI reports
-  that the installer was opened; confirm under **Settings → Security →
-  Encryption & credentials → User credentials** (naming varies by OEM).
+- Android never lets an app silently confirm a user-CA install. On Android 10
+  the UI opens the installer; on Android 11+ it exports the CA and the user
+  must finish under **Settings → Security → Encryption & credentials → Install
+  a certificate** (naming varies by OEM).
 - Remove the CA the same way when it is no longer needed. It remains trusted
   until removed.
 

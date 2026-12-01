@@ -12,7 +12,7 @@ import 'package:htk_companion/src/proto/htk.pb.dart';
 import 'package:htk_companion/src/storage/companion_store.dart';
 
 const testCaPem = '''-----BEGIN CERTIFICATE-----
-MIIBfakeCaCertificateForTestsOnly
+TUlJQg==
 -----END CERTIFICATE-----''';
 
 StoredCompanion testCompanion({
@@ -334,6 +334,7 @@ class FakeCapturePlatform implements CapturePlatform {
   FakeCapturePlatform({
     this.isAndroid = true,
     this.supported = true,
+    this.manualCaInstall = false,
     this.message,
     this.cachePath = '',
     this.startError,
@@ -348,10 +349,12 @@ class FakeCapturePlatform implements CapturePlatform {
   @override
   bool isAndroid;
   bool supported;
+  bool manualCaInstall;
   String? message;
   String cachePath;
 
   VpnRuntimeStatus status = VpnRuntimeStatus.disabled;
+  CaInstallResult caInstallResult = const CaInstallResult(manual: false);
   Object? capabilityError;
   Object? permissionError;
   Object? startError;
@@ -374,6 +377,7 @@ class FakeCapturePlatform implements CapturePlatform {
     return CaptureCapabilities(
       android: isAndroid,
       supported: supported,
+      manualCaInstall: manualCaInstall,
       message: message,
     );
   }
@@ -424,11 +428,12 @@ class FakeCapturePlatform implements CapturePlatform {
   }
 
   @override
-  Future<void> installCaCertificate(String path) async {
+  Future<CaInstallResult> installCaCertificate(String path) async {
     calls.add('installCaCertificate');
     final error = installError;
     if (error != null) throw error;
     installedPath = path;
+    return caInstallResult;
   }
 }
 

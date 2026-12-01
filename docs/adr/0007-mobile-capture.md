@@ -120,13 +120,21 @@ bounded 512 KiB queue; desktop-to-client writes await socket flushes. Per proxy:
 timeout; over-limit gets `503`, unavailable tunnel gets `502`. Payloads and
 tokens are never logged.
 
-**CA installation.** `GetCaCertificate` → Dart writes the PEM to the app cache →
-`KeyChain.createInstallIntent()` with `EXTRA_CERTIFICATE`/`EXTRA_NAME`. Android
-installs it as a **user CA**. The app cannot silently confirm a user-CA install,
-so status is “installer opened”; users confirm under Settings → Security →
-Encryption & credentials → User credentials. Apps that pin certificates or
-ignore user CAs are not decryptable, and proxy-only capture does not cover
+**CA installation.** `GetCaCertificate` → Dart writes the PEM to the app cache.
+On Android 10 the app opens `KeyChain.createInstallIntent()` with
+`EXTRA_CERTIFICATE`/`EXTRA_NAME`. On Android 11+ the OS refuses app-initiated
+CA installs, so the app exports `htk-companion-ca.crt` to Downloads through
+`MediaStore` and opens Settings; the user finishes under Settings → Security →
+Encryption & credentials → Install a certificate. Android installs it as a
+**user CA**; the app cannot verify the manual step. Apps that pin certificates
+or ignore user CAs are not decryptable, and proxy-only capture does not cover
 QUIC/non-proxy-aware stacks.
+
+**Android 9 and older.** `VpnService.Builder.setHttpProxy()` is API 29+, so
+proxy-only capture is unavailable. The native status reports `supported=false`
+even while the service is stopped; the companion shows a clear “Android 10
+required” state instead of starting the VPN or showing a permission error.
+Supporting older releases would require a userspace TCP/IP stack (Option C).
 
 **Lifecycle.** Enable order is proxy first, then VPN, so the listener exists
 before Android routes to it. Disable order is VPN first, then proxy. Capture
