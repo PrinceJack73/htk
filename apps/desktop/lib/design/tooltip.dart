@@ -161,7 +161,7 @@ class _HtkTooltipState extends State<HtkTooltip> {
             targetAnchor: _targetAnchor,
             followerAnchor: _followerAnchor,
             offset: const Offset(0, 6),
-            child: _TooltipBubble(
+            child: HtkTooltipBubble(
               message: widget.message,
               shortcut: widget.shortcut,
               palette: palette,
@@ -181,15 +181,30 @@ class _HtkTooltipState extends State<HtkTooltip> {
   }
 }
 
-class _TooltipBubble extends StatelessWidget {
-  const _TooltipBubble({
+/// The palette-styled bubble used by [HtkTooltip].
+///
+/// Public so other pointer-anchored hints (for example the API builder's
+/// variable preview) can share the exact surface, hairline and type ramp.
+class HtkTooltipBubble extends StatelessWidget {
+  const HtkTooltipBubble({
+    super.key,
     required this.message,
     required this.palette,
     this.shortcut,
+    this.detail,
+    this.messageColor,
   });
 
   final String message;
   final String? shortcut;
+
+  /// Optional second line in the secondary text colour.
+  final String? detail;
+
+  /// Overrides the primary text colour, e.g. the warning tone for an
+  /// undefined API variable.
+  final Color? messageColor;
+
   final HtkPalette palette;
 
   @override
@@ -197,7 +212,7 @@ class _TooltipBubble extends StatelessWidget {
     final c = palette;
     return ExcludeSemantics(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 280),
+        constraints: const BoxConstraints(maxWidth: 320),
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
           decoration: BoxDecoration(
@@ -212,36 +227,53 @@ class _TooltipBubble extends StatelessWidget {
               ),
             ],
           ),
-          child: Row(
+          child: Column(
             mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Flexible(
-                child: Text(
-                  message,
-                  style: HtkType.body.copyWith(
-                    color: c.textPrimary,
-                    fontSize: 12,
-                    height: 16 / 12,
-                  ),
-                ),
-              ),
-              if (shortcut != null) ...[
-                const SizedBox(width: 8),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 5,
-                    vertical: 1,
-                  ),
-                  decoration: BoxDecoration(
-                    border: Border.all(color: c.hairline),
-                    borderRadius: const BorderRadius.all(HtkRadius.pill),
-                  ),
-                  child: Text(
-                    shortcut!,
-                    style: HtkType.numeric.copyWith(
-                      color: c.textTertiary,
-                      fontSize: 10,
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      message,
+                      style: HtkType.body.copyWith(
+                        color: messageColor ?? c.textPrimary,
+                        fontSize: 12,
+                        height: 16 / 12,
+                      ),
                     ),
+                  ),
+                  if (shortcut != null) ...[
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 5,
+                        vertical: 1,
+                      ),
+                      decoration: BoxDecoration(
+                        border: Border.all(color: c.hairline),
+                        borderRadius: const BorderRadius.all(HtkRadius.pill),
+                      ),
+                      child: Text(
+                        shortcut!,
+                        style: HtkType.numeric.copyWith(
+                          color: c.textTertiary,
+                          fontSize: 10,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              if (detail != null) ...[
+                const SizedBox(height: 2),
+                Text(
+                  detail!,
+                  style: HtkType.body.copyWith(
+                    color: c.textTertiary,
+                    fontSize: 11,
+                    height: 14 / 11,
                   ),
                 ),
               ],

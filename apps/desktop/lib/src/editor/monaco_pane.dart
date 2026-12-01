@@ -9,10 +9,12 @@ library;
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/widgets.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../design/tokens.dart';
+import 'monaco_variables.dart';
 
 /// Page wrapper for the bundled Monaco distribution. Declared as a directory
 /// asset in pubspec.yaml; `vs/` is resolved relative to it.
@@ -40,6 +42,7 @@ class MonacoPane extends StatefulWidget {
     this.controller,
     this.onReady,
     this.onChanged,
+    this.variables = const {},
   });
 
   final String text;
@@ -48,6 +51,10 @@ class MonacoPane extends StatefulWidget {
   final MonacoController? controller;
   final VoidCallback? onReady;
   final VoidCallback? onChanged;
+
+  /// Display-only `{{name}}` previews for the hover provider and decorations.
+  /// This never changes the edited text or send-time resolution.
+  final Map<String, MonacoVariable> variables;
 
   @override
   State<MonacoPane> createState() => _MonacoPaneState();
@@ -74,6 +81,7 @@ class _MonacoPaneState extends State<MonacoPane> {
           if (message.message == 'ready') {
             _ready = true;
             writeValue(widget.text);
+            unawaited(_applyVariables());
             widget.onReady?.call();
           } else if (message.message == 'change') {
             widget.onChanged?.call();
@@ -126,12 +134,22 @@ class _MonacoPaneState extends State<MonacoPane> {
     if (widget.text != oldWidget.text && widget.text != _applied && _ready) {
       writeValue(widget.text);
     }
+    if (!mapEquals(widget.variables, oldWidget.variables) && _ready) {
+      unawaited(_applyVariables());
+    }
   }
 
   @override
   void dispose() {
     widget.controller?._detach(this);
     super.dispose();
+  }
+
+  Future<void> _applyVariables() async {
+    final payload = buildMonacoVariablePayload(widget.variables.values);
+    await _web.runJavaScript(
+      'window.setVariables && window.setVariables(${jsonEncode(payload)});',
+    );
   }
 
   Future<void> _applyTheme() async {

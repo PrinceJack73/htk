@@ -18,9 +18,12 @@ import '../design/tokens.dart';
 import '../design/tooltip.dart';
 import '../src/api/api_history.dart';
 import '../src/api/api_models.dart';
+import '../src/api/api_variable_text.dart';
+import '../src/api/api_variables.dart';
 import '../src/api/api_workspace.dart';
 import '../src/body/body_content.dart';
 import '../src/editor/monaco_pane.dart';
+import '../src/editor/monaco_variables.dart';
 import 'api_environment_panel.dart';
 import 'api_runner_view.dart';
 import 'openapi_import_page.dart';
@@ -51,18 +54,28 @@ class ApiClientPage extends StatefulWidget {
 
 class _ApiClientPageState extends State<ApiClientPage> {
   final TextEditingController _search = TextEditingController();
-  final TextEditingController _url = TextEditingController();
-  final TextEditingController _bodyText = TextEditingController();
-  final TextEditingController _username = TextEditingController();
-  final TextEditingController _password = TextEditingController();
-  final TextEditingController _token = TextEditingController();
-  final TextEditingController _apiKeyName = TextEditingController();
-  final TextEditingController _apiKeyValue = TextEditingController();
-  final TextEditingController _oauthTokenUrl = TextEditingController();
-  final TextEditingController _oauthClientId = TextEditingController();
-  final TextEditingController _oauthClientSecret = TextEditingController();
-  final TextEditingController _oauthScope = TextEditingController();
-  final TextEditingController _graphqlVariables = TextEditingController();
+  final VariableTextEditingController _url = VariableTextEditingController();
+  final VariableTextEditingController _bodyText =
+      VariableTextEditingController();
+  final VariableTextEditingController _username =
+      VariableTextEditingController();
+  final VariableTextEditingController _password =
+      VariableTextEditingController();
+  final VariableTextEditingController _token = VariableTextEditingController();
+  final VariableTextEditingController _apiKeyName =
+      VariableTextEditingController();
+  final VariableTextEditingController _apiKeyValue =
+      VariableTextEditingController();
+  final VariableTextEditingController _oauthTokenUrl =
+      VariableTextEditingController();
+  final VariableTextEditingController _oauthClientId =
+      VariableTextEditingController();
+  final VariableTextEditingController _oauthClientSecret =
+      VariableTextEditingController();
+  final VariableTextEditingController _oauthScope =
+      VariableTextEditingController();
+  final VariableTextEditingController _graphqlVariables =
+      VariableTextEditingController();
   final TextEditingController _timeout = TextEditingController();
   final TextEditingController _maxRedirects = TextEditingController();
   final TextEditingController _prompt = TextEditingController();
@@ -195,6 +208,46 @@ class _ApiClientPageState extends State<ApiClientPage> {
     change(draft);
     widget.controller.updateDraft(draft);
   }
+
+  /// Latest display-only variable previews for the open draft.
+  Map<String, ApiVariablePreview> _variables = const {};
+
+  /// Recompute previews and push them into the shared builder controllers.
+  ///
+  /// Called from [_buildBuilder] so every editable field renders the current
+  /// colours; this never touches draft text or send-time resolution.
+  Map<String, ApiVariablePreview> _syncVariablePreviews() {
+    final variables = widget.controller.previewVariables();
+    _variables = variables;
+    for (final controller in [
+      _url,
+      _bodyText,
+      _username,
+      _password,
+      _token,
+      _apiKeyName,
+      _apiKeyValue,
+      _oauthTokenUrl,
+      _oauthClientId,
+      _oauthClientSecret,
+      _oauthScope,
+      _graphqlVariables,
+    ]) {
+      controller.setVariables(variables);
+    }
+    return variables;
+  }
+
+  Map<String, MonacoVariable> _monacoVariables() => {
+    for (final entry in _variables.entries)
+      entry.key: MonacoVariable(
+        name: entry.value.name,
+        value: entry.value.displayValue,
+        scope: entry.value.scopeLabel,
+        secret: entry.value.secret,
+        undefined: !entry.value.defined,
+      ),
+  };
 
   Future<void> _flushBody() async {
     final draft = widget.controller.selectedDraft;
@@ -1345,6 +1398,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
     }
     final collection = widget.controller.selectedCollection;
     final dirty = widget.controller.isRequestDirty(draft);
+    final variables = _syncVariablePreviews();
     return Container(
       key: const ValueKey('api-builder'),
       color: c.canvas,
@@ -1387,14 +1441,18 @@ class _ApiClientPageState extends State<ApiClientPage> {
                             ),
                             const SizedBox(width: HtkSpace.x2),
                             Expanded(
-                              child: HtkTextField(
-                                key: const ValueKey('api-url'),
+                              child: ApiVariableHover(
                                 controller: _url,
-                                placeholder: 'https://api.example.com/v1/…',
-                                padding: EdgeInsets.zero,
-                                minHeight: 28,
-                                onChanged: _onUrlChanged,
-                                onSubmitted: _onUrlSubmitted,
+                                variables: variables,
+                                child: HtkTextField(
+                                  key: const ValueKey('api-url'),
+                                  controller: _url,
+                                  placeholder: 'https://api.example.com/v1/…',
+                                  padding: EdgeInsets.zero,
+                                  minHeight: 28,
+                                  onChanged: _onUrlChanged,
+                                  onSubmitted: _onUrlSubmitted,
+                                ),
                               ),
                             ),
                           ],
@@ -1569,6 +1627,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
           rows: draft.params,
           namePlaceholder: 'query key',
           valuePlaceholder: 'value',
+          variables: _variables,
           onChanged: (rows) => _mutate((draft) => draft.params = rows),
         );
       case _BuilderTab.headers:
@@ -1578,6 +1637,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
           rows: draft.spec.headers,
           namePlaceholder: 'Header-Name',
           valuePlaceholder: 'value',
+          variables: _variables,
           onChanged: (rows) => _mutate((draft) => draft.spec.headers = rows),
         );
       case _BuilderTab.body:
@@ -1659,6 +1719,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
         text: body.text,
         language: body.mode == ApiBodyMode.json ? 'json' : 'plaintext',
         controller: _monaco,
+        variables: _monacoVariables(),
         onReady: () => _monacoReady = true,
         onChanged: () => unawaited(_flushBody()),
       );
@@ -1675,18 +1736,22 @@ class _ApiClientPageState extends State<ApiClientPage> {
           horizontal: HtkSpace.x2,
           vertical: HtkSpace.x1,
         ),
-        child: HtkTextField(
-          key: const ValueKey('api-body-editor'),
+        child: ApiVariableHover(
           controller: _bodyText,
-          placeholder: body.mode == ApiBodyMode.base64
-              ? 'Base64 encoded bytes'
-              : body.mode == ApiBodyMode.json
-              ? '{\n  "key": "value"\n}'
-              : 'Request body',
-          maxLines: 20,
-          minHeight: 240,
-          style: HtkType.dataStyle.copyWith(color: c.textPrimary),
-          onChanged: _onBodyTextChanged,
+          variables: _variables,
+          child: HtkTextField(
+            key: const ValueKey('api-body-editor'),
+            controller: _bodyText,
+            placeholder: body.mode == ApiBodyMode.base64
+                ? 'Base64 encoded bytes'
+                : body.mode == ApiBodyMode.json
+                ? '{\n  "key": "value"\n}'
+                : 'Request body',
+            maxLines: 20,
+            minHeight: 240,
+            style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+            onChanged: _onBodyTextChanged,
+          ),
         ),
       ),
     );
@@ -1712,19 +1777,24 @@ class _ApiClientPageState extends State<ApiClientPage> {
                   text: body.text,
                   language: 'graphql',
                   controller: _monaco,
+                  variables: _monacoVariables(),
                   onReady: () => _monacoReady = true,
                   onChanged: () => unawaited(_flushBody()),
                 )
               : Padding(
                   padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x1),
-                  child: HtkTextField(
-                    key: const ValueKey('api-graphql-query'),
+                  child: ApiVariableHover(
                     controller: _bodyText,
-                    placeholder: 'query { viewer { id } }',
-                    maxLines: 20,
-                    minHeight: 200,
-                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
-                    onChanged: _onBodyTextChanged,
+                    variables: _variables,
+                    child: HtkTextField(
+                      key: const ValueKey('api-graphql-query'),
+                      controller: _bodyText,
+                      placeholder: 'query { viewer { id } }',
+                      maxLines: 20,
+                      minHeight: 200,
+                      style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                      onChanged: _onBodyTextChanged,
+                    ),
                   ),
                 ),
         ),
@@ -1757,20 +1827,25 @@ class _ApiClientPageState extends State<ApiClientPage> {
                   text: body.graphqlVariables,
                   language: 'json',
                   controller: _graphqlMonaco,
+                  variables: _monacoVariables(),
                   onReady: () => _graphqlMonacoReady = true,
                   onChanged: () => unawaited(_flushBody()),
                 )
               : Padding(
                   padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x1),
-                  child: HtkTextField(
-                    key: const ValueKey('api-graphql-variables'),
+                  child: ApiVariableHover(
                     controller: _graphqlVariables,
-                    placeholder: '{\n  "id": 1\n}',
-                    maxLines: 10,
-                    minHeight: 120,
-                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
-                    onChanged: (value) => _mutate(
-                      (draft) => draft.spec.body.graphqlVariables = value,
+                    variables: _variables,
+                    child: HtkTextField(
+                      key: const ValueKey('api-graphql-variables'),
+                      controller: _graphqlVariables,
+                      placeholder: '{\n  "id": 1\n}',
+                      maxLines: 10,
+                      minHeight: 120,
+                      style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                      onChanged: (value) => _mutate(
+                        (draft) => draft.spec.body.graphqlVariables = value,
+                      ),
                     ),
                   ),
                 ),
@@ -2104,6 +2179,18 @@ class _ApiClientPageState extends State<ApiClientPage> {
     required ValueChanged<String> onChanged,
   }) {
     final c = HtkTheme.of(context).c;
+    Widget field = HtkTextField(
+      key: key,
+      controller: controller,
+      onChanged: onChanged,
+    );
+    if (controller is VariableTextEditingController) {
+      field = ApiVariableHover(
+        controller: controller,
+        variables: _variables,
+        child: field,
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -2116,11 +2203,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
             borderRadius: const BorderRadius.all(HtkRadius.control),
           ),
           padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
-          child: HtkTextField(
-            key: key,
-            controller: controller,
-            onChanged: onChanged,
-          ),
+          child: field,
         ),
         const SizedBox(height: HtkSpace.x3),
       ],
@@ -2682,6 +2765,7 @@ class _KeyValueEditor extends StatefulWidget {
     required this.namePlaceholder,
     required this.valuePlaceholder,
     required this.onChanged,
+    this.variables = const {},
   });
 
   final String prefix;
@@ -2689,6 +2773,9 @@ class _KeyValueEditor extends StatefulWidget {
   final String namePlaceholder;
   final String valuePlaceholder;
   final ValueChanged<List<ApiKeyValue>> onChanged;
+
+  /// Display-only previews for `{{name}}` highlighting and hover.
+  final Map<String, ApiVariablePreview> variables;
 
   @override
   State<_KeyValueEditor> createState() => _KeyValueEditorState();
@@ -2727,6 +2814,8 @@ class _KeyValueEditorState extends State<_KeyValueEditor> {
       if (controllers.value.text != row.value) {
         controllers.value.text = row.value;
       }
+      controllers.name.setVariables(widget.variables);
+      controllers.value.setVariables(widget.variables);
     }
   }
 
@@ -2840,20 +2929,28 @@ class _KeyValueEditorState extends State<_KeyValueEditor> {
           ),
           SizedBox(
             width: 170,
-            child: HtkTextField(
-              key: ValueKey('api-${widget.prefix}-name-${row.id}'),
+            child: ApiVariableHover(
               controller: controllers.name,
-              placeholder: widget.namePlaceholder,
-              onChanged: (value) => _update(index, key: value),
+              variables: widget.variables,
+              child: HtkTextField(
+                key: ValueKey('api-${widget.prefix}-name-${row.id}'),
+                controller: controllers.name,
+                placeholder: widget.namePlaceholder,
+                onChanged: (value) => _update(index, key: value),
+              ),
             ),
           ),
           const SizedBox(width: HtkSpace.x1),
           Expanded(
-            child: HtkTextField(
-              key: ValueKey('api-${widget.prefix}-value-${row.id}'),
+            child: ApiVariableHover(
               controller: controllers.value,
-              placeholder: widget.valuePlaceholder,
-              onChanged: (value) => _update(index, value: value),
+              variables: widget.variables,
+              child: HtkTextField(
+                key: ValueKey('api-${widget.prefix}-value-${row.id}'),
+                controller: controllers.value,
+                placeholder: widget.valuePlaceholder,
+                onChanged: (value) => _update(index, value: value),
+              ),
             ),
           ),
           const SizedBox(width: HtkSpace.x1),
@@ -2874,11 +2971,11 @@ class _KeyValueEditorState extends State<_KeyValueEditor> {
 
 class _KeyValueControllers {
   _KeyValueControllers(String key, String value)
-    : name = TextEditingController(text: key),
-      value = TextEditingController(text: value);
+    : name = VariableTextEditingController(text: key),
+      value = VariableTextEditingController(text: value);
 
-  final TextEditingController name;
-  final TextEditingController value;
+  final VariableTextEditingController name;
+  final VariableTextEditingController value;
 
   void dispose() {
     name.dispose();

@@ -146,6 +146,29 @@ class ApiWorkspaceController extends ChangeNotifier {
     return null;
   }
 
+  /// Display-only preview of every variable in scope for the selected draft.
+  ///
+  /// This mirrors the send-time precedence (request → environment → collection
+  /// → globals) but never reads the Keychain, mutates a document or sends
+  /// anything: secret values are masked in the returned previews.
+  Map<String, ApiVariablePreview> previewVariables() {
+    final request = selectedDraft;
+    if (request == null) return const {};
+    return apiPreviewVariables(
+      request: request,
+      collection: selectedCollection,
+      environment: activeEnvironment,
+      globals: globals,
+    );
+  }
+
+  /// Display-only preview of one `{{name}}`, or an undefined preview when no
+  /// scope defines it. See [previewVariables].
+  ApiVariablePreview previewVariable(String name) {
+    final key = name.trim();
+    return previewVariables()[key] ?? ApiVariablePreview(name: key);
+  }
+
   /// Display masking for values that have appeared during this session.
   String redactSecret(String text) {
     var redacted = text;
