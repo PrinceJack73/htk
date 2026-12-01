@@ -1662,6 +1662,73 @@ void main() {
     expect(text, contains('x'));
   });
 
+  testWidgets('explains a captured failure locally without secrets', (
+    tester,
+  ) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final clipboardCalls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') clipboardCalls.add(call);
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+
+    final client = _FakeClient()
+      ..storedExchanges = [
+        StoredExchange(
+          id: 'ex_explain',
+          startedAtUnixMs: Int64(1764342000000),
+          method: 'GET',
+          url: 'https://api.example.com/items',
+          status: 500,
+          durationMs: Int64(42),
+          responseBodyBytes: Int64(18),
+          requestHeaders: [
+            Header(name: 'authorization', value: 'Bearer secret-token'),
+            Header(name: 'content-type', value: 'application/json'),
+          ],
+          responseHeaders: [
+            Header(name: 'content-type', value: 'application/json'),
+          ],
+          responseBody: BlobRef(blobId: 'blob_explain', size: Int64(18)),
+        ),
+      ];
+    client.blobs['blob_explain'] = Uint8List.fromList(
+      utf8.encode('{"error":"boom"}'),
+    );
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(tester, source);
+    await _openRow(tester);
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+
+    final explain = find.byKey(const ValueKey('explain-exchange'));
+    await tester.ensureVisible(explain);
+    await tester.tap(explain);
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('explain-dialog')), findsOneWidget);
+    expect(find.text('Server error (500)'), findsWidgets);
+    expect(find.textContaining('value not shown'), findsWidgets);
+
+    await tester.tap(find.byKey(const ValueKey('explain-copy')));
+    await tester.pump();
+
+    expect(clipboardCalls, hasLength(1));
+    final text = clipboardCalls.single.arguments['text'] as String;
+    expect(text, contains('HTK local explanation'));
+    expect(text, contains('Server error (500)'));
+    expect(text, isNot(contains('secret-token')));
+
+    await tester.tap(find.byKey(const ValueKey('explain-close')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('explain-dialog')), findsNothing);
+  });
+
   testWidgets('overview shows the timing bar and diagnosis', (tester) async {
     final client = _FakeClient()
       ..storedExchanges = [

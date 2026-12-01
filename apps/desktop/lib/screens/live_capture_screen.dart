@@ -56,6 +56,7 @@ import 'capture_filter_bar.dart';
 import 'capture_row.dart';
 import 'command_palette.dart';
 import 'daemon_connect_panel.dart';
+import 'exchange_explainer_dialog.dart';
 import 'devices_page.dart';
 import 'har_import_page.dart';
 import 'frame_list.dart';
@@ -202,6 +203,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   ContractRequest? _contractRequest;
   bool _jwtOpen = false;
   JwtToken? _jwtToken;
+  CapturedExchange? _explainExchange;
   OpenApiContract? _contract;
   String? _contractSource;
   String? _harInitialSource;
@@ -1072,6 +1074,14 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         icon: HtkIcon.certificate,
         enabled: source?.selectedExchange != null,
         onInvoke: () => unawaited(_openShareReport()),
+      ),
+      PaletteAction(
+        id: 'explain-exchange',
+        label: 'Explain selected exchange',
+        group: 'Capture',
+        icon: HtkIcon.search,
+        enabled: source?.selectedExchange != null,
+        onInvoke: _openExplainer,
       ),
       PaletteAction(
         id: 'copy-as',
@@ -2090,6 +2100,12 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     });
   }
 
+  void _openExplainer() {
+    final exchange = _source?.selectedExchange;
+    if (exchange == null) return;
+    setState(() => _explainExchange = exchange);
+  }
+
   /// Build a local, unredacted code snippet for the selected request.
   Future<void> _openCopyAs() async {
     final source = _source;
@@ -2580,6 +2596,13 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                 child: JwtDetailsDialog(
                   token: _jwtToken!,
                   onClose: () => setState(() => _jwtOpen = false),
+                ),
+              ),
+            if (_explainExchange != null)
+              Positioned.fill(
+                child: ExchangeExplainerDialog(
+                  exchange: _explainExchange!,
+                  onClose: () => setState(() => _explainExchange = null),
                 ),
               ),
             if (_mocksOpen)
@@ -3231,6 +3254,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           exchange: exchange,
           onSendToApi: () => unawaited(_sendCapturedToApi()),
           onShare: () => unawaited(_openShareReport()),
+          onExplain: _openExplainer,
           onCopyAs: () => unawaited(_openCopyAs()),
           onCompare: source.previousComparableTo(exchange) == null
               ? null
@@ -4604,6 +4628,7 @@ class _OverviewTab extends StatefulWidget {
     required this.exchange,
     this.onSendToApi,
     this.onShare,
+    this.onExplain,
     this.onCopyAs,
     this.onCompare,
     this.onContract,
@@ -4616,6 +4641,7 @@ class _OverviewTab extends StatefulWidget {
   final CapturedExchange exchange;
   final VoidCallback? onSendToApi;
   final VoidCallback? onShare;
+  final VoidCallback? onExplain;
   final VoidCallback? onCopyAs;
   final VoidCallback? onCompare;
   final VoidCallback? onContract;
@@ -4701,6 +4727,14 @@ class _OverviewTabState extends State<_OverviewTab> {
                   icon: HtkIcon.copy,
                   kind: HtkButtonKind.quiet,
                   onPressed: widget.onCopyAs,
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                HtkButton(
+                  key: const ValueKey('explain-exchange'),
+                  label: 'Explain',
+                  icon: HtkIcon.search,
+                  kind: HtkButtonKind.quiet,
+                  onPressed: widget.onExplain,
                 ),
                 const SizedBox(width: HtkSpace.x2),
                 HtkButton(

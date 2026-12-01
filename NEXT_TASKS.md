@@ -78,6 +78,14 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
   Optional metadata and TLS/insecure targets are supported; reflection connects
   directly, outside the capture proxy.
 - [ ] **gRPC streaming/duplex invocation UI** — deferred.
+- [x] **AI assist — local explain** — implemented 2026-12-01.
+  Overview **Explain** (and the command palette) summarises status, timing,
+  likely cause, safe evidence and next checks without a network call. Query
+  tokens and `Location` URLs are redacted; authorization/cookie values are
+  never included.
+- [ ] **AI assist — opt-in model provider and generated mocks/tests** — deferred.
+  Needs an explicit model/provider and consent design; keep local explain as the
+  default and redact before any remote call.
 
 ## P0 — highest daily impact
 
@@ -189,9 +197,9 @@ system proxy just to inspect one request.
   search queries.
 - **GraphQL:** schema introspection, query autocomplete, persisted queries.
 - **gRPC:** proto import and server reflection (shipped), streaming/duplex UI (deferred).
-- **AI assist:** explain an error, generate a mock or test, summarize a session.
-  Keep processing local or explicitly opt-in; redact secrets before any remote
-  call.
+- **AI assist:** local explain (shipped), opt-in model provider and generated
+  mocks/tests (deferred). Keep local processing the default and redact secrets
+  before any remote call.
 - **Plugin/JS hooks:** custom request/response transforms, views and exporters.
 - **Team sharing:** optional encrypted session links, comments, shared
   collections.
