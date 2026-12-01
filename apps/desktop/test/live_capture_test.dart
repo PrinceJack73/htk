@@ -25,6 +25,7 @@ import 'package:htk_desktop/src/daemon/live_capture.dart';
 import 'package:htk_desktop/src/editor/monaco_pane.dart';
 import 'package:htk_desktop/src/platform/app_shell.dart';
 import 'package:htk_desktop/src/platform/macos_system.dart';
+import 'package:htk_desktop/src/annotations/annotation_store.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart';
 import 'package:htk_desktop/src/rules/mock_model.dart';
 import 'package:htk_desktop/src/ui/appearance.dart';
@@ -774,6 +775,7 @@ Widget _liveScreen(
   String? shareDirectory,
   String? mocksPath,
   MockStore? mockStore,
+  AnnotationStore? annotationStore,
   MonacoController? bodyController,
   AppShell? appShell,
   DaemonSupervisor? supervisor,
@@ -796,6 +798,7 @@ Widget _liveScreen(
         shareDirectory: shareDirectory,
         mocksPath: mocksPath,
         mockStore: mockStore,
+        annotationStore: annotationStore,
         appShell: appShell,
         daemonSupervisor: supervisor,
         appearance: appearance,
@@ -803,6 +806,20 @@ Widget _liveScreen(
     ),
   ),
 );
+
+class _MemoryAnnotationStore extends AnnotationStore {
+  _MemoryAnnotationStore() : super(path: '/tmp/htk-memory-annotations.json');
+
+  Map<String, ExchangeAnnotation> saved = {};
+
+  @override
+  Future<Map<String, ExchangeAnnotation>> load() async => Map.of(saved);
+
+  @override
+  Future<void> save(Map<String, ExchangeAnnotation> annotations) async {
+    saved = Map.of(annotations);
+  }
+}
 
 class _MemoryMockStore extends MockStore {
   _MemoryMockStore() : super(path: '/tmp/htk-memory-mocks.json');
@@ -913,6 +930,7 @@ Future<void> _pumpLive(
   String? shareDirectory,
   String? mocksPath,
   MockStore? mockStore,
+  AnnotationStore? annotationStore,
 }) async {
   tester.view.physicalSize = const Size(1440, 900);
   tester.view.devicePixelRatio = 1.0;
@@ -925,6 +943,7 @@ Future<void> _pumpLive(
       shareDirectory: shareDirectory,
       mocksPath: mocksPath,
       mockStore: mockStore,
+      annotationStore: annotationStore,
     ),
   );
   await tester.pump();
@@ -1860,6 +1879,50 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
     expect(find.byKey(const ValueKey('jwt-claims')), findsOneWidget);
     expect(find.textContaining('user-1'), findsWidgets);
+  });
+
+  testWidgets('saves per-request notes and tags', (tester) async {
+    final store = _MemoryAnnotationStore();
+    final client = _FakeClient()
+      ..storedExchanges = [
+        StoredExchange(
+          id: 'ex_notes',
+          startedAtUnixMs: Int64(1764342000000),
+          method: 'GET',
+          url: 'https://api.example.com/notes',
+          status: 200,
+          durationMs: Int64(12),
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(tester, source, annotationStore: store);
+    await _openRow(tester);
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+
+    await tester.enterText(
+      find.byKey(const ValueKey('notes-note')),
+      'Retry looks flaky',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('notes-tags')),
+      'bug, auth bug',
+    );
+    final save = find.byKey(const ValueKey('notes-save'));
+    await tester.ensureVisible(save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 100)),
+    );
+    await tester.pump();
+
+    expect(store.saved, hasLength(1));
+    final annotation = store.saved.values.single;
+    expect(annotation.note, 'Retry looks flaky');
+    expect(annotation.tags, ['bug', 'auth']);
   });
 
   testWidgets('renames, exports and deletes a historical session', (

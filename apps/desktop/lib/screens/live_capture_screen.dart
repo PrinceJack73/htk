@@ -24,6 +24,7 @@ import '../src/app_version.dart';
 import '../src/api/api_models.dart';
 import '../src/api/api_secrets.dart';
 import '../src/api/api_workspace.dart';
+import '../src/annotations/annotation_store.dart';
 import '../src/api/openapi_contract.dart';
 import '../src/auth/cookies.dart';
 import '../src/auth/jwt.dart';
@@ -106,6 +107,8 @@ class LiveCaptureScreen extends StatefulWidget {
     this.shareDirectory,
     this.mocksPath,
     this.mockStore,
+    this.annotationsPath,
+    this.annotationStore,
   });
 
   /// Overridable for tests and for pointing at a different daemon.
@@ -154,6 +157,12 @@ class LiveCaptureScreen extends StatefulWidget {
   /// Overrides the store entirely; widget tests use an in-memory copy.
   final MockStore? mockStore;
 
+  /// Overrides `~/.htk/annotations.json`; tests point this at a temp file.
+  final String? annotationsPath;
+
+  /// Overrides the annotation store entirely for widget tests.
+  final AnnotationStore? annotationStore;
+
   @override
   State<LiveCaptureScreen> createState() => _LiveCaptureScreenState();
 }
@@ -201,6 +210,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool _mocksBusy = false;
   String? _mocksError;
   String? _mocksStatus;
+  late final AnnotationStore _annotationStore;
+  Map<String, ExchangeAnnotation> _annotations = const {};
   bool _startingDaemon = false;
   bool _restartingDaemon = false;
   String? _restartStatus;
@@ -344,6 +355,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   void initState() {
     super.initState();
     _mockStore = widget.mockStore ?? MockStore(path: widget.mocksPath);
+    _annotationStore =
+        widget.annotationStore ?? AnnotationStore(path: widget.annotationsPath);
+    unawaited(_loadAnnotations());
     _scroll.addListener(_onScrollChanged);
     _lifecycle = AppLifecycleListener(onExitRequested: _handleExitRequested);
     _shell.onAction = _onShellAction;
@@ -2123,6 +2137,33 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     });
   }
 
+  Future<void> _loadAnnotations() async {
+    try {
+      final annotations = await _annotationStore.load();
+      if (!mounted) return;
+      setState(() => _annotations = annotations);
+    } on Object {
+      // Notes are optional; a broken file must not block capture.
+    }
+  }
+
+  Future<void> _saveAnnotation(
+    String key,
+    String note,
+    List<String> tags,
+  ) async {
+    final annotation = ExchangeAnnotation(note: note.trim(), tags: tags);
+    final next = Map<String, ExchangeAnnotation>.of(_annotations);
+    if (annotation.isEmpty) {
+      next.remove(key);
+    } else {
+      next[key] = annotation;
+    }
+    await _annotationStore.save(next);
+    if (!mounted) return;
+    setState(() => _annotations = next);
+  }
+
   Future<void> _openMocks() async {
     setState(() {
       _mocksOpen = true;
@@ -3159,6 +3200,17 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
             _jwtToken = token;
             _jwtOpen = true;
           }),
+          annotation:
+              _annotations[annotationKey(
+                source.sessionId ?? '',
+                exchange.id,
+              )] ??
+              ExchangeAnnotation.empty,
+          onSaveAnnotation: (note, tags) => _saveAnnotation(
+            annotationKey(source.sessionId ?? '', exchange.id),
+            note,
+            tags,
+          ),
         );
       case _InspectorTab.headers:
         return _buildHeaders(source, exchange);
@@ -4516,6 +4568,8 @@ class _OverviewTab extends StatefulWidget {
     this.onContract,
     this.onMock,
     this.onViewJwt,
+    this.annotation = ExchangeAnnotation.empty,
+    this.onSaveAnnotation,
   });
 
   final CapturedExchange exchange;
@@ -4526,6 +4580,8 @@ class _OverviewTab extends StatefulWidget {
   final VoidCallback? onContract;
   final VoidCallback? onMock;
   final ValueChanged<JwtToken>? onViewJwt;
+  final ExchangeAnnotation annotation;
+  final Future<void> Function(String note, List<String> tags)? onSaveAnnotation;
 
   @override
   State<_OverviewTab> createState() => _OverviewTabState();
@@ -4680,6 +4736,12 @@ class _OverviewTabState extends State<_OverviewTab> {
                   onViewJwt: widget.onViewJwt,
                 ),
               ],
+              const SizedBox(height: HtkSpace.x3),
+              _NotesSection(
+                key: ValueKey('notes-${exchange.id}'),
+                annotation: widget.annotation,
+                onSave: widget.onSaveAnnotation,
+              ),
             ],
           ),
         ),
@@ -5006,6 +5068,118 @@ class _SessionSection extends StatelessWidget {
                 color: cookie.expired ? c.danger : c.textPrimary,
               ),
           ],
+        ],
+      ),
+    );
+  }
+}
+
+class _NotesSection extends StatefulWidget {
+  const _NotesSection({super.key, required this.annotation, this.onSave});
+
+  final ExchangeAnnotation annotation;
+  final Future<void> Function(String note, List<String> tags)? onSave;
+
+  @override
+  State<_NotesSection> createState() => _NotesSectionState();
+}
+
+class _NotesSectionState extends State<_NotesSection> {
+  late final TextEditingController _note = TextEditingController(
+    text: widget.annotation.note,
+  );
+  late final TextEditingController _tags = TextEditingController(
+    text: widget.annotation.tags.join(', '),
+  );
+  bool _saving = false;
+  String? _status;
+  bool _error = false;
+
+  @override
+  void didUpdateWidget(_NotesSection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.annotation.note != oldWidget.annotation.note &&
+        _note.text != widget.annotation.note) {
+      _note.text = widget.annotation.note;
+    }
+    final tags = widget.annotation.tags.join(', ');
+    if (tags != oldWidget.annotation.tags.join(', ') && _tags.text != tags) {
+      _tags.text = tags;
+    }
+  }
+
+  @override
+  void dispose() {
+    _note.dispose();
+    _tags.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    final save = widget.onSave;
+    if (save == null || _saving) return;
+    setState(() {
+      _saving = true;
+      _status = null;
+      _error = false;
+    });
+    try {
+      await save(_note.text, parseTags(_tags.text));
+      if (!mounted) return;
+      setState(() => _status = 'Saved');
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _status = 'Could not save: $error';
+        _error = true;
+      });
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return _OverviewCard(
+      title: 'Notes & tags',
+      trailing: _status == null
+          ? null
+          : Text(
+              _status!,
+              style: HtkType.label.copyWith(
+                color: _error ? c.danger : c.signal,
+              ),
+            ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          HtkTextField(
+            key: const ValueKey('notes-note'),
+            controller: _note,
+            placeholder: 'Why is this request interesting?',
+            maxLines: 3,
+            minHeight: 58,
+            style: HtkType.body.copyWith(color: c.textPrimary),
+          ),
+          const SizedBox(height: HtkSpace.x2),
+          HtkTextField(
+            key: const ValueKey('notes-tags'),
+            controller: _tags,
+            placeholder: 'Tags: bug, auth, flaky',
+            style: HtkType.body.copyWith(color: c.textPrimary),
+          ),
+          const SizedBox(height: HtkSpace.x2),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: HtkButton(
+              key: const ValueKey('notes-save'),
+              label: _saving ? 'Saving…' : 'Save notes',
+              icon: HtkIcon.edit,
+              kind: HtkButtonKind.outline,
+              onPressed: _saving || widget.onSave == null ? null : _save,
+            ),
+          ),
         ],
       ),
     );

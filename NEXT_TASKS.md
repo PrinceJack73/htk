@@ -60,6 +60,10 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
 - [x] **8a. JWT/session inspection** — implemented 2026-12-01.
   JWT decode/expiry/claims and request/response cookie attributes in Overview.
 - [ ] **8b. Cookie-jar editing and token refresh/rotation helpers** — deferred.
+- [x] **9a. Notes & tags** — implemented 2026-12-01.
+  Per-request note and tag editor persisted in `~/.htk/annotations.json`;
+  saved views already existed.
+- [ ] **9b. Tag filtering and shared annotations** — deferred.
 
 ## P0 — highest daily impact
 
