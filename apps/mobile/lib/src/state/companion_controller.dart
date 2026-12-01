@@ -14,6 +14,7 @@ import '../pairing/pairing_link.dart';
 import '../proto/htk.pb.dart' as proto;
 import '../storage/companion_store.dart';
 import '../util/body_render.dart';
+import '../util/har_share.dart';
 
 enum CompanionStatus {
   starting,
@@ -38,12 +39,16 @@ class CompanionController extends ChangeNotifier {
     BackoffPolicy? backoff,
     String Function()? deviceName,
     String Function()? deviceKey,
+    HarFileWriter? harWriter,
+    HarFileSharer? harSharer,
   }) : _store = store,
        _clientFactory = clientFactory ?? defaultCompanionClientFactory,
        _pairingFactory = pairingFactory ?? defaultPairingGatewayFactory,
        _backoff = backoff ?? BackoffPolicy(),
        _deviceName = deviceName ?? defaultDeviceName,
-       _deviceKey = deviceKey ?? generateDeviceKey;
+       _deviceKey = deviceKey ?? generateDeviceKey,
+       _harWriter = harWriter ?? writeHarToTemp,
+       _harSharer = harSharer ?? shareHarFile;
 
   final CompanionStore _store;
   final CompanionClientFactory _clientFactory;
@@ -51,6 +56,8 @@ class CompanionController extends ChangeNotifier {
   final BackoffPolicy _backoff;
   final String Function() _deviceName;
   final String Function() _deviceKey;
+  final HarFileWriter _harWriter;
+  final HarFileSharer _harSharer;
 
   CompanionStatus _status = CompanionStatus.starting;
   StoredCompanion? _companion;
@@ -74,6 +81,21 @@ class CompanionController extends ChangeNotifier {
   bool _exchangesLoading = false;
   String? _exchangesError;
   CaptureStatsInfo _stats = CaptureStatsInfo.empty;
+
+  String _searchQuery = '';
+  String _searchMethod = '';
+  int _searchStatusClass = 0;
+  String _searchHostContains = '';
+  bool _searchErrorsOnly = false;
+  List<ExchangeView> _searchResults = const [];
+  int _searchTotal = 0;
+  bool _searchLoading = false;
+  String? _searchError;
+  int _searchGeneration = 0;
+
+  String? _harSessionId;
+  String? _harError;
+  String? _harNotice;
 
   CompanionStatus get status => _status;
   StoredCompanion? get companion => _companion;
@@ -107,11 +129,43 @@ class CompanionController extends ChangeNotifier {
   String? get exchangesError => _exchangesError;
   CaptureStatsInfo get stats => _stats;
 
+  /// Active search text (trimmed). Empty means the view is the live list,
+  /// unless a status/error filter is active.
+  String get searchQuery => _searchQuery;
+  String get searchMethod => _searchMethod;
+  int get searchStatusClass => _searchStatusClass;
+  String get searchHostContains => _searchHostContains;
+  bool get searchErrorsOnly => _searchErrorsOnly;
+  List<ExchangeView> get searchResults => List.unmodifiable(_searchResults);
+  int get searchTotal => _searchTotal;
+  bool get searchLoading => _searchLoading;
+  String? get searchError => _searchError;
+
+  bool get isSearchActive =>
+      _searchQuery.isNotEmpty ||
+      _searchMethod.isNotEmpty ||
+      _searchStatusClass != 0 ||
+      _searchHostContains.isNotEmpty ||
+      _searchErrorsOnly;
+
+  /// The session whose HAR export is currently running, if any.
+  String? get exportingSessionId => _harSessionId;
+  bool get isExportingHar => _harSessionId != null;
+  String? get harError => _harError;
+  String? get harNotice => _harNotice;
+
   String get desktopName => 'Desktop';
 
   String get desktopAuthority => _companion?.authority ?? '';
 
-  ExchangeView? exchangeById(String id) => _exchangesById[id];
+  ExchangeView? exchangeById(String id) {
+    final live = _exchangesById[id];
+    if (live != null) return live;
+    for (final view in _searchResults) {
+      if (view.id == id) return view;
+    }
+    return null;
+  }
 
   // ---------------------------------------------------------------- lifecycle
 
@@ -225,7 +279,11 @@ class CompanionController extends ChangeNotifier {
 
     final selected = _selectedSession;
     if (selected != null) {
-      await refreshExchanges(silent: true);
+      if (isSearchActive) {
+        await refreshSearch();
+      } else {
+        await refreshExchanges(silent: true);
+      }
       if (selected.isOpen) _subscribe();
     }
   }
@@ -277,6 +335,7 @@ class CompanionController extends ChangeNotifier {
     _exchangesById.clear();
     _exchangeTotal = 0;
     _stats = CaptureStatsInfo.empty;
+    _resetSearchState();
     _pairError = message;
     _lastError = null;
     _status = status;
@@ -351,6 +410,7 @@ class CompanionController extends ChangeNotifier {
     _exchangesById.clear();
     _exchangeTotal = 0;
     _stats = CaptureStatsInfo.empty;
+    _resetSearchState();
     _pairError = null;
     _lastError = null;
     _status = CompanionStatus.unpaired;
@@ -387,6 +447,9 @@ class CompanionController extends ChangeNotifier {
     _exchangeTotal = 0;
     _exchangesError = null;
     _stats = CaptureStatsInfo.empty;
+    _resetSearchState();
+    _harError = null;
+    _harNotice = null;
     _notify();
     if (session.isOpen) _subscribe();
     await refreshExchanges();
@@ -400,6 +463,9 @@ class CompanionController extends ChangeNotifier {
     _exchangeTotal = 0;
     _exchangesError = null;
     _stats = CaptureStatsInfo.empty;
+    _resetSearchState();
+    _harError = null;
+    _harNotice = null;
     _notify();
   }
 
@@ -425,6 +491,153 @@ class CompanionController extends ChangeNotifier {
       _exchangesLoading = false;
       _notify();
     }
+  }
+
+  // ---------------------------------------------------------------- search
+
+  /// Runs a stored-exchange search scoped to the selected session.
+  ///
+  /// A newer search, a session switch, or [clearSearch] invalidates an
+  /// in-flight response so older results cannot replace newer ones.
+  Future<void> searchExchanges(
+    String query, {
+    String? method,
+    int statusClass = 0,
+    String? hostContains,
+    bool errorsOnly = false,
+  }) async {
+    final client = _client;
+    final session = _selectedSession;
+    if (client == null || session == null) return;
+
+    final generation = ++_searchGeneration;
+    _searchQuery = query.trim();
+    _searchMethod = (method ?? '').trim().toUpperCase();
+    _searchStatusClass = statusClass;
+    _searchHostContains = (hostContains ?? '').trim();
+    _searchErrorsOnly = errorsOnly;
+    _searchResults = const [];
+    _searchTotal = 0;
+    _searchError = null;
+    _searchLoading = true;
+    _notify();
+
+    try {
+      final page = await client.searchExchanges(
+        _searchQuery,
+        sessionId: session.id,
+        method: _searchMethod,
+        statusClass: _searchStatusClass,
+        hostContains: _searchHostContains,
+        limit: 200,
+      );
+      if (generation != _searchGeneration || _disposed) return;
+      final results = _searchErrorsOnly
+          ? page.exchanges
+                .where((exchange) => exchange.failed || exchange.status >= 400)
+                .toList(growable: false)
+          : page.exchanges;
+      _searchResults = results;
+      _searchTotal = _searchErrorsOnly ? results.length : page.total;
+      _searchError = null;
+    } on Object catch (error) {
+      if (generation != _searchGeneration || _disposed) return;
+      final failure = classifyError(error);
+      _searchError = failure.message;
+      await _handleFailure(failure, autoReconnect: true);
+    } finally {
+      if (generation == _searchGeneration && !_disposed) {
+        _searchLoading = false;
+        _notify();
+      }
+    }
+  }
+
+  /// Re-runs the active search, or refreshes the live list when none is set.
+  Future<void> refreshSearch() {
+    if (!isSearchActive) return refreshExchanges();
+    return searchExchanges(
+      _searchQuery,
+      method: _searchMethod.isEmpty ? null : _searchMethod,
+      statusClass: _searchStatusClass,
+      hostContains: _searchHostContains.isEmpty ? null : _searchHostContains,
+      errorsOnly: _searchErrorsOnly,
+    );
+  }
+
+  /// Leaves search mode and returns to the live list.
+  void clearSearch() {
+    if (!isSearchActive &&
+        !_searchLoading &&
+        _searchResults.isEmpty &&
+        _searchError == null) {
+      return;
+    }
+    _resetSearchState();
+    _notify();
+  }
+
+  void _resetSearchState() {
+    _searchGeneration++;
+    _searchQuery = '';
+    _searchMethod = '';
+    _searchStatusClass = 0;
+    _searchHostContains = '';
+    _searchErrorsOnly = false;
+    _searchResults = const [];
+    _searchTotal = 0;
+    _searchLoading = false;
+    _searchError = null;
+  }
+
+  // ---------------------------------------------------------------- export
+
+  /// Builds a HAR on the desktop, writes it locally and opens the share sheet.
+  Future<bool> shareSessionHar(SessionInfo session) async {
+    final client = _client;
+    if (client == null) {
+      _harError = 'Connect to the desktop before exporting a session.';
+      _harNotice = null;
+      _notify();
+      return false;
+    }
+    if (_harSessionId != null) return false;
+
+    _harSessionId = session.id;
+    _harError = null;
+    _harNotice = null;
+    _notify();
+    try {
+      final bytes = await client.exportSession(session.id);
+      if (_disposed) return false;
+      final fileName = harFileName(session.name);
+      final path = await _harWriter(fileName, bytes);
+      if (_disposed) return false;
+      await _harSharer(path, fileName);
+      if (_disposed) return false;
+      _harNotice = 'HAR ready to share: $fileName';
+      return true;
+    } on Object catch (error) {
+      if (_disposed) return false;
+      final failure = classifyError(error);
+      _harError = failure.message;
+      if (failure.isUnauthorized || failure.isPinMismatch) {
+        await _handleFailure(failure, autoReconnect: false);
+      }
+      return false;
+    } finally {
+      if (!_disposed) {
+        _harSessionId = null;
+        _notify();
+      }
+    }
+  }
+
+  void clearHarFeedback() {
+    if (_harError == null && _harNotice == null) return;
+    _harError = null;
+    _harNotice = null;
+    _notify();
   }
 
   void _mergeStored(ExchangePage page) {

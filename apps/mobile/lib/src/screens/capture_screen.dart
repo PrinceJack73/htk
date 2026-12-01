@@ -71,6 +71,66 @@ class CaptureScreen extends StatelessWidget {
     );
   }
 
+  Future<void> _showManualCaHelp(BuildContext context) async {
+    final c = HtkTheme.of(context).c;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        return Dialog(
+          backgroundColor: c.overlay,
+          insetPadding: const EdgeInsets.all(HtkSpace.x5),
+          shape: const RoundedRectangleBorder(
+            borderRadius: BorderRadius.all(HtkRadius.panel),
+            side: BorderSide(color: Color(0xFF333941)),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(HtkSpace.x5),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Install the CA on Android 11+',
+                  style: HtkType.title.copyWith(color: c.textPrimary),
+                ),
+                const SizedBox(height: HtkSpace.x3),
+                Text(
+                  'Android does not let apps open the CA installer directly. '
+                  'The certificate is saved to Downloads; finish the install '
+                  'in Settings:',
+                  style: HtkType.body.copyWith(color: c.textSecondary),
+                ),
+                const SizedBox(height: HtkSpace.x3),
+                Text(
+                  '1. Security & privacy → More security & privacy\n'
+                  '2. Encryption & credentials → Install a certificate\n'
+                  '3. CA certificate → Install anyway\n'
+                  '4. Pick htk-companion-ca.crt from Downloads',
+                  style: HtkType.body.copyWith(color: c.textPrimary),
+                ),
+                const SizedBox(height: HtkSpace.x2),
+                Text(
+                  'Menu names vary by OEM. Android stores it as a user CA, '
+                  'and it stays trusted until you remove it.',
+                  style: HtkType.body.copyWith(color: c.textTertiary),
+                ),
+                const SizedBox(height: HtkSpace.x5),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: HtkButton(
+                    label: 'Got it',
+                    variant: HtkButtonVariant.ghost,
+                    onPressed: () => Navigator.of(dialogContext).pop(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   Widget _body(BuildContext context, HtkPalette c) {
     if (capture.isChecking) {
       return const Padding(
@@ -216,6 +276,25 @@ class CaptureScreen extends StatelessWidget {
                     ? capture.installCaCertificate
                     : null,
               ),
+              if (capture.manualCaInstall) ...[
+                const SizedBox(height: HtkSpace.x2),
+                HtkButton(
+                  label: 'Android 11+ install steps',
+                  icon: Icons.help_outline_rounded,
+                  variant: HtkButtonVariant.ghost,
+                  expand: true,
+                  onPressed: () => _showManualCaHelp(context),
+                ),
+                if (capture.caState == CaptureCaState.manualInstall) ...[
+                  const SizedBox(height: HtkSpace.x2),
+                  HtkButton(
+                    label: 'Open Settings again',
+                    icon: Icons.settings_rounded,
+                    expand: true,
+                    onPressed: capture.openCaSettings,
+                  ),
+                ],
+              ],
             ],
           ),
         ),

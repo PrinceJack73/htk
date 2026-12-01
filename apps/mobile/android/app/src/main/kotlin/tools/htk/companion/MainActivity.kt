@@ -88,6 +88,10 @@ class MainActivity : FlutterActivity() {
                         installCaCertificate(path, result)
                     }
                 }
+                "openCaSettings" -> {
+                    openCertificateSettings()
+                    result.success(null)
+                }
                 else -> result.notImplemented()
             }
         }

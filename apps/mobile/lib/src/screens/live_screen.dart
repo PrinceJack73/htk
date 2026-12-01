@@ -7,6 +7,7 @@ import '../state/companion_controller.dart';
 import '../util/format.dart';
 import 'connection_banner.dart';
 import 'exchange_detail_screen.dart';
+import 'har_feedback_banner.dart';
 
 class LiveScreen extends StatefulWidget {
   const LiveScreen({
@@ -23,18 +24,54 @@ class LiveScreen extends StatefulWidget {
 }
 
 class _LiveScreenState extends State<LiveScreen> {
+  final TextEditingController _searchController = TextEditingController();
+  _SearchFilter _filter = _SearchFilter.all;
+
   @override
   void initState() {
     super.initState();
     final controller = widget.controller;
+    _searchController.text = controller.searchQuery;
+    _filter = _SearchFilter.fromState(controller);
     if (controller.selectedSession?.id != widget.session.id) {
       controller.selectSession(widget.session);
     }
   }
 
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
   void _leave() {
     widget.controller.clearSelectedSession();
     Navigator.of(context).maybePop();
+  }
+
+  Future<void> _runSearch(CompanionController controller) async {
+    final query = _searchController.text.trim();
+    if (query.isEmpty && _filter == _SearchFilter.all) {
+      controller.clearSearch();
+      return;
+    }
+    await controller.searchExchanges(
+      query,
+      statusClass: _filter.statusClass,
+      errorsOnly: _filter == _SearchFilter.errors,
+    );
+  }
+
+  void _selectFilter(_SearchFilter filter) {
+    if (_filter == filter) return;
+    setState(() => _filter = filter);
+    _runSearch(widget.controller);
+  }
+
+  void _clearSearch() {
+    _searchController.clear();
+    setState(() => _filter = _SearchFilter.all);
+    widget.controller.clearSearch();
   }
 
   void _open(ExchangeView exchange) {
@@ -89,13 +126,21 @@ class _LiveScreenState extends State<LiveScreen> {
                         onPressed: controller.togglePause,
                       ),
                     HtkIconButton(
+                      icon: Icons.ios_share_rounded,
+                      label: 'Share HAR',
+                      onPressed: controller.isExportingHar
+                          ? null
+                          : () => controller.shareSessionHar(session),
+                    ),
+                    HtkIconButton(
                       icon: Icons.refresh_rounded,
                       label: 'Refresh exchanges',
-                      onPressed: () => controller.refreshExchanges(),
+                      onPressed: () => controller.refreshSearch(),
                     ),
                   ],
                 ),
                 ConnectionBanner(controller: controller),
+                HarFeedbackBanner(controller: controller),
                 Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: HtkSpace.x4,
@@ -129,11 +174,12 @@ class _LiveScreenState extends State<LiveScreen> {
                     ],
                   ),
                 ),
+                _searchControls(context, controller),
                 Expanded(
                   child: RefreshIndicator(
                     color: c.signal,
                     backgroundColor: c.surface,
-                    onRefresh: () => controller.refreshExchanges(),
+                    onRefresh: () => controller.refreshSearch(),
                     child: _list(context, controller, session),
                   ),
                 ),
@@ -146,15 +192,147 @@ class _LiveScreenState extends State<LiveScreen> {
     );
   }
 
+  Widget _searchControls(BuildContext context, CompanionController controller) {
+    final c = HtkTheme.of(context).c;
+    final searching = controller.isSearchActive;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        HtkSpace.x4,
+        0,
+        HtkSpace.x4,
+        HtkSpace.x2,
+      ),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Container(
+                  constraints: const BoxConstraints(minHeight: 40),
+                  padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+                  decoration: BoxDecoration(
+                    color: c.surface,
+                    borderRadius: const BorderRadius.all(HtkRadius.control),
+                    border: Border.all(
+                      color: searching ? c.borderStrong : c.hairline,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.search_rounded,
+                        size: 18,
+                        color: c.textTertiary,
+                      ),
+                      const SizedBox(width: HtkSpace.x2),
+                      Expanded(
+                        child: TextField(
+                          key: const Key('live-search-field'),
+                          controller: _searchController,
+                          textInputAction: TextInputAction.search,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          onSubmitted: (_) => _runSearch(controller),
+                          style: HtkType.body.copyWith(color: c.textPrimary),
+                          cursorColor: c.signal,
+                          decoration: InputDecoration(
+                            isDense: true,
+                            border: InputBorder.none,
+                            hintText: 'Search URL, host or body',
+                            hintStyle: HtkType.body.copyWith(
+                              color: c.textTertiary,
+                            ),
+                            contentPadding: const EdgeInsets.symmetric(
+                              vertical: HtkSpace.x2,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: HtkSpace.x1),
+              HtkIconButton(
+                icon: Icons.arrow_forward_rounded,
+                label: 'Search exchanges',
+                onPressed: () => _runSearch(controller),
+              ),
+              if (searching)
+                HtkIconButton(
+                  icon: Icons.close_rounded,
+                  label: 'Clear search',
+                  onPressed: _clearSearch,
+                ),
+            ],
+          ),
+          const SizedBox(height: HtkSpace.x1),
+          SizedBox(
+            height: 36,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              children: [
+                for (final filter in _SearchFilter.values)
+                  _FilterChip(
+                    label: filter.label,
+                    accent: filter.accent(c),
+                    selected: _filter == filter,
+                    onTap: () => _selectFilter(filter),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _list(
     BuildContext context,
     CompanionController controller,
     SessionInfo session,
   ) {
-    final exchanges = controller.exchanges;
-    if (exchanges.isEmpty) {
+    final searching = controller.isSearchActive;
+    final exchanges = searching
+        ? controller.searchResults
+        : controller.exchanges;
+    if (searching) {
+      if (controller.searchLoading && exchanges.isEmpty) {
+        return _scrollable(const HtkLoading(label: 'Searching exchanges'));
+      }
+      if (controller.searchError != null) {
+        return _scrollable(
+          HtkErrorState(
+            title: 'Search failed',
+            message: controller.searchError!,
+            onRetry: () => controller.refreshSearch(),
+          ),
+        );
+      }
+      if (exchanges.isEmpty) {
+        return _scrollable(
+          HtkEmptyState(
+            icon: Icons.search_off_rounded,
+            title: 'No matching exchanges',
+            message:
+                'No stored exchanges in this session match the query or '
+                'filter. Try a broader search or clear the filters.',
+            action: HtkButton(
+              label: 'Clear search',
+              icon: Icons.close_rounded,
+              onPressed: _clearSearch,
+            ),
+          ),
+        );
+      }
+    } else if (exchanges.isEmpty) {
       if (controller.exchangesLoading) {
         return _scrollable(const HtkLoading(label: 'Loading exchanges'));
+      }
+      if (controller.status == CompanionStatus.reconnecting) {
+        return _scrollable(
+          const HtkLoading(label: 'Reconnecting to the desktop'),
+        );
       }
       if (controller.exchangesError != null) {
         return _scrollable(
@@ -220,6 +398,93 @@ class _LiveScreenState extends State<LiveScreen> {
           child: SizedBox(height: constraints.maxHeight, child: child),
         );
       },
+    );
+  }
+}
+
+enum _SearchFilter {
+  all('All'),
+  success('2xx'),
+  redirect('3xx'),
+  clientError('4xx'),
+  serverError('5xx'),
+  errors('Errors');
+
+  const _SearchFilter(this.label);
+
+  final String label;
+
+  int get statusClass => switch (this) {
+    _SearchFilter.success => 2,
+    _SearchFilter.redirect => 3,
+    _SearchFilter.clientError => 4,
+    _SearchFilter.serverError => 5,
+    _SearchFilter.all || _SearchFilter.errors => 0,
+  };
+
+  Color accent(HtkPalette c) => switch (this) {
+    _SearchFilter.all => c.textSecondary,
+    _SearchFilter.success => c.signal,
+    _SearchFilter.redirect => c.info,
+    _SearchFilter.clientError => c.warn,
+    _SearchFilter.serverError || _SearchFilter.errors => c.danger,
+  };
+
+  static _SearchFilter fromState(CompanionController controller) {
+    if (controller.searchErrorsOnly) return _SearchFilter.errors;
+    return switch (controller.searchStatusClass) {
+      2 => _SearchFilter.success,
+      3 => _SearchFilter.redirect,
+      4 => _SearchFilter.clientError,
+      5 => _SearchFilter.serverError,
+      _ => _SearchFilter.all,
+    };
+  }
+}
+
+class _FilterChip extends StatelessWidget {
+  const _FilterChip({
+    required this.label,
+    required this.accent,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final Color accent;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: '$label filter',
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: HtkMotion.quick,
+          curve: HtkMotion.curve,
+          constraints: const BoxConstraints(minHeight: 32),
+          margin: const EdgeInsets.only(right: HtkSpace.x2),
+          padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: selected ? accent.withValues(alpha: 0.16) : c.surface,
+            borderRadius: const BorderRadius.all(HtkRadius.pill),
+            border: Border.all(color: selected ? accent : c.hairline),
+          ),
+          child: Text(
+            label,
+            style: HtkType.label.copyWith(
+              color: selected ? accent : c.textSecondary,
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -394,7 +659,10 @@ class _StatsBar extends StatelessWidget {
           ),
           const SizedBox(width: HtkSpace.x3),
           Text(
-            '${formatCount(controller.exchanges.length)} in view',
+            controller.isSearchActive
+                ? '${formatCount(controller.searchResults.length)} '
+                      'of ${formatCount(controller.searchTotal)} found'
+                : '${formatCount(controller.exchanges.length)} in view',
             style: HtkType.numeric.copyWith(color: c.textTertiary),
           ),
           const Spacer(),

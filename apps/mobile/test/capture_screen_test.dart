@@ -173,6 +173,20 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('Save CA & open Settings again'), findsOneWidget);
+    expect(find.text('Android 11+ install steps'), findsOneWidget);
+    expect(find.text('Open Settings again'), findsOneWidget);
+
+    await tester.ensureVisible(find.text('Android 11+ install steps'));
+    await tester.tap(find.text('Android 11+ install steps'));
+    await tester.pumpAndSettle();
+    expect(find.text('Install the CA on Android 11+'), findsOneWidget);
+    await tester.tap(find.text('Got it'));
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.text('Open Settings again'));
+    await tester.tap(find.text('Open Settings again'));
+    await tester.pump();
+    expect(platform.openSettingsCalls, 1);
   });
 
   testWidgets('a failed enable shows a clear error', (tester) async {

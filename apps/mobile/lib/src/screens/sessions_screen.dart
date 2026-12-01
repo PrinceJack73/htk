@@ -7,6 +7,7 @@ import '../model/models.dart';
 import '../state/companion_controller.dart';
 import '../util/format.dart';
 import 'connection_banner.dart';
+import 'har_feedback_banner.dart';
 
 class SessionsScreen extends StatelessWidget {
   const SessionsScreen({
@@ -27,6 +28,7 @@ class SessionsScreen extends StatelessWidget {
         children: [
           _Header(controller: controller),
           ConnectionBanner(controller: controller),
+          HarFeedbackBanner(controller: controller),
           if (controller.sessionsError != null &&
               controller.sessions.isNotEmpty)
             HtkBanner(
@@ -60,8 +62,14 @@ class SessionsScreen extends StatelessWidget {
       if (controller.sessionsLoading) {
         return _scrollable(const HtkLoading(label: 'Loading sessions'));
       }
-      if (!controller.isConnected &&
-          controller.status != CompanionStatus.connecting) {
+      if (controller.status == CompanionStatus.reconnecting) {
+        return _scrollable(
+          const HtkLoading(label: 'Reconnecting to the desktop'),
+        );
+      }
+      if (controller.status == CompanionStatus.offline ||
+          (!controller.isConnected &&
+              controller.status != CompanionStatus.connecting)) {
         return _scrollable(
           HtkErrorState(
             title: 'Desktop offline',
@@ -102,6 +110,8 @@ class SessionsScreen extends StatelessWidget {
         return _SessionRow(
           session: session,
           onTap: () => onOpenSession(session),
+          onShareHar: () => controller.shareSessionHar(session),
+          sharing: controller.exportingSessionId == session.id,
         );
       },
     );
@@ -170,10 +180,17 @@ class _Header extends StatelessWidget {
 }
 
 class _SessionRow extends StatelessWidget {
-  const _SessionRow({required this.session, required this.onTap});
+  const _SessionRow({
+    required this.session,
+    required this.onTap,
+    required this.onShareHar,
+    required this.sharing,
+  });
 
   final SessionInfo session;
   final VoidCallback onTap;
+  final VoidCallback onShareHar;
+  final bool sharing;
 
   @override
   Widget build(BuildContext context) {
@@ -237,6 +254,50 @@ class _SessionRow extends StatelessWidget {
               ),
             ),
             const SizedBox(width: HtkSpace.x2),
+            if (sharing)
+              Padding(
+                padding: const EdgeInsets.all(HtkSpace.x2),
+                child: SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: c.signal,
+                  ),
+                ),
+              )
+            else
+              PopupMenuButton<String>(
+                tooltip: 'Session actions',
+                onSelected: (value) {
+                  if (value == 'share-har') onShareHar();
+                },
+                itemBuilder: (context) => [
+                  PopupMenuItem<String>(
+                    value: 'share-har',
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.ios_share_rounded,
+                          size: 18,
+                          color: c.textSecondary,
+                        ),
+                        const SizedBox(width: HtkSpace.x2),
+                        Text(
+                          'Share HAR',
+                          style: HtkType.body.copyWith(color: c.textPrimary),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                icon: Icon(
+                  Icons.more_vert_rounded,
+                  color: c.textTertiary,
+                  size: 20,
+                ),
+              ),
             Icon(Icons.chevron_right_rounded, color: c.textTertiary, size: 22),
           ],
         ),

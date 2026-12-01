@@ -35,6 +35,20 @@ abstract class CompanionClient {
     int length = 0,
   });
 
+  /// Searches stored exchanges, optionally scoped to one [sessionId].
+  Future<ExchangePage> searchExchanges(
+    String query, {
+    String sessionId = '',
+    String method = '',
+    int statusClass = 0,
+    String hostContains = '',
+    int offset = 0,
+    int limit = 100,
+  });
+
+  /// Builds a HAR for [sessionId] and returns the complete document bytes.
+  Future<Uint8List> exportSession(String sessionId);
+
   /// Opens one raw proxy-byte tunnel over the authenticated TLS connection.
   Future<ProxyTunnel> openProxyTunnel();
 
@@ -199,6 +213,59 @@ class GrpcCompanionClient implements CompanionClient {
         options: _options,
       );
       return Uint8List.fromList(chunk.data);
+    });
+  }
+
+  @override
+  Future<ExchangePage> searchExchanges(
+    String query, {
+    String sessionId = '',
+    String method = '',
+    int statusClass = 0,
+    String hostContains = '',
+    int offset = 0,
+    int limit = 100,
+  }) {
+    return _guard(() async {
+      final response = await _stub.searchExchanges(
+        proto.SearchExchangesRequest(
+          query: query,
+          sessionId: sessionId,
+          method: method,
+          statusClass: statusClass,
+          hostContains: hostContains,
+          offset: offset,
+          limit: limit,
+        ),
+        options: _options,
+      );
+      return ExchangePage(
+        exchanges: [
+          for (final exchange in response.exchanges)
+            exchangeViewFromStored(exchange),
+        ],
+        total: response.total.toInt(),
+      );
+    });
+  }
+
+  @override
+  Future<Uint8List> exportSession(String sessionId) {
+    return _guard(() async {
+      final response = await _stub.exportSession(
+        proto.ExportSessionRequest(
+          sessionId: sessionId,
+          format: proto.ExportFormat.EXPORT_FORMAT_HAR,
+        ),
+        options: _options,
+      );
+      if (response.blobId.isEmpty) {
+        throw const CompanionException(
+          CompanionFailure.protocol,
+          'The desktop did not return a HAR export.',
+        );
+      }
+      return getBlobRange(response.blobId, length: response.size.toInt());
     });
   }
 

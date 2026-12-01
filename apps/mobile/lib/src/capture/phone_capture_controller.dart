@@ -310,6 +310,18 @@ class PhoneCaptureController extends ChangeNotifier {
     }
   }
 
+  /// Reopens Android Settings for the manual user-CA flow (Android 11+).
+  Future<void> openCaSettings() async {
+    if (_disposed) return;
+    try {
+      await _platform.openCaSettings();
+    } on Object catch (error) {
+      if (_disposed) return;
+      _lastError = _describe(error);
+      notifyListeners();
+    }
+  }
+
   Future<VpnRuntimeStatus> _awaitVpnActive() async {
     final deadline = DateTime.now().add(_vpnStartTimeout);
     var status = await _platform.vpnStatus();

@@ -101,8 +101,13 @@ class FakeCompanionClient implements CompanionClient {
   Object? pauseError;
   Object? tunnelError;
   Object? caError;
+  Object? searchError;
+  Object? exportError;
   ProxyTunnel Function()? tunnelFactory;
   String caPem = testCaPem;
+  Uint8List harBytes = Uint8List.fromList([123, 125]);
+  Future<ExchangePage> Function()? searchHandler;
+  ExchangePage searchResult = const ExchangePage(exchanges: [], total: 0);
   final StreamController<CaptureEvent> _events =
       StreamController<CaptureEvent>.broadcast();
 
@@ -114,8 +119,16 @@ class FakeCompanionClient implements CompanionClient {
   int blobCalls = 0;
   int tunnelCalls = 0;
   int caCalls = 0;
+  int searchCalls = 0;
+  int exportCalls = 0;
   final List<ProxyTunnel> tunnels = [];
   final List<String> blobRequests = [];
+  final List<String> searchQueries = [];
+  final List<String> searchSessionIds = [];
+  final List<String> searchMethods = [];
+  final List<int> searchStatusClasses = [];
+  final List<String> searchHostContains = [];
+  final List<String> exportedSessionIds = [];
   bool closed = false;
 
   void emit(CaptureEvent event) => _events.add(event);
@@ -176,6 +189,38 @@ class FakeCompanionClient implements CompanionClient {
       return Uint8List.sublistView(blobBytes, 0, length);
     }
     return blobBytes;
+  }
+
+  @override
+  Future<ExchangePage> searchExchanges(
+    String query, {
+    String sessionId = '',
+    String method = '',
+    int statusClass = 0,
+    String hostContains = '',
+    int offset = 0,
+    int limit = 100,
+  }) async {
+    searchCalls++;
+    searchQueries.add(query);
+    searchSessionIds.add(sessionId);
+    searchMethods.add(method);
+    searchStatusClasses.add(statusClass);
+    searchHostContains.add(hostContains);
+    final error = searchError;
+    if (error != null) throw error;
+    final handler = searchHandler;
+    if (handler != null) return handler();
+    return searchResult;
+  }
+
+  @override
+  Future<Uint8List> exportSession(String sessionId) async {
+    exportCalls++;
+    exportedSessionIds.add(sessionId);
+    final error = exportError;
+    if (error != null) throw error;
+    return harBytes;
   }
 
   @override
@@ -365,6 +410,8 @@ class FakeCapturePlatform implements CapturePlatform {
   bool permissionGranted = true;
   int? startedPort;
   String? installedPath;
+  int openSettingsCalls = 0;
+  Object? openSettingsError;
   void Function(int port)? onStartVpn;
   void Function()? onStopVpn;
   final List<String> calls = [];
@@ -434,6 +481,14 @@ class FakeCapturePlatform implements CapturePlatform {
     if (error != null) throw error;
     installedPath = path;
     return caInstallResult;
+  }
+
+  @override
+  Future<void> openCaSettings() async {
+    calls.add('openCaSettings');
+    openSettingsCalls++;
+    final error = openSettingsError;
+    if (error != null) throw error;
   }
 }
 

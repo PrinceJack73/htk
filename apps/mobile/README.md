@@ -12,7 +12,10 @@ authenticated link.
 - Store the device token and connection in the platform secure store
 - Browse sessions, stream live exchanges, and inspect request/response headers
   and bodies (JSON, text, hex) over the remote gRPC API
-- Pause/resume remote capture and reconnect with backoff after drops
+- Search a live session by text, host, or status class, and share any session
+  as a HAR file through the system share sheet
+- Pause/resume remote capture and reconnect with backoff after drops, with the
+  attempt count and a **Retry now** action visible while reconnecting
 - **Android on-device capture:** a phone-local HTTP proxy relays raw HTTP and
   `CONNECT` bytes through one authenticated `ProxyTunnel` gRPC stream per
   client socket, while a proxy-only `VpnService` points Android apps at it
@@ -41,6 +44,33 @@ at daemon startup and normalised defensively, so a QR code never tells a phone
 to dial a bind-only address. Loopback is advertised only when the listener is
 actually bound to loopback (simulator or port-forwarded setups).
 
+## Live sessions
+
+Open a session from **Sessions** to stream new exchanges. The list keeps
+updating while capture records; pause/resume and the live counters stay
+available.
+
+- **Search:** type in the search field and submit. Search runs on the desktop
+  with `SearchExchanges`, scoped to the open session, and replaces the live
+  rows with stored matches until you clear it. Stale responses from a previous
+  query are ignored.
+- **Filters:** **All**, **2xx**, **3xx**, **4xx**, **5xx** and **Errors**.
+  Status classes are applied by the desktop query. **Errors** shows 4xx/5xx
+  rows from the loaded result page. Selecting a filter runs it immediately;
+  **Clear search** returns to the live view.
+- Search covers up to 200 newest matches per request on mobile. The live event
+  stream keeps running in the background, so clearing search shows the current
+  live list again.
+
+## HAR export and sharing
+
+Use **Share HAR** from the live session top bar, or the row overflow menu in
+**Sessions**. The app asks the desktop to build a HAR (`ExportSession`), fetches
+the complete document with `GetBlobRange`, writes a sanitized `<session>.har`
+to the app temporary directory, and opens the system share sheet. Progress,
+success and error states appear above the list. File writing and sharing are
+injected in tests, so no platform channel is used there.
+
 ## Android on-device capture
 
 Open the **Capture** tab after pairing. Capture needs Android 10 (API 29) or
@@ -58,7 +88,9 @@ is off; iOS shows “Android only for now”.
      app exports `htk-companion-ca.crt` to **Downloads** and opens Settings. Go
      to **Security & privacy → More security & privacy → Encryption &
      credentials → Install a certificate → CA certificate**, accept the
-     warning, and pick the saved file.
+     warning, and pick the saved file. The same instructions are available in
+     the app with **Android 11+ install steps**, and **Open Settings again**
+     reopens Settings if you leave it before finishing.
 
    Android stores it as a **user CA**, not a system CA. HTTPS pages show a
    certificate warning until this is done.
