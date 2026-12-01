@@ -14,6 +14,7 @@ import 'package:flutter/widgets.dart';
 
 import '../design/icons.dart';
 import '../design/primitives.dart';
+import '../design/selectable_text.dart';
 import '../design/tokens.dart';
 import '../src/body/body_content.dart';
 
@@ -238,7 +239,7 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
             '${describeBytes(widget.bytes.length)}. Copy and Save use the '
             'full body.',
           ),
-        _SelectableBodyText(
+        HtkSelectableText(
           clipped,
           key: const ValueKey('body-raw-text'),
           style: HtkType.dataStyle.copyWith(color: c.textPrimary, height: 1.45),
@@ -259,7 +260,7 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
             '${describeBytes(widget.bytes.length)}. Copy and Save use the '
             'full body.',
           ),
-        _SelectableBodyText(
+        HtkSelectableText(
           dump,
           key: const ValueKey('body-hex-text'),
           style: HtkType.dataStyle.copyWith(
@@ -355,7 +356,7 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
             '${describeBytes(widget.bytes.length)}. Copy and Save use the '
             'full body.',
           ),
-        _SelectableBodyText(
+        HtkSelectableText(
           clipped,
           key: const ValueKey('body-pretty-text'),
           style: HtkType.dataStyle.copyWith(color: c.textPrimary, height: 1.5),
@@ -965,7 +966,7 @@ class _TruncationNote extends StatelessWidget {
     final c = HtkTheme.of(context).c;
     return Padding(
       padding: const EdgeInsets.only(bottom: HtkSpace.x2),
-      child: Text(
+      child: HtkSelectableText(
         message,
         key: const ValueKey('body-truncated'),
         style: HtkType.dataStyle.copyWith(color: c.warn, height: 1.4),
@@ -1002,7 +1003,7 @@ class _PreviewText extends StatelessWidget {
     final clipped = text.length > 6000
         ? '${text.substring(0, 6000)}\n… preview truncated'
         : text;
-    return _SelectableBodyText(
+    return HtkSelectableText(
       clipped,
       style: HtkType.dataStyle.copyWith(color: c.textPrimary, height: 1.45),
     );
@@ -1024,70 +1025,10 @@ class _HexPreview extends StatelessWidget {
         borderRadius: const BorderRadius.all(HtkRadius.panel),
         border: Border.all(color: c.hairline),
       ),
-      child: _SelectableBodyText(
+      child: HtkSelectableText(
         hexDump(bytes, maxBytes: 512),
         style: HtkType.dataStyle.copyWith(color: c.textSecondary, height: 1.4),
       ),
-    );
-  }
-}
-
-/// Read-only selectable text built directly on [EditableText].
-///
-/// `SelectableText` lives in Material, which the design system deliberately
-/// avoids. This uses the same primitives as [HtkTextField] and therefore needs
-/// no Material theme or selection overlay.
-class _SelectableBodyText extends StatefulWidget {
-  const _SelectableBodyText(this.text, {super.key, required this.style});
-
-  final String text;
-  final TextStyle style;
-
-  @override
-  State<_SelectableBodyText> createState() => _SelectableBodyTextState();
-}
-
-class _SelectableBodyTextState extends State<_SelectableBodyText> {
-  late final TextEditingController _controller;
-  final FocusNode _focus = FocusNode();
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = TextEditingController(text: widget.text);
-  }
-
-  @override
-  void didUpdateWidget(_SelectableBodyText oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.text != widget.text && _controller.text != widget.text) {
-      _controller.text = widget.text;
-    }
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    _focus.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final c = HtkTheme.of(context).c;
-    return EditableText(
-      controller: _controller,
-      focusNode: _focus,
-      readOnly: true,
-      style: widget.style,
-      cursorColor: c.signal,
-      backgroundCursorColor: c.textTertiary,
-      selectionColor: c.signal.withValues(alpha: 0.25),
-      maxLines: null,
-      keyboardType: TextInputType.multiline,
-      textInputAction: TextInputAction.newline,
-      enableInteractiveSelection: true,
-      onTapOutside: (_) => _focus.unfocus(),
     );
   }
 }
@@ -1181,25 +1122,28 @@ class _JsonNodeState extends State<_JsonNode> {
                 )
               else
                 Expanded(
-                  child: Text.rich(
-                    TextSpan(
-                      children: [
-                        TextSpan(
-                          text: _scalarValue(value),
-                          style: HtkType.dataStyle.copyWith(
-                            color: c.textPrimary,
-                            height: 1.4,
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Flexible(
+                        child: IntrinsicWidth(
+                          child: HtkSelectableText(
+                            _scalarValue(value),
+                            style: HtkType.dataStyle.copyWith(
+                              color: c.textPrimary,
+                              height: 1.4,
+                            ),
                           ),
                         ),
-                        TextSpan(
-                          text: '  ${_typeName(value)}',
-                          style: HtkType.dataStyle.copyWith(
-                            color: c.textTertiary,
-                            height: 1.4,
-                          ),
+                      ),
+                      Text(
+                        '  ${_typeName(value)}',
+                        style: HtkType.dataStyle.copyWith(
+                          color: c.textTertiary,
+                          height: 1.4,
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
             ],
@@ -1354,7 +1298,7 @@ class _FormRow extends StatelessWidget {
         children: [
           SizedBox(
             width: 180,
-            child: Text(
+            child: HtkSelectableText(
               name,
               style: HtkType.dataStyle.copyWith(
                 color: c.textSecondary,
@@ -1363,7 +1307,7 @@ class _FormRow extends StatelessWidget {
             ),
           ),
           Expanded(
-            child: Text(
+            child: HtkSelectableText(
               value,
               style: HtkType.dataStyle.copyWith(
                 color: c.textPrimary,
@@ -1469,7 +1413,7 @@ class _MultipartPartCard extends StatelessWidget {
                   children: [
                     SizedBox(
                       width: 150,
-                      child: Text(
+                      child: HtkSelectableText(
                         entry.key,
                         style: HtkType.dataStyle.copyWith(
                           color: c.textTertiary,
@@ -1477,7 +1421,7 @@ class _MultipartPartCard extends StatelessWidget {
                       ),
                     ),
                     Expanded(
-                      child: Text(
+                      child: HtkSelectableText(
                         entry.value,
                         style: HtkType.dataStyle.copyWith(
                           color: c.textSecondary,
@@ -1496,7 +1440,7 @@ class _MultipartPartCard extends StatelessWidget {
                 color: c.canvas,
                 borderRadius: const BorderRadius.all(HtkRadius.control),
               ),
-              child: Text(
+              child: HtkSelectableText(
                 preview,
                 style: HtkType.dataStyle.copyWith(
                   color: c.textPrimary,
@@ -1519,7 +1463,7 @@ class _MultipartPartCard extends StatelessWidget {
                     style: HtkType.dataStyle.copyWith(color: c.warn),
                   ),
                   const SizedBox(height: HtkSpace.x1),
-                  Text(
+                  HtkSelectableText(
                     hexDump(part.body, maxBytes: 256),
                     style: HtkType.dataStyle.copyWith(
                       color: c.textSecondary,
@@ -1656,7 +1600,7 @@ class _GrpcMessageCard extends StatelessWidget {
                     fields: protobuf.fields,
                     path: pathPrefix ?? 'grpc-$index',
                   )
-                : Text(
+                : HtkSelectableText(
                     preview ?? hexDump(body, maxBytes: _grpcPreviewLimit),
                     style: HtkType.dataStyle.copyWith(
                       color: c.textPrimary,
@@ -1727,13 +1671,13 @@ class _GrpcTrailersCard extends StatelessWidget {
                 children: [
                   SizedBox(
                     width: 160,
-                    child: Text(
+                    child: HtkSelectableText(
                       entry.key,
                       style: HtkType.dataStyle.copyWith(color: c.textTertiary),
                     ),
                   ),
                   Expanded(
-                    child: Text(
+                    child: HtkSelectableText(
                       entry.value,
                       style: HtkType.dataStyle.copyWith(
                         color: c.textPrimary,
@@ -1865,7 +1809,7 @@ class _WireFieldNodeState extends State<_WireFieldNode> {
   Widget _wireValue(ProtobufField field, HtkPalette c) {
     final style = HtkType.dataStyle.copyWith(color: c.textPrimary, height: 1.4);
     if (field.varint != null) {
-      return Text(
+      return HtkSelectableText(
         '${_unsignedDecimal(field.varint!, 64)}'
         '  ${_unsignedHex(field.varint!, 64)}',
         style: style,
@@ -1873,7 +1817,7 @@ class _WireFieldNodeState extends State<_WireFieldNode> {
     }
     if (field.fixed != null) {
       final bits = field.wireType == 1 ? 64 : 32;
-      return Text(
+      return HtkSelectableText(
         '${_unsignedHex(field.fixed!, bits)}'
         '  ${_unsignedDecimal(field.fixed!, bits)}',
         style: style,
@@ -1884,18 +1828,18 @@ class _WireFieldNodeState extends State<_WireFieldNode> {
       final clipped = text.length > _maxScalarChars
           ? '${text.substring(0, _maxScalarChars)}…'
           : text;
-      return Text(jsonEncode(clipped), style: style);
+      return HtkSelectableText(jsonEncode(clipped), style: style);
     }
     if (field.message != null) {
       final count = field.message!.length;
-      return Text(
+      return HtkSelectableText(
         'message · $count ${count == 1 ? 'field' : 'fields'}'
         '${field.truncated ? ' · truncated' : ''}',
         style: HtkType.dataStyle.copyWith(color: c.textSecondary, height: 1.4),
       );
     }
     final bytes = field.bytes ?? Uint8List(0);
-    return Text(
+    return HtkSelectableText(
       bytes.isEmpty
           ? '(empty)'
           : '${_compactHex(bytes)}${field.truncated ? ' · truncated' : ''}',

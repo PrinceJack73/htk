@@ -16,6 +16,7 @@ import 'package:flutter/widgets.dart';
 import '../data/capture_sample.dart';
 import '../design/icons.dart';
 import '../design/primitives.dart';
+import '../design/selectable_text.dart';
 import '../design/text_field.dart';
 import '../design/tokens.dart';
 import '../design/tooltip.dart';
@@ -3830,13 +3831,13 @@ class _HeaderTable extends StatelessWidget {
               children: [
                 SizedBox(
                   width: 170,
-                  child: Text(
+                  child: HtkSelectableText(
                     entry.key,
                     style: HtkType.dataStyle.copyWith(color: c.textSecondary),
                   ),
                 ),
                 Expanded(
-                  child: Text(
+                  child: HtkSelectableText(
                     entry.value,
                     style: HtkType.dataStyle.copyWith(color: c.textPrimary),
                   ),
@@ -3982,13 +3983,13 @@ class _KeyValueList extends StatelessWidget {
               children: [
                 SizedBox(
                   width: 90,
-                  child: Text(
+                  child: HtkSelectableText(
                     key,
                     style: HtkType.label.copyWith(color: c.textTertiary),
                   ),
                 ),
                 Expanded(
-                  child: Text(
+                  child: HtkSelectableText(
                     value,
                     style: HtkType.dataStyle.copyWith(color: c.textPrimary),
                   ),

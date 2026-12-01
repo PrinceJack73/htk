@@ -13,6 +13,7 @@ import 'package:flutter/widgets.dart';
 
 import '../design/icons.dart';
 import '../design/primitives.dart';
+import '../design/selectable_text.dart';
 import '../design/text_field.dart';
 import '../design/tokens.dart';
 import '../src/daemon/htk_client.dart';
@@ -392,12 +393,12 @@ class _PausedOverlayState extends State<PausedOverlay> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
+          HtkSelectableText(
             '${request.method} ${request.url}',
             style: HtkType.body.copyWith(color: c.textPrimary),
           ),
           const SizedBox(height: 2),
-          Text(
+          HtkSelectableText(
             response
                 ? request.bodyTruncated
                       ? 'Response breakpoint · rule ${request.ruleName} · '

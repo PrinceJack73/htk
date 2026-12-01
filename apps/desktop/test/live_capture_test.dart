@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:htk_desktop/design/primitives.dart';
+import 'package:htk_desktop/design/selectable_text.dart';
 import 'package:htk_desktop/design/text_field.dart';
 import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/main.dart';
@@ -3687,6 +3688,119 @@ void main() {
     expect(find.text('Copied'), findsOneWidget);
     await tester.pump(const Duration(milliseconds: 1600));
   });
+
+  testWidgets('Overview and header values are drag-selectable and copy', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final clipboardCalls = <MethodCall>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') clipboardCalls.add(call);
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+
+    final client = _FakeClient();
+    final source = LiveCaptureSource(client);
+    await source.start();
+    client.controller.add(
+      _started('ex_sel', 'GET', 'https://api.example.com/items'),
+    );
+    client.controller.add(
+      _headers(
+        'ex_sel',
+        200,
+        responseHeaders: [
+          Header(name: 'content-type', value: 'application/json'),
+        ],
+      ),
+    );
+
+    await tester.pumpWidget(
+      DefaultTextEditingShortcuts(child: _liveScreen(source)),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.textContaining('api.example.com').last);
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+
+    Finder selectable(String text) => find.byWidgetPredicate(
+      (widget) => widget is HtkSelectableText && widget.text == text,
+    );
+
+    final url = selectable('https://api.example.com/items');
+    expect(url, findsOneWidget);
+    final rect = tester.getRect(url);
+    final drag = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await drag.down(rect.centerLeft + const Offset(2, 0));
+    await tester.pump();
+    await drag.moveTo(rect.centerRight - const Offset(2, 0));
+    await tester.pump();
+    await drag.up();
+    await tester.pump();
+
+    final editable = find.descendant(
+      of: url,
+      matching: find.byType(EditableText),
+    );
+    final value = tester.state<EditableTextState>(editable).textEditingValue;
+    expect(value.selection.isCollapsed, isFalse);
+    expect(value.selection.textInside(value.text), contains('api.example.com'));
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyC);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyC);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pump();
+    expect(
+      (clipboardCalls.single.arguments as Map)['text'],
+      'https://api.example.com/items',
+    );
+
+    await tester.tap(find.text('Headers'));
+    await tester.pump();
+
+    final headerValue = selectable('application/json');
+    expect(headerValue, findsOneWidget);
+    final headerRect = tester.getRect(headerValue);
+    final headerDrag = await tester.createGesture(
+      kind: PointerDeviceKind.mouse,
+    );
+    await headerDrag.down(headerRect.centerLeft + const Offset(2, 0));
+    await tester.pump();
+    await headerDrag.moveTo(headerRect.centerRight - const Offset(2, 0));
+    await tester.pump();
+    await headerDrag.up();
+    await tester.pump();
+
+    final headerEditable = find.descendant(
+      of: headerValue,
+      matching: find.byType(EditableText),
+    );
+    final headerText = tester
+        .state<EditableTextState>(headerEditable)
+        .textEditingValue;
+    expect(headerText.selection.isCollapsed, isFalse);
+    expect(
+      headerText.selection.textInside(headerText.text),
+      contains('application'),
+    );
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
   testWidgets('copies the captured scheme for non-loopback http', (
     tester,

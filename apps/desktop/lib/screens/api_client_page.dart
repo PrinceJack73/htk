@@ -13,6 +13,7 @@ import 'package:flutter/widgets.dart';
 
 import '../design/icons.dart';
 import '../design/primitives.dart';
+import '../design/selectable_text.dart';
 import '../design/text_field.dart';
 import '../design/tokens.dart';
 import '../design/tooltip.dart';
@@ -2670,7 +2671,7 @@ class _InlineNotice extends StatelessWidget {
         vertical: HtkSpace.x1,
       ),
       color: color.withValues(alpha: 0.10),
-      child: Text(
+      child: HtkSelectableText(
         text,
         style: HtkType.body.copyWith(color: color, fontSize: 12),
       ),
@@ -2746,7 +2747,7 @@ class _ResponseError extends StatelessWidget {
             style: HtkType.title.copyWith(color: c.danger),
           ),
           const SizedBox(height: HtkSpace.x1),
-          Text(
+          HtkSelectableText(
             message,
             style: HtkType.dataStyle.copyWith(color: c.textSecondary),
           ),
@@ -3359,14 +3360,14 @@ class _HeaderTable extends StatelessWidget {
               children: [
                 SizedBox(
                   width: 180,
-                  child: Text(
+                  child: HtkSelectableText(
                     header.key,
                     style: HtkType.dataStyle.copyWith(color: c.textSecondary),
                   ),
                 ),
                 const SizedBox(width: HtkSpace.x2),
                 Expanded(
-                  child: Text(
+                  child: HtkSelectableText(
                     header.value,
                     style: HtkType.dataStyle.copyWith(color: c.textPrimary),
                   ),
