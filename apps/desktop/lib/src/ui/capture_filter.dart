@@ -60,12 +60,66 @@ class IndexedCapture {
   final CapturedExchange exchange;
 }
 
+/// How many exchanges in the active session carry one tag.
+class CaptureTagCount {
+  const CaptureTagCount({required this.tag, required this.count});
+
+  /// Display spelling: the first spelling seen for this tag.
+  final String tag;
+
+  /// Number of exchanges carrying the tag, case-insensitively.
+  final int count;
+
+  /// Stable key for widgets and selection.
+  String get key => normalizeTag(tag);
+}
+
+/// Normalise a tag for matching: trim and case-fold.
+///
+/// Tags are user-authored, so `Bug`, `bug` and ` bug ` all select the same
+/// filter without changing the spelling stored in the annotation file.
+String normalizeTag(String tag) => tag.trim().toLowerCase();
+
+/// Whether two tag strings refer to the same tag.
+bool sameTag(String a, String b) => normalizeTag(a) == normalizeTag(b);
+
+/// Count tags across per-exchange tag lists.
+///
+/// Case-insensitive, preserving the first spelling seen and counting each tag
+/// at most once per exchange. Sorted by label so the chip strip stays stable
+/// while capture is live; counts still update as tags are edited.
+List<CaptureTagCount> captureTagCounts(Iterable<Iterable<String>> tagLists) {
+  final counts = <String, int>{};
+  final labels = <String, String>{};
+  for (final tags in tagLists) {
+    final seen = <String>{};
+    for (final raw in tags) {
+      final tag = raw.trim();
+      if (tag.isEmpty) continue;
+      final key = normalizeTag(tag);
+      if (!seen.add(key)) continue;
+      counts[key] = (counts[key] ?? 0) + 1;
+      labels.putIfAbsent(key, () => tag);
+    }
+  }
+  final result = [
+    for (final entry in counts.entries)
+      CaptureTagCount(tag: labels[entry.key]!, count: entry.value),
+  ];
+  result.sort((a, b) {
+    final byLabel = a.key.compareTo(b.key);
+    return byLabel != 0 ? byLabel : a.tag.compareTo(b.tag);
+  });
+  return result;
+}
+
 /// The active filter set. Immutable; change it with [copyWith].
 class CaptureFilter {
   const CaptureFilter({
     this.method = CaptureMethodFilter.any,
     this.status = CaptureStatusFilter.any,
     this.host = '',
+    this.tags = const {},
   });
 
   final CaptureMethodFilter method;
@@ -74,28 +128,45 @@ class CaptureFilter {
   /// Raw host text. Matching trims it and ignores case.
   final String host;
 
+  /// Selected tags. Matching trims and ignores case; a row matches when it
+  /// carries at least one selected tag (OR within the tag dimension).
+  final Set<String> tags;
+
   String get hostTerm => host.trim();
+
+  Iterable<String> get tagTerms =>
+      tags.map((tag) => tag.trim()).where((tag) => tag.isNotEmpty);
 
   /// Whether any dimension would hide rows.
   bool get isActive =>
       method != CaptureMethodFilter.any ||
       status != CaptureStatusFilter.any ||
-      hostTerm.isNotEmpty;
+      hostTerm.isNotEmpty ||
+      tagTerms.isNotEmpty;
 
   CaptureFilter copyWith({
     CaptureMethodFilter? method,
     CaptureStatusFilter? status,
     String? host,
+    Set<String>? tags,
   }) => CaptureFilter(
     method: method ?? this.method,
     status: status ?? this.status,
     host: host ?? this.host,
+    tags: tags ?? this.tags,
   );
 
-  bool matches(CapturedExchange exchange) =>
+  /// Remove every selected tag, leaving the other dimensions untouched.
+  CaptureFilter clearTags() => copyWith(tags: const {});
+
+  bool matches(
+    CapturedExchange exchange, {
+    Iterable<String> exchangeTags = const [],
+  }) =>
       _matchesMethod(exchange.method) &&
       _matchesStatus(exchange.status) &&
-      _matchesHost(exchange.host);
+      _matchesHost(exchange.host) &&
+      _matchesTags(exchangeTags);
 
   bool _matchesMethod(String value) => _methodMatches(value, method);
 
@@ -136,6 +207,19 @@ class CaptureFilter {
     if (_isAscii(term)) return _containsIgnoreCase(value, term);
     return value.toLowerCase().contains(term);
   }
+
+  bool _matchesTags(Iterable<String> exchangeTags) {
+    final selected = _selectedTagKeys();
+    if (selected.isEmpty) return true;
+    for (final tag in exchangeTags) {
+      if (selected.contains(normalizeTag(tag))) return true;
+    }
+    return false;
+  }
+
+  Set<String> _selectedTagKeys() => {
+    for (final tag in tagTerms) normalizeTag(tag),
+  };
 
   /// Case-insensitive compare for the short, ASCII HTTP method names, without
   /// allocating an upper-case copy per row.
@@ -182,13 +266,25 @@ class CaptureFilter {
   ///
   /// One pass, with the active dimensions hoisted out of the loop so a 50k-row
   /// list does not rebuild match state (or lower-case a host) per row.
-  List<IndexedCapture> applyIndexed(List<CapturedExchange> rows) {
+  ///
+  /// [tagsOf] resolves the tags carried by a row. It is only consulted when
+  /// the tag dimension is active, so the common unfiltered case stays cheap.
+  List<IndexedCapture> applyIndexed(
+    List<CapturedExchange> rows, {
+    Iterable<String> Function(CapturedExchange row)? tagsOf,
+  }) {
     final result = <IndexedCapture>[];
     final methodFilter = method;
     final statusFilter = status;
     final term = hostTerm.toLowerCase();
     final checkHost = term.isNotEmpty;
     final asciiTerm = checkHost && _isAscii(term);
+    final selectedTags = _selectedTagKeys();
+    final tagResolver = tagsOf;
+    // A tag selection without a resolver cannot match anything: no row has
+    // observable tags.
+    if (selectedTags.isNotEmpty && tagResolver == null) return const [];
+    final checkTags = selectedTags.isNotEmpty;
     for (var index = 0; index < rows.length; index++) {
       final row = rows[index];
       if (!_methodMatches(row.method, methodFilter)) continue;
@@ -198,6 +294,16 @@ class CaptureFilter {
               ? _containsIgnoreCase(row.host, term)
               : row.host.toLowerCase().contains(term))) {
         continue;
+      }
+      if (checkTags) {
+        var matched = false;
+        for (final tag in tagResolver!(row)) {
+          if (selectedTags.contains(normalizeTag(tag))) {
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) continue;
       }
       result.add(IndexedCapture(index, row));
     }
@@ -210,6 +316,9 @@ class CaptureFilter {
     if (method != CaptureMethodFilter.any) parts.add(method.label);
     if (status != CaptureStatusFilter.any) parts.add(status.label);
     if (hostTerm.isNotEmpty) parts.add('host ~ "$hostTerm"');
+    final tags = tagTerms.toList()
+      ..sort((a, b) => normalizeTag(a).compareTo(normalizeTag(b)));
+    if (tags.isNotEmpty) parts.add('tags: ${tags.join(', ')}');
     return parts.isEmpty ? 'no filters' : parts.join(' · ');
   }
 
@@ -217,6 +326,7 @@ class CaptureFilter {
     'method': method.name,
     'status': status.name,
     'host': host,
+    'tags': tagTerms.toList(),
   };
 
   /// Tolerant of missing or unknown values so an older/newer views file never
@@ -233,7 +343,32 @@ class CaptureFilter {
         orElse: () => CaptureStatusFilter.any,
       ),
       host: json['host'] is String ? json['host'] as String : '',
+      tags: _parseTags(json['tags']),
     );
+  }
+
+  static Set<String> _parseTags(Object? raw) {
+    if (raw is! List) return const {};
+    final seen = <String>{};
+    final tags = <String>{};
+    for (final value in raw) {
+      if (value is! String) continue;
+      final tag = value.trim();
+      if (tag.isEmpty) continue;
+      if (seen.add(normalizeTag(tag))) tags.add(tag);
+    }
+    return tags;
+  }
+
+  static bool _sameTagSet(Set<String> a, Set<String> b) {
+    if (identical(a, b)) return true;
+    final left = {for (final tag in a) normalizeTag(tag)};
+    final right = {for (final tag in b) normalizeTag(tag)};
+    if (left.length != right.length) return false;
+    for (final tag in left) {
+      if (!right.contains(tag)) return false;
+    }
+    return true;
   }
 
   @override
@@ -241,8 +376,14 @@ class CaptureFilter {
       other is CaptureFilter &&
       other.method == method &&
       other.status == status &&
-      other.host == host;
+      other.host == host &&
+      _sameTagSet(other.tags, tags);
 
   @override
-  int get hashCode => Object.hash(method, status, host);
+  int get hashCode => Object.hash(
+    method,
+    status,
+    host,
+    Object.hashAllUnordered(tags.map(normalizeTag)),
+  );
 }

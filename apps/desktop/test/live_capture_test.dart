@@ -5239,6 +5239,191 @@ void main() {
     expect(find.text('3 / 3'), findsOneWidget);
   });
 
+  testWidgets('tag chips filter with OR and survive rail navigation', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final store = _MemoryAnnotationStore()
+      ..saved = {
+        annotationKey('sess_test', 'ex_items'): const ExchangeAnnotation(
+          tags: ['bug'],
+        ),
+        annotationKey('sess_test', 'ex_orders'): const ExchangeAnnotation(
+          tags: ['bug', 'auth'],
+        ),
+        annotationKey('sess_test', 'ex_health'): const ExchangeAnnotation(
+          tags: ['Auth'],
+        ),
+      };
+    final client = _FakeClient()..storedExchanges = _filterRows();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(tester, source, annotationStore: store);
+
+    // Counts fold case and chips are sorted by label.
+    expect(find.text('bug 2'), findsOneWidget);
+    expect(find.text('auth 2'), findsOneWidget);
+    expect(find.text('3 / 3'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('filter-tag-bug')));
+    await tester.pump();
+    expect(find.text('2 / 3'), findsOneWidget);
+    expect(find.textContaining('/items'), findsOneWidget);
+    expect(find.textContaining('/orders'), findsOneWidget);
+    expect(find.textContaining('/health'), findsNothing);
+
+    // A second tag widens the result: OR within the tag dimension.
+    await tester.tap(find.byKey(const ValueKey('filter-tag-auth')));
+    await tester.pump();
+    expect(find.text('3 / 3'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('filter-tag-bug')));
+    await tester.pump();
+    expect(find.text('2 / 3'), findsOneWidget);
+    expect(find.textContaining('/items'), findsNothing);
+    expect(find.textContaining('/orders'), findsOneWidget);
+    expect(find.textContaining('/health'), findsOneWidget);
+
+    // The tag filter survives leaving and re-entering Capture.
+    await tester.tap(find.byKey(const ValueKey('rail-rules')));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('rail-capture')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('2 / 3'), findsOneWidget);
+    expect(find.textContaining('/items'), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('capture-filter-clear-tags')));
+    await tester.pump();
+    expect(find.text('3 / 3'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('capture-filter-clear-tags')),
+      findsNothing,
+    );
+  });
+
+  testWidgets('tag filter composes with search and palette clears tags', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final store = _MemoryAnnotationStore()
+      ..saved = {
+        annotationKey('sess_test', 'ex_items'): const ExchangeAnnotation(
+          tags: ['bug'],
+        ),
+        annotationKey('sess_test', 'ex_orders'): const ExchangeAnnotation(
+          tags: ['bug', 'auth'],
+        ),
+      };
+    final client = _FakeClient()
+      ..storedExchanges = _filterRows()
+      ..searchResults = _filterRows();
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(tester, source, annotationStore: store);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('capture-search')),
+      'items',
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    await tester.pump();
+    expect(source.searching, isTrue);
+
+    await tester.tap(find.byKey(const ValueKey('filter-tag-bug')));
+    await tester.pump();
+    expect(find.text('2 / 3'), findsOneWidget);
+    expect(find.textContaining('/health'), findsNothing);
+
+    // Clear only the tag dimension from the palette; the search stays.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyK);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyK);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pump();
+    final paletteSearch = find.byKey(const ValueKey('command-palette-search'));
+    await tester.enterText(paletteSearch, 'clear tag');
+    await tester.pump();
+    expect(find.text('Clear tag filters'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('command-palette')), findsNothing);
+    expect(find.text('3 / 3'), findsOneWidget);
+    expect(source.searching, isTrue);
+    expect(find.textContaining('/items'), findsWidgets);
+
+    await tester.tap(find.byKey(const ValueKey('capture-search-clear')));
+    await tester.pump();
+    await tester.pump();
+  });
+
+  testWidgets('tag chips update when notes and tags are edited', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final store = _MemoryAnnotationStore()
+      ..saved = {
+        annotationKey('sess_test', 'ex_notes'): const ExchangeAnnotation(
+          tags: ['bug'],
+        ),
+      };
+    final client = _FakeClient()
+      ..storedExchanges = [
+        StoredExchange(
+          id: 'ex_notes',
+          startedAtUnixMs: Int64(1764342000000),
+          method: 'GET',
+          url: 'https://api.example.com/notes',
+          status: 200,
+          durationMs: Int64(12),
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(tester, source, annotationStore: store);
+    expect(find.text('bug 1'), findsOneWidget);
+
+    await _openRow(tester);
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+
+    await tester.enterText(
+      find.byKey(const ValueKey('notes-tags')),
+      'regression',
+    );
+    final save = find.byKey(const ValueKey('notes-save'));
+    await tester.ensureVisible(save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 100)),
+    );
+    await tester.pump();
+
+    expect(find.text('bug 1'), findsNothing);
+    expect(find.text('regression 1'), findsOneWidget);
+    expect(store.saved.values.single.tags, ['regression']);
+  });
+
   testWidgets('selection is kept when visible and cleared when filtered out', (
     tester,
   ) async {

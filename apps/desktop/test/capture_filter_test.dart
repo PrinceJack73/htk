@@ -109,6 +109,102 @@ void main() {
     });
   });
 
+  group('tag filter', () {
+    test('ORs selected tags and matches them case-insensitively', () {
+      const filter = CaptureFilter(tags: {'bug', 'Auth'});
+      expect(filter.matches(_row(), exchangeTags: ['BUG']), isTrue);
+      expect(filter.matches(_row(), exchangeTags: ['auth']), isTrue);
+      expect(filter.matches(_row(), exchangeTags: ['bug', 'auth']), isTrue);
+      expect(filter.matches(_row(), exchangeTags: ['other']), isFalse);
+      expect(filter.matches(_row(), exchangeTags: const []), isFalse);
+    });
+
+    test('empty selection lets every row through', () {
+      const filter = CaptureFilter(tags: {});
+      expect(filter.matches(_row(), exchangeTags: const []), isTrue);
+      expect(filter.matches(_row(), exchangeTags: ['anything']), isTrue);
+      expect(filter.isActive, isFalse);
+      expect(const CaptureFilter(tags: {'  '}).isActive, isFalse);
+    });
+
+    test('composes with the other dimensions and keeps source indices', () {
+      final rows = [
+        _row(method: 'GET', status: 200, host: 'api.example.com', path: '/a'),
+        _row(method: 'POST', status: 500, host: 'api.example.com', path: '/b'),
+        _row(method: 'GET', status: 500, host: 'other.test', path: '/c'),
+        _row(method: 'GET', status: 503, host: 'api.example.com', path: '/d'),
+      ];
+      final tags = {
+        '/a': ['bug'],
+        '/b': ['bug', 'auth'],
+        '/c': ['auth'],
+        '/d': ['flaky'],
+      };
+      const filter = CaptureFilter(
+        method: CaptureMethodFilter.get,
+        status: CaptureStatusFilter.serverError,
+        host: 'api.',
+        tags: {'flaky', 'auth'},
+      );
+      final visible = filter.applyIndexed(
+        rows,
+        tagsOf: (row) => tags[row.path] ?? const [],
+      );
+      expect(visible.map((entry) => entry.exchange.path), ['/d']);
+      expect(visible.single.index, 3);
+
+      const bugOnly = CaptureFilter(tags: {'bug'});
+      expect(
+        bugOnly
+            .applyIndexed(rows, tagsOf: (row) => tags[row.path] ?? const [])
+            .map((entry) => entry.index),
+        [0, 1],
+      );
+      // Without a resolver no row can expose a tag, so nothing matches.
+      expect(bugOnly.applyIndexed(rows), isEmpty);
+    });
+
+    test('clearTags removes only the tag dimension', () {
+      const filter = CaptureFilter(
+        method: CaptureMethodFilter.post,
+        status: CaptureStatusFilter.clientError,
+        host: 'api.',
+        tags: {'bug'},
+      );
+      final cleared = filter.clearTags();
+      expect(cleared.tags, isEmpty);
+      expect(cleared.method, CaptureMethodFilter.post);
+      expect(cleared.status, CaptureStatusFilter.clientError);
+      expect(cleared.host, 'api.');
+      expect(cleared.isActive, isTrue);
+
+      // Tag equality folds case like matching does.
+      expect(
+        const CaptureFilter(tags: {'Bug'}),
+        const CaptureFilter(tags: {'bug'}),
+      );
+    });
+  });
+
+  group('tag counts', () {
+    test('dedupes within a row, folds case and sorts by label', () {
+      final counts = captureTagCounts([
+        ['bug', 'BUG', 'auth'],
+        ['bug'],
+        ['flaky', '  '],
+        ['Auth'],
+      ]);
+      expect(counts.map((entry) => entry.tag), ['auth', 'bug', 'flaky']);
+      expect(counts.map((entry) => entry.count), [2, 2, 1]);
+      expect(counts.first.key, 'auth');
+    });
+
+    test('empty input has no tags', () {
+      expect(captureTagCounts(const []), isEmpty);
+      expect(captureTagCounts([const [], const []]), isEmpty);
+    });
+  });
+
   test('dimensions combine with AND and keep source indices', () {
     final rows = [
       _row(method: 'GET', status: 200, host: 'api.example.com', path: '/a'),
@@ -145,6 +241,24 @@ void main() {
 
     final decoded = CaptureFilter.fromJson(filter.toJson());
     expect(decoded, filter);
+  });
+
+  test('summaries and JSON include tags, tolerating malformed entries', () {
+    const filter = CaptureFilter(
+      method: CaptureMethodFilter.get,
+      tags: {'bug', 'Auth'},
+    );
+    expect(filter.summary, 'GET · tags: Auth, bug');
+
+    final decoded = CaptureFilter.fromJson(filter.toJson());
+    expect(decoded, filter);
+    expect(decoded.tags, {'bug', 'Auth'});
+
+    final tolerant = CaptureFilter.fromJson({
+      'tags': [' bug ', 7, '', 'BUG', 'auth'],
+    });
+    expect(tolerant.tags, {'bug', 'auth'});
+    expect(CaptureFilter.fromJson({'tags': 'nope'}).tags, isEmpty);
   });
 
   test('unknown or malformed filter JSON falls back to any/no host', () {
@@ -186,6 +300,7 @@ void main() {
             method: CaptureMethodFilter.get,
             status: CaptureStatusFilter.serverError,
             host: 'api.',
+            tags: {'bug', 'auth'},
           ),
         ),
         const SavedView(name: 'Everything', filter: CaptureFilter()),

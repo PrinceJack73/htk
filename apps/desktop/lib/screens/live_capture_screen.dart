@@ -307,11 +307,31 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   String? _inspectorRequestBodyError;
   Uint8List? _inspectorRequestBodyBytes;
 
-  /// Cached filtered projection keyed by source revision and filter.
+  /// Cached filtered projection keyed by source revision, filter, session and
+  /// annotation map (tags can be edited without changing the source).
   LiveCaptureSource? _filterCacheSource;
   CaptureFilter? _filterCacheFilter;
   int _filterCacheRevision = -1;
+  String? _filterCacheSessionId;
+  Map<String, ExchangeAnnotation>? _filterCacheAnnotations;
   List<IndexedCapture>? _filterCache;
+
+  /// Session-wide tag chips, cached until the session or annotation map
+  /// changes. Counts come from annotations so they include stored exchanges
+  /// outside the currently loaded page.
+  String? _tagCountSessionId;
+  Map<String, ExchangeAnnotation>? _tagCountAnnotations;
+  List<CaptureTagCount>? _tagCountCache;
+
+  /// Tags keyed by exchange id across every session. Daemon search spans
+  /// sessions and its stored rows carry no session id, so the id is the only
+  /// way to attach tags to a search result from another session.
+  Map<String, List<String>>? _tagsByExchangeIdCache;
+  Map<String, ExchangeAnnotation>? _tagsByExchangeIdAnnotations;
+
+  /// Session the tag filter was last reconciled against, so switching sessions
+  /// drops tags that do not exist in the new one.
+  String? _filterSessionId;
 
   /// Client-side filter over whatever rows the source currently holds.
   CaptureFilter _filter = const CaptureFilter();
@@ -579,6 +599,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _syncPausePolling();
     unawaited(_syncShell());
     final source = _source;
+    if (source?.sessionId != _filterSessionId) {
+      _filterSessionId = source?.sessionId;
+      _pruneInvalidTags();
+    }
     final filtered = _filter.isActive ? _filteredRows : null;
     final count = filtered?.length ?? source?.rows.length ?? 0;
     final grew = count > _lastRowCount;
@@ -660,15 +684,110 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     if (cached != null &&
         identical(_filterCacheSource, source) &&
         _filterCacheRevision == source.revision &&
+        _filterCacheSessionId == source.sessionId &&
+        identical(_filterCacheAnnotations, _annotations) &&
         _filterCacheFilter == _filter) {
       return cached;
     }
-    final result = _filter.applyIndexed(source.rows);
+    final result = source.sessionId == null
+        ? _filter.applyIndexed(source.rows)
+        : _filter.applyIndexed(
+            source.rows,
+            tagsOf: (row) => _tagsFor(source, row),
+          );
     _filterCacheSource = source;
     _filterCacheFilter = _filter;
     _filterCacheRevision = source.revision;
+    _filterCacheSessionId = source.sessionId;
+    _filterCacheAnnotations = _annotations;
     _filterCache = result;
     return result;
+  }
+
+  Iterable<String> _tagsFor(
+    LiveCaptureSource source,
+    CapturedExchange exchange,
+  ) {
+    final exact = _annotations[annotationKey(source.sessionId!, exchange.id)];
+    if (exact != null || !source.searching) return exact?.tags ?? const [];
+    // Daemon search spans sessions and returns no session id, so search
+    // results from another session can only be joined by exchange id.
+    return _tagsByExchangeId[exchange.id] ?? const [];
+  }
+
+  Map<String, List<String>> get _tagsByExchangeId {
+    final cached = _tagsByExchangeIdCache;
+    if (cached != null &&
+        identical(_tagsByExchangeIdAnnotations, _annotations)) {
+      return cached;
+    }
+    final tags = <String, List<String>>{};
+    for (final entry in _annotations.entries) {
+      final slash = entry.key.lastIndexOf('/');
+      final id = slash < 0 ? entry.key : entry.key.substring(slash + 1);
+      if (id.isEmpty) continue;
+      tags.putIfAbsent(id, () => entry.value.tags);
+    }
+    _tagsByExchangeIdAnnotations = _annotations;
+    _tagsByExchangeIdCache = tags;
+    return tags;
+  }
+
+  /// Tag chips for the active session, including stored rows not loaded into
+  /// the current page. Cached until the session or annotation map changes.
+  List<CaptureTagCount> _tagCountsFor(LiveCaptureSource source) {
+    final sessionId = source.sessionId;
+    if (sessionId == null) return const [];
+    final cached = _tagCountCache;
+    if (cached != null &&
+        _tagCountSessionId == sessionId &&
+        identical(_tagCountAnnotations, _annotations)) {
+      return cached;
+    }
+    final prefix = '$sessionId/';
+    final counts = captureTagCounts([
+      for (final entry in _annotations.entries)
+        if (entry.key.startsWith(prefix)) entry.value.tags,
+    ]);
+    _tagCountSessionId = sessionId;
+    _tagCountAnnotations = _annotations;
+    _tagCountCache = counts;
+    return counts;
+  }
+
+  Set<String> _sessionTagKeys(String? sessionId) {
+    if (sessionId == null) return const {};
+    final prefix = '$sessionId/';
+    return {
+      for (final entry in _annotations.entries)
+        if (entry.key.startsWith(prefix))
+          for (final tag in entry.value.tags)
+            if (normalizeTag(tag).isNotEmpty) normalizeTag(tag),
+    };
+  }
+
+  /// Drop selected tags that no longer exist in the active session. Called
+  /// after a session switch and after annotations are loaded or edited.
+  void _pruneInvalidTags() {
+    if (_filter.tags.isEmpty) return;
+    final valid = _sessionTagKeys(_source?.sessionId);
+    final next = {
+      for (final tag in _filter.tags)
+        if (valid.contains(normalizeTag(tag))) tag,
+    };
+    if (next.length != _filter.tags.length) {
+      _setFilter(_filter.copyWith(tags: next));
+    }
+  }
+
+  /// Editing tags can hide the selected row without changing the source or the
+  /// filter. Keep the daemon selection honest in that case.
+  void _reconcileSelectionWithFilter() {
+    final source = _source;
+    if (source == null || !_filter.isActive || source.selected < 0) return;
+    if (!_filteredRows.any((entry) => entry.index == source.selected)) {
+      unawaited(source.select(-1));
+    }
   }
 
   /// Poll the daemon for breakpoints while connected so the rail badge stays
@@ -927,6 +1046,14 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         icon: HtkIcon.close,
         enabled: searchActive,
         onInvoke: () => unawaited(_clearSearch()),
+      ),
+      PaletteAction(
+        id: 'clear-tag-filters',
+        label: 'Clear tag filters',
+        group: 'Capture',
+        icon: HtkIcon.filter,
+        enabled: _filter.tags.isNotEmpty,
+        onInvoke: _clearTagFilters,
       ),
       PaletteAction(
         id: 'toggle-follow',
@@ -1302,6 +1429,12 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _setFilter(const CaptureFilter());
   }
 
+  /// Clear only the tag dimension, keeping method/status/host and search.
+  void _clearTagFilters() {
+    if (_filter.tags.isEmpty) return;
+    _setFilter(_filter.clearTags());
+  }
+
   void _openViews() {
     setState(() {
       _viewsOpen = true;
@@ -1352,8 +1485,15 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
 
   void _applyView(SavedView view) {
     _hostFilterController.text = view.filter.host;
+    // A view may have been saved in another session. Keep only tags that
+    // exist here so the chip strip and the active filter stay consistent.
+    final valid = _sessionTagKeys(_source?.sessionId);
+    final tags = {
+      for (final tag in view.filter.tags)
+        if (valid.contains(normalizeTag(tag))) tag,
+    };
     setState(() => _viewsOpen = false);
-    _setFilter(view.filter);
+    _setFilter(view.filter.copyWith(tags: tags));
   }
 
   Future<void> _retry() async {
@@ -2205,6 +2345,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       final annotations = await _annotationStore.load();
       if (!mounted) return;
       setState(() => _annotations = annotations);
+      _pruneInvalidTags();
+      _reconcileSelectionWithFilter();
     } on Object {
       // Notes are optional; a broken file must not block capture.
     }
@@ -2225,6 +2367,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     await _annotationStore.save(next);
     if (!mounted) return;
     setState(() => _annotations = next);
+    _pruneInvalidTags();
+    _reconcileSelectionWithFilter();
   }
 
   Future<void> _openMocks() async {
@@ -2877,10 +3021,12 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           filter: _filter,
           visible: visibleCount,
           total: rows.length,
+          tags: _tagCountsFor(source),
           hostController: _hostFilterController,
           hostFocus: _hostFilterFocus,
           onChanged: _setFilter,
           onClear: _clearFilters,
+          onClearTags: _clearTagFilters,
           onOpenViews: _openViews,
         ),
         const Hairline(),
@@ -2948,7 +3094,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
               ? _EmptyState(
                   title: 'No requests match the filters',
                   detail:
-                      'Adjust the method, status or host filter, or clear '
+                      'Adjust the method, status, host or tag filter, or clear '
                       'them to see all captured traffic.',
                   action: HtkButton(
                     key: const ValueKey('filter-empty-clear'),

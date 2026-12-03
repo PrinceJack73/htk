@@ -23,28 +23,44 @@ class CaptureFilterBar extends StatelessWidget {
     required this.filter,
     required this.visible,
     required this.total,
+    required this.tags,
     required this.hostController,
     required this.hostFocus,
     required this.onChanged,
     required this.onClear,
+    required this.onClearTags,
     required this.onOpenViews,
   });
 
   final CaptureFilter filter;
   final int visible;
   final int total;
+
+  /// Tags present in the active session, with their exchange counts.
+  final List<CaptureTagCount> tags;
   final TextEditingController hostController;
   final FocusNode hostFocus;
   final ValueChanged<CaptureFilter> onChanged;
   final VoidCallback onClear;
+  final VoidCallback onClearTags;
   final VoidCallback onOpenViews;
+
+  void _toggleTag(String tag) {
+    final next = Set<String>.of(filter.tags);
+    if (next.any((selected) => sameTag(selected, tag))) {
+      next.removeWhere((selected) => sameTag(selected, tag));
+    } else {
+      next.add(tag);
+    }
+    onChanged(filter.copyWith(tags: next));
+  }
 
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
     return Container(
       key: const ValueKey('capture-filter-bar'),
-      height: 60,
+      height: tags.isEmpty ? 60 : 92,
       color: c.surface,
       padding: const EdgeInsets.symmetric(
         horizontal: HtkSpace.x3,
@@ -149,6 +165,59 @@ class CaptureFilterBar extends StatelessWidget {
               ],
             ),
           ),
+          if (tags.isNotEmpty) ...[
+            const SizedBox(height: HtkSpace.x1),
+            SizedBox(
+              height: 28,
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 12,
+                    child: Text(
+                      '#',
+                      textAlign: TextAlign.center,
+                      style: HtkType.numeric.copyWith(color: c.textTertiary),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      key: const ValueKey('capture-tag-scroll'),
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          for (final tag in tags)
+                            Padding(
+                              padding: const EdgeInsets.only(
+                                right: HtkSpace.x1,
+                              ),
+                              child: _FilterChip(
+                                key: ValueKey('filter-tag-${tag.key}'),
+                                label: '${tag.tag} ${tag.count}',
+                                selected: filter.tags.any(
+                                  (selected) => sameTag(selected, tag.tag),
+                                ),
+                                color: c.signal,
+                                onTap: () => _toggleTag(tag.tag),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (filter.tags.isNotEmpty) ...[
+                    const SizedBox(width: HtkSpace.x1),
+                    HtkButton(
+                      key: const ValueKey('capture-filter-clear-tags'),
+                      label: 'Clear tags',
+                      kind: HtkButtonKind.quiet,
+                      onPressed: onClearTags,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
         ],
       ),
     );
