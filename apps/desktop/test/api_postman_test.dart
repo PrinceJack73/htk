@@ -190,6 +190,44 @@ void main() {
     expect(reimported.requests.elementAt(1).spec.body.mode, ApiBodyMode.json);
   });
 
+  test('round-trips a refresh-token OAuth grant', () {
+    final collection = ApiCollection(
+      name: 'OAuth',
+      items: [
+        ApiRequest(
+          name: 'Refresh',
+          spec: ApiRequestSpec(url: 'https://api.test/v1'),
+          auth: ApiAuth(
+            type: ApiAuthType.oauth2,
+            oauthTokenUrl: 'https://auth.test/token',
+            oauthClientId: 'client',
+            oauthGrant: ApiOAuth2Grant.refreshToken,
+            oauthRefreshToken: 'refresh-1',
+          ),
+        ),
+      ],
+    );
+    final encoded = encodePostmanCollection(collection);
+    final document = jsonDecode(encoded) as Map<String, dynamic>;
+    final request =
+        ((document['item'] as List).single as Map)['request'] as Map;
+    final auth = request['auth'] as Map;
+    final fields = (auth['oauth2'] as List).cast<Map>();
+    expect(
+      fields.firstWhere((field) => field['key'] == 'grant_type')['value'],
+      'refresh_token',
+    );
+    expect(
+      fields.firstWhere((field) => field['key'] == 'refreshToken')['value'],
+      'refresh-1',
+    );
+
+    final reimported = importPostmanCollection(encoded).collection;
+    final parsed = reimported.requests.single.auth;
+    expect(parsed.oauthGrant, ApiOAuth2Grant.refreshToken);
+    expect(parsed.oauthRefreshToken, 'refresh-1');
+  });
+
   test('a request without a URL imports best-effort with a warning', () {
     final result = importPostmanCollection('''
       {"info":{"name":"Bad"},"item":[

@@ -859,6 +859,37 @@ void _phase2Main() {
       );
     });
 
+    testWidgets('OAuth refresh grant edits and stores the refresh token', (
+      tester,
+    ) async {
+      final client = _FakeApiClient(collections: [_seedCollection()]);
+      final controller = await phase2Controller(tester, client);
+      await openSeededRequest(tester, client, controller);
+      await _tap(tester, find.byKey(const ValueKey('api-tab-auth')));
+      await _tap(tester, find.byKey(const ValueKey('api-auth-oauth2')));
+      await _tap(
+        tester,
+        find.byKey(const ValueKey('api-auth-oauth-refresh-token')),
+      );
+      expect(
+        find.byKey(const ValueKey('api-auth-oauth-refresh-token-value')),
+        findsOneWidget,
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('api-auth-oauth-refresh-token-value')),
+        'refresh-1',
+      );
+      await settle(tester);
+
+      final auth = controller.selectedDraft!.auth;
+      expect(auth.oauthGrant, ApiOAuth2Grant.refreshToken);
+      expect(auth.oauthRefreshToken, 'refresh-1');
+      expect(
+        find.byKey(const ValueKey('api-auth-oauth-refresh-note')),
+        findsOneWidget,
+      );
+    });
+
     testWidgets('digest auth is sent in the auth object, not a header', (
       tester,
     ) async {

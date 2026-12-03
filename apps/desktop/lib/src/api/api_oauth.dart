@@ -54,6 +54,7 @@ class OAuth2TokenProvider {
     auth.oauthClientSecret,
     auth.oauthScope,
     auth.oauthGrant.name,
+    auth.oauthRefreshToken,
     auth.username,
     auth.password,
   ].join('\u0000');
@@ -65,6 +66,10 @@ class OAuth2TokenProvider {
     if (auth.oauthTokenUrl.trim().isEmpty) {
       throw OAuth2Exception('OAuth 2.0 token URL is empty.');
     }
+    if (auth.oauthGrant == ApiOAuth2Grant.refreshToken &&
+        auth.oauthRefreshToken.trim().isEmpty) {
+      throw OAuth2Exception('OAuth 2.0 refresh token is empty.');
+    }
     final key = _cacheKey(auth);
     final cached = _cache[key];
     if (!forceRefresh && cached != null && cached.isValid(_clock())) {
@@ -72,9 +77,11 @@ class OAuth2TokenProvider {
     }
 
     final form = <String, String>{
-      'grant_type': auth.oauthGrant == ApiOAuth2Grant.password
-          ? 'password'
-          : 'client_credentials',
+      'grant_type': switch (auth.oauthGrant) {
+        ApiOAuth2Grant.password => 'password',
+        ApiOAuth2Grant.refreshToken => 'refresh_token',
+        ApiOAuth2Grant.clientCredentials => 'client_credentials',
+      },
       if (auth.oauthClientId.isNotEmpty) 'client_id': auth.oauthClientId,
       if (auth.oauthClientSecret.isNotEmpty)
         'client_secret': auth.oauthClientSecret,
@@ -83,6 +90,8 @@ class OAuth2TokenProvider {
         'username': auth.username,
         'password': auth.password,
       },
+      if (auth.oauthGrant == ApiOAuth2Grant.refreshToken)
+        'refresh_token': auth.oauthRefreshToken,
     };
     final document = jsonEncode({
       'method': 'POST',

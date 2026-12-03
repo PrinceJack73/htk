@@ -78,6 +78,8 @@ class _ApiClientPageState extends State<ApiClientPage> {
       VariableTextEditingController();
   final VariableTextEditingController _oauthScope =
       VariableTextEditingController();
+  final VariableTextEditingController _oauthRefreshToken =
+      VariableTextEditingController();
   final VariableTextEditingController _graphqlVariables =
       VariableTextEditingController();
   final TextEditingController _timeout = TextEditingController();
@@ -168,6 +170,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
     _oauthClientId.dispose();
     _oauthClientSecret.dispose();
     _oauthScope.dispose();
+    _oauthRefreshToken.dispose();
     _graphqlVariables.dispose();
     _timeout.dispose();
     _maxRedirects.dispose();
@@ -211,6 +214,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
       _oauthClientId.text = draft.auth.oauthClientId;
       _oauthClientSecret.text = draft.auth.oauthClientSecret;
       _oauthScope.text = draft.auth.oauthScope;
+      _oauthRefreshToken.text = draft.auth.oauthRefreshToken;
       _graphqlVariables.text = draft.spec.body.graphqlVariables;
       _timeout.text = '${draft.spec.settings.timeoutMs}';
       _maxRedirects.text = '${draft.spec.settings.maxRedirects}';
@@ -255,6 +259,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
       _oauthClientId,
       _oauthClientSecret,
       _oauthScope,
+      _oauthRefreshToken,
       _graphqlVariables,
     ]) {
       controller.setVariables(variables);
@@ -2124,7 +2129,9 @@ class _ApiClientPageState extends State<ApiClientPage> {
           ),
           const HtkLabel('Grant'),
           const SizedBox(height: HtkSpace.x1),
-          Row(
+          Wrap(
+            spacing: 4,
+            runSpacing: 4,
             children: [
               HtkButton(
                 key: const ValueKey('api-auth-oauth-client-credentials'),
@@ -2137,7 +2144,6 @@ class _ApiClientPageState extends State<ApiClientPage> {
                       draft.auth.oauthGrant = ApiOAuth2Grant.clientCredentials,
                 ),
               ),
-              const SizedBox(width: 4),
               HtkButton(
                 key: const ValueKey('api-auth-oauth-password'),
                 label: 'Password',
@@ -2146,6 +2152,17 @@ class _ApiClientPageState extends State<ApiClientPage> {
                     : HtkButtonKind.quiet,
                 onPressed: () => _mutate(
                   (draft) => draft.auth.oauthGrant = ApiOAuth2Grant.password,
+                ),
+              ),
+              HtkButton(
+                key: const ValueKey('api-auth-oauth-refresh-token'),
+                label: 'Refresh token',
+                kind: draft.auth.oauthGrant == ApiOAuth2Grant.refreshToken
+                    ? HtkButtonKind.outline
+                    : HtkButtonKind.quiet,
+                onPressed: () => _mutate(
+                  (draft) =>
+                      draft.auth.oauthGrant = ApiOAuth2Grant.refreshToken,
                 ),
               ),
             ],
@@ -2167,6 +2184,25 @@ class _ApiClientPageState extends State<ApiClientPage> {
                   _mutate((draft) => draft.auth.password = value),
             ),
           ],
+          if (draft.auth.oauthGrant == ApiOAuth2Grant.refreshToken) ...[
+            const SizedBox(height: HtkSpace.x2),
+            _labelledField(
+              'Refresh token',
+              key: const ValueKey('api-auth-oauth-refresh-token-value'),
+              controller: _oauthRefreshToken,
+              obscureText: true,
+              onChanged: (value) =>
+                  _mutate((draft) => draft.auth.oauthRefreshToken = value),
+            ),
+            Text(
+              'The refresh token is exchanged on Send for a new access token '
+              'with grant_type=refresh_token. It is stored with the client '
+              'secret in the collection document; it is never logged.',
+              key: const ValueKey('api-auth-oauth-refresh-note'),
+              style: HtkType.body.copyWith(color: c.textTertiary),
+            ),
+          ],
+          const SizedBox(height: HtkSpace.x2),
           Text(
             'The token is requested on Send with the form-urlencoded '
             'RequestSpec and cached in memory until expires_in.',
@@ -2287,12 +2323,14 @@ class _ApiClientPageState extends State<ApiClientPage> {
     required Key key,
     required TextEditingController controller,
     required ValueChanged<String> onChanged,
+    bool obscureText = false,
   }) {
     final c = HtkTheme.of(context).c;
     Widget field = HtkTextField(
       key: key,
       controller: controller,
       onChanged: onChanged,
+      obscureText: obscureText,
     );
     if (controller is VariableTextEditingController) {
       field = ApiVariableHover(

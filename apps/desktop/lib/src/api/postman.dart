@@ -949,15 +949,23 @@ Map<String, dynamic> _exportAuth(ApiAuth auth) => switch (auth.type) {
       {'key': 'scope', 'value': auth.oauthScope, 'type': 'string'},
       {
         'key': 'grant_type',
-        'value': auth.oauthGrant == ApiOAuth2Grant.password
-            ? 'password'
-            : 'client_credentials',
+        'value': switch (auth.oauthGrant) {
+          ApiOAuth2Grant.password => 'password',
+          ApiOAuth2Grant.refreshToken => 'refresh_token',
+          ApiOAuth2Grant.clientCredentials => 'client_credentials',
+        },
         'type': 'string',
       },
       if (auth.oauthGrant == ApiOAuth2Grant.password) ...{
         {'key': 'username', 'value': auth.username, 'type': 'string'},
         {'key': 'password', 'value': auth.password, 'type': 'string'},
       },
+      if (auth.oauthGrant == ApiOAuth2Grant.refreshToken)
+        {
+          'key': 'refreshToken',
+          'value': auth.oauthRefreshToken,
+          'type': 'string',
+        },
     ],
   },
   ApiAuthType.digest => {

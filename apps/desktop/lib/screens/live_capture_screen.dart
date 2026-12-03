@@ -27,6 +27,7 @@ import '../src/api/api_secrets.dart';
 import '../src/api/api_workspace.dart';
 import '../src/annotations/annotation_store.dart';
 import '../src/api/openapi_contract.dart';
+import '../src/auth/cookie_jar.dart';
 import '../src/auth/cookies.dart';
 import '../src/auth/jwt.dart';
 import '../src/daemon/daemon_launcher.dart';
@@ -67,6 +68,7 @@ import 'sse_event_list.dart';
 import 'rules_overlay.dart';
 import 'paused_overlay.dart';
 import 'code_snippet_dialog.dart';
+import 'cookie_jar_dialog.dart';
 import 'jwt_details_dialog.dart';
 import 'openapi_contract_dialog.dart';
 import 'response_diff_dialog.dart';
@@ -113,6 +115,8 @@ class LiveCaptureScreen extends StatefulWidget {
     this.mockStore,
     this.annotationsPath,
     this.annotationStore,
+    this.cookieJarPath,
+    this.cookieJarStore,
   });
 
   /// Overridable for tests and for pointing at a different daemon.
@@ -166,6 +170,12 @@ class LiveCaptureScreen extends StatefulWidget {
 
   /// Overrides the annotation store entirely for widget tests.
   final AnnotationStore? annotationStore;
+
+  /// Overrides `~/.htk/cookies.json`; tests point this at a temp file.
+  final String? cookieJarPath;
+
+  /// Overrides the cookie jar store entirely for widget tests.
+  final CookieJarStore? cookieJarStore;
 
   @override
   State<LiveCaptureScreen> createState() => _LiveCaptureScreenState();
@@ -222,6 +232,12 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   String? _mocksStatus;
   late final AnnotationStore _annotationStore;
   Map<String, ExchangeAnnotation> _annotations = const {};
+  late final CookieJarStore _cookieJarStore =
+      widget.cookieJarStore ?? CookieJarStore(path: widget.cookieJarPath);
+  bool _cookieJarOpen = false;
+  String _cookieJarHost = '';
+  Map<String, String> _cookieJarRequestHeaders = const {};
+  Map<String, String> _cookieJarResponseHeaders = const {};
   bool _startingDaemon = false;
   bool _restartingDaemon = false;
   String? _restartStatus;
@@ -1020,6 +1036,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     final reflectionTarget =
         _grpcTarget(source?.selectedExchange) ??
         ProtoSchemaStore.instance.target;
+    final selectedHost = source?.selectedExchange?.host ?? '';
 
     return [
       PaletteAction(
@@ -1091,6 +1108,15 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           _selectSection(_Section.api);
           unawaited(_api.loadHistory());
         },
+      ),
+      PaletteAction(
+        id: 'cookie-jar',
+        label: selectedHost.isEmpty
+            ? 'Cookie jar'
+            : 'Cookie jar for $selectedHost',
+        group: 'Session',
+        icon: HtkIcon.globe,
+        onInvoke: _openCookieJar,
       ),
       PaletteAction(
         id: 'section-rules',
@@ -2123,6 +2149,16 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         // The draft still carries method/URL/headers.
       }
     }
+    // The cookie jar is the bridge into the API client: when the captured
+    // request had no Cookie header, prefill one from active jar cookies for
+    // this host. An existing header always wins.
+    var requestHeaders = exchange.requestHeaders;
+    try {
+      final jar = await _cookieJarStore.load();
+      requestHeaders = withJarCookieHeader(requestHeaders, exchange.host, jar);
+    } on Object {
+      // A missing or unreadable jar must never block Send to API.
+    }
     final request = ApiRequest.fromCaptured(
       method: exchange.method,
       url: capturedUrl(
@@ -2130,12 +2166,29 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         path: exchange.path,
         scheme: exchange.scheme.isEmpty ? null : exchange.scheme,
       ),
-      headers: exchange.requestHeaders,
+      headers: requestHeaders,
       bodyBytes: source.selectedRequestBodyBytes,
     );
     await _api.openDraft(request);
     if (!mounted) return;
     setState(() => _section = _Section.api);
+  }
+
+  /// Open the persisted cookie jar for the selected exchange (or all hosts
+  /// when the palette is used with no selection).
+  void _openCookieJar() {
+    final exchange = _source?.selectedExchange;
+    setState(() {
+      _cookieJarOpen = true;
+      _cookieJarHost = exchange?.host ?? '';
+      _cookieJarRequestHeaders = exchange?.requestHeaders ?? const {};
+      _cookieJarResponseHeaders = exchange?.responseHeaders ?? const {};
+    });
+  }
+
+  void _closeCookieJar() {
+    if (!_cookieJarOpen) return;
+    setState(() => _cookieJarOpen = false);
   }
 
   Future<void> _replay() async {
@@ -2746,6 +2799,16 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                 child: JwtDetailsDialog(
                   token: _jwtToken!,
                   onClose: () => setState(() => _jwtOpen = false),
+                ),
+              ),
+            if (_cookieJarOpen)
+              Positioned.fill(
+                child: CookieJarDialog(
+                  store: _cookieJarStore,
+                  host: _cookieJarHost,
+                  requestHeaders: _cookieJarRequestHeaders,
+                  responseHeaders: _cookieJarResponseHeaders,
+                  onClose: _closeCookieJar,
                 ),
               ),
             if (_explainExchange != null)
@@ -3418,6 +3481,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
             _jwtToken = token;
             _jwtOpen = true;
           }),
+          onOpenCookieJar: _openCookieJar,
           annotation:
               _annotations[annotationKey(
                 source.sessionId ?? '',
@@ -4787,6 +4851,7 @@ class _OverviewTab extends StatefulWidget {
     this.onContract,
     this.onMock,
     this.onViewJwt,
+    this.onOpenCookieJar,
     this.annotation = ExchangeAnnotation.empty,
     this.onSaveAnnotation,
   });
@@ -4800,6 +4865,7 @@ class _OverviewTab extends StatefulWidget {
   final VoidCallback? onContract;
   final VoidCallback? onMock;
   final ValueChanged<JwtToken>? onViewJwt;
+  final VoidCallback? onOpenCookieJar;
   final ExchangeAnnotation annotation;
   final Future<void> Function(String note, List<String> tags)? onSaveAnnotation;
 
@@ -4962,6 +5028,7 @@ class _OverviewTabState extends State<_OverviewTab> {
                 _SessionSection(
                   exchange: exchange,
                   onViewJwt: widget.onViewJwt,
+                  onOpenCookieJar: widget.onOpenCookieJar,
                 ),
               ],
               const SizedBox(height: HtkSpace.x3),
@@ -5198,10 +5265,15 @@ bool _hasSessionDetails(CapturedExchange exchange) =>
     responseCookies(exchange.responseHeaders).isNotEmpty;
 
 class _SessionSection extends StatelessWidget {
-  const _SessionSection({required this.exchange, this.onViewJwt});
+  const _SessionSection({
+    required this.exchange,
+    this.onViewJwt,
+    this.onOpenCookieJar,
+  });
 
   final CapturedExchange exchange;
   final ValueChanged<JwtToken>? onViewJwt;
+  final VoidCallback? onOpenCookieJar;
 
   @override
   Widget build(BuildContext context) {
@@ -5212,6 +5284,13 @@ class _SessionSection extends StatelessWidget {
     final now = DateTime.now();
     return _OverviewCard(
       title: 'Session',
+      trailing: HtkButton(
+        key: const ValueKey('session-cookie-jar'),
+        label: 'Cookie jar',
+        icon: HtkIcon.globe,
+        kind: HtkButtonKind.quiet,
+        onPressed: onOpenCookieJar,
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [

@@ -277,7 +277,7 @@ class ApiGlobals {
 
 enum ApiAuthType { inherit, none, basic, bearer, apiKey, oauth2, digest }
 
-enum ApiOAuth2Grant { clientCredentials, password }
+enum ApiOAuth2Grant { clientCredentials, password, refreshToken }
 
 class ApiAuth {
   ApiAuth({
@@ -293,6 +293,7 @@ class ApiAuth {
     this.oauthClientSecret = '',
     this.oauthScope = '',
     this.oauthGrant = ApiOAuth2Grant.clientCredentials,
+    this.oauthRefreshToken = '',
   });
 
   ApiAuthType type;
@@ -314,13 +315,22 @@ class ApiAuth {
   String oauthScope;
   ApiOAuth2Grant oauthGrant;
 
+  /// Refresh grant: the long-lived token sent to the token endpoint. It is
+  /// stored with the other OAuth auth fields in the collection document (the
+  /// same path already used for the client secret), never in diagnostics.
+  String oauthRefreshToken;
+
   bool get isConfigured => switch (type) {
     ApiAuthType.inherit => false,
     ApiAuthType.none => false,
     ApiAuthType.basic => username.isNotEmpty || password.isNotEmpty,
     ApiAuthType.bearer => token.isNotEmpty,
     ApiAuthType.apiKey => apiKeyName.isNotEmpty,
-    ApiAuthType.oauth2 => oauthTokenUrl.isNotEmpty && oauthClientId.isNotEmpty,
+    ApiAuthType.oauth2 =>
+      oauthTokenUrl.isNotEmpty &&
+          (oauthClientId.isNotEmpty ||
+              (oauthGrant == ApiOAuth2Grant.refreshToken &&
+                  oauthRefreshToken.isNotEmpty)),
     ApiAuthType.digest => username.isNotEmpty || password.isNotEmpty,
   };
 
@@ -348,6 +358,7 @@ class ApiAuth {
     oauthClientSecret: oauthClientSecret,
     oauthScope: oauthScope,
     oauthGrant: oauthGrant,
+    oauthRefreshToken: oauthRefreshToken,
   );
 
   Map<String, dynamic> toJson() => {
@@ -366,6 +377,7 @@ class ApiAuth {
     'oauth_client_secret': oauthClientSecret,
     'oauth_scope': oauthScope,
     'oauth_grant': oauthGrant.name,
+    'oauth_refresh_token': oauthRefreshToken,
   };
 
   /// The daemon `auth` object. Only Digest is passed through: Basic, Bearer
@@ -408,6 +420,7 @@ class ApiAuth {
     next.oauthClientId = resolve(oauthClientId);
     next.oauthClientSecret = resolve(oauthClientSecret);
     next.oauthScope = resolve(oauthScope);
+    next.oauthRefreshToken = resolve(oauthRefreshToken);
     return next;
   }
 
@@ -438,10 +451,34 @@ class ApiAuth {
       return '';
     }
 
+    // The workspace document uses `oauth_*` keys while Postman uses an array
+    // of camelCase fields. Accept both, plus the older direct keys.
+    String oauthField(
+      String name,
+      String internalKey, {
+      List<String>? aliases,
+    }) {
+      final direct = field(name);
+      if (direct.isNotEmpty) return direct;
+      for (final alias in aliases ?? const <String>[]) {
+        final value = field(alias);
+        if (value.isNotEmpty) return value;
+      }
+      return _string(map[internalKey]);
+    }
+
     final keyLocation = field('in').toLowerCase().isEmpty
         ? _string(map['api_key_in'], 'header')
         : field('in');
-    final grant = field('grant_type').toLowerCase();
+    final postmanTokenUrl = field('accessTokenUrl').isEmpty
+        ? field('authUrl')
+        : field('accessTokenUrl');
+    final grant =
+        (field('grant_type').isEmpty
+                ? _string(map['oauth_grant'])
+                : field('grant_type'))
+            .toLowerCase()
+            .replaceAll('_', '');
     return ApiAuth(
       type: parsed ?? ApiAuthType.none,
       username: field('username'),
@@ -450,15 +487,22 @@ class ApiAuth {
       apiKeyName: field('key'),
       apiKeyValue: field('value'),
       apiKeyInHeader: keyLocation.toLowerCase() != 'query',
-      oauthTokenUrl: field('accessTokenUrl') == ''
-          ? field('authUrl')
-          : field('accessTokenUrl'),
-      oauthClientId: field('clientId'),
-      oauthClientSecret: field('clientSecret'),
-      oauthScope: field('scope'),
-      oauthGrant: grant == 'password'
-          ? ApiOAuth2Grant.password
-          : ApiOAuth2Grant.clientCredentials,
+      oauthTokenUrl: postmanTokenUrl.isEmpty
+          ? _string(map['oauth_token_url'])
+          : postmanTokenUrl,
+      oauthClientId: oauthField('clientId', 'oauth_client_id'),
+      oauthClientSecret: oauthField('clientSecret', 'oauth_client_secret'),
+      oauthScope: oauthField('scope', 'oauth_scope'),
+      oauthGrant: switch (grant) {
+        'password' => ApiOAuth2Grant.password,
+        'refreshtoken' => ApiOAuth2Grant.refreshToken,
+        _ => ApiOAuth2Grant.clientCredentials,
+      },
+      oauthRefreshToken: oauthField(
+        'refreshToken',
+        'oauth_refresh_token',
+        aliases: const ['refresh_token'],
+      ),
     );
   }
 }

@@ -26,6 +26,7 @@ import 'package:htk_desktop/src/editor/monaco_pane.dart';
 import 'package:htk_desktop/src/platform/app_shell.dart';
 import 'package:htk_desktop/src/platform/macos_system.dart';
 import 'package:htk_desktop/src/annotations/annotation_store.dart';
+import 'package:htk_desktop/src/auth/cookie_jar.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart';
 import 'package:htk_desktop/src/rules/mock_model.dart';
 import 'package:htk_desktop/src/ui/appearance.dart';
@@ -776,6 +777,7 @@ Widget _liveScreen(
   String? mocksPath,
   MockStore? mockStore,
   AnnotationStore? annotationStore,
+  CookieJarStore? cookieJarStore,
   MonacoController? bodyController,
   AppShell? appShell,
   DaemonSupervisor? supervisor,
@@ -799,6 +801,7 @@ Widget _liveScreen(
         mocksPath: mocksPath,
         mockStore: mockStore,
         annotationStore: annotationStore,
+        cookieJarStore: cookieJarStore ?? _MemoryCookieJarStore(),
         appShell: appShell,
         daemonSupervisor: supervisor,
         appearance: appearance,
@@ -818,6 +821,22 @@ class _MemoryAnnotationStore extends AnnotationStore {
   @override
   Future<void> save(Map<String, ExchangeAnnotation> annotations) async {
     saved = Map.of(annotations);
+  }
+}
+
+class _MemoryCookieJarStore extends CookieJarStore {
+  _MemoryCookieJarStore([List<JarCookie> initial = const []])
+    : saved = List.of(initial),
+      super(path: '/tmp/htk-memory-cookies.json');
+
+  List<JarCookie> saved;
+
+  @override
+  Future<List<JarCookie>> load() async => List.of(saved);
+
+  @override
+  Future<void> save(List<JarCookie> cookies) async {
+    saved = List.of(cookies);
   }
 }
 
@@ -931,6 +950,7 @@ Future<void> _pumpLive(
   String? mocksPath,
   MockStore? mockStore,
   AnnotationStore? annotationStore,
+  CookieJarStore? cookieJarStore,
 }) async {
   tester.view.physicalSize = const Size(1440, 900);
   tester.view.devicePixelRatio = 1.0;
@@ -944,6 +964,7 @@ Future<void> _pumpLive(
       mocksPath: mocksPath,
       mockStore: mockStore,
       annotationStore: annotationStore,
+      cookieJarStore: cookieJarStore,
     ),
   );
   await tester.pump();
@@ -1946,6 +1967,114 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
     expect(find.byKey(const ValueKey('jwt-claims')), findsOneWidget);
     expect(find.textContaining('user-1'), findsWidgets);
+  });
+
+  testWidgets('cookie jar opens from Session and imports both cookie sides', (
+    tester,
+  ) async {
+    final jar = _MemoryCookieJarStore();
+    final client = _FakeClient()
+      ..storedExchanges = [
+        StoredExchange(
+          id: 'ex_cookie_jar',
+          startedAtUnixMs: Int64(1764342000000),
+          method: 'GET',
+          url: 'https://api.example.com/me',
+          status: 200,
+          durationMs: Int64(12),
+          requestHeaders: [Header(name: 'cookie', value: 'theme=dark')],
+          responseHeaders: [
+            Header(
+              name: 'set-cookie',
+              value: 'sid=abc; Path=/; Secure; HttpOnly',
+            ),
+          ],
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(tester, source, cookieJarStore: jar);
+    await _openRow(tester);
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+
+    final button = find.byKey(const ValueKey('session-cookie-jar'));
+    await tester.ensureVisible(button);
+    await tester.tap(button);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.byKey(const ValueKey('cookie-jar-close')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('cookie-jar-import-request')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('cookie-jar-import-response')),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.byKey(const ValueKey('cookie-jar-import-request')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(jar.saved.map((cookie) => cookie.name), contains('theme'));
+
+    await tester.tap(find.byKey(const ValueKey('cookie-jar-import-response')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    final sid = jar.saved.firstWhere((cookie) => cookie.name == 'sid');
+    expect(sid.value, 'abc');
+    expect(sid.secure, isTrue);
+    expect(sid.httpOnly, isTrue);
+
+    await tester.tap(find.byKey(const ValueKey('cookie-jar-close')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('cookie-jar-close')), findsNothing);
+  });
+
+  testWidgets('the command palette opens the cookie jar for the selection', (
+    tester,
+  ) async {
+    final jar = _MemoryCookieJarStore([
+      JarCookie(host: 'api.example.com', name: 'jarred', value: '1'),
+    ]);
+    final client = _FakeClient()
+      ..storedExchanges = [
+        StoredExchange(
+          id: 'ex_cookie_palette',
+          startedAtUnixMs: Int64(1764342000000),
+          method: 'GET',
+          url: 'https://api.example.com/me',
+          status: 200,
+          durationMs: Int64(12),
+          requestHeaders: [Header(name: 'cookie', value: 'theme=dark')],
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(tester, source, cookieJarStore: jar);
+    await _openRow(tester);
+    await _sendKeyCommand(tester, LogicalKeyboardKey.keyK);
+
+    final search = find.byKey(const ValueKey('command-palette-search'));
+    await tester.enterText(search, 'cookie');
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('palette-action-cookie-jar')),
+      findsOneWidget,
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.byKey(const ValueKey('cookie-jar-close')), findsOneWidget);
+    expect(find.text('jarred'), findsOneWidget);
+    final host = tester.widget<Text>(
+      find.byKey(const ValueKey('cookie-jar-host')),
+    );
+    expect(host.data, 'api.example.com');
   });
 
   testWidgets('saves per-request notes and tags', (tester) async {

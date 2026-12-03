@@ -186,6 +186,84 @@ void main() {
       expect(body, contains('password=pass'));
     });
 
+    test('refresh token grant exchanges the stored refresh token', () async {
+      final documents = <Map<String, dynamic>>[];
+      final provider = OAuth2TokenProvider(
+        send: (document) async {
+          documents.add(jsonDecode(document) as Map<String, dynamic>);
+          return _jsonResponse({
+            'access_token': 'fresh',
+            'token_type': 'Bearer',
+            'expires_in': 120,
+          });
+        },
+      );
+      final auth = ApiAuth(
+        type: ApiAuthType.oauth2,
+        oauthTokenUrl: 'https://auth.test/token',
+        oauthClientId: 'client',
+        oauthClientSecret: 'secret',
+        oauthScope: 'read',
+        oauthGrant: ApiOAuth2Grant.refreshToken,
+        oauthRefreshToken: 'refresh-1',
+      );
+
+      expect(await provider.obtain(auth), 'Bearer fresh');
+      expect(provider.requestCount, 1);
+
+      final body = (documents.single['body'] as Map)['text'] as String;
+      expect(body, contains('grant_type=refresh_token'));
+      expect(body, contains('refresh_token=refresh-1'));
+      expect(body, contains('client_id=client'));
+      expect(body, contains('client_secret=secret'));
+      expect(body, contains('scope=read'));
+      expect(body, isNot(contains('username=')));
+      expect(body, isNot(contains('password=')));
+    });
+
+    test('refresh token grant requires a refresh token', () async {
+      final provider = OAuth2TokenProvider(
+        send: (_) async => _jsonResponse({'access_token': 'never'}),
+      );
+      final auth = ApiAuth(
+        type: ApiAuthType.oauth2,
+        oauthTokenUrl: 'https://auth.test/token',
+        oauthGrant: ApiOAuth2Grant.refreshToken,
+      );
+      await expectLater(
+        provider.obtain(auth),
+        throwsA(
+          isA<OAuth2Exception>().having(
+            (error) => error.message,
+            'message',
+            contains('refresh token'),
+          ),
+        ),
+      );
+      expect(provider.requestCount, 0);
+    });
+
+    test('OAuth auth round-trips including the refresh token', () {
+      final auth = ApiAuth(
+        type: ApiAuthType.oauth2,
+        oauthTokenUrl: 'https://auth.test/token',
+        oauthClientId: 'client',
+        oauthClientSecret: 'secret',
+        oauthScope: 'read write',
+        oauthGrant: ApiOAuth2Grant.refreshToken,
+        oauthRefreshToken: 'refresh-1',
+      );
+      final parsed = ApiAuth.fromJson(auth.toJson());
+      expect(parsed.type, ApiAuthType.oauth2);
+      expect(parsed.oauthTokenUrl, 'https://auth.test/token');
+      expect(parsed.oauthClientId, 'client');
+      expect(parsed.oauthClientSecret, 'secret');
+      expect(parsed.oauthScope, 'read write');
+      expect(parsed.oauthGrant, ApiOAuth2Grant.refreshToken);
+      expect(parsed.oauthRefreshToken, 'refresh-1');
+      expect(parsed.isConfigured, isTrue);
+    });
+
     test(
       'a failed token response is a clear exception and is not cached',
       () async {
