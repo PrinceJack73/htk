@@ -19,8 +19,8 @@ make package-macos-unsigned   # explicit ad-hoc alias
 Artifacts land in `dist/`:
 
 ```
-dist/htk-0.10.6-28-macos-universal.dmg
-dist/htk-0.10.6-28-macos-universal.dmg.sha256
+dist/htk-0.10.7-29-macos-universal.dmg
+dist/htk-0.10.7-29-macos-universal.dmg.sha256
 ```
 
 The architecture suffix is `universal` for the default build and the host arch
@@ -81,7 +81,7 @@ HTK_BIN="/Applications/htk_desktop.app/Contents/Resources/bin/htk" \
 `pubspec.yaml` is the source of truth:
 
 ```yaml
-version: 0.10.6+28   # CFBundleShortVersionString=0.10.6, CFBundleVersion=28
+version: 0.10.7+29   # CFBundleShortVersionString=0.10.7, CFBundleVersion=29
 ```
 
 `flutter build macos --build-name/--build-number` receives these values, the
@@ -209,7 +209,7 @@ The script stages the app, the `/Applications` symlink and a hidden
 presentation, detaches it and converts it to a compressed read-only image:
 
 ```
-hdiutil create -volname "HTK 0.10.6" -srcfolder <stage> -fs HFS+ -format UDRW
+hdiutil create -volname "HTK 0.10.7" -srcfolder <stage> -fs HFS+ -format UDRW
 hdiutil attach <rw.dmg>
 osascript …   # window bounds, icon size/positions, background picture
 hdiutil detach
@@ -264,17 +264,17 @@ xcrun assetutil --info \
   grep -E 'AppIcon|StatusIcon'
 
 # Image integrity and contents
-hdiutil verify dist/htk-0.10.6-28-macos-universal.dmg
-hdiutil attach -nobrowse -readonly dist/htk-0.10.6-28-macos-universal.dmg
-ls "/Volumes/HTK 0.10.6"
-hdiutil detach "/Volumes/HTK 0.10.6"
+hdiutil verify dist/htk-0.10.7-29-macos-universal.dmg
+hdiutil attach -nobrowse -readonly dist/htk-0.10.7-29-macos-universal.dmg
+ls "/Volumes/HTK 0.10.7"
+hdiutil detach "/Volumes/HTK 0.10.7"
 
 # Checksum
-(cd dist && shasum -a 256 -c htk-0.10.6-28-macos-universal.dmg.sha256)
+(cd dist && shasum -a 256 -c htk-0.10.7-29-macos-universal.dmg.sha256)
 
 # Gatekeeper (notarized Developer ID builds only)
 spctl -a -vvv -t open --context context:primary-signature \
-  dist/htk-0.10.6-28-macos-universal.dmg
+  dist/htk-0.10.7-29-macos-universal.dmg
 ```
 
 ### Automated release verification
@@ -284,7 +284,7 @@ newest `dist/htk-*-macos-*.dmg`):
 
 ```sh
 apps/desktop/tool/verify_release.sh
-apps/desktop/tool/verify_release.sh /path/to/htk-0.10.6-28-macos-universal.dmg
+apps/desktop/tool/verify_release.sh /path/to/htk-0.10.7-29-macos-universal.dmg
 ```
 
 It verifies the adjacent `.sha256`, runs `hdiutil verify`, mounts the image

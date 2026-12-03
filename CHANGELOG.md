@@ -3,6 +3,27 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.7] — 2026-12-04
+
+### Desktop
+
+- **Cookie jar:** a persisted `~/.htk/cookies.json` jar with host/all views,
+  expiry marks, add/edit/delete, import from captured Cookie/Set-Cookie headers,
+  copy as a Cookie header and a captured-API-draft prefill when no Cookie header
+  exists.
+- **OAuth refresh grant:** the API auth editor can use a refresh token grant
+  with an obscured token field; token requests include the refresh token, client
+  credentials and scope.
+- **Tag filtering:** capture tag chips with counts filter rows with OR semantics,
+  combine with existing filters and round-trip through saved views, including a
+  clear action in the command palette.
+- **GraphQL response validation:** a compact summary above the response body
+  checks HTTP status, JSON/envelope shape, `errors`, null data and partial
+  success, with optional root-shape warnings from the fetched schema.
+- **`.http` import:** paste or open `.http` files and import comments, request
+  names, variables, headers, multiline bodies and separators into a new
+  collection.
+
 ## [0.10.6] — 2026-12-02
 
 ### Desktop

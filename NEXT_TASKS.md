@@ -56,18 +56,30 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
 - [x] **7a. Browser/DevTools import** — implemented 2026-12-01.
   One-click “Import HAR from clipboard” prefills and auto-imports a DevTools
   HAR; Postman/OpenAPI/HAR imports already existed.
-- [ ] **7b. `.http` and Insomnia import** — deferred.
+- [x] **7b. `.http` import** — implemented 2026-12-04.
+  Paste or open a `.http` file; comments, `###` names, `@variables`, headers,
+  multiline bodies and request separators import into a new collection.
+  Insomnia export import remains deferred.
 - [x] **8a. JWT/session inspection** — implemented 2026-12-01.
   JWT decode/expiry/claims and request/response cookie attributes in Overview.
-- [ ] **8b. Cookie-jar editing and token refresh/rotation helpers** — deferred.
+- [x] **8b. Cookie-jar editing and OAuth refresh grant** — implemented 2026-12-04.
+  A persisted `~/.htk/cookies.json` jar supports host/all views, add/edit/delete,
+  import from captured Cookie/Set-Cookie headers, copy as a Cookie header and
+  prefill captured API drafts. OAuth auth gains a refresh-token grant. Automatic
+  token rotation remains deferred.
 - [x] **9a. Notes & tags** — implemented 2026-12-01.
   Per-request note and tag editor persisted in `~/.htk/annotations.json`;
   saved views already existed.
-- [ ] **9b. Tag filtering and shared annotations** — deferred.
+- [x] **9b. Tag filtering** — implemented 2026-12-04.
+  Tag chips with counts filter captures with OR semantics and round-trip through
+  saved views. Shared annotations remain deferred.
 - [x] **GraphQL schema introspection + completion** — implemented 2026-12-01.
   Fetch schema through the saved request and complete fields/types/enums in
   Monaco.
-- [ ] **GraphQL persisted queries and response validation** — deferred.
+- [x] **GraphQL response validation** — implemented 2026-12-04.
+  GraphQL responses are checked for HTTP/JSON/envelope errors, `errors` entries,
+  null data and partial success, with a compact summary above the body.
+- [ ] **GraphQL persisted queries and recursive schema validation** — deferred.
 - [x] **gRPC `.proto` import + schema-aware decoding** — implemented 2026-12-01.
   Paste a `.proto` (or a path) and choose the root message; field names, scalar
   types, enums, nested messages, maps and packed repeated fields decode in gRPC
@@ -195,11 +207,12 @@ system proxy just to inspect one request.
 
 ## P2 — polish and depth
 
-- **Auth/session helpers:** OAuth2/OIDC flows, token refresh, JWT decode and
-  expiry, cookie-jar editing.
+- **Auth/session helpers:** OAuth2/OIDC, refresh grant, JWT decode/expiry and
+  cookie-jar editing (shipped); automatic token rotation (deferred).
 - **Saved views/tags/notes:** pin requests, color-code, save filter presets and
   search queries.
-- **GraphQL:** schema introspection, query autocomplete, persisted queries.
+- **GraphQL:** schema introspection, query autocomplete and envelope
+  validation (shipped); persisted queries/deep schema validation (deferred).
 - **gRPC:** proto import and server reflection (shipped), streaming/duplex UI (deferred).
 - **AI assist:** local explain and opt-in model provider (shipped),
   model-generated mocks/tests (deferred). Keep local processing the default
