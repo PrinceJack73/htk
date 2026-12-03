@@ -955,5 +955,75 @@ void _phase2Main() {
         findsOneWidget,
       );
     });
+
+    testWidgets('GraphQL response summary shows warnings and findings', (
+      tester,
+    ) async {
+      final client = _FakeApiClient(collections: [_seedCollection()]);
+      client.sendResult = proto.ApiSendResponse(
+        status: 200,
+        body: utf8.encode(
+          jsonEncode({
+            'data': {
+              'viewer': {'id': '1'},
+            },
+            'errors': [
+              {
+                'message': 'Avatar unavailable',
+                'path': ['viewer', 'avatar'],
+              },
+            ],
+          }),
+        ),
+        headers: [
+          proto.Header(name: 'content-type', value: 'application/json'),
+        ],
+      );
+      final controller = await phase2Controller(tester, client);
+      await openSeededRequest(tester, client, controller);
+
+      await _tap(tester, find.byKey(const ValueKey('api-tab-body')));
+      await _tap(tester, find.byKey(const ValueKey('api-body-mode-graphql')));
+      await tester.enterText(
+        find.byKey(const ValueKey('api-graphql-query')),
+        'query Viewer { viewer { id } }',
+      );
+      await _tap(tester, find.byKey(const ValueKey('api-send')));
+      await settle(tester);
+
+      expect(find.text('GraphQL response'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('api-graphql-response-summary')),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<Text>(
+              find.byKey(const ValueKey('api-graphql-response-label')),
+            )
+            .data,
+        'Warning',
+      );
+      // The normal body renderer stays visible below the summary.
+      expect(find.byKey(const ValueKey('api-response-body')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('api-graphql-finding-partial_success')),
+        findsNothing,
+      );
+
+      await _tap(
+        tester,
+        find.byKey(const ValueKey('api-graphql-response-toggle')),
+      );
+      await settle(tester);
+      expect(
+        find.byKey(const ValueKey('api-graphql-finding-partial_success')),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Avatar unavailable (path: viewer.avatar)'),
+        findsOneWidget,
+      );
+    });
   });
 }

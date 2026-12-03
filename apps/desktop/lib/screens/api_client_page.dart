@@ -25,9 +25,11 @@ import '../src/api/api_workspace.dart';
 import '../src/body/body_content.dart';
 import '../src/editor/monaco_pane.dart';
 import '../src/editor/monaco_variables.dart';
+import '../src/graphql/response_validation.dart';
 import '../src/graphql/schema.dart';
 import 'api_environment_panel.dart';
 import 'api_runner_view.dart';
+import 'graphql_response_summary.dart';
 import 'openapi_import_page.dart';
 import 'api_tests_view.dart';
 import 'body_inspector_view.dart';
@@ -113,6 +115,13 @@ class _ApiClientPageState extends State<ApiClientPage> {
   GraphqlSchema? _graphqlSchema;
   String? _graphqlSchemaError;
   bool _graphqlSchemaBusy = false;
+
+  // Response validation is synchronous but can decode a large body, so keep
+  // the last result until the response, schema or query text changes.
+  ApiResponseView? _graphqlValidatedResponse;
+  GraphqlSchema? _graphqlValidatedSchema;
+  String? _graphqlValidatedQuery;
+  GraphqlResponseValidation? _graphqlValidation;
 
   bool _exportOpen = false;
   bool _exportBusy = false;
@@ -2303,9 +2312,32 @@ class _ApiClientPageState extends State<ApiClientPage> {
   // Response
   // -------------------------------------------------------------------------
 
+  GraphqlResponseValidation _graphqlValidationFor(
+    ApiResponseView response,
+    ApiRequest draft,
+  ) {
+    final query = draft.spec.body.text;
+    if (_graphqlValidation == null ||
+        _graphqlValidatedResponse != response ||
+        _graphqlValidatedSchema != _graphqlSchema ||
+        _graphqlValidatedQuery != query) {
+      _graphqlValidation = validateGraphqlResponse(
+        status: response.status,
+        body: response.body,
+        schema: _graphqlSchema,
+        query: query,
+      );
+      _graphqlValidatedResponse = response;
+      _graphqlValidatedSchema = _graphqlSchema;
+      _graphqlValidatedQuery = query;
+    }
+    return _graphqlValidation!;
+  }
+
   Widget _buildResponse(HtkPalette c) {
     final controller = widget.controller;
     final response = controller.response;
+    final draft = controller.selectedDraft;
     return Container(
       key: const ValueKey('api-response'),
       color: c.surface,
@@ -2435,11 +2467,24 @@ class _ApiClientPageState extends State<ApiClientPage> {
             const Hairline(),
             Expanded(
               child: switch (_responseTab) {
-                _ResponseTab.body => BodyInspectorView(
-                  key: const ValueKey('api-response-body'),
-                  bytes: response.body,
-                  contentType: response.headerValue('content-type'),
-                  saveDirectory: controller.downloadDirectory,
+                _ResponseTab.body => Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (draft != null &&
+                        draft.spec.body.mode == ApiBodyMode.graphql)
+                      GraphqlResponseSummary(
+                        key: ValueKey('api-graphql-response-${draft.id}'),
+                        validation: _graphqlValidationFor(response, draft),
+                      ),
+                    Expanded(
+                      child: BodyInspectorView(
+                        key: const ValueKey('api-response-body'),
+                        bytes: response.body,
+                        contentType: response.headerValue('content-type'),
+                        saveDirectory: controller.downloadDirectory,
+                      ),
+                    ),
+                  ],
                 ),
                 _ResponseTab.headers => _HeaderTable(
                   key: const ValueKey('api-response-headers'),
