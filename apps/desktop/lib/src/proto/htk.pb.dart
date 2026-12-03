@@ -6667,6 +6667,167 @@ class ApiSendResponse extends $pb.GeneratedMessage {
   void clearError() => $_clearField(9);
 }
 
+/// One event in a server-streamed API response. `kind` is one of `headers`,
+/// `data`, `trailers`, `complete` or `error`. Only the fields relevant to the
+/// event kind are populated; `complete` always carries the final status,
+/// duration and URL so a client can finalize history even after `error`.
+class ApiStreamEvent extends $pb.GeneratedMessage {
+  factory ApiStreamEvent({
+    $core.String? kind,
+    $core.int? status,
+    $core.Iterable<Header>? headers,
+    $core.List<$core.int>? data,
+    $core.Iterable<Header>? trailers,
+    $fixnum.Int64? durationMs,
+    $core.String? finalUrl,
+    $core.int? redirectCount,
+    $core.String? protocol,
+    $core.String? error,
+  }) {
+    final result = ApiStreamEvent._();
+    if (kind != null) result.kind = kind;
+    if (status != null) result.status = status;
+    if (headers != null) result.headers.addAll(headers);
+    if (data != null) result.data = data;
+    if (trailers != null) result.trailers.addAll(trailers);
+    if (durationMs != null) result.durationMs = durationMs;
+    if (finalUrl != null) result.finalUrl = finalUrl;
+    if (redirectCount != null) result.redirectCount = redirectCount;
+    if (protocol != null) result.protocol = protocol;
+    if (error != null) result.error = error;
+    return result;
+  }
+
+  ApiStreamEvent._();
+
+  factory ApiStreamEvent.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ApiStreamEvent()..mergeFromBuffer(data, registry);
+  factory ApiStreamEvent.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ApiStreamEvent()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'ApiStreamEvent',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: ApiStreamEvent.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'kind')
+    ..aI(2, _omitFieldNames ? '' : 'status', fieldType: $pb.PbFieldType.OU3)
+    ..pPM<Header>(3, _omitFieldNames ? '' : 'headers',
+        subBuilder: Header.$_createMessage)
+    ..a<$core.List<$core.int>>(
+        4, _omitFieldNames ? '' : 'data', $pb.PbFieldType.OY)
+    ..pPM<Header>(5, _omitFieldNames ? '' : 'trailers',
+        subBuilder: Header.$_createMessage)
+    ..aInt64(6, _omitFieldNames ? '' : 'durationMs')
+    ..aOS(7, _omitFieldNames ? '' : 'finalUrl')
+    ..aI(8, _omitFieldNames ? '' : 'redirectCount',
+        fieldType: $pb.PbFieldType.OU3)
+    ..aOS(9, _omitFieldNames ? '' : 'protocol')
+    ..aOS(10, _omitFieldNames ? '' : 'error')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ApiStreamEvent clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ApiStreamEvent copyWith(void Function(ApiStreamEvent) updates) =>
+      super.copyWith((message) => updates(message as ApiStreamEvent))
+          as ApiStreamEvent;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use ApiStreamEvent() / ApiStreamEvent.new instead')
+  static ApiStreamEvent create() => ApiStreamEvent._();
+  static $pb.GeneratedMessage $_createMessage() => ApiStreamEvent._();
+  @$core.override
+  ApiStreamEvent createEmptyInstance() => ApiStreamEvent._();
+  @$core.pragma('dart2js:noInline')
+  static ApiStreamEvent getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<ApiStreamEvent>(
+          ApiStreamEvent.$_createMessage);
+  static ApiStreamEvent? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get kind => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set kind($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasKind() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearKind() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.int get status => $_getIZ(1);
+  @$pb.TagNumber(2)
+  set status($core.int value) => $_setUnsignedInt32(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasStatus() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearStatus() => $_clearField(2);
+
+  @$pb.TagNumber(3)
+  $pb.PbList<Header> get headers => $_getList(2);
+
+  @$pb.TagNumber(4)
+  $core.List<$core.int> get data => $_getN(3);
+  @$pb.TagNumber(4)
+  set data($core.List<$core.int> value) => $_setBytes(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasData() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearData() => $_clearField(4);
+
+  @$pb.TagNumber(5)
+  $pb.PbList<Header> get trailers => $_getList(4);
+
+  @$pb.TagNumber(6)
+  $fixnum.Int64 get durationMs => $_getI64(5);
+  @$pb.TagNumber(6)
+  set durationMs($fixnum.Int64 value) => $_setInt64(5, value);
+  @$pb.TagNumber(6)
+  $core.bool hasDurationMs() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearDurationMs() => $_clearField(6);
+
+  @$pb.TagNumber(7)
+  $core.String get finalUrl => $_getSZ(6);
+  @$pb.TagNumber(7)
+  set finalUrl($core.String value) => $_setString(6, value);
+  @$pb.TagNumber(7)
+  $core.bool hasFinalUrl() => $_has(6);
+  @$pb.TagNumber(7)
+  void clearFinalUrl() => $_clearField(7);
+
+  @$pb.TagNumber(8)
+  $core.int get redirectCount => $_getIZ(7);
+  @$pb.TagNumber(8)
+  set redirectCount($core.int value) => $_setUnsignedInt32(7, value);
+  @$pb.TagNumber(8)
+  $core.bool hasRedirectCount() => $_has(7);
+  @$pb.TagNumber(8)
+  void clearRedirectCount() => $_clearField(8);
+
+  @$pb.TagNumber(9)
+  $core.String get protocol => $_getSZ(8);
+  @$pb.TagNumber(9)
+  set protocol($core.String value) => $_setString(8, value);
+  @$pb.TagNumber(9)
+  $core.bool hasProtocol() => $_has(8);
+  @$pb.TagNumber(9)
+  void clearProtocol() => $_clearField(9);
+
+  @$pb.TagNumber(10)
+  $core.String get error => $_getSZ(9);
+  @$pb.TagNumber(10)
+  set error($core.String value) => $_setString(9, value);
+  @$pb.TagNumber(10)
+  $core.bool hasError() => $_has(9);
+  @$pb.TagNumber(10)
+  void clearError() => $_clearField(10);
+}
+
 class ApiHistoryRequest extends $pb.GeneratedMessage {
   factory ApiHistoryRequest({
     $core.int? offset,

@@ -244,6 +244,18 @@ class CaptureServiceClient extends $grpc.Client {
     return $createUnaryCall(_$sendApiRequest, request, options: options);
   }
 
+  /// Execute one unary request and stream a server-streamed response body.
+  /// First slice: HTTP/2 over HTTPS only; the request body is still buffered.
+  /// Additive.
+  $grpc.ResponseStream<$0.ApiStreamEvent> streamApiRequest(
+    $0.ApiSendRequest request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createStreamingCall(
+        _$streamApiRequest, $async.Stream.fromIterable([request]),
+        options: options);
+  }
+
   $grpc.ResponseFuture<$0.ApiCollectionList> listApiCollections(
     $0.Empty request, {
     $grpc.CallOptions? options,
@@ -432,6 +444,11 @@ class CaptureServiceClient extends $grpc.Client {
           '/htk.v1.CaptureService/SendApiRequest',
           ($0.ApiSendRequest value) => value.writeToBuffer(),
           $0.ApiSendResponse.fromBuffer);
+  static final _$streamApiRequest =
+      $grpc.ClientMethod<$0.ApiSendRequest, $0.ApiStreamEvent>(
+          '/htk.v1.CaptureService/StreamApiRequest',
+          ($0.ApiSendRequest value) => value.writeToBuffer(),
+          $0.ApiStreamEvent.fromBuffer);
   static final _$listApiCollections =
       $grpc.ClientMethod<$0.Empty, $0.ApiCollectionList>(
           '/htk.v1.CaptureService/ListApiCollections',
@@ -690,6 +707,13 @@ abstract class CaptureServiceBase extends $grpc.Service {
         false,
         ($core.List<$core.int> value) => $0.ApiSendRequest.fromBuffer(value),
         ($0.ApiSendResponse value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.ApiSendRequest, $0.ApiStreamEvent>(
+        'StreamApiRequest',
+        streamApiRequest_Pre,
+        false,
+        true,
+        ($core.List<$core.int> value) => $0.ApiSendRequest.fromBuffer(value),
+        ($0.ApiStreamEvent value) => value.writeToBuffer()));
     $addMethod($grpc.ServiceMethod<$0.Empty, $0.ApiCollectionList>(
         'ListApiCollections',
         listApiCollections_Pre,
@@ -965,6 +989,14 @@ abstract class CaptureServiceBase extends $grpc.Service {
   }
 
   $async.Future<$0.ApiSendResponse> sendApiRequest(
+      $grpc.ServiceCall call, $0.ApiSendRequest request);
+
+  $async.Stream<$0.ApiStreamEvent> streamApiRequest_Pre($grpc.ServiceCall $call,
+      $async.Future<$0.ApiSendRequest> $request) async* {
+    yield* streamApiRequest($call, await $request);
+  }
+
+  $async.Stream<$0.ApiStreamEvent> streamApiRequest(
       $grpc.ServiceCall call, $0.ApiSendRequest request);
 
   $async.Future<$0.ApiCollectionList> listApiCollections_Pre(

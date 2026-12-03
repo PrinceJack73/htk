@@ -1829,6 +1829,46 @@ final $typed_data.Uint8List apiSendResponseDescriptor = $convert.base64Decode(
     'Y291bnQYByABKA1SDXJlZGlyZWN0Q291bnQSGgoIcHJvdG9jb2wYCCABKAlSCHByb3RvY29sEh'
     'QKBWVycm9yGAkgASgJUgVlcnJvcg==');
 
+@$core.Deprecated('Use apiStreamEventDescriptor instead')
+const ApiStreamEvent$json = {
+  '1': 'ApiStreamEvent',
+  '2': [
+    {'1': 'kind', '3': 1, '4': 1, '5': 9, '10': 'kind'},
+    {'1': 'status', '3': 2, '4': 1, '5': 13, '10': 'status'},
+    {
+      '1': 'headers',
+      '3': 3,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.Header',
+      '10': 'headers'
+    },
+    {'1': 'data', '3': 4, '4': 1, '5': 12, '10': 'data'},
+    {
+      '1': 'trailers',
+      '3': 5,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.Header',
+      '10': 'trailers'
+    },
+    {'1': 'duration_ms', '3': 6, '4': 1, '5': 3, '10': 'durationMs'},
+    {'1': 'final_url', '3': 7, '4': 1, '5': 9, '10': 'finalUrl'},
+    {'1': 'redirect_count', '3': 8, '4': 1, '5': 13, '10': 'redirectCount'},
+    {'1': 'protocol', '3': 9, '4': 1, '5': 9, '10': 'protocol'},
+    {'1': 'error', '3': 10, '4': 1, '5': 9, '10': 'error'},
+  ],
+};
+
+/// Descriptor for `ApiStreamEvent`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List apiStreamEventDescriptor = $convert.base64Decode(
+    'Cg5BcGlTdHJlYW1FdmVudBISCgRraW5kGAEgASgJUgRraW5kEhYKBnN0YXR1cxgCIAEoDVIGc3'
+    'RhdHVzEigKB2hlYWRlcnMYAyADKAsyDi5odGsudjEuSGVhZGVyUgdoZWFkZXJzEhIKBGRhdGEY'
+    'BCABKAxSBGRhdGESKgoIdHJhaWxlcnMYBSADKAsyDi5odGsudjEuSGVhZGVyUgh0cmFpbGVycx'
+    'IfCgtkdXJhdGlvbl9tcxgGIAEoA1IKZHVyYXRpb25NcxIbCglmaW5hbF91cmwYByABKAlSCGZp'
+    'bmFsVXJsEiUKDnJlZGlyZWN0X2NvdW50GAggASgNUg1yZWRpcmVjdENvdW50EhoKCHByb3RvY2'
+    '9sGAkgASgJUghwcm90b2NvbBIUCgVlcnJvchgKIAEoCVIFZXJyb3I=');
+
 @$core.Deprecated('Use apiHistoryRequestDescriptor instead')
 const ApiHistoryRequest$json = {
   '1': 'ApiHistoryRequest',

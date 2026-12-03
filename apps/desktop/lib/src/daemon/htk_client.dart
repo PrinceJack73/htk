@@ -211,6 +211,7 @@ abstract class CaptureClient {
   Future<ExportSessionResponse> exportSession(String sessionId);
   Future<Session> importHar(String json, {String name});
   Future<ApiSendResponse> sendApiRequest(String document);
+
   Future<List<ApiCollectionDocument>> listApiCollections();
   Future<ApiCollectionDocument> saveApiCollection(
     ApiCollectionDocument document,
@@ -634,6 +635,15 @@ class HtkClient implements CaptureClient {
   @override
   Future<ApiSendResponse> sendApiRequest(String document) {
     return _stub.sendApiRequest(
+      ApiSendRequest(document: document),
+      options: _options,
+    );
+  }
+
+  /// Execute a server-streaming API request. Callers must listen for the
+  /// terminal `complete` or `error` event to know when the response finished.
+  Stream<ApiStreamEvent> streamApiRequest(String document) {
+    return _stub.streamApiRequest(
       ApiSendRequest(document: document),
       options: _options,
     );

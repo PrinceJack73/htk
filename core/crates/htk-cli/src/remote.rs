@@ -26,18 +26,19 @@ use htk_proto::v1::{
     capture_service_server::{CaptureService, CaptureServiceServer},
     pairing_service_server::{PairingService, PairingServiceServer},
     ApiCollectionDocument, ApiCollectionList, ApiDocumentId, ApiHistoryRequest, ApiHistoryResponse,
-    ApiSendRequest, ApiSendResponse, BeginPairingRequest, BlobChunk, CaCertificate, CaptureEvent,
-    ClaimPairingRequest, DaemonStatus, DeleteSessionRequest, Empty, ExportSessionRequest,
-    ExportSessionResponse, GetBlobRangeRequest, GetRulesRequest, GetSettingsRequest,
-    GetSseEventsRequest, GetSseEventsResponse, ImportHarRequest, ListPausedRequest,
-    ListPausedResponse, ListSessionsRequest, ListSessionsResponse, PairedDeviceList, PairingOffer,
-    PairingResult, RemoteAccessRequest, RemoteStatus, RenameSessionRequest, ReplayExchangeRequest,
-    ReplayResult, ResolvePausedRequest, RevokeDeviceRequest, RulesDocument, SearchExchangesRequest,
-    SearchExchangesResponse, SendWebSocketFrameRequest, SendWebSocketFrameResponse,
-    SendWebSocketFramesRequest, SendWebSocketFramesResponse, SessionControlRequest,
-    SessionExchangesRequest, SessionExchangesResponse, SetRulesRequest, SetSettingsRequest,
-    SettingsDocument, StartSessionRequest, StopSessionRequest, StreamEventsRequest, TunnelData,
-    UpdateFilterRequest, WebSocketFramesRequest, WebSocketFramesResponse,
+    ApiSendRequest, ApiSendResponse, ApiStreamEvent, BeginPairingRequest, BlobChunk, CaCertificate,
+    CaptureEvent, ClaimPairingRequest, DaemonStatus, DeleteSessionRequest, Empty,
+    ExportSessionRequest, ExportSessionResponse, GetBlobRangeRequest, GetRulesRequest,
+    GetSettingsRequest, GetSseEventsRequest, GetSseEventsResponse, ImportHarRequest,
+    ListPausedRequest, ListPausedResponse, ListSessionsRequest, ListSessionsResponse,
+    PairedDeviceList, PairingOffer, PairingResult, RemoteAccessRequest, RemoteStatus,
+    RenameSessionRequest, ReplayExchangeRequest, ReplayResult, ResolvePausedRequest,
+    RevokeDeviceRequest, RulesDocument, SearchExchangesRequest, SearchExchangesResponse,
+    SendWebSocketFrameRequest, SendWebSocketFrameResponse, SendWebSocketFramesRequest,
+    SendWebSocketFramesResponse, SessionControlRequest, SessionExchangesRequest,
+    SessionExchangesResponse, SetRulesRequest, SetSettingsRequest, SettingsDocument,
+    StartSessionRequest, StopSessionRequest, StreamEventsRequest, TunnelData, UpdateFilterRequest,
+    WebSocketFramesRequest, WebSocketFramesResponse,
 };
 use tokio::{
     net::TcpListener,
@@ -413,6 +414,8 @@ impl CaptureService for RemoteCapture {
         Pin<Box<dyn Stream<Item = Result<CaptureEvent, Status>> + Send + 'static>>;
     type ProxyTunnelStream =
         Pin<Box<dyn Stream<Item = Result<TunnelData, Status>> + Send + 'static>>;
+    type StreamApiRequestStream =
+        Pin<Box<dyn Stream<Item = Result<ApiStreamEvent, Status>> + Send + 'static>>;
 
     async fn get_status(
         &self,
@@ -619,6 +622,12 @@ impl CaptureService for RemoteCapture {
         &self,
         _request: Request<ApiSendRequest>,
     ) -> Result<Response<ApiSendResponse>, Status> {
+        Err(remote_unavailable())
+    }
+    async fn stream_api_request(
+        &self,
+        _request: Request<ApiSendRequest>,
+    ) -> Result<Response<Self::StreamApiRequestStream>, Status> {
         Err(remote_unavailable())
     }
     async fn list_api_collections(

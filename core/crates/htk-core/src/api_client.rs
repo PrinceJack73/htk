@@ -307,6 +307,108 @@ impl ApiClient {
         }
     }
 
+    /// Open a server-streaming response over HTTP/2.
+    ///
+    /// The request body is buffered like the unary path; only the response is
+    /// streamed. This first slice deliberately rejects HTTP/1.1, HTTP/3 and
+    /// insecure URLs: redirects, `auto` h3 discovery and Digest retries all
+    /// need the complete response before the stream can start. `auto` uses h2.
+    pub async fn send_streaming(&self, spec: &RequestSpec) -> Result<ApiStreamHead> {
+        let target = split_target(&spec.url)?;
+        if !target.tls {
+            bail!(
+                "streaming responses require an https:// URL (got {})",
+                spec.url
+            );
+        }
+        if !matches!(spec.settings.http_version.as_str(), "auto" | "h2") {
+            bail!(
+                "streaming responses require HTTP/2 (http_version is {:?}); use \"h2\"",
+                spec.settings.http_version
+            );
+        }
+        if matches!(spec.auth, RequestAuth::Digest { .. }) {
+            bail!("digest authentication is not supported for streaming responses");
+        }
+
+        let timeout = spec.settings.timeout();
+        let hop = Hop::from_spec(spec);
+        let mut headers = hop.headers.clone();
+        if spec.settings.cookies {
+            if let Some(jar) = &self.cookie_jar {
+                if let Some(cookie) = jar.cookie_header(&spec.context_id, &hop.url) {
+                    merge_cookie_header(&mut headers, &cookie);
+                }
+            }
+        }
+
+        let key = UpstreamKey {
+            tls: target.tls,
+            host: target.host.clone(),
+            port: target.port,
+        };
+        let tls_config = Arc::new(self.tls_config(&[b"h2"], spec.settings.verify_tls)?);
+
+        let mut pending = None;
+        if let Some(sender) = self.pool.h2(&key) {
+            match self
+                .send_h2_pending(&sender, &hop, &headers, &target, timeout)
+                .await?
+            {
+                Some(response) => pending = Some(response),
+                // Nothing was sent; the pooled connection died while idle.
+                None => self.pool.evict_h2(&key),
+            }
+        }
+        let pending = match pending {
+            Some(response) => response,
+            None => {
+                let negotiated = tokio::time::timeout(
+                    timeout,
+                    proxy::connect_negotiated(
+                        &target.host,
+                        target.port,
+                        target.tls,
+                        true,
+                        &tls_config,
+                    ),
+                )
+                .await
+                .map_err(|_| anyhow!("upstream connect timed out"))??;
+                match negotiated {
+                    Negotiated::H2(sender) => {
+                        self.pool.put_h2(key, sender.clone());
+                        self.send_h2_pending(&sender, &hop, &headers, &target, timeout)
+                            .await?
+                            .ok_or_else(|| anyhow!("h2 connection unavailable"))?
+                    }
+                    Negotiated::H1(_) => bail!(
+                        "origin {}:{} did not negotiate HTTP/2",
+                        target.host,
+                        target.port
+                    ),
+                }
+            }
+        };
+
+        // Record cookies from the response head immediately, before the body
+        // stream is driven, matching the unary path.
+        if spec.settings.cookies {
+            if let Some(jar) = &self.cookie_jar {
+                jar.store_response(&spec.context_id, &hop.url, &pending.headers);
+            }
+        }
+
+        Ok(ApiStreamHead {
+            status: pending.status,
+            headers: pending.headers,
+            body: pending.body,
+            final_url: hop.url,
+            redirect_count: 0,
+            protocol: "h2",
+        })
+    }
+
     async fn send_once(
         &self,
         hop: &Hop,
@@ -446,7 +548,26 @@ impl ApiClient {
         target: &Target,
         timeout: Duration,
     ) -> Result<Option<SentResponse>> {
-        let pending = h2_upstream::send_request(
+        let Some(pending) = self
+            .send_h2_pending(sender, hop, headers, target, timeout)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(self.read_h2_response(pending, timeout).await?))
+    }
+
+    /// Send one h2 request and stop at the response headers, leaving the body
+    /// open. Shared by the buffered unary path and server streaming.
+    async fn send_h2_pending(
+        &self,
+        sender: &h2::client::SendRequest<Bytes>,
+        hop: &Hop,
+        headers: &[(String, String)],
+        target: &Target,
+        timeout: Duration,
+    ) -> Result<Option<h2_upstream::PendingResponse>> {
+        h2_upstream::send_request(
             sender,
             h2_upstream::H2Request {
                 method: &hop.method,
@@ -459,11 +580,7 @@ impl ApiClient {
                 timeout,
             },
         )
-        .await?;
-        let Some(pending) = pending else {
-            return Ok(None);
-        };
-        Ok(Some(self.read_h2_response(pending, timeout).await?))
+        .await
     }
 
     async fn send_h1(
@@ -813,6 +930,19 @@ impl ApiResponse {
     pub fn is_success(&self) -> bool {
         self.error.is_none()
     }
+}
+
+/// Response head of a server-streaming request; the body is still arriving.
+///
+/// The caller reads [`Self::body`] incrementally and is responsible for
+/// releasing h2 flow-control capacity after each DATA frame.
+pub struct ApiStreamHead {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: h2::RecvStream,
+    pub final_url: String,
+    pub redirect_count: u32,
+    pub protocol: &'static str,
 }
 
 #[derive(Debug, Deserialize)]

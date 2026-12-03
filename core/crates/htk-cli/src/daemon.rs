@@ -25,8 +25,8 @@ use htk_proto::v1::{
     capture_service_server::{CaptureService, CaptureServiceServer},
     pairing_service_server::{PairingService, PairingServiceServer},
     ApiCollectionDocument, ApiCollectionList, ApiDocumentId, ApiHistoryEntry, ApiHistoryRequest,
-    ApiHistoryResponse, ApiSendRequest, ApiSendResponse, BeginPairingRequest, BlobChunk,
-    CaCertificate, CaptureEvent, CaptureStats, ClaimPairingRequest, DaemonStatus,
+    ApiHistoryResponse, ApiSendRequest, ApiSendResponse, ApiStreamEvent, BeginPairingRequest,
+    BlobChunk, CaCertificate, CaptureEvent, CaptureStats, ClaimPairingRequest, DaemonStatus,
     DeleteSessionRequest, Empty, ExchangeCompleted, ExchangeHeaders, ExchangeStarted, ExportFormat,
     ExportSessionRequest, ExportSessionResponse, Filter, GetBlobRangeRequest, GetRulesRequest,
     GetSettingsRequest, GetSseEventsRequest, GetSseEventsResponse, Header as ProtoHeader,
@@ -730,6 +730,184 @@ fn to_proto_headers(headers: &[(String, String)]) -> Vec<ProtoHeader> {
         .collect()
 }
 
+/// Record one API send (successful or not) with credentials redacted.
+async fn record_api_history(
+    api: Arc<ApiStore>,
+    method: &str,
+    url: &str,
+    document: &str,
+    status: u16,
+    duration_ms: u64,
+    started_at_unix_ms: i64,
+) {
+    let history = HistoryInsert {
+        method: method.to_string(),
+        url: redact_api_url(url),
+        status,
+        duration_ms,
+        started_at_unix_ms,
+        request_document: redact_request_document(document),
+    };
+    match tokio::task::spawn_blocking(move || api.record_history(history)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "record API history failed"),
+        Err(error) => tracing::warn!(%error, "API history task failed"),
+    }
+}
+
+/// Push one event to a streaming RPC, reporting whether the client is still
+/// connected so the producer can stop reading the upstream body.
+async fn send_stream_event(
+    sender: &mpsc::Sender<Result<ApiStreamEvent, Status>>,
+    event: ApiStreamEvent,
+) -> bool {
+    sender.send(Ok(event)).await.is_ok()
+}
+
+/// Drive one server-streaming API request: forward response DATA as it
+/// arrives, then trailers and a terminal completion event.
+async fn run_stream_api_request(
+    client: ApiClient,
+    api: Arc<ApiStore>,
+    spec: RequestSpec,
+    document: String,
+    started_at_unix_ms: i64,
+    sender: mpsc::Sender<Result<ApiStreamEvent, Status>>,
+) {
+    let started = Instant::now();
+    let cap = client.max_response_bytes();
+    let mut status = 0u16;
+    let mut redirect_count = 0u32;
+    let mut protocol = String::new();
+    let mut final_url = spec.url.clone();
+    let mut error: Option<String> = None;
+    let mut client_connected = true;
+
+    match client.send_streaming(&spec).await {
+        Ok(head) => {
+            status = head.status;
+            redirect_count = head.redirect_count;
+            protocol = head.protocol.to_string();
+            final_url = head.final_url.clone();
+            let headers = ApiStreamEvent {
+                kind: "headers".to_string(),
+                status: status as u32,
+                headers: to_proto_headers(&head.headers),
+                final_url: final_url.clone(),
+                redirect_count,
+                protocol: protocol.clone(),
+                ..Default::default()
+            };
+            if send_stream_event(&sender, headers).await {
+                let mut body = head.body;
+                let mut total = 0usize;
+                let mut truncated = false;
+                loop {
+                    match tokio::time::timeout(spec.settings.timeout(), body.data()).await {
+                        Ok(Some(Ok(data))) => {
+                            let length = data.len();
+                            if length > 0 {
+                                let take = cap.saturating_sub(total).min(length);
+                                if take > 0 {
+                                    let event = ApiStreamEvent {
+                                        kind: "data".to_string(),
+                                        data: data[..take].to_vec(),
+                                        ..Default::default()
+                                    };
+                                    if !send_stream_event(&sender, event).await {
+                                        client_connected = false;
+                                        break;
+                                    }
+                                    total += take;
+                                }
+                                if take < length {
+                                    truncated = true;
+                                }
+                            }
+                            if let Err(release) = body.flow_control().release_capacity(length) {
+                                error = Some(format!("release h2 flow control: {release}"));
+                                break;
+                            }
+                            if truncated {
+                                break;
+                            }
+                        }
+                        Ok(Some(Err(read))) => {
+                            error = Some(format!("read h2 response body: {read}"));
+                            break;
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            error = Some(format!(
+                                "response body timed out after {} ms",
+                                spec.settings.timeout_ms
+                            ));
+                            break;
+                        }
+                    }
+                }
+                if client_connected && !truncated && error.is_none() {
+                    match htk_core::h2_upstream::read_trailers(&mut body).await {
+                        Ok(trailers) if !trailers.is_empty() => {
+                            let event = ApiStreamEvent {
+                                kind: "trailers".to_string(),
+                                trailers: to_proto_headers(&trailers),
+                                ..Default::default()
+                            };
+                            let _ = send_stream_event(&sender, event).await;
+                        }
+                        Ok(_) => {}
+                        Err(read) => error = Some(format!("{read:#}")),
+                    }
+                }
+                if truncated {
+                    error = Some(format!(
+                        "response body exceeded the {cap} byte limit and was truncated"
+                    ));
+                }
+            }
+        }
+        Err(failure) => error = Some(format!("{failure:#}")),
+    }
+
+    let elapsed = started.elapsed();
+    let duration_ms = elapsed.as_millis().min(i64::MAX as u128) as i64;
+    if let Some(message) = &error {
+        let event = ApiStreamEvent {
+            kind: "error".to_string(),
+            status: status as u32,
+            final_url: final_url.clone(),
+            redirect_count,
+            protocol: protocol.clone(),
+            error: message.clone(),
+            ..Default::default()
+        };
+        let _ = send_stream_event(&sender, event).await;
+    }
+    let complete = ApiStreamEvent {
+        kind: "complete".to_string(),
+        status: status as u32,
+        duration_ms,
+        final_url,
+        redirect_count,
+        protocol,
+        error: error.unwrap_or_default(),
+        ..Default::default()
+    };
+    let _ = send_stream_event(&sender, complete).await;
+
+    record_api_history(
+        api,
+        &spec.method,
+        &spec.url,
+        &document,
+        status,
+        elapsed.as_millis() as u64,
+        started_at_unix_ms,
+    )
+    .await;
+}
+
 fn to_stored_exchange(exchange: &Exchange) -> StoredExchange {
     StoredExchange {
         id: exchange.id.clone(),
@@ -878,6 +1056,8 @@ impl CaptureService for Daemon {
         Pin<Box<dyn Stream<Item = Result<CaptureEvent, Status>> + Send + 'static>>;
     type ProxyTunnelStream =
         Pin<Box<dyn Stream<Item = Result<TunnelData, Status>> + Send + 'static>>;
+    type StreamApiRequestStream =
+        Pin<Box<dyn Stream<Item = Result<ApiStreamEvent, Status>> + Send + 'static>>;
 
     async fn get_status(&self, request: Request<Empty>) -> Result<Response<DaemonStatus>, Status> {
         self.authorize(&request)?;
@@ -1774,24 +1954,16 @@ impl CaptureService for Daemon {
 
         // Record every send, including transport failures (status 0), so the
         // history list explains what happened.
-        let history = HistoryInsert {
-            method: spec.method.clone(),
-            url: redact_api_url(&spec.url),
-            status: response.status,
-            duration_ms: response.duration_ms,
+        record_api_history(
+            Arc::clone(&self.api),
+            &spec.method,
+            &spec.url,
+            &document,
+            response.status,
+            response.duration_ms,
             started_at_unix_ms,
-            request_document: redact_request_document(&document),
-        };
-        let api = Arc::clone(&self.api);
-        match tokio::task::spawn_blocking(move || api.record_history(history)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "record API history failed");
-            }
-            Err(error) => {
-                tracing::warn!(%error, "API history task failed");
-            }
-        }
+        )
+        .await;
 
         Ok(Response::new(ApiSendResponse {
             status: response.status as u32,
@@ -1804,6 +1976,41 @@ impl CaptureService for Daemon {
             protocol: response.protocol,
             error: response.error.unwrap_or_default(),
         }))
+    }
+
+    async fn stream_api_request(
+        &self,
+        request: Request<ApiSendRequest>,
+    ) -> Result<Response<Self::StreamApiRequestStream>, Status> {
+        self.authorize(&request)?;
+        let document = request.into_inner().document;
+        if document.trim().is_empty() {
+            return Err(Status::invalid_argument("request document is required"));
+        }
+        let parse_document = document.clone();
+        let max_body_bytes = self.api_client.max_body_bytes();
+        let spec = tokio::task::spawn_blocking(move || {
+            RequestSpec::parse_with_limits(&parse_document, max_body_bytes)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("request parse task failed: {error}")))?
+        .map_err(|error| Status::invalid_argument(format!("invalid request spec: {error:#}")))?;
+
+        let started_at_unix_ms = chrono::Utc::now().timestamp_millis();
+        // Runtime failures after the stream starts (connect, TLS, timeout,
+        // h1/h3 rejection) become `error` events, never RPC failures.
+        let (sender, receiver) = mpsc::channel(32);
+        let client = self.api_client.clone();
+        let api = Arc::clone(&self.api);
+        tokio::spawn(run_stream_api_request(
+            client,
+            api,
+            spec,
+            document,
+            started_at_unix_ms,
+            sender,
+        ));
+        Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
     }
 
     async fn list_api_collections(
@@ -4100,6 +4307,160 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn stream_api_request_forwards_h2_events_and_records_history() {
+        htk_core::init_crypto();
+        let dir = test_dir("api-stream");
+        let ca = Arc::new(htk_core::Ca::load_or_create(&dir.join("ca")).expect("ca"));
+        let certificates =
+            htk_core::ca::load_certificates(&dir.join("ca").join("ca.pem")).expect("roots");
+        let origin_tls = Arc::new(
+            htk_core::ca::client_config_with_extra_roots(&certificates).expect("client tls"),
+        );
+        let origin = start_h2_tls_origin(Arc::clone(&ca)).await;
+
+        let (daemon, token, dir) = test_daemon_at(dir, PairingSessions::new(), |daemon| {
+            daemon.api_client = ApiClient::new(
+                Arc::new(htk_core::UpstreamPool::default()),
+                Some(origin_tls),
+            )
+            .with_max_response_bytes(32 * 1024 * 1024);
+        });
+
+        let url = format!("https://127.0.0.1:{}/rpc", origin.port());
+        let document = format!(
+            r#"{{"method":"POST","url":"{url}","headers":{{"content-type":"application/grpc"}},"body":{{"mode":"raw","text":"req"}},"settings":{{"http_version":"h2"}}}}"#
+        );
+        let mut stream = daemon
+            .stream_api_request(
+                authorized(
+                    ApiSendRequest {
+                        document: document.clone(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("stream")
+            .into_inner();
+
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("event"));
+        }
+        let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
+        assert_eq!(kinds.first(), Some(&"headers"));
+        assert_eq!(kinds.last(), Some(&"complete"));
+        assert!(kinds.contains(&"trailers"));
+        assert_eq!(
+            kinds.iter().filter(|kind| **kind == "data").count(),
+            2,
+            "each response DATA frame becomes a data event"
+        );
+
+        let headers = &events[0];
+        assert_eq!(headers.status, 200);
+        assert_eq!(headers.protocol, "h2");
+        assert_eq!(headers.final_url, url);
+        assert_eq!(headers.redirect_count, 0);
+        assert!(headers
+            .headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case("content-type")
+                && header.value.contains("application/grpc")));
+
+        let body: Vec<u8> = events
+            .iter()
+            .filter(|event| event.kind == "data")
+            .flat_map(|event| event.data.clone())
+            .collect();
+        assert_eq!(body, b"firstsecond");
+
+        let trailers = events
+            .iter()
+            .find(|event| event.kind == "trailers")
+            .expect("trailers");
+        assert_eq!(
+            trailers
+                .trailers
+                .iter()
+                .find(|header| header.name == "grpc-status")
+                .map(|header| header.value.as_str()),
+            Some("0")
+        );
+
+        let complete = events.last().expect("complete");
+        assert_eq!(complete.status, 200);
+        assert_eq!(complete.protocol, "h2");
+        assert!(complete.error.is_empty());
+        assert_eq!(complete.final_url, url);
+
+        let history = daemon
+            .list_api_history(authorized(ApiHistoryRequest::default(), &token).expect("authorized"))
+            .await
+            .expect("history")
+            .into_inner();
+        assert_eq!(history.total, 1);
+        assert_eq!(history.entries[0].status, 200);
+        assert_eq!(history.entries[0].method, "POST");
+        assert_eq!(history.entries[0].url, url);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stream_api_request_rejects_h1_h3_and_insecure_urls_as_events() {
+        let (daemon, token, dir) = test_daemon("api-stream-unsupported");
+        for document in [
+            r#"{"method":"GET","url":"https://127.0.0.1:1/x","settings":{"http_version":"h1"}}"#,
+            r#"{"method":"GET","url":"https://127.0.0.1:1/x","settings":{"http_version":"h3"}}"#,
+            r#"{"method":"GET","url":"http://127.0.0.1:1/x"}"#,
+        ] {
+            let mut stream = daemon
+                .stream_api_request(
+                    authorized(
+                        ApiSendRequest {
+                            document: document.to_string(),
+                        },
+                        &token,
+                    )
+                    .expect("authorized"),
+                )
+                .await
+                .expect("stream")
+                .into_inner();
+            let mut events = Vec::new();
+            while let Some(event) = stream.next().await {
+                events.push(event.expect("event"));
+            }
+            assert_eq!(events[0].kind, "error", "{document}");
+            assert!(!events[0].error.is_empty());
+            let complete = events.last().expect("complete");
+            assert_eq!(complete.kind, "complete");
+            assert_eq!(complete.status, 0);
+            assert!(!complete.error.is_empty());
+        }
+
+        // Malformed documents are still rejected before the stream starts.
+        let invalid = daemon
+            .stream_api_request(
+                authorized(
+                    ApiSendRequest {
+                        document: "{not json".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .err()
+            .expect("invalid spec");
+        assert_eq!(invalid.code(), tonic::Code::InvalidArgument);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "htk-daemon-{name}-{}-{}",
@@ -4334,6 +4695,63 @@ mod tests {
                     );
                     let _ = tls.write_all(response.as_bytes()).await;
                     let _ = tls.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// A one-request HTTP/2 origin over TLS (ALPN h2). It sends two DATA frames
+    /// and gRPC-style trailers so the streaming RPC can be exercised end to end.
+    async fn start_h2_tls_origin(ca: Arc<htk_core::Ca>) -> SocketAddr {
+        use bytes::Bytes;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("h2 origin bind");
+        let addr = listener.local_addr().expect("h2 origin addr");
+        let acceptor = ca
+            .acceptor_for_alpn(Some("127.0.0.1"), &[b"h2"])
+            .expect("h2 origin acceptor");
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let Ok(mut connection) = h2::server::handshake(tls).await else {
+                        return;
+                    };
+                    while let Some(result) = connection.accept().await {
+                        let Ok((request, mut respond)) = result else {
+                            return;
+                        };
+                        tokio::spawn(async move {
+                            // Drain the request body before answering.
+                            let mut body = request.into_body();
+                            while let Some(chunk) = body.data().await {
+                                let Ok(chunk) = chunk else { return };
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                            }
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .expect("h2 response");
+                            let Ok(mut send) = respond.send_response(response, false) else {
+                                return;
+                            };
+                            let _ = send.send_data(Bytes::from_static(b"first"), false);
+                            let _ = send.send_data(Bytes::from_static(b"second"), false);
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            let _ = send.send_trailers(trailers);
+                        });
+                    }
                 });
             }
         });

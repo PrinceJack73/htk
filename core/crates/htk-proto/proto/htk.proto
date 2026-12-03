@@ -207,6 +207,10 @@ service CaptureService {
   // API testing client (Phase 1). Additive. Documents are JSON owned by the
   // desktop client; the daemon stores/validates and executes requests.
   rpc SendApiRequest(ApiSendRequest) returns (ApiSendResponse);
+  // Execute one unary request and stream a server-streamed response body.
+  // First slice: HTTP/2 over HTTPS only; the request body is still buffered.
+  // Additive.
+  rpc StreamApiRequest(ApiSendRequest) returns (stream ApiStreamEvent);
   rpc ListApiCollections(Empty) returns (ApiCollectionList);
   rpc SaveApiCollection(ApiCollectionDocument) returns (ApiCollectionDocument);
   rpc DeleteApiCollection(ApiDocumentId) returns (Empty);
@@ -752,6 +756,23 @@ message ApiSendResponse {
   // Empty on success; transport/validation errors are returned with OK status
   // so the client can show them inline (RPC errors remain for bad requests).
   string error = 9;
+}
+
+// One event in a server-streamed API response. `kind` is one of `headers`,
+// `data`, `trailers`, `complete` or `error`. Only the fields relevant to the
+// event kind are populated; `complete` always carries the final status,
+// duration and URL so a client can finalize history even after `error`.
+message ApiStreamEvent {
+  string kind = 1;
+  uint32 status = 2;
+  repeated Header headers = 3;
+  bytes data = 4;
+  repeated Header trailers = 5;
+  int64 duration_ms = 6;
+  string final_url = 7;
+  uint32 redirect_count = 8;
+  string protocol = 9;
+  string error = 10;
 }
 
 message ApiHistoryRequest {
