@@ -105,10 +105,15 @@ class _ApiClientPageState extends State<ApiClientPage> {
 
   bool _importOpen = false;
   bool _openApiOpen = false;
+  bool _httpImportOpen = false;
   bool _importBusy = false;
+  bool _httpImportBusy = false;
   String? _importError;
+  String? _httpImportError;
   final TextEditingController _importSource = TextEditingController();
   final TextEditingController _importName = TextEditingController();
+  final TextEditingController _httpImportSource = TextEditingController();
+  final TextEditingController _httpImportName = TextEditingController();
 
   bool _environmentPanelOpen = false;
   bool _graphqlMonacoReady = false;
@@ -169,6 +174,8 @@ class _ApiClientPageState extends State<ApiClientPage> {
     _prompt.dispose();
     _importSource.dispose();
     _importName.dispose();
+    _httpImportSource.dispose();
+    _httpImportName.dispose();
     super.dispose();
   }
 
@@ -518,6 +525,30 @@ class _ApiClientPageState extends State<ApiClientPage> {
     }
   }
 
+  Future<void> _runHttpImport() async {
+    setState(() {
+      _httpImportBusy = true;
+      _httpImportError = null;
+    });
+    try {
+      await widget.controller.importHttpRequests(
+        _httpImportSource.text,
+        name: _httpImportName.text,
+      );
+      if (!mounted) return;
+      setState(() {
+        _httpImportBusy = false;
+        _httpImportOpen = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _httpImportBusy = false;
+        _httpImportError = _describe(error);
+      });
+    }
+  }
+
   Future<void> _runExport() async {
     final collection = widget.controller.selectedCollection;
     if (collection == null) return;
@@ -607,6 +638,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
             },
           ),
           if (_importOpen) _buildImportOverlay(c),
+          if (_httpImportOpen) _buildHttpImportOverlay(c),
           if (_openApiOpen)
             Positioned.fill(
               child: OpenApiImportPage(
@@ -907,6 +939,14 @@ class _ApiClientPageState extends State<ApiClientPage> {
                 label: 'OpenAPI',
                 onPressed: () => setState(() {
                   _openApiOpen = true;
+                }),
+              ),
+              HtkButton(
+                key: const ValueKey('api-import-http'),
+                label: '.http',
+                onPressed: () => setState(() {
+                  _httpImportOpen = true;
+                  _httpImportError = null;
                 }),
               ),
               HtkButton(
@@ -2679,6 +2719,119 @@ class _ApiClientPageState extends State<ApiClientPage> {
                   Text(
                     _importError!,
                     key: const ValueKey('api-postman-error'),
+                    style: HtkType.body.copyWith(color: c.danger),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHttpImportOverlay(HtkPalette c) {
+    return Positioned.fill(
+      child: ColoredBox(
+        color: c.canvas.withValues(alpha: 0.72),
+        child: Center(
+          child: Container(
+            key: const ValueKey('api-http-panel'),
+            width: 640,
+            padding: const EdgeInsets.all(HtkSpace.x4),
+            decoration: BoxDecoration(
+              color: c.surface,
+              border: Border.all(color: c.borderStrong),
+              borderRadius: const BorderRadius.all(HtkRadius.panel),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    HtkGlyph(HtkIcon.globe, size: 18, color: c.signal),
+                    const SizedBox(width: HtkSpace.x2),
+                    Text(
+                      'Import .http requests',
+                      style: HtkType.title.copyWith(color: c.textPrimary),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Paste a JetBrains/VS Code .http file or enter a path. '
+                  'Methods, URLs, headers, variables and text/JSON bodies '
+                  'import; response-handler and script blocks are ignored.',
+                  style: HtkType.body.copyWith(color: c.textSecondary),
+                ),
+                const SizedBox(height: HtkSpace.x3),
+                const HtkLabel('.http document or path'),
+                const SizedBox(height: HtkSpace.x1),
+                Container(
+                  decoration: BoxDecoration(
+                    color: c.canvas,
+                    border: Border.all(color: c.hairline),
+                    borderRadius: const BorderRadius.all(HtkRadius.control),
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: HtkSpace.x2,
+                    vertical: HtkSpace.x1,
+                  ),
+                  child: HtkTextField(
+                    key: const ValueKey('api-http-source'),
+                    controller: _httpImportSource,
+                    placeholder:
+                        'Paste @baseUrl = https://api.test … or '
+                        '/Users/me/Downloads/requests.http',
+                    maxLines: 8,
+                    minHeight: 168,
+                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                  ),
+                ),
+                const SizedBox(height: HtkSpace.x3),
+                const HtkLabel('Collection name (optional)'),
+                const SizedBox(height: HtkSpace.x1),
+                Container(
+                  decoration: BoxDecoration(
+                    color: c.canvas,
+                    border: Border.all(color: c.hairline),
+                    borderRadius: const BorderRadius.all(HtkRadius.control),
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
+                  child: HtkTextField(
+                    key: const ValueKey('api-http-name'),
+                    controller: _httpImportName,
+                    placeholder: 'Imported .http requests',
+                  ),
+                ),
+                const SizedBox(height: HtkSpace.x4),
+                Row(
+                  children: [
+                    HtkButton(
+                      key: const ValueKey('api-http-import'),
+                      label: _httpImportBusy ? 'Importing…' : 'Import',
+                      icon: HtkIcon.chevronRight,
+                      kind: HtkButtonKind.signal,
+                      onPressed: _httpImportBusy
+                          ? null
+                          : () => unawaited(_runHttpImport()),
+                    ),
+                    const SizedBox(width: HtkSpace.x1),
+                    HtkButton(
+                      key: const ValueKey('api-http-cancel'),
+                      label: 'Cancel',
+                      onPressed: _httpImportBusy
+                          ? null
+                          : () => setState(() => _httpImportOpen = false),
+                    ),
+                  ],
+                ),
+                if (_httpImportError != null) ...[
+                  const SizedBox(height: HtkSpace.x2),
+                  Text(
+                    _httpImportError!,
+                    key: const ValueKey('api-http-error'),
                     style: HtkType.body.copyWith(color: c.danger),
                   ),
                 ],

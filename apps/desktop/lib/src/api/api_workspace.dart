@@ -22,6 +22,7 @@ import 'api_models.dart';
 import 'api_oauth.dart';
 import 'api_secrets.dart';
 import 'api_variables.dart';
+import 'http_file_import.dart';
 import 'postman.dart';
 import 'postman_environment.dart' as postman_env;
 
@@ -1508,6 +1509,64 @@ class ApiWorkspaceController extends ChangeNotifier {
       ];
     }
     return importWarnings;
+  }
+
+  /// Import a JetBrains/VS Code `.http` file from pasted text or a path.
+  ///
+  /// The parsed requests become a new collection, matching the Postman and
+  /// OpenAPI import paths. Response-handler/script blocks are ignored and any
+  /// unsupported directive is reported through [importWarnings].
+  Future<List<String>> importHttpRequests(String source, {String? name}) async {
+    final trimmed = source.trim();
+    if (trimmed.isEmpty) {
+      throw const FormatException(
+        'Paste a .http request file or enter a path to one.',
+      );
+    }
+    final isDocument = looksLikeHttpFileDocument(trimmed);
+    final document = isDocument ? source : File(trimmed).readAsStringSync();
+    final result = parseHttpFile(
+      document,
+      fallbackName: _httpImportCollectionName(
+        trimmed,
+        isDocument: isDocument,
+        name: name,
+      ),
+    );
+    collections = [...collections, result.collection];
+    _savedJson.remove(result.collection.id);
+    selectedCollectionId = result.collection.id;
+    selectedRequestId = null;
+    selectedFolderId = null;
+    importWarnings = result.warnings;
+    _notify();
+    if (connected) {
+      await saveCollection(result.collection);
+    } else {
+      importWarnings = [
+        ...result.warnings,
+        'Offline: the imported collection is local until the daemon reconnects.',
+      ];
+      _notify();
+    }
+    return importWarnings;
+  }
+
+  static String _httpImportCollectionName(
+    String source, {
+    required bool isDocument,
+    String? name,
+  }) {
+    if (name?.trim().isNotEmpty == true) return name!.trim();
+    if (!isDocument) {
+      final fileName = source.split(Platform.pathSeparator).last;
+      if (fileName.toLowerCase().endsWith('.http')) {
+        final stem = fileName.substring(0, fileName.length - 5).trim();
+        if (stem.isNotEmpty) return stem;
+      }
+      if (fileName.trim().isNotEmpty) return fileName.trim();
+    }
+    return defaultHttpFileCollectionName;
   }
 
   Future<String> exportPostman(ApiCollection collection) async {

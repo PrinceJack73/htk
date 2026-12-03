@@ -456,6 +456,55 @@ void main() {
     expect(find.byKey(const ValueKey('api-export-status')), findsOneWidget);
   });
 
+  testWidgets('HTTP file import adds named requests and saves a collection', (
+    tester,
+  ) async {
+    final client = _FakeApiClient();
+    final controller = await _controller(tester, client);
+    await _pump(tester, _page(controller));
+
+    await _tap(tester, find.byKey(const ValueKey('api-import-http')));
+    expect(find.byKey(const ValueKey('api-http-panel')), findsOneWidget);
+
+    await tester.enterText(find.byKey(const ValueKey('api-http-source')), '''
+@base = https://api.test
+
+### Ping
+GET {{base}}/ping
+Accept: application/json
+
+### Create
+POST {{base}}/items
+Content-Type: application/json
+
+{"name":"Ada"}
+> {%
+  client.test("ok", function () {});
+%}
+''');
+    await tester.enterText(
+      find.byKey(const ValueKey('api-http-name')),
+      'HTTP requests',
+    );
+    await _tap(tester, find.byKey(const ValueKey('api-http-import')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('api-http-panel')), findsNothing);
+    expect(controller.collections.single.name, 'HTTP requests');
+    expect(controller.collections.single.requests.length, 2);
+    expect(controller.selectedCollection?.name, 'HTTP requests');
+    expect(client.saved, isNotEmpty);
+
+    final document = jsonDecode(client.saved.last.document) as Map;
+    final items = document['items'] as List;
+    expect(items.length, 2);
+    expect((items.first as Map)['name'], 'Ping');
+    expect((items.first as Map)['url'], 'https://api.test/ping');
+    expect((items.last as Map)['name'], 'Create');
+    expect((items.last as Map)['body']['mode'], 'json');
+  });
+
   testWidgets('OpenAPI import creates and saves a collection', (tester) async {
     final client = _FakeApiClient();
     final controller = await _controller(tester, client);

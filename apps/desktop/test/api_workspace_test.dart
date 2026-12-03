@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -330,6 +331,51 @@ void main() {
     expect(request.spec.settings.timeoutMs, 1000);
     expect(entry.label, '/v1');
   });
+
+  test(
+    'imports .http requests from a path and derives the collection name',
+    () async {
+      final temp = Directory.systemTemp.createTempSync('htk-http-import-');
+      addTearDown(() => temp.deleteSync(recursive: true));
+      final file = File('${temp.path}${Platform.pathSeparator}payments.http')
+        ..writeAsStringSync('''
+@base = https://api.test
+
+### List payments
+GET {{base}}/payments
+
+### Create payment
+POST {{base}}/payments
+Content-Type: application/json
+
+{"amount": 10}
+''');
+
+      final client = _FakeApiClient();
+      final controller = ApiWorkspaceController();
+      addTearDown(controller.dispose);
+      controller.setClient(client, connected: true);
+      await controller.loadCollections();
+
+      final warnings = await controller.importHttpRequests(file.path);
+
+      expect(warnings, isEmpty);
+      expect(controller.collections.single.name, 'payments');
+      expect(controller.collections.single.requests.length, 2);
+      expect(
+        controller.collections.single.requests.first.spec.url,
+        'https://api.test/payments',
+      );
+      expect(
+        controller.collections.single.requests.last.spec.body.mode,
+        ApiBodyMode.json,
+      );
+      expect(client.saved, hasLength(1));
+      final document = jsonDecode(client.saved.single.document) as Map;
+      expect(document['name'], 'payments');
+      expect((document['items'] as List).length, 2);
+    },
+  );
 
   test('history page reports whether another page exists', () {
     final page = history.ApiHistoryPage.fromProto(
