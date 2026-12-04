@@ -117,6 +117,9 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
 - [x] **Portable request comments** — implemented 2026-12-04.
   API requests carry author/time comments through collection and Postman
   export/import, and share reports can include a redacted Team comments section.
+- [x] **Encrypted team bundles** — implemented 2026-12-04.
+  AES-GCM-256 + PBKDF2 exports all/selected collections (including comments) as
+  a password-protected local file; import previews and renames id collisions.
 - [ ] **Encrypted team links, cloud sync and shared collections** — deferred.
   Requires a collaboration backend and key-management design.
 

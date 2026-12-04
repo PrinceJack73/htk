@@ -3,6 +3,20 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.10] — 2026-12-04
+
+### Desktop
+
+- **Encrypted team bundles:** the API page exports all or selected collections,
+  including request comments, into a password-protected local file using
+  AES-GCM-256 and PBKDF2-HMAC-SHA256. The envelope contains no plaintext names
+  or comments.
+- **Import preview:** decrypt a pasted/path bundle with its passphrase, review
+  collection counts and names, then import with id-collision renaming and a
+  merge summary.
+- Bundles intentionally exclude environments, globals, history, cookies and
+  Keychain secrets. Cloud links/sync remain deferred.
+
 ## [0.10.9] — 2026-12-04
 
 ### Desktop
