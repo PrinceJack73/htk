@@ -11,8 +11,10 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
+import '../app_version.dart';
 import '../daemon/htk_client.dart';
 import '../proto/htk.pb.dart' hide ApiHistoryEntry;
+import '../share/team_bundle.dart';
 import 'api_environment_store.dart';
 import 'api_history.dart';
 import 'api_runner.dart';
@@ -26,9 +28,34 @@ import 'http_file_import.dart';
 import 'postman.dart';
 import 'postman_environment.dart' as postman_env;
 
+/// Result of merging a decrypted team bundle into the workspace.
+class TeamBundleImportSummary {
+  const TeamBundleImportSummary({
+    required this.added,
+    required this.renamed,
+    required this.collectionNames,
+    required this.warnings,
+  });
+
+  /// Collections appended to the workspace (whether or not the daemon save
+  /// succeeded; offline imports remain local).
+  final int added;
+
+  /// Collections whose incoming id already existed and were therefore given a
+  /// fresh local id before saving.
+  final int renamed;
+
+  final List<String> collectionNames;
+  final List<String> warnings;
+
+  bool get hasWarnings => warnings.isNotEmpty;
+}
+
 class ApiWorkspaceController extends ChangeNotifier {
   ApiWorkspaceController({
     this.downloadDirectory,
+    this.teamBundleFileWriter,
+    this.teamBundleWorkFactor = teamBundleKdfIterations,
     SecretStore? secretStore,
     ApiEnvironmentStore? environmentStore,
     OAuth2TokenProvider? oauthTokens,
@@ -45,6 +72,17 @@ class ApiWorkspaceController extends ChangeNotifier {
 
   /// Where Postman exports are written; tests inject a temp directory.
   final String? downloadDirectory;
+
+  /// Optional writer for encrypted team bundles. Tests inject a fake so the
+  /// dialog can be exercised without touching the real Downloads folder.
+  final TeamBundleFileWriter? teamBundleFileWriter;
+
+  /// PBKDF2 work factor for exports. Kept out of the UI; tests lower it to keep
+  /// widget tests fast while production uses [teamBundleKdfIterations].
+  final int teamBundleWorkFactor;
+
+  /// Path of the most recent encrypted bundle export.
+  String? lastTeamBundlePath;
 
   /// Keychain (macOS) or the injected in-memory store elsewhere.
   final SecretStore secretStore;
@@ -756,6 +794,171 @@ class ApiWorkspaceController extends ChangeNotifier {
       return false;
     }
     return saveCollection(collection);
+  }
+
+  /// Build an encrypted team bundle from every collection, or from one
+  /// selected collection, and write it to Downloads (or the injected writer).
+  ///
+  /// Only local collection storage is read: secret variable values are already
+  /// empty in [ApiCollection.toJson], and the bundle never touches Keychain.
+  Future<String> exportTeamBundle({
+    required String passphrase,
+    String? collectionId,
+    String? appVersion,
+  }) async {
+    final selected = collectionId == null
+        ? collections
+        : collections.where((item) => item.id == collectionId).toList();
+    if (selected.isEmpty) {
+      throw const TeamBundleException(
+        'There are no collections to export from this workspace.',
+      );
+    }
+    final envelope = await createTeamBundleEnvelope(
+      collections: selected,
+      appVersion: appVersion ?? htkAppVersion,
+      passphrase: passphrase,
+      iterations: teamBundleWorkFactor,
+    );
+    final fileName = teamBundleFileName(DateTime.now());
+    final writer = teamBundleFileWriter;
+    final path = writer != null
+        ? await writer(fileName, envelope)
+        : _writeTeamBundleFile(fileName, envelope);
+    lastTeamBundlePath = path;
+    _notify();
+    return path;
+  }
+
+  /// Read a pasted envelope or a path, decrypt it and return the previewable
+  /// payload. The caller can pass the same object to [importTeamBundle].
+  Future<TeamBundlePayload> previewTeamBundle({
+    required String source,
+    required String passphrase,
+  }) async {
+    final trimmed = source.trim();
+    if (trimmed.isEmpty) {
+      throw const TeamBundleException(
+        'Paste a team bundle or enter a path to one.',
+      );
+    }
+    var document = trimmed;
+    if (!trimmed.startsWith('{')) {
+      try {
+        document = File(trimmed).readAsStringSync();
+      } on FileSystemException catch (error) {
+        throw TeamBundleException(
+          'Could not read the team bundle at "$trimmed": '
+          '${error.osError?.message ?? error.message}',
+        );
+      }
+    }
+    return decryptTeamBundleEnvelope(document, passphrase: passphrase);
+  }
+
+  /// Merge a decrypted payload into the workspace.
+  ///
+  /// Every collection document is parsed with the normal tolerant reader, so
+  /// comments, settings, auth and metadata survive. If an incoming collection
+  /// id already exists it is replaced with a fresh local id; the original
+  /// collection is never overwritten. Imports use [saveCollection], the same
+  /// path as Postman/OpenAPI/.http imports and manual saves.
+  Future<TeamBundleImportSummary> importTeamBundle(
+    TeamBundlePayload payload,
+  ) async {
+    final warnings = <String>[];
+    final existingIds = {for (final item in collections) item.id};
+    final imported = <ApiCollection>[];
+    var renamed = 0;
+
+    for (final document in payload.collections) {
+      if (document.isEmpty ||
+          (!document.containsKey('name') && !document.containsKey('items'))) {
+        warnings.add('Skipped a collection document without a name or items.');
+        continue;
+      }
+      final parseWarnings = <String>[];
+      final collection = ApiCollection.fromJson(
+        document,
+        warnings: parseWarnings,
+      );
+      final label = collection.name.trim().isEmpty
+          ? 'Untitled collection'
+          : collection.name.trim();
+      for (final warning in parseWarnings) {
+        warnings.add('$label: $warning');
+      }
+      if (collection.id.isEmpty) {
+        collection.id = apiNewId('col');
+      } else if (existingIds.contains(collection.id)) {
+        collection.id = apiNewId('col');
+        renamed++;
+      }
+      existingIds.add(collection.id);
+      imported.add(collection);
+    }
+
+    if (imported.isEmpty) {
+      throw const TeamBundleException(
+        'The team bundle contains no valid collections.',
+      );
+    }
+
+    collections = [...collections, ...imported];
+    for (final collection in imported) {
+      _savedJson.remove(collection.id);
+    }
+    selectedCollectionId = imported.first.id;
+    selectedRequestId = null;
+    selectedFolderId = null;
+    _notify();
+
+    if (!connected) {
+      warnings.add(
+        'Offline: imported collections are local until the daemon reconnects.',
+      );
+    } else {
+      for (final collection in imported) {
+        final saved = await saveCollection(collection);
+        if (!saved) {
+          warnings.add(
+            'Could not save "${collection.name}": '
+            '${collectionsError ?? 'unknown error'}.',
+          );
+        }
+      }
+    }
+
+    importWarnings = warnings;
+    _notify();
+    return TeamBundleImportSummary(
+      added: imported.length,
+      renamed: renamed,
+      collectionNames: [for (final item in imported) item.name],
+      warnings: List.unmodifiable(warnings),
+    );
+  }
+
+  String _writeTeamBundleFile(String fileName, String contents) {
+    final directory = downloadDirectory ?? _defaultDownloadDirectory();
+    final separator = Platform.pathSeparator;
+    var path = '$directory$separator$fileName';
+    if (!fileName.endsWith('.$teamBundleFileExtension')) {
+      path = '$directory$separator$fileName.$teamBundleFileExtension';
+    }
+    var suffix = 0;
+    final base = path;
+    while (File(path).existsSync()) {
+      suffix++;
+      path = base.replaceFirst(
+        '.$teamBundleFileExtension',
+        '-$suffix.$teamBundleFileExtension',
+      );
+    }
+    final file = File(path);
+    file.parent.createSync(recursive: true);
+    file.writeAsStringSync(contents, flush: true);
+    return path;
   }
 
   Future<ApiCollection> createCollection(String name) async {

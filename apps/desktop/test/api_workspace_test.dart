@@ -8,6 +8,7 @@ import 'package:htk_desktop/src/api/api_models.dart';
 import 'package:htk_desktop/src/api/api_workspace.dart';
 import 'package:htk_desktop/src/daemon/htk_client.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart' as proto;
+import 'package:htk_desktop/src/share/team_bundle.dart';
 
 class _FakeApiClient implements CaptureClient {
   _FakeApiClient({List<ApiCollection>? collections}) {
@@ -374,6 +375,84 @@ Content-Type: application/json
       final document = jsonDecode(client.saved.single.document) as Map;
       expect(document['name'], 'payments');
       expect((document['items'] as List).length, 2);
+    },
+  );
+
+  test(
+    'imports a team bundle, renames id collisions and keeps comments',
+    () async {
+      final client = _FakeApiClient(collections: [_collection()]);
+      final controller = ApiWorkspaceController();
+      addTearDown(controller.dispose);
+      controller.setClient(client, connected: true);
+      await controller.loadCollections();
+
+      final incoming = ApiCollection(
+        id: 'col_1',
+        name: 'Team payments',
+        items: [
+          ApiRequest(
+            id: 'req_team',
+            name: 'Retry a payment',
+            spec: ApiRequestSpec(
+              method: 'POST',
+              url: 'https://api.test/v1/payments/1/retry',
+            ),
+            comments: [
+              ApiComment(
+                id: 'cmt_team',
+                author: 'Grace',
+                text: 'Use the shared sandbox key.',
+                createdAt: DateTime.utc(2026, 12, 2, 9),
+              ),
+            ],
+          ),
+        ],
+      ).toJson();
+      final shared = ApiCollection(id: 'col_2', name: 'Shared').toJson();
+      final payload = TeamBundlePayload.fromJson({
+        'format': teamBundleFormatId,
+        'version': teamBundleVersion,
+        'created_at': DateTime.utc(2026, 12, 4).toIso8601String(),
+        'app_version': '0.10.9',
+        'collections': [incoming, shared, <String, dynamic>{}],
+      });
+
+      final summary = await controller.importTeamBundle(payload);
+
+      expect(summary.added, 2);
+      expect(summary.renamed, 1);
+      expect(summary.collectionNames, ['Team payments', 'Shared']);
+      expect(
+        summary.warnings,
+        contains('Skipped a collection document without a name or items.'),
+      );
+      expect(controller.collections, hasLength(3));
+      expect(
+        controller.collections.firstWhere((item) => item.id == 'col_1').name,
+        'Payments',
+      );
+
+      final imported = controller.collections.firstWhere(
+        (item) => item.name == 'Team payments',
+      );
+      expect(imported.id, isNot('col_1'));
+      expect(
+        imported.requests.single.comments.single.text,
+        'Use the shared sandbox key.',
+      );
+      expect(controller.selectedCollectionId, imported.id);
+
+      expect(client.saved, hasLength(2));
+      final saved = client.saved.firstWhere(
+        (document) => document.name == 'Team payments',
+      );
+      final document = jsonDecode(saved.document) as Map;
+      final request = (document['items'] as List).single as Map;
+      final comment = (request['comments'] as List).single as Map;
+      expect(comment['author'], 'Grace');
+      expect(comment['text'], 'Use the shared sandbox key.');
+      expect(comment['created_at'], isNotEmpty);
     },
   );
 

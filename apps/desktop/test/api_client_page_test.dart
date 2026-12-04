@@ -512,6 +512,29 @@ void main() {
     expect(find.byKey(const ValueKey('api-export-status')), findsOneWidget);
   });
 
+  testWidgets('team bundle action opens the encrypted bundle dialog', (
+    tester,
+  ) async {
+    final client = _FakeApiClient(collections: [_seedCollection()]);
+    final controller = await _controller(tester, client);
+    await _pump(tester, _page(controller));
+
+    await _tap(tester, find.byKey(const ValueKey('api-team-bundle')));
+
+    expect(
+      find.byKey(const ValueKey('api-team-bundle-dialog')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('api-team-bundle-tab-export')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('api-team-bundle-tab-import')),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('HTTP file import adds named requests and saves a collection', (
     tester,
   ) async {

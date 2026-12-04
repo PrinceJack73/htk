@@ -34,6 +34,7 @@ import 'grpc_stream_dialog.dart';
 import 'openapi_import_page.dart';
 import 'api_tests_view.dart';
 import 'body_inspector_view.dart';
+import 'team_bundle_dialog.dart';
 
 enum _SidebarTab { collections, history, runner }
 
@@ -137,6 +138,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
   bool _exportBusy = false;
   String? _exportStatus;
   String? _exportError;
+  bool _teamBundleOpen = false;
 
   @override
   void initState() {
@@ -676,6 +678,13 @@ class _ApiClientPageState extends State<ApiClientPage> {
               ),
             ),
           if (_exportOpen) _buildExportOverlay(c),
+          if (_teamBundleOpen)
+            Positioned.fill(
+              child: TeamBundleDialog(
+                controller: widget.controller,
+                onClose: () => setState(() => _teamBundleOpen = false),
+              ),
+            ),
           if (_environmentPanelOpen)
             ApiEnvironmentPanel(
               controller: widget.controller,
@@ -977,6 +986,12 @@ class _ApiClientPageState extends State<ApiClientPage> {
                         _exportError = null;
                         _exportStatus = null;
                       }),
+              ),
+              HtkButton(
+                key: const ValueKey('api-team-bundle'),
+                label: 'Team bundle',
+                icon: HtkIcon.certificate,
+                onPressed: () => setState(() => _teamBundleOpen = true),
               ),
             ],
           ),
