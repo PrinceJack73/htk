@@ -315,21 +315,7 @@ impl ApiClient {
     /// need the complete response before the stream can start. `auto` uses h2.
     pub async fn send_streaming(&self, spec: &RequestSpec) -> Result<ApiStreamHead> {
         let target = split_target(&spec.url)?;
-        if !target.tls {
-            bail!(
-                "streaming responses require an https:// URL (got {})",
-                spec.url
-            );
-        }
-        if !matches!(spec.settings.http_version.as_str(), "auto" | "h2") {
-            bail!(
-                "streaming responses require HTTP/2 (http_version is {:?}); use \"h2\"",
-                spec.settings.http_version
-            );
-        }
-        if matches!(spec.auth, RequestAuth::Digest { .. }) {
-            bail!("digest authentication is not supported for streaming responses");
-        }
+        streaming_preconditions(spec, &target, "streaming responses")?;
 
         let timeout = spec.settings.timeout();
         let hop = Hop::from_spec(spec);
@@ -407,6 +393,136 @@ impl ApiClient {
             redirect_count: 0,
             protocol: "h2",
         })
+    }
+
+    /// Open a bidirectional-streaming request over HTTP/2.
+    ///
+    /// Sends the request HEADERS without END_STREAM and returns the request
+    /// sender plus a pending response. The caller writes DATA as its client
+    /// messages arrive, closes the request with
+    /// [`h2_upstream::StreamingSender::finish`], and streams the response body
+    /// from the result of [`h2_upstream::PendingResponseFuture::head`].
+    ///
+    /// Like [`Self::send_streaming`], this first slice deliberately rejects
+    /// HTTP/1.1, HTTP/3 and insecure URLs. Redirects, Digest retries and
+    /// automatic HTTP/3 discovery all need the complete response before the
+    /// exchange can proceed, and `Content-Encoding` is passed through as
+    /// received rather than decoded. Request cookies, headers and an initial
+    /// `RequestSpec` body are supported; response `Set-Cookie` headers are
+    /// applied through [`Self::store_response_cookies`] once the head arrives.
+    pub async fn send_bidi(&self, spec: &RequestSpec) -> Result<ApiBidiHead> {
+        let target = split_target(&spec.url)?;
+        streaming_preconditions(spec, &target, "bidirectional streaming requests")?;
+
+        let timeout = spec.settings.timeout();
+        let hop = Hop::from_spec(spec);
+        let mut headers = hop.headers.clone();
+        if spec.settings.cookies {
+            if let Some(jar) = &self.cookie_jar {
+                if let Some(cookie) = jar.cookie_header(&spec.context_id, &hop.url) {
+                    merge_cookie_header(&mut headers, &cookie);
+                }
+            }
+        }
+
+        let key = UpstreamKey {
+            tls: target.tls,
+            host: target.host.clone(),
+            port: target.port,
+        };
+        let tls_config = Arc::new(self.tls_config(&[b"h2"], spec.settings.verify_tls)?);
+
+        let mut request = None;
+        if let Some(sender) = self.pool.h2(&key) {
+            match self
+                .send_bidi_request(&sender, &hop, &headers, &target, timeout)
+                .await?
+            {
+                Some(sent) => request = Some(sent),
+                // Nothing was sent; the pooled connection died while idle.
+                None => self.pool.evict_h2(&key),
+            }
+        }
+        let mut request = match request {
+            Some(request) => request,
+            None => {
+                let negotiated = tokio::time::timeout(
+                    timeout,
+                    proxy::connect_negotiated(
+                        &target.host,
+                        target.port,
+                        target.tls,
+                        true,
+                        &tls_config,
+                    ),
+                )
+                .await
+                .map_err(|_| anyhow!("upstream connect timed out"))??;
+                match negotiated {
+                    Negotiated::H2(sender) => {
+                        self.pool.put_h2(key, sender.clone());
+                        self.send_bidi_request(&sender, &hop, &headers, &target, timeout)
+                            .await?
+                            .ok_or_else(|| anyhow!("h2 connection unavailable"))?
+                    }
+                    Negotiated::H1(_) => bail!(
+                        "origin {}:{} did not negotiate HTTP/2",
+                        target.host,
+                        target.port
+                    ),
+                }
+            }
+        };
+
+        // A RequestSpec body is sent ahead of the streamed DATA messages. It is
+        // already bounded by the spec parser's multipart/body limits.
+        if !hop.body.is_empty() {
+            tokio::time::timeout(timeout, request.send_data(Bytes::from(hop.body.clone())))
+                .await
+                .map_err(|_| anyhow!("upstream request body timed out"))?
+                .context("send initial h2 request body")?;
+        }
+
+        let (sender, response) = request.split();
+        Ok(ApiBidiHead {
+            final_url: hop.url,
+            sender,
+            response,
+        })
+    }
+
+    /// Record response cookies from a streaming response head.
+    ///
+    /// Bidirectional streaming learns response headers after [`Self::send_bidi`]
+    /// returns, so the request path cannot store them up front.
+    pub fn store_response_cookies(&self, spec: &RequestSpec, headers: &[(String, String)]) {
+        if spec.settings.cookies {
+            if let Some(jar) = &self.cookie_jar {
+                jar.store_response(&spec.context_id, &spec.url, headers);
+            }
+        }
+    }
+
+    async fn send_bidi_request(
+        &self,
+        sender: &h2::client::SendRequest<Bytes>,
+        hop: &Hop,
+        headers: &[(String, String)],
+        target: &Target,
+        timeout: Duration,
+    ) -> Result<Option<h2_upstream::StreamingRequest>> {
+        // The body arrives as DATA frames, so no content-length is announced.
+        h2_upstream::send_request_streaming(
+            sender,
+            &hop.method,
+            &target.host,
+            target.port,
+            &target.path,
+            headers,
+            None,
+            timeout,
+        )
+        .await
     }
 
     async fn send_once(
@@ -943,6 +1059,34 @@ pub struct ApiStreamHead {
     pub final_url: String,
     pub redirect_count: u32,
     pub protocol: &'static str,
+}
+
+/// Request head of a bidirectional-streaming exchange.
+///
+/// HEADERS have gone out without END_STREAM. The caller writes request DATA
+/// through [`Self::sender`] and awaits the response head through
+/// [`Self::response`]; neither half needs the other to make progress.
+pub struct ApiBidiHead {
+    pub final_url: String,
+    pub sender: h2_upstream::StreamingSender,
+    pub response: h2_upstream::PendingResponseFuture,
+}
+
+/// Shared transport restrictions for streaming requests.
+fn streaming_preconditions(spec: &RequestSpec, target: &Target, what: &str) -> Result<()> {
+    if !target.tls {
+        bail!("{what} require an https:// URL (got {})", spec.url);
+    }
+    if !matches!(spec.settings.http_version.as_str(), "auto" | "h2") {
+        bail!(
+            "{what} require HTTP/2 (http_version is {:?}); use \"h2\"",
+            spec.settings.http_version
+        );
+    }
+    if matches!(spec.auth, RequestAuth::Digest { .. }) {
+        bail!("digest authentication is not supported for {what}");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]

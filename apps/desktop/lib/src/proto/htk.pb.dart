@@ -6828,6 +6828,98 @@ class ApiStreamEvent extends $pb.GeneratedMessage {
   void clearError() => $_clearField(10);
 }
 
+/// One client message of a bidirectional API request. The stream must start
+/// with `open` (carrying the JSON RequestSpec in `document`), may then carry any
+/// number of `data` messages (raw request-body bytes), and ends with `close`.
+/// The daemon ends the request stream when the message stream ends, even
+/// without an explicit `close`.
+class ApiStreamClientMessage extends $pb.GeneratedMessage {
+  factory ApiStreamClientMessage({
+    $core.String? kind,
+    $core.String? document,
+    $core.List<$core.int>? data,
+  }) {
+    final result = ApiStreamClientMessage._();
+    if (kind != null) result.kind = kind;
+    if (document != null) result.document = document;
+    if (data != null) result.data = data;
+    return result;
+  }
+
+  ApiStreamClientMessage._();
+
+  factory ApiStreamClientMessage.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ApiStreamClientMessage()..mergeFromBuffer(data, registry);
+  factory ApiStreamClientMessage.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ApiStreamClientMessage()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'ApiStreamClientMessage',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'htk.v1'),
+      createEmptyInstance: ApiStreamClientMessage.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'kind')
+    ..aOS(2, _omitFieldNames ? '' : 'document')
+    ..a<$core.List<$core.int>>(
+        3, _omitFieldNames ? '' : 'data', $pb.PbFieldType.OY)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ApiStreamClientMessage clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ApiStreamClientMessage copyWith(
+          void Function(ApiStreamClientMessage) updates) =>
+      super.copyWith((message) => updates(message as ApiStreamClientMessage))
+          as ApiStreamClientMessage;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated(
+      'Use ApiStreamClientMessage() / ApiStreamClientMessage.new instead')
+  static ApiStreamClientMessage create() => ApiStreamClientMessage._();
+  static $pb.GeneratedMessage $_createMessage() => ApiStreamClientMessage._();
+  @$core.override
+  ApiStreamClientMessage createEmptyInstance() => ApiStreamClientMessage._();
+  @$core.pragma('dart2js:noInline')
+  static ApiStreamClientMessage getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<ApiStreamClientMessage>(
+          ApiStreamClientMessage.$_createMessage);
+  static ApiStreamClientMessage? _defaultInstance;
+
+  /// `open`, `data` or `close`.
+  @$pb.TagNumber(1)
+  $core.String get kind => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set kind($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasKind() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearKind() => $_clearField(1);
+
+  /// JSON RequestSpec; only read for `open`.
+  @$pb.TagNumber(2)
+  $core.String get document => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set document($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasDocument() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearDocument() => $_clearField(2);
+
+  /// Request-body bytes; only read for `data`.
+  @$pb.TagNumber(3)
+  $core.List<$core.int> get data => $_getN(2);
+  @$pb.TagNumber(3)
+  set data($core.List<$core.int> value) => $_setBytes(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasData() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearData() => $_clearField(3);
+}
+
 class ApiHistoryRequest extends $pb.GeneratedMessage {
   factory ApiHistoryRequest({
     $core.int? offset,

@@ -211,6 +211,11 @@ service CaptureService {
   // First slice: HTTP/2 over HTTPS only; the request body is still buffered.
   // Additive.
   rpc StreamApiRequest(ApiSendRequest) returns (stream ApiStreamEvent);
+  // Execute a bidirectional-streaming request: the client opens the request
+  // with a RequestSpec document, sends DATA messages, then closes its half;
+  // the daemon streams response events as they arrive. First slice: HTTP/2
+  // over HTTPS only. Additive.
+  rpc BidiApiRequest(stream ApiStreamClientMessage) returns (stream ApiStreamEvent);
   rpc ListApiCollections(Empty) returns (ApiCollectionList);
   rpc SaveApiCollection(ApiCollectionDocument) returns (ApiCollectionDocument);
   rpc DeleteApiCollection(ApiDocumentId) returns (Empty);
@@ -773,6 +778,20 @@ message ApiStreamEvent {
   uint32 redirect_count = 8;
   string protocol = 9;
   string error = 10;
+}
+
+// One client message of a bidirectional API request. The stream must start
+// with `open` (carrying the JSON RequestSpec in `document`), may then carry any
+// number of `data` messages (raw request-body bytes), and ends with `close`.
+// The daemon ends the request stream when the message stream ends, even
+// without an explicit `close`.
+message ApiStreamClientMessage {
+  // `open`, `data` or `close`.
+  string kind = 1;
+  // JSON RequestSpec; only read for `open`.
+  string document = 2;
+  // Request-body bytes; only read for `data`.
+  bytes data = 3;
 }
 
 message ApiHistoryRequest {

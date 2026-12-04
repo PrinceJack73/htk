@@ -1869,6 +1869,22 @@ final $typed_data.Uint8List apiStreamEventDescriptor = $convert.base64Decode(
     'bmFsVXJsEiUKDnJlZGlyZWN0X2NvdW50GAggASgNUg1yZWRpcmVjdENvdW50EhoKCHByb3RvY2'
     '9sGAkgASgJUghwcm90b2NvbBIUCgVlcnJvchgKIAEoCVIFZXJyb3I=');
 
+@$core.Deprecated('Use apiStreamClientMessageDescriptor instead')
+const ApiStreamClientMessage$json = {
+  '1': 'ApiStreamClientMessage',
+  '2': [
+    {'1': 'kind', '3': 1, '4': 1, '5': 9, '10': 'kind'},
+    {'1': 'document', '3': 2, '4': 1, '5': 9, '10': 'document'},
+    {'1': 'data', '3': 3, '4': 1, '5': 12, '10': 'data'},
+  ],
+};
+
+/// Descriptor for `ApiStreamClientMessage`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List apiStreamClientMessageDescriptor =
+    $convert.base64Decode(
+        'ChZBcGlTdHJlYW1DbGllbnRNZXNzYWdlEhIKBGtpbmQYASABKAlSBGtpbmQSGgoIZG9jdW1lbn'
+        'QYAiABKAlSCGRvY3VtZW50EhIKBGRhdGEYAyABKAxSBGRhdGE=');
+
 @$core.Deprecated('Use apiHistoryRequestDescriptor instead')
 const ApiHistoryRequest$json = {
   '1': 'ApiHistoryRequest',

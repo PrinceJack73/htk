@@ -29,7 +29,7 @@ pub mod ws;
 pub mod ws_tunnel;
 
 pub use api_client::{
-    ApiClient, ApiResponse, ApiStreamHead, RequestAuth, RequestSettings, RequestSpec,
+    ApiBidiHead, ApiClient, ApiResponse, ApiStreamHead, RequestAuth, RequestSettings, RequestSpec,
     MAX_MULTIPART_BODY_BYTES, MAX_MULTIPART_FILE_BYTES, MAX_RESPONSE_BYTES, MAX_TIMEOUT_MS,
 };
 pub use api_cookie::{CookieJar, MAX_COOKIES_PER_CONTEXT, MAX_COOKIE_BYTES};

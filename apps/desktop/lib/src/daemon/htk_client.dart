@@ -649,6 +649,16 @@ class HtkClient implements CaptureClient {
     );
   }
 
+  /// Execute a bidirectional-streaming API request. The caller writes an
+  /// `open` message (carrying the RequestSpec), any number of `data` messages,
+  /// then `close`; the returned stream carries `headers`, `data`, `trailers`,
+  /// `error` and a terminal `complete` event.
+  Stream<ApiStreamEvent> bidiApiRequest(
+    Stream<ApiStreamClientMessage> messages,
+  ) {
+    return _stub.bidiApiRequest(messages, options: _options);
+  }
+
   @override
   Future<List<ApiCollectionDocument>> listApiCollections() async {
     final response = await _stub.listApiCollections(Empty(), options: _options);

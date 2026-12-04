@@ -416,6 +416,8 @@ impl CaptureService for RemoteCapture {
         Pin<Box<dyn Stream<Item = Result<TunnelData, Status>> + Send + 'static>>;
     type StreamApiRequestStream =
         Pin<Box<dyn Stream<Item = Result<ApiStreamEvent, Status>> + Send + 'static>>;
+    type BidiApiRequestStream =
+        Pin<Box<dyn Stream<Item = Result<ApiStreamEvent, Status>> + Send + 'static>>;
 
     async fn get_status(
         &self,
@@ -628,6 +630,12 @@ impl CaptureService for RemoteCapture {
         &self,
         _request: Request<ApiSendRequest>,
     ) -> Result<Response<Self::StreamApiRequestStream>, Status> {
+        Err(remote_unavailable())
+    }
+    async fn bidi_api_request(
+        &self,
+        _request: Request<tonic::Streaming<htk_proto::v1::ApiStreamClientMessage>>,
+    ) -> Result<Response<Self::BidiApiRequestStream>, Status> {
         Err(remote_unavailable())
     }
     async fn list_api_collections(

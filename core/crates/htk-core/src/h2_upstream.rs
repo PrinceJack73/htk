@@ -166,8 +166,23 @@ pub async fn send_request(
 /// A request whose HEADERS have gone out; DATA and trailers follow as the
 /// client body arrives.
 pub struct StreamingRequest {
-    response: h2::client::ResponseFuture,
+    sender: StreamingSender,
+    response: Option<PendingResponseFuture>,
+}
+
+/// Send half of a streaming request, detached from its response.
+///
+/// A bidirectional client can keep writing DATA while another task waits for
+/// the response head and body. Dropping the sender without [`Self::finish`]
+/// resets the request stream.
+pub struct StreamingSender {
     stream: h2::SendStream<Bytes>,
+}
+
+/// Response half of a streaming request: waits for (and owns) the response
+/// head once the origin answers.
+pub struct PendingResponseFuture {
+    response: h2::client::ResponseFuture,
 }
 
 /// Send only the request HEADERS, leaving the stream open for body DATA.
@@ -206,10 +221,47 @@ pub async fn send_request_streaming(
             return Ok(None);
         }
     };
-    Ok(Some(StreamingRequest { response, stream }))
+    Ok(Some(StreamingRequest {
+        sender: StreamingSender { stream },
+        response: Some(PendingResponseFuture { response }),
+    }))
 }
 
 impl StreamingRequest {
+    /// Send one body chunk, waiting for stream capacity as needed.
+    pub async fn send_data(&mut self, data: Bytes) -> Result<()> {
+        self.sender.send_data(data).await
+    }
+
+    /// Close the request stream (trailers when present) and read the response.
+    pub async fn finish(
+        mut self,
+        trailers: &[(String, String)],
+        timeout: Duration,
+    ) -> Result<PendingResponse> {
+        self.sender.finish(trailers)?;
+        self.response
+            .take()
+            .expect("streaming response future already consumed")
+            .head(timeout)
+            .await
+    }
+
+    /// Split the request into its send and response halves.
+    ///
+    /// The caller owns both: it may write DATA while waiting for the response
+    /// head, then close with [`StreamingSender::finish`].
+    pub fn split(mut self) -> (StreamingSender, PendingResponseFuture) {
+        (
+            self.sender,
+            self.response
+                .take()
+                .expect("streaming response future already consumed"),
+        )
+    }
+}
+
+impl StreamingSender {
     /// Send one body chunk, waiting for stream capacity as needed.
     pub async fn send_data(&mut self, mut data: Bytes) -> Result<()> {
         while !data.is_empty() {
@@ -233,20 +285,22 @@ impl StreamingRequest {
         Ok(())
     }
 
-    /// Close the request stream (trailers when present) and read the response.
-    pub async fn finish(
-        mut self,
-        trailers: &[(String, String)],
-        timeout: Duration,
-    ) -> Result<PendingResponse> {
+    /// Close the request stream (trailers when present), leaving the response
+    /// to be read through the split [`PendingResponseFuture`].
+    pub fn finish(&mut self, trailers: &[(String, String)]) -> Result<()> {
         if trailers.is_empty() {
             self.stream
                 .send_data(Bytes::new(), true)
-                .context("finish h2 request stream")?;
+                .context("finish h2 request stream")
         } else {
-            send_trailers(&mut self.stream, trailers)?;
+            send_trailers(&mut self.stream, trailers)
         }
+    }
+}
 
+impl PendingResponseFuture {
+    /// Wait for the response HEADERS, bounded by `timeout`.
+    pub async fn head(self, timeout: Duration) -> Result<PendingResponse> {
         let response = tokio::time::timeout(timeout, self.response)
             .await
             .map_err(|_| anyhow!("h2 response timed out"))?

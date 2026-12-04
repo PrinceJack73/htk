@@ -41,4 +41,27 @@ mod tests {
         let decoded = ApiStreamEvent::decode(encoded.as_slice()).expect("decode");
         assert_eq!(decoded, event);
     }
+
+    #[test]
+    fn api_stream_client_message_round_trips_stable_fields() {
+        let message = ApiStreamClientMessage {
+            kind: "data".to_string(),
+            document: "{\"method\":\"POST\"}".to_string(),
+            data: b"chunk".to_vec(),
+        };
+
+        let encoded = message.encode_to_vec();
+        let decoded = ApiStreamClientMessage::decode(encoded.as_slice()).expect("decode");
+        assert_eq!(decoded, message);
+
+        let open = ApiStreamClientMessage {
+            kind: "open".to_string(),
+            document: "{\"method\":\"POST\"}".to_string(),
+            data: Vec::new(),
+        };
+        let decoded =
+            ApiStreamClientMessage::decode(open.encode_to_vec().as_slice()).expect("decode");
+        assert_eq!(decoded.kind, "open");
+        assert!(decoded.data.is_empty());
+    }
 }

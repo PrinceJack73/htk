@@ -14,6 +14,7 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
+use bytes::Bytes;
 use htk_core::{
     har, har_import, redact_api_url, redact_request_document, replay, ApiClient, ApiStore,
     CaptureBus, CollectionDocument, Exchange, FrameLimits, HistoryInsert, PairingSessions,
@@ -25,22 +26,22 @@ use htk_proto::v1::{
     capture_service_server::{CaptureService, CaptureServiceServer},
     pairing_service_server::{PairingService, PairingServiceServer},
     ApiCollectionDocument, ApiCollectionList, ApiDocumentId, ApiHistoryEntry, ApiHistoryRequest,
-    ApiHistoryResponse, ApiSendRequest, ApiSendResponse, ApiStreamEvent, BeginPairingRequest,
-    BlobChunk, CaCertificate, CaptureEvent, CaptureStats, ClaimPairingRequest, DaemonStatus,
-    DeleteSessionRequest, Empty, ExchangeCompleted, ExchangeHeaders, ExchangeStarted, ExportFormat,
-    ExportSessionRequest, ExportSessionResponse, Filter, GetBlobRangeRequest, GetRulesRequest,
-    GetSettingsRequest, GetSseEventsRequest, GetSseEventsResponse, Header as ProtoHeader,
-    ImportHarRequest, ListPausedRequest, ListPausedResponse, ListSessionsRequest,
-    ListSessionsResponse, PairedDevice, PairedDeviceList, PairingOffer, PairingResult, PauseAction,
-    PauseDirection, PausedRequest, RemoteAccessRequest, RemoteStatus, RenameSessionRequest,
-    ReplayExchangeRequest, ReplayResult, ResolvePausedRequest, RevokeDeviceRequest, RulesDocument,
-    SearchExchangesRequest, SearchExchangesResponse, SendWebSocketFrameRequest,
-    SendWebSocketFrameResponse, SendWebSocketFramesRequest, SendWebSocketFramesResponse, Session,
-    SessionControlRequest, SessionExchangesRequest, SessionExchangesResponse, SessionState,
-    SetRulesRequest, SetSettingsRequest, SettingsDocument, SseEvent as ProtoSseEvent,
-    StartSessionRequest, StopSessionRequest, StoredExchange, StreamEventsRequest, Timing,
-    TunnelData, UpdateFilterRequest, WebSocketDirection, WebSocketFrame, WebSocketFramesRequest,
-    WebSocketFramesResponse,
+    ApiHistoryResponse, ApiSendRequest, ApiSendResponse, ApiStreamClientMessage, ApiStreamEvent,
+    BeginPairingRequest, BlobChunk, CaCertificate, CaptureEvent, CaptureStats, ClaimPairingRequest,
+    DaemonStatus, DeleteSessionRequest, Empty, ExchangeCompleted, ExchangeHeaders, ExchangeStarted,
+    ExportFormat, ExportSessionRequest, ExportSessionResponse, Filter, GetBlobRangeRequest,
+    GetRulesRequest, GetSettingsRequest, GetSseEventsRequest, GetSseEventsResponse,
+    Header as ProtoHeader, ImportHarRequest, ListPausedRequest, ListPausedResponse,
+    ListSessionsRequest, ListSessionsResponse, PairedDevice, PairedDeviceList, PairingOffer,
+    PairingResult, PauseAction, PauseDirection, PausedRequest, RemoteAccessRequest, RemoteStatus,
+    RenameSessionRequest, ReplayExchangeRequest, ReplayResult, ResolvePausedRequest,
+    RevokeDeviceRequest, RulesDocument, SearchExchangesRequest, SearchExchangesResponse,
+    SendWebSocketFrameRequest, SendWebSocketFrameResponse, SendWebSocketFramesRequest,
+    SendWebSocketFramesResponse, Session, SessionControlRequest, SessionExchangesRequest,
+    SessionExchangesResponse, SessionState, SetRulesRequest, SetSettingsRequest, SettingsDocument,
+    SseEvent as ProtoSseEvent, StartSessionRequest, StopSessionRequest, StoredExchange,
+    StreamEventsRequest, Timing, TunnelData, UpdateFilterRequest, WebSocketDirection,
+    WebSocketFrame, WebSocketFramesRequest, WebSocketFramesResponse,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -50,7 +51,7 @@ use tokio::{
 use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
 use tonic::{
     transport::{server::Router, Server},
-    Request, Response, Status,
+    Request, Response, Status, Streaming,
 };
 
 use crate::{remote::PairingState, settings::SettingsStore};
@@ -908,6 +909,328 @@ async fn run_stream_api_request(
     .await;
 }
 
+fn set_bidi_error(slot: &Mutex<Option<String>>, message: String) {
+    let mut slot = slot.lock().expect("bidi error slot");
+    if slot.is_none() {
+        *slot = Some(message);
+    }
+}
+
+/// Forward client `data` messages to the upstream request stream and close it
+/// when the client sends `close` (or ends its half of the RPC).
+async fn drive_bidi_request(
+    mut inbound: Streaming<ApiStreamClientMessage>,
+    mut sender: htk_core::h2_upstream::StreamingSender,
+    max_body_bytes: usize,
+    initial_bytes: usize,
+    timeout: Duration,
+    timeout_ms: u64,
+    writer_error: Arc<Mutex<Option<String>>>,
+) {
+    let mut sent = initial_bytes;
+    loop {
+        let message = match inbound.message().await {
+            Ok(Some(message)) => message,
+            Ok(None) => {
+                // The client half-closed without an explicit `close`.
+                if let Err(error) = sender.finish(&[]) {
+                    set_bidi_error(&writer_error, format!("finish h2 request stream: {error}"));
+                }
+                return;
+            }
+            Err(status) => {
+                set_bidi_error(&writer_error, format!("read request stream: {status}"));
+                return;
+            }
+        };
+
+        match message.kind.as_str() {
+            "data" => {
+                if message.data.is_empty() {
+                    continue;
+                }
+                if sent.saturating_add(message.data.len()) > max_body_bytes {
+                    set_bidi_error(
+                        &writer_error,
+                        format!(
+                            "request body exceeded the {max_body_bytes} byte limit and was aborted"
+                        ),
+                    );
+                    return;
+                }
+                match tokio::time::timeout(
+                    timeout,
+                    sender.send_data(Bytes::from(message.data.clone())),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        set_bidi_error(&writer_error, format!("send h2 request body: {error:#}"));
+                        return;
+                    }
+                    Err(_) => {
+                        set_bidi_error(
+                            &writer_error,
+                            format!("request body timed out after {timeout_ms} ms"),
+                        );
+                        return;
+                    }
+                }
+                sent += message.data.len();
+            }
+            "close" => {
+                if let Err(error) = sender.finish(&[]) {
+                    set_bidi_error(
+                        &writer_error,
+                        format!("finish h2 request stream: {error:#}"),
+                    );
+                }
+                return;
+            }
+            "open" => {
+                set_bidi_error(
+                    &writer_error,
+                    "unexpected `open` message after the request started".to_string(),
+                );
+                return;
+            }
+            other => {
+                set_bidi_error(
+                    &writer_error,
+                    format!("unexpected client message kind {other:?}"),
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// Stream response events for a bidirectional request until the origin's body
+/// and trailers end, then emit `error` (when needed) and `complete`.
+#[allow(clippy::too_many_arguments)]
+async fn run_bidi_api_response(
+    client: ApiClient,
+    api: Arc<ApiStore>,
+    spec: RequestSpec,
+    document: String,
+    started_at_unix_ms: i64,
+    started: Instant,
+    response: htk_core::h2_upstream::PendingResponseFuture,
+    writer_error: Arc<Mutex<Option<String>>>,
+    sender: mpsc::Sender<Result<ApiStreamEvent, Status>>,
+) {
+    let cap = client.max_response_bytes();
+    let mut status = 0u16;
+    let mut protocol = String::new();
+    let final_url = spec.url.clone();
+    let mut error: Option<String> = None;
+    let mut client_connected = true;
+
+    match response.head(spec.settings.timeout()).await {
+        Ok(head) => {
+            status = head.status;
+            protocol = "h2".to_string();
+            client.store_response_cookies(&spec, &head.headers);
+            let headers = ApiStreamEvent {
+                kind: "headers".to_string(),
+                status: status as u32,
+                headers: to_proto_headers(&head.headers),
+                final_url: final_url.clone(),
+                protocol: protocol.clone(),
+                ..Default::default()
+            };
+            if send_stream_event(&sender, headers).await {
+                let mut body = head.body;
+                let mut total = 0usize;
+                let mut truncated = false;
+                loop {
+                    match tokio::time::timeout(spec.settings.timeout(), body.data()).await {
+                        Ok(Some(Ok(data))) => {
+                            let length = data.len();
+                            if length > 0 {
+                                let take = cap.saturating_sub(total).min(length);
+                                if take > 0 {
+                                    let event = ApiStreamEvent {
+                                        kind: "data".to_string(),
+                                        data: data[..take].to_vec(),
+                                        ..Default::default()
+                                    };
+                                    if !send_stream_event(&sender, event).await {
+                                        client_connected = false;
+                                        break;
+                                    }
+                                    total += take;
+                                }
+                                if take < length {
+                                    truncated = true;
+                                }
+                            }
+                            if let Err(release) = body.flow_control().release_capacity(length) {
+                                error = Some(format!("release h2 flow control: {release}"));
+                                break;
+                            }
+                            if truncated {
+                                break;
+                            }
+                        }
+                        Ok(Some(Err(read))) => {
+                            error = Some(format!("read h2 response body: {read}"));
+                            break;
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            error = Some(format!(
+                                "response body timed out after {} ms",
+                                spec.settings.timeout_ms
+                            ));
+                            break;
+                        }
+                    }
+                }
+                if client_connected && !truncated && error.is_none() {
+                    match htk_core::h2_upstream::read_trailers(&mut body).await {
+                        Ok(trailers) if !trailers.is_empty() => {
+                            let event = ApiStreamEvent {
+                                kind: "trailers".to_string(),
+                                trailers: to_proto_headers(&trailers),
+                                ..Default::default()
+                            };
+                            let _ = send_stream_event(&sender, event).await;
+                        }
+                        Ok(_) => {}
+                        Err(read) => error = Some(format!("{read:#}")),
+                    }
+                }
+                if truncated {
+                    error = Some(format!(
+                        "response body exceeded the {cap} byte limit and was truncated"
+                    ));
+                }
+            }
+        }
+        Err(failure) => error = Some(format!("{failure:#}")),
+    }
+
+    // A writer failure (body cap, reset by the origin, client disconnect) is
+    // more actionable than the transport error it usually causes downstream.
+    if let Some(message) = writer_error.lock().expect("bidi error slot").take() {
+        error = Some(message);
+    }
+
+    let elapsed = started.elapsed();
+    let duration_ms = elapsed.as_millis().min(i64::MAX as u128) as i64;
+    if let Some(message) = &error {
+        let event = ApiStreamEvent {
+            kind: "error".to_string(),
+            status: status as u32,
+            final_url: final_url.clone(),
+            protocol: protocol.clone(),
+            error: message.clone(),
+            ..Default::default()
+        };
+        let _ = send_stream_event(&sender, event).await;
+    }
+    let complete = ApiStreamEvent {
+        kind: "complete".to_string(),
+        status: status as u32,
+        duration_ms,
+        final_url,
+        protocol,
+        error: error.unwrap_or_default(),
+        ..Default::default()
+    };
+    let _ = send_stream_event(&sender, complete).await;
+
+    record_api_history(
+        api,
+        &spec.method,
+        &spec.url,
+        &document,
+        status,
+        elapsed.as_millis() as u64,
+        started_at_unix_ms,
+    )
+    .await;
+}
+
+/// Drive one bidirectional API request: open the upstream stream, then run the
+/// request writer and response reader independently.
+#[allow(clippy::too_many_arguments)]
+async fn run_bidi_api_request(
+    client: ApiClient,
+    api: Arc<ApiStore>,
+    spec: RequestSpec,
+    document: String,
+    started_at_unix_ms: i64,
+    inbound: Streaming<ApiStreamClientMessage>,
+    sender: mpsc::Sender<Result<ApiStreamEvent, Status>>,
+) {
+    let started = Instant::now();
+    let head = match client.send_bidi(&spec).await {
+        Ok(head) => head,
+        Err(failure) => {
+            let message = format!("{failure:#}");
+            let error = ApiStreamEvent {
+                kind: "error".to_string(),
+                final_url: spec.url.clone(),
+                error: message.clone(),
+                ..Default::default()
+            };
+            let _ = send_stream_event(&sender, error).await;
+            let complete = ApiStreamEvent {
+                kind: "complete".to_string(),
+                duration_ms: started.elapsed().as_millis().min(i64::MAX as u128) as i64,
+                final_url: spec.url.clone(),
+                error: message,
+                ..Default::default()
+            };
+            let _ = send_stream_event(&sender, complete).await;
+            record_api_history(
+                api,
+                &spec.method,
+                &spec.url,
+                &document,
+                0,
+                started.elapsed().as_millis() as u64,
+                started_at_unix_ms,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let initial_bytes = spec.body.len();
+    let timeout = spec.settings.timeout();
+    let timeout_ms = spec.settings.timeout_ms;
+    let writer_error = Arc::new(Mutex::new(None::<String>));
+    let writer = tokio::spawn(drive_bidi_request(
+        inbound,
+        head.sender,
+        client.max_body_bytes(),
+        initial_bytes,
+        timeout,
+        timeout_ms,
+        Arc::clone(&writer_error),
+    ));
+
+    run_bidi_api_response(
+        client,
+        api,
+        spec,
+        document,
+        started_at_unix_ms,
+        started,
+        head.response,
+        writer_error,
+        sender,
+    )
+    .await;
+
+    // The response ended; stop accepting further request DATA.
+    writer.abort();
+}
+
 fn to_stored_exchange(exchange: &Exchange) -> StoredExchange {
     StoredExchange {
         id: exchange.id.clone(),
@@ -1057,6 +1380,8 @@ impl CaptureService for Daemon {
     type ProxyTunnelStream =
         Pin<Box<dyn Stream<Item = Result<TunnelData, Status>> + Send + 'static>>;
     type StreamApiRequestStream =
+        Pin<Box<dyn Stream<Item = Result<ApiStreamEvent, Status>> + Send + 'static>>;
+    type BidiApiRequestStream =
         Pin<Box<dyn Stream<Item = Result<ApiStreamEvent, Status>> + Send + 'static>>;
 
     async fn get_status(&self, request: Request<Empty>) -> Result<Response<DaemonStatus>, Status> {
@@ -2008,6 +2333,60 @@ impl CaptureService for Daemon {
             spec,
             document,
             started_at_unix_ms,
+            sender,
+        ));
+        Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+    }
+
+    async fn bidi_api_request(
+        &self,
+        request: Request<Streaming<ApiStreamClientMessage>>,
+    ) -> Result<Response<Self::BidiApiRequestStream>, Status> {
+        self.authorize(&request)?;
+        let mut inbound = request.into_inner();
+
+        // The stream must start with `open`, so the RequestSpec can be parsed
+        // and rejected before any upstream connection is opened. Failures after
+        // this point become `error` events, never RPC failures.
+        let first = inbound
+            .message()
+            .await
+            .map_err(|status| Status::internal(format!("read request stream: {status}")))?;
+        let Some(first) = first else {
+            return Err(Status::invalid_argument(
+                "the request stream must start with an `open` message",
+            ));
+        };
+        if first.kind != "open" {
+            return Err(Status::invalid_argument(format!(
+                "the first client message must be `open` (got {:?})",
+                first.kind
+            )));
+        }
+        let document = first.document;
+        if document.trim().is_empty() {
+            return Err(Status::invalid_argument("request document is required"));
+        }
+        let parse_document = document.clone();
+        let max_body_bytes = self.api_client.max_body_bytes();
+        let spec = tokio::task::spawn_blocking(move || {
+            RequestSpec::parse_with_limits(&parse_document, max_body_bytes)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("request parse task failed: {error}")))?
+        .map_err(|error| Status::invalid_argument(format!("invalid request spec: {error:#}")))?;
+
+        let started_at_unix_ms = chrono::Utc::now().timestamp_millis();
+        let (sender, receiver) = mpsc::channel(32);
+        let client = self.api_client.clone();
+        let api = Arc::clone(&self.api);
+        tokio::spawn(run_bidi_api_request(
+            client,
+            api,
+            spec,
+            document,
+            started_at_unix_ms,
+            inbound,
             sender,
         ));
         Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
@@ -4461,6 +4840,355 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn bidi_api_request_streams_client_data_and_response_events() {
+        htk_core::init_crypto();
+        let dir = test_dir("api-bidi");
+        let ca = Arc::new(htk_core::Ca::load_or_create(&dir.join("ca")).expect("ca"));
+        let certificates =
+            htk_core::ca::load_certificates(&dir.join("ca").join("ca.pem")).expect("roots");
+        let origin_tls = Arc::new(
+            htk_core::ca::client_config_with_extra_roots(&certificates).expect("client tls"),
+        );
+        let (origin, received) = start_bidi_echo_origin(Arc::clone(&ca)).await;
+
+        let (daemon, token, dir) = test_daemon_at(dir, PairingSessions::new(), |daemon| {
+            daemon.api_client = ApiClient::new(
+                Arc::new(htk_core::UpstreamPool::default()),
+                Some(origin_tls),
+            )
+            .with_max_response_bytes(32 * 1024 * 1024);
+        });
+
+        let url = format!("https://127.0.0.1:{}/rpc", origin.port());
+        let document = format!(
+            r#"{{"method":"POST","url":"{url}","headers":{{"content-type":"application/grpc"}},"settings":{{"http_version":"h2"}}}}"#
+        );
+        let messages = vec![
+            ApiStreamClientMessage {
+                kind: "open".to_string(),
+                document: document.clone(),
+                data: Vec::new(),
+            },
+            ApiStreamClientMessage {
+                kind: "data".to_string(),
+                data: b"one".to_vec(),
+                ..Default::default()
+            },
+            ApiStreamClientMessage {
+                kind: "data".to_string(),
+                data: b"two".to_vec(),
+                ..Default::default()
+            },
+            ApiStreamClientMessage {
+                kind: "close".to_string(),
+                ..Default::default()
+            },
+        ];
+        let mut client = start_local_capture_client(Arc::clone(&daemon)).await;
+        let mut stream = client
+            .bidi_api_request(authorized(tokio_stream::iter(messages), &token).expect("authorized"))
+            .await
+            .expect("bidi stream")
+            .into_inner();
+
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("event"));
+        }
+        let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
+        assert_eq!(kinds.first(), Some(&"headers"));
+        assert_eq!(kinds.last(), Some(&"complete"));
+        assert!(kinds.contains(&"data"), "{kinds:?}");
+        assert!(kinds.contains(&"trailers"), "{kinds:?}");
+        assert!(!kinds.contains(&"error"), "{kinds:?}");
+
+        let headers = &events[0];
+        assert_eq!(headers.status, 200);
+        assert_eq!(headers.protocol, "h2");
+        assert_eq!(headers.final_url, url);
+        assert!(headers
+            .headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case("content-type")
+                && header.value.contains("application/grpc")));
+
+        let body: Vec<u8> = events
+            .iter()
+            .filter(|event| event.kind == "data")
+            .flat_map(|event| event.data.clone())
+            .collect();
+        assert_eq!(body, b"onetwo");
+
+        let trailers = events
+            .iter()
+            .find(|event| event.kind == "trailers")
+            .expect("trailers");
+        assert_eq!(
+            trailers
+                .trailers
+                .iter()
+                .find(|header| header.name == "grpc-status")
+                .map(|header| header.value.as_str()),
+            Some("0")
+        );
+
+        let complete = events.last().expect("complete");
+        assert_eq!(complete.status, 200);
+        assert_eq!(complete.protocol, "h2");
+        assert!(complete.error.is_empty());
+        assert_eq!(complete.final_url, url);
+
+        // Every `data` message reached the origin, in order.
+        assert_eq!(
+            received.lock().expect("bidi received").as_slice(),
+            b"onetwo"
+        );
+
+        let history = daemon
+            .list_api_history(authorized(ApiHistoryRequest::default(), &token).expect("authorized"))
+            .await
+            .expect("history")
+            .into_inner();
+        assert_eq!(history.total, 1);
+        assert_eq!(history.entries[0].status, 200);
+        assert_eq!(history.entries[0].method, "POST");
+        assert_eq!(history.entries[0].url, url);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn bidi_api_request_rejects_missing_or_invalid_open_before_streaming() {
+        let (daemon, token, dir) = test_daemon("api-bidi-open");
+        let mut client = start_local_capture_client(Arc::clone(&daemon)).await;
+
+        // Empty request streams must start with `open`.
+        let empty = client
+            .bidi_api_request(
+                authorized(tokio_stream::empty::<ApiStreamClientMessage>(), &token)
+                    .expect("authorized"),
+            )
+            .await
+            .expect_err("empty stream");
+        assert_eq!(empty.code(), tonic::Code::InvalidArgument);
+
+        // A `data` message cannot open the request.
+        let not_open = client
+            .bidi_api_request(
+                authorized(
+                    tokio_stream::iter(vec![ApiStreamClientMessage {
+                        kind: "data".to_string(),
+                        data: b"x".to_vec(),
+                        ..Default::default()
+                    }]),
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect_err("not open");
+        assert_eq!(not_open.code(), tonic::Code::InvalidArgument);
+
+        // Empty and malformed documents are rejected before the upstream opens.
+        for document in [String::new(), "{not json".to_string()] {
+            let failed = client
+                .bidi_api_request(
+                    authorized(
+                        tokio_stream::iter(vec![ApiStreamClientMessage {
+                            kind: "open".to_string(),
+                            document,
+                            data: Vec::new(),
+                        }]),
+                        &token,
+                    )
+                    .expect("authorized"),
+                )
+                .await
+                .expect_err("invalid document");
+            assert_eq!(failed.code(), tonic::Code::InvalidArgument);
+        }
+
+        // Unsupported transports surface as `error` + `complete` events, like
+        // server streaming, because the RPC itself is established.
+        for document in [
+            r#"{"method":"POST","url":"https://127.0.0.1:1/x","settings":{"http_version":"h1"}}"#,
+            r#"{"method":"POST","url":"https://127.0.0.1:1/x","settings":{"http_version":"h3"}}"#,
+            r#"{"method":"POST","url":"http://127.0.0.1:1/x"}"#,
+        ] {
+            let mut stream = client
+                .bidi_api_request(
+                    authorized(
+                        tokio_stream::iter(vec![ApiStreamClientMessage {
+                            kind: "open".to_string(),
+                            document: document.to_string(),
+                            data: Vec::new(),
+                        }]),
+                        &token,
+                    )
+                    .expect("authorized"),
+                )
+                .await
+                .expect("stream")
+                .into_inner();
+            let mut events = Vec::new();
+            while let Some(event) = stream.next().await {
+                events.push(event.expect("event"));
+            }
+            assert_eq!(events[0].kind, "error", "{document}");
+            assert!(!events[0].error.is_empty());
+            let complete = events.last().expect("complete");
+            assert_eq!(complete.kind, "complete");
+            assert_eq!(complete.status, 0);
+            assert!(!complete.error.is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn bidi_api_request_reports_writer_errors_after_the_stream_starts() {
+        htk_core::init_crypto();
+        let dir = test_dir("api-bidi-cap");
+        let ca = Arc::new(htk_core::Ca::load_or_create(&dir.join("ca")).expect("ca"));
+        let certificates =
+            htk_core::ca::load_certificates(&dir.join("ca").join("ca.pem")).expect("roots");
+        let origin_tls = Arc::new(
+            htk_core::ca::client_config_with_extra_roots(&certificates).expect("client tls"),
+        );
+        let (origin, _received) = start_bidi_echo_origin(Arc::clone(&ca)).await;
+
+        let (daemon, token, dir) = test_daemon_at(dir, PairingSessions::new(), |daemon| {
+            daemon.api_client = ApiClient::new(
+                Arc::new(htk_core::UpstreamPool::default()),
+                Some(origin_tls),
+            )
+            .with_max_response_bytes(32 * 1024 * 1024)
+            .with_max_body_bytes(4);
+        });
+
+        let url = format!("https://127.0.0.1:{}/rpc", origin.port());
+        // A short timeout keeps the test fast: the writer aborts the request
+        // before the response can finish, so the reader eventually times out.
+        let document = format!(
+            r#"{{"method":"POST","url":"{url}","settings":{{"http_version":"h2","timeoutMs":250}}}}"#
+        );
+        let messages = vec![
+            ApiStreamClientMessage {
+                kind: "open".to_string(),
+                document,
+                data: Vec::new(),
+            },
+            ApiStreamClientMessage {
+                kind: "data".to_string(),
+                data: b"toolong".to_vec(),
+                ..Default::default()
+            },
+            ApiStreamClientMessage {
+                kind: "close".to_string(),
+                ..Default::default()
+            },
+        ];
+        let mut client = start_local_capture_client(Arc::clone(&daemon)).await;
+        let mut stream = client
+            .bidi_api_request(authorized(tokio_stream::iter(messages), &token).expect("authorized"))
+            .await
+            .expect("stream")
+            .into_inner();
+
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("event"));
+        }
+        let error = events
+            .iter()
+            .find(|event| event.kind == "error")
+            .expect("error event");
+        assert!(
+            error.error.contains("4 byte limit"),
+            "unexpected error: {}",
+            error.error
+        );
+        let complete = events.last().expect("complete");
+        assert_eq!(complete.kind, "complete");
+        assert!(complete.error.contains("4 byte limit"));
+
+        let history = daemon
+            .list_api_history(authorized(ApiHistoryRequest::default(), &token).expect("authorized"))
+            .await
+            .expect("history")
+            .into_inner();
+        assert_eq!(history.total, 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn bidi_api_request_reports_response_errors_mid_stream() {
+        htk_core::init_crypto();
+        let dir = test_dir("api-bidi-reset");
+        let ca = Arc::new(htk_core::Ca::load_or_create(&dir.join("ca")).expect("ca"));
+        let certificates =
+            htk_core::ca::load_certificates(&dir.join("ca").join("ca.pem")).expect("roots");
+        let origin_tls = Arc::new(
+            htk_core::ca::client_config_with_extra_roots(&certificates).expect("client tls"),
+        );
+        let origin = start_bidi_reset_origin(Arc::clone(&ca)).await;
+
+        let (daemon, token, dir) = test_daemon_at(dir, PairingSessions::new(), |daemon| {
+            daemon.api_client = ApiClient::new(
+                Arc::new(htk_core::UpstreamPool::default()),
+                Some(origin_tls),
+            )
+            .with_max_response_bytes(32 * 1024 * 1024);
+        });
+
+        let url = format!("https://127.0.0.1:{}/rpc", origin.port());
+        let document = format!(
+            r#"{{"method":"POST","url":"{url}","settings":{{"http_version":"h2","timeoutMs":2000}}}}"#
+        );
+        let messages = vec![
+            ApiStreamClientMessage {
+                kind: "open".to_string(),
+                document,
+                data: Vec::new(),
+            },
+            ApiStreamClientMessage {
+                kind: "data".to_string(),
+                data: b"request".to_vec(),
+                ..Default::default()
+            },
+            ApiStreamClientMessage {
+                kind: "close".to_string(),
+                ..Default::default()
+            },
+        ];
+        let mut client = start_local_capture_client(Arc::clone(&daemon)).await;
+        let mut stream = client
+            .bidi_api_request(authorized(tokio_stream::iter(messages), &token).expect("authorized"))
+            .await
+            .expect("stream")
+            .into_inner();
+
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("event"));
+        }
+        let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
+        assert_eq!(kinds.first(), Some(&"headers"), "{kinds:?}");
+        assert!(kinds.contains(&"data"), "{kinds:?}");
+        let error = events
+            .iter()
+            .find(|event| event.kind == "error")
+            .expect("error event");
+        assert!(!error.error.is_empty());
+        let complete = events.last().expect("complete");
+        assert_eq!(complete.kind, "complete");
+        assert!(!complete.error.is_empty());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "htk-daemon-{name}-{}-{}",
@@ -4756,6 +5484,152 @@ mod tests {
             }
         });
         addr
+    }
+
+    /// An HTTP/2-over-TLS origin for bidi tests: it answers immediately, echoes
+    /// every request DATA frame back as response DATA, and finishes with gRPC
+    /// trailers once the client half-closes. Returns everything it received.
+    async fn start_bidi_echo_origin(ca: Arc<htk_core::Ca>) -> (SocketAddr, Arc<Mutex<Vec<u8>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bidi origin bind");
+        let addr = listener.local_addr().expect("bidi origin addr");
+        let acceptor = ca
+            .acceptor_for_alpn(Some("127.0.0.1"), &[b"h2"])
+            .expect("bidi origin acceptor");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&received);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let Ok(mut connection) = h2::server::handshake(tls).await else {
+                        return;
+                    };
+                    while let Some(result) = connection.accept().await {
+                        let Ok((request, mut respond)) = result else {
+                            return;
+                        };
+                        let recorded = Arc::clone(&recorded);
+                        tokio::spawn(async move {
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .expect("bidi response");
+                            let Ok(mut send) = respond.send_response(response, false) else {
+                                return;
+                            };
+                            let mut body = request.into_body();
+                            while let Some(chunk) = body.data().await {
+                                let Ok(chunk) = chunk else { break };
+                                recorded
+                                    .lock()
+                                    .expect("bidi received")
+                                    .extend_from_slice(&chunk);
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                                if send.send_data(chunk, false).is_err() {
+                                    return;
+                                }
+                            }
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            let _ = send.send_trailers(trailers);
+                        });
+                    }
+                });
+            }
+        });
+        (addr, received)
+    }
+
+    /// An HTTP/2-over-TLS origin that starts a response, sends one DATA frame
+    /// and then resets the stream, so the bidi reader sees a mid-stream error.
+    async fn start_bidi_reset_origin(ca: Arc<htk_core::Ca>) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("reset origin bind");
+        let addr = listener.local_addr().expect("reset origin addr");
+        let acceptor = ca
+            .acceptor_for_alpn(Some("127.0.0.1"), &[b"h2"])
+            .expect("reset origin acceptor");
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let Ok(mut connection) = h2::server::handshake(tls).await else {
+                        return;
+                    };
+                    while let Some(result) = connection.accept().await {
+                        let Ok((_request, mut respond)) = result else {
+                            return;
+                        };
+                        tokio::spawn(async move {
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .expect("reset response");
+                            let Ok(mut send) = respond.send_response(response, false) else {
+                                return;
+                            };
+                            let _ = send.send_data(bytes::Bytes::from_static(b"partial"), false);
+                            // Give the client a chance to surface the head and
+                            // DATA frame before the reset.
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            send.send_reset(h2::Reason::INTERNAL_ERROR);
+                        });
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// Serve the capture service on a loopback TCP port and return a connected
+    /// client, so bidi tests exercise the real tonic request stream.
+    async fn start_local_capture_client(
+        daemon: Arc<Daemon>,
+    ) -> CaptureServiceClient<tonic::transport::Channel> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("grpc bind");
+        let addr = listener.local_addr().expect("grpc addr");
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(CaptureServiceServer::new((*daemon).clone()))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let mut last = None;
+        for _ in 0..100 {
+            match tonic::transport::Endpoint::from_shared(endpoint.clone())
+                .expect("grpc endpoint")
+                .connect()
+                .await
+            {
+                Ok(channel) => return CaptureServiceClient::new(channel),
+                Err(error) => last = Some(error),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("connect local gRPC server: {last:?}");
     }
 
     /// Start remote access, pair a device over the pinned TLS listener, and

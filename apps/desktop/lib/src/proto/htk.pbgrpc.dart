@@ -256,6 +256,17 @@ class CaptureServiceClient extends $grpc.Client {
         options: options);
   }
 
+  /// Execute a bidirectional-streaming request: the client opens the request
+  /// with a RequestSpec document, sends DATA messages, then closes its half;
+  /// the daemon streams response events as they arrive. First slice: HTTP/2
+  /// over HTTPS only. Additive.
+  $grpc.ResponseStream<$0.ApiStreamEvent> bidiApiRequest(
+    $async.Stream<$0.ApiStreamClientMessage> request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createStreamingCall(_$bidiApiRequest, request, options: options);
+  }
+
   $grpc.ResponseFuture<$0.ApiCollectionList> listApiCollections(
     $0.Empty request, {
     $grpc.CallOptions? options,
@@ -448,6 +459,11 @@ class CaptureServiceClient extends $grpc.Client {
       $grpc.ClientMethod<$0.ApiSendRequest, $0.ApiStreamEvent>(
           '/htk.v1.CaptureService/StreamApiRequest',
           ($0.ApiSendRequest value) => value.writeToBuffer(),
+          $0.ApiStreamEvent.fromBuffer);
+  static final _$bidiApiRequest =
+      $grpc.ClientMethod<$0.ApiStreamClientMessage, $0.ApiStreamEvent>(
+          '/htk.v1.CaptureService/BidiApiRequest',
+          ($0.ApiStreamClientMessage value) => value.writeToBuffer(),
           $0.ApiStreamEvent.fromBuffer);
   static final _$listApiCollections =
       $grpc.ClientMethod<$0.Empty, $0.ApiCollectionList>(
@@ -714,6 +730,15 @@ abstract class CaptureServiceBase extends $grpc.Service {
         true,
         ($core.List<$core.int> value) => $0.ApiSendRequest.fromBuffer(value),
         ($0.ApiStreamEvent value) => value.writeToBuffer()));
+    $addMethod(
+        $grpc.ServiceMethod<$0.ApiStreamClientMessage, $0.ApiStreamEvent>(
+            'BidiApiRequest',
+            bidiApiRequest,
+            true,
+            true,
+            ($core.List<$core.int> value) =>
+                $0.ApiStreamClientMessage.fromBuffer(value),
+            ($0.ApiStreamEvent value) => value.writeToBuffer()));
     $addMethod($grpc.ServiceMethod<$0.Empty, $0.ApiCollectionList>(
         'ListApiCollections',
         listApiCollections_Pre,
@@ -998,6 +1023,9 @@ abstract class CaptureServiceBase extends $grpc.Service {
 
   $async.Stream<$0.ApiStreamEvent> streamApiRequest(
       $grpc.ServiceCall call, $0.ApiSendRequest request);
+
+  $async.Stream<$0.ApiStreamEvent> bidiApiRequest(
+      $grpc.ServiceCall call, $async.Stream<$0.ApiStreamClientMessage> request);
 
   $async.Future<$0.ApiCollectionList> listApiCollections_Pre(
       $grpc.ServiceCall $call, $async.Future<$0.Empty> $request) async {
