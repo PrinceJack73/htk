@@ -56,10 +56,10 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
 - [x] **7a. Browser/DevTools import** — implemented 2026-12-01.
   One-click “Import HAR from clipboard” prefills and auto-imports a DevTools
   HAR; Postman/OpenAPI/HAR imports already existed.
-- [x] **7b. `.http` import** — implemented 2026-12-04.
-  Paste or open a `.http` file; comments, `###` names, `@variables`, headers,
-  multiline bodies and request separators import into a new collection.
-  Insomnia export import remains deferred.
+- [x] **7b. `.http` and Insomnia import** — implemented 2026-12-05.
+  `.http` files, comments, request names, variables, headers, bodies and
+  separators import into a new collection; Insomnia v4 exports map workspaces,
+  folders, requests, environments and common auth with warnings.
 - [x] **8a. JWT/session inspection** — implemented 2026-12-01.
   JWT decode/expiry/claims and request/response cookie attributes in Overview.
 - [x] **8b. Cookie-jar editing and OAuth refresh grant** — implemented 2026-12-04.
@@ -79,7 +79,10 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
 - [x] **GraphQL response validation** — implemented 2026-12-04.
   GraphQL responses are checked for HTTP/JSON/envelope errors, `errors` entries,
   null data and partial success, with a compact summary above the body.
-- [ ] **GraphQL persisted queries and recursive schema validation** — deferred.
+- [x] **GraphQL persisted queries** — implemented 2026-12-05.
+  The GraphQL body accepts an Apollo-style persisted query SHA-256 id and sends
+  the `extensions.persistedQuery` envelope instead of the full query.
+- [ ] **GraphQL recursive schema validation** — deferred.
 - [x] **gRPC `.proto` import + schema-aware decoding** — implemented 2026-12-01.
   Paste a `.proto` (or a path) and choose the root message; field names, scalar
   types, enums, nested messages, maps and packed repeated fields decode in gRPC
@@ -93,9 +96,10 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
   The API page has **gRPC stream**: schema-aware JSON is encoded to protobuf,
   framed, sent as an h2 request, and response DATA is split into gRPC messages
   with headers/trailers and decoded values. The daemon adds `StreamApiRequest`.
-- [ ] **gRPC client/bidirectional streaming** — deferred. The current slice
-  sends one unary request and streams the response; request upload streaming,
-  bidi, redirects, compression and h3 remain follow-ups.
+- [x] **gRPC client/bidirectional streaming** — implemented 2026-12-05.
+  A bidi RPC plus desktop controller/composer sends multiple framed messages,
+  half-closes the send side, and renders streams in both directions. Redirects,
+  compression and h3 remain follow-ups.
 - [x] **AI assist — local explain** — implemented 2026-12-01.
   Overview **Explain** (and the command palette) summarises status, timing,
   likely cause, safe evidence and next checks without a network call. Query
@@ -235,10 +239,10 @@ system proxy just to inspect one request.
   cookie-jar editing (shipped); automatic token rotation (deferred).
 - **Saved views/tags/notes:** pin requests, color-code, save filter presets and
   search queries.
-- **GraphQL:** schema introspection, query autocomplete and envelope
-  validation (shipped); persisted queries/deep schema validation (deferred).
-- **gRPC:** proto import, server reflection and server-streaming invocation
-  (shipped); client/bidirectional streaming (deferred).
+- **GraphQL:** introspection, autocomplete, envelope validation and persisted
+  queries (shipped); deep schema validation (deferred).
+- **gRPC:** proto import, reflection, server-streaming and client/bidirectional
+  streaming (shipped); redirects/compression/h3 (deferred).
 - **AI assist:** local explain and opt-in model provider (shipped),
   model-generated mocks/tests (deferred). Keep local processing the default
   and redact secrets before any remote call.

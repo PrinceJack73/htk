@@ -36,6 +36,7 @@ import '../src/plugins/webview_plugin_hook_runner.dart';
 import 'api_environment_panel.dart';
 import 'api_runner_view.dart';
 import 'graphql_response_summary.dart';
+import 'grpc_bidi_dialog.dart';
 import 'grpc_stream_dialog.dart';
 import 'openapi_import_page.dart';
 import 'api_tests_view.dart';
@@ -150,6 +151,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
   String? _graphqlSchemaError;
   bool _graphqlSchemaBusy = false;
   bool _grpcStreamOpen = false;
+  bool _grpcBidiOpen = false;
 
   // Response validation is synchronous but can decode a large body, so keep
   // the last result until the response, schema or query text changes.
@@ -864,6 +866,14 @@ class _ApiClientPageState extends State<ApiClientPage> {
                 send: widget.controller.streamApiRequest,
                 initialUrl: _url.text,
                 onClose: () => setState(() => _grpcStreamOpen = false),
+              ),
+            ),
+          if (_grpcBidiOpen && widget.controller.client != null)
+            Positioned.fill(
+              child: GrpcBidiDialog(
+                bidiSend: widget.controller.bidiApiRequest,
+                initialUrl: _url.text,
+                onClose: () => setState(() => _grpcBidiOpen = false),
               ),
             ),
           if (_importOpen) _buildImportOverlay(c),
@@ -1907,6 +1917,15 @@ class _ApiClientPageState extends State<ApiClientPage> {
                     icon: HtkIcon.send,
                     onPressed: widget.controller.canStreamApi
                         ? () => setState(() => _grpcStreamOpen = true)
+                        : null,
+                  ),
+                  const SizedBox(width: HtkSpace.x1),
+                  HtkButton(
+                    key: const ValueKey('api-grpc-bidi'),
+                    label: 'gRPC bidi',
+                    icon: HtkIcon.send,
+                    onPressed: widget.controller.canBidiApi
+                        ? () => setState(() => _grpcBidiOpen = true)
                         : null,
                   ),
                 ],

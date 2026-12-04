@@ -180,6 +180,19 @@ class ApiWorkspaceController extends ChangeNotifier {
     return client.streamApiRequest(document);
   }
 
+  /// True when the connected client implements the bidi RPC.
+  bool get canBidiApi => connected && _client is HtkClient;
+
+  Stream<ApiStreamEvent> bidiApiRequest(
+    Stream<ApiStreamClientMessage> messages,
+  ) {
+    final client = _client;
+    if (client is! HtkClient) {
+      throw UnsupportedError('BidiApiRequest is not available');
+    }
+    return client.bidiApiRequest(messages);
+  }
+
   ApiCollection? get selectedCollection {
     final id = selectedCollectionId;
     if (id == null) return null;

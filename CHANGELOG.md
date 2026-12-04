@@ -3,6 +3,22 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.12] — 2026-12-05
+
+### Desktop
+
+- **gRPC client/bidirectional streaming:** a new **gRPC bidi** composer sends
+  multiple schema-encoded, framed messages, supports half-close and renders
+  headers, sent/received messages, trailers, status and errors. The daemon adds
+  `BidiApiRequest` with h2 request streaming.
+- **Insomnia import:** API import now accepts Insomnia v4 exports, including
+  workspaces, folders, requests, base environments, bodies and common auth.
+- **GraphQL persisted queries:** the GraphQL body can send an Apollo-style
+  persisted-query id instead of the full query text.
+
+Redirects, compression and h3 for streaming, and recursive GraphQL schema
+validation remain deferred.
+
 ## [0.10.11] — 2026-12-04
 
 ### Desktop
