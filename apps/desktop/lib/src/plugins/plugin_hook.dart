@@ -1,4 +1,9 @@
-/// The manual plugin-hook contract and the redacted, bounded input builder.
+/// The plugin-hook contract, the redacted exchange input builder and the
+/// shared runner seam.
+///
+/// The same [runPluginHook] seam also executes opt-in API `request` and
+/// `response` transforms (see `plugin_transform.dart`). Those hooks receive
+/// real request/response data rather than the redacted capture input below.
 ///
 /// ## Hook contract
 ///

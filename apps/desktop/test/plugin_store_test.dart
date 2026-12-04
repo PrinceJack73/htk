@@ -133,4 +133,33 @@ void main() {
     ]);
     expect(parsePluginHooks(' , '), isEmpty);
   });
+
+  test('request and response hooks round-trip and validate', () {
+    const plugin = Plugin(
+      id: 'transformer',
+      name: 'Transformer',
+      hooks: ['request', 'response', 'exchange'],
+    );
+    final restored = Plugin.fromJson(plugin.toJson());
+    expect(restored, isNotNull);
+    expect(restored!.hooks, ['request', 'response', 'exchange']);
+    expect(restored.supports(requestHookId), isTrue);
+    expect(restored.supports(responseHookId), isTrue);
+    expect(validatePlugin(restored), isNull);
+
+    expect(validatePlugin(plugin.copyWith(hooks: const ['request'])), isNull);
+    expect(
+      validatePlugin(plugin.copyWith(hooks: const ['onLoad'])),
+      contains('Unknown hook'),
+    );
+  });
+
+  test('unknown stored hooks survive so a newer file is not destroyed', () {
+    final plugin = Plugin.fromJson({
+      'id': 'future',
+      'hooks': ['request', 'future-hook'],
+    });
+    expect(plugin!.hooks, ['request', 'future-hook']);
+    expect(plugin.supports(requestHookId), isTrue);
+  });
 }

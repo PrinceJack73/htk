@@ -14,6 +14,9 @@ import 'package:htk_desktop/src/api/api_models.dart';
 import 'package:htk_desktop/src/api/api_secrets.dart';
 import 'package:htk_desktop/src/api/api_workspace.dart';
 import 'package:htk_desktop/src/daemon/htk_client.dart';
+import 'package:htk_desktop/src/plugins/plugin.dart';
+import 'package:htk_desktop/src/plugins/plugin_hook.dart';
+import 'package:htk_desktop/src/plugins/plugin_store.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart' as proto;
 
 class _FakeApiClient implements CaptureClient {
@@ -126,6 +129,38 @@ class _FakeApiClient implements CaptureClient {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _MemoryPluginStore extends PluginStore {
+  _MemoryPluginStore(this.plugins)
+    : super(path: '/tmp/htk-api-page-plugins.json');
+
+  List<Plugin> plugins;
+
+  @override
+  Future<List<Plugin>> load() async => List.of(plugins);
+
+  @override
+  Future<void> save(List<Plugin> next) async {
+    plugins = List.of(next);
+  }
+}
+
+class _FakePluginRunner extends PluginHookRunner {
+  final List<HookRunRequest> calls = [];
+  final Map<String, HookRunResult> results = {};
+
+  @override
+  Future<HookRunResult> run(
+    HookRunRequest request, {
+    required Duration timeout,
+  }) {
+    calls.add(request);
+    return Future.value(
+      results[request.source] ??
+          const HookRunResult.failure('No fake result configured.'),
+    );
+  }
+}
+
 ApiCollection _seedCollection() => ApiCollection(
   id: 'col_1',
   name: 'Payments',
@@ -141,6 +176,8 @@ ApiCollection _seedCollection() => ApiCollection(
 Widget _page(
   ApiWorkspaceController controller, {
   Size size = const Size(1280, 820),
+  PluginStore? pluginStore,
+  PluginHookRunner? pluginRunner,
 }) => HtkThemeScope(
   brightness: Brightness.dark,
   child: Directionality(
@@ -152,7 +189,12 @@ Widget _page(
         child: SizedBox(
           width: size.width,
           height: size.height,
-          child: ApiClientPage(controller: controller, monacoEnabled: false),
+          child: ApiClientPage(
+            controller: controller,
+            monacoEnabled: false,
+            pluginStore: pluginStore,
+            pluginHookRunner: pluginRunner,
+          ),
         ),
       ),
     ),
@@ -282,6 +324,183 @@ void main() {
     expect(find.text('201'), findsOneWidget);
     expect(find.byKey(const ValueKey('api-response-body')), findsOneWidget);
     expect(find.textContaining('application/json'), findsWidgets);
+  });
+
+  testWidgets('selected plugins transform the request and response on send', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeApiClient(collections: [_seedCollection()]);
+    final requestPlugin = const Plugin(
+      id: 'request-plugin',
+      name: 'Request plugin',
+      source: 'request-source',
+      hooks: ['request'],
+    );
+    final responsePlugin = const Plugin(
+      id: 'response-plugin',
+      name: 'Response plugin',
+      source: 'response-source',
+      hooks: ['response'],
+    );
+    final store = _MemoryPluginStore([
+      requestPlugin,
+      responsePlugin,
+      const Plugin(
+        id: 'disabled-plugin',
+        name: 'Disabled plugin',
+        enabled: false,
+        source: 'disabled-source',
+        hooks: ['request', 'response'],
+      ),
+      const Plugin(
+        id: 'unselected-plugin',
+        name: 'Unselected plugin',
+        source: 'unselected-source',
+        hooks: ['request', 'response'],
+      ),
+    ]);
+    final runner = _FakePluginRunner();
+    runner.results['request-source'] = HookRunResult.success(
+      jsonEncode({
+        'request': {
+          'method': 'POST',
+          'url': 'https://api.test/v1/transformed',
+          'headers': [
+            {'name': 'X-Transformed', 'value': 'yes'},
+          ],
+          'body': {'mode': 'raw', 'text': 'after request plugin'},
+        },
+      }),
+    );
+    runner.results['response-source'] = HookRunResult.success(
+      jsonEncode({
+        'response': {
+          'status': 201,
+          'headers': [
+            {'name': 'content-type', 'value': 'text/plain'},
+          ],
+          'bodyBase64': base64Encode(utf8.encode('after response plugin')),
+        },
+      }),
+    );
+
+    final controller = await _controller(tester, client);
+    controller.selectCollection(controller.collections.single);
+    controller.selectRequest(controller.collections.single.requests.single);
+
+    await _pump(
+      tester,
+      _page(controller, pluginStore: store, pluginRunner: runner),
+    );
+    await _tap(tester, find.byKey(const ValueKey('api-tab-settings')));
+    for (var i = 0; i < 4; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+
+    expect(
+      find.byKey(const ValueKey('api-plugin-request-request-plugin')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('api-plugin-request-disabled-plugin')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey('api-plugin-request-unselected-plugin')),
+      findsOneWidget,
+    );
+
+    await _tap(
+      tester,
+      find.byKey(const ValueKey('api-plugin-request-request-plugin')),
+    );
+    await _tap(
+      tester,
+      find.byKey(const ValueKey('api-plugin-response-response-plugin')),
+    );
+    expect(controller.selectedDraft!.requestPluginIds, ['request-plugin']);
+    expect(controller.selectedDraft!.responsePluginIds, ['response-plugin']);
+
+    await _tap(tester, find.byKey(const ValueKey('api-send')));
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+
+    final sent = jsonDecode(client.lastSendDocument!) as Map;
+    expect(sent['method'], 'POST');
+    expect(sent['url'], 'https://api.test/v1/transformed');
+    expect(sent['headers'], [
+      {'name': 'X-Transformed', 'value': 'yes'},
+    ]);
+    expect(sent['body'], {'mode': 'raw', 'text': 'after request plugin'});
+    expect(sent['settings'], isNotNull);
+    expect(sent['context_id'], 'col_1');
+    expect(sent.containsKey('plugins'), isFalse);
+
+    expect(runner.calls.map((call) => call.source), [
+      'request-source',
+      'response-source',
+    ]);
+    expect(runner.calls.first.hook, requestHookId);
+    expect(runner.calls.last.hook, responseHookId);
+
+    final response = controller.response!;
+    expect(response.status, 201);
+    expect(response.headerValue('content-type'), 'text/plain');
+    expect(utf8.decode(response.body), 'after response plugin');
+    expect(find.text('201'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('api-plugin-transform-status')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('after response plugin'), findsWidgets);
+  });
+
+  testWidgets('a request transform failure is shown in the response area', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeApiClient(collections: [_seedCollection()]);
+    final store = _MemoryPluginStore([
+      const Plugin(
+        id: 'broken',
+        name: 'Broken plugin',
+        source: 'broken-source',
+        hooks: ['request'],
+      ),
+    ]);
+    final runner = _FakePluginRunner()
+      ..results['broken-source'] = const HookRunResult.success('not json');
+    final controller = await _controller(tester, client);
+    controller.selectCollection(controller.collections.single);
+    controller.selectRequest(controller.collections.single.requests.single);
+    final draft = controller.selectedDraft!..requestPluginIds = ['broken'];
+    controller.updateDraft(draft);
+
+    await _pump(
+      tester,
+      _page(controller, pluginStore: store, pluginRunner: runner),
+    );
+    await _tap(tester, find.byKey(const ValueKey('api-send')));
+    for (var i = 0; i < 4; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+
+    expect(runner.calls, hasLength(1));
+    expect(controller.response, isNull);
+    expect(controller.sendError, contains('Broken plugin'));
+    expect(controller.sendError, contains('invalid JSON'));
+    expect(find.byKey(const ValueKey('api-response-error')), findsOneWidget);
+    expect(find.textContaining('invalid JSON'), findsOneWidget);
   });
 
   testWidgets('assertions persist and run after a send', (tester) async {

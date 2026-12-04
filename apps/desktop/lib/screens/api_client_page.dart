@@ -27,6 +27,11 @@ import '../src/editor/monaco_pane.dart';
 import '../src/editor/monaco_variables.dart';
 import '../src/graphql/response_validation.dart';
 import '../src/graphql/schema.dart';
+import '../src/plugins/plugin.dart';
+import '../src/plugins/plugin_hook.dart';
+import '../src/plugins/plugin_store.dart';
+import '../src/plugins/plugin_transform.dart';
+import '../src/plugins/webview_plugin_hook_runner.dart';
 import 'api_environment_panel.dart';
 import 'api_runner_view.dart';
 import 'graphql_response_summary.dart';
@@ -47,12 +52,24 @@ class ApiClientPage extends StatefulWidget {
     super.key,
     required this.controller,
     this.monacoEnabled = true,
+    this.pluginStore,
+    this.pluginHookRunner,
+    this.pluginTransformTimeout = pluginHookDefaultTimeout,
   });
 
   final ApiWorkspaceController controller;
 
   /// Tests disable the WebView-hosted JSON editor.
   final bool monacoEnabled;
+
+  /// Injectable plugin storage. Defaults to `~/.htk/plugins.json`.
+  final PluginStore? pluginStore;
+
+  /// Injectable sandbox. Defaults to the real WebView runner.
+  final PluginHookRunner? pluginHookRunner;
+
+  /// Per-plugin transform budget; tests can shorten it.
+  final Duration pluginTransformTimeout;
 
   @override
   State<ApiClientPage> createState() => _ApiClientPageState();
@@ -140,12 +157,104 @@ class _ApiClientPageState extends State<ApiClientPage> {
   String? _exportError;
   bool _teamBundleOpen = false;
 
+  PluginStore? _ownedPluginStore;
+  PluginHookRunner? _ownedPluginRunner;
+  Future<void>? _pluginsLoad;
+  List<Plugin> _plugins = const [];
+  bool _pluginsLoading = true;
+  String? _pluginsError;
+  String? _pluginTransformStatus;
+
+  PluginStore get _pluginStore =>
+      widget.pluginStore ?? (_ownedPluginStore ??= PluginStore());
+
+  PluginHookRunner get _pluginRunner =>
+      widget.pluginHookRunner ??
+      (_ownedPluginRunner ??= WebViewPluginHookRunner());
+
+  PluginTransformService get _pluginTransforms => PluginTransformService(
+    runner: _pluginRunner,
+    timeout: widget.pluginTransformTimeout,
+  );
+
   @override
   void initState() {
     super.initState();
     widget.controller.addListener(_onWorkspaceChanged);
     unawaited(widget.controller.ensureLoaded());
+    unawaited(_ensurePluginsLoaded());
     _syncFromDraft();
+  }
+
+  Future<void> _ensurePluginsLoaded({bool force = false}) {
+    final existing = _pluginsLoad;
+    if (existing != null && !force) return existing;
+    final future = _loadPlugins();
+    _pluginsLoad = future;
+    return future;
+  }
+
+  Future<void> _loadPlugins() async {
+    if (mounted) {
+      setState(() {
+        _pluginsLoading = true;
+        _pluginsError = null;
+      });
+    }
+    try {
+      final plugins = await _pluginStore.load();
+      if (!mounted) return;
+      setState(() {
+        _plugins = plugins;
+        _pluginsLoading = false;
+        _pluginsError = null;
+      });
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _pluginsLoading = false;
+        _pluginsError = 'Could not read plugins: $error';
+      });
+    }
+  }
+
+  void _openSettingsTab() {
+    setState(() => _builderTab = _BuilderTab.settings);
+    unawaited(_ensurePluginsLoaded(force: true));
+  }
+
+  List<Plugin> _pluginsForHook(String hook) {
+    return [
+      for (final plugin in _plugins)
+        if (plugin.enabled && plugin.supports(hook)) plugin,
+    ]..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+  }
+
+  List<Plugin> _selectedPlugins(List<String> ids, String hook) {
+    final byId = {for (final plugin in _plugins) plugin.id: plugin};
+    final selected = <Plugin>[];
+    for (final id in ids) {
+      final plugin = byId[id];
+      if (plugin == null) {
+        throw PluginTransformException(
+          'Plugin "$id" is selected for this request but is no longer '
+          'available. Open Settings → Plugins and update the selection.',
+        );
+      }
+      if (!plugin.enabled) {
+        throw PluginTransformException(
+          'Plugin "${plugin.name}" is disabled. Re-enable it in Settings → '
+          'Plugins or clear the selection for this request.',
+        );
+      }
+      if (!plugin.supports(hook)) {
+        throw PluginTransformException(
+          'Plugin "${plugin.name}" does not declare the "$hook" hook.',
+        );
+      }
+      selected.add(plugin);
+    }
+    return selected;
   }
 
   @override
@@ -185,6 +294,8 @@ class _ApiClientPageState extends State<ApiClientPage> {
     _importName.dispose();
     _httpImportSource.dispose();
     _httpImportName.dispose();
+    final runner = _ownedPluginRunner;
+    if (runner != null) unawaited(runner.dispose());
     super.dispose();
   }
 
@@ -209,6 +320,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
       _graphqlSchemaError = null;
       _graphqlSchemaBusy = false;
       _monacoKeySuffix = null;
+      _pluginTransformStatus = null;
       _url.text = draft.spec.url;
       _bodyText.text = draft.spec.body.text;
       _username.text = draft.auth.username;
@@ -386,9 +498,62 @@ class _ApiClientPageState extends State<ApiClientPage> {
     final draft = widget.controller.selectedDraft;
     final collection = widget.controller.selectedCollection;
     if (draft == null || collection == null) return;
+    final requestIds = List<String>.of(draft.requestPluginIds);
+    final responseIds = List<String>.of(draft.responsePluginIds);
+    if (requestIds.isNotEmpty || responseIds.isNotEmpty) {
+      await _ensurePluginsLoaded();
+    }
     await _flushBody();
     if (!mounted) return;
-    await widget.controller.send(draft, collection);
+    setState(() {
+      _pluginTransformStatus = requestIds.isEmpty
+          ? null
+          : 'Running ${requestIds.length} request transform(s)…';
+    });
+    try {
+      await widget.controller.send(
+        draft,
+        collection,
+        beforeSend: requestIds.isEmpty
+            ? null
+            : (document) async {
+                final plugins = _selectedPlugins(requestIds, requestHookId);
+                final transformed = await _pluginTransforms.transformRequest(
+                  document: document,
+                  plugins: plugins,
+                );
+                if (mounted) {
+                  setState(() {
+                    _pluginTransformStatus =
+                        'Request transform applied: '
+                        '${plugins.map((plugin) => plugin.name).join(', ')}.';
+                  });
+                }
+                return transformed;
+              },
+        afterResponse: responseIds.isEmpty
+            ? null
+            : (response) async {
+                final plugins = _selectedPlugins(responseIds, responseHookId);
+                final transformed = await _pluginTransforms.transformResponse(
+                  response: response,
+                  plugins: plugins,
+                );
+                if (mounted) {
+                  setState(() {
+                    _pluginTransformStatus =
+                        'Response transform applied: '
+                        '${plugins.map((plugin) => plugin.name).join(', ')}.';
+                  });
+                }
+                return transformed;
+              },
+      );
+    } finally {
+      if (mounted && widget.controller.sendError != null) {
+        setState(() => _pluginTransformStatus = null);
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -607,6 +772,14 @@ class _ApiClientPageState extends State<ApiClientPage> {
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
+    final draft = widget.controller.selectedDraft;
+    final needsPluginSandbox =
+        draft != null &&
+        (draft.requestPluginIds.isNotEmpty ||
+            draft.responsePluginIds.isNotEmpty);
+    final pluginHost = needsPluginSandbox
+        ? _pluginRunner.buildHost(context)
+        : null;
     return ColoredBox(
       color: c.canvas,
       child: Stack(
@@ -689,6 +862,12 @@ class _ApiClientPageState extends State<ApiClientPage> {
             ApiEnvironmentPanel(
               controller: widget.controller,
               onClose: () => setState(() => _environmentPanelOpen = false),
+            ),
+          if (pluginHost != null)
+            Positioned(
+              left: 0,
+              bottom: 0,
+              child: SizedBox(width: 1, height: 1, child: pluginHost),
             ),
           if (_promptTitle != null) _buildPromptOverlay(c),
           if (_deleteAction != null) _buildDeleteDialog(c),
@@ -1674,8 +1853,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
                     key: const ValueKey('api-tab-settings'),
                     label: 'Settings',
                     selected: _builderTab == _BuilderTab.settings,
-                    onTap: () =>
-                        setState(() => _builderTab = _BuilderTab.settings),
+                    onTap: _openSettingsTab,
                   ),
                   const SizedBox(width: HtkSpace.x3),
                   HtkButton(
@@ -2473,6 +2651,10 @@ class _ApiClientPageState extends State<ApiClientPage> {
           ],
         ),
         const SizedBox(height: HtkSpace.x3),
+        const Hairline(),
+        const SizedBox(height: HtkSpace.x3),
+        _buildPluginsSettings(draft, c),
+        const SizedBox(height: HtkSpace.x3),
         Text(
           'Settings travel in the RequestSpec. Timeout 1–600000 ms, '
           'redirects 0–50.',
@@ -2480,6 +2662,169 @@ class _ApiClientPageState extends State<ApiClientPage> {
         ),
       ],
     );
+  }
+
+  Widget _buildPluginsSettings(ApiRequest draft, HtkPalette c) {
+    return Column(
+      key: const ValueKey('api-plugins-settings'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            const HtkLabel('Plugins'),
+            const Spacer(),
+            if (_pluginsLoading)
+              Text(
+                'Loading…',
+                key: const ValueKey('api-plugins-loading'),
+                style: HtkType.numeric.copyWith(color: c.textTertiary),
+              ),
+          ],
+        ),
+        const SizedBox(height: HtkSpace.x1),
+        Text(
+          'Opt-in transforms run local user-authored JavaScript against the '
+          'real request or response, including headers and bodies. Nothing '
+          'runs unless it is selected for this request. The exchange hook '
+          'remains a separate manual action.',
+          key: const ValueKey('api-plugins-note'),
+          style: HtkType.body.copyWith(color: c.textTertiary),
+        ),
+        if (_pluginsError != null) ...[
+          const SizedBox(height: HtkSpace.x1),
+          Text(
+            _pluginsError!,
+            key: const ValueKey('api-plugins-error'),
+            style: HtkType.numeric.copyWith(color: c.danger),
+          ),
+        ],
+        const SizedBox(height: HtkSpace.x2),
+        _buildPluginHookGroup(
+          c,
+          hook: requestHookId,
+          title: 'Request transforms',
+          detail: 'Run in order before the request is sent.',
+          selectedIds: draft.requestPluginIds,
+          onChanged: (id, selected) =>
+              _setPluginSelection(draft, requestHookId, id, selected),
+        ),
+        const SizedBox(height: HtkSpace.x2),
+        _buildPluginHookGroup(
+          c,
+          hook: responseHookId,
+          title: 'Response transforms',
+          detail: 'Run after the response arrives, before assertions.',
+          selectedIds: draft.responsePluginIds,
+          onChanged: (id, selected) =>
+              _setPluginSelection(draft, responseHookId, id, selected),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPluginHookGroup(
+    HtkPalette c, {
+    required String hook,
+    required String title,
+    required String detail,
+    required List<String> selectedIds,
+    required void Function(String id, bool selected) onChanged,
+  }) {
+    final plugins = _pluginsForHook(hook);
+    final availableIds = {for (final plugin in plugins) plugin.id};
+    final missing = [
+      for (final id in selectedIds)
+        if (!availableIds.contains(id)) id,
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(title, style: HtkType.bodyMedium.copyWith(color: c.textSecondary)),
+        const SizedBox(height: 2),
+        Text(detail, style: HtkType.numeric.copyWith(color: c.textTertiary)),
+        const SizedBox(height: HtkSpace.x1),
+        if (!_pluginsLoading && _pluginsError == null && plugins.isEmpty)
+          Text(
+            'No enabled plugin declares the "$hook" hook. Add one in '
+            'Settings → Plugins.',
+            key: ValueKey('api-plugins-empty-$hook'),
+            style: HtkType.body.copyWith(color: c.textTertiary),
+          )
+        else
+          for (final plugin in plugins)
+            Container(
+              key: ValueKey('api-plugin-row-$hook-${plugin.id}'),
+              margin: const EdgeInsets.only(bottom: HtkSpace.x1),
+              padding: const EdgeInsets.symmetric(
+                horizontal: HtkSpace.x2,
+                vertical: 6,
+              ),
+              decoration: BoxDecoration(
+                color: c.canvas,
+                border: Border.all(color: c.hairline),
+                borderRadius: const BorderRadius.all(HtkRadius.control),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          plugin.name,
+                          style: HtkType.body.copyWith(color: c.textPrimary),
+                        ),
+                        if (plugin.description.isNotEmpty)
+                          Text(
+                            plugin.description,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: HtkType.numeric.copyWith(
+                              color: c.textTertiary,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: HtkSpace.x2),
+                  HtkToggle(
+                    key: ValueKey('api-plugin-$hook-${plugin.id}'),
+                    value: selectedIds.contains(plugin.id),
+                    semanticLabel: 'Run ${plugin.name} on $hook',
+                    onChanged: (selected) => onChanged(plugin.id, selected),
+                  ),
+                ],
+              ),
+            ),
+        if (missing.isNotEmpty)
+          Text(
+            'Selected plugin(s) missing or disabled: ${missing.join(', ')}. '
+            'Sending will stop with an error until the selection is cleared.',
+            key: ValueKey('api-plugins-missing-$hook'),
+            style: HtkType.numeric.copyWith(color: c.warn),
+          ),
+      ],
+    );
+  }
+
+  void _setPluginSelection(
+    ApiRequest draft,
+    String hook,
+    String pluginId,
+    bool selected,
+  ) {
+    _mutate((draft) {
+      final ids = hook == requestHookId
+          ? List<String>.of(draft.requestPluginIds)
+          : List<String>.of(draft.responsePluginIds);
+      ids.remove(pluginId);
+      if (selected) ids.add(pluginId);
+      if (hook == requestHookId) {
+        draft.requestPluginIds = ids;
+      } else {
+        draft.responsePluginIds = ids;
+      }
+    });
   }
 
   Widget _labelledField(
@@ -2642,6 +2987,14 @@ class _ApiClientPageState extends State<ApiClientPage> {
             ),
           ),
           const Hairline(),
+          if (_pluginTransformStatus != null &&
+              !controller.sending &&
+              controller.sendError == null)
+            _InlineNotice(
+              key: const ValueKey('api-plugin-transform-status'),
+              color: c.info,
+              text: _pluginTransformStatus!,
+            ),
           if (controller.sending)
             Expanded(
               child: Center(

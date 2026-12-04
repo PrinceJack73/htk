@@ -1,16 +1,26 @@
 /// A user-authored JavaScript hook, stored locally under `~/.htk/plugins.json`.
 ///
-/// Automatic interception is intentionally not wired up yet: this first slice
-/// only lets the user manage plugins and run the `exchange` hook manually
-/// against the selected capture.
+/// The `exchange` hook is run manually against a selected capture. The
+/// `request` and `response` hooks are opt-in per API request: they are only
+/// executed when the request document explicitly selects that plugin.
 library;
 
-/// The only hook id implemented in this slice.
+/// Manual exchange inspection hook.
 const String exchangeHookId = 'exchange';
 
+/// API request transform hook, selected per request.
+const String requestHookId = 'request';
+
+/// API response transform hook, selected per request.
+const String responseHookId = 'response';
+
 /// Hook ids understood by the runner. An unknown id is preserved in storage but
-/// cannot be selected in the manual runner.
-const Set<String> knownHookIds = {exchangeHookId};
+/// cannot be selected in the manual runner or per-request transform UI.
+const Set<String> knownHookIds = {
+  exchangeHookId,
+  requestHookId,
+  responseHookId,
+};
 
 /// A plugin is plain data so it can be round-tripped through JSON without a
 /// daemon and edited by hand if necessary.
@@ -34,7 +44,8 @@ class Plugin {
   /// JavaScript evaluated inside the sandboxed runner page.
   final String source;
 
-  /// Hook ids this plugin declares, e.g. `['exchange']`.
+  /// Hook ids this plugin declares, e.g. `['exchange']`, `['request']` or
+  /// `['request', 'response']`.
   final List<String> hooks;
 
   bool supports(String hook) => hooks.contains(hook);
@@ -127,7 +138,7 @@ String? validatePlugin(Plugin plugin) {
   if (plugin.name.trim().isEmpty) return 'Name is required.';
   if (plugin.hooks.isEmpty) return 'Add at least one hook id.';
   if (plugin.hooks.any((hook) => !knownHookIds.contains(hook))) {
-    return 'Only the "exchange" hook is available in this build.';
+    return 'Unknown hook. Available hooks: exchange, request, response.';
   }
   return null;
 }

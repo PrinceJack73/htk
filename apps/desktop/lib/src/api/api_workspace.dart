@@ -1228,7 +1228,24 @@ class ApiWorkspaceController extends ChangeNotifier {
   // Send
   // -------------------------------------------------------------------------
 
-  Future<void> send(ApiRequest draft, ApiCollection collection) async {
+  /// Send one request.
+  ///
+  /// [beforeSend] receives the exact parsed RequestSpec that would be sent and
+  /// returns the document to send instead. [afterResponse] receives the decoded
+  /// daemon response before assertions, extraction and display; its return
+  /// value is what the UI records in [response] and evaluates.
+  ///
+  /// History is written by the daemon from the wire request and the real
+  /// response. A request transform is therefore the document recorded in
+  /// history, while a response transform only affects the local result shown
+  /// and evaluated by this app.
+  Future<void> send(
+    ApiRequest draft,
+    ApiCollection collection, {
+    Future<Map<String, dynamic>> Function(Map<String, dynamic> document)?
+    beforeSend,
+    Future<ApiResponseView> Function(ApiResponseView response)? afterResponse,
+  }) async {
     final client = _client;
     if (client == null || !_connected) {
       sendError = 'Connect to the daemon to send requests.';
@@ -1249,9 +1266,14 @@ class ApiWorkspaceController extends ChangeNotifier {
     variableWarnings = const [];
     _notify();
     try {
-      final document = jsonEncode(await buildSendDocument(draft, collection));
-      final result = await client.sendApiRequest(document);
-      response = ApiResponseView.fromProto(result);
+      var document = await buildSendDocument(draft, collection);
+      if (beforeSend != null) document = await beforeSend(document);
+      final result = await client.sendApiRequest(jsonEncode(document));
+      var nextResponse = ApiResponseView.fromProto(result);
+      if (afterResponse != null) {
+        nextResponse = await afterResponse(nextResponse);
+      }
+      response = nextResponse;
       final contentType = response!.headerValue('content-type');
       testResults = evaluateApiAssertions(
         draft.tests,

@@ -237,6 +237,65 @@ void main() {
     });
   });
 
+  group('per-request plugin selection', () {
+    test('round-trips request and response plugin ids', () {
+      final request = ApiRequest(
+        id: 'req_plugins',
+        name: 'Transformed',
+        spec: ApiRequestSpec(url: 'https://api.test/v1/items'),
+        requestPluginIds: ['sign', 'rewrite'],
+        responsePluginIds: ['unwrap'],
+      );
+
+      final document = request.toJson();
+      expect(document['plugins'], {
+        'request': ['sign', 'rewrite'],
+        'response': ['unwrap'],
+      });
+
+      final restored = ApiRequest.fromJson(document);
+      expect(restored.requestPluginIds, ['sign', 'rewrite']);
+      expect(restored.responsePluginIds, ['unwrap']);
+      expect(restored.copy().requestPluginIds, ['sign', 'rewrite']);
+      expect(restored.copy().responsePluginIds, ['unwrap']);
+    });
+
+    test('old documents default to no automatic transforms', () {
+      final request = ApiRequest.fromJson({
+        'name': 'Legacy',
+        'method': 'GET',
+        'url': 'https://api.test/legacy',
+      });
+      expect(request.requestPluginIds, isEmpty);
+      expect(request.responsePluginIds, isEmpty);
+    });
+
+    test('tolerates malformed selection lists and duplicates', () {
+      final request = ApiRequest.fromJson({
+        'name': 'Messy',
+        'method': 'GET',
+        'url': 'https://api.test/messy',
+        'plugins': {
+          'request': ['a', 'a', '', 7, 'b'],
+          'response': 'not-a-list',
+        },
+      });
+      expect(request.requestPluginIds, ['a', 'b']);
+      expect(request.responsePluginIds, isEmpty);
+    });
+
+    test('does not leak plugin selection into the wire document', () {
+      final request = ApiRequest(
+        spec: ApiRequestSpec(url: 'https://api.test/v1/items'),
+        requestPluginIds: const ['sign'],
+        responsePluginIds: const ['unwrap'],
+      );
+      final wire = request.toSendJson();
+      expect(wire.containsKey('plugins'), isFalse);
+      expect(wire.keys, isNot(contains('request_plugins')));
+    });
+  });
+
   test('collection tree helpers find, replace and remove nodes', () {
     final collection = ApiCollection(
       items: [

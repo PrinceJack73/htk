@@ -1177,6 +1177,21 @@ Map<int, String> apiExtractionErrors(List<ApiExtraction> rows) {
   return errors;
 }
 
+/// Tolerant reader for a per-request plugin id list. Empty, non-string and
+/// duplicate entries are dropped so a hand-edited document cannot make the
+/// same plugin run twice.
+List<String> _parsePluginIds(Object? raw) {
+  final ids = <String>[];
+  final seen = <String>{};
+  for (final item in _list(raw)) {
+    if (item is! String) continue;
+    final id = item.trim();
+    if (id.isEmpty || !seen.add(id)) continue;
+    ids.add(id);
+  }
+  return ids;
+}
+
 /// One request inside a collection (folder or root).
 class ApiRequest extends ApiItem {
   ApiRequest({
@@ -1189,6 +1204,8 @@ class ApiRequest extends ApiItem {
     List<ApiAssertion>? tests,
     List<ApiExtraction>? extract,
     List<ApiComment>? comments,
+    List<String>? requestPluginIds,
+    List<String>? responsePluginIds,
   }) : id = id ?? apiNewId('req'),
        spec = spec ?? ApiRequestSpec(),
        params = params ?? [],
@@ -1196,7 +1213,9 @@ class ApiRequest extends ApiItem {
        variables = variables ?? [],
        tests = tests ?? [],
        extract = extract ?? [],
-       comments = comments ?? [];
+       comments = comments ?? [],
+       requestPluginIds = requestPluginIds ?? [],
+       responsePluginIds = responsePluginIds ?? [];
 
   @override
   final String id;
@@ -1221,6 +1240,15 @@ class ApiRequest extends ApiItem {
   /// Portable team notes. Metadata only; never sent with the request.
   List<ApiComment> comments;
 
+  /// Plugin ids explicitly opted in to transform the outgoing request.
+  ///
+  /// Order is the execution order. Empty means no automatic request transform;
+  /// the manual `exchange` runner is unaffected.
+  List<String> requestPluginIds;
+
+  /// Plugin ids explicitly opted in to transform the response after a send.
+  List<String> responsePluginIds;
+
   ApiRequest copy() => ApiRequest(
     id: id,
     name: name,
@@ -1231,6 +1259,8 @@ class ApiRequest extends ApiItem {
     tests: [for (final test in tests) test.copy()],
     extract: [for (final row in extract) row.copy()],
     comments: [for (final comment in comments) comment.copy()],
+    requestPluginIds: List.of(requestPluginIds),
+    responsePluginIds: List.of(responsePluginIds),
   );
 
   @override
@@ -1245,6 +1275,7 @@ class ApiRequest extends ApiItem {
     'tests': [for (final test in tests) test.toJson()],
     'extract': [for (final row in extract) row.toJson()],
     'comments': [for (final comment in comments) comment.toJson()],
+    'plugins': {'request': requestPluginIds, 'response': responsePluginIds},
   };
 
   /// The exact JSON sent to `SendApiRequest`.
@@ -1359,6 +1390,12 @@ class ApiRequest extends ApiItem {
             ApiExtraction.fromJson(row, warnings: warnings),
       ],
       comments: _parseComments(map['comments'], warnings),
+      requestPluginIds: _parsePluginIds(
+        _map(map['plugins'])['request'] ?? map['request_plugins'],
+      ),
+      responsePluginIds: _parsePluginIds(
+        _map(map['plugins'])['response'] ?? map['response_plugins'],
+      ),
     );
   }
 

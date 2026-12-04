@@ -182,7 +182,7 @@ void main() {
     );
     await tester.enterText(
       find.byKey(const ValueKey('plugin-form-hooks')),
-      'response',
+      'onLoad',
     );
     await _tap(tester, find.byKey(const ValueKey('plugin-form-save')));
 

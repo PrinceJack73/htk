@@ -219,8 +219,9 @@ class _PluginsSectionState extends State<PluginsSection> {
         ),
         const SizedBox(height: 4),
         Text(
-          'Local JavaScript hooks. Run one manually from the command palette '
-          'or an exchange; automatic interception is not enabled yet. '
+          'Local JavaScript hooks. The exchange hook runs manually from the '
+          'command palette. Request and response hooks must be enabled '
+          'explicitly in each API request\'s Settings tab. '
           'Settings live in ${widget.store.path}.',
           style: HtkType.body.copyWith(color: c.textTertiary),
         ),
@@ -246,7 +247,8 @@ class _PluginsSectionState extends State<PluginsSection> {
         if (!_loading && _plugins.isEmpty) ...[
           const SizedBox(height: HtkSpace.x3),
           Text(
-            'No plugins yet. Add one to try a manual exchange hook.',
+            'No plugins yet. Add one to try a manual exchange hook or opt in '
+            'to request/response transforms per API request.',
             key: const ValueKey('plugins-empty'),
             style: HtkType.body.copyWith(color: c.textTertiary),
           ),
@@ -302,7 +304,7 @@ class _PluginsSectionState extends State<PluginsSection> {
             inputKey: const ValueKey('plugin-form-hooks'),
             label: 'Hooks',
             controller: _hooks,
-            hint: 'Comma or space separated; this build supports exchange',
+            hint: 'Comma or space separated: exchange, request, response',
           ),
           _ToggleRow(
             key: const ValueKey('plugin-form-enabled'),
@@ -316,9 +318,10 @@ class _PluginsSectionState extends State<PluginsSection> {
           const SizedBox(height: 4),
           Text(
             'Define async function hook(input) { ... } or assign '
-            'window.hook = async (input) => ... . Return a string or any '
-            'JSON value. Input headers and bodies are redacted and size-capped; '
-            'network access is blocked best-effort.',
+            'window.hook = async (input) => ... . Exchange hooks return a '
+            'string or JSON value. Request/response hooks must return a JSON '
+            'object. Exchange input is redacted; API transforms receive real '
+            'request/response data. Network access is blocked best-effort.',
             style: HtkType.numeric.copyWith(color: c.textTertiary),
           ),
           const SizedBox(height: HtkSpace.x1),
