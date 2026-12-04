@@ -313,6 +313,62 @@ void main() {
     expect(find.text('1 passed / 0 failed'), findsOneWidget);
   });
 
+  testWidgets('adds and deletes team comments and saves them', (tester) async {
+    final client = _FakeApiClient(collections: [_seedCollection()]);
+    final controller = await _controller(tester, client);
+    controller.selectCollection(controller.collections.single);
+    controller.selectRequest(controller.collections.single.requests.single);
+
+    await _pump(tester, _page(controller));
+    await _tap(tester, find.byKey(const ValueKey('api-tab-comments')));
+
+    expect(find.byKey(const ValueKey('api-comments-empty')), findsOneWidget);
+    expect(find.byKey(const ValueKey('api-comment-author')), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('api-comment-input')),
+      'Please add a retry note.',
+    );
+    await tester.pump();
+    await _tap(tester, find.byKey(const ValueKey('api-comment-add')));
+    await tester.pump();
+
+    final draft = controller.selectedDraft!;
+    expect(draft.comments, hasLength(1));
+    expect(draft.comments.single.text, 'Please add a retry note.');
+    expect(draft.comments.single.author, isNotEmpty);
+    expect(find.text('Please add a retry note.'), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('api-comment-input')),
+      'Second comment',
+    );
+    await tester.pump();
+    await _tap(tester, find.byKey(const ValueKey('api-comment-add')));
+    await tester.pump();
+    expect(draft.comments, hasLength(2));
+
+    await _tap(
+      tester,
+      find.byKey(ValueKey('api-comment-delete-${draft.comments.first.id}')),
+    );
+    await tester.pump();
+    expect(draft.comments, hasLength(1));
+    expect(draft.comments.single.text, 'Second comment');
+    expect(find.text('Please add a retry note.'), findsNothing);
+
+    await _tap(tester, find.byKey(const ValueKey('api-save')));
+    await tester.pump();
+
+    final saved = jsonDecode(client.saved.last.document) as Map;
+    final savedComments =
+        ((saved['items'] as List).single as Map)['comments'] as List;
+    expect(savedComments, hasLength(1));
+    expect(savedComments.single['text'], 'Second comment');
+    expect(savedComments.single['author'], isNotEmpty);
+    expect(savedComments.single['created_at'], isNotEmpty);
+  });
+
   testWidgets('new-collection prompt starts with the full name selected', (
     tester,
   ) async {

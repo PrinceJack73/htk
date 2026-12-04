@@ -257,4 +257,102 @@ void main() {
     expect(collection.removeItem('r'), isTrue);
     expect(collection.findRequest('r'), isNull);
   });
+
+  group('team comments', () {
+    test('round-trips comments through the request and collection JSON', () {
+      final createdAt = DateTime.utc(2026, 12, 4, 10, 30);
+      final collection = ApiCollection(
+        id: 'col_notes',
+        name: 'Notes',
+        items: [
+          ApiRequest(
+            id: 'req_notes',
+            name: 'Retry me',
+            spec: ApiRequestSpec(
+              method: 'POST',
+              url: 'https://api.test/v1/retry',
+            ),
+            comments: [
+              ApiComment(
+                id: 'cmt_1',
+                author: 'Ada',
+                text: 'Please check the retry budget.',
+                createdAt: createdAt,
+              ),
+              ApiComment(
+                id: 'cmt_2',
+                author: 'Grace',
+                text: 'Second note',
+                createdAt: DateTime.utc(2026, 12, 4, 11),
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final decoded =
+          jsonDecode(collection.toJsonString()) as Map<String, dynamic>;
+      final request = (decoded['items'] as List).single as Map;
+      expect((request['comments'] as List).length, 2);
+      expect(request['comments'][0]['author'], 'Ada');
+      expect(request['comments'][0]['created_at'], '2026-12-04T10:30:00.000Z');
+
+      final parsed = ApiCollection.fromJsonString(collection.toJsonString());
+      final comments = parsed.requests.single.comments;
+      expect(comments.map((comment) => comment.id), ['cmt_1', 'cmt_2']);
+      expect(comments.first.author, 'Ada');
+      expect(comments.first.text, 'Please check the retry budget.');
+      expect(comments.first.createdAt.toUtc(), createdAt);
+    });
+
+    test('old documents without comments stay valid', () {
+      final request = ApiRequest.fromJson({
+        'name': 'Legacy',
+        'method': 'GET',
+        'url': 'https://api.test/legacy',
+      });
+      expect(request.comments, isEmpty);
+      expect(request.toJson()['comments'], isEmpty);
+    });
+
+    test('accepts ISO and epoch timestamps and skips empty rows', () {
+      final warnings = <String>[];
+      final request = ApiRequest.fromJson({
+        'name': 'Mixed',
+        'method': 'GET',
+        'url': 'https://api.test/mixed',
+        'comments': [
+          {
+            'author': 'Ada',
+            'text': 'ISO',
+            'created_at': '2026-12-04T10:30:00Z',
+          },
+          {
+            'author': 'Grace',
+            'text': 'Epoch seconds',
+            'created_at': 1764844200,
+          },
+          {'author': 'Nobody', 'text': ''},
+          'not a comment',
+        ],
+      }, warnings: warnings);
+
+      expect(request.comments.length, 2);
+      expect(
+        request.comments.first.createdAt.toUtc(),
+        DateTime.utc(2026, 12, 4, 10, 30),
+      );
+      expect(request.comments.last.createdAt.isUtc, isTrue);
+      expect(warnings.join('\n'), contains('empty request comment'));
+    });
+
+    test('comments are metadata and never sent with the request', () {
+      final request = ApiRequest(
+        comments: [ApiComment(author: 'Ada', text: 'Do not send me')],
+      );
+      final sent = request.toSendJson();
+      expect(sent.containsKey('comments'), isFalse);
+      expect(jsonEncode(sent), isNot(contains('Do not send me')));
+    });
+  });
 }

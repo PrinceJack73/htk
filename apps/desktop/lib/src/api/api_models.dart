@@ -860,6 +860,97 @@ class ApiSettings {
 }
 
 // ---------------------------------------------------------------------------
+// Team comments
+// ---------------------------------------------------------------------------
+
+/// One portable team note attached to a request.
+///
+/// Comments are saved inside the collection document, so they travel with
+/// exports/imports and redacted share reports. They are never part of the
+/// request sent to the daemon.
+class ApiComment {
+  ApiComment({
+    String? id,
+    this.author = '',
+    this.text = '',
+    DateTime? createdAt,
+  }) : id = id ?? apiNewId('cmt'),
+       createdAt = createdAt ?? DateTime.now();
+
+  final String id;
+  String author;
+  String text;
+  DateTime createdAt;
+
+  ApiComment copy() =>
+      ApiComment(id: id, author: author, text: text, createdAt: createdAt);
+
+  /// `created_at` is UTC ISO-8601 so the document is readable and portable.
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'author': author,
+    'text': text,
+    'created_at': createdAt.toUtc().toIso8601String(),
+  };
+
+  factory ApiComment.fromJson(Object? raw, {List<String>? warnings}) {
+    final map = _map(raw);
+    if (map.isEmpty) {
+      warnings?.add('Skipped an empty request comment.');
+    }
+    final created =
+        _commentTime(
+          map['created_at'] ??
+              map['createdAt'] ??
+              map['timestamp'] ??
+              map['created_at_ms'] ??
+              map['created_at_epoch'],
+        ) ??
+        DateTime.now();
+    return ApiComment(
+      id: _nullableString(map['id']),
+      author: _string(map['author'] ?? map['user'] ?? map['created_by']),
+      text: _string(map['text'] ?? map['comment'] ?? map['body']),
+      createdAt: created,
+    );
+  }
+}
+
+/// Tolerant ISO/epoch reader. Epoch values below ~1e11 are treated as seconds
+/// and larger values as milliseconds.
+DateTime? _commentTime(Object? value) {
+  if (value == null) return null;
+  if (value is num) return _commentEpoch(value);
+  final text = '$value'.trim();
+  if (text.isEmpty) return null;
+  final parsed = DateTime.tryParse(text);
+  if (parsed != null) return parsed;
+  final numeric = num.tryParse(text);
+  return numeric == null ? null : _commentEpoch(numeric);
+}
+
+DateTime _commentEpoch(num value) {
+  final millis = value.abs() < 100000000000
+      ? (value * 1000).round()
+      : value.round();
+  return DateTime.fromMillisecondsSinceEpoch(millis, isUtc: true);
+}
+
+List<ApiComment> _parseComments(Object? raw, List<String>? warnings) {
+  final comments = <ApiComment>[];
+  for (final item in _list(raw)) {
+    final map = _map(item);
+    final text = _string(map['text'] ?? map['comment'] ?? map['body']);
+    if (map.isEmpty || text.trim().isEmpty) {
+      warnings?.add('Skipped an empty request comment.');
+      continue;
+    }
+    comments.add(ApiComment.fromJson(map, warnings: warnings));
+  }
+  return comments;
+}
+
+// ---------------------------------------------------------------------------
 // Request spec and request nodes
 // ---------------------------------------------------------------------------
 
@@ -1097,13 +1188,15 @@ class ApiRequest extends ApiItem {
     List<ApiVariable>? variables,
     List<ApiAssertion>? tests,
     List<ApiExtraction>? extract,
+    List<ApiComment>? comments,
   }) : id = id ?? apiNewId('req'),
        spec = spec ?? ApiRequestSpec(),
        params = params ?? [],
        auth = auth ?? ApiAuth(),
        variables = variables ?? [],
        tests = tests ?? [],
-       extract = extract ?? [];
+       extract = extract ?? [],
+       comments = comments ?? [];
 
   @override
   final String id;
@@ -1125,6 +1218,9 @@ class ApiRequest extends ApiItem {
   /// Chained-variable rules evaluated after the assertions.
   List<ApiExtraction> extract;
 
+  /// Portable team notes. Metadata only; never sent with the request.
+  List<ApiComment> comments;
+
   ApiRequest copy() => ApiRequest(
     id: id,
     name: name,
@@ -1134,6 +1230,7 @@ class ApiRequest extends ApiItem {
     variables: [for (final variable in variables) variable.copy()],
     tests: [for (final test in tests) test.copy()],
     extract: [for (final row in extract) row.copy()],
+    comments: [for (final comment in comments) comment.copy()],
   );
 
   @override
@@ -1147,6 +1244,7 @@ class ApiRequest extends ApiItem {
     'variables': [for (final variable in variables) variable.toJson()],
     'tests': [for (final test in tests) test.toJson()],
     'extract': [for (final row in extract) row.toJson()],
+    'comments': [for (final comment in comments) comment.toJson()],
   };
 
   /// The exact JSON sent to `SendApiRequest`.
@@ -1260,6 +1358,7 @@ class ApiRequest extends ApiItem {
           if (_map(row).isNotEmpty)
             ApiExtraction.fromJson(row, warnings: warnings),
       ],
+      comments: _parseComments(map['comments'], warnings),
     );
   }
 

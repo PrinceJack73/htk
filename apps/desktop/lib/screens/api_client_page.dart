@@ -37,7 +37,7 @@ import 'body_inspector_view.dart';
 
 enum _SidebarTab { collections, history, runner }
 
-enum _BuilderTab { params, headers, body, auth, tests, settings }
+enum _BuilderTab { params, headers, body, auth, tests, comments, settings }
 
 enum _ResponseTab { body, headers, trailers }
 
@@ -85,6 +85,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
       VariableTextEditingController();
   final TextEditingController _timeout = TextEditingController();
   final TextEditingController _maxRedirects = TextEditingController();
+  final TextEditingController _commentText = TextEditingController();
   final TextEditingController _prompt = TextEditingController();
   final MonacoController _monaco = MonacoController();
   final MonacoController _graphqlMonaco = MonacoController();
@@ -176,6 +177,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
     _graphqlVariables.dispose();
     _timeout.dispose();
     _maxRedirects.dispose();
+    _commentText.dispose();
     _prompt.dispose();
     _importSource.dispose();
     _importName.dispose();
@@ -220,6 +222,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
       _graphqlVariables.text = draft.spec.body.graphqlVariables;
       _timeout.text = '${draft.spec.settings.timeoutMs}';
       _maxRedirects.text = '${draft.spec.settings.maxRedirects}';
+      _commentText.clear();
     }
     if (widget.controller.collections.isNotEmpty &&
         _expanded.isEmpty &&
@@ -1644,6 +1647,15 @@ class _ApiClientPageState extends State<ApiClientPage> {
                   ),
                   const SizedBox(width: HtkSpace.x3),
                   HtkTab(
+                    key: const ValueKey('api-tab-comments'),
+                    label: 'Comments',
+                    count: draft.comments.length,
+                    selected: _builderTab == _BuilderTab.comments,
+                    onTap: () =>
+                        setState(() => _builderTab = _BuilderTab.comments),
+                  ),
+                  const SizedBox(width: HtkSpace.x3),
+                  HtkTab(
                     key: const ValueKey('api-tab-settings'),
                     label: 'Settings',
                     selected: _builderTab == _BuilderTab.settings,
@@ -1736,6 +1748,8 @@ class _ApiClientPageState extends State<ApiClientPage> {
           onExtractionsChanged: (extractions) =>
               widget.controller.updateExtractions(draft, extractions),
         );
+      case _BuilderTab.comments:
+        return _buildCommentsTab(draft, c);
       case _BuilderTab.settings:
         return _buildSettingsTab(draft, c);
     }
@@ -2241,6 +2255,122 @@ class _ApiClientPageState extends State<ApiClientPage> {
     ApiAuthType.oauth2 => 'OAuth 2.0',
     ApiAuthType.digest => 'Digest',
   };
+
+  String get _commentAuthor {
+    final name =
+        Platform.environment['USER'] ??
+        Platform.environment['USERNAME'] ??
+        Platform.environment['LOGNAME'];
+    final trimmed = name?.trim() ?? '';
+    return trimmed.isEmpty ? 'You' : trimmed;
+  }
+
+  void _addComment() {
+    final text = _commentText.text.trim();
+    if (text.isEmpty) return;
+    _mutate(
+      (draft) =>
+          draft.comments.add(ApiComment(author: _commentAuthor, text: text)),
+    );
+    _commentText.clear();
+    setState(() {});
+  }
+
+  void _deleteComment(ApiComment comment) {
+    _mutate(
+      (draft) => draft.comments.removeWhere((item) => item.id == comment.id),
+    );
+    setState(() {});
+  }
+
+  Widget _buildCommentsTab(ApiRequest draft, HtkPalette c) {
+    return ListView(
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      children: [
+        Row(
+          children: [
+            Text(
+              'Team comments',
+              style: HtkType.title.copyWith(color: c.textPrimary),
+            ),
+            const Spacer(),
+            Text(
+              '${draft.comments.length}',
+              key: const ValueKey('api-comments-count'),
+              style: HtkType.numeric.copyWith(color: c.textTertiary),
+            ),
+          ],
+        ),
+        const SizedBox(height: HtkSpace.x1),
+        Text(
+          'Portable notes saved with this request and included in collection '
+          'exports and redacted share reports.',
+          style: HtkType.body.copyWith(color: c.textTertiary, fontSize: 11),
+        ),
+        const SizedBox(height: HtkSpace.x2),
+        if (draft.comments.isEmpty)
+          Container(
+            key: const ValueKey('api-comments-empty'),
+            padding: const EdgeInsets.all(HtkSpace.x2),
+            decoration: BoxDecoration(
+              color: c.surface,
+              border: Border.all(color: c.hairline),
+              borderRadius: const BorderRadius.all(HtkRadius.control),
+            ),
+            child: Text(
+              'No team comments yet.',
+              style: HtkType.body.copyWith(color: c.textSecondary),
+            ),
+          ),
+        for (final comment in draft.comments)
+          _CommentCard(
+            key: ValueKey('api-comment-${comment.id}'),
+            comment: comment,
+            onDelete: () => _deleteComment(comment),
+          ),
+        const SizedBox(height: HtkSpace.x2),
+        Container(
+          decoration: BoxDecoration(
+            color: c.canvas,
+            border: Border.all(color: c.hairline),
+            borderRadius: const BorderRadius.all(HtkRadius.control),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
+          child: HtkTextField(
+            key: const ValueKey('api-comment-input'),
+            controller: _commentText,
+            placeholder: 'Add a note for your team…',
+            maxLines: 4,
+            minHeight: 76,
+            onChanged: (_) => setState(() {}),
+            onSubmitted: (_) => _addComment(),
+          ),
+        ),
+        const SizedBox(height: HtkSpace.x1),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                'Adding as $_commentAuthor',
+                key: const ValueKey('api-comment-author'),
+                style: HtkType.body.copyWith(
+                  color: c.textTertiary,
+                  fontSize: 11,
+                ),
+              ),
+            ),
+            HtkButton(
+              key: const ValueKey('api-comment-add'),
+              label: 'Add comment',
+              icon: HtkIcon.chevronRight,
+              kind: HtkButtonKind.signal,
+              onPressed: _commentText.text.trim().isEmpty ? null : _addComment,
+            ),
+          ],
+        ),
+      ],
+    );
+  }
 
   Widget _buildSettingsTab(ApiRequest draft, HtkPalette c) {
     final settings = draft.spec.settings;
@@ -3042,6 +3172,82 @@ class _EmptyPane extends StatelessWidget {
       ),
     );
   }
+}
+
+class _CommentCard extends StatelessWidget {
+  const _CommentCard({
+    super.key,
+    required this.comment,
+    required this.onDelete,
+  });
+
+  final ApiComment comment;
+  final VoidCallback onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final author = comment.author.trim().isEmpty
+        ? 'Unknown'
+        : comment.author.trim();
+    return Container(
+      margin: const EdgeInsets.only(bottom: HtkSpace.x1),
+      padding: const EdgeInsets.all(HtkSpace.x2),
+      decoration: BoxDecoration(
+        color: c.surface,
+        border: Border.all(color: c.hairline),
+        borderRadius: const BorderRadius.all(HtkRadius.control),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  author,
+                  style: HtkType.bodyMedium.copyWith(color: c.textPrimary),
+                ),
+              ),
+              Text(
+                _formatCommentTime(comment.createdAt),
+                style: HtkType.numeric.copyWith(
+                  color: c.textTertiary,
+                  fontSize: 11,
+                ),
+              ),
+              const SizedBox(width: HtkSpace.x1),
+              GestureDetector(
+                key: ValueKey('api-comment-delete-${comment.id}'),
+                behavior: HitTestBehavior.opaque,
+                onTap: onDelete,
+                child: Padding(
+                  padding: const EdgeInsets.all(HtkSpace.x1),
+                  child: HtkGlyph(
+                    HtkIcon.close,
+                    size: 13,
+                    color: c.textTertiary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: HtkSpace.x1),
+          HtkSelectableText(
+            comment.text,
+            style: HtkType.body.copyWith(color: c.textSecondary),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+String _formatCommentTime(DateTime time) {
+  final local = time.toLocal();
+  String two(int value) => value.toString().padLeft(2, '0');
+  return '${local.year}-${two(local.month)}-${two(local.day)} '
+      '${two(local.hour)}:${two(local.minute)}';
 }
 
 class _ResponseError extends StatelessWidget {

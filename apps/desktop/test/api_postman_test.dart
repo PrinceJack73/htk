@@ -379,4 +379,56 @@ void main() {
       expect(warnings.join('\n'), contains('declarative tests'));
     });
   });
+
+  test('round-trips team comments through a Postman export', () {
+    final createdAt = DateTime.utc(2026, 12, 4, 9, 15);
+    final collection = ApiCollection(
+      name: 'Shared',
+      items: [
+        ApiRequest(
+          name: 'Retry',
+          spec: ApiRequestSpec(url: 'https://api.test/v1/retry'),
+          comments: [
+            ApiComment(
+              id: 'cmt_export',
+              author: 'Ada',
+              text: 'Keep the retry budget note.',
+              createdAt: createdAt,
+            ),
+          ],
+        ),
+      ],
+    );
+
+    final encoded = encodePostmanCollection(collection);
+    final document = jsonDecode(encoded) as Map<String, dynamic>;
+    final item = (document['item'] as List).single as Map;
+    expect(item['description'], contains('Team comments'));
+    expect(item['description'], contains('Keep the retry budget note.'));
+    final exportedComments = item['_htk_comments'] as List;
+    expect(exportedComments.single['author'], 'Ada');
+    expect(exportedComments.single['created_at'], createdAt.toIso8601String());
+
+    final reimported = importPostmanCollection(encoded).collection;
+    final comments = reimported.requests.single.comments;
+    expect(comments.single.id, 'cmt_export');
+    expect(comments.single.author, 'Ada');
+    expect(comments.single.text, 'Keep the retry budget note.');
+    expect(comments.single.createdAt.toUtc(), createdAt);
+  });
+
+  test('a Postman document without comment extensions still imports', () {
+    final result = importPostmanCollection(
+      jsonEncode({
+        'info': {'name': 'No comments'},
+        'item': [
+          {
+            'name': 'Ping',
+            'request': {'method': 'GET', 'url': 'https://api.test/ping'},
+          },
+        ],
+      }),
+    );
+    expect(result.collection.requests.single.comments, isEmpty);
+  });
 }

@@ -101,6 +101,7 @@ List<ApiItem> _parseItems(
       );
       if (parsed != null) {
         parsed.tests.addAll(_parseTests(name, map['event'], warnings));
+        parsed.comments.addAll(_parseComments(map, warnings));
         items.add(parsed);
       }
     } catch (error) {
@@ -108,6 +109,25 @@ List<ApiItem> _parseItems(
     }
   }
   return items;
+}
+
+/// HTK writes team comments both as a human-readable item description and as
+/// an `_htk_comments` extension so a re-import keeps ids/authors/timestamps.
+List<ApiComment> _parseComments(
+  Map<String, dynamic> item,
+  List<String>? warnings,
+) {
+  final raw = item['_htk_comments'] ?? _map(item['request'])['_htk_comments'];
+  final comments = <ApiComment>[];
+  for (final entry in _list(raw)) {
+    final map = _map(entry);
+    if (map.isEmpty || _string(map['text']).trim().isEmpty) {
+      warnings?.add('Skipped an empty request comment.');
+      continue;
+    }
+    comments.add(ApiComment.fromJson(map, warnings: warnings));
+  }
+  return comments;
 }
 
 ApiRequest? _parseRequest({
@@ -733,9 +753,31 @@ Map<String, dynamic> _exportItem(ApiItem item) => switch (item) {
     'name': item.name,
     'item': [for (final child in item.items) _exportItem(child)],
   },
-  ApiRequest() => {'name': item.name, 'request': _exportRequest(item)},
+  ApiRequest() => {
+    'name': item.name,
+    'request': _exportRequest(item),
+    if (item.comments.isNotEmpty) ...{
+      'description': _commentsDescription(item.comments),
+      '_htk_comments': [for (final comment in item.comments) comment.toJson()],
+    },
+  },
   _ => {'name': item.name},
 };
+
+String _commentsDescription(List<ApiComment> comments) {
+  final out = StringBuffer('Team comments');
+  for (final comment in comments) {
+    final author = comment.author.trim().isEmpty
+        ? 'Unknown'
+        : comment.author.trim();
+    out
+      ..writeln()
+      ..writeln()
+      ..writeln('$author · ${comment.createdAt.toUtc().toIso8601String()}')
+      ..writeln(comment.text);
+  }
+  return out.toString();
+}
 
 Map<String, dynamic> _exportRequest(ApiRequest request) {
   final mergedUrl = mergeUrlParams(request.spec.url, request.params);

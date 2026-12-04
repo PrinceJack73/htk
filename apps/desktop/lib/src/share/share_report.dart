@@ -9,6 +9,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../../data/capture_sample.dart';
+import '../api/api_models.dart';
 import '../ui/capture_actions.dart';
 
 enum ShareReportFormat {
@@ -303,6 +304,7 @@ class ShareReport {
     required String platform,
     String? requestBody,
     String? responseBody,
+    List<ApiComment> comments = const [],
     DateTime? generatedAt,
   }) {
     final now = generatedAt ?? DateTime.now();
@@ -329,12 +331,26 @@ class ShareReport {
       headers: requestHeaders.value,
       body: request.binary || request.text.isEmpty ? null : request.text,
     );
+    final reportComments = <_ReportComment>[];
+    var commentRedactions = 0;
+    for (final comment in comments) {
+      final text = redactText(comment.text);
+      commentRedactions += text.redactions;
+      reportComments.add(
+        _ReportComment(
+          author: comment.author.trim().isEmpty ? 'Unknown' : comment.author,
+          text: text.value,
+          createdAt: comment.createdAt,
+        ),
+      );
+    }
     final redactions =
         url.redactions +
         requestHeaders.redactions +
         responseHeaders.redactions +
         request.redactions +
-        response.redactions;
+        response.redactions +
+        commentRedactions;
 
     final data = _ReportData(
       generatedAt: now,
@@ -350,6 +366,7 @@ class ShareReport {
       responseBody: response.text,
       requestTruncated: request.truncated,
       responseTruncated: response.truncated,
+      comments: reportComments,
       curl: curl,
       redactions: redactions,
     );
@@ -379,6 +396,18 @@ class ShareReport {
   }
 }
 
+class _ReportComment {
+  const _ReportComment({
+    required this.author,
+    required this.text,
+    required this.createdAt,
+  });
+
+  final String author;
+  final String text;
+  final DateTime createdAt;
+}
+
 class _ReportData {
   const _ReportData({
     required this.generatedAt,
@@ -394,6 +423,7 @@ class _ReportData {
     required this.responseBody,
     required this.requestTruncated,
     required this.responseTruncated,
+    required this.comments,
     required this.curl,
     required this.redactions,
   });
@@ -411,6 +441,7 @@ class _ReportData {
   final String responseBody;
   final bool requestTruncated;
   final bool responseTruncated;
+  final List<_ReportComment> comments;
   final String curl;
   final int redactions;
 
@@ -452,6 +483,20 @@ class _ReportData {
       ..writeln();
     _writeBodyBlock(out, requestBody);
     if (requestTruncated) out.writeln('_Request body truncated for sharing._');
+    if (comments.isNotEmpty) {
+      out
+        ..writeln()
+        ..writeln('## Team comments')
+        ..writeln();
+      for (final comment in comments) {
+        out
+          ..writeln('### ${comment.author}')
+          ..writeln('_${_timestamp(comment.createdAt)}_')
+          ..writeln()
+          ..writeln(comment.text)
+          ..writeln();
+      }
+    }
     out
       ..writeln()
       ..writeln('## Response')
@@ -533,6 +578,15 @@ class _ReportData {
       ..writeln('<pre><code>${_html(requestBody)}</code></pre>');
     if (requestTruncated) {
       out.writeln('<p><em>Request body truncated for sharing.</em></p>');
+    }
+    if (comments.isNotEmpty) {
+      out.writeln('<h2>Team comments</h2>');
+      for (final comment in comments) {
+        out
+          ..writeln('<h3>${_html(comment.author)}</h3>')
+          ..writeln('<p><em>${_html(_timestamp(comment.createdAt))}</em></p>')
+          ..writeln('<pre><code>${_html(comment.text)}</code></pre>');
+      }
     }
     out
       ..writeln('<h2>Response</h2>')
