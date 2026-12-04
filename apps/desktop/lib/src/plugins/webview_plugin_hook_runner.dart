@@ -1,0 +1,245 @@
+/// WebView-backed sandbox for manual plugin runs.
+///
+/// The page is a bundled Flutter asset (`assets/plugins/runner.html`), so it
+/// loads from `file://` with no server and no network access. Each run is sent
+/// over `runJavaScript` and answered through the `HtkPlugins` JavaScript
+/// channel; the harness owns source evaluation and the `hook(input)` call.
+library;
+
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/widgets.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+
+import 'plugin_hook.dart';
+
+const String pluginRunnerAsset = 'assets/plugins/runner.html';
+
+/// Safety cap mirroring the harness-side cap.
+const int _maxOutputChars = 64 * 1024;
+
+class WebViewPluginHookRunner implements PluginHookRunner {
+  WebViewPluginHookRunner() {
+    _controller = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..addJavaScriptChannel('HtkPlugins', onMessageReceived: _onMessage)
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          onNavigationRequest: (request) {
+            final url = request.url;
+            if (url.startsWith('file:') || url.startsWith('about:')) {
+              return NavigationDecision.navigate;
+            }
+            // The harness has no reason to navigate anywhere. Blocking keeps a
+            // malicious link/redirect from replacing the sandbox page.
+            return NavigationDecision.prevent;
+          },
+          onWebResourceError: (error) {
+            if (error.isForMainFrame == true) {
+              _failReady('Plugin sandbox failed: ${error.description}');
+            }
+          },
+        ),
+      )
+      ..loadFlutterAsset(pluginRunnerAsset);
+  }
+
+  late final WebViewController _controller;
+  final Map<String, _PendingRun> _pending = {};
+  Completer<void>? _ready = Completer<void>();
+  String? _readyError;
+  int _nextId = 0;
+  bool _disposed = false;
+
+  @override
+  Widget? buildHost(BuildContext context) {
+    if (_disposed) return null;
+    // Attaching the controller matters on platforms that require a platform
+    // view; keeping it 1x1 avoids any visible UI inside the dialog.
+    return IgnorePointer(
+      child: SizedBox(
+        width: 1,
+        height: 1,
+        child: ClipRect(child: WebViewWidget(controller: _controller)),
+      ),
+    );
+  }
+
+  @override
+  Future<HookRunResult> run(
+    HookRunRequest request, {
+    required Duration timeout,
+  }) async {
+    if (_disposed) {
+      return const HookRunResult.failure('The plugin runner is closed.');
+    }
+    if (_pending.isNotEmpty) {
+      return const HookRunResult.failure(
+        'Another plugin run is already in progress.',
+      );
+    }
+
+    final id = 'run-${++_nextId}';
+    final completer = Completer<HookRunResult>();
+    final pending = _PendingRun(
+      completer,
+      Timer(timeout, () => _onTimeout(id, timeout)),
+    );
+    _pending[id] = pending;
+
+    try {
+      await _ensureReady(timeout);
+      if (_disposed) {
+        _finish(
+          id,
+          const HookRunResult.failure('The plugin runner is closed.'),
+        );
+      } else {
+        final inputJson = jsonEncode(request.input);
+        final script =
+            'window.runHook('
+            '${_jsString(id)},'
+            '${_jsString(request.source)},'
+            '${_jsString(request.hook)},'
+            '${_jsString(inputJson)}'
+            ');';
+        await _controller.runJavaScript(script);
+      }
+    } on TimeoutException {
+      _finish(
+        id,
+        HookRunResult.failure(
+          'Plugin timed out after ${timeout.inSeconds} s.',
+          timedOut: true,
+        ),
+      );
+      unawaited(_restart());
+    } on Object catch (error) {
+      _finish(id, HookRunResult.failure('$error'));
+    }
+    return completer.future;
+  }
+
+  Future<void> _ensureReady(Duration timeout) async {
+    final error = _readyError;
+    if (error != null) throw StateError(error);
+    final ready = _ready;
+    if (ready == null || ready.isCompleted) return;
+    try {
+      await ready.future.timeout(timeout);
+    } on TimeoutException {
+      throw TimeoutException('Plugin sandbox did not finish loading');
+    }
+  }
+
+  void _onMessage(JavaScriptMessage message) {
+    Object? decoded;
+    try {
+      decoded = jsonDecode(message.message);
+    } on Object {
+      return;
+    }
+    if (decoded is! Map) return;
+    switch (decoded['type']) {
+      case 'ready':
+        if (_ready != null && !_ready!.isCompleted) _ready!.complete();
+        break;
+      case 'result':
+        final id = decoded['id'];
+        if (id is! String) return;
+        final run = _pending[id];
+        if (run == null) return;
+        if (decoded['ok'] == true) {
+          _finish(
+            id,
+            HookRunResult.success(_boundedOutput('${decoded['output'] ?? ''}')),
+          );
+        } else {
+          final error = '${decoded['error'] ?? 'Plugin failed.'}';
+          _finish(
+            id,
+            HookRunResult.failure(error.isEmpty ? 'Plugin failed.' : error),
+          );
+        }
+        break;
+    }
+  }
+
+  String _boundedOutput(String output) {
+    if (output.length <= _maxOutputChars) return output;
+    return '${output.substring(0, _maxOutputChars)}\n'
+        '… [output truncated at ${_maxOutputChars ~/ 1024} KiB]';
+  }
+
+  void _onTimeout(String id, Duration timeout) {
+    _finish(
+      id,
+      HookRunResult.failure(
+        'Plugin timed out after ${timeout.inSeconds} s.',
+        timedOut: true,
+      ),
+    );
+    // A synchronous infinite loop blocks the page's JS thread; reloading gives
+    // the next manual run a clean sandbox.
+    unawaited(_restart());
+  }
+
+  /// Complete the run once, cancel its timer and forget it.
+  void _finish(String id, HookRunResult result) {
+    final run = _pending.remove(id);
+    if (run == null) return;
+    run.timer.cancel();
+    if (!run.completer.isCompleted) run.completer.complete(result);
+  }
+
+  Future<void> _restart() async {
+    if (_disposed) return;
+    for (final id in _pending.keys.toList()) {
+      _finish(
+        id,
+        const HookRunResult.failure('The plugin sandbox was restarted.'),
+      );
+    }
+    _readyError = null;
+    _ready = Completer<void>();
+    try {
+      await _controller.loadFlutterAsset(pluginRunnerAsset);
+    } on Object catch (error) {
+      _failReady('$error');
+    }
+  }
+
+  void _failReady(String message) {
+    debugPrint('Plugin runner: $message');
+    _readyError = message;
+    final ready = _ready;
+    if (ready != null && !ready.isCompleted) {
+      // Complete normally; [_ensureReady] checks [_readyError] and throws a
+      // plain StateError. Completing with an error here would be unhandled
+      // until the user actually starts a run.
+      ready.complete();
+    }
+    for (final id in _pending.keys.toList()) {
+      _finish(id, HookRunResult.failure(message));
+    }
+  }
+
+  static String _jsString(String value) => jsonEncode(value);
+
+  @override
+  Future<void> dispose() async {
+    _disposed = true;
+    for (final id in _pending.keys.toList()) {
+      _finish(id, const HookRunResult.failure('The plugin runner was closed.'));
+    }
+    _ready = null;
+  }
+}
+
+class _PendingRun {
+  _PendingRun(this.completer, this.timer);
+
+  final Completer<HookRunResult> completer;
+  final Timer timer;
+}

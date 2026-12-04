@@ -40,6 +40,9 @@ import '../src/rules/rules_model.dart';
 import '../src/share/share_report.dart';
 import '../src/platform/app_shell.dart';
 import '../src/platform/macos_system.dart';
+import '../src/plugins/plugin_hook.dart';
+import '../src/plugins/plugin_store.dart';
+import '../src/plugins/webview_plugin_hook_runner.dart';
 import '../src/proto/htk.pb.dart';
 import '../src/ui/app_settings.dart';
 import '../src/ui/appearance.dart';
@@ -71,7 +74,9 @@ import 'code_snippet_dialog.dart';
 import 'cookie_jar_dialog.dart';
 import 'jwt_details_dialog.dart';
 import 'openapi_contract_dialog.dart';
+import 'plugins_section.dart';
 import 'response_diff_dialog.dart';
+import 'run_plugin_dialog.dart';
 import 'share_report_dialog.dart';
 
 enum _InspectorTab { overview, headers, body, frames, events }
@@ -117,6 +122,9 @@ class LiveCaptureScreen extends StatefulWidget {
     this.annotationStore,
     this.cookieJarPath,
     this.cookieJarStore,
+    this.pluginsPath,
+    this.pluginStore,
+    this.pluginHookRunnerFactory,
   });
 
   /// Overridable for tests and for pointing at a different daemon.
@@ -176,6 +184,16 @@ class LiveCaptureScreen extends StatefulWidget {
 
   /// Overrides the cookie jar store entirely for widget tests.
   final CookieJarStore? cookieJarStore;
+
+  /// Overrides `~/.htk/plugins.json`; tests point this at a temp file.
+  final String? pluginsPath;
+
+  /// Overrides the plugin store entirely for widget tests.
+  final PluginStore? pluginStore;
+
+  /// Test seam for the WebView-backed hook runner. Production creates a
+  /// WebView runner only when the Run-plugin dialog opens.
+  final PluginHookRunner Function()? pluginHookRunnerFactory;
 
   @override
   State<LiveCaptureScreen> createState() => _LiveCaptureScreenState();
@@ -238,6 +256,12 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   String _cookieJarHost = '';
   Map<String, String> _cookieJarRequestHeaders = const {};
   Map<String, String> _cookieJarResponseHeaders = const {};
+  late final PluginStore _pluginStore =
+      widget.pluginStore ?? PluginStore(path: widget.pluginsPath);
+  PluginHookRunner? _pluginRunner;
+  bool _pluginRunOpen = false;
+  Map<String, Object?>? _pluginRunInput;
+  String _pluginRunLabel = '';
   bool _startingDaemon = false;
   bool _restartingDaemon = false;
   String? _restartStatus;
@@ -1220,6 +1244,21 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         onInvoke: () => _selectSection(_Section.settings),
       ),
       PaletteAction(
+        id: 'plugins-settings',
+        label: 'Manage plugins',
+        group: 'Plugins',
+        icon: HtkIcon.rules,
+        onInvoke: () => _selectSection(_Section.settings),
+      ),
+      PaletteAction(
+        id: 'plugins-run',
+        label: 'Run plugin on selected exchange',
+        group: 'Plugins',
+        icon: HtkIcon.play,
+        enabled: source?.selectedExchange != null,
+        onInvoke: () => unawaited(_openRunPlugin()),
+      ),
+      PaletteAction(
         id: 'open-sessions',
         label: 'Open sessions',
         group: 'Sessions',
@@ -1682,6 +1721,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _supervisor.removeListener(_onSupervisorChanged);
     if (_ownsSupervisor) _supervisor.dispose();
     _headerDraft?.dispose();
+    unawaited(_pluginRunner?.dispose() ?? Future<void>.value());
+    _pluginRunner = null;
     _api.dispose();
     _source?.removeListener(_onSourceChanged);
     _source?.dispose();
@@ -2341,6 +2382,66 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     });
   }
 
+  /// Open the manual plugin runner for the selected exchange.
+  ///
+  /// Bodies are best-effort: the runner gets whatever is loaded quickly and
+  /// never blocks the dialog on a slow blob. [buildPluginHookInput] redacts
+  /// credentials and caps what reaches the hook.
+  Future<void> _openRunPlugin() async {
+    final source = _source;
+    final exchange = source?.selectedExchange;
+    if (source == null || exchange == null) return;
+
+    if (source.selectedHasRequestBody &&
+        source.selectedRequestBodyBytes == null) {
+      try {
+        await source.loadRequestBody().timeout(const Duration(seconds: 2));
+      } on Object {
+        // Run with an empty request body instead of blocking the action on a
+        // slow or failed blob.
+      }
+    }
+    if (source.selectedHasBlob && source.selectedBody == null) {
+      try {
+        await source.loadSelectedResponseBody().timeout(
+          const Duration(seconds: 2),
+        );
+      } on Object {
+        // Fall back to the row's existing (possibly empty) body.
+      }
+    }
+    if (!mounted) return;
+
+    final requestBytes = source.selectedRequestBodyBytes;
+    final requestBody = requestBytes == null
+        ? null
+        : const Utf8Decoder(allowMalformed: true).convert(requestBytes);
+    final input = buildPluginHookInput(
+      exchange: exchange,
+      requestBody: requestBody,
+      responseBody: source.selectedBody ?? exchange.responseBody,
+    );
+    final runner = _pluginRunner ??=
+        widget.pluginHookRunnerFactory?.call() ?? WebViewPluginHookRunner();
+    setState(() {
+      _pluginRunInput = input;
+      _pluginRunLabel = '${exchange.method} ${exchange.host}${exchange.path}';
+      _pluginRunner = runner;
+      _pluginRunOpen = true;
+    });
+  }
+
+  void _closeRunPlugin() {
+    final runner = _pluginRunner;
+    _pluginRunner = null;
+    if (runner != null) unawaited(runner.dispose());
+    if (!mounted) return;
+    setState(() {
+      _pluginRunOpen = false;
+      _pluginRunInput = null;
+    });
+  }
+
   /// Compare the selected response with the nearest earlier matching request.
   Future<void> _openResponseDiff() async {
     final source = _source;
@@ -2819,6 +2920,18 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                   onClose: () => setState(() => _explainExchange = null),
                 ),
               ),
+            if (_pluginRunOpen &&
+                _pluginRunInput != null &&
+                _pluginRunner != null)
+              Positioned.fill(
+                child: RunPluginDialog(
+                  store: _pluginStore,
+                  runner: _pluginRunner!,
+                  input: _pluginRunInput!,
+                  exchangeLabel: _pluginRunLabel,
+                  onClose: _closeRunPlugin,
+                ),
+              ),
             if (_mocksOpen)
               Positioned.fill(
                 child: MocksOverlay(
@@ -2975,6 +3088,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           h3Address: source?.daemon?.h3Address,
           caPath: source?.daemon?.caPath,
           viewsPath: _viewsStore.path,
+          pluginStore: _pluginStore,
           connected: source?.connected ?? false,
           client: source?.client,
           shell: _shell,
@@ -3477,6 +3591,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
               : () => unawaited(_openResponseDiff()),
           onContract: _openContractDialog,
           onMock: () => unawaited(_mockSelectedResponse()),
+          onRunPlugin: () => unawaited(_openRunPlugin()),
           onViewJwt: (token) => setState(() {
             _jwtToken = token;
             _jwtOpen = true;
@@ -4850,6 +4965,7 @@ class _OverviewTab extends StatefulWidget {
     this.onCompare,
     this.onContract,
     this.onMock,
+    this.onRunPlugin,
     this.onViewJwt,
     this.onOpenCookieJar,
     this.annotation = ExchangeAnnotation.empty,
@@ -4864,6 +4980,7 @@ class _OverviewTab extends StatefulWidget {
   final VoidCallback? onCompare;
   final VoidCallback? onContract;
   final VoidCallback? onMock;
+  final VoidCallback? onRunPlugin;
   final ValueChanged<JwtToken>? onViewJwt;
   final VoidCallback? onOpenCookieJar;
   final ExchangeAnnotation annotation;
@@ -4978,6 +5095,14 @@ class _OverviewTabState extends State<_OverviewTab> {
                   icon: HtkIcon.rules,
                   kind: HtkButtonKind.quiet,
                   onPressed: widget.onMock,
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                HtkButton(
+                  key: const ValueKey('run-plugin'),
+                  label: 'Run plugin',
+                  icon: HtkIcon.play,
+                  kind: HtkButtonKind.quiet,
+                  onPressed: widget.onRunPlugin,
                 ),
                 const SizedBox(width: HtkSpace.x2),
                 HtkButton(
@@ -6028,6 +6153,7 @@ class _SettingsPage extends StatefulWidget {
     required this.h3Address,
     required this.caPath,
     required this.viewsPath,
+    required this.pluginStore,
     required this.connected,
     required this.client,
     required this.shell,
@@ -6048,6 +6174,7 @@ class _SettingsPage extends StatefulWidget {
   final String? h3Address;
   final String? caPath;
   final String viewsPath;
+  final PluginStore pluginStore;
   final bool connected;
   final CaptureClient? client;
   final AppShell shell;
@@ -6472,6 +6599,12 @@ class _SettingsPageState extends State<_SettingsPage> {
                       ),
                       const Hairline(),
                       _SettingsRow(
+                        key: const ValueKey('settings-plugins-path'),
+                        label: 'Plugins',
+                        value: widget.pluginStore.path,
+                      ),
+                      const Hairline(),
+                      _SettingsRow(
                         key: const ValueKey('settings-app-version'),
                         label: 'App version',
                         value: '$htkAppVersion ($htkAppBuildNumber)',
@@ -6742,6 +6875,8 @@ class _SettingsPageState extends State<_SettingsPage> {
                           style: HtkType.body.copyWith(color: c.warn),
                         ),
                       ],
+                      const SizedBox(height: HtkSpace.x4),
+                      PluginsSection(store: widget.pluginStore),
                       const SizedBox(height: HtkSpace.x4),
                       Text(
                         'Application',

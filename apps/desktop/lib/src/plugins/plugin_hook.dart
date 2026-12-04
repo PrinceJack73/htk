@@ -1,0 +1,256 @@
+/// The manual plugin-hook contract and the redacted, bounded input builder.
+///
+/// ## Hook contract
+///
+/// A plugin's source is evaluated inside the bundled WebView harness
+/// (`assets/plugins/runner.html`). It must expose either:
+///
+/// ```js
+/// async function hook(input) {
+///   return { ok: true, length: input.exchange.response.body.length };
+/// }
+/// ```
+///
+/// or assign `window.hook = async (input) => ...`.
+///
+/// The return value is shown to the user: strings are displayed as-is, other
+/// values are JSON-encoded. Throwing rejects the run and the error is shown.
+///
+/// ## Input
+///
+/// The runner receives one bounded, redacted JSON object:
+///
+/// ```json
+/// {
+///   "hook": "exchange",
+///   "exchange": {
+///     "id": "...", "time": "14:02:11.084", "method": "POST",
+///     "url": "<redacted URL>", "host": "...", "path": "...",
+///     "scheme": "https", "protocol": "h2", "status": 200,
+///     "durationMs": 118,
+///     "request": {"headers": {...}, "headersTruncated": false,
+///                 "body": "...", "bodyTruncated": false},
+///     "response": {"headers": {...}, "headersTruncated": false,
+///                  "body": "...", "bodyTruncated": false}
+///   }
+/// }
+/// ```
+///
+/// Authorization, Cookie and other credential-shaped header values are
+/// replaced with `[redacted]` by the existing share-report helpers. Bodies use
+/// the same redaction, are capped at [pluginHookMaxBodyChars], and header
+/// values/entries are capped as well. The hook is for inspecting a request,
+/// not for forwarding secrets.
+///
+/// ## Sandbox
+///
+/// The harness is a `file://` asset with a restrictive CSP and no navigation
+/// away from itself. Fetch/XHR/WebSocket are disabled best-effort. That is not
+/// a security boundary against a determined local user - the plugin source is
+/// user-authored - but it keeps an accidental network call from succeeding.
+library;
+
+import 'package:flutter/widgets.dart';
+
+import '../../data/capture_sample.dart';
+import '../share/share_report.dart';
+import '../ui/capture_actions.dart';
+import 'plugin.dart';
+
+/// Maximum characters of each request/response body copied into the input.
+const int pluginHookMaxBodyChars = 8 * 1024;
+
+/// Maximum header entries copied from each side.
+const int pluginHookMaxHeaders = 100;
+
+/// Maximum characters of each header value after redaction.
+const int pluginHookMaxHeaderValueChars = 1024;
+
+/// Default time budget for one manual run.
+const Duration pluginHookDefaultTimeout = Duration(seconds: 5);
+
+/// Build the bounded input for the `exchange` hook.
+///
+/// [requestBody] and [responseBody] are decoded text; callers that cannot load
+/// a body pass null and the hook sees an empty string. Content type is read
+/// from the matching headers so JSON/form bodies use the established
+/// key-by-key redaction.
+Map<String, Object?> buildPluginHookInput({
+  required CapturedExchange exchange,
+  String? requestBody,
+  String? responseBody,
+  int maxBodyChars = pluginHookMaxBodyChars,
+}) {
+  final requestHeaders = _boundedHeaders(exchange.requestHeaders);
+  final responseHeaders = _boundedHeaders(exchange.responseHeaders);
+  final redactedUrl = redactUrl(
+    capturedUrl(
+      host: exchange.host,
+      path: exchange.path,
+      scheme: exchange.scheme.isEmpty ? null : exchange.scheme,
+    ),
+  );
+  final requestBodyRedacted = redactBody(
+    requestBody,
+    _header(exchange.requestHeaders, 'content-type'),
+    maxChars: maxBodyChars,
+  );
+  final responseBodyRedacted = redactBody(
+    responseBody,
+    _header(exchange.responseHeaders, 'content-type'),
+    maxChars: maxBodyChars,
+  );
+
+  return {
+    'hook': exchangeHookId,
+    'exchange': {
+      'id': exchange.id,
+      'time': exchange.time,
+      'method': exchange.method,
+      'url': redactedUrl.value,
+      'host': exchange.host,
+      'path': exchange.path,
+      'scheme': exchange.scheme,
+      'protocol': exchange.protocol,
+      'status': exchange.status,
+      'durationMs': exchange.durationMs,
+      'request': {
+        'headers': requestHeaders.value,
+        'headersTruncated': requestHeaders.truncated,
+        'body': requestBodyRedacted.text,
+        'bodyTruncated': requestBodyRedacted.truncated,
+      },
+      'response': {
+        'headers': responseHeaders.value,
+        'headersTruncated': responseHeaders.truncated,
+        'body': responseBodyRedacted.text,
+        'bodyTruncated': responseBodyRedacted.truncated,
+      },
+    },
+  };
+}
+
+class _BoundedHeaders {
+  const _BoundedHeaders(this.value, this.truncated);
+
+  final Map<String, String> value;
+  final bool truncated;
+}
+
+_BoundedHeaders _boundedHeaders(Map<String, String> headers) {
+  final redacted = redactHeaders(headers).value;
+  final result = <String, String>{};
+  var truncated = redacted.length > pluginHookMaxHeaders;
+  var index = 0;
+  for (final entry in redacted.entries) {
+    if (index++ >= pluginHookMaxHeaders) break;
+    final value = entry.value.length > pluginHookMaxHeaderValueChars
+        ? '${entry.value.substring(0, pluginHookMaxHeaderValueChars)}…'
+        : entry.value;
+    if (value.length != entry.value.length) truncated = true;
+    result[entry.key] = value;
+  }
+  return _BoundedHeaders(result, truncated);
+}
+
+String? _header(Map<String, String> headers, String name) {
+  final lower = name.toLowerCase();
+  for (final entry in headers.entries) {
+    if (entry.key.toLowerCase() == lower) return entry.value;
+  }
+  return null;
+}
+
+/// One invocation sent to a [PluginHookRunner].
+class HookRunRequest {
+  const HookRunRequest({
+    required this.id,
+    required this.hook,
+    required this.source,
+    required this.input,
+  });
+
+  /// Monotonic run id used to match the WebView reply.
+  final String id;
+  final String hook;
+  final String source;
+  final Map<String, Object?> input;
+}
+
+/// The result of one manual run. [error] is null on success.
+class HookRunResult {
+  const HookRunResult.success(this.output) : error = null, timedOut = false;
+
+  const HookRunResult.failure(this.error, {this.timedOut = false})
+    : output = '';
+
+  final String output;
+  final String? error;
+  final bool timedOut;
+
+  bool get ok => error == null;
+}
+
+/// Seam between the Run-plugin dialog and the real WebView sandbox.
+///
+/// Widget tests inject a fake with no platform channel. [buildHost] optionally
+/// returns a widget that must be mounted for the runner to work; the WebView
+/// implementation uses a tiny hidden host so the controller is attached while
+/// the dialog is open.
+abstract class PluginHookRunner {
+  Future<HookRunResult> run(
+    HookRunRequest request, {
+    required Duration timeout,
+  });
+
+  Widget? buildHost(BuildContext context) => null;
+
+  Future<void> dispose() async {}
+}
+
+/// Validate the plugin, enforce the timeout, and normalise thrown errors.
+Future<HookRunResult> runPluginHook({
+  required PluginHookRunner runner,
+  required Plugin plugin,
+  required Map<String, Object?> input,
+  Duration timeout = pluginHookDefaultTimeout,
+  String hook = exchangeHookId,
+}) async {
+  if (!plugin.enabled) {
+    return const HookRunResult.failure('This plugin is disabled.');
+  }
+  if (!plugin.hooks.contains(hook)) {
+    return HookRunResult.failure('This plugin does not declare "$hook".');
+  }
+  if (plugin.source.trim().isEmpty) {
+    return const HookRunResult.failure('This plugin has no source.');
+  }
+
+  final request = HookRunRequest(
+    id: DateTime.now().microsecondsSinceEpoch.toRadixString(36),
+    hook: hook,
+    source: plugin.source,
+    input: input,
+  );
+  try {
+    final result = await runner
+        .run(request, timeout: timeout)
+        .timeout(
+          timeout + const Duration(milliseconds: 250),
+          onTimeout: () => HookRunResult.failure(
+            'Plugin timed out after ${_seconds(timeout)}.',
+            timedOut: true,
+          ),
+        );
+    return result;
+  } on Object catch (error) {
+    return HookRunResult.failure('$error');
+  }
+}
+
+String _seconds(Duration duration) {
+  if (duration.inMilliseconds < 1000) {
+    return '${duration.inMilliseconds} ms';
+  }
+  return '${duration.inSeconds} s';
+}

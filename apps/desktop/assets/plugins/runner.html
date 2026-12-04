@@ -1,0 +1,124 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>HTK plugin runner</title>
+<style>
+  html, body { margin: 0; background: #0A0B0D; color: #E7E9EC; font: 12px Menlo, monospace; }
+  #error { padding: 8px; color: #F5B65C; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div id="error"></div>
+<script>
+(function () {
+  'use strict';
+
+  var MAX_OUTPUT = 64 * 1024;
+
+  function post(message) {
+    if (window.HtkPlugins) window.HtkPlugins.postMessage(JSON.stringify(message));
+  }
+
+  function reportError(id, error) {
+    var text;
+    if (error && error.stack) text = String(error.stack);
+    else if (error && error.message) text = String(error.message);
+    else text = String(error);
+    post({ type: 'result', id: id, ok: false, error: text });
+  }
+
+  function serialize(value) {
+    var text;
+    if (value === undefined) return 'undefined';
+    if (typeof value === 'string') text = value;
+    else {
+      try {
+        text = JSON.stringify(value, null, 2);
+      } catch (_) {
+        text = String(value);
+      }
+    }
+    if (typeof text !== 'string') text = String(text);
+    if (text.length > MAX_OUTPUT) {
+      text = text.slice(0, MAX_OUTPUT) +
+        '\n… [output truncated at ' + (MAX_OUTPUT / 1024) + ' KiB]';
+    }
+    return text;
+  }
+
+  // Best-effort network lockdown. The CSP already blocks connect-src; these
+  // wrappers make an accidental fetch/XHR fail with a clear local error too.
+  try {
+    window.fetch = function () {
+      return Promise.reject(new Error('Network access is disabled in plugin hooks.'));
+    };
+  } catch (_) {}
+  try {
+    if (window.XMLHttpRequest) {
+      window.XMLHttpRequest.prototype.open = function () {
+        throw new Error('Network access is disabled in plugin hooks.');
+      };
+    }
+  } catch (_) {}
+  try {
+    window.WebSocket = function () {
+      throw new Error('Network access is disabled in plugin hooks.');
+    };
+  } catch (_) {}
+  try {
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon = function () {
+        throw new Error('Network access is disabled in plugin hooks.');
+      };
+    }
+  } catch (_) {}
+
+  /**
+   * Evaluate `source`, find `hook(input)` (or `window.hook`), await it and
+   * post the serialized result back to Flutter.
+   *
+   * Arguments are passed as JSON-encoded strings so Flutter's
+   * `runJavaScript` call is a single plain script with no interpolation.
+   */
+  window.runHook = async function (id, source, hookId, inputJson) {
+    try {
+      var input = JSON.parse(inputJson || '{}');
+      // Do not let a previous plugin's window.hook leak into this run.
+      try { window.hook = undefined; } catch (_) {}
+      var factory;
+      try {
+        factory = new Function(
+          '"use strict";\n' + source +
+          '\n; return typeof hook === "function" ? hook : ' +
+          '(typeof window.hook === "function" ? window.hook : null);' +
+          '\n//# sourceURL=htk-plugin-' + hookId + '.js'
+        );
+      } catch (error) {
+        reportError(id, new Error('Plugin source failed to parse: ' + error));
+        return;
+      }
+      var hook = factory();
+      if (typeof hook !== 'function') {
+        reportError(
+          id,
+          new Error(
+            'Plugin must define async function hook(input) ' +
+            'or assign window.hook = async (input) => ...'
+          )
+        );
+        return;
+      }
+      var output = await hook(input);
+      post({ type: 'result', id: id, ok: true, output: serialize(output) });
+    } catch (error) {
+      reportError(id, error);
+    }
+  };
+
+  post({ type: 'ready' });
+})();
+</script>
+</body>
+</html>

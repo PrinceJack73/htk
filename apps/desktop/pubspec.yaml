@@ -27,6 +27,9 @@ flutter:
   uses-material-design: false
 
   assets:
+    # Sandboxed page for manual JavaScript plugin hooks. Loaded as a local
+    # asset, with CSP/network restrictions in the document itself.
+    - assets/plugins/runner.html
     # Monaco editor 0.52.2, vendored for offline use (see tool/fetch_monaco.sh).
     # Flutter does not expand asset directories recursively, so every
     # directory in the Monaco distribution is listed explicitly.

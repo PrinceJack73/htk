@@ -27,6 +27,9 @@ import 'package:htk_desktop/src/platform/app_shell.dart';
 import 'package:htk_desktop/src/platform/macos_system.dart';
 import 'package:htk_desktop/src/annotations/annotation_store.dart';
 import 'package:htk_desktop/src/auth/cookie_jar.dart';
+import 'package:htk_desktop/src/plugins/plugin.dart';
+import 'package:htk_desktop/src/plugins/plugin_hook.dart';
+import 'package:htk_desktop/src/plugins/plugin_store.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart';
 import 'package:htk_desktop/src/rules/mock_model.dart';
 import 'package:htk_desktop/src/ui/appearance.dart';
@@ -778,6 +781,8 @@ Widget _liveScreen(
   MockStore? mockStore,
   AnnotationStore? annotationStore,
   CookieJarStore? cookieJarStore,
+  PluginStore? pluginStore,
+  PluginHookRunner Function()? pluginHookRunnerFactory,
   MonacoController? bodyController,
   AppShell? appShell,
   DaemonSupervisor? supervisor,
@@ -802,6 +807,8 @@ Widget _liveScreen(
         mockStore: mockStore,
         annotationStore: annotationStore,
         cookieJarStore: cookieJarStore ?? _MemoryCookieJarStore(),
+        pluginStore: pluginStore,
+        pluginHookRunnerFactory: pluginHookRunnerFactory,
         appShell: appShell,
         daemonSupervisor: supervisor,
         appearance: appearance,
@@ -851,6 +858,40 @@ class _MemoryMockStore extends MockStore {
   @override
   Future<void> save(List<MockEntry> mocks) async {
     saved = List.of(mocks);
+  }
+}
+
+class _MemoryPluginStore extends PluginStore {
+  _MemoryPluginStore([List<Plugin> initial = const []])
+    : saved = List.of(initial),
+      super(path: '/tmp/htk-memory-plugins.json');
+
+  List<Plugin> saved;
+
+  @override
+  Future<List<Plugin>> load() async => List.of(saved);
+
+  @override
+  Future<void> save(List<Plugin> plugins) async {
+    saved = List.of(plugins);
+  }
+}
+
+class _FakePluginRunner extends PluginHookRunner {
+  _FakePluginRunner(this.result);
+
+  final HookRunResult result;
+  HookRunRequest? lastRequest;
+  int calls = 0;
+
+  @override
+  Future<HookRunResult> run(
+    HookRunRequest request, {
+    required Duration timeout,
+  }) async {
+    calls++;
+    lastRequest = request;
+    return result;
   }
 }
 
@@ -951,6 +992,8 @@ Future<void> _pumpLive(
   MockStore? mockStore,
   AnnotationStore? annotationStore,
   CookieJarStore? cookieJarStore,
+  PluginStore? pluginStore,
+  PluginHookRunner Function()? pluginHookRunnerFactory,
 }) async {
   tester.view.physicalSize = const Size(1440, 900);
   tester.view.devicePixelRatio = 1.0;
@@ -965,6 +1008,8 @@ Future<void> _pumpLive(
       mockStore: mockStore,
       annotationStore: annotationStore,
       cookieJarStore: cookieJarStore,
+      pluginStore: pluginStore,
+      pluginHookRunnerFactory: pluginHookRunnerFactory,
     ),
   );
   await tester.pump();
@@ -2075,6 +2120,94 @@ void main() {
       find.byKey(const ValueKey('cookie-jar-host')),
     );
     expect(host.data, 'api.example.com');
+  });
+
+  testWidgets('palette runs an enabled exchange plugin on the selection', (
+    tester,
+  ) async {
+    final plugins = _MemoryPluginStore([
+      const Plugin(
+        id: 'summarize',
+        name: 'Summarize',
+        description: 'Returns a fixed marker',
+        source: 'async function hook(input) { return "hook-ok"; }',
+      ),
+    ]);
+    final runner = _FakePluginRunner(const HookRunResult.success('hook-ok'));
+    final client = _FakeClient()
+      ..storedExchanges = [
+        StoredExchange(
+          id: 'ex_plugin_palette',
+          startedAtUnixMs: Int64(1764342000000),
+          method: 'GET',
+          url: 'https://api.example.com/me',
+          status: 200,
+          durationMs: Int64(12),
+          requestHeaders: [
+            Header(name: 'authorization', value: 'Bearer top-secret'),
+            Header(name: 'cookie', value: 'sid=top-secret'),
+            Header(name: 'accept', value: '*/*'),
+          ],
+          responseHeaders: [Header(name: 'content-type', value: 'text/plain')],
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(
+      tester,
+      source,
+      pluginStore: plugins,
+      pluginHookRunnerFactory: () => runner,
+    );
+    await _openRow(tester);
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+    await _sendKeyCommand(tester, LogicalKeyboardKey.keyK);
+
+    final search = find.byKey(const ValueKey('command-palette-search'));
+    await tester.enterText(search, 'run plugin');
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('palette-action-plugins-run')),
+      findsOneWidget,
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.byKey(const ValueKey('plugin-run-dialog')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('plugin-run-option-summarize')),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.byKey(const ValueKey('plugin-run-start')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(runner.calls, 1);
+    expect(runner.lastRequest!.hook, 'exchange');
+    final headers =
+        ((runner.lastRequest!.input['exchange'] as Map)['request']
+                as Map)['headers']
+            as Map;
+    expect(headers['authorization'], '[redacted]');
+    expect(headers['cookie'], '[redacted]');
+    expect(headers['accept'], '*/*');
+    expect(find.byKey(const ValueKey('plugin-run-output')), findsOneWidget);
+    expect(find.text('hook-ok'), findsOneWidget);
+
+    // The same dialog is reachable from the selected exchange's action row.
+    await tester.tap(find.byKey(const ValueKey('plugin-run-close')));
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const ValueKey('run-plugin')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('run-plugin')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('plugin-run-dialog')), findsOneWidget);
   });
 
   testWidgets('saves per-request notes and tags', (tester) async {
