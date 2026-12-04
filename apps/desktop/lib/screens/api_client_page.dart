@@ -30,6 +30,7 @@ import '../src/graphql/schema.dart';
 import 'api_environment_panel.dart';
 import 'api_runner_view.dart';
 import 'graphql_response_summary.dart';
+import 'grpc_stream_dialog.dart';
 import 'openapi_import_page.dart';
 import 'api_tests_view.dart';
 import 'body_inspector_view.dart';
@@ -122,6 +123,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
   GraphqlSchema? _graphqlSchema;
   String? _graphqlSchemaError;
   bool _graphqlSchemaBusy = false;
+  bool _grpcStreamOpen = false;
 
   // Response validation is synchronous but can decode a large body, so keep
   // the last result until the response, schema or query text changes.
@@ -642,6 +644,14 @@ class _ApiClientPageState extends State<ApiClientPage> {
               );
             },
           ),
+          if (_grpcStreamOpen && widget.controller.client != null)
+            Positioned.fill(
+              child: GrpcStreamDialog(
+                send: widget.controller.streamApiRequest,
+                initialUrl: _url.text,
+                onClose: () => setState(() => _grpcStreamOpen = false),
+              ),
+            ),
           if (_importOpen) _buildImportOverlay(c),
           if (_httpImportOpen) _buildHttpImportOverlay(c),
           if (_openApiOpen)
@@ -1639,6 +1649,15 @@ class _ApiClientPageState extends State<ApiClientPage> {
                     selected: _builderTab == _BuilderTab.settings,
                     onTap: () =>
                         setState(() => _builderTab = _BuilderTab.settings),
+                  ),
+                  const SizedBox(width: HtkSpace.x3),
+                  HtkButton(
+                    key: const ValueKey('api-grpc-stream'),
+                    label: 'gRPC stream',
+                    icon: HtkIcon.send,
+                    onPressed: widget.controller.canStreamApi
+                        ? () => setState(() => _grpcStreamOpen = true)
+                        : null,
                   ),
                 ],
               ),

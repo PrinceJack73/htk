@@ -130,6 +130,17 @@ class ApiWorkspaceController extends ChangeNotifier {
   CaptureClient? get client => _client;
   bool get connected => _connected && _client != null;
 
+  /// True when the connected client implements the streaming RPC.
+  bool get canStreamApi => connected && _client is HtkClient;
+
+  Stream<ApiStreamEvent> streamApiRequest(String document) {
+    final client = _client;
+    if (client is! HtkClient) {
+      throw UnsupportedError('StreamApiRequest is not available');
+    }
+    return client.streamApiRequest(document);
+  }
+
   ApiCollection? get selectedCollection {
     final id = selectedCollectionId;
     if (id == null) return null;
