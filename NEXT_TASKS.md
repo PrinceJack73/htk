@@ -112,8 +112,12 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
   Plugins are stored in `~/.htk/plugins.json`, managed from Settings and the
   command palette, and can run an `exchange` hook against the selected capture
   in a sandboxed WebView harness with redacted, bounded input.
-- [ ] **Automatic plugin transforms and exporters** — deferred. Request/response
-  interception, view/export hooks and a stronger sandbox remain follow-ups.
+- [x] **Automatic plugin request/response transforms** — implemented 2026-12-04.
+  The API Settings tab selects enabled request/response hooks per request; the
+  sandboxed runner transforms the outgoing document and the response before
+  assertions/display, with bounded output and clear errors.
+- [ ] **Plugin exporters, views and stronger sandbox** — deferred. Custom export
+  formats/views and a hard sandbox boundary remain follow-ups.
 - [x] **Portable request comments** — implemented 2026-12-04.
   API requests carry author/time comments through collection and Postman
   export/import, and share reports can include a redacted Team comments section.
@@ -238,8 +242,8 @@ system proxy just to inspect one request.
 - **AI assist:** local explain and opt-in model provider (shipped),
   model-generated mocks/tests (deferred). Keep local processing the default
   and redact secrets before any remote call.
-- **Plugin/JS hooks:** manual registry + exchange runner (shipped); automatic
-  transforms, views and exporters (deferred).
+- **Plugin/JS hooks:** registry, manual exchange runner and opt-in request/
+  response transforms (shipped); exporters, views and hard sandboxing (deferred).
 - **Team sharing:** portable request comments (shipped); encrypted links and
   cloud-synced shared collections (deferred).
 

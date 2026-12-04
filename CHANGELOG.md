@@ -3,6 +3,20 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.11] — 2026-12-04
+
+### Desktop
+
+- **Automatic plugin transforms:** API requests can opt into enabled `request`
+  and `response` hooks from Settings → Plugins. Request hooks transform the
+  outgoing document; response hooks transform status/headers/body before
+  assertions, extraction and display.
+- **Safety limits:** ordered execution, bounded bodies/output, strict output
+  shape validation and clear timeout/malformed-output errors. The WebView
+  sandbox remains best-effort isolation, not a hard security boundary.
+
+Plugin exporters/views and cloud-synced plugin selection remain deferred.
+
 ## [0.10.10] — 2026-12-04
 
 ### Desktop
