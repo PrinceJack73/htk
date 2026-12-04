@@ -3,6 +3,24 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.8] — 2026-12-04
+
+### Desktop
+
+- **gRPC server streaming:** the API page has **gRPC stream**. It uses the
+  imported or reflected schema to encode JSON into protobuf, adds gRPC framing,
+  sends an h2 request and renders response headers, messages, trailers, status
+  and duration as they arrive.
+- **Schema-aware protobuf tools:** JSON↔wire encoding/decoding covers scalars,
+  enums, nested messages, repeated/packed fields, maps, well-known types and
+  incremental gRPC frame splitting.
+- **Daemon stream RPC:** `StreamApiRequest` forwards response DATA chunks from
+  the existing h2 upstream path and records the call in API history.
+
+Current scope is a unary request with a server-streaming response over
+HTTPS/h2. Client/bidirectional streaming, redirects, compression and h3 remain
+follow-ups.
+
 ## [0.10.7] — 2026-12-04
 
 ### Desktop

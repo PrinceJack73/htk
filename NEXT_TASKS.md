@@ -89,7 +89,13 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
   `grpc.reflection.v1`/`v1alpha`, and converts them into the same schema model.
   Optional metadata and TLS/insecure targets are supported; reflection connects
   directly, outside the capture proxy.
-- [ ] **gRPC streaming/duplex invocation UI** — deferred.
+- [x] **gRPC server-streaming invocation** — implemented 2026-12-04.
+  The API page has **gRPC stream**: schema-aware JSON is encoded to protobuf,
+  framed, sent as an h2 request, and response DATA is split into gRPC messages
+  with headers/trailers and decoded values. The daemon adds `StreamApiRequest`.
+- [ ] **gRPC client/bidirectional streaming** — deferred. The current slice
+  sends one unary request and streams the response; request upload streaming,
+  bidi, redirects, compression and h3 remain follow-ups.
 - [x] **AI assist — local explain** — implemented 2026-12-01.
   Overview **Explain** (and the command palette) summarises status, timing,
   likely cause, safe evidence and next checks without a network call. Query
@@ -213,7 +219,8 @@ system proxy just to inspect one request.
   search queries.
 - **GraphQL:** schema introspection, query autocomplete and envelope
   validation (shipped); persisted queries/deep schema validation (deferred).
-- **gRPC:** proto import and server reflection (shipped), streaming/duplex UI (deferred).
+- **gRPC:** proto import, server reflection and server-streaming invocation
+  (shipped); client/bidirectional streaming (deferred).
 - **AI assist:** local explain and opt-in model provider (shipped),
   model-generated mocks/tests (deferred). Keep local processing the default
   and redact secrets before any remote call.
