@@ -3,6 +3,20 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.9] — 2026-12-04
+
+### Desktop
+
+- **Plugins:** Settings and the command palette manage local plugins stored in
+  `~/.htk/plugins.json`. A manual **Run plugin on selected exchange** passes a
+  redacted, bounded JSON input to an `exchange` JavaScript hook in a bundled
+  WebView harness, with output, errors, timeout and sandbox messaging.
+- **Team comments:** API requests gain a Comments tab with author and timestamp;
+  comments round-trip through collection and Postman export/import and can be
+  included, redacted, in share reports.
+
+Automatic plugin interception and encrypted/cloud team links remain deferred.
+
 ## [0.10.8] — 2026-12-04
 
 ### Desktop

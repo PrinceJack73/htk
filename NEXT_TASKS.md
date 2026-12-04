@@ -108,6 +108,17 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
 - [ ] **AI assist — model-generated mocks/tests** — deferred.
   Local mock/test generation already exists; a model-assisted variant should
   keep the same preview/consent and editable-output rules.
+- [x] **Plugin registry + manual JS hooks** — implemented 2026-12-04.
+  Plugins are stored in `~/.htk/plugins.json`, managed from Settings and the
+  command palette, and can run an `exchange` hook against the selected capture
+  in a sandboxed WebView harness with redacted, bounded input.
+- [ ] **Automatic plugin transforms and exporters** — deferred. Request/response
+  interception, view/export hooks and a stronger sandbox remain follow-ups.
+- [x] **Portable request comments** — implemented 2026-12-04.
+  API requests carry author/time comments through collection and Postman
+  export/import, and share reports can include a redacted Team comments section.
+- [ ] **Encrypted team links, cloud sync and shared collections** — deferred.
+  Requires a collaboration backend and key-management design.
 
 ## P0 — highest daily impact
 
@@ -224,9 +235,10 @@ system proxy just to inspect one request.
 - **AI assist:** local explain and opt-in model provider (shipped),
   model-generated mocks/tests (deferred). Keep local processing the default
   and redact secrets before any remote call.
-- **Plugin/JS hooks:** custom request/response transforms, views and exporters.
-- **Team sharing:** optional encrypted session links, comments, shared
-  collections.
+- **Plugin/JS hooks:** manual registry + exchange runner (shipped); automatic
+  transforms, views and exporters (deferred).
+- **Team sharing:** portable request comments (shipped); encrypted links and
+  cloud-synced shared collections (deferred).
 
 ## Suggested sequence
 
