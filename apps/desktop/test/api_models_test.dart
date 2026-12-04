@@ -414,4 +414,83 @@ void main() {
       expect(jsonEncode(sent), isNot(contains('Do not send me')));
     });
   });
+
+  group('GraphQL persisted queries', () {
+    test('serializes the id without changing older GraphQL documents', () {
+      final legacy = ApiBody(mode: ApiBodyMode.graphql, text: 'query { a }');
+      expect(legacy.toJson().containsKey('persisted_query_id'), isFalse);
+      expect(ApiBody.fromJson(legacy.toJson()).persistedQueryId, isEmpty);
+
+      final body = ApiBody(
+        mode: ApiBodyMode.graphql,
+        text: 'query Viewer { viewer { id } }',
+        persistedQueryId: '  abc123  ',
+      );
+      final json = body.toJson();
+      expect(json['persisted_query_id'], '  abc123  ');
+      expect(ApiBody.fromJson(json, warnings: []).persistedQueryId, 'abc123');
+    });
+
+    test(
+      'sends the Apollo persisted-query extension instead of query text',
+      () {
+        final body = ApiBody(
+          mode: ApiBodyMode.graphql,
+          text: 'query Viewer { viewer { id } }',
+          graphqlVariables: '{"id": 7}',
+          persistedQueryId: 'abc123',
+        );
+        final payload = jsonDecode(body.toWireJson()['text'] as String) as Map;
+        expect(payload, {
+          'extensions': {
+            'persistedQuery': {'version': 1, 'sha256Hash': 'abc123'},
+          },
+          'variables': {'id': 7},
+          'operationName': 'Viewer',
+        });
+        expect(payload.containsKey('query'), isFalse);
+        expect(jsonDecode(utf8.decode(body.toBytes()!)) as Map, payload);
+      },
+    );
+
+    test('trims the id and flags empty or invalid values', () {
+      final body = ApiBody(
+        mode: ApiBodyMode.graphql,
+        text: 'query { a }',
+        persistedQueryId: '   ',
+      );
+      expect(body.persistedQueryIdError, contains('empty'));
+      expect(body.usesPersistedQuery, isFalse);
+      expect(
+        jsonDecode(body.toWireJson()['text'] as String) as Map,
+        containsPair('query', 'query { a }'),
+      );
+
+      body.persistedQueryId = 'has spaces';
+      expect(body.persistedQueryIdError, contains('spaces'));
+
+      body.persistedQueryId = 'bad/value';
+      expect(body.persistedQueryIdError, contains('letters'));
+
+      body.persistedQueryId = '  valid-id_1  ';
+      expect(body.persistedQueryIdError, isNull);
+      expect(body.usesPersistedQuery, isTrue);
+      expect(body.trimmedPersistedQueryId, 'valid-id_1');
+    });
+
+    test('accepts a persisted-query envelope on import', () {
+      final body = ApiBody.fromJson({
+        'mode': 'graphql',
+        'text': jsonEncode({
+          'extensions': {
+            'persistedQuery': {'version': 1, 'sha256Hash': 'abc123'},
+          },
+          'variables': {'id': 1},
+        }),
+      });
+      expect(body.persistedQueryId, 'abc123');
+      expect(body.graphqlVariables, contains('"id": 1'));
+      expect(body.usesPersistedQuery, isTrue);
+    });
+  });
 }

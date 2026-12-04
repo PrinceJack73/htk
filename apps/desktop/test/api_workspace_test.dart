@@ -379,6 +379,59 @@ Content-Type: application/json
   );
 
   test(
+    'imports an Insomnia export from a path and saves the collection',
+    () async {
+      final temp = Directory.systemTemp.createTempSync('htk-insomnia-import-');
+      addTearDown(() => temp.deleteSync(recursive: true));
+      final file = File('${temp.path}${Platform.pathSeparator}insomnia.json')
+        ..writeAsStringSync(
+          jsonEncode({
+            '_type': 'export',
+            '__export_format': 4,
+            'resources': [
+              {'_id': 'wrk_1', '_type': 'workspace', 'name': 'Insomnia API'},
+              {
+                '_id': 'env_1',
+                '_type': 'environment',
+                'parentId': 'wrk_1',
+                'name': 'Base Environment',
+                'data': {'base_url': 'https://api.test'},
+              },
+              {
+                '_id': 'req_1',
+                '_type': 'request',
+                'parentId': 'wrk_1',
+                'name': 'Ping',
+                'method': 'GET',
+                'url': '{{ _.base_url }}/ping',
+              },
+            ],
+          }),
+        );
+
+      final client = _FakeApiClient();
+      final controller = ApiWorkspaceController();
+      addTearDown(controller.dispose);
+      controller.setClient(client, connected: true);
+      await controller.loadCollections();
+
+      final warnings = await controller.importInsomnia(file.path);
+
+      expect(warnings, isEmpty);
+      expect(controller.collections.single.name, 'Insomnia API');
+      expect(controller.collections.single.variables.single.key, 'base_url');
+      expect(
+        controller.collections.single.requests.single.spec.url,
+        '{{base_url}}/ping',
+      );
+      expect(client.saved, hasLength(1));
+      final document = jsonDecode(client.saved.single.document) as Map;
+      expect(document['name'], 'Insomnia API');
+      expect((document['items'] as List).single['name'], 'Ping');
+    },
+  );
+
+  test(
     'imports a team bundle, renames id collisions and keeps comments',
     () async {
       final client = _FakeApiClient(collections: [_collection()]);

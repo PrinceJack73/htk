@@ -22,6 +22,7 @@ import '../src/api/api_models.dart';
 import '../src/api/api_variable_text.dart';
 import '../src/api/api_variables.dart';
 import '../src/api/api_workspace.dart';
+import '../src/api/insomnia_import.dart';
 import '../src/body/body_content.dart';
 import '../src/editor/monaco_pane.dart';
 import '../src/editor/monaco_variables.dart';
@@ -101,6 +102,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
       VariableTextEditingController();
   final VariableTextEditingController _graphqlVariables =
       VariableTextEditingController();
+  final TextEditingController _persistedQueryId = TextEditingController();
   final TextEditingController _timeout = TextEditingController();
   final TextEditingController _maxRedirects = TextEditingController();
   final TextEditingController _commentText = TextEditingController();
@@ -128,14 +130,19 @@ class _ApiClientPageState extends State<ApiClientPage> {
   bool _importOpen = false;
   bool _openApiOpen = false;
   bool _httpImportOpen = false;
+  bool _insomniaImportOpen = false;
   bool _importBusy = false;
   bool _httpImportBusy = false;
+  bool _insomniaImportBusy = false;
   String? _importError;
   String? _httpImportError;
+  String? _insomniaImportError;
   final TextEditingController _importSource = TextEditingController();
   final TextEditingController _importName = TextEditingController();
   final TextEditingController _httpImportSource = TextEditingController();
   final TextEditingController _httpImportName = TextEditingController();
+  final TextEditingController _insomniaImportSource = TextEditingController();
+  final TextEditingController _insomniaImportName = TextEditingController();
 
   bool _environmentPanelOpen = false;
   bool _graphqlMonacoReady = false;
@@ -286,6 +293,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
     _oauthScope.dispose();
     _oauthRefreshToken.dispose();
     _graphqlVariables.dispose();
+    _persistedQueryId.dispose();
     _timeout.dispose();
     _maxRedirects.dispose();
     _commentText.dispose();
@@ -294,6 +302,8 @@ class _ApiClientPageState extends State<ApiClientPage> {
     _importName.dispose();
     _httpImportSource.dispose();
     _httpImportName.dispose();
+    _insomniaImportSource.dispose();
+    _insomniaImportName.dispose();
     final runner = _ownedPluginRunner;
     if (runner != null) unawaited(runner.dispose());
     super.dispose();
@@ -334,6 +344,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
       _oauthScope.text = draft.auth.oauthScope;
       _oauthRefreshToken.text = draft.auth.oauthRefreshToken;
       _graphqlVariables.text = draft.spec.body.graphqlVariables;
+      _persistedQueryId.text = draft.spec.body.persistedQueryId;
       _timeout.text = '${draft.spec.settings.timeoutMs}';
       _maxRedirects.text = '${draft.spec.settings.maxRedirects}';
       _commentText.clear();
@@ -449,6 +460,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
     _mutate((draft) => draft.spec.body.mode = mode);
     _bodyText.text = draft.spec.body.text;
     _graphqlVariables.text = draft.spec.body.graphqlVariables;
+    _persistedQueryId.text = draft.spec.body.persistedQueryId;
     _monacoReady = false;
     _graphqlMonacoReady = false;
     _monacoKeySuffix = mode.name;
@@ -726,6 +738,30 @@ class _ApiClientPageState extends State<ApiClientPage> {
     }
   }
 
+  Future<void> _runInsomniaImport() async {
+    setState(() {
+      _insomniaImportBusy = true;
+      _insomniaImportError = null;
+    });
+    try {
+      await widget.controller.importInsomnia(
+        _insomniaImportSource.text,
+        name: _insomniaImportName.text,
+      );
+      if (!mounted) return;
+      setState(() {
+        _insomniaImportBusy = false;
+        _insomniaImportOpen = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _insomniaImportBusy = false;
+        _insomniaImportError = _describe(error);
+      });
+    }
+  }
+
   Future<void> _runExport() async {
     final collection = widget.controller.selectedCollection;
     if (collection == null) return;
@@ -832,6 +868,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
             ),
           if (_importOpen) _buildImportOverlay(c),
           if (_httpImportOpen) _buildHttpImportOverlay(c),
+          if (_insomniaImportOpen) _buildInsomniaImportOverlay(c),
           if (_openApiOpen)
             Positioned.fill(
               child: OpenApiImportPage(
@@ -1153,6 +1190,14 @@ class _ApiClientPageState extends State<ApiClientPage> {
                 onPressed: () => setState(() {
                   _httpImportOpen = true;
                   _httpImportError = null;
+                }),
+              ),
+              HtkButton(
+                key: const ValueKey('api-import-insomnia'),
+                label: 'Insomnia',
+                onPressed: () => setState(() {
+                  _insomniaImportOpen = true;
+                  _insomniaImportError = null;
                 }),
               ),
               HtkButton(
@@ -2140,6 +2185,38 @@ class _ApiClientPageState extends State<ApiClientPage> {
                 ),
         ),
         const SizedBox(height: HtkSpace.x2),
+        const HtkLabel('Persisted query ID (optional)'),
+        const SizedBox(height: HtkSpace.x1),
+        Container(
+          decoration: BoxDecoration(
+            color: c.canvas,
+            border: Border.all(
+              color: body.persistedQueryIdError != null ? c.danger : c.hairline,
+            ),
+            borderRadius: const BorderRadius.all(HtkRadius.control),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
+          child: HtkTextField(
+            key: const ValueKey('api-graphql-persisted-query'),
+            controller: _persistedQueryId,
+            placeholder: 'Apollo sha256Hash, e.g. 9f2c…',
+            style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+            onChanged: (value) {
+              _mutate((draft) => draft.spec.body.persistedQueryId = value);
+              setState(() {});
+            },
+          ),
+        ),
+        if (body.persistedQueryIdError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Text(
+              body.persistedQueryIdError!,
+              key: const ValueKey('api-graphql-persisted-query-invalid'),
+              style: HtkType.body.copyWith(color: c.danger, fontSize: 11),
+            ),
+          ),
+        const SizedBox(height: HtkSpace.x2),
         Row(
           children: [
             const HtkLabel('Variables (JSON)'),
@@ -2193,8 +2270,14 @@ class _ApiClientPageState extends State<ApiClientPage> {
         ),
         const SizedBox(height: HtkSpace.x1),
         Text(
-          'Sent as {"query": …, "variables": …} with '
-          'application/json.',
+          body.usesPersistedQuery
+              ? 'Sends {"extensions":{"persistedQuery":{"version":1,'
+                    '"sha256Hash":"<id>"}}} with operationName and variables; '
+                    'the full query text is not sent.'
+              : 'Sent as {"query": …, "variables": …} with '
+                    'application/json. A persisted query ID sends the '
+                    'Apollo-style extensions payload instead.',
+          key: const ValueKey('api-graphql-payload-help'),
           style: HtkType.body.copyWith(color: c.textTertiary, fontSize: 11),
         ),
       ],
@@ -3387,6 +3470,120 @@ class _ApiClientPageState extends State<ApiClientPage> {
                   Text(
                     _httpImportError!,
                     key: const ValueKey('api-http-error'),
+                    style: HtkType.body.copyWith(color: c.danger),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildInsomniaImportOverlay(HtkPalette c) {
+    return Positioned.fill(
+      child: ColoredBox(
+        color: c.canvas.withValues(alpha: 0.72),
+        child: Center(
+          child: Container(
+            key: const ValueKey('api-insomnia-panel'),
+            width: 640,
+            padding: const EdgeInsets.all(HtkSpace.x4),
+            decoration: BoxDecoration(
+              color: c.surface,
+              border: Border.all(color: c.borderStrong),
+              borderRadius: const BorderRadius.all(HtkRadius.panel),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    HtkGlyph(HtkIcon.send, size: 18, color: c.signal),
+                    const SizedBox(width: HtkSpace.x2),
+                    Text(
+                      'Import Insomnia export',
+                      style: HtkType.title.copyWith(color: c.textPrimary),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Paste an Insomnia v4 export or enter a path. Workspaces, '
+                  'folders, requests, headers, query rows, JSON/text/form '
+                  'bodies, common auth and base-environment variables import; '
+                  'unsupported resources and fields are reported, never fatal.',
+                  style: HtkType.body.copyWith(color: c.textSecondary),
+                ),
+                const SizedBox(height: HtkSpace.x3),
+                const HtkLabel('Export document or path'),
+                const SizedBox(height: HtkSpace.x1),
+                Container(
+                  decoration: BoxDecoration(
+                    color: c.canvas,
+                    border: Border.all(color: c.hairline),
+                    borderRadius: const BorderRadius.all(HtkRadius.control),
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: HtkSpace.x2,
+                    vertical: HtkSpace.x1,
+                  ),
+                  child: HtkTextField(
+                    key: const ValueKey('api-insomnia-source'),
+                    controller: _insomniaImportSource,
+                    placeholder:
+                        'Paste {"_type":"export", …} or '
+                        '/Users/me/Downloads/insomnia.json',
+                    maxLines: 8,
+                    minHeight: 168,
+                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                  ),
+                ),
+                const SizedBox(height: HtkSpace.x3),
+                const HtkLabel('Collection name (optional)'),
+                const SizedBox(height: HtkSpace.x1),
+                Container(
+                  decoration: BoxDecoration(
+                    color: c.canvas,
+                    border: Border.all(color: c.hairline),
+                    borderRadius: const BorderRadius.all(HtkRadius.control),
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
+                  child: HtkTextField(
+                    key: const ValueKey('api-insomnia-name'),
+                    controller: _insomniaImportName,
+                    placeholder: defaultInsomniaCollectionName,
+                  ),
+                ),
+                const SizedBox(height: HtkSpace.x4),
+                Row(
+                  children: [
+                    HtkButton(
+                      key: const ValueKey('api-insomnia-import'),
+                      label: _insomniaImportBusy ? 'Importing…' : 'Import',
+                      icon: HtkIcon.chevronRight,
+                      kind: HtkButtonKind.signal,
+                      onPressed: _insomniaImportBusy
+                          ? null
+                          : () => unawaited(_runInsomniaImport()),
+                    ),
+                    const SizedBox(width: HtkSpace.x1),
+                    HtkButton(
+                      key: const ValueKey('api-insomnia-cancel'),
+                      label: 'Cancel',
+                      onPressed: _insomniaImportBusy
+                          ? null
+                          : () => setState(() => _insomniaImportOpen = false),
+                    ),
+                  ],
+                ),
+                if (_insomniaImportError != null) ...[
+                  const SizedBox(height: HtkSpace.x2),
+                  Text(
+                    _insomniaImportError!,
+                    key: const ValueKey('api-insomnia-error'),
                     style: HtkType.body.copyWith(color: c.danger),
                   ),
                 ],

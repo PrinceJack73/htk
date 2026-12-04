@@ -604,6 +604,7 @@ class ApiBody {
     this.base64 = '',
     List<ApiMultipartField>? multipart,
     this.graphqlVariables = '',
+    this.persistedQueryId = '',
   }) : multipart = multipart ?? [];
 
   ApiBodyMode mode;
@@ -614,13 +615,40 @@ class ApiBody {
   /// Raw JSON text for the GraphQL variables editor. `text` holds the query.
   String graphqlVariables;
 
+  /// Optional Apollo persisted-query id/hash. When set, the GraphQL body sends
+  /// `extensions.persistedQuery.sha256Hash` instead of the full query text.
+  String persistedQueryId;
+
+  String get trimmedPersistedQueryId => persistedQueryId.trim();
+
+  /// True when a non-empty, valid persisted-query id should be used.
+  bool get usesPersistedQuery =>
+      persistedQueryIdError == null && trimmedPersistedQueryId.isNotEmpty;
+
+  /// Null when the field is empty or valid, otherwise an editor message.
+  String? get persistedQueryIdError {
+    final raw = persistedQueryId;
+    if (raw.isEmpty) return null;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return 'Persisted query ID is empty.';
+    if (trimmed.length > 512) return 'Persisted query ID is too long.';
+    if (RegExp(r'\s').hasMatch(trimmed)) {
+      return 'Persisted query ID cannot contain spaces.';
+    }
+    if (!RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(trimmed)) {
+      return 'Use letters, digits, "_" or "-" for the persisted query ID.';
+    }
+    return null;
+  }
+
   bool get isEmpty => switch (mode) {
     ApiBodyMode.none => true,
     ApiBodyMode.base64 => base64.isEmpty,
     ApiBodyMode.multipart => !multipart.any(
       (field) => field.enabled && field.name.isNotEmpty,
     ),
-    ApiBodyMode.graphql => text.trim().isEmpty,
+    ApiBodyMode.graphql =>
+      text.trim().isEmpty && trimmedPersistedQueryId.isEmpty,
     _ => text.isEmpty,
   };
 
@@ -639,6 +667,7 @@ class ApiBody {
     base64: base64,
     multipart: [for (final field in multipart) field.copy()],
     graphqlVariables: graphqlVariables,
+    persistedQueryId: persistedQueryId,
   );
 
   /// Storage document, tolerant of older fields.
@@ -656,6 +685,8 @@ class ApiBody {
       'text': text,
       'base64': base64,
       'graphql_variables': graphqlVariables,
+      if (persistedQueryId.trim().isNotEmpty)
+        'persisted_query_id': persistedQueryId,
     },
     _ => {'mode': mode.name, 'text': text, 'base64': base64},
   };
@@ -673,13 +704,50 @@ class ApiBody {
     },
     ApiBodyMode.graphql => {
       'mode': 'graphql',
-      'text': jsonEncode({
-        'query': text,
-        'variables': _graphqlVariablesObject(),
-      }),
+      'text': jsonEncode(_graphqlPayload()),
     },
     _ => {'mode': mode.name, 'text': text, 'base64': base64},
   };
+
+  /// GraphQL request envelope. A valid persisted-query id replaces the full
+  /// query with the Apollo automatic-persisted-query extension.
+  Map<String, dynamic> _graphqlPayload() {
+    final variables = _graphqlVariablesObject();
+    if (!usesPersistedQuery) {
+      return {'query': text, 'variables': variables};
+    }
+    final operationName = _graphqlOperationName();
+    return {
+      'extensions': {
+        'persistedQuery': {'version': 1, 'sha256Hash': trimmedPersistedQueryId},
+      },
+      'variables': variables,
+      if (operationName != null && operationName.isNotEmpty)
+        'operationName': operationName,
+    };
+  }
+
+  /// Best-effort operation name for a persisted-query payload.
+  ///
+  /// GraphQL's normal operation syntax is `query Name { … }`; a JSON envelope
+  /// with an explicit `operationName` is accepted too.
+  String? _graphqlOperationName() {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return null;
+    if (trimmed.startsWith('{')) {
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is Map && decoded['operationName'] is String) {
+          return decoded['operationName'] as String;
+        }
+      } catch (_) {
+        // Fall through to the operation-syntax match.
+      }
+    }
+    return RegExp(
+      r'^\s*(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)',
+    ).firstMatch(text)?.group(1);
+  }
 
   Object? _graphqlVariablesObject() {
     final trimmed = graphqlVariables.trim();
@@ -708,9 +776,7 @@ class ApiBody {
     ApiBodyMode.none => null,
     ApiBodyMode.base64 => _tryBase64(base64),
     ApiBodyMode.graphql => Uint8List.fromList(
-      utf8.encode(
-        jsonEncode({'query': text, 'variables': _graphqlVariablesObject()}),
-      ),
+      utf8.encode(jsonEncode(_graphqlPayload())),
     ),
     _ => Uint8List.fromList(utf8.encode(text)),
   };
@@ -728,6 +794,7 @@ class ApiBody {
     next.text = resolve(text);
     next.base64 = resolve(base64);
     next.graphqlVariables = resolve(graphqlVariables);
+    next.persistedQueryId = resolve(persistedQueryId);
     for (final field in next.multipart) {
       field.name = resolve(field.name);
       field.value = resolve(field.value);
@@ -755,18 +822,31 @@ class ApiBody {
     }
     var text = _string(map['text'] ?? map['raw']);
     var graphqlVariables = _string(map['graphql_variables']);
+    var persistedQueryId = _string(
+      map['persisted_query_id'] ?? map['persistedQueryId'],
+    ).trim();
     if ((mode ?? ApiBodyMode.raw) == ApiBodyMode.graphql) {
       // A GraphQL body stores its query in `text`, but accept the Postman /
       // envelope form too: {"query": "...", "variables": {...}}.
       try {
         final decoded = jsonDecode(text);
-        if (decoded is Map && decoded['query'] is String) {
-          text = decoded['query'] as String;
+        if (decoded is Map) {
+          if (decoded['query'] is String) {
+            text = decoded['query'] as String;
+          }
           if (graphqlVariables.isEmpty && decoded['variables'] != null) {
             final variables = decoded['variables'];
             graphqlVariables = variables is String
                 ? variables
                 : const JsonEncoder.withIndent('  ').convert(variables);
+          }
+          if (persistedQueryId.isEmpty) {
+            final persisted = _map(
+              _map(decoded['extensions'])['persistedQuery'],
+            );
+            persistedQueryId = _string(
+              persisted['sha256Hash'] ?? persisted['id'],
+            ).trim();
           }
         }
       } catch (_) {
@@ -783,6 +863,7 @@ class ApiBody {
       base64: _string(map['base64']),
       multipart: multipart,
       graphqlVariables: graphqlVariables,
+      persistedQueryId: persistedQueryId,
     );
   }
 }

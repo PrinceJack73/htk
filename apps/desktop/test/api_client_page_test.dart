@@ -803,6 +803,52 @@ Content-Type: application/json
     expect((items.last as Map)['body']['mode'], 'json');
   });
 
+  testWidgets('Insomnia import creates and saves a collection', (tester) async {
+    final client = _FakeApiClient();
+    final controller = await _controller(tester, client);
+    await _pump(tester, _page(controller));
+
+    await _tap(tester, find.byKey(const ValueKey('api-import-insomnia')));
+    expect(find.byKey(const ValueKey('api-insomnia-panel')), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('api-insomnia-source')),
+      jsonEncode({
+        '_type': 'export',
+        '__export_format': 4,
+        'resources': [
+          {'_id': 'wrk_1', '_type': 'workspace', 'name': 'Insomnia API'},
+          {
+            '_id': 'req_1',
+            '_type': 'request',
+            'parentId': 'wrk_1',
+            'name': 'Ping',
+            'method': 'GET',
+            'url': 'https://api.test/ping',
+          },
+        ],
+      }),
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('api-insomnia-name')),
+      'From Insomnia',
+    );
+    await _tap(tester, find.byKey(const ValueKey('api-insomnia-import')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('api-insomnia-panel')), findsNothing);
+    expect(controller.collections.single.name, 'From Insomnia');
+    expect(controller.collections.single.requests.single.name, 'Ping');
+    expect(client.saved, isNotEmpty);
+
+    final document = jsonDecode(client.saved.last.document) as Map;
+    expect(document['name'], 'From Insomnia');
+    final request = (document['items'] as List).single as Map;
+    expect(request['name'], 'Ping');
+    expect(request['url'], 'https://api.test/ping');
+  });
+
   testWidgets('OpenAPI import creates and saves a collection', (tester) async {
     final client = _FakeApiClient();
     final controller = await _controller(tester, client);
@@ -1315,6 +1361,57 @@ void _phase2Main() {
         ),
         isTrue,
       );
+    });
+
+    testWidgets('GraphQL persisted query replaces the full query text', (
+      tester,
+    ) async {
+      final client = _FakeApiClient(collections: [_seedCollection()]);
+      final controller = await phase2Controller(tester, client);
+      await openSeededRequest(tester, client, controller);
+
+      await _tap(tester, find.byKey(const ValueKey('api-tab-body')));
+      await _tap(tester, find.byKey(const ValueKey('api-body-mode-graphql')));
+      await tester.enterText(
+        find.byKey(const ValueKey('api-graphql-query')),
+        'query Viewer { viewer { id } }',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('api-graphql-variables')),
+        '{"id": 7}',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('api-graphql-persisted-query')),
+        'has spaces',
+      );
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('api-graphql-persisted-query-invalid')),
+        findsOneWidget,
+      );
+
+      await tester.enterText(
+        find.byKey(const ValueKey('api-graphql-persisted-query')),
+        'abc123',
+      );
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('api-graphql-persisted-query-invalid')),
+        findsNothing,
+      );
+
+      await _tap(tester, find.byKey(const ValueKey('api-send')));
+      await settle(tester);
+
+      final sent = jsonDecode(client.lastSendDocument!) as Map;
+      final envelope =
+          jsonDecode((sent['body'] as Map)['text'] as String) as Map;
+      expect(envelope['query'], isNull);
+      expect(envelope['operationName'], 'Viewer');
+      expect(envelope['variables'], {'id': 7});
+      expect(envelope['extensions'], {
+        'persistedQuery': {'version': 1, 'sha256Hash': 'abc123'},
+      });
     });
 
     testWidgets('invalid GraphQL variables are flagged', (tester) async {

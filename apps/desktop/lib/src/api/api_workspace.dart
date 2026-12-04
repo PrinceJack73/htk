@@ -25,6 +25,7 @@ import 'api_oauth.dart';
 import 'api_secrets.dart';
 import 'api_variables.dart';
 import 'http_file_import.dart';
+import 'insomnia_import.dart';
 import 'postman.dart';
 import 'postman_environment.dart' as postman_env;
 
@@ -1803,6 +1804,45 @@ class ApiWorkspaceController extends ChangeNotifier {
       if (fileName.trim().isNotEmpty) return fileName.trim();
     }
     return defaultHttpFileCollectionName;
+  }
+
+  /// Import an Insomnia v4 JSON export from pasted text or a path.
+  ///
+  /// Folders, requests, environment variables and common auth/body shapes are
+  /// mapped onto a collection. Unsupported resources and fields are returned
+  /// through [importWarnings] instead of failing the import.
+  Future<List<String>> importInsomnia(String source, {String? name}) async {
+    final trimmed = source.trim();
+    if (trimmed.isEmpty) {
+      throw const FormatException('Paste an Insomnia export or a path.');
+    }
+    final document = looksLikeInsomniaExport(trimmed)
+        ? source
+        : File(trimmed).readAsStringSync();
+    final result = importInsomniaExport(
+      document,
+      fallbackName: name?.trim().isNotEmpty == true
+          ? name!.trim()
+          : defaultInsomniaCollectionName,
+    );
+    if (name?.trim().isNotEmpty == true) result.collection.name = name!.trim();
+    collections = [...collections, result.collection];
+    _savedJson.remove(result.collection.id);
+    selectedCollectionId = result.collection.id;
+    selectedRequestId = null;
+    selectedFolderId = null;
+    importWarnings = result.warnings;
+    _notify();
+    if (connected) {
+      await saveCollection(result.collection);
+    } else {
+      importWarnings = [
+        ...result.warnings,
+        'Offline: the imported collection is local until the daemon reconnects.',
+      ];
+      _notify();
+    }
+    return importWarnings;
   }
 
   Future<String> exportPostman(ApiCollection collection) async {
