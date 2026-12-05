@@ -156,7 +156,10 @@ String ruleActionSummary(CaptureRule rule) {
       'mock ${rule.mock!.status}',
     if (rule.webSocketMock != null)
       'WebSocket mock ($frames frame${frames == 1 ? '' : 's'})',
-    if (rule.pauseRequest) 'pause request',
+    if (rule.pauseRequest)
+      rule.effectivePauseConditions.hasConditionsFor(response: false)
+          ? 'pause request (conditional)'
+          : 'pause request',
     if (rule.delayMs > 0) 'delay ${rule.delayMs} ms',
     if (responseHeaders > 0)
       'set $responseHeaders response header${responseHeaders == 1 ? '' : 's'}',
@@ -168,7 +171,10 @@ String ruleActionSummary(CaptureRule rule) {
       'response body (base64)'
     else if (rule.responseBody.isNotEmpty)
       'response body (text)',
-    if (rule.pauseResponse) 'pause response',
+    if (rule.pauseResponse)
+      rule.effectivePauseConditions.hasConditionsFor(response: true)
+          ? 'pause response (conditional)'
+          : 'pause response',
   ];
   return parts.isEmpty ? 'no actions' : parts.join(' · ');
 }

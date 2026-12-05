@@ -32,6 +32,8 @@ import 'package:htk_desktop/src/plugins/plugin_hook.dart';
 import 'package:htk_desktop/src/plugins/plugin_store.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart';
 import 'package:htk_desktop/src/rules/mock_model.dart';
+import 'package:htk_desktop/src/rules/pause_condition_store.dart';
+import 'package:htk_desktop/src/rules/rules_model.dart';
 import 'package:htk_desktop/src/ui/appearance.dart';
 import 'package:htk_desktop/src/ui/capture_filter.dart';
 
@@ -100,6 +102,8 @@ class _FakeClient implements CaptureClient {
   int listPausedCalls = 0;
   String? lastResolvedPauseId;
   bool? lastResolveContinue;
+  final List<String> resolvedPauseIds = [];
+  bool removePausedOnResolve = false;
   List<(String, String)> lastResolveHeaders = const [];
   Uint8List? lastResolveBody;
   String? lastRenamedId;
@@ -309,6 +313,13 @@ class _FakeClient implements CaptureClient {
     lastResolveHeaders = headers;
     lastResolveBody = body;
     lastResolveStatus = status;
+    resolvedPauseIds.add(id);
+    if (removePausedOnResolve) {
+      pausedRequests = [
+        for (final request in pausedRequests)
+          if (request.id != id) request,
+      ];
+    }
   }
 
   @override
@@ -783,6 +794,7 @@ Widget _liveScreen(
   CookieJarStore? cookieJarStore,
   PluginStore? pluginStore,
   PluginHookRunner Function()? pluginHookRunnerFactory,
+  PauseConditionStore? pauseConditionStore,
   MonacoController? bodyController,
   AppShell? appShell,
   DaemonSupervisor? supervisor,
@@ -809,6 +821,8 @@ Widget _liveScreen(
         cookieJarStore: cookieJarStore ?? _MemoryCookieJarStore(),
         pluginStore: pluginStore,
         pluginHookRunnerFactory: pluginHookRunnerFactory,
+        pauseConditionStore:
+            pauseConditionStore ?? _MemoryPauseConditionStore(),
         appShell: appShell,
         daemonSupervisor: supervisor,
         appearance: appearance,
@@ -816,6 +830,25 @@ Widget _liveScreen(
     ),
   ),
 );
+
+class _MemoryPauseConditionStore extends PauseConditionStore {
+  _MemoryPauseConditionStore()
+    : super(path: '/tmp/htk-memory-pause-conditions.json');
+
+  Map<String, PauseConditions> saved = {};
+
+  @override
+  Future<Map<String, PauseConditions>> load() async => {
+    for (final entry in saved.entries) entry.key: entry.value.copy(),
+  };
+
+  @override
+  Future<void> save(Map<String, PauseConditions> conditions) async {
+    saved = {
+      for (final entry in conditions.entries) entry.key: entry.value.copy(),
+    };
+  }
+}
 
 class _MemoryAnnotationStore extends AnnotationStore {
   _MemoryAnnotationStore() : super(path: '/tmp/htk-memory-annotations.json');
@@ -4196,7 +4229,13 @@ void main() {
           child: MediaQuery(
             data: const MediaQueryData(size: Size(1440, 900)),
             child: Stack(
-              children: [RulesOverlay(client: client, onClose: () {})],
+              children: [
+                RulesOverlay(
+                  client: client,
+                  onClose: () {},
+                  pauseConditionStore: _MemoryPauseConditionStore(),
+                ),
+              ],
             ),
           ),
         ),
@@ -4218,6 +4257,8 @@ void main() {
       'ads.test',
     );
 
+    await tester.ensureVisible(find.text('Mock off'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Mock off'));
     await tester.pump();
     await tester.enterText(
@@ -5140,6 +5181,68 @@ void main() {
       tester.widget<PausedOverlay>(find.byType(PausedOverlay)).embedded,
       isTrue,
     );
+  });
+
+  testWidgets('conditional pauses auto-resume only when conditions fail', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _FakeClient()
+      ..removePausedOnResolve = true
+      ..rulesJson = encodeRules([
+        CaptureRule(
+          name: 'conditional-response',
+          host: 'api.test',
+          pauseResponse: true,
+          pauseConditions: PauseConditions(
+            responseHeaders: const [RuleHeader('x-debug', 'yes')],
+            statusMin: 500,
+            statusMax: 599,
+          ),
+        ),
+      ]);
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await tester.pumpWidget(_liveScreen(source));
+    await tester.pump();
+    await tester.pump();
+
+    PausedRequest response(String id, int status) => PausedRequest(
+      id: id,
+      method: 'GET',
+      url: 'https://api.test/$id',
+      headers: [Header(name: 'x-debug', value: 'yes please')],
+      body: Uint8List.fromList(utf8.encode('{"detail":"boom"}')),
+      bodyBytes: Int64(18),
+      ruleName: 'conditional-response',
+      direction: PauseDirection.PAUSE_DIRECTION_RESPONSE,
+      status: status,
+    );
+
+    client.pausedRequests = [
+      response('ex_match', 503),
+      response('ex_skip', 200),
+    ];
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    await tester.pump();
+
+    // Only the pause whose status fails the rule is continued automatically.
+    expect(client.resolvedPauseIds, ['ex_skip']);
+    expect(client.lastResolveContinue, isTrue);
+    final badge = find.byKey(const ValueKey('rail-pause-badge'));
+    expect(badge, findsOneWidget);
+    expect(
+      find.descendant(of: badge, matching: find.text('1')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Auto-resumed 1 pause'), findsOneWidget);
+    expect(find.byType(PausedOverlay), findsOneWidget);
   });
 
   testWidgets('pause badge polls once a second', (tester) async {

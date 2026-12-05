@@ -17,6 +17,7 @@ import '../design/selectable_text.dart';
 import '../design/text_field.dart';
 import '../design/tokens.dart';
 import '../src/daemon/htk_client.dart';
+import '../src/rules/pause_condition_store.dart';
 import '../src/rules/rules_match.dart';
 import '../src/rules/rules_model.dart';
 
@@ -26,6 +27,7 @@ class RulesOverlay extends StatefulWidget {
     required this.client,
     required this.onClose,
     this.embedded = false,
+    this.pauseConditionStore,
   });
 
   final CaptureClient client;
@@ -34,6 +36,10 @@ class RulesOverlay extends StatefulWidget {
   /// Fills the content area as a page (no scrim or panel chrome). The header
   /// keeps Reload/Save and offers "Back to capture" in place of Close.
   final bool embedded;
+
+  /// Desktop-only breakpoint conditions, kept out of `rules.json` because the
+  /// daemon drops unknown rule fields. Tests inject an in-memory store.
+  final PauseConditionStore? pauseConditionStore;
 
   @override
   State<RulesOverlay> createState() => _RulesOverlayState();
@@ -59,10 +65,20 @@ class _RulesOverlayState extends State<RulesOverlay> {
   final _responseStatus = TextEditingController();
   final _responseBody = TextEditingController();
   final _responseBodyBase64 = TextEditingController();
+  final _pauseUrl = TextEditingController();
+  final _pauseRequestHeaders = TextEditingController();
+  final _pauseRequestBody = TextEditingController();
+  final _pauseResponseHeaders = TextEditingController();
+  final _pauseResponseBody = TextEditingController();
+  final _pauseStatusMin = TextEditingController();
+  final _pauseStatusMax = TextEditingController();
   final _import = TextEditingController();
   final _testMethod = TextEditingController();
   final _testHost = TextEditingController();
   final _testPath = TextEditingController();
+
+  late final PauseConditionStore _pauseConditionStore =
+      widget.pauseConditionStore ?? PauseConditionStore();
 
   List<CaptureRule> _rules = [];
   List<_FrameDraft> _wsFrames = [];
@@ -128,6 +144,13 @@ class _RulesOverlayState extends State<RulesOverlay> {
     _responseStatus,
     _responseBody,
     _responseBodyBase64,
+    _pauseUrl,
+    _pauseRequestHeaders,
+    _pauseRequestBody,
+    _pauseResponseHeaders,
+    _pauseResponseBody,
+    _pauseStatusMin,
+    _pauseStatusMax,
     _import,
     _testMethod,
     _testHost,
@@ -143,6 +166,13 @@ class _RulesOverlayState extends State<RulesOverlay> {
     try {
       final json = await widget.client.getRules();
       final rules = parseRules(json);
+      final stored = await _pauseConditionStore.load();
+      for (final rule in rules) {
+        final conditions = stored[pauseConditionKey(rule.name)];
+        if (conditions != null && conditions.isNotEmpty) {
+          rule.pauseConditions = conditions;
+        }
+      }
       if (!mounted) return;
       setState(() {
         _rules = rules;
@@ -207,6 +237,18 @@ class _RulesOverlayState extends State<RulesOverlay> {
     _responseBodyBase64Mode = rule.responseBodyBase64.isNotEmpty;
     _responseBody.text = rule.responseBody;
     _responseBodyBase64.text = rule.responseBodyBase64;
+    final conditions = rule.effectivePauseConditions;
+    _pauseUrl.text = conditions.urlContains;
+    _pauseRequestHeaders.text = headerBlock(conditions.requestHeaders);
+    _pauseRequestBody.text = conditions.requestBodyContains;
+    _pauseResponseHeaders.text = headerBlock(conditions.responseHeaders);
+    _pauseResponseBody.text = conditions.responseBodyContains;
+    _pauseStatusMin.text = conditions.statusMin == null
+        ? ''
+        : '${conditions.statusMin}';
+    _pauseStatusMax.text = conditions.statusMax == null
+        ? ''
+        : '${conditions.statusMax}';
     setState(() {
       _enabled = rule.enabled;
       _hasMock = rule.mock != null;
@@ -244,6 +286,16 @@ class _RulesOverlayState extends State<RulesOverlay> {
         ),
     ];
   }
+
+  PauseConditions _pauseConditionsDraft() => PauseConditions(
+    urlContains: _pauseUrl.text.trim(),
+    requestHeaders: parseHeaderBlock(_pauseRequestHeaders.text),
+    requestBodyContains: _pauseRequestBody.text.trim(),
+    responseHeaders: parseHeaderBlock(_pauseResponseHeaders.text),
+    responseBodyContains: _pauseResponseBody.text.trim(),
+    statusMin: int.tryParse(_pauseStatusMin.text.trim()),
+    statusMax: int.tryParse(_pauseStatusMax.text.trim()),
+  );
 
   /// The selected rule as currently typed, without touching the saved list.
   CaptureRule _draft(CaptureRule existing) => CaptureRule(
@@ -293,6 +345,9 @@ class _RulesOverlayState extends State<RulesOverlay> {
         : '',
     pauseRequest: _pauseRequest,
     pauseResponse: _pauseResponse,
+    pauseConditions: _pauseConditionsDraft().isEmpty
+        ? null
+        : _pauseConditionsDraft(),
   );
 
   /// Saved rules with the in-progress rule folded in, for the match tester.
@@ -490,6 +545,11 @@ class _RulesOverlayState extends State<RulesOverlay> {
       });
       return;
     }
+    final conditionsByName = <String, PauseConditions>{
+      for (final rule in _rules)
+        if (rule.effectivePauseConditions.isNotEmpty)
+          pauseConditionKey(rule.name): rule.effectivePauseConditions.copy(),
+    };
     setState(() {
       _saving = true;
       _error = null;
@@ -500,11 +560,26 @@ class _RulesOverlayState extends State<RulesOverlay> {
       final saved = await widget.client.setRules(document);
       if (!mounted) return;
       final rules = parseRules(saved);
+      // The daemon drops `pause_conditions`; put the desktop copy back.
+      for (final rule in rules) {
+        final conditions = conditionsByName[pauseConditionKey(rule.name)];
+        if (conditions != null) rule.pauseConditions = conditions;
+      }
+      String? storeError;
+      try {
+        await _pauseConditionStore.save(conditionsByName);
+      } catch (exception) {
+        storeError =
+            'Rules saved, but pause conditions were not stored: '
+            '$exception';
+      }
+      if (!mounted) return;
       setState(() {
         _rules = rules;
         _selected = rules.isEmpty ? -1 : _selected.clamp(0, rules.length - 1);
         _saving = false;
         _copied = false;
+        _error = storeError;
         _status = 'Saved · ${rules.length} rule${rules.length == 1 ? '' : 's'}';
       });
       _populate();
@@ -827,6 +902,7 @@ class _RulesOverlayState extends State<RulesOverlay> {
         'mock ${rule.mock!.status}',
       if (rule.webSocketMock != null) 'ws mock',
       if (rule.redirect.isNotEmpty) 'redirect',
+      if (rule.effectivePauseConditions.isNotEmpty) 'conditional pause',
     ];
     return parts.isEmpty ? 'everything' : parts.join(' · ');
   }
@@ -1140,6 +1216,47 @@ class _RulesOverlayState extends State<RulesOverlay> {
               ),
             ],
           ),
+          if (_pauseRequest) ...[
+            const SizedBox(height: HtkSpace.x2),
+            _field(
+              'Request headers to match (Name: value per line)',
+              _pauseRequestHeaders,
+              key: 'rules-pause-request-headers',
+              lines: 2,
+              onChanged: (_) => setState(() {}),
+            ),
+            const SizedBox(height: HtkSpace.x2),
+            _field(
+              'Request body contains (UTF-8 text)',
+              _pauseRequestBody,
+              key: 'rules-pause-request-body',
+              onChanged: (_) => setState(() {}),
+            ),
+            const SizedBox(height: HtkSpace.x1),
+            Row(
+              children: [
+                HtkButton(
+                  key: const ValueKey('rules-pause-clear-request'),
+                  label: 'Clear request conditions',
+                  kind: HtkButtonKind.quiet,
+                  onPressed: () => setState(() {
+                    _pauseRequestHeaders.text = '';
+                    _pauseRequestBody.text = '';
+                  }),
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                Expanded(
+                  child: Text(
+                    'Request conditions apply only to request pauses.',
+                    maxLines: 2,
+                    style: HtkType.numeric.copyWith(
+                      color: HtkTheme.of(context).c.textTertiary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
           const SizedBox(height: HtkSpace.x3),
           Row(
             children: [
@@ -1357,6 +1474,117 @@ class _RulesOverlayState extends State<RulesOverlay> {
               ),
             ],
           ),
+          if (_pauseResponse) ...[
+            const SizedBox(height: HtkSpace.x2),
+            _field(
+              'Response headers to match (Name: value per line)',
+              _pauseResponseHeaders,
+              key: 'rules-pause-response-headers',
+              lines: 2,
+              onChanged: (_) => setState(() {}),
+            ),
+            const SizedBox(height: HtkSpace.x2),
+            _field(
+              'Response body contains (UTF-8 text)',
+              _pauseResponseBody,
+              key: 'rules-pause-response-body',
+              onChanged: (_) => setState(() {}),
+            ),
+            const SizedBox(height: HtkSpace.x2),
+            Row(
+              children: [
+                SizedBox(
+                  width: 110,
+                  child: _field(
+                    'Status min',
+                    _pauseStatusMin,
+                    key: 'rules-pause-status-min',
+                    onChanged: (_) => setState(() {}),
+                  ),
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                SizedBox(
+                  width: 110,
+                  child: _field(
+                    'Status max',
+                    _pauseStatusMax,
+                    key: 'rules-pause-status-max',
+                    onChanged: (_) => setState(() {}),
+                  ),
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                Expanded(
+                  child: Text(
+                    'Inclusive 100..599; blank means unbounded. Response '
+                    'conditions apply only to response pauses.',
+                    maxLines: 2,
+                    style: HtkType.numeric.copyWith(
+                      color: HtkTheme.of(context).c.textTertiary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            _note(
+              _pauseStatusProblem(),
+              hint: _pauseStatusProblem() == null
+                  ? 'Status bounds are inclusive.'
+                  : null,
+            ),
+            const SizedBox(height: HtkSpace.x1),
+            HtkButton(
+              key: const ValueKey('rules-pause-clear-response'),
+              label: 'Clear response conditions',
+              kind: HtkButtonKind.quiet,
+              onPressed: () => setState(() {
+                _pauseResponseHeaders.text = '';
+                _pauseResponseBody.text = '';
+                _pauseStatusMin.text = '';
+                _pauseStatusMax.text = '';
+              }),
+            ),
+          ],
+          if (_pauseRequest || _pauseResponse) ...[
+            const SizedBox(height: HtkSpace.x3),
+            const HtkLabel('Pause conditions (desktop)'),
+            const SizedBox(height: HtkSpace.x1),
+            Row(
+              children: [
+                Expanded(
+                  child: _field(
+                    'URL contains (request and response pauses)',
+                    _pauseUrl,
+                    key: 'rules-pause-url',
+                    onChanged: (_) => setState(() {}),
+                  ),
+                ),
+                const SizedBox(width: HtkSpace.x1),
+                HtkButton(
+                  key: const ValueKey('rules-pause-conditions-clear'),
+                  label: 'Clear all',
+                  kind: HtkButtonKind.quiet,
+                  onPressed: _clearPauseConditions,
+                ),
+              ],
+            ),
+            _note(
+              null,
+              hint:
+                  'The daemon pauses first; the desktop keeps the pause only '
+                  'when every condition matches. Header names are exact '
+                  '(case-insensitive), values/bodies/URLs are case-insensitive '
+                  'contains, and empty conditions always pause.',
+            ),
+            const SizedBox(height: HtkSpace.x1),
+            HtkSelectableText(
+              _pauseConditionSummary(),
+              key: const ValueKey('rules-pause-summary'),
+              maxLines: 3,
+              style: HtkType.numeric.copyWith(
+                color: HtkTheme.of(context).c.textTertiary,
+              ),
+            ),
+          ],
           const SizedBox(height: HtkSpace.x5),
         ],
       ),
@@ -1448,6 +1676,48 @@ class _RulesOverlayState extends State<RulesOverlay> {
         ],
       ),
     );
+  }
+
+  void _clearPauseConditions() {
+    setState(() {
+      _pauseUrl.text = '';
+      _pauseRequestHeaders.text = '';
+      _pauseRequestBody.text = '';
+      _pauseResponseHeaders.text = '';
+      _pauseResponseBody.text = '';
+      _pauseStatusMin.text = '';
+      _pauseStatusMax.text = '';
+    });
+  }
+
+  String _pauseConditionSummary() {
+    final conditions = _pauseConditionsDraft();
+    if (conditions.isEmpty) return 'No conditions — breakpoints always pause.';
+    final parts = <String>[];
+    final request = conditions.describeFor(response: false);
+    final response = conditions.describeFor(response: true);
+    if (request.isNotEmpty) parts.add('Request: $request');
+    if (response.isNotEmpty) parts.add('Response: $response');
+    return parts.join(' · ');
+  }
+
+  String? _pauseStatusProblem() {
+    final minText = _pauseStatusMin.text.trim();
+    final maxText = _pauseStatusMax.text.trim();
+    final min = int.tryParse(minText);
+    final max = int.tryParse(maxText);
+    if (minText.isNotEmpty && min == null) return 'Status min must be a number';
+    if (maxText.isNotEmpty && max == null) return 'Status max must be a number';
+    if (min != null && (min < 100 || min > 599)) {
+      return 'Status min must be 100..599';
+    }
+    if (max != null && (max < 100 || max > 599)) {
+      return 'Status max must be 100..599';
+    }
+    if (min != null && max != null && min > max) {
+      return 'Status min must not exceed max';
+    }
+    return null;
   }
 
   Widget _frameRow(int index) {

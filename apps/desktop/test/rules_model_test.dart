@@ -25,6 +25,15 @@ void main() {
         responseBodyBase64: 'AAEC/w==',
         pauseRequest: true,
         pauseResponse: true,
+        pauseConditions: PauseConditions(
+          requestHeaders: const [RuleHeader('x-debug', 'yes')],
+          requestBodyContains: 'needle',
+          responseHeaders: const [RuleHeader('content-type', 'json')],
+          responseBodyContains: 'error',
+          statusMin: 500,
+          statusMax: 599,
+          urlContains: '/admin',
+        ),
         mock: RuleMock(status: 403, body: 'no'),
         mockSequence: [
           RuleMock(
@@ -65,6 +74,17 @@ void main() {
     expect(parsed.responseBodyBase64, 'AAEC/w==');
     expect(parsed.pauseRequest, isTrue);
     expect(parsed.pauseResponse, isTrue);
+    final conditions = parsed.effectivePauseConditions;
+    expect(
+      conditions.requestHeaders.single,
+      const RuleHeader('x-debug', 'yes'),
+    );
+    expect(conditions.requestBodyContains, 'needle');
+    expect(conditions.responseHeaders.single.value, 'json');
+    expect(conditions.responseBodyContains, 'error');
+    expect(conditions.statusMin, 500);
+    expect(conditions.statusMax, 599);
+    expect(conditions.urlContains, '/admin');
     expect(parsed.mock?.status, 403);
     expect(parsed.mock?.body, 'no');
     expect(parsed.mockSequence, hasLength(2));
@@ -158,6 +178,7 @@ void main() {
     expect(json, isNot(contains('path_regex')));
     expect(json, isNot(contains('request_body')));
     expect(json, isNot(contains('mock_websocket')));
+    expect(json, isNot(contains('pause_conditions')));
 
     final both = RuleWebSocketFrame.fromJson({
       'text': 'ignored',
@@ -224,6 +245,35 @@ void main() {
         reason: 'expected a problem mentioning $fragment in $problems',
       );
     }
+  });
+
+  test('pause condition status ranges are validated', () {
+    final outOfRange = validateRule(
+      CaptureRule(
+        pauseResponse: true,
+        pauseConditions: PauseConditions(statusMin: 99, statusMax: 700),
+      ),
+    );
+    expect(outOfRange, contains('pause status min 99 is outside 100..599'));
+    expect(outOfRange, contains('pause status max 700 is outside 100..599'));
+
+    final reversed = validateRule(
+      CaptureRule(
+        pauseResponse: true,
+        pauseConditions: PauseConditions(statusMin: 500, statusMax: 400),
+      ),
+    );
+    expect(reversed, contains('pause status range 500..400 is reversed'));
+
+    expect(
+      validateRule(
+        CaptureRule(
+          pauseResponse: true,
+          pauseConditions: PauseConditions(statusMin: 500, statusMax: 599),
+        ),
+      ),
+      isEmpty,
+    );
   });
 
   test('parseRulesDocument reports problems instead of throwing', () {

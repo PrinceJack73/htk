@@ -7,6 +7,7 @@ import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/rules_overlay.dart';
 import 'package:htk_desktop/src/daemon/htk_client.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart';
+import 'package:htk_desktop/src/rules/pause_condition_store.dart';
 import 'package:htk_desktop/src/rules/rules_model.dart';
 
 /// Only the two rules RPCs matter here; the rest of the client surface is
@@ -60,7 +61,30 @@ class _RulesClient implements CaptureClient {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-Future<void> _pumpOverlay(WidgetTester tester, CaptureClient client) async {
+class _MemoryPauseConditionStore extends PauseConditionStore {
+  _MemoryPauseConditionStore()
+    : super(path: '/tmp/htk-memory-pause-conditions.json');
+
+  Map<String, PauseConditions> saved = {};
+
+  @override
+  Future<Map<String, PauseConditions>> load() async => {
+    for (final entry in saved.entries) entry.key: entry.value.copy(),
+  };
+
+  @override
+  Future<void> save(Map<String, PauseConditions> conditions) async {
+    saved = {
+      for (final entry in conditions.entries) entry.key: entry.value.copy(),
+    };
+  }
+}
+
+Future<void> _pumpOverlay(
+  WidgetTester tester,
+  CaptureClient client, {
+  PauseConditionStore? pauseConditionStore,
+}) async {
   tester.view.physicalSize = const Size(1440, 900);
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.resetPhysicalSize);
@@ -73,7 +97,14 @@ Future<void> _pumpOverlay(WidgetTester tester, CaptureClient client) async {
         child: MediaQuery(
           data: const MediaQueryData(size: Size(1440, 900)),
           child: Stack(
-            children: [RulesOverlay(client: client, onClose: () {})],
+            children: [
+              RulesOverlay(
+                client: client,
+                onClose: () {},
+                pauseConditionStore:
+                    pauseConditionStore ?? _MemoryPauseConditionStore(),
+              ),
+            ],
           ),
         ),
       ),
@@ -425,5 +456,97 @@ void main() {
     await tester.pump();
     expect(find.byKey(const ValueKey('rules-tester-empty')), findsOneWidget);
     expect(find.byKey(const ValueKey('rules-tester-result-1')), findsNothing);
+  });
+
+  testWidgets('pause conditions persist and status ranges are validated', (
+    tester,
+  ) async {
+    final store = _MemoryPauseConditionStore();
+    final client = _RulesClient();
+    await _pumpOverlay(tester, client, pauseConditionStore: store);
+    await _tap(tester, find.text('Add rule'));
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-name')),
+      'Conditional',
+    );
+
+    await _tap(tester, find.text('Pause request (breakpoint) off'));
+    await tester.ensureVisible(find.byKey(const ValueKey('rules-pause-url')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-pause-url')),
+      '/admin',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-pause-request-headers')),
+      'x-debug: yes',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-pause-request-body')),
+      'needle',
+    );
+
+    final pauseResponse = find.text('Pause response (breakpoint) off');
+    await tester.ensureVisible(pauseResponse);
+    await tester.pumpAndSettle();
+    await tester.tap(pauseResponse);
+    await tester.pump();
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-pause-response-headers')),
+      'content-type: json',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-pause-response-body')),
+      'error',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-pause-status-min')),
+      '500',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-pause-status-max')),
+      '599',
+    );
+
+    expect(find.byKey(const ValueKey('rules-pause-summary')), findsOneWidget);
+    expect(
+      find.textContaining('Request: URL contains "/admin"'),
+      findsOneWidget,
+    );
+
+    await _tap(tester, find.text('Save'));
+    await tester.pump();
+    await tester.pump();
+
+    final saved = _savedRules(client).single;
+    final conditions = Map<String, dynamic>.from(
+      saved['pause_conditions'] as Map,
+    );
+    expect(conditions['url_contains'], '/admin');
+    expect((conditions['request_headers'] as List).single, {
+      'name': 'x-debug',
+      'value': 'yes',
+    });
+    expect(conditions['request_body_contains'], 'needle');
+    expect((conditions['response_headers'] as List).single, {
+      'name': 'content-type',
+      'value': 'json',
+    });
+    expect(conditions['response_body_contains'], 'error');
+    expect(conditions['status_min'], 500);
+    expect(conditions['status_max'], 599);
+    expect(store.saved['Conditional']?.statusMin, 500);
+
+    // An out-of-range bound blocks Save and names the condition field.
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-pause-status-min')),
+      '700',
+    );
+    await _tap(tester, find.text('Save'));
+    expect(client.saves, 1);
+    expect(
+      find.textContaining('pause status min 700 is outside 100..599'),
+      findsOneWidget,
+    );
   });
 }

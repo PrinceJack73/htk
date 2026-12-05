@@ -100,6 +100,107 @@ class RuleWebSocketMock {
       );
 }
 
+/// Desktop-side conditions for a breakpoint.
+///
+/// The daemon still pauses first; these conditions decide whether the desktop
+/// keeps the pause open or auto-continues it. Matching is deliberately simple
+/// (no expression language): header names are exact and case-insensitive,
+/// header values, bodies and URLs are case-insensitive substrings, and status
+/// bounds are inclusive.
+class PauseConditions {
+  PauseConditions({
+    this.requestHeaders = const [],
+    this.requestBodyContains = '',
+    this.responseHeaders = const [],
+    this.responseBodyContains = '',
+    this.statusMin,
+    this.statusMax,
+    this.urlContains = '',
+  });
+
+  List<RuleHeader> requestHeaders;
+  String requestBodyContains;
+  List<RuleHeader> responseHeaders;
+  String responseBodyContains;
+  int? statusMin;
+  int? statusMax;
+  String urlContains;
+
+  bool get hasRequestConditions =>
+      requestHeaders.isNotEmpty || requestBodyContains.trim().isNotEmpty;
+
+  bool get hasResponseConditions =>
+      responseHeaders.isNotEmpty ||
+      responseBodyContains.trim().isNotEmpty ||
+      statusMin != null ||
+      statusMax != null;
+
+  bool get hasUrlCondition => urlContains.trim().isNotEmpty;
+
+  bool get isEmpty =>
+      !hasRequestConditions && !hasResponseConditions && !hasUrlCondition;
+
+  bool get isNotEmpty => !isEmpty;
+
+  /// True when at least one condition applies to this pause direction.
+  bool hasConditionsFor({required bool response}) =>
+      hasUrlCondition ||
+      (response ? hasResponseConditions : hasRequestConditions);
+
+  PauseConditions copy() => PauseConditions.fromJson(toJson());
+
+  Map<String, dynamic> toJson() => {
+    if (requestHeaders.isNotEmpty)
+      'request_headers': [for (final header in requestHeaders) header.toJson()],
+    if (requestBodyContains.isNotEmpty)
+      'request_body_contains': requestBodyContains,
+    if (responseHeaders.isNotEmpty)
+      'response_headers': [
+        for (final header in responseHeaders) header.toJson(),
+      ],
+    if (responseBodyContains.isNotEmpty)
+      'response_body_contains': responseBodyContains,
+    if (statusMin != null) 'status_min': statusMin,
+    if (statusMax != null) 'status_max': statusMax,
+    if (urlContains.isNotEmpty) 'url_contains': urlContains,
+  };
+
+  static PauseConditions fromJson(Map<String, dynamic> json) => PauseConditions(
+    requestHeaders: CaptureRule.headersFromJson(json['request_headers']),
+    requestBodyContains: json['request_body_contains'] as String? ?? '',
+    responseHeaders: CaptureRule.headersFromJson(json['response_headers']),
+    responseBodyContains: json['response_body_contains'] as String? ?? '',
+    statusMin: (json['status_min'] as num?)?.toInt(),
+    statusMax: (json['status_max'] as num?)?.toInt(),
+    urlContains: json['url_contains'] as String? ?? '',
+  );
+
+  /// Human-readable summary for one pause direction.
+  String describeFor({required bool response}) {
+    final parts = <String>[
+      if (urlContains.trim().isNotEmpty) 'URL contains "${urlContains.trim()}"',
+      if (response) ...[
+        for (final header in responseHeaders)
+          _describeHeader('response header', header),
+        if (responseBodyContains.trim().isNotEmpty)
+          'response body contains "${responseBodyContains.trim()}"',
+        if (statusMin != null || statusMax != null)
+          'status ${statusMin ?? 100}..${statusMax ?? 599}',
+      ] else ...[
+        for (final header in requestHeaders)
+          _describeHeader('request header', header),
+        if (requestBodyContains.trim().isNotEmpty)
+          'request body contains "${requestBodyContains.trim()}"',
+      ],
+    ];
+    return parts.join(' · ');
+  }
+
+  static String _describeHeader(String side, RuleHeader header) =>
+      '$side ${header.name}'
+      '${header.value.trim().isEmpty ? ' present' : ' contains "${header.value.trim()}"'}';
+}
+
 class CaptureRule {
   CaptureRule({
     this.id = '',
@@ -126,6 +227,7 @@ class CaptureRule {
     this.responseBodyBase64 = '',
     this.pauseRequest = false,
     this.pauseResponse = false,
+    this.pauseConditions,
   });
 
   String id;
@@ -152,6 +254,10 @@ class CaptureRule {
   String responseBodyBase64;
   bool pauseRequest;
   bool pauseResponse;
+  PauseConditions? pauseConditions;
+
+  PauseConditions get effectivePauseConditions =>
+      pauseConditions ?? PauseConditions();
 
   bool get hasMock => mock != null || mockSequence.isNotEmpty;
 
@@ -190,6 +296,9 @@ class CaptureRule {
       'response_body_base64': responseBodyBase64,
     if (pauseRequest) 'pause_request': true,
     if (pauseResponse) 'pause_response': true,
+    // Desktop-only; the daemon ignores (and drops) this key.
+    if (pauseConditions != null && pauseConditions!.isNotEmpty)
+      'pause_conditions': pauseConditions!.toJson(),
   };
 
   static CaptureRule fromJson(Map<String, dynamic> json) => CaptureRule(
@@ -227,6 +336,11 @@ class CaptureRule {
     responseBodyBase64: json['response_body_base64'] as String? ?? '',
     pauseRequest: json['pause_request'] as bool? ?? false,
     pauseResponse: json['pause_response'] as bool? ?? false,
+    pauseConditions: json['pause_conditions'] == null
+        ? null
+        : PauseConditions.fromJson(
+            Map<String, dynamic>.from(json['pause_conditions'] as Map),
+          ),
   );
 
   CaptureRule copy() => CaptureRule.fromJson(toJson());
@@ -370,6 +484,19 @@ List<String> validateRule(CaptureRule rule) {
   final status = rule.responseStatus;
   if (status != null && (status < 100 || status > 599)) {
     problems.add('response status $status is outside 100..599');
+  }
+
+  final conditions = rule.effectivePauseConditions;
+  final pauseMin = conditions.statusMin;
+  final pauseMax = conditions.statusMax;
+  if (pauseMin != null && (pauseMin < 100 || pauseMin > 599)) {
+    problems.add('pause status min $pauseMin is outside 100..599');
+  }
+  if (pauseMax != null && (pauseMax < 100 || pauseMax > 599)) {
+    problems.add('pause status max $pauseMax is outside 100..599');
+  }
+  if (pauseMin != null && pauseMax != null && pauseMin > pauseMax) {
+    problems.add('pause status range $pauseMin..$pauseMax is reversed');
   }
   if (rule.redirect.isNotEmpty) {
     final uri = Uri.tryParse(rule.redirect);

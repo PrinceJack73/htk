@@ -36,6 +36,8 @@ import '../src/daemon/live_capture.dart';
 import '../src/editor/monaco_pane.dart';
 import '../src/grpc/proto_schema_store.dart';
 import '../src/rules/mock_model.dart';
+import '../src/rules/pause_condition_store.dart';
+import '../src/rules/pause_conditions.dart';
 import '../src/rules/rules_model.dart';
 import '../src/share/share_report.dart';
 import '../src/platform/app_shell.dart';
@@ -127,6 +129,8 @@ class LiveCaptureScreen extends StatefulWidget {
     this.pluginsPath,
     this.pluginStore,
     this.pluginHookRunnerFactory,
+    this.pauseConditionsPath,
+    this.pauseConditionStore,
   });
 
   /// Overridable for tests and for pointing at a different daemon.
@@ -196,6 +200,14 @@ class LiveCaptureScreen extends StatefulWidget {
   /// Test seam for the WebView-backed hook runner. Production creates a
   /// WebView runner only when the Run-plugin dialog opens.
   final PluginHookRunner Function()? pluginHookRunnerFactory;
+
+  /// Overrides `~/.htk/pause_conditions.json`; tests point this at a temp
+  /// file.
+  final String? pauseConditionsPath;
+
+  /// Overrides the desktop breakpoint-condition store entirely; widget tests
+  /// use an in-memory copy.
+  final PauseConditionStore? pauseConditionStore;
 
   @override
   State<LiveCaptureScreen> createState() => _LiveCaptureScreenState();
@@ -277,6 +289,16 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   int _pausedCount = 0;
   Timer? _pausePoll;
   bool _pausePollBusy = false;
+  late final PauseConditionStore _pauseConditionStore =
+      widget.pauseConditionStore ??
+      PauseConditionStore(path: widget.pauseConditionsPath);
+  Map<String, CaptureRule> _pauseRulesByName = const {};
+  Map<String, PauseConditions> _pauseConditionsByRule = const {};
+  DateTime? _pauseRulesLoadedAt;
+  bool _pauseRulesBusy = false;
+  final Set<String> _autoResumedPauseIds = {};
+  String? _pauseAutoResumeStatus;
+  String? _pauseAutoResumeError;
   bool _replayBusy = false;
   String? _replayStatus;
   List<WebSocketFrame> _frames = const [];
@@ -426,6 +448,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   /// immediately, so the remaining bound is one poll tick (~1 s) for a pause
   /// that arrives while another section is showing.
   static const Duration _pausePollInterval = Duration(seconds: 1);
+
+  /// How long a fetched rule/condition snapshot is reused while a pause stays
+  /// open. A new pause count forces an immediate refresh.
+  static const Duration _pauseRulesTtl = Duration(seconds: 2);
 
   @override
   void initState() {
@@ -845,6 +871,13 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       _pausePoll?.cancel();
       _pausePoll = null;
       _pausePollBusy = false;
+      _pauseRulesBusy = false;
+      _pauseRulesByName = const {};
+      _pauseConditionsByRule = const {};
+      _pauseRulesLoadedAt = null;
+      _autoResumedPauseIds.clear();
+      _pauseAutoResumeStatus = null;
+      _pauseAutoResumeError = null;
       if (_pausedCount != 0 || _paused.isNotEmpty) {
         _paused = const [];
         _pausedCount = 0;
@@ -871,12 +904,142 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       if (!mounted || !identical(source, _source) || !source.connected) {
         return;
       }
-      _applyPaused(paused);
+      await _handlePaused(paused, source: source);
     } catch (_) {
       // Badge polling is best-effort; the panel reports its own load errors.
     } finally {
       _pausePollBusy = false;
     }
+  }
+
+  /// Fetch the current rules + desktop conditions and drop non-matching
+  /// desktop pauses before the list reaches the UI.
+  Future<void> _handlePaused(
+    List<PausedRequest> paused, {
+    LiveCaptureSource? source,
+  }) async {
+    final active = source ?? _source;
+    if (active == null || !active.connected) return;
+    await _refreshPauseRules(
+      source: active,
+      force: paused.length != _pausedCount,
+    );
+    final remaining = await _autoResumeNonMatching(paused, source: active);
+    if (!mounted ||
+        !identical(active, _source) ||
+        !active.connected ||
+        remaining == null) {
+      return;
+    }
+    _applyPaused(remaining);
+  }
+
+  /// Load rules from the daemon and overlay the desktop-only conditions. When
+  /// `getRules` is unavailable the local condition store still drives rules
+  /// keyed by name, so a transient RPC failure does not silently disable
+  /// conditional breakpoints.
+  Future<void> _refreshPauseRules({
+    required LiveCaptureSource source,
+    required bool force,
+  }) async {
+    if (_pauseRulesBusy) return;
+    final loadedAt = _pauseRulesLoadedAt;
+    if (!force &&
+        loadedAt != null &&
+        DateTime.now().difference(loadedAt) < _pauseRulesTtl) {
+      return;
+    }
+    _pauseRulesBusy = true;
+    try {
+      final stored = await _pauseConditionStore.load();
+      List<CaptureRule> rules = const [];
+      try {
+        rules = parseRules(await source.client.getRules());
+      } catch (_) {
+        // Fall back to the local store below.
+      }
+      final byName = <String, CaptureRule>{};
+      final conditionsByName = <String, PauseConditions>{};
+      for (final rule in rules) {
+        final conditions = stored[pauseConditionKey(rule.name)];
+        if (conditions != null && conditions.isNotEmpty) {
+          rule.pauseConditions = conditions;
+        }
+        byName[rule.name] = rule;
+        final effective = rule.effectivePauseConditions;
+        if (effective.isNotEmpty) {
+          conditionsByName[rule.name] = effective.copy();
+        }
+      }
+      if (rules.isEmpty) {
+        for (final entry in stored.entries) {
+          if (!entry.value.isNotEmpty) continue;
+          final rule = CaptureRule(
+            name: entry.key,
+            pauseConditions: entry.value.copy(),
+          );
+          byName[entry.key] = rule;
+          conditionsByName[entry.key] = rule.pauseConditions!.copy();
+        }
+      }
+      if (!mounted || !identical(source, _source)) return;
+      setState(() {
+        _pauseRulesByName = byName;
+        _pauseConditionsByRule = conditionsByName;
+        _pauseRulesLoadedAt = DateTime.now();
+      });
+    } finally {
+      _pauseRulesBusy = false;
+    }
+  }
+
+  /// Continue pauses whose rule has desktop conditions that do not match.
+  /// Returns the pauses that should remain visible, or `null` when the source
+  /// changed while resolving.
+  Future<List<PausedRequest>?> _autoResumeNonMatching(
+    List<PausedRequest> paused, {
+    required LiveCaptureSource source,
+  }) async {
+    final remaining = <PausedRequest>[];
+    final resolved = <String>[];
+    String? failure;
+    for (final request in paused) {
+      // A pause the daemon already accepted is skipped if a stale fake or
+      // retry still reports it, so auto-resume can never loop.
+      if (_autoResumedPauseIds.contains(request.id)) continue;
+      final rule = _pauseRulesByName[request.ruleName];
+      if (rule == null) {
+        // Deleted or renamed rule: keep the pause for the user to decide.
+        remaining.add(request);
+        continue;
+      }
+      final result = evaluatePauseConditions(rule, request);
+      if (!result.shouldAutoResume) {
+        remaining.add(request);
+        continue;
+      }
+      _autoResumedPauseIds.add(request.id);
+      try {
+        await source.client.resolvePaused(request.id, continueRequest: true);
+        resolved.add(request.id);
+      } catch (exception) {
+        failure =
+            'Auto-resume failed for ${request.method} ${request.url}: '
+            '$exception';
+        remaining.add(request);
+      }
+    }
+    if (!mounted || !identical(source, _source)) return null;
+    if (resolved.isNotEmpty) {
+      _pauseAutoResumeStatus =
+          'Auto-resumed ${resolved.length} pause'
+          '${resolved.length == 1 ? '' : 's'} · conditions not met';
+      _pauseAutoResumeError = failure;
+    } else if (failure != null) {
+      _pauseAutoResumeStatus = null;
+      _pauseAutoResumeError = failure;
+    }
+    return remaining;
   }
 
   /// Remember where the capture list was before another section replaces it.
@@ -2874,7 +3037,11 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                 const Hairline(),
                 ValueListenableBuilder<int>(
                   valueListenable: _listRevision,
-                  builder: (context, _, _) => _StatusBar(source: _source),
+                  builder: (context, _, _) => _StatusBar(
+                    source: _source,
+                    pauseStatus: _pauseAutoResumeStatus,
+                    pauseError: _pauseAutoResumeError,
+                  ),
                 ),
               ],
             ),
@@ -3087,6 +3254,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           key: const ValueKey('rules-page'),
           client: source.client,
           embedded: true,
+          pauseConditionStore: _pauseConditionStore,
           onClose: _showCapture,
         );
       case _Section.harImport:
@@ -3123,7 +3291,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           key: const ValueKey('paused-page'),
           client: source.client,
           embedded: true,
-          onChanged: _applyPaused,
+          pauseConditions: _pauseConditionsByRule,
+          onChanged: (paused) => unawaited(_handlePaused(paused)),
           onClose: _showCapture,
         );
       case _Section.system:
@@ -4916,9 +5085,11 @@ class _Rail extends StatelessWidget {
 }
 
 class _StatusBar extends StatelessWidget {
-  const _StatusBar({this.source});
+  const _StatusBar({this.source, this.pauseStatus, this.pauseError});
 
   final LiveCaptureSource? source;
+  final String? pauseStatus;
+  final String? pauseError;
 
   @override
   Widget build(BuildContext context) {
@@ -4962,6 +5133,20 @@ class _StatusBar extends StatelessWidget {
           StatusDot(color: stateColor),
           const SizedBox(width: 6),
           Text(state, style: HtkType.numeric.copyWith(color: stateColor)),
+          if (pauseError != null || pauseStatus != null) ...[
+            const SizedBox(width: HtkSpace.x3),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Text(
+                pauseError ?? pauseStatus!,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: HtkType.numeric.copyWith(
+                  color: pauseError != null ? c.danger : c.warn,
+                ),
+              ),
+            ),
+          ],
           const Spacer(),
           if ((source?.droppedEvents ?? 0) > 0)
             Text(

@@ -27,6 +27,7 @@ class PausedOverlay extends StatefulWidget {
     required this.onClose,
     this.onChanged,
     this.embedded = false,
+    this.pauseConditions = const {},
   });
 
   final CaptureClient client;
@@ -35,6 +36,10 @@ class PausedOverlay extends StatefulWidget {
   /// Reports each freshly loaded list so the rail badge can update immediately
   /// (for example right after a resolve).
   final ValueChanged<List<PausedRequest>>? onChanged;
+
+  /// Desktop-side conditions keyed by rule name, shown with the paused
+  /// exchange. The daemon itself does not evaluate them.
+  final Map<String, PauseConditions> pauseConditions;
 
   /// Fills the content area as a page (no scrim or panel chrome). The header
   /// keeps Refresh and offers "Back to capture" in place of Close.
@@ -80,6 +85,13 @@ class _PausedOverlayState extends State<PausedOverlay> {
 
   static bool _isResponse(PausedRequest request) =>
       request.direction == PauseDirection.PAUSE_DIRECTION_RESPONSE;
+
+  String? _conditionSummary(PausedRequest request, bool response) {
+    final conditions = widget.pauseConditions[request.ruleName];
+    if (conditions == null || !conditions.isNotEmpty) return null;
+    final summary = conditions.describeFor(response: response);
+    return summary.isEmpty ? null : summary;
+  }
 
   static bool _validUtf8(List<int> bytes) {
     try {
@@ -416,6 +428,15 @@ class _PausedOverlayState extends State<PausedOverlay> {
             key: const ValueKey('pause-body-note'),
             style: HtkType.numeric.copyWith(color: c.textTertiary),
           ),
+          if (_conditionSummary(request, response) case final summary?) ...[
+            const SizedBox(height: 2),
+            HtkSelectableText(
+              'Conditions (desktop): $summary',
+              key: const ValueKey('pause-conditions-note'),
+              maxLines: 2,
+              style: HtkType.numeric.copyWith(color: c.warn),
+            ),
+          ],
           if (response) ...[
             const SizedBox(height: HtkSpace.x3),
             const HtkLabel('Response status'),
