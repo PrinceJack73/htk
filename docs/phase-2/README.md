@@ -59,7 +59,8 @@ flows.
 | Stateful mocks | rules can define a cyclic response sequence with per-response status, headers and body; a concurrency-safe per-rule cursor advances on each match and resets on rule reload. Single mocks remain the fallback. |
 | Plugin custom views | a `view` hook renders plugin output for the selected exchange in a selectable, copyable local-only panel. The WebView harness CSP/navigation/network restrictions are tightened, but remain best-effort isolation for user-authored code. |
 | OAuth rotation & cookie jar | OAuth persists rotated refresh-token values and refresh/expiry metadata without storing access tokens. Requests can opt into attaching active local-jar cookies when no explicit Cookie header exists. |
-| gRPC client/bidi streaming | the API tab's **gRPC bidi** composer supports client-streaming and bidirectional calls. It sends multiple schema-encoded, framed messages, supports half-close, and renders headers, sent/received messages, trailers, status, byte counts and errors. The daemon adds `BidiApiRequest` with h2 request streaming; redirects, compression and h3 remain deferred. |
+| gRPC client/bidi streaming | the API tab's **gRPC bidi** composer supports client-streaming and bidirectional calls. It sends multiple schema-encoded, framed messages, supports half-close, and renders headers, sent/received messages, trailers, status, byte counts and errors. The daemon adds `BidiApiRequest` with h2 request streaming. |
+| gRPC streaming compression | both stream composers support identity/gzip/deflate request compression, decompress inbound compressed frames from `grpc-encoding`, parse `grpc-status`/`grpc-message` and send `grpc-timeout`. Redirects and h3 remain deferred. |
 | Insomnia import | the API import actions accept Insomnia v4 JSON exports, mapping workspaces, folders, requests, base environments, headers/params, bodies and common auth into a new collection with warnings for lossy fields. Secret-like environment values are omitted. |
 | GraphQL persisted queries | the GraphQL body accepts an Apollo-style persisted-query SHA-256 id; when present the request sends an `extensions.persistedQuery` envelope instead of the full query text. Recursive schema validation remains deferred. |
 | gRPC server streaming | the API tab's **gRPC stream** composer uses the imported/reflected schema to turn JSON into a protobuf message, frame it, and POST it as `application/grpc+proto` over h2. The daemon's `StreamApiRequest` forwards response DATA as it arrives; the dialog splits frames, decodes each message, and shows headers, trailers, status, duration and errors. Current scope is one unary request with a server-streaming response over HTTPS/h2; client/bidirectional streaming, redirects, compression and h3 remain follow-ups. |
@@ -193,11 +194,11 @@ offer code/link/QR, expiry and refresh, revoke confirmation, offline/error state
 segmentation, scope precedence, recursive/secret resolution, the controller's span styles and the
 Monaco payload live in `test/api_variable_text_test.dart`; builder highlighting, hover bubbles,
 masked secrets, undefined states and unchanged send semantics in `test/api_variable_ui_test.dart`.
-Full suite: **908 passed, 4 skipped**; `flutter analyze` is clean. The live
+Full suite: **935 passed, 4 skipped**; `flutter analyze` is clean. The live
 files skip unless `HTK_LIVE=1`. `apps/desktop/tool/soak.sh` adds a bounded
 2,000-request local soak (monotonic capture/store growth, an RSS ceiling,
 status and pause/resume after the load), and
-`apps/desktop/tool/verify_release.sh` checks the 0.10.13 DMG end to end
+`apps/desktop/tool/verify_release.sh` checks the 0.10.14 DMG end to end
 (checksum, image, read-only mount, bundle layout and plist/xcconfig/daemon
 versions). The `http_10_close_origin_does_not_poison_the_upstream_pool` daemon
 test drives two concurrent waves through a close-per-request origin;

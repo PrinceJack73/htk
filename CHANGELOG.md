@@ -3,6 +3,19 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.14] — 2026-12-05
+
+### Desktop
+
+- **gRPC streaming compression:** both stream composers support identity,
+  gzip and deflate, set the correct request headers and decompress inbound
+  compressed messages.
+- **gRPC status and deadlines:** `grpc-status`/`grpc-message` are parsed and
+  shown separately from HTTP status, with a decoded `grpc-status-details-bin`
+  summary, and requests carry a gRPC timeout header.
+
+Redirects and HTTP/3 streaming remain deferred.
+
 ## [0.10.13] — 2026-12-05
 
 ### Desktop

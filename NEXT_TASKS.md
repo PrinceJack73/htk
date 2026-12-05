@@ -102,8 +102,11 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
   with headers/trailers and decoded values. The daemon adds `StreamApiRequest`.
 - [x] **gRPC client/bidirectional streaming** — implemented 2026-12-05.
   A bidi RPC plus desktop controller/composer sends multiple framed messages,
-  half-closes the send side, and renders streams in both directions. Redirects,
-  compression and h3 remain follow-ups.
+  half-closes the send side, and renders streams in both directions.
+- [x] **gRPC streaming compression and status** — implemented 2026-12-05.
+  Identity/gzip/deflate compression, inbound decompression, `grpc-status`/
+  `grpc-message` parsing and gRPC deadline headers. Redirects and h3 remain
+  follow-ups.
 - [x] **AI assist — local explain** — implemented 2026-12-01.
   Overview **Explain** (and the command palette) summarises status, timing,
   likely cause, safe evidence and next checks without a network call. Query
@@ -247,8 +250,8 @@ system proxy just to inspect one request.
   search queries.
 - **GraphQL:** introspection, autocomplete, envelope validation and persisted
   queries (shipped); deep schema validation (deferred).
-- **gRPC:** proto import, reflection, server-streaming and client/bidirectional
-  streaming (shipped); redirects/compression/h3 (deferred).
+- **gRPC:** proto import, reflection, server/client/bidi streaming, compression
+  and status (shipped); redirects/h3 (deferred).
 - **AI assist:** local explain and opt-in model provider (shipped),
   model-generated mocks/tests (deferred). Keep local processing the default
   and redact secrets before any remote call.
