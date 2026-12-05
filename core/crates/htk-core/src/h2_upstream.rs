@@ -177,6 +177,9 @@ pub struct StreamingRequest {
 /// resets the request stream.
 pub struct StreamingSender {
     stream: h2::SendStream<Bytes>,
+    /// Set once non-empty DATA has been sent. Redirect retries are only safe
+    /// while this stays false.
+    data_sent: bool,
 }
 
 /// Response half of a streaming request: waits for (and owns) the response
@@ -222,7 +225,10 @@ pub async fn send_request_streaming(
         }
     };
     Ok(Some(StreamingRequest {
-        sender: StreamingSender { stream },
+        sender: StreamingSender {
+            stream,
+            data_sent: false,
+        },
         response: Some(PendingResponseFuture { response }),
     }))
 }
@@ -262,8 +268,16 @@ impl StreamingRequest {
 }
 
 impl StreamingSender {
+    /// Whether non-empty request DATA has been sent on this stream.
+    pub fn has_sent_data(&self) -> bool {
+        self.data_sent
+    }
+
     /// Send one body chunk, waiting for stream capacity as needed.
     pub async fn send_data(&mut self, mut data: Bytes) -> Result<()> {
+        if !data.is_empty() {
+            self.data_sent = true;
+        }
         while !data.is_empty() {
             let available = self.stream.capacity();
             if available == 0 {

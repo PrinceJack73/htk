@@ -229,7 +229,7 @@ impl ApiClient {
                 }
             }
 
-            let Some(location) = redirect_location(&sent) else {
+            let Some(location) = redirect_location_for(sent.status, &sent.headers) else {
                 return self.success(sent, hop.url, redirects, started);
             };
             if !spec.settings.follow_redirects {
@@ -310,89 +310,93 @@ impl ApiClient {
     /// Open a server-streaming response over HTTP/2.
     ///
     /// The request body is buffered like the unary path; only the response is
-    /// streamed. This first slice deliberately rejects HTTP/1.1, HTTP/3 and
-    /// insecure URLs: redirects, `auto` h3 discovery and Digest retries all
-    /// need the complete response before the stream can start. `auto` uses h2.
+    /// streamed. Redirects are followed with the same method/body rewrite rules
+    /// as [`Self::send`], bounded by the request deadline and
+    /// `settings.max_redirects`. Redirect responses are never exposed as body
+    /// events: their body is discarded and only the final response head is
+    /// returned. This path deliberately rejects HTTP/1.1, HTTP/3 and insecure
+    /// URLs; `auto` uses h2. Digest retries are not supported.
     pub async fn send_streaming(&self, spec: &RequestSpec) -> Result<ApiStreamHead> {
         let target = split_target(&spec.url)?;
         streaming_preconditions(spec, &target, "streaming responses")?;
 
-        let timeout = spec.settings.timeout();
-        let hop = Hop::from_spec(spec);
-        let mut headers = hop.headers.clone();
-        if spec.settings.cookies {
-            if let Some(jar) = &self.cookie_jar {
-                if let Some(cookie) = jar.cookie_header(&spec.context_id, &hop.url) {
-                    merge_cookie_header(&mut headers, &cookie);
-                }
-            }
-        }
-
-        let key = UpstreamKey {
-            tls: target.tls,
-            host: target.host.clone(),
-            port: target.port,
-        };
+        let started = Instant::now();
+        let deadline = started + spec.settings.timeout();
         let tls_config = Arc::new(self.tls_config(&[b"h2"], spec.settings.verify_tls)?);
+        let mut hop = Hop::from_spec(spec);
+        let mut redirects = 0u32;
 
-        let mut pending = None;
-        if let Some(sender) = self.pool.h2(&key) {
-            match self
-                .send_h2_pending(&sender, &hop, &headers, &target, timeout)
-                .await?
-            {
-                Some(response) => pending = Some(response),
-                // Nothing was sent; the pooled connection died while idle.
-                None => self.pool.evict_h2(&key),
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!("request timed out after {} ms", spec.settings.timeout_ms);
             }
-        }
-        let pending = match pending {
-            Some(response) => response,
-            None => {
-                let negotiated = tokio::time::timeout(
-                    timeout,
-                    proxy::connect_negotiated(
-                        &target.host,
-                        target.port,
-                        target.tls,
-                        true,
-                        &tls_config,
-                    ),
-                )
-                .await
-                .map_err(|_| anyhow!("upstream connect timed out"))??;
-                match negotiated {
-                    Negotiated::H2(sender) => {
-                        self.pool.put_h2(key, sender.clone());
-                        self.send_h2_pending(&sender, &hop, &headers, &target, timeout)
-                            .await?
-                            .ok_or_else(|| anyhow!("h2 connection unavailable"))?
-                    }
-                    Negotiated::H1(_) => bail!(
-                        "origin {}:{} did not negotiate HTTP/2",
-                        target.host,
-                        target.port
-                    ),
+
+            let target = split_target(&hop.url)?;
+            if !target.tls {
+                bail!(
+                    "streaming responses require an https:// URL (got {})",
+                    hop.url
+                );
+            }
+            let headers = self.hop_headers(spec, &hop);
+            let pending = self
+                .open_stream_hop(&hop, &headers, &target, remaining, &tls_config)
+                .await?;
+
+            // Record cookies from every response head, including redirects, so
+            // the next hop sees the new origin's cookie scope.
+            if spec.settings.cookies {
+                if let Some(jar) = &self.cookie_jar {
+                    jar.store_response(&spec.context_id, &hop.url, &pending.headers);
                 }
             }
-        };
 
-        // Record cookies from the response head immediately, before the body
-        // stream is driven, matching the unary path.
-        if spec.settings.cookies {
-            if let Some(jar) = &self.cookie_jar {
-                jar.store_response(&spec.context_id, &hop.url, &pending.headers);
+            let Some(location) = redirect_location_for(pending.status, &pending.headers) else {
+                return Ok(ApiStreamHead {
+                    status: pending.status,
+                    headers: pending.headers,
+                    body: pending.body,
+                    final_url: hop.url,
+                    redirect_count: redirects,
+                    protocol: "h2",
+                });
+            };
+            if !spec.settings.follow_redirects {
+                return Ok(ApiStreamHead {
+                    status: pending.status,
+                    headers: pending.headers,
+                    body: pending.body,
+                    final_url: hop.url,
+                    redirect_count: redirects,
+                    protocol: "h2",
+                });
             }
+            if redirects as usize >= spec.settings.max_redirects {
+                let current = hop.url.clone();
+                bail!(
+                    "exceeded {} redirects (last {} -> {})",
+                    spec.settings.max_redirects,
+                    current,
+                    location
+                );
+            }
+            if hop.follow(pending.status, &location).is_none() {
+                // Unresolvable or non-HTTP target: the redirect is final.
+                return Ok(ApiStreamHead {
+                    status: pending.status,
+                    headers: pending.headers,
+                    body: pending.body,
+                    final_url: hop.url,
+                    redirect_count: redirects,
+                    protocol: "h2",
+                });
+            }
+            redirects += 1;
+            // Dropping the RecvStream resets the redirect stream. No DATA
+            // events have been emitted for it.
+            drop(pending);
         }
-
-        Ok(ApiStreamHead {
-            status: pending.status,
-            headers: pending.headers,
-            body: pending.body,
-            final_url: hop.url,
-            redirect_count: 0,
-            protocol: "h2",
-        })
     }
 
     /// Open a bidirectional-streaming request over HTTP/2.
@@ -404,18 +408,100 @@ impl ApiClient {
     /// from the result of [`h2_upstream::PendingResponseFuture::head`].
     ///
     /// Like [`Self::send_streaming`], this first slice deliberately rejects
-    /// HTTP/1.1, HTTP/3 and insecure URLs. Redirects, Digest retries and
-    /// automatic HTTP/3 discovery all need the complete response before the
-    /// exchange can proceed, and `Content-Encoding` is passed through as
-    /// received rather than decoded. Request cookies, headers and an initial
+    /// HTTP/1.1, HTTP/3 and insecure URLs. `Content-Encoding` is passed through
+    /// as received rather than decoded. Request cookies, headers and an initial
     /// `RequestSpec` body are supported; response `Set-Cookie` headers are
     /// applied through [`Self::store_response_cookies`] once the head arrives.
+    ///
+    /// Redirects cannot be followed here in general: this method has already
+    /// returned the request half to the caller before the response head is
+    /// known. A caller that receives a redirect head may call
+    /// [`Self::follow_bidi_redirect`], which only replays when
+    /// [`ApiBidiHead::request_data_sent`] is false.
     pub async fn send_bidi(&self, spec: &RequestSpec) -> Result<ApiBidiHead> {
         let target = split_target(&spec.url)?;
         streaming_preconditions(spec, &target, "bidirectional streaming requests")?;
+        self.open_bidi_hop(spec, Hop::from_spec(spec), 0).await
+    }
 
-        let timeout = spec.settings.timeout();
-        let hop = Hop::from_spec(spec);
+    /// Follow a redirect discovered in an [`ApiBidiHead`] response.
+    ///
+    /// Safe only while no request DATA has been sent. The caller must have
+    /// observed the redirect response head before invoking this method; the
+    /// old request stream is reset and the exchange replayed against the new
+    /// origin. Returns a clear error instead of duplicating side effects when
+    /// request DATA may already have reached the origin.
+    pub async fn follow_bidi_redirect(
+        &self,
+        spec: &RequestSpec,
+        head: ApiBidiHead,
+        status: u16,
+        location: &str,
+    ) -> Result<ApiBidiHead> {
+        if !spec.settings.follow_redirects {
+            bail!("redirect following is disabled");
+        }
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            bail!("response status {status} is not a redirect");
+        }
+        if head.request_data_sent() {
+            bail!(
+                "cannot follow redirect from {}: request DATA was already sent, so replaying \
+                 could duplicate side effects",
+                head.final_url
+            );
+        }
+        if head.redirect_count as usize >= spec.settings.max_redirects {
+            bail!(
+                "exceeded {} redirects (last {} -> {})",
+                spec.settings.max_redirects,
+                head.final_url,
+                location
+            );
+        }
+
+        let ApiBidiHead {
+            mut hop,
+            redirect_count,
+            sender,
+            response,
+            ..
+        } = head;
+        // Reset the old request stream before opening the next one.
+        drop(sender);
+        drop(response);
+
+        let current = hop.url.clone();
+        if hop.follow(status, location).is_none() {
+            bail!("cannot follow redirect to {location:?} from {current}: not a usable HTTP URL");
+        }
+        let next = self
+            .open_bidi_hop(spec, hop, redirect_count.saturating_add(1))
+            .await?;
+        Ok(next)
+    }
+
+    /// Record response cookies from a streaming response head.
+    ///
+    /// Bidirectional streaming learns response headers after [`Self::send_bidi`]
+    /// returns, so the request path cannot store them up front. `url` is the
+    /// address the response actually came from (after any redirects).
+    pub fn store_response_cookies(
+        &self,
+        spec: &RequestSpec,
+        url: &str,
+        headers: &[(String, String)],
+    ) {
+        if spec.settings.cookies {
+            if let Some(jar) = &self.cookie_jar {
+                jar.store_response(&spec.context_id, url, headers);
+            }
+        }
+    }
+
+    /// Build the per-hop request headers, reapplying cookies for the current
+    /// (possibly redirected) URL.
+    fn hop_headers(&self, spec: &RequestSpec, hop: &Hop) -> Vec<(String, String)> {
         let mut headers = hop.headers.clone();
         if spec.settings.cookies {
             if let Some(jar) = &self.cookie_jar {
@@ -424,14 +510,79 @@ impl ApiClient {
                 }
             }
         }
+        headers
+    }
+
+    /// Send one server-streaming request hop, reusing the h2 pool when possible.
+    async fn open_stream_hop(
+        &self,
+        hop: &Hop,
+        headers: &[(String, String)],
+        target: &Target,
+        timeout: Duration,
+        tls_config: &Arc<rustls::ClientConfig>,
+    ) -> Result<h2_upstream::PendingResponse> {
+        let key = UpstreamKey {
+            tls: target.tls,
+            host: target.host.clone(),
+            port: target.port,
+        };
+
+        if let Some(sender) = self.pool.h2(&key) {
+            match self
+                .send_h2_pending(&sender, hop, headers, target, timeout)
+                .await?
+            {
+                Some(response) => return Ok(response),
+                // Nothing was sent; the pooled connection died while idle.
+                None => self.pool.evict_h2(&key),
+            }
+        }
+
+        let negotiated = tokio::time::timeout(
+            timeout,
+            proxy::connect_negotiated(&target.host, target.port, target.tls, true, tls_config),
+        )
+        .await
+        .map_err(|_| anyhow!("upstream connect timed out"))??;
+        match negotiated {
+            Negotiated::H2(sender) => {
+                self.pool.put_h2(key, sender.clone());
+                self.send_h2_pending(&sender, hop, headers, target, timeout)
+                    .await?
+                    .ok_or_else(|| anyhow!("h2 connection unavailable"))
+            }
+            Negotiated::H1(_) => bail!(
+                "origin {}:{} did not negotiate HTTP/2",
+                target.host,
+                target.port
+            ),
+        }
+    }
+
+    /// Open one bidi request hop and send any buffered initial body.
+    async fn open_bidi_hop(
+        &self,
+        spec: &RequestSpec,
+        hop: Hop,
+        redirect_count: u32,
+    ) -> Result<ApiBidiHead> {
+        let target = split_target(&hop.url)?;
+        if !target.tls {
+            bail!(
+                "bidirectional streaming requests require an https:// URL (got {})",
+                hop.url
+            );
+        }
+        let timeout = spec.settings.timeout();
+        let headers = self.hop_headers(spec, &hop);
+        let tls_config = Arc::new(self.tls_config(&[b"h2"], spec.settings.verify_tls)?);
 
         let key = UpstreamKey {
             tls: target.tls,
             host: target.host.clone(),
             port: target.port,
         };
-        let tls_config = Arc::new(self.tls_config(&[b"h2"], spec.settings.verify_tls)?);
-
         let mut request = None;
         if let Some(sender) = self.pool.h2(&key) {
             match self
@@ -483,24 +634,16 @@ impl ApiClient {
                 .context("send initial h2 request body")?;
         }
 
+        let initial_body_bytes = hop.body.len();
         let (sender, response) = request.split();
         Ok(ApiBidiHead {
-            final_url: hop.url,
+            final_url: hop.url.clone(),
+            redirect_count,
+            initial_body_bytes,
             sender,
-            response,
+            response: Some(response),
+            hop,
         })
-    }
-
-    /// Record response cookies from a streaming response head.
-    ///
-    /// Bidirectional streaming learns response headers after [`Self::send_bidi`]
-    /// returns, so the request path cannot store them up front.
-    pub fn store_response_cookies(&self, spec: &RequestSpec, headers: &[(String, String)]) {
-        if spec.settings.cookies {
-            if let Some(jar) = &self.cookie_jar {
-                jar.store_response(&spec.context_id, &spec.url, headers);
-            }
-        }
     }
 
     async fn send_bidi_request(
@@ -1065,11 +1208,36 @@ pub struct ApiStreamHead {
 ///
 /// HEADERS have gone out without END_STREAM. The caller writes request DATA
 /// through [`Self::sender`] and awaits the response head through
-/// [`Self::response`]; neither half needs the other to make progress.
+/// [`Self::take_response`]; neither half needs the other to make progress.
 pub struct ApiBidiHead {
+    /// URL the request was sent to on this hop.
     pub final_url: String,
+    /// Redirects followed to reach [`Self::final_url`].
+    pub redirect_count: u32,
+    /// Length of any `RequestSpec` body already sent on this hop.
+    pub initial_body_bytes: usize,
     pub sender: h2_upstream::StreamingSender,
-    pub response: h2_upstream::PendingResponseFuture,
+    /// Response half; taken exactly once by the caller that waits for the head.
+    pub response: Option<h2_upstream::PendingResponseFuture>,
+    /// Hop state kept for [`crate::ApiClient::follow_bidi_redirect`].
+    hop: Hop,
+}
+
+impl ApiBidiHead {
+    /// Take the response future. Returns `None` when it was already consumed,
+    /// which happens when a redirect head was observed before the caller
+    /// started streaming.
+    pub fn take_response(&mut self) -> Option<h2_upstream::PendingResponseFuture> {
+        self.response.take()
+    }
+
+    /// Whether any request DATA has been sent on this hop.
+    ///
+    /// Redirects may only be followed while this is `false`; replaying after
+    /// DATA could duplicate side effects at the origin.
+    pub fn request_data_sent(&self) -> bool {
+        self.sender.has_sent_data()
+    }
 }
 
 /// Shared transport restrictions for streaming requests.
@@ -1752,11 +1920,15 @@ struct SentResponse {
     truncated: bool,
 }
 
-fn redirect_location(response: &SentResponse) -> Option<String> {
-    if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+/// Return the trimmed `Location` of a redirect response.
+///
+/// Shared by the buffered unary path, server streaming and the daemon's bidi
+/// redirect driver so every path recognises the same redirect statuses.
+pub fn redirect_location_for(status: u16, headers: &[(String, String)]) -> Option<String> {
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
         return None;
     }
-    proxy::header(&response.headers, "location")
+    proxy::header(headers, "location")
         .map(|location| location.trim().to_string())
         .filter(|location| !location.is_empty())
 }
