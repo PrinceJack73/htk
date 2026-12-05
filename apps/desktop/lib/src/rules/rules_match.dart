@@ -116,7 +116,7 @@ List<RuleMatch> matchRules(
     final rule = rules[index];
     if (!ruleMatches(rule, method: method, host: host, path: path)) continue;
     final applies = !stopped;
-    final stopsHere = applies && rule.mock != null;
+    final stopsHere = applies && rule.hasMock;
     matches.add(
       RuleMatch(
         position: index + 1,
@@ -149,7 +149,11 @@ String ruleActionSummary(CaptureRule rule) {
     else if (rule.requestBody.isNotEmpty)
       'request body (text)',
     if (rule.redirect.isNotEmpty) 'redirect',
-    if (rule.mock != null) 'mock ${rule.mock!.status}',
+    if (rule.mockSequence.isNotEmpty)
+      'mock sequence (${rule.mockSequence.length} '
+          'response${rule.mockSequence.length == 1 ? '' : 's'})'
+    else if (rule.mock != null)
+      'mock ${rule.mock!.status}',
     if (rule.webSocketMock != null)
       'WebSocket mock ($frames frame${frames == 1 ? '' : 's'})',
     if (rule.pauseRequest) 'pause request',

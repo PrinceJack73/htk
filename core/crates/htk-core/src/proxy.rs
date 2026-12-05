@@ -1147,7 +1147,7 @@ pub(crate) fn request_body_needs_buffer(matched: &[Rule], websocket: bool) -> bo
         || matched.iter().any(|rule| {
             rule.request_body.is_some()
                 || rule.request_body_base64.is_some()
-                || rule.mock.is_some()
+                || rule.has_http_mock()
                 || rule.mock_websocket.is_some()
                 || rule.pause_request
         })
@@ -1162,7 +1162,7 @@ pub(crate) fn request_body_needs_buffer(matched: &[Rule], websocket: bool) -> bo
 pub(crate) fn rules_block_h3(matched: &[Rule]) -> bool {
     matched
         .iter()
-        .any(|rule| rule.mock.is_some() || rule.mock_websocket.is_some())
+        .any(|rule| rule.has_http_mock() || rule.mock_websocket.is_some())
 }
 
 pub(crate) fn websocket_handshake(

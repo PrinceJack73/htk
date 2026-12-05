@@ -124,6 +124,63 @@ async fn rules_mock_redirect_and_rewrite_headers() {
 }
 
 #[tokio::test]
+async fn mock_sequence_cycles_over_http() {
+    init_crypto();
+    let dir = temp_dir("rules-sequence");
+
+    let rules = RuleStore::open(&dir.join("rules.json")).expect("rules");
+    rules
+        .replace_json(
+            &serde_json::json!({
+                "rules": [{
+                    "name": "sequence",
+                    "host": "sequence.test",
+                    "mock": {"status": 500, "body": "fallback"},
+                    "mock_sequence": [
+                        {
+                            "status": 201,
+                            "headers": [{"name": "x-step", "value": "1"}],
+                            "body": "one"
+                        },
+                        {"status": 202, "body": "two"},
+                        {"status": 203, "body": "three"}
+                    ]
+                }]
+            })
+            .to_string(),
+        )
+        .expect("save sequence rules");
+    let proxy_addr = start_proxy(&dir, Arc::new(rules)).await;
+
+    for (status, body, step) in [
+        (201, "one", Some("1")),
+        (202, "two", None),
+        (203, "three", None),
+        (201, "one", Some("1")),
+    ] {
+        let response = request(
+            proxy_addr,
+            "GET http://sequence.test/x HTTP/1.1\r\nHost: sequence.test\r\n\
+             Connection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+        assert!(response.ends_with(body), "{response}");
+        if let Some(step) = step {
+            assert!(
+                response
+                    .to_ascii_lowercase()
+                    .contains(&format!("x-step: {step}")),
+                "{response}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn cumulative_rules_apply_headers_in_order() {
     init_crypto();
     let dir = temp_dir("rules-cumulative");

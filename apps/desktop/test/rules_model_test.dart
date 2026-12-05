@@ -26,6 +26,14 @@ void main() {
         pauseRequest: true,
         pauseResponse: true,
         mock: RuleMock(status: 403, body: 'no'),
+        mockSequence: [
+          RuleMock(
+            status: 201,
+            headers: const [RuleHeader('x-step', '1')],
+            body: 'one',
+          ),
+          RuleMock(status: 202, body: 'two'),
+        ],
         webSocketMock: RuleWebSocketMock(
           subprotocol: 'graphql-ws',
           frames: [
@@ -59,6 +67,12 @@ void main() {
     expect(parsed.pauseResponse, isTrue);
     expect(parsed.mock?.status, 403);
     expect(parsed.mock?.body, 'no');
+    expect(parsed.mockSequence, hasLength(2));
+    expect(parsed.mockSequence.first.status, 201);
+    expect(parsed.mockSequence.first.body, 'one');
+    expect(parsed.mockSequence.first.headers.single.value, '1');
+    expect(parsed.mockSequence.last.status, 202);
+    expect(parsed.hasMock, isTrue);
     expect(parsed.webSocketMock?.subprotocol, 'graphql-ws');
     expect(parsed.webSocketMock?.closeAfter, isTrue);
     expect(parsed.webSocketMock?.frames, hasLength(2));
@@ -88,6 +102,54 @@ void main() {
     expect(json, contains('"mock_websocket"'));
     expect(json, contains('"frames"'));
     expect(json, contains('"close_after": false'));
+  });
+
+  test('mock sequences use the daemon wire key and omit when empty', () {
+    final encoded = encodeRules([
+      CaptureRule(
+        name: 'sequence',
+        mock: RuleMock(status: 500, body: 'fallback'),
+        mockSequence: [
+          RuleMock(
+            status: 201,
+            headers: const [RuleHeader('x-step', 'one')],
+            body: 'first',
+          ),
+          RuleMock(status: 202, body: 'second'),
+        ],
+      ),
+    ]);
+    expect(encoded, contains('"mock_sequence"'));
+    final parsed = parseRules(encoded).single;
+    expect(parsed.mock?.status, 500);
+    expect(parsed.mockSequence.map((mock) => mock.status), [201, 202]);
+    expect(
+      parsed.mockSequence.first.headers.single,
+      const RuleHeader('x-step', 'one'),
+    );
+    expect(parsed.copy().mockSequence.map((mock) => mock.body), [
+      'first',
+      'second',
+    ]);
+
+    final empty = encodeRules([CaptureRule(name: 'single')]);
+    expect(empty, isNot(contains('mock_sequence')));
+    expect(parseRules(empty).single.mockSequence, isEmpty);
+    expect(parseRules(empty).single.hasMock, isFalse);
+  });
+
+  test('mock sequence parsing tolerates malformed entries', () {
+    final parsed = parseRules(
+      '{"rules":[{"name":"mixed","mock_sequence":['
+      '{"status":201,"body":"ok"},'
+      '"not a response",'
+      '{"body":"defaults"}'
+      ']}]}',
+    ).single;
+    expect(parsed.mockSequence, hasLength(2));
+    expect(parsed.mockSequence.first.status, 201);
+    expect(parsed.mockSequence.last.status, 200);
+    expect(parsed.mockSequence.last.body, 'defaults');
   });
 
   test('omits empty new fields and normalises websocket frames', () {
@@ -138,6 +200,7 @@ void main() {
         redirect: 'ftp://example.com',
         responseStatus: 99,
         mock: RuleMock(status: 600),
+        mockSequence: [RuleMock(status: 99), RuleMock(status: 200)],
         webSocketMock: RuleWebSocketMock(
           frames: [RuleWebSocketFrame(binaryBase64: '!')],
         ),
@@ -152,6 +215,7 @@ void main() {
       'redirect',
       'response status 99',
       'mock status 600',
+      'mock sequence response 1 status 99',
       'WebSocket frame 1',
     ]) {
       expect(
@@ -199,6 +263,12 @@ void main() {
     );
     expect(badFrame.ok, isFalse);
     expect(badFrame.problems.single, contains('WebSocket frame 1'));
+
+    final badSequence = parseRulesDocument(
+      '{"rules":[{"mock_sequence":[{"status":42}]}]}',
+    );
+    expect(badSequence.ok, isFalse);
+    expect(badSequence.problems.single, contains('mock sequence response 1'));
   });
 
   test('rules document order is preserved through encode and parse', () {
@@ -213,8 +283,9 @@ void main() {
       'third',
     ]);
     expect(
-      (jsonDecode(encoded)['rules'] as List)
-          .map((rule) => (rule as Map)['name']),
+      (jsonDecode(encoded)['rules'] as List).map(
+        (rule) => (rule as Map)['name'],
+      ),
       ['first', 'second', 'third'],
     );
   });

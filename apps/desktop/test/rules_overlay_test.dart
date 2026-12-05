@@ -101,7 +101,9 @@ List<Map<String, dynamic>> _savedRules(CaptureClient client) {
 }
 
 void main() {
-  testWidgets('move up/down changes the order that Save writes', (tester) async {
+  testWidgets('move up/down changes the order that Save writes', (
+    tester,
+  ) async {
     final client = _RulesClient(
       encodeRules([
         CaptureRule(id: 'a', name: 'A'),
@@ -130,11 +132,7 @@ void main() {
     await tester.pump();
 
     expect(client.saves, 2);
-    expect(_savedRules(client).map((rule) => rule['name']), [
-      'B',
-      'C',
-      'A',
-    ]);
+    expect(_savedRules(client).map((rule) => rule['name']), ['B', 'C', 'A']);
   });
 
   testWidgets('export copies the rules JSON and shows Copied', (tester) async {
@@ -160,7 +158,9 @@ void main() {
     await _tap(tester, find.byKey(const ValueKey('rules-export')));
 
     expect(find.text('Copied'), findsOneWidget);
-    final copy = calls.singleWhere((call) => call.method == 'Clipboard.setData');
+    final copy = calls.singleWhere(
+      (call) => call.method == 'Clipboard.setData',
+    );
     final text = (copy.arguments as Map)['text'] as String;
     final decoded = jsonDecode(text) as Map;
     expect((decoded['rules'] as List).single['name'], 'A');
@@ -170,9 +170,7 @@ void main() {
   testWidgets('import validates in memory and writes only on Save', (
     tester,
   ) async {
-    final client = _RulesClient(
-      encodeRules([CaptureRule(id: 'a', name: 'A')]),
-    );
+    final client = _RulesClient(encodeRules([CaptureRule(id: 'a', name: 'A')]));
     await _pumpOverlay(tester, client);
 
     await _tap(tester, find.byKey(const ValueKey('rules-import')));
@@ -230,10 +228,7 @@ void main() {
       r'^/v1/\d+$',
     );
 
-    await _tap(
-      tester,
-      find.byKey(const ValueKey('rules-request-body-base64')),
-    );
+    await _tap(tester, find.byKey(const ValueKey('rules-request-body-base64')));
     await tester.enterText(
       find.byKey(const ValueKey('rules-request-body')),
       'AAEC/w==',
@@ -283,6 +278,77 @@ void main() {
     expect(webSocket['frames'], [
       {'text': 'hello'},
       {'binary_base64': 'AAEC/w=='},
+    ]);
+  });
+
+  testWidgets('response sequence add, reorder, remove and fallback persist', (
+    tester,
+  ) async {
+    final client = _RulesClient(encodeRules([CaptureRule(id: 'a', name: 'A')]));
+    await _pumpOverlay(tester, client);
+
+    // The single mock remains the fallback/imported shape.
+    await _tap(tester, find.text('Mock off'));
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-mock-status')),
+      '500',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-mock-body')),
+      'fallback',
+    );
+
+    await _tap(tester, find.byKey(const ValueKey('rules-mock-sequence-add')));
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-mock-sequence-status-0')),
+      '201',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-mock-sequence-headers-0')),
+      'X-Step: one',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-mock-sequence-body-0')),
+      'first',
+    );
+
+    await _tap(tester, find.byKey(const ValueKey('rules-mock-sequence-add')));
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-mock-sequence-status-1')),
+      '202',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-mock-sequence-body-1')),
+      'second',
+    );
+
+    await _tap(tester, find.byKey(const ValueKey('rules-mock-sequence-add')));
+    await tester.enterText(
+      find.byKey(const ValueKey('rules-mock-sequence-status-2')),
+      '203',
+    );
+    await _tap(
+      tester,
+      find.byKey(const ValueKey('rules-mock-sequence-remove-2')),
+    );
+
+    // Reorder the remaining two: response 2 becomes first.
+    await _tap(tester, find.byKey(const ValueKey('rules-mock-sequence-up-1')));
+
+    await _tap(tester, find.text('Save'));
+    await tester.pump();
+    await tester.pump();
+
+    final saved = _savedRules(client).single;
+    expect((saved['mock'] as Map)['status'], 500);
+    final sequence = saved['mock_sequence'] as List;
+    expect(sequence, hasLength(2));
+    expect((sequence[0] as Map)['status'], 202);
+    expect((sequence[0] as Map)['body'], 'second');
+    expect((sequence[1] as Map)['status'], 201);
+    expect((sequence[1] as Map)['body'], 'first');
+    expect((sequence[1] as Map)['headers'], [
+      {'name': 'X-Step', 'value': 'one'},
     ]);
   });
 

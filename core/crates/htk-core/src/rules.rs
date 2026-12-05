@@ -10,7 +10,10 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -133,6 +136,18 @@ pub struct Rule {
     pub redirect: Option<String>,
     #[serde(default)]
     pub mock: Option<MockResponse>,
+    /// Cyclic sequence of mock responses. When non-empty it takes precedence
+    /// over `mock`; the next response is returned on each match. An empty
+    /// sequence is ignored, so documents written for the single-mock format
+    /// keep their behaviour.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mock_sequence: Vec<MockResponse>,
+    /// Position in `mock_sequence`, shared by clones of this rule so requests
+    /// handled concurrently still advance one per-rule counter. The counter is
+    /// skipped by serde and therefore resets whenever the rule is reparsed
+    /// (file reload or [`RuleStore::replace_json`]).
+    #[serde(skip)]
+    sequence_index: Arc<AtomicUsize>,
     /// Answer a WebSocket upgrade locally instead of contacting the origin.
     /// An HTTP `mock` on the same rule wins when both are set.
     #[serde(default)]
@@ -182,6 +197,25 @@ impl Rule {
             None => None,
         };
         Ok(())
+    }
+
+    /// True when this rule answers HTTP requests locally, with either a single
+    /// mock or a non-empty sequence.
+    pub fn has_http_mock(&self) -> bool {
+        !self.mock_sequence.is_empty() || self.mock.is_some()
+    }
+
+    /// Select the response for the next match.
+    ///
+    /// A non-empty sequence cycles in order and wins over `mock`; otherwise
+    /// the single mock (if any) is returned unchanged. The atomic load is
+    /// shared through [`Arc`] so clones of one rule advance one counter.
+    pub fn next_mock(&self) -> Option<MockResponse> {
+        if self.mock_sequence.is_empty() {
+            return self.mock.clone();
+        }
+        let index = self.sequence_index.fetch_add(1, Ordering::Relaxed) % self.mock_sequence.len();
+        self.mock_sequence.get(index).cloned()
     }
 
     pub fn matches(&self, method: &str, host: &str, path: &str) -> bool {
@@ -240,7 +274,7 @@ impl Rule {
         headers: &mut Vec<(String, String)>,
     ) -> Result<Option<MockResponse>> {
         self.apply_request_actions(host, port, tls, path, headers)?;
-        let mut mock = self.mock.clone();
+        let mut mock = self.next_mock();
         if let Some(mock) = &mut mock {
             // Response header actions also shape a mock response.
             let mut headers: Vec<(String, String)> = mock
@@ -379,7 +413,7 @@ pub fn apply_request_rules_for(
         {
             actions.response_content_type_override = true;
         }
-        if let Some(mock) = &rule.mock {
+        if let Some(mock) = rule.next_mock() {
             let mut response_headers: Vec<(String, String)> = mock
                 .headers
                 .iter()
@@ -394,7 +428,7 @@ pub fn apply_request_rules_for(
                     .into_iter()
                     .map(|(name, value)| HeaderRule { name, value })
                     .collect(),
-                body: mock.body.clone(),
+                body: mock.body,
             });
             actions.applied = index + 1;
             return Ok(actions);
@@ -558,6 +592,18 @@ fn refresh(path: &Path, state: &mut State) {
     }
 }
 
+fn validate_mock_response(mock: &MockResponse) -> Result<()> {
+    if !(100..=599).contains(&mock.status) {
+        bail!("mock status {} is outside 100..=599", mock.status);
+    }
+    for header in &mock.headers {
+        if !valid_header(&header.name, &header.value) {
+            bail!("invalid mock header {:?}", header.name);
+        }
+    }
+    Ok(())
+}
+
 fn normalize_and_validate(rules: &mut [Rule]) -> Result<()> {
     let mut counter = 0usize;
     for rule in rules.iter_mut() {
@@ -570,14 +616,11 @@ fn normalize_and_validate(rules: &mut [Rule]) -> Result<()> {
         }
         rule.compile_matchers()?;
         if let Some(mock) = &rule.mock {
-            if !(100..=599).contains(&mock.status) {
-                bail!("mock status {} is outside 100..=599", mock.status);
-            }
-            for header in &mock.headers {
-                if !valid_header(&header.name, &header.value) {
-                    bail!("invalid mock header {:?}", header.name);
-                }
-            }
+            validate_mock_response(mock)?;
+        }
+        for (index, mock) in rule.mock_sequence.iter().enumerate() {
+            validate_mock_response(mock)
+                .with_context(|| format!("mock_sequence response {}", index + 1))?;
         }
         if let Some(mock) = &rule.mock_websocket {
             if let Some(subprotocol) = &mock.subprotocol {
@@ -962,6 +1005,342 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn mock_sequence_cycles_in_order_and_wins_over_single_mock() {
+        let rule = Rule {
+            name: "sequence".into(),
+            mock: Some(MockResponse {
+                status: 500,
+                body: "fallback".into(),
+                headers: vec![],
+            }),
+            mock_sequence: vec![
+                MockResponse {
+                    status: 201,
+                    headers: vec![header("x-step", "1")],
+                    body: "one".into(),
+                },
+                MockResponse {
+                    status: 202,
+                    headers: vec![header("x-step", "2")],
+                    body: "two".into(),
+                },
+                MockResponse {
+                    status: 203,
+                    headers: vec![header("x-step", "3")],
+                    body: "three".into(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let first = apply_request_rules(
+            std::slice::from_ref(&rule),
+            &mut "host".to_string(),
+            &mut 80,
+            &mut false,
+            &mut "/".to_string(),
+            &mut Vec::new(),
+        )
+        .expect("apply")
+        .mock
+        .expect("mock");
+        assert_eq!(first.status, 201);
+        assert_eq!(first.body, "one");
+        assert_eq!(first.headers, [header("x-step", "1")]);
+
+        let second = apply_request_rules(
+            std::slice::from_ref(&rule),
+            &mut "host".to_string(),
+            &mut 80,
+            &mut false,
+            &mut "/".to_string(),
+            &mut Vec::new(),
+        )
+        .expect("apply")
+        .mock
+        .expect("mock");
+        assert_eq!(second.status, 202);
+
+        // The sequence cycles: response 3 is followed by response 1, not the
+        // single `mock` fallback.
+        for _ in 0..4 {
+            let _ = apply_request_rules(
+                std::slice::from_ref(&rule),
+                &mut "host".to_string(),
+                &mut 80,
+                &mut false,
+                &mut "/".to_string(),
+                &mut Vec::new(),
+            )
+            .expect("apply");
+        }
+        let after_wrap = apply_request_rules(
+            std::slice::from_ref(&rule),
+            &mut "host".to_string(),
+            &mut 80,
+            &mut false,
+            &mut "/".to_string(),
+            &mut Vec::new(),
+        )
+        .expect("apply")
+        .mock
+        .expect("mock");
+        assert_eq!(
+            after_wrap.status, 201,
+            "seventh call into a 3-response cycle"
+        );
+        assert_ne!(after_wrap.status, 500);
+    }
+
+    #[test]
+    fn single_mock_falls_back_when_sequence_is_empty() {
+        let rule = Rule {
+            mock: Some(MockResponse {
+                status: 418,
+                headers: vec![header("x-teapot", "1")],
+                body: "teapot".into(),
+            }),
+            mock_sequence: Vec::new(),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let mock = apply_request_rules(
+                std::slice::from_ref(&rule),
+                &mut "host".to_string(),
+                &mut 80,
+                &mut false,
+                &mut "/".to_string(),
+                &mut Vec::new(),
+            )
+            .expect("apply")
+            .mock
+            .expect("mock");
+            assert_eq!(mock.status, 418);
+            assert_eq!(mock.body, "teapot");
+            assert_eq!(mock.headers, [header("x-teapot", "1")]);
+        }
+
+        let no_mock = Rule::default();
+        assert!(!no_mock.has_http_mock());
+        assert!(apply_request_rules(
+            std::slice::from_ref(&no_mock),
+            &mut "host".to_string(),
+            &mut 80,
+            &mut false,
+            &mut "/".to_string(),
+            &mut Vec::new(),
+        )
+        .expect("apply")
+        .mock
+        .is_none());
+    }
+
+    #[test]
+    fn sequence_responses_get_response_header_actions_and_stop_pauses() {
+        let rules = vec![
+            Rule {
+                name: "pause first".into(),
+                pause_request: true,
+                pause_response: true,
+                ..Default::default()
+            },
+            Rule {
+                name: "sequence".into(),
+                mock_sequence: vec![
+                    MockResponse {
+                        status: 200,
+                        headers: vec![header("content-type", "text/plain")],
+                        body: "one".into(),
+                    },
+                    MockResponse {
+                        status: 201,
+                        headers: vec![header("content-type", "text/plain")],
+                        body: "two".into(),
+                    },
+                ],
+                set_response_headers: vec![header("x-rule", "yes")],
+                remove_response_headers: vec!["content-type".into()],
+                ..Default::default()
+            },
+        ];
+        let actions = apply_request_rules(
+            &rules,
+            &mut "host".to_string(),
+            &mut 80,
+            &mut false,
+            &mut "/".to_string(),
+            &mut Vec::new(),
+        )
+        .expect("apply");
+        assert!(actions.pause.is_none());
+        assert!(actions.pause_response.is_none());
+        assert_eq!(actions.applied, 2);
+        let mock = actions.mock.expect("mock");
+        assert_eq!(mock.status, 200);
+        assert_eq!(
+            mock.headers,
+            [header("x-rule", "yes")],
+            "sequence response headers are shaped like a single mock"
+        );
+    }
+
+    #[test]
+    fn mock_sequence_rejects_invalid_responses_and_allows_empty() {
+        let path = temp_path("sequence-invalid");
+        let store = RuleStore::open(&path).expect("open");
+        assert!(store
+            .replace_json(r#"{"rules":[{"mock_sequence":[{"status":42}]}]}"#)
+            .is_err());
+        assert!(store
+            .replace_json(
+                r#"{"rules":[{"mock_sequence":[{"status":200,"headers":[{"name":"bad:name","value":"1"}]}]}]}"#
+            )
+            .is_err());
+        assert!(
+            store
+                .replace_json(r#"{"rules":[{"mock_sequence":[]}]}"#)
+                .is_ok(),
+            "an empty sequence is ignored rather than rejected"
+        );
+        assert!(store
+            .replace_json(r#"{"rules":[{"mock_sequence":[{"status":200}]}]}"#)
+            .is_ok());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn replacing_or_reloading_rules_resets_sequence_state() {
+        let path = temp_path("sequence-reset");
+        let store = RuleStore::open(&path).expect("open");
+        let json = r#"{"rules":[{
+            "name":"sequence",
+            "host":"api.test",
+            "mock_sequence":[{"status":201,"body":"one"},{"status":202,"body":"two"}]
+        }]}"#;
+        store.replace_json(json).expect("save");
+
+        let next_status = || {
+            let rules = store.matching_rules("GET", "api.test", "/x");
+            apply_request_rules(
+                &rules,
+                &mut "api.test".to_string(),
+                &mut 80,
+                &mut false,
+                &mut "/x".to_string(),
+                &mut Vec::new(),
+            )
+            .expect("apply")
+            .mock
+            .expect("mock")
+            .status
+        };
+        assert_eq!(next_status(), 201);
+        assert_eq!(next_status(), 202);
+        assert_eq!(next_status(), 201);
+
+        // Saving the same document replaces every Rule (and its counter).
+        store.replace_json(json).expect("replace");
+        assert_eq!(next_status(), 201);
+        assert_eq!(next_status(), 202);
+
+        // A manual file edit is reloaded and also starts at the first response.
+        std::thread::sleep(RELOAD_INTERVAL + Duration::from_millis(20));
+        fs::write(&path, json).expect("write");
+        assert_eq!(next_status(), 201);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn concurrent_matches_advance_one_shared_sequence_counter() {
+        let rules = Arc::new(vec![Rule {
+            name: "sequence".into(),
+            mock_sequence: vec![
+                MockResponse {
+                    status: 201,
+                    ..Default::default()
+                },
+                MockResponse {
+                    status: 202,
+                    ..Default::default()
+                },
+                MockResponse {
+                    status: 203,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }]);
+        let mut handles = Vec::new();
+        for _ in 0..12 {
+            let rules = Arc::clone(&rules);
+            handles.push(std::thread::spawn(move || {
+                apply_request_rules(
+                    rules.as_slice(),
+                    &mut "host".to_string(),
+                    &mut 80,
+                    &mut false,
+                    &mut "/".to_string(),
+                    &mut Vec::new(),
+                )
+                .expect("apply")
+                .mock
+                .expect("mock")
+                .status
+            }));
+        }
+        let mut statuses: Vec<u16> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("thread"))
+            .collect();
+        statuses.sort_unstable();
+        assert_eq!(
+            statuses,
+            [201, 201, 201, 201, 202, 202, 202, 202, 203, 203, 203, 203],
+            "every concurrent match takes one distinct slot"
+        );
+    }
+
+    #[test]
+    fn separate_rule_sets_have_independent_sequence_state() {
+        let make_rule = || Rule {
+            name: "sequence".into(),
+            mock_sequence: vec![
+                MockResponse {
+                    status: 201,
+                    ..Default::default()
+                },
+                MockResponse {
+                    status: 202,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let first_set = vec![make_rule()];
+        let second_set = vec![make_rule()];
+
+        let next = |rules: &[Rule]| {
+            apply_request_rules(
+                rules,
+                &mut "host".to_string(),
+                &mut 80,
+                &mut false,
+                &mut "/".to_string(),
+                &mut Vec::new(),
+            )
+            .expect("apply")
+            .mock
+            .expect("mock")
+            .status
+        };
+
+        assert_eq!(next(&first_set), 201);
+        assert_eq!(next(&second_set), 201, "rule sets do not share a counter");
+        assert_eq!(next(&first_set), 202);
+        assert_eq!(next(&second_set), 202);
     }
 
     #[test]

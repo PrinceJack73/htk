@@ -66,6 +66,7 @@ class _RulesOverlayState extends State<RulesOverlay> {
 
   List<CaptureRule> _rules = [];
   List<_FrameDraft> _wsFrames = [];
+  List<_MockDraft> _mockSequence = [];
   int _selected = -1;
   bool _enabled = true;
   bool _hasMock = false;
@@ -100,6 +101,9 @@ class _RulesOverlayState extends State<RulesOverlay> {
     }
     for (final frame in _wsFrames) {
       frame.dispose();
+    }
+    for (final response in _mockSequence) {
+      response.dispose();
     }
     super.dispose();
   }
@@ -162,6 +166,7 @@ class _RulesOverlayState extends State<RulesOverlay> {
         controller.text = '';
       }
       _replaceFrames(const []);
+      _replaceMockSequence(const []);
       setState(() {
         _enabled = true;
         _hasMock = false;
@@ -191,6 +196,7 @@ class _RulesOverlayState extends State<RulesOverlay> {
     _redirect.text = rule.redirect;
     _mockStatus.text = rule.mock == null ? '' : '${rule.mock!.status}';
     _mockBody.text = rule.mock?.body ?? '';
+    _replaceMockSequence(rule.mockSequence);
     _wsSubprotocol.text = rule.webSocketMock?.subprotocol ?? '';
     _replaceFrames(rule.webSocketMock?.frames ?? const []);
     _setResponse.text = headerBlock(rule.setResponseHeaders);
@@ -225,6 +231,20 @@ class _RulesOverlayState extends State<RulesOverlay> {
     ];
   }
 
+  void _replaceMockSequence(List<RuleMock> responses) {
+    for (final response in _mockSequence) {
+      response.dispose();
+    }
+    _mockSequence = [
+      for (final response in responses)
+        _MockDraft(
+          status: response.status,
+          headers: response.headers,
+          body: response.body,
+        ),
+    ];
+  }
+
   /// The selected rule as currently typed, without touching the saved list.
   CaptureRule _draft(CaptureRule existing) => CaptureRule(
     id: existing.id,
@@ -248,6 +268,7 @@ class _RulesOverlayState extends State<RulesOverlay> {
             body: _mockBody.text,
           )
         : null,
+    mockSequence: [for (final response in _mockSequence) response.toMock()],
     webSocketMock: _hasWebSocketMock
         ? RuleWebSocketMock(
             subprotocol: _wsSubprotocol.text.trim(),
@@ -394,6 +415,27 @@ class _RulesOverlayState extends State<RulesOverlay> {
     setState(() {
       _responseBodyBase64Mode = value;
       _error = null;
+    });
+  }
+
+  void _addMockSequenceResponse() {
+    setState(() {
+      _mockSequence.add(_MockDraft());
+    });
+  }
+
+  void _removeMockSequenceResponse(int index) {
+    setState(() {
+      _mockSequence.removeAt(index).dispose();
+    });
+  }
+
+  void _moveMockSequenceResponse(int index, int offset) {
+    final target = index + offset;
+    if (target < 0 || target >= _mockSequence.length) return;
+    setState(() {
+      final response = _mockSequence.removeAt(index);
+      _mockSequence.insert(target, response);
     });
   }
 
@@ -779,7 +821,10 @@ class _RulesOverlayState extends State<RulesOverlay> {
       if (rule.pathRegex.isNotEmpty) 'path~${rule.pathRegex}',
       if (rule.requestBody.isNotEmpty || rule.requestBodyBase64.isNotEmpty)
         'req body',
-      if (rule.mock != null) 'mock ${rule.mock!.status}',
+      if (rule.mockSequence.isNotEmpty)
+        'seq mock ${rule.mockSequence.length}'
+      else if (rule.mock != null)
+        'mock ${rule.mock!.status}',
       if (rule.webSocketMock != null) 'ws mock',
       if (rule.redirect.isNotEmpty) 'redirect',
     ];
@@ -1098,7 +1143,7 @@ class _RulesOverlayState extends State<RulesOverlay> {
           const SizedBox(height: HtkSpace.x3),
           Row(
             children: [
-              const HtkLabel('Mock response'),
+              const HtkLabel('Mock response (fallback)'),
               const SizedBox(width: HtkSpace.x2),
               _toggle(
                 'Mock',
@@ -1122,6 +1167,46 @@ class _RulesOverlayState extends State<RulesOverlay> {
             const SizedBox(height: HtkSpace.x2),
             _field('Body', _mockBody, key: 'rules-mock-body', lines: 3),
           ],
+          if (_hasMock && _mockSequence.isNotEmpty)
+            _note(
+              null,
+              hint:
+                  'The single mock is the fallback; the sequence below answers '
+                  'matches while it has responses.',
+            ),
+          const SizedBox(height: HtkSpace.x3),
+          Row(
+            children: [
+              const HtkLabel('Response sequence'),
+              const SizedBox(width: HtkSpace.x2),
+              Expanded(
+                child: Text(
+                  'Cycles in order on each match; overrides the single mock.',
+                  maxLines: 2,
+                  style: HtkType.numeric.copyWith(
+                    color: HtkTheme.of(context).c.textTertiary,
+                  ),
+                ),
+              ),
+              HtkButton(
+                key: const ValueKey('rules-mock-sequence-add'),
+                label: 'Add response',
+                kind: HtkButtonKind.outline,
+                onPressed: _addMockSequenceResponse,
+              ),
+            ],
+          ),
+          if (_mockSequence.isEmpty)
+            _note(
+              null,
+              hint: 'No sequence responses: matches use the single mock above.',
+            )
+          else
+            for (var index = 0; index < _mockSequence.length; index++)
+              Padding(
+                padding: const EdgeInsets.only(top: HtkSpace.x2),
+                child: _mockSequenceRow(index),
+              ),
           const SizedBox(height: HtkSpace.x3),
           Row(
             children: [
@@ -1278,6 +1363,93 @@ class _RulesOverlayState extends State<RulesOverlay> {
     );
   }
 
+  Widget _mockSequenceRow(int index) {
+    final c = HtkTheme.of(context).c;
+    final response = _mockSequence[index];
+    return Container(
+      padding: const EdgeInsets.all(HtkSpace.x2),
+      decoration: BoxDecoration(
+        border: Border.all(color: c.hairline),
+        borderRadius: const BorderRadius.all(HtkRadius.control),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              HtkLabel('Response ${index + 1} of ${_mockSequence.length}'),
+              const SizedBox(width: HtkSpace.x2),
+              Expanded(
+                child: Text(
+                  'Position ${index + 1} in the cycle.',
+                  maxLines: 2,
+                  style: HtkType.numeric.copyWith(color: c.textTertiary),
+                ),
+              ),
+              HtkButton(
+                key: ValueKey('rules-mock-sequence-up-$index'),
+                label: '↑',
+                kind: HtkButtonKind.quiet,
+                onPressed: index == 0
+                    ? null
+                    : () => _moveMockSequenceResponse(index, -1),
+              ),
+              HtkButton(
+                key: ValueKey('rules-mock-sequence-down-$index'),
+                label: '↓',
+                kind: HtkButtonKind.quiet,
+                onPressed: index == _mockSequence.length - 1
+                    ? null
+                    : () => _moveMockSequenceResponse(index, 1),
+              ),
+              HtkButton(
+                key: ValueKey('rules-mock-sequence-remove-$index'),
+                label: 'Remove',
+                kind: HtkButtonKind.quiet,
+                onPressed: () => _removeMockSequenceResponse(index),
+              ),
+            ],
+          ),
+          const SizedBox(height: HtkSpace.x2),
+          Row(
+            children: [
+              SizedBox(
+                width: 90,
+                child: _field(
+                  'Status',
+                  response.status,
+                  key: 'rules-mock-sequence-status-$index',
+                ),
+              ),
+              const SizedBox(width: HtkSpace.x2),
+              Expanded(
+                child: Text(
+                  'Each response carries its own status, headers and body.',
+                  maxLines: 2,
+                  style: HtkType.numeric.copyWith(color: c.textTertiary),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: HtkSpace.x2),
+          _field(
+            'Headers (Name: value, one per line)',
+            response.headers,
+            key: 'rules-mock-sequence-headers-$index',
+            lines: 2,
+          ),
+          const SizedBox(height: HtkSpace.x2),
+          _field(
+            'Body (UTF-8 text)',
+            response.body,
+            key: 'rules-mock-sequence-body-$index',
+            lines: 3,
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _frameRow(int index) {
     final frame = _wsFrames[index];
     return Row(
@@ -1358,6 +1530,32 @@ class _RulesOverlayState extends State<RulesOverlay> {
             : HtkTheme.of(context).c.textTertiary,
       ),
     );
+  }
+}
+
+class _MockDraft {
+  _MockDraft({
+    int status = 200,
+    List<RuleHeader> headers = const [],
+    String body = '',
+  }) : status = TextEditingController(text: '$status'),
+       headers = TextEditingController(text: headerBlock(headers)),
+       body = TextEditingController(text: body);
+
+  final TextEditingController status;
+  final TextEditingController headers;
+  final TextEditingController body;
+
+  RuleMock toMock() => RuleMock(
+    status: int.tryParse(status.text.trim()) ?? 200,
+    headers: parseHeaderBlock(headers.text),
+    body: body.text,
+  );
+
+  void dispose() {
+    status.dispose();
+    headers.dispose();
+    body.dispose();
   }
 }
 

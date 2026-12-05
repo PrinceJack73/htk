@@ -27,7 +27,12 @@ void main() {
       pathRegex: r'/items/\d+$',
     );
     expect(
-      ruleMatches(rule, method: 'GET', host: 'api.example.com', path: '/v1/items/42'),
+      ruleMatches(
+        rule,
+        method: 'GET',
+        host: 'api.example.com',
+        path: '/v1/items/42',
+      ),
       isTrue,
     );
     expect(
@@ -40,15 +45,30 @@ void main() {
       isFalse,
     );
     expect(
-      ruleMatches(rule, method: 'GET', host: 'web.example.com', path: '/v1/items/42'),
+      ruleMatches(
+        rule,
+        method: 'GET',
+        host: 'web.example.com',
+        path: '/v1/items/42',
+      ),
       isFalse,
     );
     expect(
-      ruleMatches(rule, method: 'GET', host: 'api.example.com', path: '/v1/items'),
+      ruleMatches(
+        rule,
+        method: 'GET',
+        host: 'api.example.com',
+        path: '/v1/items',
+      ),
       isFalse,
     );
     expect(
-      ruleMatches(rule, method: 'GET', host: 'api.example.com', path: '/v1/items/42?x=1'),
+      ruleMatches(
+        rule,
+        method: 'GET',
+        host: 'api.example.com',
+        path: '/v1/items/42?x=1',
+      ),
       isFalse,
     );
 
@@ -137,6 +157,33 @@ void main() {
       'admin',
     ]);
     expect(post.map((match) => match.position), [1, 2, 3, 4]);
+  });
+
+  test('a mock sequence stops later rules like a single mock', () {
+    final rules = [
+      CaptureRule(
+        name: 'sequence',
+        mockSequence: [
+          RuleMock(status: 201, body: 'one'),
+          RuleMock(status: 202, body: 'two'),
+        ],
+      ),
+      CaptureRule(
+        name: 'later',
+        setRequestHeaders: const [RuleHeader('x', '1')],
+      ),
+    ];
+    final matches = matchRules(
+      rules,
+      method: 'GET',
+      host: 'api.test',
+      path: '/',
+    );
+    expect(matches, hasLength(2));
+    expect(matches.first.stopsHere, isTrue);
+    expect(matches.first.status, 'stops here');
+    expect(matches.last.status, 'after mock');
+    expect(matches.first.actions, contains('mock sequence (2 responses)'));
   });
 
   test('action summaries cover request, websocket and response actions', () {

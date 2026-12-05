@@ -117,6 +117,7 @@ class CaptureRule {
     this.requestBodyBase64 = '',
     this.redirect = '',
     this.mock,
+    this.mockSequence = const [],
     this.webSocketMock,
     this.setResponseHeaders = const [],
     this.removeResponseHeaders = const [],
@@ -142,6 +143,7 @@ class CaptureRule {
   String requestBodyBase64;
   String redirect;
   RuleMock? mock;
+  List<RuleMock> mockSequence;
   RuleWebSocketMock? webSocketMock;
   List<RuleHeader> setResponseHeaders;
   List<String> removeResponseHeaders;
@@ -150,6 +152,8 @@ class CaptureRule {
   String responseBodyBase64;
   bool pauseRequest;
   bool pauseResponse;
+
+  bool get hasMock => mock != null || mockSequence.isNotEmpty;
 
   Map<String, dynamic> toJson() => {
     if (id.isNotEmpty) 'id': id,
@@ -168,10 +172,11 @@ class CaptureRule {
     if (removeRequestHeaders.isNotEmpty)
       'remove_request_headers': removeRequestHeaders,
     if (requestBody.isNotEmpty) 'request_body': requestBody,
-    if (requestBodyBase64.isNotEmpty)
-      'request_body_base64': requestBodyBase64,
+    if (requestBodyBase64.isNotEmpty) 'request_body_base64': requestBodyBase64,
     if (redirect.isNotEmpty) 'redirect': redirect,
     if (mock != null) 'mock': mock!.toJson(),
+    if (mockSequence.isNotEmpty)
+      'mock_sequence': [for (final response in mockSequence) response.toJson()],
     if (webSocketMock != null) 'mock_websocket': webSocketMock!.toJson(),
     if (setResponseHeaders.isNotEmpty)
       'set_response_headers': [
@@ -205,6 +210,11 @@ class CaptureRule {
     mock: json['mock'] == null
         ? null
         : RuleMock.fromJson(Map<String, dynamic>.from(json['mock'] as Map)),
+    mockSequence: [
+      for (final response in (json['mock_sequence'] as List? ?? const []))
+        if (response is Map)
+          RuleMock.fromJson(Map<String, dynamic>.from(response)),
+    ],
     webSocketMock: json['mock_websocket'] == null
         ? null
         : RuleWebSocketMock.fromJson(
@@ -290,9 +300,7 @@ List<int>? decodeStandardBase64(String value) {
   if (!RegExp(r'^[A-Za-z0-9+/]*={0,2}$').hasMatch(compact)) return null;
   final remainder = compact.length % 4;
   if (remainder == 1) return null;
-  final padded = remainder == 0
-      ? compact
-      : compact + ('=' * (4 - remainder));
+  final padded = remainder == 0 ? compact : compact + ('=' * (4 - remainder));
   try {
     return base64Decode(padded);
   } on FormatException {
@@ -349,6 +357,15 @@ List<String> validateRule(CaptureRule rule) {
   final mock = rule.mock;
   if (mock != null && (mock.status < 100 || mock.status > 599)) {
     problems.add('mock status ${mock.status} is outside 100..599');
+  }
+  for (var i = 0; i < rule.mockSequence.length; i++) {
+    final response = rule.mockSequence[i];
+    if (response.status < 100 || response.status > 599) {
+      problems.add(
+        'mock sequence response ${i + 1} status ${response.status} '
+        'is outside 100..599',
+      );
+    }
   }
   final status = rule.responseStatus;
   if (status != null && (status < 100 || status > 599)) {
