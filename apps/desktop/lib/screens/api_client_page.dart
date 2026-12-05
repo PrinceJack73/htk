@@ -22,6 +22,7 @@ import '../src/api/api_models.dart';
 import '../src/api/api_variable_text.dart';
 import '../src/api/api_variables.dart';
 import '../src/api/api_workspace.dart';
+import '../src/api/import_detect.dart';
 import '../src/api/insomnia_import.dart';
 import '../src/body/body_content.dart';
 import '../src/editor/monaco_pane.dart';
@@ -132,6 +133,10 @@ class _ApiClientPageState extends State<ApiClientPage> {
   bool _openApiOpen = false;
   bool _httpImportOpen = false;
   bool _insomniaImportOpen = false;
+  bool _importMenuOpen = false;
+  bool _autoImportOpen = false;
+  bool _autoImportBusy = false;
+  String? _autoImportError;
   bool _importBusy = false;
   bool _httpImportBusy = false;
   bool _insomniaImportBusy = false;
@@ -144,6 +149,10 @@ class _ApiClientPageState extends State<ApiClientPage> {
   final TextEditingController _httpImportName = TextEditingController();
   final TextEditingController _insomniaImportSource = TextEditingController();
   final TextEditingController _insomniaImportName = TextEditingController();
+  final TextEditingController _autoImportSource = TextEditingController();
+  final TextEditingController _autoImportName = TextEditingController();
+  String _openApiInitialSource = '';
+  String _openApiInitialName = '';
 
   bool _environmentPanelOpen = false;
   bool _graphqlMonacoReady = false;
@@ -306,6 +315,8 @@ class _ApiClientPageState extends State<ApiClientPage> {
     _httpImportName.dispose();
     _insomniaImportSource.dispose();
     _insomniaImportName.dispose();
+    _autoImportSource.dispose();
+    _autoImportName.dispose();
     final runner = _ownedPluginRunner;
     if (runner != null) unawaited(runner.dispose());
     super.dispose();
@@ -879,10 +890,13 @@ class _ApiClientPageState extends State<ApiClientPage> {
           if (_importOpen) _buildImportOverlay(c),
           if (_httpImportOpen) _buildHttpImportOverlay(c),
           if (_insomniaImportOpen) _buildInsomniaImportOverlay(c),
+          if (_autoImportOpen) _buildAutoImportOverlay(c),
           if (_openApiOpen)
             Positioned.fill(
               child: OpenApiImportPage(
                 key: const ValueKey('api-openapi-page'),
+                initialSource: _openApiInitialSource,
+                initialName: _openApiInitialName,
                 onImport: (source, name) => importOpenApiSource(
                   source,
                   name: name.trim().isEmpty ? null : name.trim(),
@@ -1180,35 +1194,11 @@ class _ApiClientPageState extends State<ApiClientPage> {
                 onPressed: _newCollection,
               ),
               HtkButton(
-                key: const ValueKey('api-import-postman'),
+                key: const ValueKey('api-import-menu'),
                 label: 'Import',
-                onPressed: () => setState(() {
-                  _importOpen = true;
-                  _importError = null;
-                }),
-              ),
-              HtkButton(
-                key: const ValueKey('api-import-openapi'),
-                label: 'OpenAPI',
-                onPressed: () => setState(() {
-                  _openApiOpen = true;
-                }),
-              ),
-              HtkButton(
-                key: const ValueKey('api-import-http'),
-                label: '.http',
-                onPressed: () => setState(() {
-                  _httpImportOpen = true;
-                  _httpImportError = null;
-                }),
-              ),
-              HtkButton(
-                key: const ValueKey('api-import-insomnia'),
-                label: 'Insomnia',
-                onPressed: () => setState(() {
-                  _insomniaImportOpen = true;
-                  _insomniaImportError = null;
-                }),
+                icon: HtkIcon.folder,
+                onPressed: () =>
+                    setState(() => _importMenuOpen = !_importMenuOpen),
               ),
               HtkButton(
                 key: const ValueKey('api-export-postman'),
@@ -1230,6 +1220,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
             ],
           ),
         ),
+        if (_importMenuOpen) _buildImportMenu(c),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
           child: Container(
@@ -3311,6 +3302,302 @@ class _ApiClientPageState extends State<ApiClientPage> {
                     ),
                   ],
                 ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildImportMenu(HtkPalette c) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        HtkSpace.x2,
+        0,
+        HtkSpace.x2,
+        HtkSpace.x1,
+      ),
+      child: Container(
+        key: const ValueKey('api-import-menu-panel'),
+        decoration: BoxDecoration(
+          color: c.surface,
+          border: Border.all(color: c.borderStrong),
+          borderRadius: const BorderRadius.all(HtkRadius.control),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _importOption(
+              c,
+              key: const ValueKey('api-import-auto'),
+              label: 'Auto-detect',
+              detail: 'Paste a document or path; detect Postman, OpenAPI, .http or Insomnia',
+              onTap: () =>
+                  _openImport(ApiImportFormat.values.first, auto: true),
+            ),
+            const Hairline(),
+            _importOption(
+              c,
+              key: const ValueKey('api-import-postman'),
+              label: 'Postman collection',
+              detail: 'Collections, folders and requests',
+              onTap: () => _openImport(ApiImportFormat.postman),
+            ),
+            _importOption(
+              c,
+              key: const ValueKey('api-import-openapi'),
+              label: 'OpenAPI 3',
+              detail: 'Generate requests from paths',
+              onTap: () => _openImport(ApiImportFormat.openapi),
+            ),
+            _importOption(
+              c,
+              key: const ValueKey('api-import-http'),
+              label: '.http file',
+              detail: 'JetBrains / VS Code request files',
+              onTap: () => _openImport(ApiImportFormat.httpFile),
+            ),
+            _importOption(
+              c,
+              key: const ValueKey('api-import-insomnia'),
+              label: 'Insomnia export',
+              detail: 'Insomnia v4 JSON export',
+              onTap: () => _openImport(ApiImportFormat.insomnia),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _importOption(
+    HtkPalette c, {
+    required Key key,
+    required String label,
+    required String detail,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      key: key,
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: HtkSpace.x2,
+          vertical: HtkSpace.x1,
+        ),
+        child: Row(
+          children: [
+            HtkGlyph(HtkIcon.folder, size: 14, color: c.signal),
+            const SizedBox(width: HtkSpace.x2),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    label,
+                    style: HtkType.bodyMedium.copyWith(color: c.textPrimary),
+                  ),
+                  Text(
+                    detail,
+                    maxLines: 2,
+                    style: HtkType.body.copyWith(color: c.textTertiary),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openImport(ApiImportFormat format, {bool auto = false}) {
+    setState(() {
+      _importMenuOpen = false;
+      switch (format) {
+        case ApiImportFormat.postman:
+          _importOpen = true;
+          _importError = null;
+        case ApiImportFormat.openapi:
+          _openApiInitialSource = '';
+          _openApiInitialName = '';
+          _openApiOpen = true;
+        case ApiImportFormat.httpFile:
+          _httpImportOpen = true;
+          _httpImportError = null;
+        case ApiImportFormat.insomnia:
+          _insomniaImportOpen = true;
+          _insomniaImportError = null;
+      }
+      if (auto) {
+        _autoImportOpen = true;
+        _autoImportError = null;
+      }
+    });
+  }
+
+  Future<void> _runAutoImport() async {
+    final raw = _autoImportSource.text.trim();
+    if (raw.isEmpty) {
+      setState(() => _autoImportError = 'Paste a document or enter a path.');
+      return;
+    }
+    setState(() {
+      _autoImportBusy = true;
+      _autoImportError = null;
+    });
+    try {
+      var source = raw;
+      if (!raw.contains('\n') &&
+          !raw.startsWith('{') &&
+          !raw.startsWith('[') &&
+          File(raw).existsSync()) {
+        source = await File(raw).readAsString();
+      }
+      final format = detectApiImportFormat(source);
+      if (format == null) {
+        throw const FormatException(
+          'Could not detect the format. Choose Postman, OpenAPI, .http or '
+          'Insomnia explicitly.',
+        );
+      }
+      if (!mounted) return;
+      final name = _autoImportName.text.trim();
+      setState(() {
+        _autoImportBusy = false;
+        _autoImportOpen = false;
+        switch (format) {
+          case ApiImportFormat.postman:
+            _importSource.text = source;
+            _importName.text = name;
+            _importOpen = true;
+          case ApiImportFormat.openapi:
+            _openApiInitialSource = source;
+            _openApiInitialName = name;
+            _openApiOpen = true;
+          case ApiImportFormat.httpFile:
+            _httpImportSource.text = source;
+            _httpImportName.text = name;
+            _httpImportOpen = true;
+          case ApiImportFormat.insomnia:
+            _insomniaImportSource.text = source;
+            _insomniaImportName.text = name;
+            _insomniaImportOpen = true;
+        }
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _autoImportBusy = false;
+        _autoImportError = _describe(error);
+      });
+    }
+  }
+
+  Widget _buildAutoImportOverlay(HtkPalette c) {
+    return Positioned.fill(
+      child: ColoredBox(
+        color: c.canvas.withValues(alpha: 0.72),
+        child: Center(
+          child: Container(
+            key: const ValueKey('api-auto-import-panel'),
+            width: 640,
+            padding: const EdgeInsets.all(HtkSpace.x4),
+            decoration: BoxDecoration(
+              color: c.surface,
+              border: Border.all(color: c.borderStrong),
+              borderRadius: const BorderRadius.all(HtkRadius.panel),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    HtkGlyph(HtkIcon.folder, size: 18, color: c.signal),
+                    const SizedBox(width: HtkSpace.x2),
+                    Text(
+                      'Import from document or path',
+                      style: HtkType.title.copyWith(color: c.textPrimary),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Paste a Postman, OpenAPI, .http or Insomnia document, or '
+                  'enter a path. The format is detected automatically.',
+                  style: HtkType.body.copyWith(color: c.textSecondary),
+                ),
+                const SizedBox(height: HtkSpace.x3),
+                const HtkLabel('Document or path'),
+                const SizedBox(height: HtkSpace.x1),
+                Container(
+                  decoration: BoxDecoration(
+                    color: c.canvas,
+                    border: Border.all(color: c.hairline),
+                    borderRadius: const BorderRadius.all(HtkRadius.control),
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: HtkSpace.x2,
+                    vertical: HtkSpace.x1,
+                  ),
+                  child: HtkTextField(
+                    key: const ValueKey('api-auto-import-source'),
+                    controller: _autoImportSource,
+                    placeholder: 'Paste JSON/YAML/.http or /path/to/file',
+                    maxLines: 8,
+                    minHeight: 168,
+                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                  ),
+                ),
+                const SizedBox(height: HtkSpace.x3),
+                const HtkLabel('Name (optional)'),
+                const SizedBox(height: HtkSpace.x1),
+                Container(
+                  decoration: BoxDecoration(
+                    color: c.canvas,
+                    border: Border.all(color: c.hairline),
+                    borderRadius: const BorderRadius.all(HtkRadius.control),
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
+                  child: HtkTextField(
+                    key: const ValueKey('api-auto-import-name'),
+                    controller: _autoImportName,
+                    placeholder: 'Imported collection',
+                  ),
+                ),
+                const SizedBox(height: HtkSpace.x4),
+                Row(
+                  children: [
+                    HtkButton(
+                      key: const ValueKey('api-auto-import-detect'),
+                      label: _autoImportBusy ? 'Detecting…' : 'Detect & import',
+                      icon: HtkIcon.chevronRight,
+                      kind: HtkButtonKind.signal,
+                      onPressed: _autoImportBusy
+                          ? null
+                          : () => unawaited(_runAutoImport()),
+                    ),
+                    const SizedBox(width: HtkSpace.x1),
+                    HtkButton(
+                      key: const ValueKey('api-auto-import-cancel'),
+                      label: 'Cancel',
+                      onPressed: _autoImportBusy
+                          ? null
+                          : () => setState(() => _autoImportOpen = false),
+                    ),
+                  ],
+                ),
+                if (_autoImportError != null) ...[
+                  const SizedBox(height: HtkSpace.x2),
+                  Text(
+                    _autoImportError!,
+                    key: const ValueKey('api-auto-import-error'),
+                    style: HtkType.body.copyWith(color: c.danger),
+                  ),
+                ],
               ],
             ),
           ),

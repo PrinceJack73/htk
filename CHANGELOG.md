@@ -3,6 +3,15 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.19] — 2026-12-05
+
+### Desktop
+
+- **Unified API import:** a single **Import** menu now offers Auto-detect,
+  Postman, OpenAPI, `.http` and Insomnia instead of four competing toolbar
+  buttons. Auto-detect reads pasted text or a path, identifies the format and
+  opens the matching importer with the content prefilled.
+
 ## [0.10.18] — 2026-12-05
 
 ### Desktop

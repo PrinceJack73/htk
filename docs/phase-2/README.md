@@ -74,6 +74,7 @@ flows.
 | Cookie jar & OAuth refresh | **Cookie jar** in the Session card and command palette lists cookies from `~/.htk/cookies.json` for the selected host or all hosts, marks expiry, supports add/edit/delete, imports captured Cookie/Set-Cookie values, copies active cookies as a Cookie header and prefills a captured API draft when no Cookie header exists. OAuth auth adds a refresh-token grant with an obscured token field; automatic rotation is not persisted. |
 | Tag filtering | capture tag chips show counts and filter rows with OR semantics, combine with search/method/status filters and round-trip through saved views. **Clear tag filters** is also in the command palette. Shared annotations remain deferred. |
 | GraphQL response validation | GraphQL requests show a compact **GraphQL response** summary above the body with pass/warn/fail findings for non-2xx status, non-JSON bodies, missing `data`/`errors`, error entries, null data and partial success. Optional root-shape warnings use the fetched schema. Recursive field/nullability validation and persisted queries remain deferred. |
+| Unified API import | the API sidebar has one **Import** action opening a menu for Auto-detect, Postman, OpenAPI, `.http` and Insomnia. Auto-detect reads pasted text or a path and routes to the matching existing importer, with a clear error when the format is unknown. |
 | `.http` import | the API toolbar imports pasted or file-based `.http` documents: comments, `###` request names, `@variables`, headers, multiline bodies and separators become a new collection with clear parse warnings. Insomnia export import remains deferred. |
 | Optional model assist | **Settings → AI assist (optional)** configures an OpenAI-compatible base URL and model; the API key is written to the macOS Keychain, while non-secret values live in `~/.htk/ai_assist.json`. It is off by default. **Explain → Ask model** loads the provider, validates the key and previews the exact redacted prompt, host and model before **Send**. Only the local explanation text is sent — no request/response bodies or header values. Provider errors are shown inline and the reply is labelled as fallible. |
 | Text selection | every editable field and read-only text surface supports mouse drag selection: `HtkTextField` (single-line and multiline), Raw/Hex/pretty body text, JSON tree values, form/multipart/gRPC/header tables, Overview key/value values, WebSocket frame payloads and previews, API response headers/errors, and paused/rule preview text. Double/triple-click select a word/line where the platform provides it. Selection comes from a widgets-layer `TextSelectionGestureDetectorBuilder` (no Material `SelectionArea`, handles, toolbar or Overlay); `rendererIgnoresPointer` hands taps to that builder so RenderEditable's internal tap recognisers do not steal double/triple clicks. ⌘/Ctrl+A selects all, ⌘/Ctrl+C copies, and fields also support ⌘/Ctrl+X/V; there is no Material context menu. The design system's colours and layout are unchanged |
@@ -198,11 +199,11 @@ offer code/link/QR, expiry and refresh, revoke confirmation, offline/error state
 segmentation, scope precedence, recursive/secret resolution, the controller's span styles and the
 Monaco payload live in `test/api_variable_text_test.dart`; builder highlighting, hover bubbles,
 masked secrets, undefined states and unchanged send semantics in `test/api_variable_ui_test.dart`.
-Full suite: **1014 passed, 4 skipped**; `flutter analyze` is clean. The live
+Full suite: **1020 passed, 4 skipped**; `flutter analyze` is clean. The live
 files skip unless `HTK_LIVE=1`. `apps/desktop/tool/soak.sh` adds a bounded
 2,000-request local soak (monotonic capture/store growth, an RSS ceiling,
 status and pause/resume after the load), and
-`apps/desktop/tool/verify_release.sh` checks the 0.10.18 DMG end to end
+`apps/desktop/tool/verify_release.sh` checks the 0.10.19 DMG end to end
 (checksum, image, read-only mount, bundle layout and plist/xcconfig/daemon
 versions). The `http_10_close_origin_does_not_poison_the_upstream_pool` daemon
 test drives two concurrent waves through a close-per-request origin;

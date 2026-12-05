@@ -241,6 +241,11 @@ Future<void> _tap(WidgetTester tester, Finder finder) async {
   await tester.pump();
 }
 
+Future<void> _openImportMenu(WidgetTester tester) async {
+  await _tap(tester, find.byKey(const ValueKey('api-import-menu')));
+  await tester.pump();
+}
+
 void main() {
   testWidgets('create, save and send produce the exact RequestSpec', (
     tester,
@@ -695,6 +700,7 @@ void main() {
     );
     await _pump(tester, _page(controller));
 
+    await _openImportMenu(tester);
     await _tap(tester, find.byKey(const ValueKey('api-import-postman')));
     await tester.enterText(
       find.byKey(const ValueKey('api-postman-source')),
@@ -754,6 +760,33 @@ void main() {
     );
   });
 
+  testWidgets('import menu auto-detects and routes a .http document', (
+    tester,
+  ) async {
+    final client = _FakeApiClient();
+    final controller = await _controller(tester, client);
+    await _pump(tester, _page(controller));
+
+    await _openImportMenu(tester);
+    await _tap(tester, find.byKey(const ValueKey('api-import-auto')));
+    expect(find.byKey(const ValueKey('api-auto-import-panel')), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('api-auto-import-source')),
+      '### Ping\nGET https://api.test/ping\n',
+    );
+    await _tap(tester, find.byKey(const ValueKey('api-auto-import-detect')));
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('api-auto-import-panel')), findsNothing);
+    expect(find.byKey(const ValueKey('api-http-panel')), findsOneWidget);
+    final source = tester
+        .widget<HtkTextField>(find.byKey(const ValueKey('api-http-source')))
+        .controller
+        .text;
+    expect(source, contains('GET https://api.test/ping'));
+  });
+
   testWidgets('HTTP file import adds named requests and saves a collection', (
     tester,
   ) async {
@@ -761,6 +794,7 @@ void main() {
     final controller = await _controller(tester, client);
     await _pump(tester, _page(controller));
 
+    await _openImportMenu(tester);
     await _tap(tester, find.byKey(const ValueKey('api-import-http')));
     expect(find.byKey(const ValueKey('api-http-panel')), findsOneWidget);
 
@@ -808,6 +842,7 @@ Content-Type: application/json
     final controller = await _controller(tester, client);
     await _pump(tester, _page(controller));
 
+    await _openImportMenu(tester);
     await _tap(tester, find.byKey(const ValueKey('api-import-insomnia')));
     expect(find.byKey(const ValueKey('api-insomnia-panel')), findsOneWidget);
 
@@ -854,6 +889,7 @@ Content-Type: application/json
     final controller = await _controller(tester, client);
     await _pump(tester, _page(controller));
 
+    await _openImportMenu(tester);
     await _tap(tester, find.byKey(const ValueKey('api-import-openapi')));
     expect(find.byKey(const ValueKey('api-openapi-page')), findsOneWidget);
 

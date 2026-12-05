@@ -63,9 +63,15 @@ class OpenApiImportPage extends StatefulWidget {
     required this.onImport,
     this.onImported,
     this.onClose,
+    this.initialSource = '',
+    this.initialName = '',
   });
 
   final OpenApiImportCallback onImport;
+
+  /// Optional prefill from the auto-detect import flow.
+  final String initialSource;
+  final String initialName;
 
   /// Called after a successful import, e.g. to select the new collection.
   final ValueChanged<ApiCollection>? onImported;
@@ -80,13 +86,20 @@ class OpenApiImportPage extends StatefulWidget {
 class _OpenApiImportPageState extends State<OpenApiImportPage> {
   static const int _maxShownWarnings = 20;
 
-  final _source = TextEditingController();
-  final _name = TextEditingController();
+  late final TextEditingController _source;
+  late final TextEditingController _name;
 
   bool _busy = false;
   String? _error;
   String? _status;
   OpenApiImportResult? _result;
+
+  @override
+  void initState() {
+    super.initState();
+    _source = TextEditingController(text: widget.initialSource);
+    _name = TextEditingController(text: widget.initialName);
+  }
 
   @override
   void dispose() {
