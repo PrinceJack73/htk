@@ -3,6 +3,18 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.18] — 2026-12-05
+
+### Desktop
+
+- **Self-hosted encrypted team links:** a new `htk share-server` relay stores
+  already-encrypted team bundles behind random capability ids with TTL pruning,
+  size limits and optional upload/delete bearer auth. Settings configure the
+  relay URL and Keychain token; Team bundle can upload and copy a link, and
+  import accepts relay links or local envelopes.
+- The relay is plaintext-blind and capability-based; TLS termination, rate
+  limiting, per-user accounts and replicated storage remain deployment work.
+
 ## [0.10.17] — 2026-12-05
 
 ### Desktop

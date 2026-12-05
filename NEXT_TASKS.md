@@ -147,8 +147,13 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
 - [x] **Encrypted team bundles** — implemented 2026-12-04.
   AES-GCM-256 + PBKDF2 exports all/selected collections (including comments) as
   a password-protected local file; import previews and renames id collisions.
-- [ ] **Encrypted team links, cloud sync and shared collections** — deferred.
-  Requires a collaboration backend and key-management design.
+- [x] **Self-hosted encrypted team links** — implemented 2026-12-05.
+  `htk share-server` stores already-encrypted team bundles behind random
+  capability ids with TTL, size limits and optional upload/delete bearer auth.
+  Desktop Settings configures the relay/token; Team bundle uploads and copies a
+  link, and import accepts links or local envelopes.
+- [ ] **Three-party cloud sync, revocable per-user links and object storage** — deferred.
+  Current links are single-token/capability-based and the relay uses local disk.
 
 ## P0 — highest daily impact
 
@@ -267,8 +272,8 @@ system proxy just to inspect one request.
   and redact secrets before any remote call.
 - **Plugin/JS hooks:** registry, exchange runner, transforms, views, exporters
   and a process-level sandbox when Node/sandbox-exec are available.
-- **Team sharing:** portable request comments (shipped); encrypted links and
-  cloud-synced shared collections (deferred).
+- **Team sharing:** comments, encrypted bundles and self-hosted relay links
+  (shipped); revocable per-user links and replicated cloud storage (deferred).
 
 ## Suggested sequence
 
