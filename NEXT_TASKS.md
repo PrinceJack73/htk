@@ -86,7 +86,10 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
 - [x] **GraphQL persisted queries** — implemented 2026-12-05.
   The GraphQL body accepts an Apollo-style persisted query SHA-256 id and sends
   the `extensions.persistedQuery` envelope instead of the full query.
-- [ ] **GraphQL recursive schema validation** — deferred.
+- [x] **GraphQL recursive schema validation** — implemented 2026-12-05.
+  Query-aware selection parsing walks response data against the fetched schema
+  for nested objects/lists, scalars, enums, nullability and fragments, with
+  path-based findings and caps.
 - [x] **gRPC `.proto` import + schema-aware decoding** — implemented 2026-12-01.
   Paste a `.proto` (or a path) and choose the root message; field names, scalar
   types, enums, nested messages, maps and packed repeated fields decode in gRPC
@@ -133,9 +136,11 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
 - [x] **Plugin exporters** — implemented 2026-12-05.
   An `export` hook plus **Export with plugin** previews, names and saves a
   generated text file to Downloads without auto-running or auto-saving.
-- [ ] **Hard plugin sandbox boundary** — deferred. Current CSP/navigation/network
-  lockdown remains best-effort; in-page plugin code can still touch harness
-  globals and block the renderer.
+- [x] **Process-level plugin sandbox** — implemented 2026-12-05.
+  When Node and macOS `sandbox-exec` are available, hooks run in a separate
+  process with Node permissions and Seatbelt network/write/fork denial; the
+  WebView runner remains the fallback. Residual file-read and memory risks are
+  documented rather than presented as a formal security boundary.
 - [x] **Portable request comments** — implemented 2026-12-04.
   API requests carry author/time comments through collection and Postman
   export/import, and share reports can include a redacted Team comments section.
@@ -253,15 +258,15 @@ system proxy just to inspect one request.
   cookie-jar editing (shipped); automatic token rotation (deferred).
 - **Saved views/tags/notes:** pin requests, color-code, save filter presets and
   search queries.
-- **GraphQL:** introspection, autocomplete, envelope validation and persisted
-  queries (shipped); deep schema validation (deferred).
+- **GraphQL:** introspection, autocomplete, envelope/recursive validation and
+  persisted queries (shipped).
 - **gRPC:** proto import, reflection, server/client/bidi streaming, compression,
   status, redirects and HTTP/3 (complete).
 - **AI assist:** local explain and opt-in model provider (shipped),
   model-generated mocks/tests (deferred). Keep local processing the default
   and redact secrets before any remote call.
-- **Plugin/JS hooks:** registry, exchange runner, transforms, custom views and
-  exporters (shipped); hard process-level sandboxing (deferred).
+- **Plugin/JS hooks:** registry, exchange runner, transforms, views, exporters
+  and a process-level sandbox when Node/sandbox-exec are available.
 - **Team sharing:** portable request comments (shipped); encrypted links and
   cloud-synced shared collections (deferred).
 

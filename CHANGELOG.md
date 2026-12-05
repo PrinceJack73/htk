@@ -3,6 +3,21 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.17] — 2026-12-05
+
+### Desktop
+
+- **Process-level plugin sandbox:** when Node and macOS `sandbox-exec` are
+  available, hooks run in a separate process under Node permissions and a
+  Seatbelt profile denying network, writes and forking. The WebView runner stays
+  as a fallback, and the active mode is shown in the UI.
+- **Recursive GraphQL validation:** query-aware selection parsing validates
+  nested response data against the fetched schema, including aliases, lists,
+  nullability, scalars, enums and fragments, with path-based findings and caps.
+
+Residual process-sandbox read/memory risks and WebView fallback limits remain
+documented rather than presented as formal guarantees.
+
 ## [0.10.16] — 2026-12-05
 
 ### Desktop
