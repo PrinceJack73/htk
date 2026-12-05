@@ -57,7 +57,8 @@ flows.
 | Team comments | API requests have a **Comments** tab with author/time entries that survive collection and Postman export/import. Share reports can include a redacted **Team comments** section. There is no cloud sync or encrypted link yet. |
 | Conditional breakpoints | pause rules can add URL/header/body conditions and response status ranges. The desktop evaluates them against paused requests/responses, auto-continues non-matches and leaves matching pauses in the Paused panel; conditions are stored in `~/.htk/pause_conditions.json` so the daemon rule JSON stays compatible. The daemon still pauses briefly before desktop auto-resume. |
 | Stateful mocks | rules can define a cyclic response sequence with per-response status, headers and body; a concurrency-safe per-rule cursor advances on each match and resets on rule reload. Single mocks remain the fallback. |
-| Plugin custom views | a `view` hook renders plugin output for the selected exchange in a selectable, copyable local-only panel. The WebView harness CSP/navigation/network restrictions are tightened, but remain best-effort isolation for user-authored code. |
+| Plugin exporters | a plugin declaring the `export` hook can be run from the selected exchange via **Export with plugin**. The dialog previews selectable output, permits Copy, suggests a safe filename/extension and saves to Downloads with collision-safe naming. It never auto-runs or auto-saves. |
+| Plugin custom views | a `view` hook renders plugin output for the selected exchange in a selectable, copyable local-only panel. The WebView harness uses a restrictive CSP and navigation/network lockdown, but remains best-effort isolation for user-authored code; in-page JS can still touch harness globals or block the renderer. |
 | OAuth rotation & cookie jar | OAuth persists rotated refresh-token values and refresh/expiry metadata without storing access tokens. Requests can opt into attaching active local-jar cookies when no explicit Cookie header exists. |
 | gRPC client/bidi streaming | the API tab's **gRPC bidi** composer supports client-streaming and bidirectional calls. It sends multiple schema-encoded, framed messages, supports half-close, and renders headers, sent/received messages, trailers, status, byte counts and errors. The daemon adds `BidiApiRequest` with h2 request streaming. |
 | gRPC streaming transport | both stream composers support identity/gzip/deflate request compression, inbound decompression, `grpc-status`/`grpc-message`, `grpc-timeout`, safe redirect following and Auto/H2/H3 transport selection. HTTP/3 uses the existing SVCB/Alt-Svc discovery and h2 fallback in `auto`; explicit h3 errors if no target exists. |
@@ -194,11 +195,11 @@ offer code/link/QR, expiry and refresh, revoke confirmation, offline/error state
 segmentation, scope precedence, recursive/secret resolution, the controller's span styles and the
 Monaco payload live in `test/api_variable_text_test.dart`; builder highlighting, hover bubbles,
 masked secrets, undefined states and unchanged send semantics in `test/api_variable_ui_test.dart`.
-Full suite: **937 passed, 4 skipped**; `flutter analyze` is clean. The live
+Full suite: **952 passed, 4 skipped**; `flutter analyze` is clean. The live
 files skip unless `HTK_LIVE=1`. `apps/desktop/tool/soak.sh` adds a bounded
 2,000-request local soak (monotonic capture/store growth, an RSS ceiling,
 status and pause/resume after the load), and
-`apps/desktop/tool/verify_release.sh` checks the 0.10.15 DMG end to end
+`apps/desktop/tool/verify_release.sh` checks the 0.10.16 DMG end to end
 (checksum, image, read-only mount, bundle layout and plist/xcconfig/daemon
 versions). The `http_10_close_origin_does_not_poison_the_upstream_pool` daemon
 test drives two concurrent waves through a close-per-request origin;

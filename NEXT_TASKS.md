@@ -130,7 +130,12 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
 - [x] **Plugin custom views and sandbox hardening** — implemented 2026-12-05.
   A `view` hook renders plugin output for a selected exchange, with Copy and
   local-only labelling; the WebView harness has a tighter best-effort sandbox.
-- [ ] **Plugin exporters and hard sandbox boundary** — deferred.
+- [x] **Plugin exporters** — implemented 2026-12-05.
+  An `export` hook plus **Export with plugin** previews, names and saves a
+  generated text file to Downloads without auto-running or auto-saving.
+- [ ] **Hard plugin sandbox boundary** — deferred. Current CSP/navigation/network
+  lockdown remains best-effort; in-page plugin code can still touch harness
+  globals and block the renderer.
 - [x] **Portable request comments** — implemented 2026-12-04.
   API requests carry author/time comments through collection and Postman
   export/import, and share reports can include a redacted Team comments section.
@@ -255,8 +260,8 @@ system proxy just to inspect one request.
 - **AI assist:** local explain and opt-in model provider (shipped),
   model-generated mocks/tests (deferred). Keep local processing the default
   and redact secrets before any remote call.
-- **Plugin/JS hooks:** registry, manual exchange runner and opt-in request/
-  response transforms (shipped); exporters, views and hard sandboxing (deferred).
+- **Plugin/JS hooks:** registry, exchange runner, transforms, custom views and
+  exporters (shipped); hard process-level sandboxing (deferred).
 - **Team sharing:** portable request comments (shipped); encrypted links and
   cloud-synced shared collections (deferred).
 

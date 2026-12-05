@@ -3,6 +3,17 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.16] — 2026-12-05
+
+### Desktop
+
+- **Plugin exporters:** an `export` hook and **Export with plugin** action produce
+  a previewable text file with a safe editable filename and Save-to-Downloads.
+  Exporters never auto-run or auto-save.
+- **Sandbox hardening:** the WebView harness now enforces a restrictive CSP,
+  blocks network/subresource/navigation escapes and caps input/output. This is
+  still best-effort isolation; a process-level plugin sandbox remains deferred.
+
 ## [0.10.15] — 2026-12-05
 
 ### Desktop

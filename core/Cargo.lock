@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "htk-cli"
-version = "0.10.15"
+version = "0.10.16"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "htk-core"
-version = "0.10.15"
+version = "0.10.16"
 dependencies = [
  "anyhow",
  "base64",
@@ -898,7 +898,7 @@ dependencies = [
 
 [[package]]
 name = "htk-proto"
-version = "0.10.15"
+version = "0.10.16"
 dependencies = [
  "bytes",
  "prost",
