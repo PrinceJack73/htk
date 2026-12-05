@@ -562,7 +562,11 @@ impl H3Pool {
             }
         };
         let push = push.map(|router| router.register(stream.id()));
-        Ok(Some(StreamingRequest { stream, push }))
+        Ok(Some(StreamingRequest {
+            stream,
+            push,
+            data_sent: false,
+        }))
     }
 
     /// Open an RFC 9220 WebSocket extended CONNECT to an h3 origin.
@@ -905,6 +909,9 @@ impl H3Pool {
 pub struct StreamingRequest {
     stream: H3Stream,
     push: Option<PushInbox>,
+    /// Set once non-empty DATA has been sent. Redirect retries are only safe
+    /// while this stays false.
+    data_sent: bool,
 }
 
 /// A request stream that was successfully opened, plus the connection's push
@@ -1051,6 +1058,9 @@ fn to_h3_target(target: SvcTarget, source: TargetSource) -> H3Target {
 impl StreamingRequest {
     /// Send one body chunk, waiting for QUIC flow control.
     pub async fn send_data(&mut self, data: Bytes, timeout: Duration) -> Result<()> {
+        if !data.is_empty() {
+            self.data_sent = true;
+        }
         send_data_chunk(&mut self.stream, data, timeout).await
     }
 
@@ -1075,7 +1085,10 @@ impl StreamingRequest {
     pub fn split(self) -> (H3StreamingSender, H3PendingResponseFuture) {
         let (send, recv) = self.stream.split();
         (
-            H3StreamingSender { stream: send },
+            H3StreamingSender {
+                stream: send,
+                data_sent: self.data_sent,
+            },
             H3PendingResponseFuture {
                 stream: recv,
                 _push: self.push,
@@ -1090,11 +1103,22 @@ impl StreamingRequest {
 /// response head and body.
 pub struct H3StreamingSender {
     stream: H3SendStream,
+    /// Set once non-empty DATA has been sent. Redirect retries are only safe
+    /// while this stays false.
+    data_sent: bool,
 }
 
 impl H3StreamingSender {
+    /// Whether non-empty request DATA has been sent on this stream.
+    pub fn has_sent_data(&self) -> bool {
+        self.data_sent
+    }
+
     /// Send one body chunk, waiting for QUIC flow control.
     pub async fn send_data(&mut self, data: Bytes, timeout: Duration) -> Result<()> {
+        if !data.is_empty() {
+            self.data_sent = true;
+        }
         send_data_chunk(&mut self.stream, data, timeout).await
     }
 

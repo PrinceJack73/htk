@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
@@ -777,7 +778,6 @@ async fn run_stream_api_request(
 ) {
     let started = Instant::now();
     let cap = client.max_response_bytes();
-    let timeout = spec.settings.timeout();
     let mut status = 0u16;
     let mut redirect_count = 0u32;
     let mut protocol = String::new();
@@ -805,7 +805,7 @@ async fn run_stream_api_request(
                 let mut total = 0usize;
                 let mut truncated = false;
                 loop {
-                    match body.next_chunk(timeout).await {
+                    match body.next_chunk(spec.settings.timeout()).await {
                         Ok(Some(data)) => {
                             let length = data.len();
                             if length > 0 {
@@ -838,7 +838,7 @@ async fn run_stream_api_request(
                     }
                 }
                 if client_connected && !truncated && error.is_none() {
-                    match body.trailers(timeout).await {
+                    match body.trailers(spec.settings.timeout()).await {
                         Ok(trailers) if !trailers.is_empty() => {
                             let event = ApiStreamEvent {
                                 kind: "trailers".to_string(),
@@ -908,27 +908,29 @@ fn set_bidi_error(slot: &Mutex<Option<String>>, message: String) {
 
 /// Forward client `data` messages to the upstream request stream and close it
 /// when the client sends `close` (or ends its half of the RPC).
-async fn drive_bidi_request(
-    mut inbound: Streaming<ApiStreamClientMessage>,
+async fn drive_bidi_request<S>(
+    mut inbound: S,
     mut sender: htk_core::api_client::ApiBidiSender,
     max_body_bytes: usize,
     initial_bytes: usize,
     timeout: Duration,
     writer_error: Arc<Mutex<Option<String>>>,
-) {
+) where
+    S: Stream<Item = Result<ApiStreamClientMessage, Status>> + Unpin,
+{
     let mut sent = initial_bytes;
     loop {
-        let message = match inbound.message().await {
-            Ok(Some(message)) => message,
-            Ok(None) => {
+        let message = match inbound.next().await {
+            Some(Ok(message)) => message,
+            Some(Err(status)) => {
+                set_bidi_error(&writer_error, format!("read request stream: {status}"));
+                return;
+            }
+            None => {
                 // The client half-closed without an explicit `close`.
                 if let Err(error) = sender.finish(&[], timeout).await {
                     set_bidi_error(&writer_error, format!("finish request stream: {error:#}"));
                 }
-                return;
-            }
-            Err(status) => {
-                set_bidi_error(&writer_error, format!("read request stream: {status}"));
                 return;
             }
         };
@@ -983,6 +985,49 @@ async fn drive_bidi_request(
     }
 }
 
+/// Emit the terminal `error`/`complete` events for a bidi request that never
+/// produced a response head, and record it in history.
+#[allow(clippy::too_many_arguments)]
+async fn finish_bidi_with_error(
+    api: Arc<ApiStore>,
+    spec: &RequestSpec,
+    document: &str,
+    started_at_unix_ms: i64,
+    started: Instant,
+    final_url: String,
+    redirect_count: u32,
+    sender: &mpsc::Sender<Result<ApiStreamEvent, Status>>,
+    message: String,
+) {
+    let error = ApiStreamEvent {
+        kind: "error".to_string(),
+        final_url: final_url.clone(),
+        redirect_count,
+        error: message.clone(),
+        ..Default::default()
+    };
+    let _ = send_stream_event(sender, error).await;
+    let complete = ApiStreamEvent {
+        kind: "complete".to_string(),
+        duration_ms: started.elapsed().as_millis().min(i64::MAX as u128) as i64,
+        final_url,
+        redirect_count,
+        error: message,
+        ..Default::default()
+    };
+    let _ = send_stream_event(sender, complete).await;
+    record_api_history(
+        api,
+        &spec.method,
+        &spec.url,
+        document,
+        0,
+        started.elapsed().as_millis() as u64,
+        started_at_unix_ms,
+    )
+    .await;
+}
+
 /// Stream response events for a bidirectional request until the origin's body
 /// and trailers end, then emit `error` (when needed) and `complete`.
 #[allow(clippy::too_many_arguments)]
@@ -993,90 +1038,84 @@ async fn run_bidi_api_response(
     document: String,
     started_at_unix_ms: i64,
     started: Instant,
-    response: htk_core::api_client::ApiBidiResponse,
+    head: htk_core::api_client::ApiStreamResponseHead,
+    final_url: String,
+    redirect_count: u32,
     writer_error: Arc<Mutex<Option<String>>>,
     sender: mpsc::Sender<Result<ApiStreamEvent, Status>>,
 ) {
     let cap = client.max_response_bytes();
-    let timeout = spec.settings.timeout();
-    let mut status = 0u16;
-    let mut protocol = response.protocol().as_str().to_string();
-    let final_url = spec.url.clone();
+    let status = head.status;
+    let protocol = head.protocol.as_str().to_string();
     let mut error: Option<String> = None;
     let mut client_connected = true;
 
-    match response.head(timeout).await {
-        Ok(head) => {
-            status = head.status;
-            protocol = head.protocol.as_str().to_string();
-            client.store_response_cookies(&spec, &head.headers);
-            let headers = ApiStreamEvent {
-                kind: "headers".to_string(),
-                status: status as u32,
-                headers: to_proto_headers(&head.headers),
-                final_url: final_url.clone(),
-                protocol: protocol.clone(),
-                ..Default::default()
-            };
-            if send_stream_event(&sender, headers).await {
-                let mut body = head.body;
-                let mut total = 0usize;
-                let mut truncated = false;
-                loop {
-                    match body.next_chunk(timeout).await {
-                        Ok(Some(data)) => {
-                            let length = data.len();
-                            if length > 0 {
-                                let take = cap.saturating_sub(total).min(length);
-                                if take > 0 {
-                                    let event = ApiStreamEvent {
-                                        kind: "data".to_string(),
-                                        data: data[..take].to_vec(),
-                                        ..Default::default()
-                                    };
-                                    if !send_stream_event(&sender, event).await {
-                                        client_connected = false;
-                                        break;
-                                    }
-                                    total += take;
-                                }
-                                if take < length {
-                                    truncated = true;
-                                }
-                            }
-                            if truncated {
-                                break;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(read) => {
-                            error = Some(format!("{read:#}"));
-                            break;
-                        }
-                    }
-                }
-                if client_connected && !truncated && error.is_none() {
-                    match body.trailers(timeout).await {
-                        Ok(trailers) if !trailers.is_empty() => {
+    client.store_response_cookies(&spec, &final_url, &head.headers);
+    let headers_event = ApiStreamEvent {
+        kind: "headers".to_string(),
+        status: status as u32,
+        headers: to_proto_headers(&head.headers),
+        final_url: final_url.clone(),
+        redirect_count,
+        protocol: protocol.clone(),
+        ..Default::default()
+    };
+    if send_stream_event(&sender, headers_event).await {
+        let mut body = head.body;
+        let mut total = 0usize;
+        let mut truncated = false;
+        loop {
+            match body.next_chunk(spec.settings.timeout()).await {
+                Ok(Some(data)) => {
+                    let length = data.len();
+                    if length > 0 {
+                        let take = cap.saturating_sub(total).min(length);
+                        if take > 0 {
                             let event = ApiStreamEvent {
-                                kind: "trailers".to_string(),
-                                trailers: to_proto_headers(&trailers),
+                                kind: "data".to_string(),
+                                data: data[..take].to_vec(),
                                 ..Default::default()
                             };
-                            let _ = send_stream_event(&sender, event).await;
+                            if !send_stream_event(&sender, event).await {
+                                client_connected = false;
+                                break;
+                            }
+                            total += take;
                         }
-                        Ok(_) => {}
-                        Err(read) => error = Some(format!("{read:#}")),
+                        if take < length {
+                            truncated = true;
+                        }
+                    }
+                    if truncated {
+                        break;
                     }
                 }
-                if truncated {
-                    error = Some(format!(
-                        "response body exceeded the {cap} byte limit and was truncated"
-                    ));
+                Ok(None) => break,
+                Err(read) => {
+                    error = Some(format!("{read:#}"));
+                    break;
                 }
             }
         }
-        Err(failure) => error = Some(format!("{failure:#}")),
+        if client_connected && !truncated && error.is_none() {
+            match body.trailers(spec.settings.timeout()).await {
+                Ok(trailers) if !trailers.is_empty() => {
+                    let event = ApiStreamEvent {
+                        kind: "trailers".to_string(),
+                        trailers: to_proto_headers(&trailers),
+                        ..Default::default()
+                    };
+                    let _ = send_stream_event(&sender, event).await;
+                }
+                Ok(_) => {}
+                Err(read) => error = Some(format!("{read:#}")),
+            }
+        }
+        if truncated {
+            error = Some(format!(
+                "response body exceeded the {cap} byte limit and was truncated"
+            ));
+        }
     }
 
     // A writer failure (body cap, reset by the origin, client disconnect) is
@@ -1092,6 +1131,7 @@ async fn run_bidi_api_response(
             kind: "error".to_string(),
             status: status as u32,
             final_url: final_url.clone(),
+            redirect_count,
             protocol: protocol.clone(),
             error: message.clone(),
             ..Default::default()
@@ -1103,6 +1143,7 @@ async fn run_bidi_api_response(
         status: status as u32,
         duration_ms,
         final_url,
+        redirect_count,
         protocol,
         error: error.unwrap_or_default(),
         ..Default::default()
@@ -1123,6 +1164,12 @@ async fn run_bidi_api_response(
 
 /// Drive one bidirectional API request: open the upstream stream, then run the
 /// request writer and response reader independently.
+///
+/// Redirects are resolved before any client DATA is forwarded. The response
+/// head races the next client message; following is only safe when the head
+/// wins and no request DATA has been sent. If the client starts first, a
+/// redirect becomes a clear error instead of a replay that might duplicate
+/// side effects.
 #[allow(clippy::too_many_arguments)]
 async fn run_bidi_api_request(
     client: ApiClient,
@@ -1130,54 +1177,239 @@ async fn run_bidi_api_request(
     spec: RequestSpec,
     document: String,
     started_at_unix_ms: i64,
-    inbound: Streaming<ApiStreamClientMessage>,
+    mut inbound: Streaming<ApiStreamClientMessage>,
     sender: mpsc::Sender<Result<ApiStreamEvent, Status>>,
 ) {
     let started = Instant::now();
-    let head = match client.send_bidi(&spec).await {
+    let mut head = match client.send_bidi(&spec).await {
         Ok(head) => head,
         Err(failure) => {
-            let message = format!("{failure:#}");
-            let error = ApiStreamEvent {
-                kind: "error".to_string(),
-                final_url: spec.url.clone(),
-                error: message.clone(),
-                ..Default::default()
-            };
-            let _ = send_stream_event(&sender, error).await;
-            let complete = ApiStreamEvent {
-                kind: "complete".to_string(),
-                duration_ms: started.elapsed().as_millis().min(i64::MAX as u128) as i64,
-                final_url: spec.url.clone(),
-                error: message,
-                ..Default::default()
-            };
-            let _ = send_stream_event(&sender, complete).await;
-            record_api_history(
+            finish_bidi_with_error(
                 api,
-                &spec.method,
-                &spec.url,
+                &spec,
                 &document,
-                0,
-                started.elapsed().as_millis() as u64,
                 started_at_unix_ms,
+                started,
+                spec.url.clone(),
+                0,
+                &sender,
+                format!("{failure:#}"),
             )
             .await;
             return;
         }
     };
 
-    let initial_bytes = spec.body.len();
     let timeout = spec.settings.timeout();
+    let mut prefix: Option<ApiStreamClientMessage> = None;
+
+    enum Preflight {
+        /// The response head was read before any client message: safe to treat
+        /// a redirect as replayable (subject to DATA checks in the core).
+        Head(htk_core::api_client::ApiStreamResponseHead),
+        /// The response head is still pending. The writer starts immediately so
+        /// a server that waits for request DATA can still answer. When
+        /// `redirect_is_error` is set (the client raced ahead) a redirect must
+        /// be reported rather than replayed.
+        Waiting {
+            response: Pin<
+                Box<
+                    dyn Future<Output = Result<htk_core::api_client::ApiStreamResponseHead>> + Send,
+                >,
+            >,
+            redirect_is_error: bool,
+        },
+    }
+
+    let preflight = loop {
+        let Some(response_future) = head.take_response() else {
+            finish_bidi_with_error(
+                api,
+                &spec,
+                &document,
+                started_at_unix_ms,
+                started,
+                head.final_url.clone(),
+                head.redirect_count,
+                &sender,
+                "bidi response head was already consumed".to_string(),
+            )
+            .await;
+            return;
+        };
+        let mut response_future: Pin<
+            Box<dyn Future<Output = Result<htk_core::api_client::ApiStreamResponseHead>> + Send>,
+        > = Box::pin(response_future.head(timeout));
+
+        if !spec.settings.follow_redirects {
+            // No redirect preflight is needed, but the writer must still start
+            // before we wait for the head so servers that wait for request DATA
+            // can respond.
+            break Preflight::Waiting {
+                response: response_future,
+                redirect_is_error: false,
+            };
+        }
+
+        tokio::select! {
+            result = &mut response_future => {
+                match result {
+                    Ok(response) => {
+                        let Some(location) =
+                            htk_core::api_client::redirect_location_for(response.status, &response.headers)
+                        else {
+                            break Preflight::Head(response);
+                        };
+                        let current_url = head.final_url.clone();
+                        let current_redirects = head.redirect_count;
+                        // Store cookies from the redirect before the next hop
+                        // recomputes its Cookie header for the new origin.
+                        client.store_response_cookies(
+                            &spec,
+                            &current_url,
+                            &response.headers,
+                        );
+                        match client
+                            .follow_bidi_redirect(&spec, head, response.status, &location)
+                            .await
+                        {
+                            Ok(next) => {
+                                head = next;
+                                continue;
+                            }
+                            Err(failure) => {
+                                finish_bidi_with_error(
+                                    api,
+                                    &spec,
+                                    &document,
+                                    started_at_unix_ms,
+                                    started,
+                                    current_url,
+                                    current_redirects,
+                                    &sender,
+                                    format!("{failure:#}"),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                    Err(failure) => {
+                        finish_bidi_with_error(
+                            api,
+                            &spec,
+                            &document,
+                            started_at_unix_ms,
+                            started,
+                            head.final_url.clone(),
+                            head.redirect_count,
+                            &sender,
+                            format!("{failure:#}"),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
+            message = inbound.message() => {
+                match message {
+                    Ok(Some(message)) => prefix = Some(message),
+                    Ok(None) => {}
+                    Err(status) => {
+                        finish_bidi_with_error(
+                            api,
+                            &spec,
+                            &document,
+                            started_at_unix_ms,
+                            started,
+                            head.final_url.clone(),
+                            head.redirect_count,
+                            &sender,
+                            format!("read request stream: {status}"),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+                break Preflight::Waiting {
+                    response: response_future,
+                    redirect_is_error: true,
+                };
+            }
+        }
+    };
+
+    let final_url = head.final_url;
+    let redirect_count = head.redirect_count;
+    let initial_bytes = head.initial_body_bytes;
+    let initial_sender = head.sender;
     let writer_error = Arc::new(Mutex::new(None::<String>));
+    // A client message that won the redirect race is replayed to the writer
+    // before the rest of the inbound stream.
+    let inbound = tokio_stream::iter(prefix.map(Ok)).chain(inbound);
     let writer = tokio::spawn(drive_bidi_request(
         inbound,
-        head.sender,
+        initial_sender,
         client.max_body_bytes(),
         initial_bytes,
         timeout,
         Arc::clone(&writer_error),
     ));
+
+    let pending = match preflight {
+        Preflight::Head(pending) => pending,
+        Preflight::Waiting {
+            response,
+            redirect_is_error,
+        } => {
+            let pending = match response.await {
+                Ok(pending) => pending,
+                Err(failure) => {
+                    writer.abort();
+                    finish_bidi_with_error(
+                        api,
+                        &spec,
+                        &document,
+                        started_at_unix_ms,
+                        started,
+                        final_url,
+                        redirect_count,
+                        &sender,
+                        format!("{failure:#}"),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            if redirect_is_error {
+                // The writer is already forwarding client DATA, so a redirect
+                // head cannot be replayed safely.
+                if let Some(location) =
+                    htk_core::api_client::redirect_location_for(pending.status, &pending.headers)
+                {
+                    writer.abort();
+                    finish_bidi_with_error(
+                        api,
+                        &spec,
+                        &document,
+                        started_at_unix_ms,
+                        started,
+                        final_url.clone(),
+                        redirect_count,
+                        &sender,
+                        format!(
+                            "cannot follow redirect to {location:?} from {final_url}: the client \
+                             started the request before the origin's redirect was known, so \
+                             replaying could duplicate side effects"
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            }
+            pending
+        }
+    };
 
     run_bidi_api_response(
         client,
@@ -1186,7 +1418,9 @@ async fn run_bidi_api_request(
         document,
         started_at_unix_ms,
         started,
-        head.response,
+        pending,
+        final_url,
+        redirect_count,
         writer_error,
         sender,
     )
@@ -4754,7 +4988,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_api_request_rejects_h1_unavailable_h3_and_insecure_urls_as_events() {
+    async fn stream_api_request_rejects_h1_h3_and_insecure_urls_as_events() {
         let (daemon, token, dir) = test_daemon("api-stream-unsupported");
         for document in [
             r#"{"method":"GET","url":"https://127.0.0.1:1/x","settings":{"http_version":"h1"}}"#,
@@ -5384,6 +5618,232 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn stream_api_request_follows_redirects_and_reports_loops_as_events() {
+        htk_core::init_crypto();
+        let dir = test_dir("api-stream-redirect");
+        let ca = Arc::new(htk_core::Ca::load_or_create(&dir.join("ca")).expect("ca"));
+        let certificates =
+            htk_core::ca::load_certificates(&dir.join("ca").join("ca.pem")).expect("roots");
+        let origin_tls = Arc::new(
+            htk_core::ca::client_config_with_extra_roots(&certificates).expect("client tls"),
+        );
+        let origin = start_h2_redirect_origin(Arc::clone(&ca)).await;
+
+        let (daemon, token, dir) = test_daemon_at(dir, PairingSessions::new(), |daemon| {
+            daemon.api_client = ApiClient::new(
+                Arc::new(htk_core::UpstreamPool::default()),
+                Some(origin_tls),
+            )
+            .with_max_response_bytes(32 * 1024 * 1024);
+        });
+
+        let start_url = format!("https://127.0.0.1:{}/start", origin.port());
+        let final_url = format!("https://127.0.0.1:{}/final", origin.port());
+        let document =
+            format!(r#"{{"method":"GET","url":"{start_url}","settings":{{"http_version":"h2"}}}}"#);
+        let mut stream = daemon
+            .stream_api_request(
+                authorized(
+                    ApiSendRequest {
+                        document: document.clone(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("stream")
+            .into_inner();
+
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("event"));
+        }
+        let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
+        assert_eq!(kinds.first(), Some(&"headers"), "{kinds:?}");
+        assert_eq!(kinds.last(), Some(&"complete"), "{kinds:?}");
+        assert!(!kinds.contains(&"error"), "{kinds:?}");
+        assert_eq!(
+            kinds.iter().filter(|kind| **kind == "data").count(),
+            2,
+            "{kinds:?}"
+        );
+
+        let headers = &events[0];
+        assert_eq!(headers.status, 200);
+        assert_eq!(headers.final_url, final_url);
+        assert_eq!(headers.redirect_count, 1);
+        assert_eq!(headers.protocol, "h2");
+        let complete = events.last().expect("complete");
+        assert_eq!(complete.status, 200);
+        assert_eq!(complete.final_url, final_url);
+        assert_eq!(complete.redirect_count, 1);
+        assert!(complete.error.is_empty());
+
+        // A redirect loop is an error event, not a response body stream.
+        let loop_url = format!("https://127.0.0.1:{}/loop", origin.port());
+        let document =
+            format!(r#"{{"method":"GET","url":"{loop_url}","settings":{{"http_version":"h2"}}}}"#);
+        let mut stream = daemon
+            .stream_api_request(
+                authorized(ApiSendRequest { document }, &token).expect("authorized"),
+            )
+            .await
+            .expect("stream")
+            .into_inner();
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("event"));
+        }
+        let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
+        assert!(!kinds.contains(&"headers"), "{kinds:?}");
+        assert!(!kinds.contains(&"data"), "{kinds:?}");
+        let error = events
+            .iter()
+            .find(|event| event.kind == "error")
+            .expect("error event");
+        assert!(
+            error.error.contains("exceeded 5 redirects"),
+            "{}",
+            error.error
+        );
+        let complete = events.last().expect("complete");
+        assert_eq!(complete.kind, "complete");
+        assert!(complete.error.contains("exceeded 5 redirects"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn bidi_api_request_follows_safe_redirects_and_refuses_after_data() {
+        htk_core::init_crypto();
+        let dir = test_dir("api-bidi-redirect");
+        let ca = Arc::new(htk_core::Ca::load_or_create(&dir.join("ca")).expect("ca"));
+        let certificates =
+            htk_core::ca::load_certificates(&dir.join("ca").join("ca.pem")).expect("roots");
+        let origin_tls = Arc::new(
+            htk_core::ca::client_config_with_extra_roots(&certificates).expect("client tls"),
+        );
+        let origin = start_h2_redirect_origin(Arc::clone(&ca)).await;
+
+        let (daemon, token, dir) = test_daemon_at(dir, PairingSessions::new(), |daemon| {
+            daemon.api_client = ApiClient::new(
+                Arc::new(htk_core::UpstreamPool::default()),
+                Some(origin_tls),
+            )
+            .with_max_response_bytes(32 * 1024 * 1024);
+        });
+
+        // Safe: the origin redirects before the client sends any DATA. Delay the
+        // queued DATA/close messages so the response head deterministically wins
+        // the driver's redirect race.
+        let redirect_url = format!("https://127.0.0.1:{}/bidi-redirect", origin.port());
+        let final_url = format!("https://127.0.0.1:{}/bidi-final", origin.port());
+        let document = format!(
+            r#"{{"method":"POST","url":"{redirect_url}","headers":{{"content-type":"application/grpc"}},"settings":{{"http_version":"h2"}}}}"#
+        );
+        let open = ApiStreamClientMessage {
+            kind: "open".to_string(),
+            document: document.clone(),
+            data: Vec::new(),
+        };
+        let rest = vec![
+            ApiStreamClientMessage {
+                kind: "data".to_string(),
+                data: b"hello".to_vec(),
+                ..Default::default()
+            },
+            ApiStreamClientMessage {
+                kind: "close".to_string(),
+                ..Default::default()
+            },
+        ];
+        let inbound =
+            tokio_stream::once(open).chain(tokio_stream::iter(rest).then(|message| async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                message
+            }));
+
+        let mut client = start_local_capture_client(Arc::clone(&daemon)).await;
+        let mut stream = client
+            .bidi_api_request(authorized(inbound, &token).expect("authorized"))
+            .await
+            .expect("stream")
+            .into_inner();
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("event"));
+        }
+        let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
+        assert_eq!(kinds.first(), Some(&"headers"), "{kinds:?}");
+        assert!(!kinds.contains(&"error"), "{kinds:?}");
+        let headers = &events[0];
+        assert_eq!(headers.status, 200);
+        assert_eq!(headers.final_url, final_url);
+        assert_eq!(headers.redirect_count, 1);
+        let body: Vec<u8> = events
+            .iter()
+            .filter(|event| event.kind == "data")
+            .flat_map(|event| event.data.clone())
+            .collect();
+        assert_eq!(body, b"hello");
+        let complete = events.last().expect("complete");
+        assert_eq!(complete.final_url, final_url);
+        assert_eq!(complete.redirect_count, 1);
+
+        // Unsafe: the origin only redirects after the first DATA frame, so the
+        // driver must emit an error instead of replaying the request.
+        let unsafe_url = format!("https://127.0.0.1:{}/bidi-after-data", origin.port());
+        let document = format!(
+            r#"{{"method":"POST","url":"{unsafe_url}","settings":{{"http_version":"h2"}}}}"#
+        );
+        let messages = vec![
+            ApiStreamClientMessage {
+                kind: "open".to_string(),
+                document,
+                data: Vec::new(),
+            },
+            ApiStreamClientMessage {
+                kind: "data".to_string(),
+                data: b"payload".to_vec(),
+                ..Default::default()
+            },
+            ApiStreamClientMessage {
+                kind: "close".to_string(),
+                ..Default::default()
+            },
+        ];
+        let mut stream = client
+            .bidi_api_request(authorized(tokio_stream::iter(messages), &token).expect("authorized"))
+            .await
+            .expect("stream")
+            .into_inner();
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("event"));
+        }
+        let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
+        assert!(!kinds.contains(&"headers"), "{kinds:?}");
+        let error = events
+            .iter()
+            .find(|event| event.kind == "error")
+            .expect("error event");
+        assert!(
+            error.error.contains("cannot follow redirect")
+                && error
+                    .error
+                    .contains("before the origin's redirect was known"),
+            "{}",
+            error.error
+        );
+        let complete = events.last().expect("complete");
+        assert_eq!(complete.kind, "complete");
+        assert!(complete.error.contains("cannot follow redirect"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "htk-daemon-{name}-{}-{}",
@@ -5673,6 +6133,137 @@ mod tests {
                             let mut trailers = http::HeaderMap::new();
                             trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
                             let _ = send.send_trailers(trailers);
+                        });
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// An HTTP/2-over-TLS origin that exercises streaming redirects:
+    /// `/start` and `/loop` answer with 302 (the latter to itself), `/final`
+    /// sends two DATA frames and gRPC trailers, `/bidi-redirect` redirects
+    /// before reading DATA, `/bidi-after-data` redirects only after the first
+    /// DATA frame, and `/bidi-final` echoes request DATA.
+    async fn start_h2_redirect_origin(ca: Arc<htk_core::Ca>) -> SocketAddr {
+        use bytes::Bytes;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("redirect origin bind");
+        let addr = listener.local_addr().expect("redirect origin addr");
+        let acceptor = ca
+            .acceptor_for_alpn(Some("127.0.0.1"), &[b"h2"])
+            .expect("redirect origin acceptor");
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let Ok(mut connection) = h2::server::handshake(tls).await else {
+                        return;
+                    };
+                    while let Some(result) = connection.accept().await {
+                        let Ok((request, mut respond)) = result else {
+                            return;
+                        };
+                        tokio::spawn(async move {
+                            let path = request.uri().path().to_string();
+                            match path.as_str() {
+                                "/start" => {
+                                    let response = http::Response::builder()
+                                        .status(302)
+                                        .header("location", "/final")
+                                        .body(())
+                                        .expect("redirect");
+                                    let _ = respond.send_response(response, true);
+                                }
+                                "/loop" => {
+                                    let response = http::Response::builder()
+                                        .status(302)
+                                        .header("location", "/loop")
+                                        .body(())
+                                        .expect("loop redirect");
+                                    let _ = respond.send_response(response, true);
+                                }
+                                "/bidi-redirect" => {
+                                    let response = http::Response::builder()
+                                        .status(302)
+                                        .header("location", "/bidi-final")
+                                        .body(())
+                                        .expect("bidi redirect");
+                                    let _ = respond.send_response(response, true);
+                                }
+                                "/bidi-after-data" => {
+                                    let mut body = request.into_body();
+                                    if body.data().await.is_some() {
+                                        let response = http::Response::builder()
+                                            .status(302)
+                                            .header("location", "/bidi-final")
+                                            .body(())
+                                            .expect("bidi redirect");
+                                        let _ = respond.send_response(response, true);
+                                    }
+                                }
+                                "/final" => {
+                                    let mut body = request.into_body();
+                                    while let Some(chunk) = body.data().await {
+                                        let Ok(chunk) = chunk else { return };
+                                        let _ = body.flow_control().release_capacity(chunk.len());
+                                    }
+                                    let response = http::Response::builder()
+                                        .status(200)
+                                        .header("content-type", "application/grpc")
+                                        .body(())
+                                        .expect("final response");
+                                    let Ok(mut send) = respond.send_response(response, false)
+                                    else {
+                                        return;
+                                    };
+                                    let _ = send.send_data(Bytes::from_static(b"first"), false);
+                                    let _ = send.send_data(Bytes::from_static(b"second"), false);
+                                    let mut trailers = http::HeaderMap::new();
+                                    trailers
+                                        .insert("grpc-status", http::HeaderValue::from_static("0"));
+                                    let _ = send.send_trailers(trailers);
+                                }
+                                "/bidi-final" => {
+                                    let response = http::Response::builder()
+                                        .status(200)
+                                        .header("content-type", "application/grpc")
+                                        .body(())
+                                        .expect("bidi final response");
+                                    let Ok(mut send) = respond.send_response(response, false)
+                                    else {
+                                        return;
+                                    };
+                                    let mut body = request.into_body();
+                                    while let Some(chunk) = body.data().await {
+                                        let Ok(chunk) = chunk else { break };
+                                        let _ = body.flow_control().release_capacity(chunk.len());
+                                        if send.send_data(chunk, false).is_err() {
+                                            return;
+                                        }
+                                    }
+                                    let mut trailers = http::HeaderMap::new();
+                                    trailers
+                                        .insert("grpc-status", http::HeaderValue::from_static("0"));
+                                    let _ = send.send_trailers(trailers);
+                                }
+                                _ => {
+                                    let response = http::Response::builder()
+                                        .status(404)
+                                        .body(())
+                                        .expect("404");
+                                    let _ = respond.send_response(response, true);
+                                }
+                            }
                         });
                     }
                 });

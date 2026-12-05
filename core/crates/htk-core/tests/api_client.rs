@@ -926,7 +926,7 @@ async fn streams_an_http3_bidi_exchange_with_request_data() {
     .expect("spec");
     let timeout = Duration::from_secs(5);
     let mut head = client.send_bidi(&spec).await.expect("bidi head");
-    assert_eq!(head.protocol, StreamProtocol::H3);
+    assert_eq!(head.sender.protocol(), StreamProtocol::H3);
     head.sender
         .send_data(Bytes::from_static(b"one"), timeout)
         .await
@@ -940,7 +940,12 @@ async fn streams_an_http3_bidi_exchange_with_request_data() {
         .await
         .expect("finish request");
 
-    let mut response = head.response.head(timeout).await.expect("response head");
+    let mut response = head
+        .take_response()
+        .expect("response future")
+        .head(timeout)
+        .await
+        .expect("response head");
     assert_eq!(response.status, 200);
     assert_eq!(response.protocol, StreamProtocol::H3);
     let body = collect_chunks(&mut response.body, timeout).await;
