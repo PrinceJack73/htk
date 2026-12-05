@@ -14,6 +14,7 @@ import 'package:flutter/foundation.dart';
 import '../proto/htk.pb.dart';
 import 'grpc_compression.dart';
 import 'grpc_status.dart';
+import 'grpc_transport.dart';
 import 'proto_encode.dart';
 import 'proto_schema.dart';
 
@@ -51,6 +52,7 @@ String buildGrpcStreamDocument({
   Map<String, String> metadata = const {},
   int timeoutMs = 60000,
   GrpcCompression compression = GrpcCompression.identity,
+  GrpcTransport transport = GrpcTransport.auto,
 }) {
   final uri = Uri.tryParse(url.trim());
   if (uri == null || uri.host.isEmpty) {
@@ -58,7 +60,7 @@ String buildGrpcStreamDocument({
   }
   if (uri.scheme != 'https') {
     throw const GrpcStreamException(
-      'Streaming currently requires an https:// URL (h2).',
+      'Streaming requires an https:// URL (h2 or h3).',
     );
   }
   Object? value;
@@ -92,7 +94,7 @@ String buildGrpcStreamDocument({
       'timeout_ms': timeoutMs,
       'follow_redirects': false,
       'max_redirects': 0,
-      'http_version': 'h2',
+      'http_version': transport.wireName,
       'verify_tls': true,
       'cookies': true,
     },
@@ -109,6 +111,7 @@ class GrpcStreamController extends ChangeNotifier {
     this.metadata = const {},
     this.timeoutMs = 60000,
     this.compression = GrpcCompression.identity,
+    this.transport = GrpcTransport.auto,
   });
 
   final Stream<ApiStreamEvent> Function(String document) send;
@@ -122,6 +125,9 @@ class GrpcStreamController extends ChangeNotifier {
   /// Outbound message compression. Inbound frames use the response
   /// `grpc-encoding` header independently.
   final GrpcCompression compression;
+
+  /// Requested transport: auto prefers h3 when advertised, else h2.
+  final GrpcTransport transport;
 
   final List<GrpcStreamMessage> messages = [];
   final Map<String, String> headers = {};
@@ -194,6 +200,7 @@ class GrpcStreamController extends ChangeNotifier {
         metadata: metadata,
         timeoutMs: timeoutMs,
         compression: compression,
+        transport: transport,
       );
     } on Object catch (error) {
       _error = error.toString();

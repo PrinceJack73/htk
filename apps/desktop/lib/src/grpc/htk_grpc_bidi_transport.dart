@@ -9,9 +9,14 @@ import '../proto/htk.pb.dart' as proto;
 import 'grpc_bidi_transport.dart';
 import 'grpc_compression.dart';
 import 'grpc_status.dart';
+import 'grpc_transport.dart';
 
 class HtkGrpcBidiTransport implements GrpcBidiTransport {
-  HtkGrpcBidiTransport({required this.start, this.timeoutMs = 60000});
+  HtkGrpcBidiTransport({
+    required this.start,
+    this.timeoutMs = 60000,
+    this.transport = GrpcTransport.auto,
+  });
 
   /// Starts the daemon RPC for one request stream.
   final Stream<proto.ApiStreamEvent> Function(
@@ -19,6 +24,9 @@ class HtkGrpcBidiTransport implements GrpcBidiTransport {
   )
   start;
   final int timeoutMs;
+
+  /// Requested transport: auto prefers h3 when advertised, else h2.
+  final GrpcTransport transport;
 
   StreamController<proto.ApiStreamClientMessage>? _outbound;
   StreamSubscription<proto.ApiStreamEvent>? _subscription;
@@ -44,6 +52,7 @@ class HtkGrpcBidiTransport implements GrpcBidiTransport {
           metadata,
           compression: compression,
           timeoutMs: timeoutMs ?? this.timeoutMs,
+          transport: transport,
         ),
       ),
     );
@@ -106,13 +115,16 @@ class HtkGrpcBidiTransport implements GrpcBidiTransport {
     Map<String, String> metadata, {
     required GrpcCompression compression,
     required int timeoutMs,
+    required GrpcTransport transport,
   }) {
     final uri = Uri.tryParse(url.trim());
     if (uri == null || uri.host.isEmpty) {
       throw const FormatException('Enter a valid gRPC URL.');
     }
     if (uri.scheme != 'https') {
-      throw const FormatException('Streaming requires an https:// URL (h2).');
+      throw const FormatException(
+        'Streaming requires an https:// URL (h2 or h3).',
+      );
     }
     return jsonEncode({
       'method': 'POST',
@@ -132,7 +144,7 @@ class HtkGrpcBidiTransport implements GrpcBidiTransport {
         'timeout_ms': timeoutMs,
         'follow_redirects': false,
         'max_redirects': 0,
-        'http_version': 'h2',
+        'http_version': transport.wireName,
         'verify_tls': true,
         'cookies': true,
       },

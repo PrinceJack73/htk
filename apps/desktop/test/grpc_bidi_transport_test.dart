@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/grpc_bidi_dialog.dart';
 import 'package:htk_desktop/src/grpc/grpc_bidi_transport.dart';
+import 'package:htk_desktop/src/grpc/grpc_transport.dart';
 import 'package:htk_desktop/src/grpc/htk_grpc_bidi_transport.dart';
 import 'package:htk_desktop/src/grpc/proto_encode.dart';
 import 'package:htk_desktop/src/grpc/proto_schema.dart';
@@ -65,7 +66,7 @@ void main() {
     expect(outbound, hasLength(1));
     expect(outbound.first.kind, 'open');
     expect(outbound.first.document, contains('application/grpc+proto'));
-    expect(outbound.first.document, contains('"http_version":"h2"'));
+    expect(outbound.first.document, contains('"http_version":"auto"'));
 
     transport.send([1, 2, 3]);
     await Future<void>.delayed(Duration.zero);
@@ -94,6 +95,25 @@ void main() {
 
     await transport.closeSend();
     expect(outbound.last.kind, 'close');
+    await sub.cancel();
+    await inbound.close();
+  });
+
+  test('passes an explicit transport into the bidi request document', () async {
+    final documents = <String>[];
+    final inbound = StreamController<proto.ApiStreamEvent>();
+    final transport = HtkGrpcBidiTransport(
+      start: (messages) {
+        messages.listen((message) => documents.add(message.document));
+        return inbound.stream;
+      },
+      transport: GrpcTransport.h3,
+    );
+    final sub = transport
+        .open(url: 'https://api.example/demo.Pinger/Chat', metadata: const {})
+        .listen((_) {});
+    await Future<void>.delayed(Duration.zero);
+    expect(documents.single, contains('"http_version":"h3"'));
     await sub.cancel();
     await inbound.close();
   });
@@ -147,9 +167,15 @@ void main() {
       find.byKey(const ValueKey('grpc-bidi-compression-deflate')),
     );
     await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('grpc-bidi-transport-h3')));
+    await tester.pump();
     await tester.tap(find.byKey(const ValueKey('grpc-bidi-send')));
     await tester.pump();
     expect(outbound.first.kind, 'open');
+    expect(
+      (jsonDecode(outbound.first.document) as Map)['settings']['http_version'],
+      'h3',
+    );
     final openHeaders = {
       for (final header
           in (jsonDecode(outbound.first.document) as Map)['headers'])

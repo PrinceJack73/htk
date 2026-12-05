@@ -777,6 +777,7 @@ async fn run_stream_api_request(
 ) {
     let started = Instant::now();
     let cap = client.max_response_bytes();
+    let timeout = spec.settings.timeout();
     let mut status = 0u16;
     let mut redirect_count = 0u32;
     let mut protocol = String::new();
@@ -788,7 +789,7 @@ async fn run_stream_api_request(
         Ok(head) => {
             status = head.status;
             redirect_count = head.redirect_count;
-            protocol = head.protocol.to_string();
+            protocol = head.protocol.as_str().to_string();
             final_url = head.final_url.clone();
             let headers = ApiStreamEvent {
                 kind: "headers".to_string(),
@@ -804,8 +805,8 @@ async fn run_stream_api_request(
                 let mut total = 0usize;
                 let mut truncated = false;
                 loop {
-                    match tokio::time::timeout(spec.settings.timeout(), body.data()).await {
-                        Ok(Some(Ok(data))) => {
+                    match body.next_chunk(timeout).await {
+                        Ok(Some(data)) => {
                             let length = data.len();
                             if length > 0 {
                                 let take = cap.saturating_sub(total).min(length);
@@ -825,30 +826,19 @@ async fn run_stream_api_request(
                                     truncated = true;
                                 }
                             }
-                            if let Err(release) = body.flow_control().release_capacity(length) {
-                                error = Some(format!("release h2 flow control: {release}"));
-                                break;
-                            }
                             if truncated {
                                 break;
                             }
                         }
-                        Ok(Some(Err(read))) => {
-                            error = Some(format!("read h2 response body: {read}"));
-                            break;
-                        }
                         Ok(None) => break,
-                        Err(_) => {
-                            error = Some(format!(
-                                "response body timed out after {} ms",
-                                spec.settings.timeout_ms
-                            ));
+                        Err(read) => {
+                            error = Some(format!("{read:#}"));
                             break;
                         }
                     }
                 }
                 if client_connected && !truncated && error.is_none() {
-                    match htk_core::h2_upstream::read_trailers(&mut body).await {
+                    match body.trailers(timeout).await {
                         Ok(trailers) if !trailers.is_empty() => {
                             let event = ApiStreamEvent {
                                 kind: "trailers".to_string(),
@@ -920,11 +910,10 @@ fn set_bidi_error(slot: &Mutex<Option<String>>, message: String) {
 /// when the client sends `close` (or ends its half of the RPC).
 async fn drive_bidi_request(
     mut inbound: Streaming<ApiStreamClientMessage>,
-    mut sender: htk_core::h2_upstream::StreamingSender,
+    mut sender: htk_core::api_client::ApiBidiSender,
     max_body_bytes: usize,
     initial_bytes: usize,
     timeout: Duration,
-    timeout_ms: u64,
     writer_error: Arc<Mutex<Option<String>>>,
 ) {
     let mut sent = initial_bytes;
@@ -933,8 +922,8 @@ async fn drive_bidi_request(
             Ok(Some(message)) => message,
             Ok(None) => {
                 // The client half-closed without an explicit `close`.
-                if let Err(error) = sender.finish(&[]) {
-                    set_bidi_error(&writer_error, format!("finish h2 request stream: {error}"));
+                if let Err(error) = sender.finish(&[], timeout).await {
+                    set_bidi_error(&writer_error, format!("finish request stream: {error:#}"));
                 }
                 return;
             }
@@ -958,33 +947,21 @@ async fn drive_bidi_request(
                     );
                     return;
                 }
-                match tokio::time::timeout(
-                    timeout,
-                    sender.send_data(Bytes::from(message.data.clone())),
-                )
-                .await
+                match sender
+                    .send_data(Bytes::from(message.data.clone()), timeout)
+                    .await
                 {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        set_bidi_error(&writer_error, format!("send h2 request body: {error:#}"));
-                        return;
-                    }
-                    Err(_) => {
-                        set_bidi_error(
-                            &writer_error,
-                            format!("request body timed out after {timeout_ms} ms"),
-                        );
+                    Ok(()) => {}
+                    Err(error) => {
+                        set_bidi_error(&writer_error, format!("send request body: {error:#}"));
                         return;
                     }
                 }
                 sent += message.data.len();
             }
             "close" => {
-                if let Err(error) = sender.finish(&[]) {
-                    set_bidi_error(
-                        &writer_error,
-                        format!("finish h2 request stream: {error:#}"),
-                    );
+                if let Err(error) = sender.finish(&[], timeout).await {
+                    set_bidi_error(&writer_error, format!("finish request stream: {error:#}"));
                 }
                 return;
             }
@@ -1016,21 +993,22 @@ async fn run_bidi_api_response(
     document: String,
     started_at_unix_ms: i64,
     started: Instant,
-    response: htk_core::h2_upstream::PendingResponseFuture,
+    response: htk_core::api_client::ApiBidiResponse,
     writer_error: Arc<Mutex<Option<String>>>,
     sender: mpsc::Sender<Result<ApiStreamEvent, Status>>,
 ) {
     let cap = client.max_response_bytes();
+    let timeout = spec.settings.timeout();
     let mut status = 0u16;
-    let mut protocol = String::new();
+    let mut protocol = response.protocol().as_str().to_string();
     let final_url = spec.url.clone();
     let mut error: Option<String> = None;
     let mut client_connected = true;
 
-    match response.head(spec.settings.timeout()).await {
+    match response.head(timeout).await {
         Ok(head) => {
             status = head.status;
-            protocol = "h2".to_string();
+            protocol = head.protocol.as_str().to_string();
             client.store_response_cookies(&spec, &head.headers);
             let headers = ApiStreamEvent {
                 kind: "headers".to_string(),
@@ -1045,8 +1023,8 @@ async fn run_bidi_api_response(
                 let mut total = 0usize;
                 let mut truncated = false;
                 loop {
-                    match tokio::time::timeout(spec.settings.timeout(), body.data()).await {
-                        Ok(Some(Ok(data))) => {
+                    match body.next_chunk(timeout).await {
+                        Ok(Some(data)) => {
                             let length = data.len();
                             if length > 0 {
                                 let take = cap.saturating_sub(total).min(length);
@@ -1066,30 +1044,19 @@ async fn run_bidi_api_response(
                                     truncated = true;
                                 }
                             }
-                            if let Err(release) = body.flow_control().release_capacity(length) {
-                                error = Some(format!("release h2 flow control: {release}"));
-                                break;
-                            }
                             if truncated {
                                 break;
                             }
                         }
-                        Ok(Some(Err(read))) => {
-                            error = Some(format!("read h2 response body: {read}"));
-                            break;
-                        }
                         Ok(None) => break,
-                        Err(_) => {
-                            error = Some(format!(
-                                "response body timed out after {} ms",
-                                spec.settings.timeout_ms
-                            ));
+                        Err(read) => {
+                            error = Some(format!("{read:#}"));
                             break;
                         }
                     }
                 }
                 if client_connected && !truncated && error.is_none() {
-                    match htk_core::h2_upstream::read_trailers(&mut body).await {
+                    match body.trailers(timeout).await {
                         Ok(trailers) if !trailers.is_empty() => {
                             let event = ApiStreamEvent {
                                 kind: "trailers".to_string(),
@@ -1202,7 +1169,6 @@ async fn run_bidi_api_request(
 
     let initial_bytes = spec.body.len();
     let timeout = spec.settings.timeout();
-    let timeout_ms = spec.settings.timeout_ms;
     let writer_error = Arc::new(Mutex::new(None::<String>));
     let writer = tokio::spawn(drive_bidi_request(
         inbound,
@@ -1210,7 +1176,6 @@ async fn run_bidi_api_request(
         client.max_body_bytes(),
         initial_bytes,
         timeout,
-        timeout_ms,
         Arc::clone(&writer_error),
     ));
 
@@ -4789,7 +4754,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_api_request_rejects_h1_h3_and_insecure_urls_as_events() {
+    async fn stream_api_request_rejects_h1_unavailable_h3_and_insecure_urls_as_events() {
         let (daemon, token, dir) = test_daemon("api-stream-unsupported");
         for document in [
             r#"{"method":"GET","url":"https://127.0.0.1:1/x","settings":{"http_version":"h1"}}"#,
@@ -4954,6 +4919,236 @@ mod tests {
         assert_eq!(history.entries[0].status, 200);
         assert_eq!(history.entries[0].method, "POST");
         assert_eq!(history.entries[0].url, url);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stream_api_request_forwards_h3_events_and_reports_protocol() {
+        htk_core::init_crypto();
+        let dir = test_dir("api-stream-h3");
+        let ca = Arc::new(htk_core::Ca::load_or_create(&dir.join("ca")).expect("ca"));
+        let certificates =
+            htk_core::ca::load_certificates(&dir.join("ca").join("ca.pem")).expect("roots");
+        let origin_tls = Arc::new(
+            htk_core::ca::client_config_with_extra_roots(&certificates).expect("client tls"),
+        );
+        let (quic_port, _received) =
+            start_h3_test_origin(Arc::clone(&ca), H3TestMode::Stream).await;
+        let pool = Arc::new(htk_core::UpstreamPool::default());
+        prime_h3_target(&pool, quic_port, 8443);
+
+        let (daemon, token, dir) = test_daemon_at(dir, PairingSessions::new(), |daemon| {
+            daemon.api_client =
+                ApiClient::new(pool, Some(origin_tls)).with_max_response_bytes(32 * 1024 * 1024);
+        });
+
+        let url = "https://127.0.0.1:8443/stream".to_string();
+        let document = format!(
+            r#"{{"method":"POST","url":"{url}","headers":{{"content-type":"application/grpc"}},"body":{{"mode":"raw","text":"req"}},"settings":{{"http_version":"h3"}}}}"#
+        );
+        let mut stream = daemon
+            .stream_api_request(
+                authorized(
+                    ApiSendRequest {
+                        document: document.clone(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("stream")
+            .into_inner();
+
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("event"));
+        }
+        let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
+        assert_eq!(kinds.first(), Some(&"headers"));
+        assert_eq!(kinds.last(), Some(&"complete"));
+        assert!(kinds.contains(&"trailers"));
+        assert_eq!(
+            kinds.iter().filter(|kind| **kind == "data").count(),
+            2,
+            "each h3 response DATA chunk becomes a data event"
+        );
+
+        let headers = &events[0];
+        assert_eq!(headers.status, 200);
+        assert_eq!(headers.protocol, "h3");
+        assert_eq!(headers.final_url, url);
+
+        let body: Vec<u8> = events
+            .iter()
+            .filter(|event| event.kind == "data")
+            .flat_map(|event| event.data.clone())
+            .collect();
+        assert_eq!(body, b"firstsecond");
+
+        let trailers = events
+            .iter()
+            .find(|event| event.kind == "trailers")
+            .expect("trailers");
+        assert_eq!(
+            trailers
+                .trailers
+                .iter()
+                .find(|header| header.name == "grpc-status")
+                .map(|header| header.value.as_str()),
+            Some("0")
+        );
+
+        let complete = events.last().expect("complete");
+        assert_eq!(complete.status, 200);
+        assert_eq!(complete.protocol, "h3");
+        assert!(complete.error.is_empty());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn bidi_api_request_streams_h3_data_and_reports_protocol() {
+        htk_core::init_crypto();
+        let dir = test_dir("api-bidi-h3");
+        let ca = Arc::new(htk_core::Ca::load_or_create(&dir.join("ca")).expect("ca"));
+        let certificates =
+            htk_core::ca::load_certificates(&dir.join("ca").join("ca.pem")).expect("roots");
+        let origin_tls = Arc::new(
+            htk_core::ca::client_config_with_extra_roots(&certificates).expect("client tls"),
+        );
+        let (quic_port, received) = start_h3_test_origin(Arc::clone(&ca), H3TestMode::Bidi).await;
+        let pool = Arc::new(htk_core::UpstreamPool::default());
+        prime_h3_target(&pool, quic_port, 8443);
+
+        let (daemon, token, dir) = test_daemon_at(dir, PairingSessions::new(), |daemon| {
+            daemon.api_client =
+                ApiClient::new(pool, Some(origin_tls)).with_max_response_bytes(32 * 1024 * 1024);
+        });
+
+        let url = "https://127.0.0.1:8443/bidi".to_string();
+        let document = format!(
+            r#"{{"method":"POST","url":"{url}","headers":{{"content-type":"application/grpc"}},"settings":{{"http_version":"h3"}}}}"#
+        );
+        let messages = vec![
+            ApiStreamClientMessage {
+                kind: "open".to_string(),
+                document,
+                data: Vec::new(),
+            },
+            ApiStreamClientMessage {
+                kind: "data".to_string(),
+                data: b"one".to_vec(),
+                ..Default::default()
+            },
+            ApiStreamClientMessage {
+                kind: "data".to_string(),
+                data: b"two".to_vec(),
+                ..Default::default()
+            },
+            ApiStreamClientMessage {
+                kind: "close".to_string(),
+                ..Default::default()
+            },
+        ];
+        let mut client = start_local_capture_client(Arc::clone(&daemon)).await;
+        let mut stream = client
+            .bidi_api_request(authorized(tokio_stream::iter(messages), &token).expect("authorized"))
+            .await
+            .expect("bidi stream")
+            .into_inner();
+
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("event"));
+        }
+        let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
+        assert_eq!(kinds.first(), Some(&"headers"));
+        assert_eq!(kinds.last(), Some(&"complete"));
+        assert!(kinds.contains(&"data"), "{kinds:?}");
+        assert!(kinds.contains(&"trailers"), "{kinds:?}");
+        assert!(!kinds.contains(&"error"), "{kinds:?}");
+
+        let headers = &events[0];
+        assert_eq!(headers.status, 200);
+        assert_eq!(headers.protocol, "h3");
+        assert_eq!(headers.final_url, url);
+
+        let body: Vec<u8> = events
+            .iter()
+            .filter(|event| event.kind == "data")
+            .flat_map(|event| event.data.clone())
+            .collect();
+        assert_eq!(body, b"onetwo");
+
+        let complete = events.last().expect("complete");
+        assert_eq!(complete.status, 200);
+        assert_eq!(complete.protocol, "h3");
+        assert!(complete.error.is_empty());
+
+        assert_eq!(
+            received.lock().expect("bidi received").as_slice(),
+            b"onetwo"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stream_api_request_auto_falls_back_to_h2_without_h3() {
+        htk_core::init_crypto();
+        let dir = test_dir("api-stream-auto-h2");
+        let ca = Arc::new(htk_core::Ca::load_or_create(&dir.join("ca")).expect("ca"));
+        let certificates =
+            htk_core::ca::load_certificates(&dir.join("ca").join("ca.pem")).expect("roots");
+        let origin_tls = Arc::new(
+            htk_core::ca::client_config_with_extra_roots(&certificates).expect("client tls"),
+        );
+        let origin = start_h2_tls_origin(Arc::clone(&ca)).await;
+        let pool = Arc::new(htk_core::UpstreamPool::default());
+        pool.h3().configure(htk_core::h3_upstream::H3Options {
+            svcb: false,
+            ..Default::default()
+        });
+
+        let (daemon, token, dir) = test_daemon_at(dir, PairingSessions::new(), |daemon| {
+            daemon.api_client =
+                ApiClient::new(pool, Some(origin_tls)).with_max_response_bytes(32 * 1024 * 1024);
+        });
+
+        let url = format!("https://127.0.0.1:{}/auto", origin.port());
+        let document =
+            format!(r#"{{"method":"POST","url":"{url}","settings":{{"http_version":"auto"}}}}"#);
+        let mut stream = daemon
+            .stream_api_request(
+                authorized(
+                    ApiSendRequest {
+                        document: document.clone(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("stream")
+            .into_inner();
+
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("event"));
+        }
+        assert_eq!(events[0].kind, "headers");
+        assert_eq!(events[0].protocol, "h2");
+        let body: Vec<u8> = events
+            .iter()
+            .filter(|event| event.kind == "data")
+            .flat_map(|event| event.data.clone())
+            .collect();
+        assert_eq!(body, b"firstsecond");
+        let complete = events.last().expect("complete");
+        assert_eq!(complete.protocol, "h2");
+        assert!(complete.error.is_empty());
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -5484,6 +5679,147 @@ mod tests {
             }
         });
         addr
+    }
+
+    #[derive(Clone, Copy)]
+    enum H3TestMode {
+        Stream,
+        Bidi,
+    }
+
+    /// A QUIC/h3 test origin. `Stream` returns two DATA chunks and gRPC
+    /// trailers after draining the request; `Bidi` answers immediately, echoes
+    /// every request DATA chunk and finishes with gRPC trailers.
+    async fn start_h3_test_origin(
+        ca: Arc<htk_core::Ca>,
+        mode: H3TestMode,
+    ) -> (u16, Arc<Mutex<Vec<u8>>>) {
+        use bytes::Buf as _;
+
+        htk_core::init_crypto();
+        let (certificate, key) = ca.issue_leaf("127.0.0.1").expect("leaf");
+        let mut tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key),
+            )
+            .expect("h3 origin cert");
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let crypto =
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("QUIC server config");
+        let endpoint = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+            "127.0.0.1:0".parse().expect("h3 bind"),
+        )
+        .expect("QUIC endpoint");
+        let port = endpoint.local_addr().expect("h3 addr").port();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&received);
+
+        tokio::spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let Ok(connection) = incoming.await else {
+                        return;
+                    };
+                    let Ok(mut connection) =
+                        h3::server::Connection::new(h3_quinn::Connection::new(connection)).await
+                    else {
+                        return;
+                    };
+                    loop {
+                        match connection.accept().await {
+                            Ok(Some(resolver)) => {
+                                let recorded = Arc::clone(&recorded);
+                                tokio::spawn(async move {
+                                    let Ok((_request, mut stream)) =
+                                        resolver.resolve_request().await
+                                    else {
+                                        return;
+                                    };
+                                    match mode {
+                                        H3TestMode::Stream => {
+                                            while let Ok(Some(_)) = stream.recv_data().await {}
+                                            let response = http::Response::builder()
+                                                .status(200)
+                                                .header("content-type", "application/grpc")
+                                                .body(())
+                                                .expect("h3 response");
+                                            if stream.send_response(response).await.is_err() {
+                                                return;
+                                            }
+                                            let _ = stream
+                                                .send_data(Bytes::from_static(b"first"))
+                                                .await;
+                                            let _ = stream
+                                                .send_data(Bytes::from_static(b"second"))
+                                                .await;
+                                            let mut trailers = http::HeaderMap::new();
+                                            trailers.insert(
+                                                "grpc-status",
+                                                http::HeaderValue::from_static("0"),
+                                            );
+                                            let _ = stream.send_trailers(trailers).await;
+                                        }
+                                        H3TestMode::Bidi => {
+                                            let response = http::Response::builder()
+                                                .status(200)
+                                                .header("content-type", "application/grpc")
+                                                .body(())
+                                                .expect("h3 response");
+                                            if stream.send_response(response).await.is_err() {
+                                                return;
+                                            }
+                                            while let Ok(Some(mut chunk)) = stream.recv_data().await
+                                            {
+                                                let length = chunk.remaining();
+                                                let data = chunk.copy_to_bytes(length);
+                                                if data.is_empty() {
+                                                    continue;
+                                                }
+                                                recorded
+                                                    .lock()
+                                                    .expect("bidi received")
+                                                    .extend_from_slice(&data);
+                                                if stream.send_data(data).await.is_err() {
+                                                    return;
+                                                }
+                                            }
+                                            let mut trailers = http::HeaderMap::new();
+                                            trailers.insert(
+                                                "grpc-status",
+                                                http::HeaderValue::from_static("0"),
+                                            );
+                                            let _ = stream.send_trailers(trailers).await;
+                                        }
+                                    }
+                                });
+                            }
+                            Ok(None) | Err(_) => return,
+                        }
+                    }
+                });
+            }
+        });
+
+        (port, received)
+    }
+
+    fn prime_h3_target(pool: &htk_core::UpstreamPool, quic_port: u16, tcp_port: u16) {
+        pool.h3().configure(htk_core::h3_upstream::H3Options {
+            svcb: false,
+            ..Default::default()
+        });
+        pool.h3().observe_alt_svc(
+            "127.0.0.1",
+            tcp_port,
+            &[(
+                "alt-svc".to_string(),
+                format!(r#"h3=":{quic_port}"; ma=60"#),
+            )],
+        );
     }
 
     /// An HTTP/2-over-TLS origin for bidi tests: it answers immediately, echoes

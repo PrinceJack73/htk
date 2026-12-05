@@ -10,6 +10,7 @@ import '../design/tokens.dart';
 import '../src/proto/htk.pb.dart';
 import '../src/grpc/grpc_compression.dart';
 import '../src/grpc/grpc_stream_controller.dart';
+import '../src/grpc/grpc_transport.dart';
 import '../src/grpc/proto_schema.dart';
 import '../src/grpc/proto_schema_store.dart';
 import 'proto_schema_dialog.dart';
@@ -39,6 +40,7 @@ class _GrpcStreamDialogState extends State<GrpcStreamDialog> {
   ProtoSchema? _schema;
   String? _sourceName;
   GrpcCompression _compression = GrpcCompression.identity;
+  GrpcTransport _transport = GrpcTransport.auto;
   GrpcStreamController? _call;
   String? _error;
 
@@ -140,6 +142,7 @@ class _GrpcStreamDialogState extends State<GrpcStreamDialog> {
       messageJson: _body.text,
       metadata: metadata,
       compression: _compression,
+      transport: _transport,
     );
     previous?.dispose();
     setState(() {
@@ -200,7 +203,10 @@ class _GrpcStreamDialogState extends State<GrpcStreamDialog> {
                         style: HtkType.title.copyWith(color: c.textPrimary),
                       ),
                       const SizedBox(width: HtkSpace.x2),
-                      _Tag(label: 'h2 · server streaming', color: c.info),
+                      _Tag(
+                        label: '${_transport.label} · server streaming',
+                        color: c.info,
+                      ),
                       const SizedBox(width: HtkSpace.x3),
                       Text(
                         _sourceName == null || _sourceName!.isEmpty
@@ -348,6 +354,26 @@ class _GrpcStreamDialogState extends State<GrpcStreamDialog> {
           ],
         ),
         const SizedBox(height: HtkSpace.x2),
+        Wrap(
+          spacing: HtkSpace.x1,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            const HtkLabel('Transport'),
+            for (final transport in GrpcTransport.values)
+              HtkButton(
+                key: ValueKey('grpc-stream-transport-${transport.wireName}'),
+                label: transport.label,
+                kind: _transport == transport
+                    ? HtkButtonKind.signal
+                    : HtkButtonKind.outline,
+                onPressed: (_call?.running ?? false)
+                    ? null
+                    : () => setState(() => _transport = transport),
+              ),
+          ],
+        ),
+        const SizedBox(height: HtkSpace.x2),
         Row(
           children: [
             const HtkLabel('Message JSON'),
@@ -419,7 +445,7 @@ class _GrpcStreamDialogState extends State<GrpcStreamDialog> {
                 onPressed: _clear,
               ),
             Text(
-              'https + h2 required',
+              'https required · auto prefers h3',
               style: HtkType.dataStyle.copyWith(color: c.textTertiary),
             ),
           ],

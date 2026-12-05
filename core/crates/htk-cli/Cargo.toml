@@ -30,5 +30,9 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 h2.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
 http.workspace = true
+quinn.workspace = true
+rustls.workspace = true
 tokio-rustls.workspace = true

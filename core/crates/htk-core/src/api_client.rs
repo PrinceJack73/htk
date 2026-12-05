@@ -307,18 +307,117 @@ impl ApiClient {
         }
     }
 
-    /// Open a server-streaming response over HTTP/2.
+    /// Open a server-streaming response over HTTP/2 or HTTP/3.
     ///
     /// The request body is buffered like the unary path; only the response is
-    /// streamed. This first slice deliberately rejects HTTP/1.1, HTTP/3 and
-    /// insecure URLs: redirects, `auto` h3 discovery and Digest retries all
-    /// need the complete response before the stream can start. `auto` uses h2.
+    /// streamed. `http_version: "auto"` prefers a discovered/ advertised h3
+    /// target and falls back to h2 when the origin does not advertise one.
+    /// HTTP/1.1, insecure URLs and Digest retries are rejected because they
+    /// need the complete response before the stream can start.
     pub async fn send_streaming(&self, spec: &RequestSpec) -> Result<ApiStreamHead> {
         let target = split_target(&spec.url)?;
-        streaming_preconditions(spec, &target, "streaming responses")?;
+        let mode = streaming_preconditions(spec, &target, "streaming responses")?;
 
         let timeout = spec.settings.timeout();
         let hop = Hop::from_spec(spec);
+        let headers = self.streaming_headers(spec, &hop);
+
+        let mut head = match mode {
+            StreamingMode::H2 => None,
+            StreamingMode::Auto | StreamingMode::H3 => {
+                self.open_h3_streaming(&hop, &headers, &target, timeout, spec.settings.verify_tls)
+                    .await?
+            }
+        };
+        if head.is_none() {
+            if mode == StreamingMode::H3 {
+                bail!(
+                    "no HTTP/3 target available for {}:{} (no SVCB/Alt-Svc advertisement \
+                     or the QUIC connection was unavailable)",
+                    target.host,
+                    target.port
+                );
+            }
+            head = Some(
+                self.open_h2_streaming(&hop, &headers, &target, timeout, spec.settings.verify_tls)
+                    .await?,
+            );
+        }
+        let head = head.expect("streaming head resolved");
+
+        // Record cookies from the response head immediately, before the body
+        // stream is driven, matching the unary path.
+        if spec.settings.cookies {
+            if let Some(jar) = &self.cookie_jar {
+                jar.store_response(&spec.context_id, &hop.url, &head.headers);
+            }
+        }
+
+        Ok(ApiStreamHead {
+            status: head.status,
+            headers: head.headers,
+            body: head.body,
+            final_url: hop.url,
+            redirect_count: 0,
+            protocol: head.protocol,
+        })
+    }
+
+    /// Open a bidirectional-streaming request over HTTP/2 or HTTP/3.
+    ///
+    /// Sends the request HEADERS without END_STREAM and returns the request
+    /// sender plus a pending response. The caller writes DATA as its client
+    /// messages arrive, closes the request with [`ApiBidiSender::finish`], and
+    /// streams the response body from [`ApiBidiResponse::head`].
+    ///
+    /// `http_version: "auto"` prefers a discovered/advertised h3 target and
+    /// falls back to h2 when the origin does not advertise one. HTTP/1.1,
+    /// insecure URLs and Digest retries are rejected. `Content-Encoding` is
+    /// passed through as received rather than decoded. Request cookies, headers
+    /// and an initial `RequestSpec` body are supported; response `Set-Cookie`
+    /// headers are applied through [`Self::store_response_cookies`] once the
+    /// head arrives.
+    pub async fn send_bidi(&self, spec: &RequestSpec) -> Result<ApiBidiHead> {
+        let target = split_target(&spec.url)?;
+        let mode = streaming_preconditions(spec, &target, "bidirectional streaming requests")?;
+
+        let timeout = spec.settings.timeout();
+        let hop = Hop::from_spec(spec);
+        let headers = self.streaming_headers(spec, &hop);
+
+        let mut exchange = match mode {
+            StreamingMode::H2 => None,
+            StreamingMode::Auto | StreamingMode::H3 => {
+                self.open_h3_bidi(&hop, &headers, &target, timeout, spec.settings.verify_tls)
+                    .await?
+            }
+        };
+        if exchange.is_none() {
+            if mode == StreamingMode::H3 {
+                bail!(
+                    "no HTTP/3 target available for {}:{} (no SVCB/Alt-Svc advertisement \
+                     or the QUIC connection was unavailable)",
+                    target.host,
+                    target.port
+                );
+            }
+            exchange = Some(
+                self.open_h2_bidi(&hop, &headers, &target, timeout, spec.settings.verify_tls)
+                    .await?,
+            );
+        }
+        let exchange = exchange.expect("bidi exchange resolved");
+
+        Ok(ApiBidiHead {
+            final_url: hop.url,
+            sender: exchange.sender,
+            response: exchange.response,
+            protocol: exchange.protocol,
+        })
+    }
+
+    /// Request headers for a streaming exchange, including jar cookies.
+    fn streaming_headers(&self, spec: &RequestSpec, hop: &Hop) -> Vec<(String, String)> {
         let mut headers = hop.headers.clone();
         if spec.settings.cookies {
             if let Some(jar) = &self.cookie_jar {
@@ -327,18 +426,29 @@ impl ApiClient {
                 }
             }
         }
+        headers
+    }
 
+    /// Open a server-streaming response over a pooled or fresh h2 connection.
+    async fn open_h2_streaming(
+        &self,
+        hop: &Hop,
+        headers: &[(String, String)],
+        target: &Target,
+        timeout: Duration,
+        verify_tls: bool,
+    ) -> Result<ApiStreamResponseHead> {
         let key = UpstreamKey {
             tls: target.tls,
             host: target.host.clone(),
             port: target.port,
         };
-        let tls_config = Arc::new(self.tls_config(&[b"h2"], spec.settings.verify_tls)?);
+        let tls_config = Arc::new(self.tls_config(&[b"h2"], verify_tls)?);
 
         let mut pending = None;
         if let Some(sender) = self.pool.h2(&key) {
             match self
-                .send_h2_pending(&sender, &hop, &headers, &target, timeout)
+                .send_h2_pending(&sender, hop, headers, target, timeout)
                 .await?
             {
                 Some(response) => pending = Some(response),
@@ -364,7 +474,7 @@ impl ApiClient {
                 match negotiated {
                     Negotiated::H2(sender) => {
                         self.pool.put_h2(key, sender.clone());
-                        self.send_h2_pending(&sender, &hop, &headers, &target, timeout)
+                        self.send_h2_pending(&sender, hop, headers, target, timeout)
                             .await?
                             .ok_or_else(|| anyhow!("h2 connection unavailable"))?
                     }
@@ -377,65 +487,101 @@ impl ApiClient {
             }
         };
 
-        // Record cookies from the response head immediately, before the body
-        // stream is driven, matching the unary path.
-        if spec.settings.cookies {
-            if let Some(jar) = &self.cookie_jar {
-                jar.store_response(&spec.context_id, &hop.url, &pending.headers);
-            }
-        }
-
-        Ok(ApiStreamHead {
+        Ok(ApiStreamResponseHead {
             status: pending.status,
             headers: pending.headers,
-            body: pending.body,
-            final_url: hop.url,
-            redirect_count: 0,
-            protocol: "h2",
+            body: ApiStreamBody::H2(Box::new(pending.body)),
+            protocol: StreamProtocol::H2,
         })
     }
 
-    /// Open a bidirectional-streaming request over HTTP/2.
+    /// Open a server-streaming response over a discovered h3 target.
     ///
-    /// Sends the request HEADERS without END_STREAM and returns the request
-    /// sender plus a pending response. The caller writes DATA as its client
-    /// messages arrive, closes the request with
-    /// [`h2_upstream::StreamingSender::finish`], and streams the response body
-    /// from the result of [`h2_upstream::PendingResponseFuture::head`].
-    ///
-    /// Like [`Self::send_streaming`], this first slice deliberately rejects
-    /// HTTP/1.1, HTTP/3 and insecure URLs. Redirects, Digest retries and
-    /// automatic HTTP/3 discovery all need the complete response before the
-    /// exchange can proceed, and `Content-Encoding` is passed through as
-    /// received rather than decoded. Request cookies, headers and an initial
-    /// `RequestSpec` body are supported; response `Set-Cookie` headers are
-    /// applied through [`Self::store_response_cookies`] once the head arrives.
-    pub async fn send_bidi(&self, spec: &RequestSpec) -> Result<ApiBidiHead> {
-        let target = split_target(&spec.url)?;
-        streaming_preconditions(spec, &target, "bidirectional streaming requests")?;
+    /// `Ok(None)` means no h3 target was available or the QUIC connection
+    /// could not be used before the request was sent, so `auto` may fall back
+    /// to h2. Errors after the request went out are returned as `Err` so a
+    /// streaming request is never replayed.
+    async fn open_h3_streaming(
+        &self,
+        hop: &Hop,
+        headers: &[(String, String)],
+        target: &Target,
+        timeout: Duration,
+        verify_tls: bool,
+    ) -> Result<Option<ApiStreamResponseHead>> {
+        let candidates = self.pool.h3().targets(&target.host, target.port).await;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let tls_config = self.tls_config(&[b"h3"], verify_tls)?;
 
-        let timeout = spec.settings.timeout();
-        let hop = Hop::from_spec(spec);
-        let mut headers = hop.headers.clone();
-        if spec.settings.cookies {
-            if let Some(jar) = &self.cookie_jar {
-                if let Some(cookie) = jar.cookie_header(&spec.context_id, &hop.url) {
-                    merge_cookie_header(&mut headers, &cookie);
+        for candidate in candidates {
+            let opened = self
+                .pool
+                .h3()
+                .send_request_streaming(
+                    &tls_config,
+                    h3_upstream::H3StreamRequest {
+                        method: &hop.method,
+                        host: &target.host,
+                        port: target.port,
+                        connect_host: &candidate.host,
+                        connect_port: candidate.port,
+                        connect_addresses: &candidate.addresses,
+                        path: &target.path,
+                        headers,
+                        content_length: (!hop.body.is_empty()).then_some(hop.body.len()),
+                        timeout,
+                    },
+                )
+                .await;
+            match opened {
+                Ok(Some(mut streaming)) => {
+                    if !hop.body.is_empty() {
+                        streaming
+                            .send_data(Bytes::from(hop.body.clone()), timeout)
+                            .await?;
+                    }
+                    let pending = streaming.finish(&[], timeout).await?;
+                    return Ok(Some(ApiStreamResponseHead {
+                        status: pending.status,
+                        headers: pending.headers,
+                        body: ApiStreamBody::H3(Box::new(h3_upstream::H3ResponseBody::Full(
+                            Box::new(pending.body),
+                        ))),
+                        protocol: StreamProtocol::H3,
+                    }));
                 }
+                Ok(None) => self
+                    .pool
+                    .h3()
+                    .evict_target(&target.host, target.port, &candidate),
+                Err(error) => return Err(error),
             }
         }
+        Ok(None)
+    }
 
+    /// Open a bidirectional exchange over a pooled or fresh h2 connection.
+    async fn open_h2_bidi(
+        &self,
+        hop: &Hop,
+        headers: &[(String, String)],
+        target: &Target,
+        timeout: Duration,
+        verify_tls: bool,
+    ) -> Result<BidiExchange> {
         let key = UpstreamKey {
             tls: target.tls,
             host: target.host.clone(),
             port: target.port,
         };
-        let tls_config = Arc::new(self.tls_config(&[b"h2"], spec.settings.verify_tls)?);
+        let tls_config = Arc::new(self.tls_config(&[b"h2"], verify_tls)?);
 
         let mut request = None;
         if let Some(sender) = self.pool.h2(&key) {
             match self
-                .send_bidi_request(&sender, &hop, &headers, &target, timeout)
+                .send_bidi_request(&sender, hop, headers, target, timeout)
                 .await?
             {
                 Some(sent) => request = Some(sent),
@@ -461,7 +607,7 @@ impl ApiClient {
                 match negotiated {
                     Negotiated::H2(sender) => {
                         self.pool.put_h2(key, sender.clone());
-                        self.send_bidi_request(&sender, &hop, &headers, &target, timeout)
+                        self.send_bidi_request(&sender, hop, headers, target, timeout)
                             .await?
                             .ok_or_else(|| anyhow!("h2 connection unavailable"))?
                     }
@@ -484,11 +630,71 @@ impl ApiClient {
         }
 
         let (sender, response) = request.split();
-        Ok(ApiBidiHead {
-            final_url: hop.url,
-            sender,
-            response,
+        Ok(BidiExchange {
+            sender: ApiBidiSender::H2(Box::new(sender)),
+            response: ApiBidiResponse::H2(response),
+            protocol: StreamProtocol::H2,
         })
+    }
+
+    /// Open a bidirectional exchange over a discovered h3 target.
+    async fn open_h3_bidi(
+        &self,
+        hop: &Hop,
+        headers: &[(String, String)],
+        target: &Target,
+        timeout: Duration,
+        verify_tls: bool,
+    ) -> Result<Option<BidiExchange>> {
+        let candidates = self.pool.h3().targets(&target.host, target.port).await;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let tls_config = self.tls_config(&[b"h3"], verify_tls)?;
+
+        for candidate in candidates {
+            let opened = self
+                .pool
+                .h3()
+                .send_request_streaming(
+                    &tls_config,
+                    h3_upstream::H3StreamRequest {
+                        method: &hop.method,
+                        host: &target.host,
+                        port: target.port,
+                        connect_host: &candidate.host,
+                        connect_port: candidate.port,
+                        connect_addresses: &candidate.addresses,
+                        path: &target.path,
+                        headers,
+                        // More DATA arrives through the client stream.
+                        content_length: None,
+                        timeout,
+                    },
+                )
+                .await;
+            match opened {
+                Ok(Some(mut streaming)) => {
+                    if !hop.body.is_empty() {
+                        streaming
+                            .send_data(Bytes::from(hop.body.clone()), timeout)
+                            .await?;
+                    }
+                    let (sender, response) = streaming.split();
+                    return Ok(Some(BidiExchange {
+                        sender: ApiBidiSender::H3(Box::new(sender)),
+                        response: ApiBidiResponse::H3(response),
+                        protocol: StreamProtocol::H3,
+                    }));
+                }
+                Ok(None) => self
+                    .pool
+                    .h3()
+                    .evict_target(&target.host, target.port, &candidate),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
     }
 
     /// Record response cookies from a streaming response head.
@@ -1048,45 +1254,222 @@ impl ApiResponse {
     }
 }
 
-/// Response head of a server-streaming request; the body is still arriving.
+/// Transport protocol used by a streaming API exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamProtocol {
+    H2,
+    H3,
+}
+
+impl StreamProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::H2 => "h2",
+            Self::H3 => "h3",
+        }
+    }
+}
+
+impl std::fmt::Display for StreamProtocol {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Response body of a server-streaming or bidirectional request.
 ///
-/// The caller reads [`Self::body`] incrementally and is responsible for
-/// releasing h2 flow-control capacity after each DATA frame.
+/// The daemon drives either variant without knowing which transport produced
+/// it: h2 flow-control capacity is released as each chunk is read.
+pub enum ApiStreamBody {
+    H2(Box<h2::RecvStream>),
+    H3(Box<h3_upstream::H3ResponseBody>),
+}
+
+impl ApiStreamBody {
+    pub fn protocol(&self) -> StreamProtocol {
+        match self {
+            Self::H2(_) => StreamProtocol::H2,
+            Self::H3(_) => StreamProtocol::H3,
+        }
+    }
+
+    /// Read the next DATA chunk. Returns `None` once the body ends.
+    pub async fn next_chunk(&mut self, timeout: Duration) -> Result<Option<Bytes>> {
+        match self {
+            Self::H2(stream) => {
+                let frame = tokio::time::timeout(timeout, stream.data())
+                    .await
+                    .map_err(|_| anyhow!("h2 response body timed out"))?;
+                let Some(data) = frame else {
+                    return Ok(None);
+                };
+                let data = data.context("read h2 response body")?;
+                stream
+                    .flow_control()
+                    .release_capacity(data.len())
+                    .context("release h2 flow control")?;
+                Ok(Some(data))
+            }
+            Self::H3(stream) => tokio::time::timeout(timeout, stream.recv_data())
+                .await
+                .map_err(|_| anyhow!("h3 response body timed out"))?,
+        }
+    }
+
+    /// Read the response trailer HEADERS block, if any.
+    pub async fn trailers(&mut self, timeout: Duration) -> Result<Vec<(String, String)>> {
+        match self {
+            Self::H2(stream) => tokio::time::timeout(timeout, h2_upstream::read_trailers(stream))
+                .await
+                .map_err(|_| anyhow!("h2 response trailers timed out"))?,
+            Self::H3(stream) => tokio::time::timeout(timeout, stream.recv_trailers())
+                .await
+                .map_err(|_| anyhow!("h3 response trailers timed out"))?,
+        }
+    }
+}
+
+/// Response head shared by server-streaming and bidirectional exchanges.
+pub struct ApiStreamResponseHead {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: ApiStreamBody,
+    pub protocol: StreamProtocol,
+}
+
+/// Response head of a server-streaming request; the body is still arriving.
 pub struct ApiStreamHead {
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: h2::RecvStream,
+    pub body: ApiStreamBody,
     pub final_url: String,
     pub redirect_count: u32,
-    pub protocol: &'static str,
+    pub protocol: StreamProtocol,
+}
+
+/// Request half of a bidirectional-streaming exchange.
+///
+/// HEADERS have gone out without END_STREAM. The caller writes request DATA
+/// through [`Self::send_data`] and closes the request with [`Self::finish`].
+pub enum ApiBidiSender {
+    H2(Box<h2_upstream::StreamingSender>),
+    H3(Box<h3_upstream::H3StreamingSender>),
+}
+
+impl ApiBidiSender {
+    pub fn protocol(&self) -> StreamProtocol {
+        match self {
+            Self::H2(_) => StreamProtocol::H2,
+            Self::H3(_) => StreamProtocol::H3,
+        }
+    }
+
+    /// Send one request DATA chunk.
+    pub async fn send_data(&mut self, data: Bytes, timeout: Duration) -> Result<()> {
+        match self {
+            Self::H2(sender) => tokio::time::timeout(timeout, sender.send_data(data))
+                .await
+                .map_err(|_| anyhow!("request body timed out"))?,
+            Self::H3(sender) => sender.send_data(data, timeout).await,
+        }
+    }
+
+    /// Close the request stream, sending trailers when present.
+    pub async fn finish(&mut self, trailers: &[(String, String)], timeout: Duration) -> Result<()> {
+        match self {
+            Self::H2(sender) => sender.finish(trailers),
+            Self::H3(sender) => sender.finish(trailers, timeout).await,
+        }
+    }
+}
+
+/// Response half of a bidirectional-streaming exchange.
+pub enum ApiBidiResponse {
+    H2(h2_upstream::PendingResponseFuture),
+    H3(h3_upstream::H3PendingResponseFuture),
+}
+
+impl ApiBidiResponse {
+    pub fn protocol(&self) -> StreamProtocol {
+        match self {
+            Self::H2(_) => StreamProtocol::H2,
+            Self::H3(_) => StreamProtocol::H3,
+        }
+    }
+
+    /// Wait for the response HEADERS, bounded by `timeout`.
+    pub async fn head(self, timeout: Duration) -> Result<ApiStreamResponseHead> {
+        match self {
+            Self::H2(future) => {
+                let pending = future.head(timeout).await?;
+                Ok(ApiStreamResponseHead {
+                    status: pending.status,
+                    headers: pending.headers,
+                    body: ApiStreamBody::H2(Box::new(pending.body)),
+                    protocol: StreamProtocol::H2,
+                })
+            }
+            Self::H3(future) => {
+                let pending = future.head(timeout).await?;
+                Ok(ApiStreamResponseHead {
+                    status: pending.status,
+                    headers: pending.headers,
+                    body: ApiStreamBody::H3(Box::new(h3_upstream::H3ResponseBody::Recv(Box::new(
+                        pending.body,
+                    )))),
+                    protocol: StreamProtocol::H3,
+                })
+            }
+        }
+    }
 }
 
 /// Request head of a bidirectional-streaming exchange.
-///
-/// HEADERS have gone out without END_STREAM. The caller writes request DATA
-/// through [`Self::sender`] and awaits the response head through
-/// [`Self::response`]; neither half needs the other to make progress.
 pub struct ApiBidiHead {
     pub final_url: String,
-    pub sender: h2_upstream::StreamingSender,
-    pub response: h2_upstream::PendingResponseFuture,
+    pub sender: ApiBidiSender,
+    pub response: ApiBidiResponse,
+    pub protocol: StreamProtocol,
+}
+
+/// Which streaming transport the caller asked for (`auto` prefers h3 when the
+/// origin advertises it, then falls back to h2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamingMode {
+    Auto,
+    H2,
+    H3,
+}
+
+/// A bidirectional request and its pending response, plus the transport that
+/// produced them.
+struct BidiExchange {
+    sender: ApiBidiSender,
+    response: ApiBidiResponse,
+    protocol: StreamProtocol,
 }
 
 /// Shared transport restrictions for streaming requests.
-fn streaming_preconditions(spec: &RequestSpec, target: &Target, what: &str) -> Result<()> {
+fn streaming_preconditions(
+    spec: &RequestSpec,
+    target: &Target,
+    what: &str,
+) -> Result<StreamingMode> {
     if !target.tls {
         bail!("{what} require an https:// URL (got {})", spec.url);
-    }
-    if !matches!(spec.settings.http_version.as_str(), "auto" | "h2") {
-        bail!(
-            "{what} require HTTP/2 (http_version is {:?}); use \"h2\"",
-            spec.settings.http_version
-        );
     }
     if matches!(spec.auth, RequestAuth::Digest { .. }) {
         bail!("digest authentication is not supported for {what}");
     }
-    Ok(())
+    match spec.settings.http_version.as_str() {
+        "auto" => Ok(StreamingMode::Auto),
+        "h2" => Ok(StreamingMode::H2),
+        "h3" => Ok(StreamingMode::H3),
+        other => bail!(
+            "{what} require HTTP/2 or HTTP/3 (http_version is {other:?}); \
+             use \"h2\", \"h3\" or \"auto\""
+        ),
+    }
 }
 
 #[derive(Debug, Deserialize)]

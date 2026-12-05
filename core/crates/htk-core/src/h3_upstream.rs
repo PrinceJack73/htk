@@ -79,6 +79,12 @@ pub const H3_PUSH_QUEUE: usize = 16;
 /// The h3 request/response stream returned by `SendRequest::send_request`.
 pub type H3Stream = RequestStream<BidiStream<Bytes>, Bytes>;
 
+/// The send half of a split h3 request stream.
+pub type H3SendStream = RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+
+/// The receive half of a split h3 request stream.
+pub type H3RecvStream = RequestStream<h3_quinn::RecvStream, Bytes>;
+
 struct PooledConnection {
     sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     connection: quinn::Connection,
@@ -204,6 +210,33 @@ pub struct PendingResponse {
     pub body: H3Stream,
     /// Pushed responses promised by this exchange, if push was advertised.
     pub push: Option<PushInbox>,
+}
+
+/// Response body of one h3 streaming exchange.
+///
+/// Server streaming keeps the whole request stream; bidirectional streaming
+/// splits it and hands back only the receive half.
+pub enum H3ResponseBody {
+    Full(Box<H3Stream>),
+    Recv(Box<H3RecvStream>),
+}
+
+impl H3ResponseBody {
+    /// Read the next response DATA chunk, if any.
+    pub async fn recv_data(&mut self) -> Result<Option<Bytes>> {
+        match self {
+            Self::Full(stream) => recv_data(stream.as_mut()).await,
+            Self::Recv(stream) => recv_data(stream.as_mut()).await,
+        }
+    }
+
+    /// Read the response trailer HEADERS block, if any.
+    pub async fn recv_trailers(&mut self) -> Result<Vec<(String, String)>> {
+        match self {
+            Self::Full(stream) => read_trailers(stream.as_mut()).await,
+            Self::Recv(stream) => read_trailers(stream.as_mut()).await,
+        }
+    }
 }
 
 /// Everything needed to open one RFC 9220 WebSocket extended CONNECT.
@@ -1018,13 +1051,7 @@ fn to_h3_target(target: SvcTarget, source: TargetSource) -> H3Target {
 impl StreamingRequest {
     /// Send one body chunk, waiting for QUIC flow control.
     pub async fn send_data(&mut self, data: Bytes, timeout: Duration) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        tokio::time::timeout(timeout, self.stream.send_data(data))
-            .await
-            .map_err(|_| anyhow!("h3 request body timed out"))?
-            .context("send h3 request body")
+        send_data_chunk(&mut self.stream, data, timeout).await
     }
 
     /// Close the request stream (trailers when present) and read the response.
@@ -1033,37 +1060,136 @@ impl StreamingRequest {
         trailers: &[(String, String)],
         timeout: Duration,
     ) -> Result<PendingResponse> {
-        if trailers.is_empty() {
-            tokio::time::timeout(timeout, self.stream.finish())
-                .await
-                .map_err(|_| anyhow!("h3 request finish timed out"))?
-                .context("finish h3 request stream")?;
-        } else {
-            tokio::time::timeout(timeout, self.stream.send_trailers(trailer_map(trailers)))
-                .await
-                .map_err(|_| anyhow!("h3 request trailers timed out"))?
-                .context("send h3 request trailers")?;
-            tokio::time::timeout(timeout, self.stream.finish())
-                .await
-                .map_err(|_| anyhow!("h3 request finish timed out"))?
-                .context("finish h3 request stream")?;
-        }
+        finish_send(&mut self.stream, trailers, timeout).await?;
         let response = tokio::time::timeout(timeout, self.stream.recv_response())
             .await
             .map_err(|_| anyhow!("h3 response timed out"))?
             .context("read h3 response headers")?;
         Ok(pending_response(response, self.stream, self.push))
     }
+
+    /// Split the request into its send and response halves.
+    ///
+    /// The caller owns both: it may write DATA while waiting for the response
+    /// head, then close with [`H3StreamingSender::finish`].
+    pub fn split(self) -> (H3StreamingSender, H3PendingResponseFuture) {
+        let (send, recv) = self.stream.split();
+        (
+            H3StreamingSender { stream: send },
+            H3PendingResponseFuture {
+                stream: recv,
+                _push: self.push,
+            },
+        )
+    }
 }
 
-fn pending_response(
-    response: http::Response<()>,
-    stream: H3Stream,
-    push: Option<PushInbox>,
-) -> PendingResponse {
-    let status = response.status().as_u16();
-    let headers = response
-        .headers()
+/// Send half of a split h3 streaming request.
+///
+/// A bidirectional client keeps writing DATA while another task waits for the
+/// response head and body.
+pub struct H3StreamingSender {
+    stream: H3SendStream,
+}
+
+impl H3StreamingSender {
+    /// Send one body chunk, waiting for QUIC flow control.
+    pub async fn send_data(&mut self, data: Bytes, timeout: Duration) -> Result<()> {
+        send_data_chunk(&mut self.stream, data, timeout).await
+    }
+
+    /// Close the request stream, sending trailers when present.
+    pub async fn finish(&mut self, trailers: &[(String, String)], timeout: Duration) -> Result<()> {
+        finish_send(&mut self.stream, trailers, timeout).await
+    }
+}
+
+/// Response half of a split h3 streaming request: waits for (and owns) the
+/// response head once the origin answers.
+pub struct H3PendingResponseFuture {
+    stream: H3RecvStream,
+    /// Kept until the response head so pushed responses stay routed.
+    _push: Option<PushInbox>,
+}
+
+/// A bidirectional response whose headers have arrived; the body is the
+/// receive half of the split request stream.
+pub struct H3BidiResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: H3RecvStream,
+}
+
+impl H3PendingResponseFuture {
+    /// Wait for the response HEADERS, bounded by `timeout`.
+    pub async fn head(mut self, timeout: Duration) -> Result<H3BidiResponse> {
+        let response = tokio::time::timeout(timeout, self.stream.recv_response())
+            .await
+            .map_err(|_| anyhow!("h3 response timed out"))?
+            .context("read h3 response headers")?;
+        Ok(H3BidiResponse {
+            status: response.status().as_u16(),
+            headers: headers_to_vec(response.headers()),
+            body: self.stream,
+        })
+    }
+}
+
+async fn send_data_chunk<S>(
+    stream: &mut RequestStream<S, Bytes>,
+    data: Bytes,
+    timeout: Duration,
+) -> Result<()>
+where
+    S: h3::quic::SendStream<Bytes>,
+{
+    if data.is_empty() {
+        return Ok(());
+    }
+    tokio::time::timeout(timeout, stream.send_data(data))
+        .await
+        .map_err(|_| anyhow!("h3 request body timed out"))?
+        .context("send h3 request body")
+}
+
+async fn finish_send<S>(
+    stream: &mut RequestStream<S, Bytes>,
+    trailers: &[(String, String)],
+    timeout: Duration,
+) -> Result<()>
+where
+    S: h3::quic::SendStream<Bytes>,
+{
+    if trailers.is_empty() {
+        tokio::time::timeout(timeout, stream.finish())
+            .await
+            .map_err(|_| anyhow!("h3 request finish timed out"))?
+            .context("finish h3 request stream")
+    } else {
+        tokio::time::timeout(timeout, stream.send_trailers(trailer_map(trailers)))
+            .await
+            .map_err(|_| anyhow!("h3 request trailers timed out"))?
+            .context("send h3 request trailers")?;
+        tokio::time::timeout(timeout, stream.finish())
+            .await
+            .map_err(|_| anyhow!("h3 request finish timed out"))?
+            .context("finish h3 request stream")
+    }
+}
+
+async fn recv_data<S>(stream: &mut RequestStream<S, Bytes>) -> Result<Option<Bytes>>
+where
+    S: h3::quic::RecvStream,
+{
+    let chunk = stream.recv_data().await.context("read h3 response body")?;
+    Ok(chunk.map(|mut chunk| {
+        let length = chunk.remaining();
+        chunk.copy_to_bytes(length)
+    }))
+}
+
+fn headers_to_vec(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
         .iter()
         .map(|(name, value)| {
             (
@@ -1071,10 +1197,17 @@ fn pending_response(
                 String::from_utf8_lossy(value.as_bytes()).into_owned(),
             )
         })
-        .collect();
+        .collect()
+}
+
+fn pending_response(
+    response: http::Response<()>,
+    stream: H3Stream,
+    push: Option<PushInbox>,
+) -> PendingResponse {
     PendingResponse {
-        status,
-        headers,
+        status: response.status().as_u16(),
+        headers: headers_to_vec(response.headers()),
         body: stream,
         push,
     }
@@ -1095,7 +1228,10 @@ fn trailer_map(trailers: &[(String, String)]) -> HeaderMap {
 }
 
 /// Read the response trailer HEADERS block, if any.
-pub async fn read_trailers(stream: &mut H3Stream) -> Result<Vec<(String, String)>> {
+pub async fn read_trailers<S>(stream: &mut RequestStream<S, Bytes>) -> Result<Vec<(String, String)>>
+where
+    S: h3::quic::RecvStream,
+{
     let Some(headers) = stream.recv_trailers().await.context("read h3 trailers")? else {
         return Ok(Vec::new());
     };

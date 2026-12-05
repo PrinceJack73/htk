@@ -7,9 +7,10 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use flate2::{write::GzEncoder, Compression};
 use htk_core::{
-    api_client::{ApiClient, RequestSpec},
+    api_client::{ApiClient, RequestSpec, StreamProtocol},
     ca::client_config_with_extra_roots,
     h3_upstream::H3Options,
     init_crypto, Ca, UpstreamPool,
@@ -701,14 +702,70 @@ async fn serve_h3(
         .path_and_query()
         .map(|value| value.as_str().to_string())
         .unwrap_or_default();
+
+    // Bidirectional echo: answer immediately, echo every request DATA chunk,
+    // then finish with gRPC trailers once the client half-closes.
+    if path == "/bidi" {
+        let response = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc+proto")
+            .body(())
+            .expect("response");
+        if stream.send_response(response).await.is_err() {
+            return;
+        }
+        let mut body = Vec::new();
+        while let Ok(Some(mut chunk)) = stream.recv_data().await {
+            let length = chunk.remaining();
+            let data = chunk.copy_to_bytes(length);
+            if data.is_empty() {
+                continue;
+            }
+            body.extend_from_slice(&data);
+            if stream.send_data(data).await.is_err() {
+                return;
+            }
+        }
+        seen.lock()
+            .expect("seen")
+            .push(H3Seen { method, path, body });
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", "0".parse().expect("status"));
+        trailers.insert("grpc-message", "OK".parse().expect("message"));
+        let _ = stream.send_trailers(trailers).await;
+        return;
+    }
+
     let mut body = Vec::new();
     while let Ok(Some(mut chunk)) = stream.recv_data().await {
         let length = chunk.remaining();
         body.extend_from_slice(&chunk.copy_to_bytes(length));
     }
-    seen.lock()
-        .expect("seen")
-        .push(H3Seen { method, path, body });
+    seen.lock().expect("seen").push(H3Seen {
+        method,
+        path: path.clone(),
+        body,
+    });
+
+    if path == "/stream" {
+        let response = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc+proto")
+            .header("x-origin", "h3")
+            .body(())
+            .expect("response");
+        if stream.send_response(response).await.is_err() {
+            return;
+        }
+        let _ = stream.send_data(bytes::Bytes::from_static(b"first")).await;
+        let _ = stream.send_data(bytes::Bytes::from_static(b"second")).await;
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", "0".parse().expect("status"));
+        trailers.insert("grpc-message", "OK".parse().expect("message"));
+        let _ = stream.send_trailers(trailers).await;
+        return;
+    }
+
     let payload = bytes::Bytes::from_static(b"hello h3");
     let response = http::Response::builder()
         .status(200)
@@ -768,6 +825,169 @@ async fn sends_an_http3_request_when_alt_svc_is_known() {
     assert_eq!(seen[0].method, "POST");
     assert_eq!(seen[0].path, "/h3");
     assert_eq!(seen[0].body, b"payload");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// --- Streaming over h3 and auto fallback ----------------------------------
+
+fn h3_stream_client(ca: &Ca, quic_port: u16, tcp_port: u16) -> ApiClient {
+    let pool = Arc::new(UpstreamPool::default());
+    pool.h3().configure(H3Options {
+        svcb: false,
+        ..H3Options::default()
+    });
+    pool.h3().observe_alt_svc(
+        "127.0.0.1",
+        tcp_port,
+        &[(
+            "alt-svc".to_string(),
+            format!(r#"h3=":{quic_port}"; ma=60"#),
+        )],
+    );
+    ApiClient::new(pool, Some(trust_origin(ca)))
+}
+
+async fn collect_chunks(
+    body: &mut htk_core::api_client::ApiStreamBody,
+    timeout: Duration,
+) -> Vec<u8> {
+    let mut collected = Vec::new();
+    while let Some(chunk) = body
+        .next_chunk(timeout)
+        .await
+        .expect("read streamed response chunk")
+    {
+        collected.extend_from_slice(&chunk);
+    }
+    collected
+}
+
+#[tokio::test]
+async fn streams_an_http3_response_with_chunks_trailers_and_protocol() {
+    init_crypto();
+    let dir = temp_dir("api-stream-h3");
+    let _ = std::fs::remove_dir_all(&dir);
+    let ca = Arc::new(Ca::load_or_create(&dir).expect("CA"));
+    let (quic_port, seen) = start_h3_origin(&ca);
+    let tcp_port = 8443;
+    let client = h3_stream_client(&ca, quic_port, tcp_port);
+
+    let spec = RequestSpec::parse(&format!(
+        r#"{{"method":"POST","url":"https://127.0.0.1:{tcp_port}/stream",
+             "body":{{"mode":"raw","text":"request"}},
+             "settings":{{"http_version":"h3"}}}}"#
+    ))
+    .expect("spec");
+    let mut head = client.send_streaming(&spec).await.expect("stream head");
+    assert_eq!(head.status, 200);
+    assert_eq!(head.protocol, StreamProtocol::H3);
+    assert!(head.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-type") && value.contains("application/grpc")
+    }));
+
+    let body = collect_chunks(&mut head.body, Duration::from_secs(5)).await;
+    assert_eq!(body, b"firstsecond");
+    let trailers = head
+        .body
+        .trailers(Duration::from_secs(5))
+        .await
+        .expect("trailers");
+    assert_eq!(
+        trailers
+            .iter()
+            .find(|(name, _)| name == "grpc-status")
+            .map(|(_, value)| value.as_str()),
+        Some("0")
+    );
+
+    let seen = seen.lock().expect("seen").clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/stream");
+    assert_eq!(seen[0].body, b"request");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn streams_an_http3_bidi_exchange_with_request_data() {
+    init_crypto();
+    let dir = temp_dir("api-bidi-h3");
+    let _ = std::fs::remove_dir_all(&dir);
+    let ca = Arc::new(Ca::load_or_create(&dir).expect("CA"));
+    let (quic_port, seen) = start_h3_origin(&ca);
+    let tcp_port = 8443;
+    let client = h3_stream_client(&ca, quic_port, tcp_port);
+
+    let spec = RequestSpec::parse(&format!(
+        r#"{{"method":"POST","url":"https://127.0.0.1:{tcp_port}/bidi",
+             "settings":{{"http_version":"h3"}}}}"#
+    ))
+    .expect("spec");
+    let timeout = Duration::from_secs(5);
+    let mut head = client.send_bidi(&spec).await.expect("bidi head");
+    assert_eq!(head.protocol, StreamProtocol::H3);
+    head.sender
+        .send_data(Bytes::from_static(b"one"), timeout)
+        .await
+        .expect("send one");
+    head.sender
+        .send_data(Bytes::from_static(b"two"), timeout)
+        .await
+        .expect("send two");
+    head.sender
+        .finish(&[], timeout)
+        .await
+        .expect("finish request");
+
+    let mut response = head.response.head(timeout).await.expect("response head");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.protocol, StreamProtocol::H3);
+    let body = collect_chunks(&mut response.body, timeout).await;
+    assert_eq!(body, b"onetwo");
+    let trailers = response.body.trailers(timeout).await.expect("trailers");
+    assert_eq!(
+        trailers
+            .iter()
+            .find(|(name, _)| name == "grpc-status")
+            .map(|(_, value)| value.as_str()),
+        Some("0")
+    );
+
+    let seen = seen.lock().expect("seen").clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/bidi");
+    assert_eq!(seen[0].body, b"onetwo");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn auto_streaming_falls_back_to_h2_without_an_h3_target() {
+    init_crypto();
+    let dir = temp_dir("api-stream-auto-h2");
+    let _ = std::fs::remove_dir_all(&dir);
+    let ca = Arc::new(Ca::load_or_create(&dir).expect("CA"));
+    let (addr, _seen) = start_tls_origin(&ca, &[b"h2"], true).await;
+
+    let pool = Arc::new(UpstreamPool::default());
+    pool.h3().configure(H3Options {
+        svcb: false,
+        ..H3Options::default()
+    });
+    let client = ApiClient::new(pool, Some(trust_origin(&ca)));
+
+    let spec = RequestSpec::parse(&format!(
+        r#"{{"method":"POST","url":"https://127.0.0.1:{}/stream",
+             "settings":{{"http_version":"auto"}}}}"#,
+        addr.port()
+    ))
+    .expect("spec");
+    let mut head = client.send_streaming(&spec).await.expect("stream head");
+    assert_eq!(head.status, 200);
+    assert_eq!(head.protocol, StreamProtocol::H2);
+    let body = collect_chunks(&mut head.body, Duration::from_secs(5)).await;
+    assert_eq!(body, b"hello h2");
 
     let _ = std::fs::remove_dir_all(dir);
 }

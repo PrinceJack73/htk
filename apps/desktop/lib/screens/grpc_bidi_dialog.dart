@@ -10,6 +10,7 @@ import '../design/tokens.dart';
 import '../src/grpc/grpc_bidi_controller.dart';
 import '../src/grpc/grpc_compression.dart';
 import '../src/grpc/grpc_stream_controller.dart';
+import '../src/grpc/grpc_transport.dart';
 import '../src/grpc/htk_grpc_bidi_transport.dart';
 import '../src/grpc/proto_schema.dart';
 import '../src/grpc/proto_schema_store.dart';
@@ -45,6 +46,7 @@ class _GrpcBidiDialogState extends State<GrpcBidiDialog> {
   String? _sourceName;
   GrpcBidiMode _mode = GrpcBidiMode.bidi;
   GrpcCompression _compression = GrpcCompression.identity;
+  GrpcTransport _transport = GrpcTransport.auto;
   GrpcBidiController? _call;
   String? _error;
 
@@ -134,7 +136,10 @@ class _GrpcBidiDialogState extends State<GrpcBidiDialog> {
     try {
       var call = _call;
       if (call == null) {
-        final transport = HtkGrpcBidiTransport(start: widget.bidiSend);
+        final transport = HtkGrpcBidiTransport(
+          start: widget.bidiSend,
+          transport: _transport,
+        );
         call = GrpcBidiController(
           transport: transport,
           schema: schema,
@@ -217,7 +222,10 @@ class _GrpcBidiDialogState extends State<GrpcBidiDialog> {
                         style: HtkType.title.copyWith(color: c.textPrimary),
                       ),
                       const SizedBox(width: HtkSpace.x2),
-                      _Tag(label: 'client / bidirectional', color: c.info),
+                      _Tag(
+                        label: '${_transport.label} · client / bidirectional',
+                        color: c.info,
+                      ),
                       const SizedBox(width: HtkSpace.x3),
                       Text(
                         _sourceName == null || _sourceName!.isEmpty
@@ -375,6 +383,26 @@ class _GrpcBidiDialogState extends State<GrpcBidiDialog> {
           ],
         ),
         const SizedBox(height: HtkSpace.x2),
+        Wrap(
+          spacing: HtkSpace.x1,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            const HtkLabel('Transport'),
+            for (final transport in GrpcTransport.values)
+              HtkButton(
+                key: ValueKey('grpc-bidi-transport-${transport.wireName}'),
+                label: transport.label,
+                kind: _transport == transport
+                    ? HtkButtonKind.signal
+                    : HtkButtonKind.outline,
+                onPressed: running
+                    ? null
+                    : () => setState(() => _transport = transport),
+              ),
+          ],
+        ),
+        const SizedBox(height: HtkSpace.x2),
         const HtkLabel('Message JSON'),
         const SizedBox(height: HtkSpace.x1),
         Expanded(
@@ -440,7 +468,7 @@ class _GrpcBidiDialogState extends State<GrpcBidiDialog> {
                 onPressed: _clear,
               ),
             Text(
-              'https + h2 required',
+              'https required · auto prefers h3',
               style: HtkType.dataStyle.copyWith(color: c.textTertiary),
             ),
           ],

@@ -9,6 +9,7 @@ import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/grpc_stream_dialog.dart';
 import 'package:htk_desktop/src/grpc/grpc_compression.dart';
 import 'package:htk_desktop/src/grpc/grpc_stream_controller.dart';
+import 'package:htk_desktop/src/grpc/grpc_transport.dart';
 import 'package:htk_desktop/src/grpc/proto_encode.dart';
 import 'package:htk_desktop/src/grpc/proto_schema.dart';
 import 'package:htk_desktop/src/grpc/proto_schema_store.dart';
@@ -50,7 +51,7 @@ proto.ApiStreamEvent _event(
 void main() {
   final schema = ProtoSchema.parse(_source);
 
-  test('builds a framed h2 gRPC request document', () {
+  test('builds a framed gRPC request document with an auto transport', () {
     final document = buildGrpcStreamDocument(
       schema: schema,
       messageName: 'Ping',
@@ -61,7 +62,7 @@ void main() {
     final decoded = jsonDecode(document) as Map<String, dynamic>;
     expect(decoded['method'], 'POST');
     expect(decoded['url'], 'https://api.example/demo.Pinger/Send');
-    expect((decoded['settings'] as Map)['http_version'], 'h2');
+    expect((decoded['settings'] as Map)['http_version'], 'auto');
     final headers = decoded['headers'] as List;
     expect(
       headers.any(
@@ -78,6 +79,21 @@ void main() {
       isTrue,
     );
     expect((decoded['body'] as Map)['mode'], 'base64');
+  });
+
+  test('passes an explicit h2 or h3 transport into the document', () {
+    for (final transport in [GrpcTransport.h2, GrpcTransport.h3]) {
+      final document = buildGrpcStreamDocument(
+        schema: schema,
+        messageName: 'Ping',
+        url: 'https://api.example/demo.Pinger/Send',
+        messageJson: '{}',
+        transport: transport,
+      );
+      final settings =
+          (jsonDecode(document) as Map<String, dynamic>)['settings'] as Map;
+      expect(settings['http_version'], transport.wireName);
+    }
   });
 
   test('rejects insecure URLs and invalid JSON', () {
@@ -306,9 +322,15 @@ void main() {
       find.byKey(const ValueKey('grpc-stream-compression-gzip')),
     );
     await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('grpc-stream-transport-h3')));
+    await tester.pump();
     await tester.tap(find.byKey(const ValueKey('grpc-stream-send')));
     await tester.pump();
     expect(sentDocument, isNotNull);
+    expect(
+      (jsonDecode(sentDocument!) as Map)['settings']['http_version'],
+      'h3',
+    );
     final sentHeaders = {
       for (final header in (jsonDecode(sentDocument!) as Map)['headers'])
         header['name'] as String: header['value'] as String,
