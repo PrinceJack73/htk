@@ -3,6 +3,19 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.15] — 2026-12-05
+
+### Desktop
+
+- **gRPC streaming transport is complete:** server-streaming calls follow safe
+  redirects, bidi calls follow redirects only before request DATA is sent, and
+  both composers can select Auto, HTTP/2 or HTTP/3. Auto prefers an advertised
+  h3 target and falls back to h2.
+- Existing compression, gRPC status and deadline handling is preserved across
+  h2/h3; the daemon reports the actual protocol.
+
+This completes the gRPC transport track.
+
 ## [0.10.14] — 2026-12-05
 
 ### Desktop
