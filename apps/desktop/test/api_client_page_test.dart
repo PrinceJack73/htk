@@ -760,6 +760,24 @@ void main() {
     );
   });
 
+  testWidgets('auto-detect opens only its own dialog', (tester) async {
+    final client = _FakeApiClient();
+    final controller = await _controller(tester, client);
+    await _pump(tester, _page(controller));
+
+    await _openImportMenu(tester);
+    await _tap(tester, find.byKey(const ValueKey('api-import-auto')));
+
+    expect(find.byKey(const ValueKey('api-auto-import-panel')), findsOneWidget);
+    expect(find.byKey(const ValueKey('api-postman-panel')), findsNothing);
+    expect(find.byKey(const ValueKey('api-http-panel')), findsNothing);
+    expect(find.byKey(const ValueKey('api-insomnia-panel')), findsNothing);
+
+    await _tap(tester, find.byKey(const ValueKey('api-auto-import-cancel')));
+    expect(find.byKey(const ValueKey('api-auto-import-panel')), findsNothing);
+    expect(find.byKey(const ValueKey('api-postman-panel')), findsNothing);
+  });
+
   testWidgets('import menu auto-detects and routes a .http document', (
     tester,
   ) async {

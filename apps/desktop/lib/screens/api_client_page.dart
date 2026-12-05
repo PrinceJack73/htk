@@ -3333,8 +3333,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
               key: const ValueKey('api-import-auto'),
               label: 'Auto-detect',
               detail: 'Paste a document or path; detect Postman, OpenAPI, .http or Insomnia',
-              onTap: () =>
-                  _openImport(ApiImportFormat.values.first, auto: true),
+              onTap: _openAutoImport,
             ),
             const Hairline(),
             _importOption(
@@ -3413,7 +3412,15 @@ class _ApiClientPageState extends State<ApiClientPage> {
     );
   }
 
-  void _openImport(ApiImportFormat format, {bool auto = false}) {
+  void _openAutoImport() {
+    setState(() {
+      _importMenuOpen = false;
+      _autoImportOpen = true;
+      _autoImportError = null;
+    });
+  }
+
+  void _openImport(ApiImportFormat format) {
     setState(() {
       _importMenuOpen = false;
       switch (format) {
@@ -3430,10 +3437,6 @@ class _ApiClientPageState extends State<ApiClientPage> {
         case ApiImportFormat.insomnia:
           _insomniaImportOpen = true;
           _insomniaImportError = null;
-      }
-      if (auto) {
-        _autoImportOpen = true;
-        _autoImportError = null;
       }
     });
   }

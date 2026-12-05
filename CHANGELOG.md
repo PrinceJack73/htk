@@ -3,6 +3,14 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.20] — 2026-12-05
+
+### Desktop
+
+- **Auto-detect import fix:** selecting **Import → Auto-detect** now opens only
+  the auto-detect dialog. It previously also opened the Postman dialog behind it,
+  which reappeared after closing auto-detect.
+
 ## [0.10.19] — 2026-12-05
 
 ### Desktop
