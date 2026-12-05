@@ -47,6 +47,19 @@ const _introspection = {
               'args': [],
               'type': {'kind': 'ENUM', 'name': 'Role'},
             },
+            {
+              'name': 'friendIds',
+              'args': [],
+              'type': {
+                'kind': 'LIST',
+                'name': null,
+                'ofType': {
+                  'kind': 'NON_NULL',
+                  'name': null,
+                  'ofType': {'kind': 'SCALAR', 'name': 'ID'},
+                },
+              },
+            },
           ],
           'inputFields': [],
           'enumValues': [],
@@ -108,8 +121,10 @@ void main() {
     expect(schema.types['User']!.fields.map((field) => field.name), [
       'id',
       'role',
+      'friendIds',
     ]);
     expect(schema.types['User']!.fields.first.type, 'ID!');
+    expect(schema.types['User']!.fields.last.type, '[ID!]');
     expect(schema.types['Role']!.enumValues, ['ADMIN', 'USER']);
 
     final payload = schema.toMonacoPayload();

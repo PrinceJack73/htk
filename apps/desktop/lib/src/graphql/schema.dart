@@ -201,8 +201,12 @@ String _typeName(Object? raw) {
   if (name.isNotEmpty) return name;
   final nested = _typeName(type['ofType']);
   final kind = _string(type['kind']);
-  if (nested.isNotEmpty) return kind == 'NON_NULL' ? '$nested!' : nested;
-  return kind.isEmpty ? 'Unknown' : kind;
+  if (nested.isEmpty) return kind.isEmpty ? 'Unknown' : kind;
+  return switch (kind) {
+    'NON_NULL' => '$nested!',
+    'LIST' => '[$nested]',
+    _ => nested,
+  };
 }
 
 Map<String, Object?> _asMap(Object? value) {

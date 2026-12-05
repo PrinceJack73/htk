@@ -178,6 +178,17 @@ class _FindingRow extends StatelessWidget {
                     fontSize: 12,
                   ),
                 ),
+                if (finding.path.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: HtkSelectableText(
+                      finding.path,
+                      style: HtkType.dataStyle.copyWith(
+                        color: c.textTertiary,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ),
                 for (final detail in finding.details)
                   Padding(
                     padding: const EdgeInsets.only(top: 2),

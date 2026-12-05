@@ -1,40 +1,27 @@
 /// Local, synchronous validation for GraphQL HTTP response envelopes.
 ///
-/// This deliberately checks the response envelope only: HTTP status, JSON
-/// syntax, the presence of `data`/`errors`, and the shape of an error array.
-/// When a schema is available it adds one light warning if the root `data`
-/// value is not the kind of container the selected operation declares.
+/// Envelope checks cover HTTP status, JSON syntax, the presence of
+/// `data`/`errors`, and the shape of an error array. When a schema and a
+/// parseable single-operation query are available, the response `data` value is
+/// additionally walked recursively against the operation selection: fields,
+/// aliases, nested objects/lists, nullability, scalar shapes, enums and
+/// fragments. See `recursive_validation.dart` for its documented limits.
 ///
-/// It does not recursively validate fields, arguments, nullability or unions
-/// against the schema. Operation detection is a small text heuristic that
-/// understands a leading `query`, `mutation` or `subscription` keyword and the
-/// query shorthand (`{ ... }`); ambiguous multi-operation documents are left
-/// alone rather than guessed.
+/// If the query cannot be parsed deterministically (for example a
+/// multi-operation document without an `operationName`), a warning notes that
+/// deep validation was skipped, and the old light root-shape heuristic is used
+/// instead.
 library;
 
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'findings.dart';
+import 'recursive_validation.dart';
 import 'schema.dart';
+import 'selection.dart';
 
-enum GraphqlResponseSeverity { pass, warning, error }
-
-class GraphqlResponseFinding {
-  const GraphqlResponseFinding({
-    required this.code,
-    required this.severity,
-    required this.message,
-    this.details = const [],
-  });
-
-  /// Stable identifier for tests and UI keys, e.g. `graphql_errors`.
-  final String code;
-  final GraphqlResponseSeverity severity;
-  final String message;
-
-  /// Optional per-error detail lines (messages and paths).
-  final List<String> details;
-}
+export 'findings.dart';
 
 class GraphqlResponseValidation {
   const GraphqlResponseValidation({required this.findings});
@@ -194,8 +181,28 @@ GraphqlResponseValidation validateGraphqlResponse({
   }
 
   if (hasData && data != null && schema != null) {
-    final warning = _rootShapeWarning(data, schema, query);
-    if (warning != null) findings.add(warning);
+    final document = parseGraphqlSelection(query ?? '');
+    if (document.canValidate) {
+      final deep = validateGraphqlResponseData(
+        schema: schema,
+        operation: document.operation!,
+        fragments: document.fragments,
+        data: data,
+      );
+      findings.addAll(deep.findings);
+    } else {
+      findings.add(
+        GraphqlResponseFinding(
+          code: 'deep_validation_skipped',
+          severity: GraphqlResponseSeverity.warning,
+          message:
+              'Deep validation skipped: '
+              '${document.error ?? 'the query could not be parsed.'}',
+        ),
+      );
+      final warning = _rootShapeWarning(data, schema, query);
+      if (warning != null) findings.add(warning);
+    }
   }
 
   return GraphqlResponseValidation(findings: findings);

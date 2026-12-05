@@ -29,9 +29,32 @@ GraphqlSchema _schema({String rootKind = 'OBJECT'}) => GraphqlSchema(
   mutationType: 'Mutation',
   subscriptionType: 'Subscription',
   types: {
-    'Query': GraphqlType(name: 'Query', kind: rootKind),
-    'Mutation': GraphqlType(name: 'Mutation', kind: 'OBJECT'),
-    'Subscription': GraphqlType(name: 'Subscription', kind: 'OBJECT'),
+    'Query': GraphqlType(
+      name: 'Query',
+      kind: rootKind,
+      fields: const [
+        GraphqlField(name: 'viewer', type: 'User', parent: 'Query'),
+        GraphqlField(name: 'items', type: '[User!]!', parent: 'Query'),
+      ],
+    ),
+    'Mutation': const GraphqlType(
+      name: 'Mutation',
+      kind: 'OBJECT',
+      fields: [
+        GraphqlField(name: 'updateViewer', type: 'User!', parent: 'Mutation'),
+      ],
+    ),
+    'Subscription': const GraphqlType(name: 'Subscription', kind: 'OBJECT'),
+    'User': const GraphqlType(
+      name: 'User',
+      kind: 'OBJECT',
+      fields: [
+        GraphqlField(name: 'id', type: 'ID!', parent: 'User'),
+        GraphqlField(name: 'name', type: 'String', parent: 'User'),
+      ],
+    ),
+    'ID': const GraphqlType(name: 'ID', kind: 'SCALAR'),
+    'String': const GraphqlType(name: 'String', kind: 'SCALAR'),
   },
 );
 
@@ -148,7 +171,7 @@ void main() {
     expect(finding.severity, GraphqlResponseSeverity.error);
   });
 
-  test('warns when object-root data is not an object', () {
+  test('flags data that is not an object for an object root', () {
     final validation = _validate(
       {
         'data': [1, 2, 3],
@@ -157,26 +180,26 @@ void main() {
       query: 'query Viewer { viewer { id } }',
     );
 
-    final finding = _finding(validation, 'root_shape');
-    expect(finding.severity, GraphqlResponseSeverity.warning);
+    final finding = _finding(validation, 'object_shape');
+    expect(finding.severity, GraphqlResponseSeverity.error);
     expect(finding.message, contains('object'));
-    expect(validation.severity, GraphqlResponseSeverity.warning);
+    expect(finding.path, 'data');
+    expect(validation.severity, GraphqlResponseSeverity.error);
   });
 
-  test('warns when list-root data is not a list', () {
+  test('flags nested response shape mismatches recursively', () {
     final validation = _validate(
       {
-        'data': {
-          'items': [1, 2],
-        },
+        'data': {'viewer': 'not an object'},
       },
-      schema: _schema(rootKind: 'LIST'),
-      query: 'query Items { items }',
+      schema: _schema(),
+      query: 'query Viewer { viewer { id } }',
     );
 
-    final finding = _finding(validation, 'root_shape');
-    expect(finding.severity, GraphqlResponseSeverity.warning);
-    expect(finding.message, contains('list'));
+    final finding = _finding(validation, 'object_shape');
+    expect(finding.severity, GraphqlResponseSeverity.error);
+    expect(finding.message, contains('User'));
+    expect(finding.path, 'data.viewer');
   });
 
   test('accepts root data matching the schema kind', () {
@@ -193,7 +216,42 @@ void main() {
     expect(validation.findings, isEmpty);
   });
 
-  test('skips root shape checks for ambiguous multi-operation documents', () {
+  test('adds deep field findings when the schema and query are available', () {
+    final validation = _validate(
+      {
+        'data': {
+          'viewer': {'id': null, 'nickname': 'Ada'},
+        },
+      },
+      schema: _schema(),
+      query: 'query Viewer { viewer { id nickname } }',
+    );
+
+    final nullFinding = _finding(validation, 'null_value');
+    expect(nullFinding.path, 'data.viewer.id');
+    expect(nullFinding.severity, GraphqlResponseSeverity.error);
+
+    final unknown = _finding(validation, 'unknown_field');
+    expect(unknown.path, 'data.viewer.nickname');
+  });
+
+  test('notes when deep validation cannot parse the document', () {
+    final validation = _validate(
+      {
+        'data': {
+          'viewer': {'id': '1'},
+        },
+      },
+      schema: _schema(),
+      query: 'query Viewer { viewer {',
+    );
+
+    final finding = _finding(validation, 'deep_validation_skipped');
+    expect(finding.severity, GraphqlResponseSeverity.warning);
+    expect(finding.message, contains('Deep validation skipped'));
+  });
+
+  test('skips deep validation for ambiguous multi-operation documents', () {
     final validation = _validate(
       {
         'data': [1, 2, 3],
@@ -204,6 +262,12 @@ void main() {
           'mutation B { updateViewer { id } }',
     );
 
-    expect(validation.findings, isEmpty);
+    final finding = _finding(validation, 'deep_validation_skipped');
+    expect(finding.severity, GraphqlResponseSeverity.warning);
+    expect(finding.message, contains('2 operations'));
+    expect(
+      validation.findings.where((finding) => finding.code == 'root_shape'),
+      isEmpty,
+    );
   });
 }
