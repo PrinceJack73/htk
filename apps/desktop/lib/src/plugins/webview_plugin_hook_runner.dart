@@ -5,9 +5,13 @@
 /// over `runJavaScript` and answered through the `HtkPlugins` JavaScript
 /// channel; the harness owns source evaluation and the `hook(input)` call.
 /// Navigation is restricted to the harness asset itself, every run gets a
-/// harness-side deadline in addition to the Dart timer, and output is capped
-/// on both sides. This is best-effort isolation for user-authored code, not a
-/// hard security boundary.
+/// harness-side deadline in addition to the Dart timer, and input/output are
+/// capped on both sides. This is best-effort isolation for user-authored code,
+/// not a hard security boundary: the hook shares the harness document, so it
+/// can inspect or replace harness globals (including the JS channel) and can
+/// block its JS thread until the page is reloaded. The CSP and navigation
+/// delegate are what stop network, file/subresource loads and page replacement;
+/// they are not a process sandbox.
 library;
 
 import 'dart:async';
@@ -115,15 +119,24 @@ class WebViewPluginHookRunner implements PluginHookRunner {
         );
       } else {
         final inputJson = jsonEncode(request.input);
-        final script =
-            'window.runHook('
-            '${_jsString(id)},'
-            '${_jsString(request.source)},'
-            '${_jsString(request.hook)},'
-            '${_jsString(inputJson)},'
-            '${timeout.inMilliseconds}'
-            ');';
-        await _controller.runJavaScript(script);
+        if (inputJson.length > pluginHookMaxInputChars) {
+          _finish(
+            id,
+            const HookRunResult.failure(
+              'Plugin input is too large for the sandbox.',
+            ),
+          );
+        } else {
+          final script =
+              'window.runHook('
+              '${_jsString(id)},'
+              '${_jsString(request.source)},'
+              '${_jsString(request.hook)},'
+              '${_jsString(inputJson)},'
+              '${timeout.inMilliseconds}'
+              ');';
+          await _controller.runJavaScript(script);
+        }
       }
     } on TimeoutException {
       _finish(

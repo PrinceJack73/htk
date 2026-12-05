@@ -788,6 +788,7 @@ Widget _liveScreen(
   String? diagnosticsDirectory,
   String? appLogPath,
   String? shareDirectory,
+  String? pluginExportDirectory,
   String? mocksPath,
   MockStore? mockStore,
   AnnotationStore? annotationStore,
@@ -815,6 +816,7 @@ Widget _liveScreen(
         diagnosticsDirectory: diagnosticsDirectory,
         appLogPath: appLogPath,
         shareDirectory: shareDirectory,
+        pluginExportDirectory: pluginExportDirectory,
         mocksPath: mocksPath,
         mockStore: mockStore,
         annotationStore: annotationStore,
@@ -1021,6 +1023,7 @@ Future<void> _pumpLive(
   LiveCaptureSource source, {
   MonacoController? bodyController,
   String? shareDirectory,
+  String? pluginExportDirectory,
   String? mocksPath,
   MockStore? mockStore,
   AnnotationStore? annotationStore,
@@ -1037,6 +1040,7 @@ Future<void> _pumpLive(
       source,
       bodyController: bodyController,
       shareDirectory: shareDirectory,
+      pluginExportDirectory: pluginExportDirectory,
       mocksPath: mocksPath,
       mockStore: mockStore,
       annotationStore: annotationStore,
@@ -2331,6 +2335,113 @@ void main() {
 
     expect(find.byKey(const ValueKey('plugin-view-dialog')), findsOneWidget);
     expect(runner.calls, 2);
+  });
+
+  testWidgets('palette and overview export the selection with a plugin', (
+    tester,
+  ) async {
+    final directory = Directory.systemTemp.createTempSync('htk-plugin-export');
+    addTearDown(() {
+      if (directory.existsSync()) directory.deleteSync(recursive: true);
+    });
+    final plugins = _MemoryPluginStore([
+      const Plugin(
+        id: 'writer',
+        name: 'Markdown writer',
+        description: 'Writes a local report',
+        hooks: ['export'],
+        source: 'async function hook(input) { return "# Report"; }',
+      ),
+    ]);
+    final runner = _FakePluginRunner(
+      const HookRunResult.success('# Report\n\n- one'),
+    );
+    final client = _FakeClient()
+      ..storedExchanges = [
+        StoredExchange(
+          id: 'ex_plugin_export',
+          startedAtUnixMs: Int64(1764342000000),
+          method: 'GET',
+          url: 'https://api.example.com/me',
+          status: 200,
+          durationMs: Int64(12),
+          requestHeaders: [
+            Header(name: 'authorization', value: 'Bearer top-secret'),
+            Header(name: 'accept', value: '*/*'),
+          ],
+          responseHeaders: [Header(name: 'content-type', value: 'text/plain')],
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(
+      tester,
+      source,
+      pluginStore: plugins,
+      pluginHookRunnerFactory: () => runner,
+      pluginExportDirectory: directory.path,
+    );
+    await _openRow(tester);
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+    await _sendKeyCommand(tester, LogicalKeyboardKey.keyK);
+
+    final search = find.byKey(const ValueKey('command-palette-search'));
+    await tester.enterText(search, 'export plugin');
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('palette-action-plugins-export')),
+      findsOneWidget,
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.byKey(const ValueKey('plugin-export-dialog')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('plugin-export-option-writer')),
+      findsOneWidget,
+    );
+    expect(runner.calls, 0);
+    expect(directory.listSync(), isEmpty);
+
+    await tester.tap(find.byKey(const ValueKey('plugin-export-run')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(runner.calls, 1);
+    expect(runner.lastRequest!.hook, 'export');
+    expect(runner.lastRequest!.input['hook'], 'export');
+    final headers =
+        ((runner.lastRequest!.input['exchange'] as Map)['request']
+                as Map)['headers']
+            as Map;
+    expect(headers['authorization'], '[redacted]');
+    expect(headers['accept'], '*/*');
+    expect(find.byKey(const ValueKey('plugin-export-output')), findsOneWidget);
+    expect(find.textContaining('# Report'), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('plugin-export-filename')),
+      'report',
+    );
+    await tester.tap(find.byKey(const ValueKey('plugin-export-save')));
+    await tester.pump();
+    final files = directory.listSync().whereType<File>().toList();
+    expect(files, hasLength(1));
+    expect(files.single.path, endsWith('report.md'));
+    expect(files.single.readAsStringSync(), '# Report\n\n- one');
+
+    await tester.tap(find.byKey(const ValueKey('plugin-export-close')));
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const ValueKey('export-plugin')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('export-plugin')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('plugin-export-dialog')), findsOneWidget);
   });
 
   testWidgets('saves per-request notes and tags', (tester) async {

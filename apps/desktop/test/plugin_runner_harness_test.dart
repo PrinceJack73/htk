@@ -15,6 +15,7 @@ void main() {
       expect(html, contains("default-src 'none'"));
       expect(html, contains("script-src 'unsafe-inline' 'unsafe-eval'"));
       expect(html, contains("script-src-attr 'none'"));
+      expect(html, contains("style-src 'none'"));
       expect(html, contains("connect-src 'none'"));
       expect(html, contains("img-src 'none'"));
       expect(html, contains("font-src 'none'"));
@@ -40,6 +41,8 @@ void main() {
       expect(html, contains("lockdown('SharedWorker'"));
       expect(html, contains("lockdown('BroadcastChannel'"));
       expect(html, contains("lockdown('open'"));
+      expect(html, contains("lockdown('importScripts'"));
+      expect(html, contains("lockdown('close'"));
       expect(html, contains('navigator.sendBeacon'));
       expect(html, contains('navigator.serviceWorker'));
       expect(html, contains('XMLHttpRequest.prototype.open'));
@@ -51,6 +54,8 @@ void main() {
       expect(html, contains('MAX_OUTPUT = 64 * 1024'));
       expect(html, contains('MAX_INPUT = 2 * 1024 * 1024'));
       expect(html, contains('MAX_TIME = 5 * 1000'));
+      expect(html, isNot(contains('<style')));
+      expect(html, contains('not a process-level'));
       expect(html, contains('output truncated'));
       expect(html, contains('Promise.race'));
       expect(html, contains('clearTimeout(timer)'));

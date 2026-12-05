@@ -75,6 +75,7 @@ import 'rules_overlay.dart';
 import 'paused_overlay.dart';
 import 'code_snippet_dialog.dart';
 import 'cookie_jar_dialog.dart';
+import 'export_plugin_dialog.dart';
 import 'jwt_details_dialog.dart';
 import 'openapi_contract_dialog.dart';
 import 'plugins_section.dart';
@@ -120,6 +121,7 @@ class LiveCaptureScreen extends StatefulWidget {
     this.diagnosticsDirectory,
     this.appLogPath,
     this.shareDirectory,
+    this.pluginExportDirectory,
     this.mocksPath,
     this.mockStore,
     this.annotationsPath,
@@ -172,6 +174,10 @@ class LiveCaptureScreen extends StatefulWidget {
   /// Where **Share report** saves Markdown/HTML. Defaults to `~/Downloads`;
   /// tests point this at a temp directory.
   final String? shareDirectory;
+
+  /// Where plugin **Export** saves text. Defaults to `~/Downloads`; tests point
+  /// this at a temp directory.
+  final String? pluginExportDirectory;
 
   /// Overrides `~/.htk/mocks.json`; tests point this at a temp file.
   final String? mocksPath;
@@ -280,6 +286,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool _pluginViewOpen = false;
   Map<String, Object?>? _pluginViewInput;
   String _pluginViewLabel = '';
+  PluginHookRunner? _pluginExportRunner;
+  bool _pluginExportOpen = false;
+  Map<String, Object?>? _pluginExportInput;
+  String _pluginExportLabel = '';
   bool _startingDaemon = false;
   bool _restartingDaemon = false;
   String? _restartStatus;
@@ -1436,6 +1446,14 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         onInvoke: () => unawaited(_openViewPlugin()),
       ),
       PaletteAction(
+        id: 'plugins-export',
+        label: 'Export with plugin on selected exchange',
+        group: 'Plugins',
+        icon: HtkIcon.download,
+        enabled: source?.selectedExchange != null,
+        onInvoke: () => unawaited(_openExportPlugin()),
+      ),
+      PaletteAction(
         id: 'open-sessions',
         label: 'Open sessions',
         group: 'Sessions',
@@ -1902,6 +1920,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _pluginRunner = null;
     unawaited(_pluginViewRunner?.dispose() ?? Future<void>.value());
     _pluginViewRunner = null;
+    unawaited(_pluginExportRunner?.dispose() ?? Future<void>.value());
+    _pluginExportRunner = null;
     _api.dispose();
     _source?.removeListener(_onSourceChanged);
     _source?.dispose();
@@ -2611,6 +2631,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   /// Open the manual plugin runner for the selected exchange (raw output).
   Future<void> _openRunPlugin() async {
     if (_pluginViewOpen) _closeViewPlugin();
+    if (_pluginExportOpen) _closeExportPlugin();
     final prepared = await _preparePluginInput(exchangeHookId);
     if (prepared == null || !mounted) return;
 
@@ -2638,6 +2659,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   /// Open a read-only custom view for the selected exchange.
   Future<void> _openViewPlugin() async {
     if (_pluginRunOpen) _closeRunPlugin();
+    if (_pluginExportOpen) _closeExportPlugin();
     if (_pluginViewOpen) _closeViewPlugin();
     final prepared = await _preparePluginInput(viewHookId);
     if (prepared == null || !mounted) return;
@@ -2660,6 +2682,35 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     setState(() {
       _pluginViewOpen = false;
       _pluginViewInput = null;
+    });
+  }
+
+  /// Open the local text exporter for the selected exchange.
+  Future<void> _openExportPlugin() async {
+    if (_pluginRunOpen) _closeRunPlugin();
+    if (_pluginViewOpen) _closeViewPlugin();
+    if (_pluginExportOpen) _closeExportPlugin();
+    final prepared = await _preparePluginInput(exportHookId);
+    if (prepared == null || !mounted) return;
+
+    final runner = _pluginExportRunner ??=
+        widget.pluginHookRunnerFactory?.call() ?? WebViewPluginHookRunner();
+    setState(() {
+      _pluginExportInput = prepared.input;
+      _pluginExportLabel = prepared.label;
+      _pluginExportRunner = runner;
+      _pluginExportOpen = true;
+    });
+  }
+
+  void _closeExportPlugin() {
+    final runner = _pluginExportRunner;
+    _pluginExportRunner = null;
+    if (runner != null) unawaited(runner.dispose());
+    if (!mounted) return;
+    setState(() {
+      _pluginExportOpen = false;
+      _pluginExportInput = null;
     });
   }
 
@@ -3167,6 +3218,19 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                   input: _pluginViewInput!,
                   exchangeLabel: _pluginViewLabel,
                   onClose: _closeViewPlugin,
+                ),
+              ),
+            if (_pluginExportOpen &&
+                _pluginExportInput != null &&
+                _pluginExportRunner != null)
+              Positioned.fill(
+                child: ExportPluginDialog(
+                  store: _pluginStore,
+                  runner: _pluginExportRunner!,
+                  input: _pluginExportInput!,
+                  exchangeLabel: _pluginExportLabel,
+                  saveDirectory: widget.pluginExportDirectory,
+                  onClose: _closeExportPlugin,
                 ),
               ),
             if (_mocksOpen)
@@ -3832,6 +3896,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           onMock: () => unawaited(_mockSelectedResponse()),
           onRunPlugin: () => unawaited(_openRunPlugin()),
           onViewPlugin: () => unawaited(_openViewPlugin()),
+          onExportPlugin: () => unawaited(_openExportPlugin()),
           onViewJwt: (token) => setState(() {
             _jwtToken = token;
             _jwtOpen = true;
@@ -5223,6 +5288,7 @@ class _OverviewTab extends StatefulWidget {
     this.onMock,
     this.onRunPlugin,
     this.onViewPlugin,
+    this.onExportPlugin,
     this.onViewJwt,
     this.onOpenCookieJar,
     this.annotation = ExchangeAnnotation.empty,
@@ -5239,6 +5305,7 @@ class _OverviewTab extends StatefulWidget {
   final VoidCallback? onMock;
   final VoidCallback? onRunPlugin;
   final VoidCallback? onViewPlugin;
+  final VoidCallback? onExportPlugin;
   final ValueChanged<JwtToken>? onViewJwt;
   final VoidCallback? onOpenCookieJar;
   final ExchangeAnnotation annotation;
@@ -5369,6 +5436,14 @@ class _OverviewTabState extends State<_OverviewTab> {
                   icon: HtkIcon.search,
                   kind: HtkButtonKind.quiet,
                   onPressed: widget.onViewPlugin,
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                HtkButton(
+                  key: const ValueKey('export-plugin'),
+                  label: 'Export with plugin',
+                  icon: HtkIcon.download,
+                  kind: HtkButtonKind.quiet,
+                  onPressed: widget.onExportPlugin,
                 ),
                 const SizedBox(width: HtkSpace.x2),
                 HtkButton(

@@ -2,9 +2,10 @@
 ///
 /// The `exchange` hook is run manually against a selected capture. The `view`
 /// hook is run manually and its returned string is rendered as a read-only
-/// local preview. The `request` and `response` hooks are opt-in per API
-/// request: they are only executed when the request document explicitly
-/// selects that plugin.
+/// local preview. The `export` hook is run manually and its returned text is
+/// previewed and saved to a local file only after an explicit Save. The
+/// `request` and `response` hooks are opt-in per API request: they are only
+/// executed when the request document explicitly selects that plugin.
 library;
 
 /// Manual exchange inspection hook.
@@ -13,6 +14,9 @@ const String exchangeHookId = 'exchange';
 /// Manual custom-view hook; the returned string is shown as a local preview.
 const String viewHookId = 'view';
 
+/// Manual file-export hook; the returned text is previewed and can be saved.
+const String exportHookId = 'export';
+
 /// API request transform hook, selected per request.
 const String requestHookId = 'request';
 
@@ -20,10 +24,12 @@ const String requestHookId = 'request';
 const String responseHookId = 'response';
 
 /// Hook ids understood by the runner. An unknown id is preserved in storage but
-/// cannot be selected in the manual runner or per-request transform UI.
+/// cannot be selected in the manual runner, exporter or per-request transform
+/// UI.
 const Set<String> knownHookIds = {
   exchangeHookId,
   viewHookId,
+  exportHookId,
   requestHookId,
   responseHookId,
 };
@@ -50,8 +56,8 @@ class Plugin {
   /// JavaScript evaluated inside the sandboxed runner page.
   final String source;
 
-  /// Hook ids this plugin declares, e.g. `['exchange']`, `['view']` or
-  /// `['request', 'response']`.
+  /// Hook ids this plugin declares, e.g. `['exchange']`, `['view']`,
+  /// `['export']` or `['request', 'response']`.
   final List<String> hooks;
 
   bool supports(String hook) => hooks.contains(hook);
@@ -144,7 +150,8 @@ String? validatePlugin(Plugin plugin) {
   if (plugin.name.trim().isEmpty) return 'Name is required.';
   if (plugin.hooks.isEmpty) return 'Add at least one hook id.';
   if (plugin.hooks.any((hook) => !knownHookIds.contains(hook))) {
-    return 'Unknown hook. Available hooks: exchange, view, request, response.';
+    return 'Unknown hook. Available hooks: exchange, view, export, request, '
+        'response.';
   }
   return null;
 }

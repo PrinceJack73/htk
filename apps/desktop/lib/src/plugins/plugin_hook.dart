@@ -2,10 +2,11 @@
 /// shared runner seam.
 ///
 /// The same [runPluginHook] seam executes the manual `exchange` hook, the
-/// manual `view` hook (whose string output is shown as a local preview), and
-/// opt-in API `request`/`response` transforms (see `plugin_transform.dart`).
-/// The API transforms receive real request/response data rather than the
-/// redacted capture input below.
+/// manual `view` hook (whose string output is shown as a local preview), the
+/// manual `export` hook (whose text output is previewed and only written to a
+/// file after an explicit Save), and opt-in API `request`/`response`
+/// transforms (see `plugin_transform.dart`). The API transforms receive real
+/// request/response data rather than the redacted capture input below.
 ///
 /// ## Hook contract
 ///
@@ -22,8 +23,10 @@
 ///
 /// The return value is shown to the user: strings are displayed as-is, other
 /// values are JSON-encoded. A `view` hook returns a string, which is rendered
-/// in a selectable local-only preview. Throwing rejects the run and the error
-/// is shown.
+/// in a selectable local-only preview. An `export` hook returns text (Markdown,
+/// JSON, CSV, …); it is shown in a selectable preview and saved only when the
+/// user explicitly presses Save. Throwing rejects the run and the error is
+/// shown.
 ///
 /// ## Input
 ///
@@ -31,7 +34,7 @@
 ///
 /// ```json
 /// {
-///   "hook": "exchange", // or "view"
+///   "hook": "exchange", // or "view", "export", "request", "response"
 ///   "exchange": {
 ///     "id": "...", "time": "14:02:11.084", "method": "POST",
 ///     "url": "<redacted URL>", "host": "...", "path": "...",
@@ -54,12 +57,16 @@
 /// ## Sandbox
 ///
 /// The harness is a `file://` asset with a restrictive CSP and no navigation
-/// away from itself. Fetch/XHR/WebSocket/EventSource/beacon, workers, popups
-/// and other subresource/network entry points are disabled best-effort, and
-/// the returned output is size-capped. This remains best-effort isolation for
-/// user-authored code, not a hard security boundary: a determined local user
-/// controls the plugin source and the WebView. It does keep an accidental
-/// network call, navigation or runaway output from succeeding.
+/// away from itself. Fetch/XHR/WebSocket/EventSource/beacon, importScripts,
+/// workers, popups and other subresource/network entry points are disabled
+/// best-effort, and the returned output is size-capped. This remains
+/// best-effort isolation for user-authored code, not a hard security
+/// boundary: the plugin runs in the same document as the harness, can inspect
+/// or modify harness globals (including the `HtkPlugins` message channel), and
+/// can consume CPU until the runner reloads the page. A determined local user
+/// controls the plugin source and the WebView. The sandbox does keep an
+/// accidental network call, subresource load, navigation or runaway output
+/// from succeeding.
 library;
 
 import 'package:flutter/widgets.dart';
@@ -81,14 +88,21 @@ const int pluginHookMaxHeaderValueChars = 1024;
 /// Maximum characters accepted from one manual run's output.
 const int pluginHookMaxOutputChars = 64 * 1024;
 
+/// Maximum characters of the JSON payload sent into the harness.
+///
+/// Mirrors the harness-side `MAX_INPUT` cap. Bodies and headers are already
+/// bounded; this catches a future caller that adds more data to the input map.
+const int pluginHookMaxInputChars = 2 * 1024 * 1024;
+
 /// Default time budget for one manual run.
 const Duration pluginHookDefaultTimeout = Duration(seconds: 5);
 
 /// Build the bounded input for a manual capture hook.
 ///
-/// [hook] is normally [exchangeHookId], but callers may pass [viewHookId] so
-/// the harness and the hook see the hook they are running while sharing the
-/// same redacted/bounded payload. [requestBody] and [responseBody] are decoded
+/// [hook] is normally [exchangeHookId], but callers may pass [viewHookId] or
+/// [exportHookId] so the harness and the hook see the hook they are running
+/// while sharing the same redacted/bounded payload. [requestBody] and
+/// [responseBody] are decoded
 /// text; callers that cannot load a body pass null and the hook sees an empty
 /// string. Content type is read from the matching headers so JSON/form bodies
 /// use the established key-by-key redaction.

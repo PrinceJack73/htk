@@ -3,21 +3,32 @@
 <head>
 <meta charset="utf-8">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; script-src-attr 'none'; style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; navigate-to 'none'; prefetch-src 'none'">
+<!--
+  Best-effort sandbox for local user-authored plugin code, not a process-level
+  security boundary. The inline script and unsafe-eval are required because the
+  harness itself and the plugin body are evaluated in this document. Everything
+  else is denied: no network, no file/subresource loads, no frames, workers,
+  styles, forms, popups or navigation away from this asset.
+
+  Residual boundary: the hook runs in this same document rather than an opaque
+  sandboxed iframe, so it can read or replace harness globals and the
+  HtkPlugins channel, send forged result messages and block the JS thread until
+  the WebView reloads. The CSP, navigation delegate and Dart-side id/time/input/
+  output checks stop accidental network/file/subresource access, page
+  replacement and unbounded output; they do not isolate the plugin from the
+  harness process. Treat plugin source as local user-authored code.
+-->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; script-src-attr 'none'; style-src 'none'; connect-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; navigate-to 'none'; prefetch-src 'none'">
 <title>HTK plugin runner</title>
-<style>
-  html, body { margin: 0; background: #0A0B0D; color: #E7E9EC; font: 12px Menlo, monospace; }
-  #error { padding: 8px; color: #F5B65C; white-space: pre-wrap; }
-</style>
 </head>
 <body>
-<div id="error"></div>
 <script>
 (function () {
   'use strict';
 
-  // Keep these in step with pluginHookMaxOutputChars / pluginHookDefaultTimeout
-  // in lib/src/plugins/plugin_hook.dart. The Dart side enforces the same caps
+  // Keep these in step with pluginHookMaxOutputChars /
+  // pluginHookMaxInputChars / pluginHookDefaultTimeout in
+  // lib/src/plugins/plugin_hook.dart. The Dart side enforces the same caps
   // again, so a compromised harness cannot grow memory without bound.
   var MAX_OUTPUT = 64 * 1024;
   var MAX_INPUT = 2 * 1024 * 1024;
@@ -69,10 +80,11 @@
   }
 
   // Best-effort network and navigation lockdown. The CSP already blocks
-  // connect-src/frame-src/worker-src and the WebView navigation delegate
-  // blocks page replacement; these wrappers make an accidental call fail with
-  // a clear local error instead of silently doing nothing (or succeeding on a
-  // platform that ignores part of the CSP).
+  // connect-src/img-src/frame-src/worker-src and the WebView navigation
+  // delegate blocks page replacement; these wrappers make an accidental call
+  // fail with a clear local error instead of silently doing nothing (or
+  // succeeding on a platform that ignores part of the CSP). They are not a
+  // hard boundary: plugin code shares this document and could replace globals.
   lockdown('fetch', blocked('Network access'));
   lockdown('WebSocket', blocked('WebSocket'));
   lockdown('EventSource', blocked('EventSource'));
@@ -82,6 +94,8 @@
   lockdown('SharedWorker', blocked('Shared workers'));
   lockdown('BroadcastChannel', blocked('BroadcastChannel'));
   lockdown('open', blocked('Opening windows'));
+  lockdown('importScripts', blocked('Loading external scripts'));
+  lockdown('close', blocked('Closing the sandbox'));
 
   try {
     if (window.XMLHttpRequest) {
