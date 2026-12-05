@@ -44,8 +44,8 @@ import '../src/platform/app_shell.dart';
 import '../src/platform/macos_system.dart';
 import '../src/plugins/plugin.dart';
 import '../src/plugins/plugin_hook.dart';
+import '../src/plugins/plugin_runner_factory.dart';
 import '../src/plugins/plugin_store.dart';
-import '../src/plugins/webview_plugin_hook_runner.dart';
 import '../src/proto/htk.pb.dart';
 import '../src/ui/app_settings.dart';
 import '../src/ui/appearance.dart';
@@ -2636,7 +2636,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     if (prepared == null || !mounted) return;
 
     final runner = _pluginRunner ??=
-        widget.pluginHookRunnerFactory?.call() ?? WebViewPluginHookRunner();
+        widget.pluginHookRunnerFactory?.call() ?? createPluginHookRunner();
     setState(() {
       _pluginRunInput = prepared.input;
       _pluginRunLabel = prepared.label;
@@ -2665,7 +2665,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     if (prepared == null || !mounted) return;
 
     final runner = _pluginViewRunner ??=
-        widget.pluginHookRunnerFactory?.call() ?? WebViewPluginHookRunner();
+        widget.pluginHookRunnerFactory?.call() ?? createPluginHookRunner();
     setState(() {
       _pluginViewInput = prepared.input;
       _pluginViewLabel = prepared.label;
@@ -2694,7 +2694,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     if (prepared == null || !mounted) return;
 
     final runner = _pluginExportRunner ??=
-        widget.pluginHookRunnerFactory?.call() ?? WebViewPluginHookRunner();
+        widget.pluginHookRunnerFactory?.call() ?? createPluginHookRunner();
     setState(() {
       _pluginExportInput = prepared.input;
       _pluginExportLabel = prepared.label;
@@ -7217,7 +7217,11 @@ class _SettingsPageState extends State<_SettingsPage> {
                         ),
                       ],
                       const SizedBox(height: HtkSpace.x4),
-                      PluginsSection(store: widget.pluginStore),
+                      PluginsSection(
+                        store: widget.pluginStore,
+                        sandboxLabel: defaultPluginSandboxLabel(),
+                        sandboxDetail: defaultPluginSandboxDetail(),
+                      ),
                       const SizedBox(height: HtkSpace.x4),
                       Text(
                         'Application',

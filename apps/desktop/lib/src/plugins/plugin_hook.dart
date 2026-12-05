@@ -56,17 +56,24 @@
 ///
 /// ## Sandbox
 ///
-/// The harness is a `file://` asset with a restrictive CSP and no navigation
-/// away from itself. Fetch/XHR/WebSocket/EventSource/beacon, importScripts,
-/// workers, popups and other subresource/network entry points are disabled
-/// best-effort, and the returned output is size-capped. This remains
-/// best-effort isolation for user-authored code, not a hard security
-/// boundary: the plugin runs in the same document as the harness, can inspect
-/// or modify harness globals (including the `HtkPlugins` message channel), and
-/// can consume CPU until the runner reloads the page. A determined local user
-/// controls the plugin source and the WebView. The sandbox does keep an
-/// accidental network call, subresource load, navigation or runaway output
-/// from succeeding.
+/// Two runners implement this seam. `NodePluginHookRunner` is the preferred
+/// macOS path when `node` is on `PATH` and `/usr/bin/sandbox-exec` exists: each
+/// hook runs in a separate Node process under `sandbox-exec` with network and
+/// file writes denied, and Node's permission model denies filesystem, child
+/// process, worker and native addon access. `WebViewPluginHookRunner` remains
+/// the fallback. Its harness is a `file://` asset with a restrictive CSP and
+/// no navigation away from itself. Fetch/XHR/WebSocket/EventSource/beacon,
+/// importScripts, workers, popups and other subresource/network entry points
+/// are disabled best-effort, and the returned output is size-capped. That
+/// fallback remains best-effort isolation for user-authored code, not a hard
+/// security boundary: the plugin runs in the same document as the harness, can
+/// inspect or modify harness globals (including the `HtkPlugins` message
+/// channel), and can consume CPU until the runner reloads the page.
+///
+/// Even the process sandbox is not a complete boundary: the sandbox profile
+/// allows local file reads, so a plugin can inspect files readable by the
+/// current user unless the profile is tightened further. See
+/// `node_plugin_hook_runner.dart` for the exact policy and residual risks.
 library;
 
 import 'package:flutter/widgets.dart';
@@ -223,7 +230,16 @@ class HookRunResult {
   bool get ok => error == null;
 }
 
-/// Seam between the Run-plugin dialog and the real WebView sandbox.
+/// Which isolation strategy a [PluginHookRunner] is using.
+enum PluginHookRunnerKind {
+  /// A separate Node process restricted by `sandbox-exec` and `--permission`.
+  nodeProcess,
+
+  /// The in-process WebView harness (`assets/plugins/runner.html`).
+  webView,
+}
+
+/// Seam between the Run-plugin dialog and the real sandbox.
 ///
 /// Widget tests inject a fake with no platform channel. [buildHost] optionally
 /// returns a widget that must be mounted for the runner to work; the WebView
@@ -236,6 +252,19 @@ abstract class PluginHookRunner {
   });
 
   Widget? buildHost(BuildContext context) => null;
+
+  /// The active isolation strategy. Fakes and unknown runners default to the
+  /// WebView description because that is the historical fallback.
+  PluginHookRunnerKind get kind => PluginHookRunnerKind.webView;
+
+  /// Short label for Settings and the run/view/export dialogs.
+  String get sandboxLabel => 'WebView best-effort sandbox';
+
+  /// One-sentence description of what the active sandbox does and does not
+  /// guarantee.
+  String get sandboxDetail =>
+      'In-process browser harness with network access disabled best-effort; '
+      'not a hard security boundary.';
 
   Future<void> dispose() async {}
 }
@@ -270,7 +299,7 @@ Future<HookRunResult> runPluginHook({
         .timeout(
           timeout + const Duration(milliseconds: 250),
           onTimeout: () => HookRunResult.failure(
-            'Plugin timed out after ${_seconds(timeout)}.',
+            'Plugin timed out after ${pluginHookDurationLabel(timeout)}.',
             timedOut: true,
           ),
         );
@@ -280,7 +309,7 @@ Future<HookRunResult> runPluginHook({
   }
 }
 
-String _seconds(Duration duration) {
+String pluginHookDurationLabel(Duration duration) {
   if (duration.inMilliseconds < 1000) {
     return '${duration.inMilliseconds} ms';
   }

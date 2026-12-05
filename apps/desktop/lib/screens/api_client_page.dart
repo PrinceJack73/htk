@@ -30,9 +30,9 @@ import '../src/graphql/response_validation.dart';
 import '../src/graphql/schema.dart';
 import '../src/plugins/plugin.dart';
 import '../src/plugins/plugin_hook.dart';
+import '../src/plugins/plugin_runner_factory.dart';
 import '../src/plugins/plugin_store.dart';
 import '../src/plugins/plugin_transform.dart';
-import '../src/plugins/webview_plugin_hook_runner.dart';
 import 'api_environment_panel.dart';
 import 'api_runner_view.dart';
 import 'graphql_response_summary.dart';
@@ -179,7 +179,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
 
   PluginHookRunner get _pluginRunner =>
       widget.pluginHookRunner ??
-      (_ownedPluginRunner ??= WebViewPluginHookRunner());
+      (_ownedPluginRunner ??= createPluginHookRunner());
 
   PluginTransformService get _pluginTransforms => PluginTransformService(
     runner: _pluginRunner,

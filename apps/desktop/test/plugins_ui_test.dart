@@ -76,10 +76,18 @@ void _size(WidgetTester tester) {
   addTearDown(tester.view.resetDevicePixelRatio);
 }
 
-Widget _section(PluginStore store) => _wrap(
+Widget _section(
+  PluginStore store, {
+  String? sandboxLabel,
+  String? sandboxDetail,
+}) => _wrap(
   SingleChildScrollView(
     padding: const EdgeInsets.all(24),
-    child: PluginsSection(store: store),
+    child: PluginsSection(
+      store: store,
+      sandboxLabel: sandboxLabel,
+      sandboxDetail: sandboxDetail,
+    ),
   ),
 );
 
@@ -190,6 +198,22 @@ void main() {
     await _tap(tester, find.byKey(ValueKey('plugin-delete-$id')));
     expect(store.saved, isEmpty);
     expect(find.byKey(const ValueKey('plugins-empty')), findsOneWidget);
+  });
+
+  testWidgets('plugin section shows the active hook sandbox', (tester) async {
+    _size(tester);
+    await tester.pumpWidget(
+      _section(
+        _MemoryPluginStore(),
+        sandboxLabel: 'Node process sandbox (sandbox-exec)',
+        sandboxDetail: 'Network and file writes are denied.',
+      ),
+    );
+    await _settle(tester);
+
+    expect(find.byKey(const ValueKey('plugins-sandbox')), findsOneWidget);
+    expect(find.textContaining('Node process sandbox'), findsOneWidget);
+    expect(find.textContaining('file writes are denied'), findsOneWidget);
   });
 
   testWidgets('plugin section rejects an unknown hook and save failures', (

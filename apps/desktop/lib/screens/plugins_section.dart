@@ -18,9 +18,19 @@ import '../src/plugins/plugin.dart';
 import '../src/plugins/plugin_store.dart';
 
 class PluginsSection extends StatefulWidget {
-  const PluginsSection({super.key, required this.store});
+  const PluginsSection({
+    super.key,
+    required this.store,
+    this.sandboxLabel,
+    this.sandboxDetail,
+  });
 
   final PluginStore store;
+
+  /// Active runner description shown above the list. null in widget tests
+  /// that do not exercise sandbox selection.
+  final String? sandboxLabel;
+  final String? sandboxDetail;
 
   @override
   State<PluginsSection> createState() => _PluginsSectionState();
@@ -225,6 +235,15 @@ class _PluginsSectionState extends State<PluginsSection> {
           'Settings tab. Settings live in ${widget.store.path}.',
           style: HtkType.body.copyWith(color: c.textTertiary),
         ),
+        if (widget.sandboxLabel != null) ...[
+          const SizedBox(height: 4),
+          Text(
+            'Hook sandbox: ${widget.sandboxLabel!}'
+            '${widget.sandboxDetail == null ? '' : ' — ${widget.sandboxDetail}'}',
+            key: const ValueKey('plugins-sandbox'),
+            style: HtkType.numeric.copyWith(color: c.textTertiary),
+          ),
+        ],
         if (_status != null) ...[
           const SizedBox(height: HtkSpace.x1),
           Text(
@@ -326,8 +345,8 @@ class _PluginsSectionState extends State<PluginsSection> {
             'CSV, …) that is previewed and saved only on explicit Save. '
             'Request/response hooks must return a JSON object. Exchange/view/'
             'export input is redacted; API transforms receive real request/'
-            'response data. Network access and navigation are blocked '
-            'best-effort, not a hard security boundary.',
+            'response data. The active sandbox is shown above; the WebView '
+            'fallback is best-effort rather than a hard security boundary.',
             style: HtkType.numeric.copyWith(color: c.textTertiary),
           ),
           const SizedBox(height: HtkSpace.x1),

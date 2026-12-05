@@ -291,11 +291,18 @@ class _ExportPluginDialogState extends State<ExportPluginDialog> {
                   const SizedBox(height: 4),
                   Text(
                     'The selected plugin runs against redacted, size-capped '
-                    'input in a best-effort local sandbox. Nothing is written '
-                    'until you press Save, and the output is just text returned '
-                    'by the hook.',
+                    'input in a local sandbox. Nothing is written until you '
+                    'press Save, and the output is just text returned by the '
+                    'hook.',
                     key: const ValueKey('plugin-export-local-note'),
                     style: HtkType.body.copyWith(color: c.textSecondary),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Sandbox: ${widget.runner.sandboxLabel} — '
+                    '${widget.runner.sandboxDetail}',
+                    key: const ValueKey('plugin-export-sandbox'),
+                    style: HtkType.numeric.copyWith(color: c.textTertiary),
                   ),
                   const SizedBox(height: HtkSpace.x3),
                   const Hairline(),

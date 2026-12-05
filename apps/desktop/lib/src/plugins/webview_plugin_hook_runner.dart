@@ -36,7 +36,7 @@ bool isPluginRunnerAssetUrl(String url) {
       uri.path.endsWith('/$pluginRunnerAsset');
 }
 
-class WebViewPluginHookRunner implements PluginHookRunner {
+class WebViewPluginHookRunner extends PluginHookRunner {
   WebViewPluginHookRunner() {
     _controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)

@@ -210,11 +210,18 @@ class _ViewPluginDialogState extends State<ViewPluginDialog> {
                   const SizedBox(height: 4),
                   Text(
                     'Local-only: the selected plugin runs against redacted, '
-                    'size-capped input in a best-effort sandbox. It cannot '
-                    'modify the captured exchange, and the output below is just '
-                    'text returned by the hook.',
+                    'size-capped input in a local sandbox. It cannot modify '
+                    'the captured exchange, and the output below is just text '
+                    'returned by the hook.',
                     key: const ValueKey('plugin-view-local-note'),
                     style: HtkType.body.copyWith(color: c.textSecondary),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Sandbox: ${widget.runner.sandboxLabel} — '
+                    '${widget.runner.sandboxDetail}',
+                    key: const ValueKey('plugin-view-sandbox'),
+                    style: HtkType.numeric.copyWith(color: c.textTertiary),
                   ),
                   const SizedBox(height: HtkSpace.x3),
                   const Hairline(),

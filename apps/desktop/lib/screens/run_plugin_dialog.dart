@@ -180,10 +180,16 @@ class _RunPluginDialogState extends State<RunPluginDialog> {
                   const SizedBox(height: 4),
                   Text(
                     'Input headers and bodies are redacted and size-capped. '
-                    'The hook runs in a local sandbox with network access '
-                    'blocked best-effort; it cannot modify the captured '
-                    'exchange.',
+                    'The hook runs in a local sandbox and cannot modify the '
+                    'captured exchange.',
                     style: HtkType.body.copyWith(color: c.textSecondary),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Sandbox: ${widget.runner.sandboxLabel} — '
+                    '${widget.runner.sandboxDetail}',
+                    key: const ValueKey('plugin-run-sandbox'),
+                    style: HtkType.numeric.copyWith(color: c.textTertiary),
                   ),
                   const SizedBox(height: HtkSpace.x3),
                   const Hairline(),
