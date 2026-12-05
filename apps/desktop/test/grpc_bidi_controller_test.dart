@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:htk_desktop/src/grpc/grpc_bidi_controller.dart';
 import 'package:htk_desktop/src/grpc/grpc_bidi_transport.dart';
+import 'package:htk_desktop/src/grpc/grpc_compression.dart';
 import 'package:htk_desktop/src/grpc/proto_encode.dart';
 import 'package:htk_desktop/src/grpc/proto_schema.dart';
 
@@ -42,6 +43,8 @@ class _FakeBidiTransport implements GrpcBidiTransport {
 
   String? openedUrl;
   Map<String, String>? openedMetadata;
+  GrpcCompression? openedCompression;
+  int? openedTimeoutMs;
   Object? openError;
   int openCalls = 0;
   int closeSendCalls = 0;
@@ -51,10 +54,14 @@ class _FakeBidiTransport implements GrpcBidiTransport {
   Stream<GrpcBidiEvent> open({
     required String url,
     required Map<String, String> metadata,
+    GrpcCompression compression = GrpcCompression.identity,
+    int? timeoutMs,
   }) {
     openCalls++;
     openedUrl = url;
     openedMetadata = metadata;
+    openedCompression = compression;
+    openedTimeoutMs = timeoutMs;
     lifecycle.add('open');
     if (openError != null) throw openError!;
     return events.stream;
@@ -89,6 +96,7 @@ void main() {
     _FakeBidiTransport transport, {
     GrpcBidiMode mode = GrpcBidiMode.bidi,
     int timeoutMs = 60000,
+    GrpcCompression compression = GrpcCompression.identity,
   }) {
     return GrpcBidiController(
       transport: transport,
@@ -98,6 +106,7 @@ void main() {
       metadata: const {'x-tenant': 'demo'},
       mode: mode,
       timeoutMs: timeoutMs,
+      compression: compression,
     );
   }
 
@@ -507,5 +516,140 @@ void main() {
     transport.events.add(const GrpcBidiComplete(status: 200));
     await _settle();
     expect(controller.done, isTrue);
+  });
+
+  group('compression', () {
+    test('sends compressed frames and advertises grpc-encoding', () async {
+      final transport = _FakeBidiTransport();
+      final controller = controllerFor(
+        transport,
+        compression: GrpcCompression.gzip,
+      );
+      tearDownCall(controller, transport);
+      controller.open();
+
+      expect(transport.openedCompression, GrpcCompression.gzip);
+      expect(transport.openedTimeoutMs, 60000);
+
+      controller.sendJson('{"id":"zip"}');
+      await _settle();
+
+      final framed = transport.sent.single;
+      expect(framed[0], 1, reason: 'compressed flag');
+      final wirePayload = GrpcFrameCodec().decode(framed).message;
+      final decoded = decompressGrpcMessage(GrpcCompression.gzip, wirePayload);
+      expect((decodeMessage(schema, 'Envelope', decoded) as Map)['id'], 'zip');
+      expect(controller.sentMessages.single.bytes, isNot(wirePayload));
+    });
+
+    test('decompresses inbound gzip frames from the response header', () async {
+      final transport = _FakeBidiTransport();
+      final controller = controllerFor(transport);
+      tearDownCall(controller, transport);
+      controller.open();
+
+      final payload = encodeMessage(schema, 'Envelope', {'id': 'zipped'});
+      final frame = GrpcFrameCodec().encode(
+        compressGrpcMessage(GrpcCompression.gzip, payload),
+        compressed: true,
+      );
+      transport.events.add(
+        const GrpcBidiHeaders(
+          status: 200,
+          headers: [GrpcBidiHeader('grpc-encoding', 'gzip')],
+        ),
+      );
+      transport.events.add(GrpcBidiData(frame));
+      await _settle();
+
+      expect(controller.messages, hasLength(1));
+      expect((controller.messages.single.value as Map)['id'], 'zipped');
+      expect(controller.messages.single.compressed, isTrue);
+      expect(controller.error, isNull);
+    });
+
+    test('rejects an unsupported response encoding', () async {
+      final transport = _FakeBidiTransport();
+      final controller = controllerFor(transport);
+      tearDownCall(controller, transport);
+      controller.open();
+
+      transport.events.add(
+        const GrpcBidiHeaders(
+          status: 200,
+          headers: [GrpcBidiHeader('grpc-encoding', 'br')],
+        ),
+      );
+      await _settle();
+
+      expect(controller.error, contains('Unsupported grpc-encoding "br"'));
+      expect(controller.done, isTrue);
+      expect(transport.cancelCalls, greaterThanOrEqualTo(1));
+    });
+
+    test('rejects a compressed frame with an invalid payload', () async {
+      final transport = _FakeBidiTransport();
+      final controller = controllerFor(transport);
+      tearDownCall(controller, transport);
+      controller.open();
+
+      transport.events.add(
+        const GrpcBidiHeaders(
+          status: 200,
+          headers: [GrpcBidiHeader('grpc-encoding', 'gzip')],
+        ),
+      );
+      transport.events.add(
+        GrpcBidiData(
+          GrpcFrameCodec().encode(
+            Uint8List.fromList([1, 2, 3, 4]),
+            compressed: true,
+          ),
+        ),
+      );
+      await _settle();
+
+      expect(controller.error, contains('Could not decompress'));
+      expect(controller.done, isTrue);
+    });
+  });
+
+  group('gRPC status', () {
+    test('exposes trailers status separately from the HTTP status', () async {
+      final transport = _FakeBidiTransport();
+      final controller = controllerFor(transport);
+      tearDownCall(controller, transport);
+      controller.open();
+
+      transport.events.add(const GrpcBidiHeaders(status: 200));
+      transport.events.add(
+        const GrpcBidiTrailers([
+          GrpcBidiHeader('grpc-status', '5'),
+          GrpcBidiHeader('grpc-message', 'missing%20item'),
+        ]),
+      );
+      transport.events.add(const GrpcBidiComplete(status: 200));
+      await _settle();
+
+      expect(controller.status, 200);
+      expect(controller.grpcStatus, 5);
+      expect(controller.grpcMessage, 'missing item');
+      expect(controller.grpcOk, isFalse);
+    });
+
+    test('missing grpc-status is not OK', () async {
+      final transport = _FakeBidiTransport();
+      final controller = controllerFor(transport);
+      tearDownCall(controller, transport);
+      controller.open();
+
+      transport.events.add(const GrpcBidiHeaders(status: 200));
+      transport.events.add(const GrpcBidiComplete(status: 200));
+      await _settle();
+
+      expect(controller.grpcStatus, isNull);
+      expect(controller.grpcMessage, isNull);
+      expect(controller.grpcOk, isFalse);
+    });
   });
 }

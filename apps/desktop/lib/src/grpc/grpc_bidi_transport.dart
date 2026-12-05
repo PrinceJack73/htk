@@ -23,6 +23,8 @@ library;
 
 import 'dart:typed_data';
 
+import 'grpc_compression.dart';
+
 /// One HTTP/2 header or trailer pair, without the generated `Header` type.
 class GrpcBidiHeader {
   const GrpcBidiHeader(this.name, this.value);
@@ -105,9 +107,13 @@ class GrpcBidiError extends GrpcBidiEvent {
 /// Implementations should return a broadcast or single-subscription stream that
 /// emits nothing after [cancel]; the controller tolerates late events.
 abstract class GrpcBidiTransport {
+  /// [compression] is the outbound `grpc-encoding`; [timeoutMs] becomes the
+  /// `grpc-timeout` header. The controller still owns its own local timer.
   Stream<GrpcBidiEvent> open({
     required String url,
     required Map<String, String> metadata,
+    GrpcCompression compression = GrpcCompression.identity,
+    int? timeoutMs,
   });
 
   void send(List<int> data);

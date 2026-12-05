@@ -8,6 +8,7 @@ import '../design/selectable_text.dart';
 import '../design/text_field.dart';
 import '../design/tokens.dart';
 import '../src/grpc/grpc_bidi_controller.dart';
+import '../src/grpc/grpc_compression.dart';
 import '../src/grpc/grpc_stream_controller.dart';
 import '../src/grpc/htk_grpc_bidi_transport.dart';
 import '../src/grpc/proto_schema.dart';
@@ -43,6 +44,7 @@ class _GrpcBidiDialogState extends State<GrpcBidiDialog> {
   ProtoSchema? _schema;
   String? _sourceName;
   GrpcBidiMode _mode = GrpcBidiMode.bidi;
+  GrpcCompression _compression = GrpcCompression.identity;
   GrpcBidiController? _call;
   String? _error;
 
@@ -140,6 +142,7 @@ class _GrpcBidiDialogState extends State<GrpcBidiDialog> {
           url: _url.text.trim(),
           metadata: _parseMetadata(),
           mode: _mode,
+          compression: _compression,
         );
         final previous = _call;
         previous?.dispose();
@@ -352,6 +355,26 @@ class _GrpcBidiDialogState extends State<GrpcBidiDialog> {
           ),
         ),
         const SizedBox(height: HtkSpace.x2),
+        Wrap(
+          spacing: HtkSpace.x1,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            const HtkLabel('Compression'),
+            for (final compression in GrpcCompression.values)
+              HtkButton(
+                key: ValueKey('grpc-bidi-compression-${compression.wireName}'),
+                label: compression.label,
+                kind: _compression == compression
+                    ? HtkButtonKind.signal
+                    : HtkButtonKind.outline,
+                onPressed: running
+                    ? null
+                    : () => setState(() => _compression = compression),
+              ),
+          ],
+        ),
+        const SizedBox(height: HtkSpace.x2),
         const HtkLabel('Message JSON'),
         const SizedBox(height: HtkSpace.x1),
         Expanded(
@@ -480,47 +503,82 @@ class _GrpcBidiDialogState extends State<GrpcBidiDialog> {
   }
 
   Widget _buildStatus(HtkPalette c, GrpcBidiController call) {
+    final grpcFailed = call.grpcStatus != null && !call.grpcOk;
     return Padding(
       padding: const EdgeInsets.all(HtkSpace.x2),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _Tag(
-            label: call.running
-                ? 'open'
-                : call.error != null
-                ? 'failed'
-                : 'complete',
-            color: call.running
-                ? c.info
-                : call.error != null
-                ? c.danger
-                : c.signal,
+          Row(
+            children: [
+              _Tag(
+                label: call.running
+                    ? 'open'
+                    : call.error != null || grpcFailed
+                    ? 'failed'
+                    : 'complete',
+                color: call.running
+                    ? c.info
+                    : call.error != null || grpcFailed
+                    ? c.danger
+                    : c.signal,
+              ),
+              const SizedBox(width: HtkSpace.x2),
+              Text(
+                call.status == null
+                    ? 'awaiting headers'
+                    : 'HTTP ${call.status}',
+                key: const ValueKey('grpc-bidi-status'),
+                style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+              ),
+              if (call.protocol != null) ...[
+                const SizedBox(width: HtkSpace.x2),
+                Text(
+                  call.protocol!,
+                  style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+                ),
+              ],
+              const SizedBox(width: HtkSpace.x2),
+              Expanded(
+                child: Text(
+                  '${call.sentMessages.length} sent · ${call.messages.length} received'
+                  ' · ${call.sentBytes + call.receivedBytes} bytes · '
+                  '${call.durationMs} ms',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.right,
+                  style: HtkType.numeric.copyWith(color: c.textTertiary),
+                ),
+              ),
+            ],
           ),
-          const SizedBox(width: HtkSpace.x2),
-          Text(
-            call.status == null ? 'awaiting headers' : 'HTTP ${call.status}',
-            key: const ValueKey('grpc-bidi-status'),
-            style: HtkType.dataStyle.copyWith(color: c.textPrimary),
-          ),
-          if (call.protocol != null) ...[
-            const SizedBox(width: HtkSpace.x2),
-            Text(
-              call.protocol!,
-              style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+          if (call.grpcStatus != null) ...[
+            const SizedBox(height: 4),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _Tag(
+                  label: call.grpcOk ? 'gRPC OK' : 'gRPC ${call.grpcStatus}',
+                  color: call.grpcOk ? c.signal : c.danger,
+                ),
+                if (call.grpcMessage != null &&
+                    call.grpcMessage!.isNotEmpty) ...[
+                  const SizedBox(width: HtkSpace.x2),
+                  Expanded(
+                    child: Text(
+                      call.grpcMessage!,
+                      key: const ValueKey('grpc-bidi-grpc-message'),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: HtkType.body.copyWith(
+                        color: call.grpcOk ? c.textSecondary : c.danger,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
             ),
           ],
-          const SizedBox(width: HtkSpace.x2),
-          Expanded(
-            child: Text(
-              '${call.sentMessages.length} sent · ${call.messages.length} received'
-              ' · ${call.sentBytes + call.receivedBytes} bytes · '
-              '${call.durationMs} ms',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.right,
-              style: HtkType.numeric.copyWith(color: c.textTertiary),
-            ),
-          ),
         ],
       ),
     );

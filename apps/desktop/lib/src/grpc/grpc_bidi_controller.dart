@@ -32,6 +32,8 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import 'grpc_bidi_transport.dart';
+import 'grpc_compression.dart';
+import 'grpc_status.dart';
 import 'proto_encode.dart';
 import 'proto_schema.dart';
 
@@ -117,7 +119,7 @@ class GrpcBidiSentMessage {
   /// The parsed JSON value that was encoded.
   final Object? value;
 
-  /// The protobuf payload before the gRPC frame header.
+  /// The uncompressed protobuf payload before the gRPC frame header.
   final Uint8List bytes;
 
   /// The exact framed bytes passed to [GrpcBidiTransport.send].
@@ -144,11 +146,10 @@ class GrpcBidiReceivedMessage {
   /// Zero-based arrival order across the whole call.
   final int index;
 
-  /// The protobuf payload without the gRPC frame header.
+  /// The decompressed protobuf payload without the gRPC frame header.
   final Uint8List bytes;
 
-  /// Whether the peer set the gRPC compressed flag. The codec records but does
-  /// not decompress payloads.
+  /// Whether the peer set the gRPC compressed flag on the wire.
   final bool compressed;
 
   /// JSON-like decoded value, or null when decoding failed.
@@ -175,6 +176,7 @@ class GrpcBidiController extends ChangeNotifier {
     this.metadata = const {},
     this.mode = GrpcBidiMode.bidi,
     this.timeoutMs = 60000,
+    this.compression = GrpcCompression.identity,
   });
 
   final GrpcBidiTransport transport;
@@ -184,6 +186,10 @@ class GrpcBidiController extends ChangeNotifier {
   final Map<String, String> metadata;
   final GrpcBidiMode mode;
   final int timeoutMs;
+
+  /// Outbound message compression. Inbound frames use the response
+  /// `grpc-encoding` header independently.
+  final GrpcCompression compression;
 
   final List<GrpcBidiReceivedMessage> messages = [];
   final List<GrpcBidiSentMessage> sentMessages = [];
@@ -197,6 +203,10 @@ class GrpcBidiController extends ChangeNotifier {
   Timer? _timeout;
   DateTime? _startedAt;
   int? _status;
+  int? _grpcStatus;
+  String? _grpcMessage;
+  GrpcStatusDetails? _grpcDetails;
+  GrpcCompression _responseEncoding = GrpcCompression.identity;
   int _receivedBytes = 0;
   int _sentBytes = 0;
   int _durationMs = 0;
@@ -213,6 +223,19 @@ class GrpcBidiController extends ChangeNotifier {
   bool get running => _running;
   bool get done => _done;
   int? get status => _status;
+
+  /// The gRPC status from `grpc-status`, or null when the peer did not send it.
+  int? get grpcStatus => _grpcStatus;
+
+  /// The decoded `grpc-message` trailer, if any.
+  String? get grpcMessage => _grpcMessage;
+
+  /// Decoded `grpc-status-details-bin`, if the peer sent it.
+  GrpcStatusDetails? get grpcStatusDetails => _grpcDetails;
+
+  /// Whether the peer reported `grpc-status: 0`. Missing status is not OK.
+  bool get grpcOk => _grpcStatus == 0;
+
   int get receivedBytes => _receivedBytes;
   int get sentBytes => _sentBytes;
   int get durationMs => _durationMs;
@@ -250,7 +273,12 @@ class GrpcBidiController extends ChangeNotifier {
 
     final Stream<GrpcBidiEvent> events;
     try {
-      events = transport.open(url: url.trim(), metadata: metadata);
+      events = transport.open(
+        url: url.trim(),
+        metadata: metadata,
+        compression: compression,
+        timeoutMs: timeoutMs,
+      );
     } on Object catch (error) {
       _fail('Could not open the gRPC call: $error');
       return;
@@ -317,7 +345,8 @@ class GrpcBidiController extends ChangeNotifier {
     late final Uint8List frame;
     try {
       bytes = encodeMessage(schema, messageName, value);
-      frame = _frames.encode(bytes);
+      final payload = compressGrpcMessage(compression, bytes);
+      frame = _frames.encode(payload, compressed: !compression.isIdentity);
     } on Object catch (error) {
       throw GrpcBidiException('Could not encode $messageName: $error');
     }
@@ -381,22 +410,34 @@ class GrpcBidiController extends ChangeNotifier {
         for (final header in event.headers) {
           headers[header.name] = header.value;
         }
+        if (!_applyResponseEncoding()) return;
+        _refreshGrpcStatus();
       case GrpcBidiData():
         _receivedBytes += event.data.length;
         if (event.data.isNotEmpty) {
+          final List<GrpcFrame> frames;
           try {
-            for (final frame in _frames.addChunk(event.data)) {
-              _recordFrame(frame);
-            }
+            frames = _frames.addChunk(event.data);
           } on Object catch (error) {
             _fail('Could not split gRPC frames: $error', cancelTransport: true);
             return;
+          }
+          for (final frame in frames) {
+            final Uint8List payload;
+            try {
+              payload = _decompress(frame);
+            } on GrpcCompressionException catch (error) {
+              _fail(error.message, cancelTransport: true);
+              return;
+            }
+            _recordFrame(frame, payload);
           }
         }
       case GrpcBidiTrailers():
         for (final trailer in event.trailers) {
           trailers[trailer.name] = trailer.value;
         }
+        _refreshGrpcStatus();
       case GrpcBidiComplete():
         if (event.status > 0) _status = event.status;
         _durationMs = event.durationMs;
@@ -418,12 +459,41 @@ class GrpcBidiController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void _recordFrame(GrpcFrame frame) {
+  bool _applyResponseEncoding() {
+    try {
+      _responseEncoding = grpcCompressionFromHeader(headers['grpc-encoding']);
+      return true;
+    } on GrpcCompressionException catch (error) {
+      _fail(error.message, cancelTransport: true);
+      return false;
+    }
+  }
+
+  void _refreshGrpcStatus() {
+    final status = parseGrpcStatus(headers: headers, trailers: trailers);
+    _grpcStatus = status.code;
+    _grpcMessage = status.message;
+    _grpcDetails = status.details;
+  }
+
+  Uint8List _decompress(GrpcFrame frame) {
+    if (!frame.compressed) return frame.message;
+    try {
+      return decompressGrpcMessage(_responseEncoding, frame.message);
+    } on GrpcCompressionException catch (error) {
+      throw GrpcCompressionException(
+        'Could not decompress a compressed gRPC message using '
+        '${_responseEncoding.wireName}: ${error.message}',
+      );
+    }
+  }
+
+  void _recordFrame(GrpcFrame frame, Uint8List payload) {
     Object? value;
     String? json;
     String? decodeError;
     try {
-      value = decodeMessage(schema, messageName, frame.message);
+      value = decodeMessage(schema, messageName, payload);
       json = const JsonEncoder.withIndent('  ').convert(value);
     } on Object catch (error) {
       decodeError = error.toString();
@@ -431,7 +501,7 @@ class GrpcBidiController extends ChangeNotifier {
     messages.add(
       GrpcBidiReceivedMessage(
         index: messages.length,
-        bytes: frame.message,
+        bytes: payload,
         compressed: frame.compressed,
         value: value,
         json: json,

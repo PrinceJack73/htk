@@ -8,6 +8,7 @@ import '../design/selectable_text.dart';
 import '../design/text_field.dart';
 import '../design/tokens.dart';
 import '../src/proto/htk.pb.dart';
+import '../src/grpc/grpc_compression.dart';
 import '../src/grpc/grpc_stream_controller.dart';
 import '../src/grpc/proto_schema.dart';
 import '../src/grpc/proto_schema_store.dart';
@@ -37,6 +38,7 @@ class _GrpcStreamDialogState extends State<GrpcStreamDialog> {
   final TextEditingController _body = TextEditingController();
   ProtoSchema? _schema;
   String? _sourceName;
+  GrpcCompression _compression = GrpcCompression.identity;
   GrpcStreamController? _call;
   String? _error;
 
@@ -137,6 +139,7 @@ class _GrpcStreamDialogState extends State<GrpcStreamDialog> {
       url: _url.text.trim(),
       messageJson: _body.text,
       metadata: metadata,
+      compression: _compression,
     );
     previous?.dispose();
     setState(() {
@@ -323,6 +326,28 @@ class _GrpcStreamDialogState extends State<GrpcStreamDialog> {
           ),
         ),
         const SizedBox(height: HtkSpace.x2),
+        Wrap(
+          spacing: HtkSpace.x1,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            const HtkLabel('Compression'),
+            for (final compression in GrpcCompression.values)
+              HtkButton(
+                key: ValueKey(
+                  'grpc-stream-compression-${compression.wireName}',
+                ),
+                label: compression.label,
+                kind: _compression == compression
+                    ? HtkButtonKind.signal
+                    : HtkButtonKind.outline,
+                onPressed: (_call?.running ?? false)
+                    ? null
+                    : () => setState(() => _compression = compression),
+              ),
+          ],
+        ),
+        const SizedBox(height: HtkSpace.x2),
         Row(
           children: [
             const HtkLabel('Message JSON'),
@@ -456,40 +481,73 @@ class _GrpcStreamDialogState extends State<GrpcStreamDialog> {
 
   Widget _buildStatus(HtkPalette c, GrpcStreamController call) {
     final status = call.status;
+    final grpcFailed = call.grpcStatus != null && !call.grpcOk;
     return Padding(
       padding: const EdgeInsets.all(HtkSpace.x2),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _Tag(
-            label: call.running
-                ? 'streaming'
-                : call.error != null
-                ? 'failed'
-                : 'complete',
-            color: call.running
-                ? c.info
-                : call.error != null
-                ? c.danger
-                : c.signal,
+          Row(
+            children: [
+              _Tag(
+                label: call.running
+                    ? 'streaming'
+                    : call.error != null || grpcFailed
+                    ? 'failed'
+                    : 'complete',
+                color: call.running
+                    ? c.info
+                    : call.error != null || grpcFailed
+                    ? c.danger
+                    : c.signal,
+              ),
+              const SizedBox(width: HtkSpace.x2),
+              Text(
+                status == null ? 'awaiting headers' : 'HTTP $status',
+                key: const ValueKey('grpc-stream-status'),
+                style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+              ),
+              const SizedBox(width: HtkSpace.x2),
+              if (call.protocol != null)
+                Text(
+                  call.protocol!,
+                  style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+                ),
+              const Spacer(),
+              Text(
+                '${call.messages.length} messages · '
+                '${call.receivedBytes} bytes · ${call.durationMs} ms',
+                style: HtkType.numeric.copyWith(color: c.textTertiary),
+              ),
+            ],
           ),
-          const SizedBox(width: HtkSpace.x2),
-          Text(
-            status == null ? 'awaiting headers' : 'HTTP $status',
-            key: const ValueKey('grpc-stream-status'),
-            style: HtkType.dataStyle.copyWith(color: c.textPrimary),
-          ),
-          const SizedBox(width: HtkSpace.x2),
-          if (call.protocol != null)
-            Text(
-              call.protocol!,
-              style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+          if (call.grpcStatus != null) ...[
+            const SizedBox(height: 4),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _Tag(
+                  label: call.grpcOk ? 'gRPC OK' : 'gRPC ${call.grpcStatus}',
+                  color: call.grpcOk ? c.signal : c.danger,
+                ),
+                if (call.grpcMessage != null &&
+                    call.grpcMessage!.isNotEmpty) ...[
+                  const SizedBox(width: HtkSpace.x2),
+                  Expanded(
+                    child: Text(
+                      call.grpcMessage!,
+                      key: const ValueKey('grpc-stream-grpc-message'),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: HtkType.body.copyWith(
+                        color: call.grpcOk ? c.textSecondary : c.danger,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
             ),
-          const Spacer(),
-          Text(
-            '${call.messages.length} messages · '
-            '${call.receivedBytes} bytes · ${call.durationMs} ms',
-            style: HtkType.numeric.copyWith(color: c.textTertiary),
-          ),
+          ],
         ],
       ),
     );

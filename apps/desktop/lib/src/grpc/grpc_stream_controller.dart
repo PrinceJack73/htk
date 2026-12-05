@@ -12,6 +12,8 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import '../proto/htk.pb.dart';
+import 'grpc_compression.dart';
+import 'grpc_status.dart';
 import 'proto_encode.dart';
 import 'proto_schema.dart';
 
@@ -48,6 +50,7 @@ String buildGrpcStreamDocument({
   required String messageJson,
   Map<String, String> metadata = const {},
   int timeoutMs = 60000,
+  GrpcCompression compression = GrpcCompression.identity,
 }) {
   final uri = Uri.tryParse(url.trim());
   if (uri == null || uri.host.isEmpty) {
@@ -65,11 +68,17 @@ String buildGrpcStreamDocument({
     throw GrpcStreamException('Message JSON is invalid: ${error.message}');
   }
   final encoded = encodeMessage(schema, messageName, value);
-  final framed = GrpcFrameCodec().encode(encoded);
+  final payload = compressGrpcMessage(compression, encoded);
+  final framed = GrpcFrameCodec().encode(
+    payload,
+    compressed: !compression.isIdentity,
+  );
   final headers = <Map<String, String>>[
     {'name': 'content-type', 'value': 'application/grpc+proto'},
     {'name': 'te', 'value': 'trailers'},
-    {'name': 'grpc-accept-encoding', 'value': 'identity'},
+    {'name': 'grpc-encoding', 'value': compression.wireName},
+    {'name': 'grpc-accept-encoding', 'value': grpcAcceptedEncodings},
+    {'name': 'grpc-timeout', 'value': formatGrpcTimeout(timeoutMs)},
     for (final entry in metadata.entries)
       if (entry.key.trim().isNotEmpty)
         {'name': entry.key.trim(), 'value': entry.value.trim()},
@@ -99,6 +108,7 @@ class GrpcStreamController extends ChangeNotifier {
     required this.messageJson,
     this.metadata = const {},
     this.timeoutMs = 60000,
+    this.compression = GrpcCompression.identity,
   });
 
   final Stream<ApiStreamEvent> Function(String document) send;
@@ -109,6 +119,10 @@ class GrpcStreamController extends ChangeNotifier {
   final Map<String, String> metadata;
   final int timeoutMs;
 
+  /// Outbound message compression. Inbound frames use the response
+  /// `grpc-encoding` header independently.
+  final GrpcCompression compression;
+
   final List<GrpcStreamMessage> messages = [];
   final Map<String, String> headers = {};
   final Map<String, String> trailers = {};
@@ -117,6 +131,10 @@ class GrpcStreamController extends ChangeNotifier {
   final GrpcFrameCodec _frames = GrpcFrameCodec();
   DateTime? _startedAt;
   int? _status;
+  int? _grpcStatus;
+  String? _grpcMessage;
+  GrpcStatusDetails? _grpcDetails;
+  GrpcCompression _responseEncoding = GrpcCompression.identity;
   int _receivedBytes = 0;
   int _durationMs = 0;
   String? _protocol;
@@ -129,6 +147,19 @@ class GrpcStreamController extends ChangeNotifier {
   bool get running => _running;
   bool get done => _done;
   int? get status => _status;
+
+  /// The gRPC status from `grpc-status`, or null when the peer did not send it.
+  int? get grpcStatus => _grpcStatus;
+
+  /// The decoded `grpc-message` trailer, if any.
+  String? get grpcMessage => _grpcMessage;
+
+  /// Decoded `grpc-status-details-bin`, if the peer sent it.
+  GrpcStatusDetails? get grpcStatusDetails => _grpcDetails;
+
+  /// Whether the peer reported `grpc-status: 0`. Missing status is not OK.
+  bool get grpcOk => _grpcStatus == 0;
+
   int get receivedBytes => _receivedBytes;
   int get durationMs => _durationMs;
   String? get protocol => _protocol;
@@ -143,6 +174,10 @@ class GrpcStreamController extends ChangeNotifier {
     trailers.clear();
     _frames.reset();
     _status = null;
+    _grpcStatus = null;
+    _grpcMessage = null;
+    _grpcDetails = null;
+    _responseEncoding = GrpcCompression.identity;
     _receivedBytes = 0;
     _durationMs = 0;
     _protocol = null;
@@ -158,6 +193,7 @@ class GrpcStreamController extends ChangeNotifier {
         messageJson: messageJson,
         metadata: metadata,
         timeoutMs: timeoutMs,
+        compression: compression,
       );
     } on Object catch (error) {
       _error = error.toString();
@@ -191,31 +227,44 @@ class GrpcStreamController extends ChangeNotifier {
         for (final header in event.headers) {
           headers[header.name] = header.value;
         }
+        if (!_applyResponseEncoding()) return;
+        _refreshGrpcStatus();
       case 'data':
         _receivedBytes += event.data.length;
         if (event.data.isNotEmpty) {
+          final List<GrpcFrame> frames;
           try {
-            for (final frame in _frames.addChunk(event.data)) {
-              messages.add(
-                GrpcStreamMessage(
-                  index: messages.length,
-                  bytes: frame.message,
-                  compressed: frame.compressed,
-                  decoded: _decode(frame.message),
-                  receivedAt: DateTime.now(),
-                ),
-              );
-            }
+            frames = _frames.addChunk(event.data);
           } on Object catch (error) {
             _error = 'Could not split gRPC frames: $error';
             _finish();
             return;
+          }
+          for (final frame in frames) {
+            final Uint8List payload;
+            try {
+              payload = _decompress(frame);
+            } on GrpcCompressionException catch (error) {
+              _error = error.message;
+              _finish();
+              return;
+            }
+            messages.add(
+              GrpcStreamMessage(
+                index: messages.length,
+                bytes: payload,
+                compressed: frame.compressed,
+                decoded: _decode(payload),
+                receivedAt: DateTime.now(),
+              ),
+            );
           }
         }
       case 'trailers':
         for (final trailer in event.trailers) {
           trailers[trailer.name] = trailer.value;
         }
+        _refreshGrpcStatus();
       case 'complete':
         if (event.status != 0) _status = event.status;
         _durationMs = event.durationMs.toInt();
@@ -227,6 +276,36 @@ class GrpcStreamController extends ChangeNotifier {
         _finish();
     }
     notifyListeners();
+  }
+
+  bool _applyResponseEncoding() {
+    try {
+      _responseEncoding = grpcCompressionFromHeader(headers['grpc-encoding']);
+      return true;
+    } on GrpcCompressionException catch (error) {
+      _error = error.message;
+      _finish();
+      return false;
+    }
+  }
+
+  void _refreshGrpcStatus() {
+    final status = parseGrpcStatus(headers: headers, trailers: trailers);
+    _grpcStatus = status.code;
+    _grpcMessage = status.message;
+    _grpcDetails = status.details;
+  }
+
+  Uint8List _decompress(GrpcFrame frame) {
+    if (!frame.compressed) return frame.message;
+    try {
+      return decompressGrpcMessage(_responseEncoding, frame.message);
+    } on GrpcCompressionException catch (error) {
+      throw GrpcCompressionException(
+        'Could not decompress a compressed gRPC message using '
+        '${_responseEncoding.wireName}: ${error.message}',
+      );
+    }
   }
 
   String? _decode(Uint8List bytes) {

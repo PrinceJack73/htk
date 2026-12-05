@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/widgets.dart';
@@ -142,9 +143,21 @@ void main() {
     );
     await tester.pump();
 
+    await tester.tap(
+      find.byKey(const ValueKey('grpc-bidi-compression-deflate')),
+    );
+    await tester.pump();
     await tester.tap(find.byKey(const ValueKey('grpc-bidi-send')));
     await tester.pump();
     expect(outbound.first.kind, 'open');
+    final openHeaders = {
+      for (final header
+          in (jsonDecode(outbound.first.document) as Map)['headers'])
+        header['name'] as String: header['value'] as String,
+    };
+    expect(openHeaders['grpc-encoding'], 'deflate');
+    expect(openHeaders['grpc-timeout'], '60S');
+    expect(openHeaders['grpc-accept-encoding'], contains('gzip'));
     expect(outbound.any((message) => message.kind == 'data'), isTrue);
 
     await tester.tap(find.byKey(const ValueKey('grpc-bidi-close-send')));
@@ -159,6 +172,67 @@ void main() {
 
     expect(find.byKey(const ValueKey('grpc-bidi-message-0')), findsOneWidget);
     expect(find.textContaining('pong'), findsOneWidget);
+
+    await inbound.close();
+    await tester.pump();
+  });
+
+  testWidgets('bidi dialog shows the gRPC status and message', (tester) async {
+    tester.view.physicalSize = const Size(1400, 1000);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final schema = ProtoSchema.parse(_source);
+    ProtoSchemaStore.instance.apply(schema, 'Ping', sourceName: 'test.proto');
+    addTearDown(ProtoSchemaStore.instance.clear);
+
+    final inbound = StreamController<proto.ApiStreamEvent>();
+    final outbound = <proto.ApiStreamClientMessage>[];
+    await tester.pumpWidget(
+      HtkThemeScope(
+        brightness: Brightness.dark,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(1400, 1000)),
+            child: SizedBox(
+              width: 1400,
+              height: 1000,
+              child: GrpcBidiDialog(
+                bidiSend: (messages) {
+                  messages.listen(outbound.add);
+                  return inbound.stream;
+                },
+                initialUrl: 'https://api.example/demo.Pinger/Chat',
+                onClose: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('grpc-bidi-send')));
+    await tester.pump();
+
+    inbound.add(_event('headers', status: 200));
+    inbound.add(
+      _event(
+        'trailers',
+        trailers: {'grpc-status': '13', 'grpc-message': 'server%20down'},
+      ),
+    );
+    inbound.add(_event('complete', status: 200));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('HTTP 200'), findsOneWidget);
+    expect(find.text('gRPC 13'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('grpc-bidi-grpc-message')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('server down'), findsOneWidget);
 
     await inbound.close();
     await tester.pump();

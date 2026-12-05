@@ -7,6 +7,8 @@ import 'dart:typed_data';
 
 import '../proto/htk.pb.dart' as proto;
 import 'grpc_bidi_transport.dart';
+import 'grpc_compression.dart';
+import 'grpc_status.dart';
 
 class HtkGrpcBidiTransport implements GrpcBidiTransport {
   HtkGrpcBidiTransport({required this.start, this.timeoutMs = 60000});
@@ -27,6 +29,8 @@ class HtkGrpcBidiTransport implements GrpcBidiTransport {
   Stream<GrpcBidiEvent> open({
     required String url,
     required Map<String, String> metadata,
+    GrpcCompression compression = GrpcCompression.identity,
+    int? timeoutMs,
   }) {
     final events = StreamController<GrpcBidiEvent>();
     final outbound = StreamController<proto.ApiStreamClientMessage>();
@@ -35,7 +39,12 @@ class HtkGrpcBidiTransport implements GrpcBidiTransport {
     outbound.add(
       proto.ApiStreamClientMessage(
         kind: 'open',
-        document: _requestDocument(url, metadata),
+        document: _requestDocument(
+          url,
+          metadata,
+          compression: compression,
+          timeoutMs: timeoutMs ?? this.timeoutMs,
+        ),
       ),
     );
     try {
@@ -92,7 +101,12 @@ class HtkGrpcBidiTransport implements GrpcBidiTransport {
     if (events != null && !events.isClosed) await events.close();
   }
 
-  String _requestDocument(String url, Map<String, String> metadata) {
+  String _requestDocument(
+    String url,
+    Map<String, String> metadata, {
+    required GrpcCompression compression,
+    required int timeoutMs,
+  }) {
     final uri = Uri.tryParse(url.trim());
     if (uri == null || uri.host.isEmpty) {
       throw const FormatException('Enter a valid gRPC URL.');
@@ -106,7 +120,9 @@ class HtkGrpcBidiTransport implements GrpcBidiTransport {
       'headers': [
         {'name': 'content-type', 'value': 'application/grpc+proto'},
         {'name': 'te', 'value': 'trailers'},
-        {'name': 'grpc-accept-encoding', 'value': 'identity'},
+        {'name': 'grpc-encoding', 'value': compression.wireName},
+        {'name': 'grpc-accept-encoding', 'value': grpcAcceptedEncodings},
+        {'name': 'grpc-timeout', 'value': formatGrpcTimeout(timeoutMs)},
         for (final entry in metadata.entries)
           if (entry.key.trim().isNotEmpty)
             {'name': entry.key.trim(), 'value': entry.value.trim()},
