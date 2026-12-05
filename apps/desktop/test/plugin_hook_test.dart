@@ -83,6 +83,23 @@ void main() {
       expect(response['body'], isNot(contains('response-secret')));
     });
 
+    test('marks the view hook while keeping the same redaction', () {
+      final input = buildPluginHookInput(
+        exchange: _exchange(
+          requestHeaders: const {'authorization': 'Bearer secret'},
+        ),
+        requestBody: '{"password":"hunter2"}',
+        hook: viewHookId,
+      );
+
+      expect(input['hook'], viewHookId);
+      final exchange = input['exchange'] as Map;
+      expect(exchange['url'], contains('[redacted]'));
+      final request = exchange['request'] as Map;
+      expect((request['headers'] as Map)['authorization'], '[redacted]');
+      expect(request['body'], isNot(contains('hunter2')));
+    });
+
     test('caps bodies and marks them truncated', () {
       final input = buildPluginHookInput(
         exchange: _exchange(),
@@ -145,6 +162,22 @@ void main() {
       expect(runner.lastRequest!.source, plugin.source);
       expect(runner.lastRequest!.hook, exchangeHookId);
       expect(runner.lastRequest!.input, same(input));
+    });
+
+    test('runs a view hook with the view hook id', () async {
+      final runner = _FakeRunner()
+        ..result = const HookRunResult.success('<b>preview</b>');
+      final result = await runPluginHook(
+        runner: runner,
+        plugin: plugin.copyWith(hooks: const [viewHookId]),
+        input: const {'hook': viewHookId},
+        hook: viewHookId,
+      );
+
+      expect(result.ok, isTrue);
+      expect(result.output, '<b>preview</b>');
+      expect(runner.lastRequest!.hook, viewHookId);
+      expect(runner.lastRequest!.input['hook'], viewHookId);
     });
 
     test('does not run a disabled plugin', () async {

@@ -4,6 +4,10 @@
 /// loads from `file://` with no server and no network access. Each run is sent
 /// over `runJavaScript` and answered through the `HtkPlugins` JavaScript
 /// channel; the harness owns source evaluation and the `hook(input)` call.
+/// Navigation is restricted to the harness asset itself, every run gets a
+/// harness-side deadline in addition to the Dart timer, and output is capped
+/// on both sides. This is best-effort isolation for user-authored code, not a
+/// hard security boundary.
 library;
 
 import 'dart:async';
@@ -16,8 +20,17 @@ import 'plugin_hook.dart';
 
 const String pluginRunnerAsset = 'assets/plugins/runner.html';
 
-/// Safety cap mirroring the harness-side cap.
-const int _maxOutputChars = 64 * 1024;
+/// True only for the bundled harness asset.
+///
+/// A plain `file:` prefix is not enough: a plugin could otherwise replace the
+/// page with another local file. Restricting navigation to the known asset
+/// keeps the sandbox document on the harness for its whole lifetime.
+bool isPluginRunnerAssetUrl(String url) {
+  final uri = Uri.tryParse(url);
+  if (uri == null || uri.scheme != 'file') return false;
+  return uri.path == pluginRunnerAsset ||
+      uri.path.endsWith('/$pluginRunnerAsset');
+}
 
 class WebViewPluginHookRunner implements PluginHookRunner {
   WebViewPluginHookRunner() {
@@ -27,12 +40,16 @@ class WebViewPluginHookRunner implements PluginHookRunner {
       ..setNavigationDelegate(
         NavigationDelegate(
           onNavigationRequest: (request) {
-            final url = request.url;
-            if (url.startsWith('file:') || url.startsWith('about:')) {
+            // Allow exactly one main-frame load of the harness (including the
+            // reload used to recover from a timed-out synchronous hook).
+            // Everything else - links, redirects, about:blank and subframes -
+            // is blocked so the page cannot be replaced.
+            if (_allowRunnerNavigation &&
+                request.isMainFrame &&
+                isPluginRunnerAssetUrl(request.url)) {
+              _allowRunnerNavigation = false;
               return NavigationDecision.navigate;
             }
-            // The harness has no reason to navigate anywhere. Blocking keeps a
-            // malicious link/redirect from replacing the sandbox page.
             return NavigationDecision.prevent;
           },
           onWebResourceError: (error) {
@@ -51,6 +68,7 @@ class WebViewPluginHookRunner implements PluginHookRunner {
   String? _readyError;
   int _nextId = 0;
   bool _disposed = false;
+  bool _allowRunnerNavigation = true;
 
   @override
   Widget? buildHost(BuildContext context) {
@@ -102,7 +120,8 @@ class WebViewPluginHookRunner implements PluginHookRunner {
             '${_jsString(id)},'
             '${_jsString(request.source)},'
             '${_jsString(request.hook)},'
-            '${_jsString(inputJson)}'
+            '${_jsString(inputJson)},'
+            '${timeout.inMilliseconds}'
             ');';
         await _controller.runJavaScript(script);
       }
@@ -167,9 +186,9 @@ class WebViewPluginHookRunner implements PluginHookRunner {
   }
 
   String _boundedOutput(String output) {
-    if (output.length <= _maxOutputChars) return output;
-    return '${output.substring(0, _maxOutputChars)}\n'
-        '… [output truncated at ${_maxOutputChars ~/ 1024} KiB]';
+    if (output.length <= pluginHookMaxOutputChars) return output;
+    return '${output.substring(0, pluginHookMaxOutputChars)}\n'
+        '… [output truncated at ${pluginHookMaxOutputChars ~/ 1024} KiB]';
   }
 
   void _onTimeout(String id, Duration timeout) {
@@ -203,6 +222,7 @@ class WebViewPluginHookRunner implements PluginHookRunner {
     }
     _readyError = null;
     _ready = Completer<void>();
+    _allowRunnerNavigation = true;
     try {
       await _controller.loadFlutterAsset(pluginRunnerAsset);
     } on Object catch (error) {

@@ -1,9 +1,11 @@
 /// The plugin-hook contract, the redacted exchange input builder and the
 /// shared runner seam.
 ///
-/// The same [runPluginHook] seam also executes opt-in API `request` and
-/// `response` transforms (see `plugin_transform.dart`). Those hooks receive
-/// real request/response data rather than the redacted capture input below.
+/// The same [runPluginHook] seam executes the manual `exchange` hook, the
+/// manual `view` hook (whose string output is shown as a local preview), and
+/// opt-in API `request`/`response` transforms (see `plugin_transform.dart`).
+/// The API transforms receive real request/response data rather than the
+/// redacted capture input below.
 ///
 /// ## Hook contract
 ///
@@ -19,7 +21,9 @@
 /// or assign `window.hook = async (input) => ...`.
 ///
 /// The return value is shown to the user: strings are displayed as-is, other
-/// values are JSON-encoded. Throwing rejects the run and the error is shown.
+/// values are JSON-encoded. A `view` hook returns a string, which is rendered
+/// in a selectable local-only preview. Throwing rejects the run and the error
+/// is shown.
 ///
 /// ## Input
 ///
@@ -27,7 +31,7 @@
 ///
 /// ```json
 /// {
-///   "hook": "exchange",
+///   "hook": "exchange", // or "view"
 ///   "exchange": {
 ///     "id": "...", "time": "14:02:11.084", "method": "POST",
 ///     "url": "<redacted URL>", "host": "...", "path": "...",
@@ -50,9 +54,12 @@
 /// ## Sandbox
 ///
 /// The harness is a `file://` asset with a restrictive CSP and no navigation
-/// away from itself. Fetch/XHR/WebSocket are disabled best-effort. That is not
-/// a security boundary against a determined local user - the plugin source is
-/// user-authored - but it keeps an accidental network call from succeeding.
+/// away from itself. Fetch/XHR/WebSocket/EventSource/beacon, workers, popups
+/// and other subresource/network entry points are disabled best-effort, and
+/// the returned output is size-capped. This remains best-effort isolation for
+/// user-authored code, not a hard security boundary: a determined local user
+/// controls the plugin source and the WebView. It does keep an accidental
+/// network call, navigation or runaway output from succeeding.
 library;
 
 import 'package:flutter/widgets.dart';
@@ -71,20 +78,26 @@ const int pluginHookMaxHeaders = 100;
 /// Maximum characters of each header value after redaction.
 const int pluginHookMaxHeaderValueChars = 1024;
 
+/// Maximum characters accepted from one manual run's output.
+const int pluginHookMaxOutputChars = 64 * 1024;
+
 /// Default time budget for one manual run.
 const Duration pluginHookDefaultTimeout = Duration(seconds: 5);
 
-/// Build the bounded input for the `exchange` hook.
+/// Build the bounded input for a manual capture hook.
 ///
-/// [requestBody] and [responseBody] are decoded text; callers that cannot load
-/// a body pass null and the hook sees an empty string. Content type is read
-/// from the matching headers so JSON/form bodies use the established
-/// key-by-key redaction.
+/// [hook] is normally [exchangeHookId], but callers may pass [viewHookId] so
+/// the harness and the hook see the hook they are running while sharing the
+/// same redacted/bounded payload. [requestBody] and [responseBody] are decoded
+/// text; callers that cannot load a body pass null and the hook sees an empty
+/// string. Content type is read from the matching headers so JSON/form bodies
+/// use the established key-by-key redaction.
 Map<String, Object?> buildPluginHookInput({
   required CapturedExchange exchange,
   String? requestBody,
   String? responseBody,
   int maxBodyChars = pluginHookMaxBodyChars,
+  String hook = exchangeHookId,
 }) {
   final requestHeaders = _boundedHeaders(exchange.requestHeaders);
   final responseHeaders = _boundedHeaders(exchange.responseHeaders);
@@ -107,7 +120,7 @@ Map<String, Object?> buildPluginHookInput({
   );
 
   return {
-    'hook': exchangeHookId,
+    'hook': hook,
     'exchange': {
       'id': exchange.id,
       'time': exchange.time,

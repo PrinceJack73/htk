@@ -1,12 +1,17 @@
 /// A user-authored JavaScript hook, stored locally under `~/.htk/plugins.json`.
 ///
-/// The `exchange` hook is run manually against a selected capture. The
-/// `request` and `response` hooks are opt-in per API request: they are only
-/// executed when the request document explicitly selects that plugin.
+/// The `exchange` hook is run manually against a selected capture. The `view`
+/// hook is run manually and its returned string is rendered as a read-only
+/// local preview. The `request` and `response` hooks are opt-in per API
+/// request: they are only executed when the request document explicitly
+/// selects that plugin.
 library;
 
 /// Manual exchange inspection hook.
 const String exchangeHookId = 'exchange';
+
+/// Manual custom-view hook; the returned string is shown as a local preview.
+const String viewHookId = 'view';
 
 /// API request transform hook, selected per request.
 const String requestHookId = 'request';
@@ -18,6 +23,7 @@ const String responseHookId = 'response';
 /// cannot be selected in the manual runner or per-request transform UI.
 const Set<String> knownHookIds = {
   exchangeHookId,
+  viewHookId,
   requestHookId,
   responseHookId,
 };
@@ -44,7 +50,7 @@ class Plugin {
   /// JavaScript evaluated inside the sandboxed runner page.
   final String source;
 
-  /// Hook ids this plugin declares, e.g. `['exchange']`, `['request']` or
+  /// Hook ids this plugin declares, e.g. `['exchange']`, `['view']` or
   /// `['request', 'response']`.
   final List<String> hooks;
 
@@ -138,7 +144,7 @@ String? validatePlugin(Plugin plugin) {
   if (plugin.name.trim().isEmpty) return 'Name is required.';
   if (plugin.hooks.isEmpty) return 'Add at least one hook id.';
   if (plugin.hooks.any((hook) => !knownHookIds.contains(hook))) {
-    return 'Unknown hook. Available hooks: exchange, request, response.';
+    return 'Unknown hook. Available hooks: exchange, view, request, response.';
   }
   return null;
 }

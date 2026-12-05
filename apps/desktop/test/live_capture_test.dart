@@ -2210,6 +2210,96 @@ void main() {
     expect(find.byKey(const ValueKey('plugin-run-dialog')), findsOneWidget);
   });
 
+  testWidgets('palette and overview open a local-only plugin view', (
+    tester,
+  ) async {
+    final plugins = _MemoryPluginStore([
+      const Plugin(
+        id: 'preview',
+        name: 'Preview marker',
+        description: 'Renders a fixed local preview',
+        hooks: ['view'],
+        source: 'async function hook(input) { return "view-ok"; }',
+      ),
+    ]);
+    final runner = _FakePluginRunner(const HookRunResult.success('view-ok'));
+    final client = _FakeClient()
+      ..storedExchanges = [
+        StoredExchange(
+          id: 'ex_plugin_view',
+          startedAtUnixMs: Int64(1764342000000),
+          method: 'GET',
+          url: 'https://api.example.com/me',
+          status: 200,
+          durationMs: Int64(12),
+          requestHeaders: [
+            Header(name: 'authorization', value: 'Bearer top-secret'),
+            Header(name: 'accept', value: '*/*'),
+          ],
+          responseHeaders: [Header(name: 'content-type', value: 'text/plain')],
+        ),
+      ];
+    final source = LiveCaptureSource(client);
+    await source.start();
+
+    await _pumpLive(
+      tester,
+      source,
+      pluginStore: plugins,
+      pluginHookRunnerFactory: () => runner,
+    );
+    await _openRow(tester);
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+    await _sendKeyCommand(tester, LogicalKeyboardKey.keyK);
+
+    final search = find.byKey(const ValueKey('command-palette-search'));
+    await tester.enterText(search, 'view plugin');
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('palette-action-plugins-view')),
+      findsOneWidget,
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.byKey(const ValueKey('plugin-view-dialog')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('plugin-view-option-preview')),
+      findsOneWidget,
+    );
+    expect(runner.calls, 1);
+    expect(runner.lastRequest!.hook, 'view');
+    expect(runner.lastRequest!.input['hook'], 'view');
+    final headers =
+        ((runner.lastRequest!.input['exchange'] as Map)['request']
+                as Map)['headers']
+            as Map;
+    expect(headers['authorization'], '[redacted]');
+    expect(headers['accept'], '*/*');
+    expect(
+      find.byKey(const ValueKey('plugin-view-local-note')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Local-only'), findsWidgets);
+    expect(find.byKey(const ValueKey('plugin-view-output')), findsOneWidget);
+    expect(find.text('view-ok'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('plugin-view-close')));
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const ValueKey('view-plugin')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('view-plugin')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.byKey(const ValueKey('plugin-view-dialog')), findsOneWidget);
+    expect(runner.calls, 2);
+  });
+
   testWidgets('saves per-request notes and tags', (tester) async {
     final store = _MemoryAnnotationStore();
     final client = _FakeClient()

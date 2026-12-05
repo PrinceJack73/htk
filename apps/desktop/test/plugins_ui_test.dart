@@ -1,10 +1,12 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/plugins_section.dart';
 import 'package:htk_desktop/screens/run_plugin_dialog.dart';
+import 'package:htk_desktop/screens/view_plugin_dialog.dart';
 import 'package:htk_desktop/src/plugins/plugin.dart';
 import 'package:htk_desktop/src/plugins/plugin_hook.dart';
 import 'package:htk_desktop/src/plugins/plugin_store.dart';
@@ -94,6 +96,29 @@ Widget _dialog(
     width: 1200,
     height: 900,
     child: RunPluginDialog(
+      store: store,
+      runner: runner,
+      input: input,
+      exchangeLabel: 'GET api.example.com/items',
+      timeout: timeout,
+      onClose: () {},
+    ),
+  ),
+);
+
+Widget _viewDialog(
+  PluginStore store,
+  PluginHookRunner runner, {
+  Duration timeout = const Duration(seconds: 2),
+  Map<String, Object?> input = const {
+    'hook': 'view',
+    'exchange': {'method': 'GET', 'status': 200},
+  },
+}) => _wrap(
+  SizedBox(
+    width: 1200,
+    height: 900,
+    child: ViewPluginDialog(
       store: store,
       runner: runner,
       input: input,
@@ -327,6 +352,151 @@ void main() {
     await _settle(tester);
 
     expect(find.byKey(const ValueKey('plugin-run-load-error')), findsOneWidget);
+    expect(find.textContaining('unreadable'), findsOneWidget);
+  });
+
+  testWidgets(
+    'view dialog lists enabled view plugins, auto-runs and copies output',
+    (tester) async {
+      _size(tester);
+      final clipboard = <String>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+            if (call.method == 'Clipboard.setData') {
+              clipboard.add((call.arguments as Map)['text'] as String);
+            }
+            return null;
+          });
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+
+      final store = _MemoryPluginStore([
+        const Plugin(
+          id: 'viewer',
+          name: 'Renderer',
+          description: 'Renders a local card',
+          hooks: ['view'],
+          source: 'async function hook(input) { return "rendered"; }',
+        ),
+        const Plugin(
+          id: 'disabled',
+          name: 'Disabled view',
+          enabled: false,
+          hooks: ['view'],
+          source: 'async function hook() { return "off"; }',
+        ),
+        const Plugin(
+          id: 'exchange-only',
+          name: 'Exchange only',
+          source: 'async function hook() { return "exchange"; }',
+        ),
+      ]);
+      final runner = _FakeRunner()
+        ..result = const HookRunResult.success('rendered preview');
+      await tester.pumpWidget(_viewDialog(store, runner));
+      await _settle(tester);
+
+      expect(
+        find.byKey(const ValueKey('plugin-view-option-viewer')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('plugin-view-option-disabled')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('plugin-view-option-exchange-only')),
+        findsNothing,
+      );
+      expect(runner.calls, 1);
+      expect(runner.lastRequest!.hook, viewHookId);
+      expect(runner.lastRequest!.input['hook'], viewHookId);
+      expect(
+        find.byKey(const ValueKey('plugin-view-local-note')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Local-only'), findsWidgets);
+      expect(find.text('OUTPUT · RENDERER'), findsOneWidget);
+      expect(find.text('rendered preview'), findsOneWidget);
+
+      await _tap(tester, find.byKey(const ValueKey('plugin-view-copy')));
+      expect(clipboard, ['rendered preview']);
+      expect(find.text('Copied'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 1600));
+      expect(find.text('Copied'), findsNothing);
+    },
+  );
+
+  testWidgets('view dialog reruns another plugin and shows runner errors', (
+    tester,
+  ) async {
+    _size(tester);
+    final store = _MemoryPluginStore([
+      const Plugin(
+        id: 'alpha',
+        name: 'Alpha',
+        hooks: ['view'],
+        source: 'async function hook() { return "alpha"; }',
+      ),
+      const Plugin(
+        id: 'beta',
+        name: 'Beta',
+        hooks: ['view'],
+        source: 'async function hook() { return "beta"; }',
+      ),
+    ]);
+    final runner = _FakeRunner()
+      ..result = const HookRunResult.success('alpha output');
+    await tester.pumpWidget(_viewDialog(store, runner));
+    await _settle(tester);
+
+    expect(runner.calls, 1);
+    expect(find.text('alpha output'), findsOneWidget);
+
+    runner.result = const HookRunResult.success('beta output');
+    await _tap(tester, find.byKey(const ValueKey('plugin-view-option-beta')));
+
+    expect(runner.calls, 2);
+    expect(runner.lastRequest!.hook, viewHookId);
+    expect(find.text('beta output'), findsOneWidget);
+    expect(find.text('OUTPUT · BETA'), findsOneWidget);
+
+    runner.result = const HookRunResult.failure('plugin threw: boom');
+    await _tap(tester, find.byKey(const ValueKey('plugin-view-run')));
+
+    expect(find.byKey(const ValueKey('plugin-view-error')), findsOneWidget);
+    expect(find.textContaining('boom'), findsOneWidget);
+  });
+
+  testWidgets('view dialog explains empty and unreadable plugin stores', (
+    tester,
+  ) async {
+    _size(tester);
+    final empty = _MemoryPluginStore([
+      const Plugin(
+        id: 'only-exchange',
+        name: 'Only exchange',
+        source: 'async function hook() { return 1; }',
+      ),
+    ]);
+    await tester.pumpWidget(_viewDialog(empty, _FakeRunner()));
+    await _settle(tester);
+
+    expect(find.byKey(const ValueKey('plugin-view-empty')), findsOneWidget);
+    expect(find.textContaining('Settings → Plugins'), findsOneWidget);
+    expect(find.textContaining('"view"'), findsOneWidget);
+
+    await tester.pumpWidget(_wrap(const SizedBox()));
+    await _settle(tester);
+    final broken = _MemoryPluginStore()..loadError = StateError('unreadable');
+    await tester.pumpWidget(_viewDialog(broken, _FakeRunner()));
+    await _settle(tester);
+    expect(
+      find.byKey(const ValueKey('plugin-view-load-error')),
+      findsOneWidget,
+    );
     expect(find.textContaining('unreadable'), findsOneWidget);
   });
 }

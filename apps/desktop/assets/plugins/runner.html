@@ -2,7 +2,8 @@
 <html>
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; script-src-attr 'none'; style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; navigate-to 'none'; prefetch-src 'none'">
 <title>HTK plugin runner</title>
 <style>
   html, body { margin: 0; background: #0A0B0D; color: #E7E9EC; font: 12px Menlo, monospace; }
@@ -15,7 +16,14 @@
 (function () {
   'use strict';
 
+  // Keep these in step with pluginHookMaxOutputChars / pluginHookDefaultTimeout
+  // in lib/src/plugins/plugin_hook.dart. The Dart side enforces the same caps
+  // again, so a compromised harness cannot grow memory without bound.
   var MAX_OUTPUT = 64 * 1024;
+  var MAX_INPUT = 2 * 1024 * 1024;
+  var MAX_TIME = 5 * 1000;
+
+  var runToken = 0;
 
   function post(message) {
     if (window.HtkPlugins) window.HtkPlugins.postMessage(JSON.stringify(message));
@@ -48,31 +56,74 @@
     return text;
   }
 
-  // Best-effort network lockdown. The CSP already blocks connect-src; these
-  // wrappers make an accidental fetch/XHR fail with a clear local error too.
-  try {
-    window.fetch = function () {
-      return Promise.reject(new Error('Network access is disabled in plugin hooks.'));
+  function blocked(name) {
+    return function () {
+      throw new Error(name + ' is disabled in plugin hooks.');
     };
-  } catch (_) {}
+  }
+
+  function lockdown(name, value) {
+    try {
+      window[name] = value;
+    } catch (_) {}
+  }
+
+  // Best-effort network and navigation lockdown. The CSP already blocks
+  // connect-src/frame-src/worker-src and the WebView navigation delegate
+  // blocks page replacement; these wrappers make an accidental call fail with
+  // a clear local error instead of silently doing nothing (or succeeding on a
+  // platform that ignores part of the CSP).
+  lockdown('fetch', blocked('Network access'));
+  lockdown('WebSocket', blocked('WebSocket'));
+  lockdown('EventSource', blocked('EventSource'));
+  lockdown('WebTransport', blocked('WebTransport'));
+  lockdown('RTCPeerConnection', blocked('WebRTC'));
+  lockdown('Worker', blocked('Workers'));
+  lockdown('SharedWorker', blocked('Shared workers'));
+  lockdown('BroadcastChannel', blocked('BroadcastChannel'));
+  lockdown('open', blocked('Opening windows'));
+
   try {
     if (window.XMLHttpRequest) {
-      window.XMLHttpRequest.prototype.open = function () {
-        throw new Error('Network access is disabled in plugin hooks.');
-      };
+      window.XMLHttpRequest.prototype.open = blocked('Network access');
     }
   } catch (_) {}
   try {
-    window.WebSocket = function () {
-      throw new Error('Network access is disabled in plugin hooks.');
-    };
+    if (navigator.sendBeacon) navigator.sendBeacon = blocked('Network access');
   } catch (_) {}
   try {
-    if (navigator.sendBeacon) {
-      navigator.sendBeacon = function () {
-        throw new Error('Network access is disabled in plugin hooks.');
-      };
+    if (navigator.serviceWorker) {
+      navigator.serviceWorker.register = blocked('Service workers');
     }
+  } catch (_) {}
+  try {
+    if (window.location) {
+      window.location.assign = blocked('Navigation');
+      window.location.replace = blocked('Navigation');
+    }
+  } catch (_) {}
+  try {
+    if (window.HTMLFormElement) {
+      window.HTMLFormElement.prototype.submit = blocked('Form submission');
+      window.HTMLFormElement.prototype.requestSubmit = blocked(
+        'Form submission'
+      );
+    }
+  } catch (_) {}
+  // Links and forms have no purpose in the harness. Capturing the click in the
+  // bubble-less phase stops them before the WebView sees a navigation.
+  try {
+    document.addEventListener('click', function (event) {
+      var target = event.target;
+      while (target && target !== document) {
+        if (target.tagName === 'A' || target.tagName === 'FORM') {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+        target = target.parentNode;
+      }
+    }, true);
   } catch (_) {}
 
   /**
@@ -81,9 +132,24 @@
    *
    * Arguments are passed as JSON-encoded strings so Flutter's
    * `runJavaScript` call is a single plain script with no interpolation.
+   * `timeoutMs` is a harness-side budget; a synchronous infinite loop still
+   * requires Flutter to reload the page.
    */
-  window.runHook = async function (id, source, hookId, inputJson) {
+  window.runHook = async function (id, source, hookId, inputJson, timeoutMs) {
+    var token = ++runToken;
+    function isCurrent() { return token === runToken; }
+    function report(error) {
+      if (isCurrent()) reportError(id, error);
+    }
+    function finish(message) {
+      if (isCurrent()) post(message);
+    }
+
+    var timer;
     try {
+      if (typeof inputJson === 'string' && inputJson.length > MAX_INPUT) {
+        throw new Error('Plugin input is too large.');
+      }
       var input = JSON.parse(inputJson || '{}');
       // Do not let a previous plugin's window.hook leak into this run.
       try { window.hook = undefined; } catch (_) {}
@@ -96,13 +162,12 @@
           '\n//# sourceURL=htk-plugin-' + hookId + '.js'
         );
       } catch (error) {
-        reportError(id, new Error('Plugin source failed to parse: ' + error));
+        report(new Error('Plugin source failed to parse: ' + error));
         return;
       }
       var hook = factory();
       if (typeof hook !== 'function') {
-        reportError(
-          id,
+        report(
           new Error(
             'Plugin must define async function hook(input) ' +
             'or assign window.hook = async (input) => ...'
@@ -110,10 +175,27 @@
         );
         return;
       }
-      var output = await hook(input);
-      post({ type: 'result', id: id, ok: true, output: serialize(output) });
+      var budget =
+        typeof timeoutMs === 'number' && timeoutMs > 0
+          ? Math.min(timeoutMs, MAX_TIME)
+          : MAX_TIME;
+      var deadline = new Promise(function (_, reject) {
+        timer = setTimeout(function () {
+          reject(new Error(
+            'Plugin timed out after ' + (budget / 1000) + ' s.'
+          ));
+        }, budget);
+      });
+      var output = await Promise.race([
+        Promise.resolve().then(function () { return hook(input); }),
+        deadline
+      ]);
+      if (!isCurrent()) return;
+      finish({ type: 'result', id: id, ok: true, output: serialize(output) });
     } catch (error) {
-      reportError(id, error);
+      report(error);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   };
 

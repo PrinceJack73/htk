@@ -40,6 +40,7 @@ import '../src/rules/rules_model.dart';
 import '../src/share/share_report.dart';
 import '../src/platform/app_shell.dart';
 import '../src/platform/macos_system.dart';
+import '../src/plugins/plugin.dart';
 import '../src/plugins/plugin_hook.dart';
 import '../src/plugins/plugin_store.dart';
 import '../src/plugins/webview_plugin_hook_runner.dart';
@@ -78,6 +79,7 @@ import 'plugins_section.dart';
 import 'response_diff_dialog.dart';
 import 'run_plugin_dialog.dart';
 import 'share_report_dialog.dart';
+import 'view_plugin_dialog.dart';
 
 enum _InspectorTab { overview, headers, body, frames, events }
 
@@ -262,6 +264,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   bool _pluginRunOpen = false;
   Map<String, Object?>? _pluginRunInput;
   String _pluginRunLabel = '';
+  PluginHookRunner? _pluginViewRunner;
+  bool _pluginViewOpen = false;
+  Map<String, Object?>? _pluginViewInput;
+  String _pluginViewLabel = '';
   bool _startingDaemon = false;
   bool _restartingDaemon = false;
   String? _restartStatus;
@@ -1259,6 +1265,14 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         onInvoke: () => unawaited(_openRunPlugin()),
       ),
       PaletteAction(
+        id: 'plugins-view',
+        label: 'View with plugin on selected exchange',
+        group: 'Plugins',
+        icon: HtkIcon.search,
+        enabled: source?.selectedExchange != null,
+        onInvoke: () => unawaited(_openViewPlugin()),
+      ),
+      PaletteAction(
         id: 'open-sessions',
         label: 'Open sessions',
         group: 'Sessions',
@@ -1723,6 +1737,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _headerDraft?.dispose();
     unawaited(_pluginRunner?.dispose() ?? Future<void>.value());
     _pluginRunner = null;
+    unawaited(_pluginViewRunner?.dispose() ?? Future<void>.value());
+    _pluginViewRunner = null;
     _api.dispose();
     _source?.removeListener(_onSourceChanged);
     _source?.dispose();
@@ -2382,15 +2398,17 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     });
   }
 
-  /// Open the manual plugin runner for the selected exchange.
+  /// Load the selected exchange's bodies and build the shared redacted input.
   ///
   /// Bodies are best-effort: the runner gets whatever is loaded quickly and
   /// never blocks the dialog on a slow blob. [buildPluginHookInput] redacts
   /// credentials and caps what reaches the hook.
-  Future<void> _openRunPlugin() async {
+  Future<({Map<String, Object?> input, String label})?> _preparePluginInput(
+    String hook,
+  ) async {
     final source = _source;
     final exchange = source?.selectedExchange;
-    if (source == null || exchange == null) return;
+    if (source == null || exchange == null) return null;
 
     if (source.selectedHasRequestBody &&
         source.selectedRequestBodyBytes == null) {
@@ -2410,22 +2428,34 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         // Fall back to the row's existing (possibly empty) body.
       }
     }
-    if (!mounted) return;
+    if (!mounted) return null;
 
     final requestBytes = source.selectedRequestBodyBytes;
     final requestBody = requestBytes == null
         ? null
         : const Utf8Decoder(allowMalformed: true).convert(requestBytes);
-    final input = buildPluginHookInput(
-      exchange: exchange,
-      requestBody: requestBody,
-      responseBody: source.selectedBody ?? exchange.responseBody,
+    return (
+      input: buildPluginHookInput(
+        exchange: exchange,
+        requestBody: requestBody,
+        responseBody: source.selectedBody ?? exchange.responseBody,
+        hook: hook,
+      ),
+      label: '${exchange.method} ${exchange.host}${exchange.path}',
     );
+  }
+
+  /// Open the manual plugin runner for the selected exchange (raw output).
+  Future<void> _openRunPlugin() async {
+    if (_pluginViewOpen) _closeViewPlugin();
+    final prepared = await _preparePluginInput(exchangeHookId);
+    if (prepared == null || !mounted) return;
+
     final runner = _pluginRunner ??=
         widget.pluginHookRunnerFactory?.call() ?? WebViewPluginHookRunner();
     setState(() {
-      _pluginRunInput = input;
-      _pluginRunLabel = '${exchange.method} ${exchange.host}${exchange.path}';
+      _pluginRunInput = prepared.input;
+      _pluginRunLabel = prepared.label;
       _pluginRunner = runner;
       _pluginRunOpen = true;
     });
@@ -2439,6 +2469,34 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     setState(() {
       _pluginRunOpen = false;
       _pluginRunInput = null;
+    });
+  }
+
+  /// Open a read-only custom view for the selected exchange.
+  Future<void> _openViewPlugin() async {
+    if (_pluginRunOpen) _closeRunPlugin();
+    if (_pluginViewOpen) _closeViewPlugin();
+    final prepared = await _preparePluginInput(viewHookId);
+    if (prepared == null || !mounted) return;
+
+    final runner = _pluginViewRunner ??=
+        widget.pluginHookRunnerFactory?.call() ?? WebViewPluginHookRunner();
+    setState(() {
+      _pluginViewInput = prepared.input;
+      _pluginViewLabel = prepared.label;
+      _pluginViewRunner = runner;
+      _pluginViewOpen = true;
+    });
+  }
+
+  void _closeViewPlugin() {
+    final runner = _pluginViewRunner;
+    _pluginViewRunner = null;
+    if (runner != null) unawaited(runner.dispose());
+    if (!mounted) return;
+    setState(() {
+      _pluginViewOpen = false;
+      _pluginViewInput = null;
     });
   }
 
@@ -2930,6 +2988,18 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                   input: _pluginRunInput!,
                   exchangeLabel: _pluginRunLabel,
                   onClose: _closeRunPlugin,
+                ),
+              ),
+            if (_pluginViewOpen &&
+                _pluginViewInput != null &&
+                _pluginViewRunner != null)
+              Positioned.fill(
+                child: ViewPluginDialog(
+                  store: _pluginStore,
+                  runner: _pluginViewRunner!,
+                  input: _pluginViewInput!,
+                  exchangeLabel: _pluginViewLabel,
+                  onClose: _closeViewPlugin,
                 ),
               ),
             if (_mocksOpen)
@@ -3592,6 +3662,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           onContract: _openContractDialog,
           onMock: () => unawaited(_mockSelectedResponse()),
           onRunPlugin: () => unawaited(_openRunPlugin()),
+          onViewPlugin: () => unawaited(_openViewPlugin()),
           onViewJwt: (token) => setState(() {
             _jwtToken = token;
             _jwtOpen = true;
@@ -4966,6 +5037,7 @@ class _OverviewTab extends StatefulWidget {
     this.onContract,
     this.onMock,
     this.onRunPlugin,
+    this.onViewPlugin,
     this.onViewJwt,
     this.onOpenCookieJar,
     this.annotation = ExchangeAnnotation.empty,
@@ -4981,6 +5053,7 @@ class _OverviewTab extends StatefulWidget {
   final VoidCallback? onContract;
   final VoidCallback? onMock;
   final VoidCallback? onRunPlugin;
+  final VoidCallback? onViewPlugin;
   final ValueChanged<JwtToken>? onViewJwt;
   final VoidCallback? onOpenCookieJar;
   final ExchangeAnnotation annotation;
@@ -5103,6 +5176,14 @@ class _OverviewTabState extends State<_OverviewTab> {
                   icon: HtkIcon.play,
                   kind: HtkButtonKind.quiet,
                   onPressed: widget.onRunPlugin,
+                ),
+                const SizedBox(width: HtkSpace.x2),
+                HtkButton(
+                  key: const ValueKey('view-plugin'),
+                  label: 'View with plugin',
+                  icon: HtkIcon.search,
+                  kind: HtkButtonKind.quiet,
+                  onPressed: widget.onViewPlugin,
                 ),
                 const SizedBox(width: HtkSpace.x2),
                 HtkButton(

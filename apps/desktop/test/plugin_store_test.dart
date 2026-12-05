@@ -154,6 +154,26 @@ void main() {
     );
   });
 
+  test('view hooks parse, validate, round-trip and are offered in help', () {
+    const plugin = Plugin(id: 'viewer', name: 'Viewer', hooks: [viewHookId]);
+    expect(validatePlugin(plugin), isNull);
+    const withAll = Plugin(
+      id: 'all',
+      name: 'All',
+      hooks: ['exchange', 'view', 'request', 'response'],
+    );
+    expect(validatePlugin(withAll), isNull);
+    final restored = Plugin.fromJson(plugin.toJson());
+    expect(restored, isNotNull);
+    expect(restored!.hooks, ['view']);
+    expect(restored.supports(viewHookId), isTrue);
+    expect(parsePluginHooks(' View, exchange\nview '), ['view', 'exchange']);
+    expect(
+      validatePlugin(plugin.copyWith(hooks: const ['views'])),
+      allOf(contains('Unknown hook'), contains('view')),
+    );
+  });
+
   test('unknown stored hooks survive so a newer file is not destroyed', () {
     final plugin = Plugin.fromJson({
       'id': 'future',
