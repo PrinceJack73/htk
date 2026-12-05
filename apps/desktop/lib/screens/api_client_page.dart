@@ -2345,6 +2345,19 @@ class _ApiClientPageState extends State<ApiClientPage> {
             key: const ValueKey('api-auth-inherit-note'),
             style: HtkType.body.copyWith(color: c.textSecondary),
           ),
+          if (inherited?.type == ApiAuthType.oauth2 &&
+              inherited?.oauthLastRefreshAt != null)
+            Padding(
+              padding: const EdgeInsets.only(top: HtkSpace.x1),
+              child: Text(
+                _oauthRefreshSummary(inherited!),
+                key: const ValueKey('api-auth-oauth-inherited-last-refresh'),
+                style: HtkType.body.copyWith(
+                  color: c.textTertiary,
+                  fontSize: 11,
+                ),
+              ),
+            ),
         ],
         if (draft.auth.type == ApiAuthType.none)
           Text(
@@ -2530,6 +2543,15 @@ class _ApiClientPageState extends State<ApiClientPage> {
               style: HtkType.body.copyWith(color: c.textTertiary),
             ),
           ],
+          if (draft.auth.oauthLastRefreshAt != null)
+            Padding(
+              padding: const EdgeInsets.only(top: HtkSpace.x1),
+              child: Text(
+                _oauthRefreshSummary(draft.auth),
+                key: const ValueKey('api-auth-oauth-last-refresh'),
+                style: HtkType.body.copyWith(color: c.textTertiary),
+              ),
+            ),
           const SizedBox(height: HtkSpace.x2),
           Text(
             'The token is requested on Send with the form-urlencoded '
@@ -2539,6 +2561,15 @@ class _ApiClientPageState extends State<ApiClientPage> {
         ],
       ],
     );
+  }
+
+  static String _oauthRefreshSummary(ApiAuth auth) {
+    final refreshed = _formatCommentTime(auth.oauthLastRefreshAt!);
+    final expires = auth.oauthAccessTokenExpiresAt;
+    return expires == null
+        ? 'Last token refresh: $refreshed.'
+        : 'Last token refresh: $refreshed · access token expires '
+              '${_formatCommentTime(expires)}.';
   }
 
   static String _authLabel(ApiAuthType type) => switch (type) {
@@ -2715,6 +2746,20 @@ class _ApiClientPageState extends State<ApiClientPage> {
           value: settings.cookies,
           onChanged: (value) =>
               _mutate((draft) => draft.spec.settings.cookies = value),
+        ),
+        _toggleRow(
+          key: const ValueKey('api-attach-local-cookies'),
+          label: 'Attach local cookie jar',
+          value: settings.attachLocalCookieJar,
+          onChanged: (value) => _mutate(
+            (draft) => draft.spec.settings.attachLocalCookieJar = value,
+          ),
+        ),
+        Text(
+          'Adds active cookies from ~/.htk/cookies.json when the request has '
+          'no Cookie header. Off by default; explicit Cookie headers win.',
+          key: const ValueKey('api-attach-local-cookies-note'),
+          style: HtkType.body.copyWith(color: c.textTertiary, fontSize: 11),
         ),
         const SizedBox(height: HtkSpace.x1),
         Row(

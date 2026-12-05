@@ -294,6 +294,8 @@ class ApiAuth {
     this.oauthScope = '',
     this.oauthGrant = ApiOAuth2Grant.clientCredentials,
     this.oauthRefreshToken = '',
+    this.oauthLastRefreshAt,
+    this.oauthAccessTokenExpiresAt,
   });
 
   ApiAuthType type;
@@ -319,6 +321,12 @@ class ApiAuth {
   /// stored with the other OAuth auth fields in the collection document (the
   /// same path already used for the client secret), never in diagnostics.
   String oauthRefreshToken;
+
+  /// Safe, non-secret OAuth bookkeeping shown in the auth editor. The access
+  /// token itself is never persisted; only when it was refreshed and when it
+  /// expires.
+  DateTime? oauthLastRefreshAt;
+  DateTime? oauthAccessTokenExpiresAt;
 
   bool get isConfigured => switch (type) {
     ApiAuthType.inherit => false,
@@ -359,6 +367,8 @@ class ApiAuth {
     oauthScope: oauthScope,
     oauthGrant: oauthGrant,
     oauthRefreshToken: oauthRefreshToken,
+    oauthLastRefreshAt: oauthLastRefreshAt,
+    oauthAccessTokenExpiresAt: oauthAccessTokenExpiresAt,
   );
 
   Map<String, dynamic> toJson() => {
@@ -378,6 +388,12 @@ class ApiAuth {
     'oauth_scope': oauthScope,
     'oauth_grant': oauthGrant.name,
     'oauth_refresh_token': oauthRefreshToken,
+    if (oauthLastRefreshAt != null)
+      'oauth_last_refresh_at': oauthLastRefreshAt!.toUtc().toIso8601String(),
+    if (oauthAccessTokenExpiresAt != null)
+      'oauth_access_token_expires_at': oauthAccessTokenExpiresAt!
+          .toUtc()
+          .toIso8601String(),
   };
 
   /// The daemon `auth` object. Only Digest is passed through: Basic, Bearer
@@ -479,6 +495,12 @@ class ApiAuth {
                 : field('grant_type'))
             .toLowerCase()
             .replaceAll('_', '');
+    DateTime? oauthTime(String key) {
+      final raw = map[key];
+      if (raw == null) return null;
+      return DateTime.tryParse('$raw')?.toUtc();
+    }
+
     return ApiAuth(
       type: parsed ?? ApiAuthType.none,
       username: field('username'),
@@ -503,6 +525,8 @@ class ApiAuth {
         'oauth_refresh_token',
         aliases: const ['refresh_token'],
       ),
+      oauthLastRefreshAt: oauthTime('oauth_last_refresh_at'),
+      oauthAccessTokenExpiresAt: oauthTime('oauth_access_token_expires_at'),
     );
   }
 }
@@ -876,6 +900,7 @@ class ApiSettings {
     this.httpVersion = 'auto',
     this.verifyTls = true,
     this.cookies = true,
+    this.attachLocalCookieJar = false,
   });
 
   int timeoutMs;
@@ -887,6 +912,11 @@ class ApiSettings {
   /// Per-request cookie jar (daemon-side), on by default.
   bool cookies;
 
+  /// Opt-in: attach cookies from the local `~/.htk/cookies.json` jar when the
+  /// request does not already carry a Cookie header. Off by default and
+  /// never sent to the daemon (the header is added before the request).
+  bool attachLocalCookieJar;
+
   ApiSettings copy() => ApiSettings(
     timeoutMs: timeoutMs,
     followRedirects: followRedirects,
@@ -894,9 +924,10 @@ class ApiSettings {
     httpVersion: httpVersion,
     verifyTls: verifyTls,
     cookies: cookies,
+    attachLocalCookieJar: attachLocalCookieJar,
   );
 
-  /// The exact RequestSpec settings object.
+  /// The exact RequestSpec settings object sent to the daemon.
   Map<String, dynamic> toJson() => {
     'timeout_ms': timeoutMs,
     'follow_redirects': followRedirects,
@@ -904,6 +935,13 @@ class ApiSettings {
     'http_version': httpVersion,
     'verify_tls': verifyTls,
     'cookies': cookies,
+  };
+
+  /// Collection/export form. `attach_local_cookie_jar` is UI-only, so older
+  /// readers default it to false and the daemon never sees it.
+  Map<String, dynamic> toStorageJson() => {
+    ...toJson(),
+    'attach_local_cookie_jar': attachLocalCookieJar,
   };
 
   ApiSettings resolveStrings(String Function(String) resolve) {
@@ -936,6 +974,10 @@ class ApiSettings {
       httpVersion: resolved,
       verifyTls: _bool(map['verify_tls'] ?? map['verifyTls'], true),
       cookies: _bool(map['cookies'], true),
+      attachLocalCookieJar: _bool(
+        map['attach_local_cookie_jar'] ?? map['attachLocalCookieJar'],
+        false,
+      ),
     );
   }
 }
@@ -1066,7 +1108,7 @@ class ApiRequestSpec {
     'url': url,
     'headers': [for (final header in headers) header.toJson()],
     'body': body.toJson(),
-    'settings': settings.toJson(),
+    'settings': settings.toStorageJson(),
   };
 
   /// The daemon contract: no UI-only `enabled` flag on headers.

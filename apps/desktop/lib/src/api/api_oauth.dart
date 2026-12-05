@@ -20,13 +20,44 @@ class OAuth2Exception implements Exception {
   String toString() => 'OAuth2Exception: $message';
 }
 
-class _CachedToken {
-  _CachedToken(this.headerValue, this.expiresAt);
+/// One successful token response.
+///
+/// [refreshToken] is only set when the token endpoint returned a rotated
+/// refresh token. [expiresAt] is the advertised expiry in the provider clock's
+/// time zone; both are safe metadata for the auth editor. The access token
+/// itself stays in memory and is never written to the collection document.
+class OAuth2Token {
+  const OAuth2Token({
+    required this.accessToken,
+    required this.headerValue,
+    required this.issuedAt,
+    this.refreshToken,
+    this.tokenType = 'Bearer',
+    this.scope = '',
+    this.expiresAt,
+  });
 
+  final String accessToken;
   final String headerValue;
-  final DateTime expiresAt;
 
-  bool isValid(DateTime now) => now.isBefore(expiresAt);
+  /// When this token was actually exchanged. Reused for cached tokens so a
+  /// caller can record an accurate last-refresh time without a new request.
+  final DateTime issuedAt;
+
+  /// A refresh token returned by the token endpoint, if it rotated one.
+  final String? refreshToken;
+  final String tokenType;
+  final String scope;
+  final DateTime? expiresAt;
+}
+
+class _CachedToken {
+  _CachedToken(this.token, this.validUntil);
+
+  final OAuth2Token token;
+  final DateTime validUntil;
+
+  bool isValid(DateTime now) => now.isBefore(validUntil);
 }
 
 /// Sends one token request and returns the daemon response.
@@ -48,13 +79,13 @@ class OAuth2TokenProvider {
   /// Number of real token requests (cache misses); useful in tests.
   int requestCount = 0;
 
-  String _cacheKey(ApiAuth auth) => [
+  String _cacheKey(ApiAuth auth, {String? refreshToken}) => [
     auth.oauthTokenUrl,
     auth.oauthClientId,
     auth.oauthClientSecret,
     auth.oauthScope,
     auth.oauthGrant.name,
-    auth.oauthRefreshToken,
+    refreshToken ?? auth.oauthRefreshToken,
     auth.username,
     auth.password,
   ].join('\u0000');
@@ -62,7 +93,15 @@ class OAuth2TokenProvider {
   void clearCache() => _cache.clear();
 
   /// Return a ready `Authorization` header value (`Bearer …`).
-  Future<String> obtain(ApiAuth auth, {bool forceRefresh = false}) async {
+  Future<String> obtain(ApiAuth auth, {bool forceRefresh = false}) async =>
+      (await obtainToken(auth, forceRefresh: forceRefresh)).headerValue;
+
+  /// Exchange (or reuse) a token and expose the rotated refresh token and
+  /// expiry so the caller can persist the non-secret metadata.
+  Future<OAuth2Token> obtainToken(
+    ApiAuth auth, {
+    bool forceRefresh = false,
+  }) async {
     if (auth.oauthTokenUrl.trim().isEmpty) {
       throw OAuth2Exception('OAuth 2.0 token URL is empty.');
     }
@@ -73,7 +112,7 @@ class OAuth2TokenProvider {
     final key = _cacheKey(auth);
     final cached = _cache[key];
     if (!forceRefresh && cached != null && cached.isValid(_clock())) {
-      return cached.headerValue;
+      return cached.token;
     }
 
     final form = <String, String>{
@@ -152,22 +191,53 @@ class OAuth2TokenProvider {
     final prefix = type is String && type.isNotEmpty ? type : 'Bearer';
     final headerValue = '$prefix $accessToken';
 
+    final rotated = decoded['refresh_token'];
+    final refreshToken = rotated is String && rotated.isNotEmpty
+        ? rotated
+        : null;
+    final scope = decoded['scope'];
+    final issuedAt = _clock();
+
     final expiresIn = decoded['expires_in'];
     final seconds = expiresIn is num
         ? expiresIn.toInt()
         : int.tryParse('$expiresIn');
+    DateTime? expiresAt;
     if (seconds != null && seconds > 0) {
+      expiresAt = issuedAt.add(Duration(seconds: seconds));
       final skew = cacheSkew.inSeconds;
       final lifetime = seconds - (skew < seconds ? skew : 0);
-      _cache[key] = _CachedToken(
-        headerValue,
-        _clock().add(Duration(seconds: lifetime)),
+      final token = OAuth2Token(
+        accessToken: accessToken,
+        headerValue: headerValue,
+        issuedAt: issuedAt,
+        refreshToken: refreshToken,
+        tokenType: prefix,
+        scope: scope is String ? scope : '',
+        expiresAt: expiresAt,
       );
+      final entry = _CachedToken(
+        token,
+        issuedAt.add(Duration(seconds: lifetime)),
+      );
+      _cache[key] = entry;
+      // A rotated refresh token changes the auth cache key. Keep the new
+      // entry reachable for callers that have not written the token back yet.
+      final rotatedKey = _cacheKey(auth, refreshToken: refreshToken);
+      if (rotatedKey != key) _cache[rotatedKey] = entry;
     } else {
       // No expiry advertisement: do not cache a token indefinitely.
       _cache.remove(key);
     }
-    return headerValue;
+    return OAuth2Token(
+      accessToken: accessToken,
+      headerValue: headerValue,
+      issuedAt: issuedAt,
+      refreshToken: refreshToken,
+      tokenType: prefix,
+      scope: scope is String ? scope : '',
+      expiresAt: expiresAt,
+    );
   }
 
   static String _snippet(String text) {

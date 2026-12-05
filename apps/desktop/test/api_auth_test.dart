@@ -221,6 +221,62 @@ void main() {
       expect(body, isNot(contains('password=')));
     });
 
+    test('a refresh response exposes rotation, expiry and cache migration', () async {
+      final now = DateTime.utc(2026, 1, 1, 12);
+      final provider = OAuth2TokenProvider(
+        clock: () => now,
+        send: (_) async => _jsonResponse({
+          'access_token': 'access-2',
+          'token_type': 'Bearer',
+          'expires_in': 600,
+          'refresh_token': 'refresh-2',
+          'scope': 'read write',
+        }),
+      );
+      final auth = ApiAuth(
+        type: ApiAuthType.oauth2,
+        oauthTokenUrl: 'https://auth.test/token',
+        oauthClientId: 'client',
+        oauthClientSecret: 'secret',
+        oauthGrant: ApiOAuth2Grant.refreshToken,
+        oauthRefreshToken: 'refresh-1',
+      );
+
+      final token = await provider.obtainToken(auth);
+      expect(token.accessToken, 'access-2');
+      expect(token.headerValue, 'Bearer access-2');
+      expect(token.refreshToken, 'refresh-2');
+      expect(token.scope, 'read write');
+      expect(token.issuedAt, now);
+      expect(token.expiresAt, now.add(const Duration(minutes: 10)));
+
+      // The response is cached under the rotated key too, so writing the new
+      // refresh token into the auth document does not force a second exchange.
+      final rotatedAuth = auth.copy()..oauthRefreshToken = 'refresh-2';
+      final cached = await provider.obtainToken(rotatedAuth);
+      expect(cached.accessToken, 'access-2');
+      expect(cached.issuedAt, now);
+      expect(provider.requestCount, 1);
+      expect(auth.oauthRefreshToken, 'refresh-1');
+    });
+
+    test('a response without a refresh token leaves rotation empty', () async {
+      final provider = OAuth2TokenProvider(
+        send: (_) async =>
+            _jsonResponse({'access_token': 'abc', 'expires_in': 60}),
+      );
+      final auth = ApiAuth(
+        type: ApiAuthType.oauth2,
+        oauthTokenUrl: 'https://auth.test/token',
+        oauthClientId: 'client',
+        oauthGrant: ApiOAuth2Grant.refreshToken,
+        oauthRefreshToken: 'refresh-1',
+      );
+      final token = await provider.obtainToken(auth);
+      expect(token.refreshToken, isNull);
+      expect(token.expiresAt, isNotNull);
+    });
+
     test('refresh token grant requires a refresh token', () async {
       final provider = OAuth2TokenProvider(
         send: (_) async => _jsonResponse({'access_token': 'never'}),
@@ -252,6 +308,8 @@ void main() {
         oauthScope: 'read write',
         oauthGrant: ApiOAuth2Grant.refreshToken,
         oauthRefreshToken: 'refresh-1',
+        oauthLastRefreshAt: DateTime.utc(2026, 1, 1, 12),
+        oauthAccessTokenExpiresAt: DateTime.utc(2026, 1, 1, 12, 10),
       );
       final parsed = ApiAuth.fromJson(auth.toJson());
       expect(parsed.type, ApiAuthType.oauth2);
@@ -261,6 +319,11 @@ void main() {
       expect(parsed.oauthScope, 'read write');
       expect(parsed.oauthGrant, ApiOAuth2Grant.refreshToken);
       expect(parsed.oauthRefreshToken, 'refresh-1');
+      expect(parsed.oauthLastRefreshAt, DateTime.utc(2026, 1, 1, 12));
+      expect(
+        parsed.oauthAccessTokenExpiresAt,
+        DateTime.utc(2026, 1, 1, 12, 10),
+      );
       expect(parsed.isConfigured, isTrue);
     });
 

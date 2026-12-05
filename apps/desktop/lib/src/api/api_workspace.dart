@@ -12,6 +12,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import '../app_version.dart';
+import '../auth/cookie_jar.dart';
 import '../daemon/htk_client.dart';
 import '../proto/htk.pb.dart' hide ApiHistoryEntry;
 import '../share/team_bundle.dart';
@@ -60,8 +61,10 @@ class ApiWorkspaceController extends ChangeNotifier {
     SecretStore? secretStore,
     ApiEnvironmentStore? environmentStore,
     OAuth2TokenProvider? oauthTokens,
+    CookieJarStore? cookieJarStore,
   }) : secretStore = secretStore ?? MemorySecretStore(),
-       environmentStore = environmentStore ?? ApiEnvironmentStore() {
+       environmentStore = environmentStore ?? ApiEnvironmentStore(),
+       cookieJarStore = cookieJarStore ?? CookieJarStore() {
     oauth = oauthTokens ?? OAuth2TokenProvider(send: _sendOAuthDocument);
   }
 
@@ -88,6 +91,10 @@ class ApiWorkspaceController extends ChangeNotifier {
   /// Keychain (macOS) or the injected in-memory store elsewhere.
   final SecretStore secretStore;
   final ApiEnvironmentStore environmentStore;
+
+  /// Local capture cookie jar. Tests inject a temp file; production uses
+  /// `~/.htk/cookies.json`.
+  final CookieJarStore cookieJarStore;
   late final OAuth2TokenProvider oauth;
 
   /// Environments and workspace globals, loaded from `~/.htk` independently of
@@ -596,13 +603,18 @@ class ApiWorkspaceController extends ChangeNotifier {
     );
     String? oauthHeader;
     if (effectiveAuth.type == ApiAuthType.oauth2) {
-      oauthHeader = await oauth.obtain(effectiveAuth);
+      final token = await oauth.obtainToken(effectiveAuth);
+      oauthHeader = token.headerValue;
+      await _persistOAuthToken(draft, collection, token);
     }
-    final document = resolved.toSendJson(
+    var document = resolved.toSendJson(
       collection: collection,
       oauthToken: oauthHeader,
       resolvedAuth: effectiveAuth,
     );
+    if (resolved.spec.settings.attachLocalCookieJar) {
+      document = await _attachLocalCookies(document);
+    }
     final warnings = <String>[
       ...scope.warnings,
       if (draft.spec.body.hasInvalidGraphqlVariables)
@@ -614,6 +626,81 @@ class ApiWorkspaceController extends ChangeNotifier {
       _notify();
     }
     return document;
+  }
+
+  /// Persist the safe parts of a token response. A rotated refresh token goes
+  /// back into the same auth document as the configured one; the short-lived
+  /// access token stays in the provider cache and is never written to disk.
+  Future<void> _persistOAuthToken(
+    ApiRequest draft,
+    ApiCollection collection,
+    OAuth2Token token,
+  ) async {
+    final requestOwnsAuth = draft.auth.type == ApiAuthType.oauth2;
+    final target = requestOwnsAuth ? draft.auth : collection.auth;
+    if (target.type != ApiAuthType.oauth2) return;
+
+    var changed = false;
+    final rotated = token.refreshToken;
+    if (rotated != null &&
+        rotated.isNotEmpty &&
+        target.oauthRefreshToken != rotated) {
+      target.oauthRefreshToken = rotated;
+      changed = true;
+    }
+    if (target.oauthLastRefreshAt != token.issuedAt) {
+      target.oauthLastRefreshAt = token.issuedAt;
+      changed = true;
+    }
+    if (target.oauthAccessTokenExpiresAt != token.expiresAt) {
+      target.oauthAccessTokenExpiresAt = token.expiresAt;
+      changed = true;
+    }
+    if (!changed) return;
+
+    if (requestOwnsAuth) {
+      _drafts[draft.id] = draft;
+      final stored = collection.findRequest(draft.id);
+      if (stored != null && !identical(stored, draft)) {
+        stored.auth.oauthRefreshToken = target.oauthRefreshToken;
+        stored.auth.oauthLastRefreshAt = target.oauthLastRefreshAt;
+        stored.auth.oauthAccessTokenExpiresAt =
+            target.oauthAccessTokenExpiresAt;
+      }
+    }
+
+    if (!_savedJson.containsKey(collection.id)) {
+      _notify();
+      return;
+    }
+    await saveCollection(collection);
+  }
+
+  /// Add the local jar's active cookies to the outgoing document when the
+  /// request opted in and has not supplied its own Cookie header.
+  Future<Map<String, dynamic>> _attachLocalCookies(
+    Map<String, dynamic> document,
+  ) async {
+    final target = document['url'];
+    final host = target is String ? (Uri.tryParse(target)?.host ?? '') : '';
+    if (host.isEmpty) return document;
+    final headers = document['headers'];
+    if (headers is! List) return document;
+    final hasCookie = headers.any((header) {
+      if (header is! Map) return false;
+      return '${header['name']}'.trim().toLowerCase() == 'cookie';
+    });
+    if (hasCookie) return document;
+    final cookies = await cookieJarStore.load();
+    final value = cookieHeaderValue(activeJarCookies(cookies, host));
+    if (value.isEmpty) return document;
+    return {
+      ...document,
+      'headers': [
+        ...headers,
+        {'name': 'Cookie', 'value': value},
+      ],
+    };
   }
 
   Future<ApiResponseView> _sendOAuthDocument(String document) async {
