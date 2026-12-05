@@ -17,10 +17,12 @@ tokio-stream = { version = "0.1", features = ["net"] }
 tower = { version = "0.4", features = ["util"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 async-stream = "0.3"
+axum = { version = "0.7", default-features = false, features = ["http1", "json", "tokio"] }
 bytes.workspace = true
 chrono.workspace = true
 anyhow.workspace = true
 base64 = "0.22"
+rand = "0.8"
 tokio.workspace = true
 clap.workspace = true
 serde.workspace = true
@@ -29,6 +31,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 h2.workspace = true
 h3.workspace = true
 h3-quinn.workspace = true

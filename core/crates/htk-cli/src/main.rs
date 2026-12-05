@@ -19,6 +19,7 @@ use tracing_subscriber::{fmt, EnvFilter};
 mod daemon;
 mod remote;
 mod settings;
+mod share_server;
 mod system_proxy;
 
 /// Default breakpoint wait, shared with `htk_core::pause::PAUSE_TIMEOUT`.
@@ -400,6 +401,41 @@ enum Command {
         /// Session display name (defaults to "HAR import").
         #[arg(long)]
         name: Option<String>,
+    },
+
+    /// Serve encrypted team bundles for teammates (self-hosted relay).
+    ///
+    /// Payloads are client-side encrypted; this server only stores opaque
+    /// envelopes. Terminate TLS at a reverse proxy in front of it.
+    #[command(after_help = "HTTP API:
+  POST   /v1/bundles        upload an envelope (bearer token when configured)
+  GET    /s/{id}            download by capability link
+  GET    /v1/bundles/{id}   download by id
+  DELETE /v1/bundles/{id}   delete (bearer token when configured)
+  GET    /healthz           health check
+
+The listener speaks plain HTTP. Run it behind a TLS-terminating reverse
+proxy; the bundle payload itself is already encrypted by the client, so the
+server never sees collection contents or the passphrase.
+Set HTK_SHARE_TOKEN instead of --token to keep the token out of shell history.")]
+    ShareServer {
+        /// Address to listen on.
+        #[arg(long, default_value = "0.0.0.0:8787")]
+        listen: SocketAddr,
+        /// Directory for stored bundles.
+        #[arg(long, default_value = "~/.htk/share")]
+        data: String,
+        /// Days before an uploaded bundle expires.
+        #[arg(long, default_value_t = 7)]
+        ttl_days: u64,
+        /// Bearer token required for upload and delete (GET-by-link stays
+        /// capability-based). Prefer the HTK_SHARE_TOKEN environment variable
+        /// to keep the token out of shell history.
+        #[arg(long, env = "HTK_SHARE_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// Largest accepted envelope in bytes.
+        #[arg(long, default_value_t = 4 * 1024 * 1024)]
+        max_bytes: usize,
     },
 }
 
@@ -984,6 +1020,17 @@ async fn main() -> Result<()> {
                 session.request_count, session.name, session.id
             );
             Ok(())
+        }
+        Command::ShareServer {
+            listen,
+            data,
+            ttl_days,
+            token,
+            max_bytes,
+        } => {
+            let config =
+                share_server::ShareConfig::new(listen, expand(data), ttl_days, token, max_bytes)?;
+            share_server::run(config).await
         }
         Command::Replay {
             socket,
@@ -2582,5 +2629,73 @@ mod tests {
         assert_eq!(value["status"], 0);
         assert_eq!(value["error"], "request timed out");
         assert!(failed.is_transport_error());
+    }
+
+    // -- htk share-server ---------------------------------------------------
+
+    fn share_config(args: &[&str]) -> Result<share_server::ShareConfig> {
+        let cli = Cli::try_parse_from(args).expect("parse");
+        match cli.command {
+            Command::ShareServer {
+                listen,
+                data,
+                ttl_days,
+                token,
+                max_bytes,
+            } => share_server::ShareConfig::new(listen, expand(data), ttl_days, token, max_bytes),
+            _ => panic!("expected a share-server command"),
+        }
+    }
+
+    #[test]
+    fn share_server_defaults_are_safe() {
+        let config = share_config(&["htk", "share-server"]).expect("config");
+        assert_eq!(config.listen, "0.0.0.0:8787".parse().expect("listen"));
+        assert_eq!(
+            config.data_dir,
+            home_dir().expect("home").join(".htk/share")
+        );
+        assert_eq!(config.ttl, Duration::from_secs(7 * 86_400));
+        assert_eq!(config.token, None);
+        assert_eq!(config.max_bytes, 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn share_server_accepts_flags() {
+        let config = share_config(&[
+            "htk",
+            "share-server",
+            "--listen",
+            "127.0.0.1:9000",
+            "--data",
+            "/tmp/htk-share",
+            "--ttl-days",
+            "30",
+            "--token",
+            "  relay-secret  ",
+            "--max-bytes",
+            "1024",
+        ])
+        .expect("config");
+        assert_eq!(config.listen, "127.0.0.1:9000".parse().expect("listen"));
+        assert_eq!(config.data_dir, PathBuf::from("/tmp/htk-share"));
+        assert_eq!(config.ttl, Duration::from_secs(30 * 86_400));
+        assert_eq!(config.token.as_deref(), Some("relay-secret"));
+        assert_eq!(config.max_bytes, 1024);
+    }
+
+    #[test]
+    fn share_server_rejects_unusable_values() {
+        assert!(share_config(&["htk", "share-server", "--ttl-days", "0"]).is_err());
+        assert!(share_config(&["htk", "share-server", "--max-bytes", "0"]).is_err());
+        assert!(share_config(&["htk", "share-server", "--token", "   "]).is_err());
+        assert!(
+            share_config(&["htk", "share-server", "--ttl-days", "18446744073709551615"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["htk", "share-server", "--listen", "not-an-address"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["htk", "share-server", "--ttl-days", "nope"]).is_err());
+        assert!(Cli::try_parse_from(["htk", "share-server", "--max-bytes"]).is_err());
     }
 }
