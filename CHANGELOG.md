@@ -3,6 +3,23 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.13] — 2026-12-05
+
+### Desktop
+
+- **OAuth rotation + cookie jar:** rotated refresh tokens and expiry metadata
+  persist without storing access tokens; requests can opt into automatic local
+  cookie-jar attachment when no explicit Cookie header exists.
+- **Conditional breakpoints:** pause rules can match URL, headers, body and
+  response status; non-matching pauses auto-continue on the desktop.
+- **Stateful mocks:** rules support cyclic response sequences with per-response
+  status, headers and body, advanced safely by the Rust rules engine.
+- **Plugin custom views:** a `view` hook renders selectable, copyable plugin
+  output for the selected exchange; the WebView harness is tighter but remains
+  best-effort isolation.
+
+Streaming edge cases, cloud team sharing and hard sandboxing remain deferred.
+
 ## [0.10.12] — 2026-12-05
 
 ### Desktop

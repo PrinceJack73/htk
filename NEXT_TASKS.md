@@ -49,8 +49,13 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
 - [x] **5a. Mock responses from captures** — implemented 2026-12-01.
   Capture → **Mock** creates a persistent mock, applies it through the daemon
   rules, and exposes a Mocks panel with toggles/delete/apply.
-- [ ] **5b. Advanced mocks** — deferred: OpenAPI/HAR generation, stateful and
-  conditional responses, headless CI mock server.
+- [x] **5b. Stateful mocks** — implemented 2026-12-05.
+- [x] **Conditional breakpoints** — implemented 2026-12-05.
+  Pause rules can match headers, bodies, URL and response status; non-matching
+  pauses auto-continue on the desktop. The daemon still pauses briefly.
+  Rules can define a cyclic `mock_sequence` with per-response status, headers and
+  body; the Rust rules engine advances a per-rule cursor safely. OpenAPI/HAR
+  generation and a headless CI mock server remain deferred.
 - [x] **6. Request chaining and collections** — already implemented; added
   JUnit XML and SARIF 2.1.0 report exports for CI (2026-12-01).
 - [x] **7a. Browser/DevTools import** — implemented 2026-12-01.
@@ -62,11 +67,10 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
   folders, requests, environments and common auth with warnings.
 - [x] **8a. JWT/session inspection** — implemented 2026-12-01.
   JWT decode/expiry/claims and request/response cookie attributes in Overview.
-- [x] **8b. Cookie-jar editing and OAuth refresh grant** — implemented 2026-12-04.
-  A persisted `~/.htk/cookies.json` jar supports host/all views, add/edit/delete,
-  import from captured Cookie/Set-Cookie headers, copy as a Cookie header and
-  prefill captured API drafts. OAuth auth gains a refresh-token grant. Automatic
-  token rotation remains deferred.
+- [x] **8b. Cookie jar and OAuth rotation** — implemented 2026-12-05.
+  The local jar supports host/all views, editing, capture import and an opt-in
+  per-request auto-attach when no Cookie header exists. OAuth persists rotated
+  refresh tokens without storing access tokens.
 - [x] **9a. Notes & tags** — implemented 2026-12-01.
   Per-request note and tag editor persisted in `~/.htk/annotations.json`;
   saved views already existed.
@@ -120,8 +124,10 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
   The API Settings tab selects enabled request/response hooks per request; the
   sandboxed runner transforms the outgoing document and the response before
   assertions/display, with bounded output and clear errors.
-- [ ] **Plugin exporters, views and stronger sandbox** — deferred. Custom export
-  formats/views and a hard sandbox boundary remain follow-ups.
+- [x] **Plugin custom views and sandbox hardening** — implemented 2026-12-05.
+  A `view` hook renders plugin output for a selected exchange, with Copy and
+  local-only labelling; the WebView harness has a tighter best-effort sandbox.
+- [ ] **Plugin exporters and hard sandbox boundary** — deferred.
 - [x] **Portable request comments** — implemented 2026-12-04.
   API requests carry author/time comments through collection and Postman
   export/import, and share reports can include a redacted Team comments section.

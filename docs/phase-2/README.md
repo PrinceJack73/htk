@@ -55,6 +55,10 @@ flows.
 | Plugin registry + JS hooks | **Settings → Plugins** and `⌘K → Manage plugins` store plugins in `~/.htk/plugins.json` with name, description, enabled state, hook ids and JavaScript source. **Run plugin on selected exchange** passes a redacted, bounded JSON input (method/URL/status/headers/body previews) to an `exchange` hook inside a bundled WebView harness; output, errors and timeouts are shown. The API Settings tab can also opt a request into enabled `request`/`response` hooks: transforms run in order against the real request document and response before assertions/display, with bounded bodies/output and clear errors. The sandbox is best-effort, not a security boundary. |
 | Encrypted team bundles | the API page **Team bundle** action exports all or selected collections (including comments) as a password-protected local file. AES-GCM-256 with PBKDF2-HMAC-SHA256, random salt/nonce, no plaintext collection names or comments in the envelope; import previews names/counts, decrypts with a passphrase and renames colliding ids. Bundles omit environments, globals, history, cookies and Keychain secrets; cloud sync/links remain deferred. |
 | Team comments | API requests have a **Comments** tab with author/time entries that survive collection and Postman export/import. Share reports can include a redacted **Team comments** section. There is no cloud sync or encrypted link yet. |
+| Conditional breakpoints | pause rules can add URL/header/body conditions and response status ranges. The desktop evaluates them against paused requests/responses, auto-continues non-matches and leaves matching pauses in the Paused panel; conditions are stored in `~/.htk/pause_conditions.json` so the daemon rule JSON stays compatible. The daemon still pauses briefly before desktop auto-resume. |
+| Stateful mocks | rules can define a cyclic response sequence with per-response status, headers and body; a concurrency-safe per-rule cursor advances on each match and resets on rule reload. Single mocks remain the fallback. |
+| Plugin custom views | a `view` hook renders plugin output for the selected exchange in a selectable, copyable local-only panel. The WebView harness CSP/navigation/network restrictions are tightened, but remain best-effort isolation for user-authored code. |
+| OAuth rotation & cookie jar | OAuth persists rotated refresh-token values and refresh/expiry metadata without storing access tokens. Requests can opt into attaching active local-jar cookies when no explicit Cookie header exists. |
 | gRPC client/bidi streaming | the API tab's **gRPC bidi** composer supports client-streaming and bidirectional calls. It sends multiple schema-encoded, framed messages, supports half-close, and renders headers, sent/received messages, trailers, status, byte counts and errors. The daemon adds `BidiApiRequest` with h2 request streaming; redirects, compression and h3 remain deferred. |
 | Insomnia import | the API import actions accept Insomnia v4 JSON exports, mapping workspaces, folders, requests, base environments, headers/params, bodies and common auth into a new collection with warnings for lossy fields. Secret-like environment values are omitted. |
 | GraphQL persisted queries | the GraphQL body accepts an Apollo-style persisted-query SHA-256 id; when present the request sends an `extensions.persistedQuery` envelope instead of the full query text. Recursive schema validation remains deferred. |
@@ -189,11 +193,11 @@ offer code/link/QR, expiry and refresh, revoke confirmation, offline/error state
 segmentation, scope precedence, recursive/secret resolution, the controller's span styles and the
 Monaco payload live in `test/api_variable_text_test.dart`; builder highlighting, hover bubbles,
 masked secrets, undefined states and unchanged send semantics in `test/api_variable_ui_test.dart`.
-Full suite: **875 passed, 4 skipped**; `flutter analyze` is clean. The live
+Full suite: **908 passed, 4 skipped**; `flutter analyze` is clean. The live
 files skip unless `HTK_LIVE=1`. `apps/desktop/tool/soak.sh` adds a bounded
 2,000-request local soak (monotonic capture/store growth, an RSS ceiling,
 status and pause/resume after the load), and
-`apps/desktop/tool/verify_release.sh` checks the 0.10.12 DMG end to end
+`apps/desktop/tool/verify_release.sh` checks the 0.10.13 DMG end to end
 (checksum, image, read-only mount, bundle layout and plist/xcconfig/daemon
 versions). The `http_10_close_origin_does_not_poison_the_upstream_pool` daemon
 test drives two concurrent waves through a close-per-request origin;

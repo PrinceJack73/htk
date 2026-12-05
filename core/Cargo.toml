@@ -6,7 +6,7 @@ members = ["crates/htk-core", "crates/htk-cli", "crates/htk-proto"]
 exclude = ["vendor/h3"]
 
 [workspace.package]
-version = "0.10.12"
+version = "0.10.13"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 

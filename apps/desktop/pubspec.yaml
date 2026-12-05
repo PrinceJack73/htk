@@ -1,7 +1,7 @@
 name: htk_desktop
 description: "HTK2 — HTTP/TLS debugging proxy, desktop client."
 publish_to: 'none'
-version: 0.10.12+34
+version: 0.10.13+35
 
 environment:
   sdk: ^3.14.0

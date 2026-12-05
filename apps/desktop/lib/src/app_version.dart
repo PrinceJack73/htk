@@ -1,10 +1,10 @@
 /// Version reported in the UI and by the macOS bundle.
 ///
-/// Keep in sync with `pubspec.yaml` (`version: 0.10.12+34`); the packaging script
+/// Keep in sync with `pubspec.yaml` (`version: 0.10.13+35`); the packaging script
 /// stamps the same value into the `.app` Info.plist, so the Settings page and
 /// Finder's Get Info agree. The `htk` prefix avoids `package:flutter/services`
 /// exporting its own dart-define driven `appVersion`.
 library;
 
-const String htkAppVersion = '0.10.12';
-const String htkAppBuildNumber = '34';
+const String htkAppVersion = '0.10.13';
+const String htkAppBuildNumber = '35';
