@@ -897,12 +897,13 @@ class ApiWorkspaceController extends ChangeNotifier {
     return saveCollection(collection);
   }
 
-  /// Build an encrypted team bundle from every collection, or from one
-  /// selected collection, and write it to Downloads (or the injected writer).
+  /// Build the encrypted envelope for every collection, or for one selected
+  /// collection, without writing it anywhere. Used by both the Downloads
+  /// export and the explicit relay upload.
   ///
   /// Only local collection storage is read: secret variable values are already
   /// empty in [ApiCollection.toJson], and the bundle never touches Keychain.
-  Future<String> exportTeamBundle({
+  Future<String> buildTeamBundleEnvelope({
     required String passphrase,
     String? collectionId,
     String? appVersion,
@@ -915,11 +916,25 @@ class ApiWorkspaceController extends ChangeNotifier {
         'There are no collections to export from this workspace.',
       );
     }
-    final envelope = await createTeamBundleEnvelope(
+    return createTeamBundleEnvelope(
       collections: selected,
       appVersion: appVersion ?? htkAppVersion,
       passphrase: passphrase,
       iterations: teamBundleWorkFactor,
+    );
+  }
+
+  /// Build an encrypted team bundle from every collection, or from one
+  /// selected collection, and write it to Downloads (or the injected writer).
+  Future<String> exportTeamBundle({
+    required String passphrase,
+    String? collectionId,
+    String? appVersion,
+  }) async {
+    final envelope = await buildTeamBundleEnvelope(
+      passphrase: passphrase,
+      collectionId: collectionId,
+      appVersion: appVersion,
     );
     final fileName = teamBundleFileName(DateTime.now());
     final writer = teamBundleFileWriter;

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../design/icons.dart';
@@ -8,23 +9,48 @@ import '../design/text_field.dart';
 import '../design/tokens.dart';
 import '../src/api/api_workspace.dart';
 import '../src/share/team_bundle.dart';
+import '../src/share/team_share_client.dart';
+import '../src/share/team_share_settings.dart';
 
 enum _BundleTab { export, import }
 
-/// Local encrypted-file export/import for API collections.
+/// Builds a relay client for one operation. Tests can inject a fake client.
+typedef TeamShareClientFactory = TeamShareClient Function(
+  String relayUrl,
+  String? token,
+);
+
+/// Writes the link to the clipboard. Tests can capture it without a platform
+/// clipboard mock.
+typedef TeamShareClipboardWriter = Future<void> Function(String text);
+
+/// Encrypted-file and relay export/import for API collections.
 ///
-/// This dialog intentionally has no cloud or network path: a bundle is a file
-/// the user moves wherever they like. The controller owns crypto and merge
-/// behaviour, so the dialog only validates input and renders status.
+/// Local files remain the primary path. Relay upload only happens when the
+/// user presses **Upload & copy link**, and the passphrase is only ever used
+/// locally for encryption/decryption.
 class TeamBundleDialog extends StatefulWidget {
   const TeamBundleDialog({
     super.key,
     required this.controller,
     required this.onClose,
+    this.shareSettingsStore,
+    this.shareClientFactory,
+    this.copyToClipboard,
   });
 
   final ApiWorkspaceController controller;
   final VoidCallback onClose;
+
+  /// Injectable relay settings. Defaults to `~/.htk/team_share.json` plus the
+  /// controller's SecretStore.
+  final TeamShareSettingsStore? shareSettingsStore;
+
+  /// Injectable client factory; defaults to a real [TeamShareClient].
+  final TeamShareClientFactory? shareClientFactory;
+
+  /// Injectable clipboard writer; defaults to the platform clipboard.
+  final TeamShareClipboardWriter? copyToClipboard;
 
   @override
   State<TeamBundleDialog> createState() => _TeamBundleDialogState();
@@ -43,12 +69,34 @@ class _TeamBundleDialogState extends State<TeamBundleDialog> {
   String? _exportStatus;
   String? _exportError;
 
+  bool _uploadBusy = false;
+  String? _uploadStatus;
+  String? _uploadError;
+  String? _shareLink;
+  DateTime? _shareExpiry;
+
+  bool _shareLoading = true;
+  String? _shareConfigError;
+  TeamShareSettings _shareSettings = TeamShareSettings.defaults;
+  String? _shareToken;
+  late final TeamShareSettingsStore _shareStore;
+
   bool _previewBusy = false;
   bool _importBusy = false;
   TeamBundlePayload? _preview;
   String? _previewError;
+  String? _importDownloadStatus;
   TeamBundleImportSummary? _summary;
   String? _importError;
+
+  @override
+  void initState() {
+    super.initState();
+    _shareStore =
+        widget.shareSettingsStore ??
+        TeamShareSettingsStore(secrets: widget.controller.secretStore);
+    unawaited(_loadShareSettings());
+  }
 
   @override
   void dispose() {
@@ -59,30 +107,57 @@ class _TeamBundleDialogState extends State<TeamBundleDialog> {
     super.dispose();
   }
 
-  Future<void> _export() async {
+  Future<void> _loadShareSettings() async {
+    try {
+      final settings = await _shareStore.load();
+      final token = await _shareStore.readToken();
+      if (!mounted) return;
+      setState(() {
+        _shareSettings = settings;
+        _shareToken = token;
+        _shareLoading = false;
+        _shareConfigError = null;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _shareLoading = false;
+        _shareConfigError = 'Could not load relay settings: $error';
+      });
+    }
+  }
+
+  bool _checkExportInput() {
     final passphrase = _exportPassphrase.text;
     if (passphrase.isEmpty) {
       setState(() => _exportError = 'Enter a passphrase.');
-      return;
+      return false;
     }
     if (passphrase != _exportConfirm.text) {
       setState(() => _exportError = 'The passphrases do not match.');
-      return;
+      return false;
     }
-    final selected = widget.controller.selectedCollection;
-    if (!_exportAll && selected == null) {
+    if (!_exportAll && widget.controller.selectedCollection == null) {
       setState(() => _exportError = 'Select a collection to export.');
-      return;
+      return false;
     }
+    return true;
+  }
+
+  Future<void> _export() async {
+    if (!_checkExportInput()) return;
+    final selected = widget.controller.selectedCollection;
 
     setState(() {
       _exportBusy = true;
       _exportError = null;
       _exportStatus = null;
+      _uploadError = null;
+      _uploadStatus = null;
     });
     try {
       final path = await widget.controller.exportTeamBundle(
-        passphrase: passphrase,
+        passphrase: _exportPassphrase.text,
         collectionId: _exportAll ? null : selected?.id,
       );
       if (!mounted) return;
@@ -107,12 +182,133 @@ class _TeamBundleDialogState extends State<TeamBundleDialog> {
     }
   }
 
+  Future<void> _uploadAndCopy() async {
+    if (!_checkExportInput() || _uploadBusy) return;
+    if (_shareLoading) {
+      setState(() {
+        _uploadError = 'Relay settings are still loading.';
+        _uploadStatus = null;
+      });
+      return;
+    }
+    final settings = _shareSettings;
+    if (!settings.enabled || settings.relayUrl.trim().isEmpty) {
+      setState(() {
+        _uploadError =
+            'Relay sharing is off. Configure a relay in Settings → '
+            'Team sharing first.';
+        _uploadStatus = null;
+      });
+      return;
+    }
+    final selected = widget.controller.selectedCollection;
+    setState(() {
+      _uploadBusy = true;
+      _uploadError = null;
+      _uploadStatus = null;
+      _shareLink = null;
+      _shareExpiry = null;
+    });
+    TeamShareClient? client;
+    try {
+      final envelope = await widget.controller.buildTeamBundleEnvelope(
+        passphrase: _exportPassphrase.text,
+        collectionId: _exportAll ? null : selected?.id,
+      );
+      client = _shareClient(settings.relayUrl, _shareToken);
+      final result = await client.upload(envelope);
+      if (!mounted) return;
+      setState(() {
+        _uploadBusy = false;
+        _shareLink = result.shareLink;
+        _shareExpiry = result.expiresAt;
+        _uploadStatus = 'Uploaded the bundle.';
+      });
+      try {
+        await _writeClipboard(result.shareLink);
+        if (!mounted) return;
+        setState(() {
+          _uploadStatus = 'Uploaded and copied the link to the clipboard.';
+        });
+      } catch (error) {
+        if (!mounted) return;
+        setState(() {
+          _uploadError =
+              'Uploaded, but could not copy the link: ${_describe(error)}';
+        });
+      }
+    } on TeamBundleException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _uploadBusy = false;
+        _uploadError = error.message;
+      });
+    } on TeamShareException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _uploadBusy = false;
+        _uploadError = error.message;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _uploadBusy = false;
+        _uploadError = _describe(error);
+      });
+    } finally {
+      client?.close();
+    }
+  }
+
+  Future<void> _copyShareLink() async {
+    final link = _shareLink;
+    if (link == null) return;
+    try {
+      await _writeClipboard(link);
+      if (!mounted) return;
+      setState(() {
+        _uploadStatus = 'Link copied to the clipboard.';
+        _uploadError = null;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _uploadError = 'Could not copy the link: $error');
+    }
+  }
+
+  TeamShareClient _shareClient(String relayUrl, String? token) {
+    final factory = widget.shareClientFactory;
+    if (factory != null) return factory(relayUrl, token);
+    return TeamShareClient(relayUrl: relayUrl, bearerToken: token);
+  }
+
+  Future<void> _writeClipboard(String text) async {
+    final writer = widget.copyToClipboard;
+    if (writer != null) return writer(text);
+    await Clipboard.setData(ClipboardData(text: text));
+  }
+
   Future<void> _previewImport() async {
     if (_importPassphrase.text.isEmpty) {
       setState(() {
         _previewError = 'Enter the bundle passphrase.';
         _preview = null;
         _summary = null;
+        _importDownloadStatus = null;
+      });
+      return;
+    }
+    final source = _importSource.text.trim();
+    final link = TeamShareClient.parseShareLink(source);
+    if (link == null && _looksLikeHttpUrl(source)) {
+      setState(() {
+        _previewBusy = false;
+        _preview = null;
+        _summary = null;
+        _importDownloadStatus = null;
+        _previewError =
+            'That relay URL has no bundle id. Paste a share link ending in '
+            '/s/<id>.';
       });
       return;
     }
@@ -122,10 +318,26 @@ class _TeamBundleDialogState extends State<TeamBundleDialog> {
       _preview = null;
       _summary = null;
       _importError = null;
+      _importDownloadStatus = null;
     });
+    TeamShareClient? client;
     try {
+      var document = source;
+      if (link != null) {
+        client = _shareClient(link.relayUrl, _tokenForLink(link));
+        if (mounted) {
+          setState(() {
+            _importDownloadStatus = 'Downloading from ${link.relayUrl}…';
+          });
+        }
+        document = await client.downloadByLink(source);
+        if (!mounted) return;
+        setState(() {
+          _importDownloadStatus = 'Downloaded the encrypted bundle.';
+        });
+      }
       final payload = await widget.controller.previewTeamBundle(
-        source: _importSource.text,
+        source: document,
         passphrase: _importPassphrase.text,
       );
       if (!mounted) return;
@@ -139,13 +351,37 @@ class _TeamBundleDialogState extends State<TeamBundleDialog> {
         _previewBusy = false;
         _previewError = error.message;
       });
+    } on TeamShareException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _previewBusy = false;
+        _previewError = error.message;
+      });
     } catch (error) {
       if (!mounted) return;
       setState(() {
         _previewBusy = false;
         _previewError = _describe(error);
       });
+    } finally {
+      client?.close();
     }
+  }
+
+  /// Keep the bearer token on the configured relay only: a pasted link for a
+  /// different host must never receive it.
+  String? _tokenForLink(TeamShareLink link) {
+    final configured = normalizeTeamRelayUrl(_shareSettings.relayUrl);
+    if (configured.isEmpty) return null;
+    if (configured.toLowerCase() != link.relayUrl.toLowerCase()) return null;
+    return _shareToken;
+  }
+
+  static bool _looksLikeHttpUrl(String value) {
+    final uri = Uri.tryParse(value);
+    return uri != null &&
+        (uri.scheme == 'http' || uri.scheme == 'https') &&
+        uri.host.isNotEmpty;
   }
 
   Future<void> _import() async {
@@ -236,9 +472,10 @@ class _TeamBundleDialogState extends State<TeamBundleDialog> {
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    'A local encrypted file, not cloud sync. Move it to a '
-                    'teammate however you like; secret variable values are '
-                    'already absent from collection storage.',
+                    'An encrypted file or self-hosted relay link, not cloud '
+                    'sync. Passphrases never leave this Mac and secret '
+                    'variable values are already absent from collection '
+                    'storage.',
                     style: HtkType.body.copyWith(color: c.textSecondary),
                   ),
                   const SizedBox(height: HtkSpace.x3),
@@ -264,7 +501,7 @@ class _TeamBundleDialogState extends State<TeamBundleDialog> {
                                   'collection'
                                   '${widget.controller.collections.length == 1 ? '' : 's'} '
                                   'available'
-                            : 'Paste an envelope or a file path',
+                            : 'Paste an envelope, path or relay link',
                         style: HtkType.numeric.copyWith(color: c.textTertiary),
                       ),
                     ],
@@ -359,32 +596,123 @@ class _TeamBundleDialogState extends State<TeamBundleDialog> {
           ),
         ),
         const SizedBox(height: HtkSpace.x4),
-        Row(
+        Wrap(
+          spacing: HtkSpace.x3,
+          runSpacing: HtkSpace.x2,
           children: [
             HtkButton(
               key: const ValueKey('api-team-bundle-export-action'),
               label: _exportBusy ? 'Encrypting…' : 'Export to Downloads',
               icon: HtkIcon.download,
               kind: HtkButtonKind.signal,
-              onPressed: _exportBusy ? null : () => unawaited(_export()),
+              onPressed: _exportBusy || _uploadBusy
+                  ? null
+                  : () => unawaited(_export()),
             ),
-            const SizedBox(width: HtkSpace.x3),
-            Expanded(
-              child: Text(
-                _exportError ??
-                    _exportStatus ??
-                    'The file is written to the configured Downloads folder.',
-                key: const ValueKey('api-team-bundle-export-status'),
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-                style: HtkType.body.copyWith(
-                  color: _exportError != null
-                      ? c.danger
-                      : (_exportStatus != null ? c.signal : c.textTertiary),
-                ),
-              ),
+            HtkButton(
+              key: const ValueKey('api-team-bundle-upload-action'),
+              label: _uploadBusy ? 'Uploading…' : 'Upload & copy link',
+              icon: HtkIcon.copy,
+              kind: HtkButtonKind.outline,
+              onPressed: _exportBusy || _uploadBusy
+                  ? null
+                  : () => unawaited(_uploadAndCopy()),
             ),
           ],
+        ),
+        const SizedBox(height: HtkSpace.x2),
+        Text(
+          _exportError ??
+              _exportStatus ??
+              'The file is written to the configured Downloads folder.',
+          key: const ValueKey('api-team-bundle-export-status'),
+          maxLines: 3,
+          overflow: TextOverflow.ellipsis,
+          style: HtkType.body.copyWith(
+            color: _exportError != null
+                ? c.danger
+                : (_exportStatus != null ? c.signal : c.textTertiary),
+          ),
+        ),
+        const SizedBox(height: HtkSpace.x3),
+        Container(
+          key: const ValueKey('api-team-bundle-share'),
+          padding: const EdgeInsets.all(HtkSpace.x3),
+          decoration: BoxDecoration(
+            color: c.canvas,
+            borderRadius: const BorderRadius.all(HtkRadius.panel),
+            border: Border.all(color: c.hairline),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                _shareConfigError ??
+                    (_shareLoading
+                        ? 'Loading relay configuration…'
+                        : !_shareSettings.enabled
+                        ? 'Relay sharing is off. Configure a relay in '
+                              'Settings → Team sharing to upload.'
+                        : _shareSettings.relayUrl.trim().isEmpty
+                        ? 'No relay URL is configured. Set one in Settings → '
+                              'Team sharing.'
+                        : 'Uploads go to ${_shareSettings.relayUrl}. '
+                              'Passphrases are never sent to the relay.'),
+                key: const ValueKey('api-team-bundle-share-config'),
+                style: HtkType.body.copyWith(
+                  color: _shareConfigError != null ? c.danger : c.textTertiary,
+                ),
+              ),
+              if (_shareLink != null) ...[
+                const SizedBox(height: HtkSpace.x2),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _shareLink!,
+                        key: const ValueKey('api-team-bundle-share-link'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                      ),
+                    ),
+                    const SizedBox(width: HtkSpace.x2),
+                    HtkButton(
+                      key: const ValueKey('api-team-bundle-copy-link'),
+                      label: 'Copy',
+                      icon: HtkIcon.copy,
+                      kind: HtkButtonKind.quiet,
+                      onPressed: () => unawaited(_copyShareLink()),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: HtkSpace.x1),
+                Text(
+                  _shareExpiry == null
+                      ? 'The relay did not report an expiry.'
+                      : 'Expires ${_shareExpiry!.toLocal()}.',
+                  key: const ValueKey('api-team-bundle-share-expiry'),
+                  style: HtkType.numeric.copyWith(color: c.textTertiary),
+                ),
+              ],
+              if (_uploadStatus != null) ...[
+                const SizedBox(height: HtkSpace.x1),
+                Text(
+                  _uploadStatus!,
+                  key: const ValueKey('api-team-bundle-upload-status'),
+                  style: HtkType.body.copyWith(color: c.signal),
+                ),
+              ],
+              if (_uploadError != null) ...[
+                const SizedBox(height: HtkSpace.x1),
+                Text(
+                  _uploadError!,
+                  key: const ValueKey('api-team-bundle-upload-error'),
+                  style: HtkType.body.copyWith(color: c.danger),
+                ),
+              ],
+            ],
+          ),
         ),
       ],
     );
@@ -394,7 +722,7 @@ class _TeamBundleDialogState extends State<TeamBundleDialog> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const HtkLabel('Encrypted bundle or path'),
+        const HtkLabel('Encrypted bundle, path or relay link'),
         const SizedBox(height: HtkSpace.x1),
         _fieldBox(
           c,
@@ -402,14 +730,16 @@ class _TeamBundleDialogState extends State<TeamBundleDialog> {
             key: const ValueKey('api-team-bundle-import-source'),
             controller: _importSource,
             placeholder:
-                'Paste {"format":"htk.team-bundle.encrypted", …} or '
-                '/Users/me/Downloads/htk-team-bundle-….htkb',
+                'Paste {"format":"htk.team-bundle.encrypted", …}, '
+                '/Users/me/Downloads/htk-team-bundle-….htkb or a relay link '
+                'like https://relay.example/s/abc123',
             maxLines: 6,
             minHeight: 120,
             style: HtkType.dataStyle.copyWith(color: c.textPrimary),
             onChanged: (_) => setState(() {
               _preview = null;
               _previewError = null;
+              _importDownloadStatus = null;
               _summary = null;
             }),
           ),
@@ -427,6 +757,7 @@ class _TeamBundleDialogState extends State<TeamBundleDialog> {
             onChanged: (_) => setState(() {
               _preview = null;
               _previewError = null;
+              _importDownloadStatus = null;
               _summary = null;
             }),
           ),
@@ -436,7 +767,12 @@ class _TeamBundleDialogState extends State<TeamBundleDialog> {
           children: [
             HtkButton(
               key: const ValueKey('api-team-bundle-preview-action'),
-              label: _previewBusy ? 'Decrypting…' : 'Decrypt & preview',
+              label: _previewBusy
+                  ? 'Working…'
+                  : TeamShareClient.parseShareLink(_importSource.text.trim()) !=
+                        null
+                  ? 'Download & preview'
+                  : 'Decrypt & preview',
               icon: HtkIcon.certificate,
               kind: HtkButtonKind.outline,
               onPressed: _previewBusy || _importBusy
@@ -455,6 +791,14 @@ class _TeamBundleDialogState extends State<TeamBundleDialog> {
             ),
           ],
         ),
+        if (_importDownloadStatus != null) ...[
+          const SizedBox(height: HtkSpace.x2),
+          Text(
+            _importDownloadStatus!,
+            key: const ValueKey('api-team-bundle-download-status'),
+            style: HtkType.body.copyWith(color: c.signal),
+          ),
+        ],
         if (_previewError != null) ...[
           const SizedBox(height: HtkSpace.x2),
           Text(

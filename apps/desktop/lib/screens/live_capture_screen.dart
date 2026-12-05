@@ -40,6 +40,7 @@ import '../src/rules/pause_condition_store.dart';
 import '../src/rules/pause_conditions.dart';
 import '../src/rules/rules_model.dart';
 import '../src/share/share_report.dart';
+import '../src/share/team_share_settings.dart';
 import '../src/platform/app_shell.dart';
 import '../src/platform/macos_system.dart';
 import '../src/plugins/plugin.dart';
@@ -6552,6 +6553,8 @@ class _SettingsPageState extends State<_SettingsPage> {
   final _aiBaseUrl = TextEditingController();
   final _aiModel = TextEditingController();
   final _aiKey = TextEditingController();
+  final _teamRelayUrl = TextEditingController();
+  final _teamToken = TextEditingController();
   bool _aiEnabled = false;
   bool _aiKeyStored = false;
   bool _aiLoading = false;
@@ -6559,6 +6562,13 @@ class _SettingsPageState extends State<_SettingsPage> {
   String? _aiStatus;
   String? _aiError;
   late final AiAssistSettingsStore _aiStore;
+  bool _teamEnabled = false;
+  bool _teamTokenStored = false;
+  bool _teamLoading = false;
+  bool _teamSaving = false;
+  String? _teamStatus;
+  String? _teamError;
+  late final TeamShareSettingsStore _teamStore;
   bool _h3Svcb = true;
   bool _h3ZeroRtt = true;
   bool _h3Push = true;
@@ -6579,10 +6589,16 @@ class _SettingsPageState extends State<_SettingsPage> {
           ? KeychainSecretStore(widget.shell)
           : MemorySecretStore(),
     );
+    _teamStore = TeamShareSettingsStore(
+      secrets: widget.shell.canStoreSecrets
+          ? KeychainSecretStore(widget.shell)
+          : MemorySecretStore(),
+    );
     widget.shell.addListener(_onShellChanged);
     unawaited(widget.shell.refresh());
     unawaited(_load());
     unawaited(_loadAi());
+    unawaited(_loadTeamShare());
   }
 
   void _onShellChanged() {
@@ -6605,6 +6621,8 @@ class _SettingsPageState extends State<_SettingsPage> {
       _aiBaseUrl,
       _aiModel,
       _aiKey,
+      _teamRelayUrl,
+      _teamToken,
     ]) {
       controller.dispose();
     }
@@ -6739,6 +6757,98 @@ class _SettingsPageState extends State<_SettingsPage> {
     } catch (error) {
       if (!mounted) return;
       setState(() => _aiError = 'Could not remove the API key: $error');
+    }
+  }
+
+  Future<void> _loadTeamShare() async {
+    setState(() {
+      _teamLoading = true;
+      _teamError = null;
+    });
+    try {
+      final settings = await _teamStore.load();
+      final token = await _teamStore.readToken();
+      if (!mounted) return;
+      setState(() {
+        _teamRelayUrl.text = settings.relayUrl;
+        _teamEnabled = settings.enabled;
+        _teamTokenStored = token != null && token.trim().isNotEmpty;
+        _teamToken.text = '';
+        _teamLoading = false;
+        _teamStatus = null;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _teamLoading = false;
+        _teamError = 'Could not load team sharing settings: $error';
+      });
+    }
+  }
+
+  Future<void> _saveTeamShare() async {
+    if (_teamSaving) return;
+    final settings = TeamShareSettings(
+      enabled: _teamEnabled,
+      relayUrl: normalizeTeamRelayUrl(_teamRelayUrl.text),
+    );
+    final problem = settings.validate();
+    if (problem != null) {
+      setState(() {
+        _teamError = problem;
+        _teamStatus = null;
+      });
+      return;
+    }
+    setState(() {
+      _teamSaving = true;
+      _teamError = null;
+      _teamStatus = null;
+    });
+    try {
+      await _teamStore.save(settings);
+      final token = _teamToken.text.trim();
+      var stored = _teamTokenStored;
+      if (token.isNotEmpty) {
+        stored = await _teamStore.writeToken(token);
+        if (!stored) {
+          throw const FormatException(
+            'The Keychain did not accept the team sharing token.',
+          );
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _teamSaving = false;
+        _teamRelayUrl.text = settings.relayUrl;
+        _teamTokenStored = stored;
+        _teamToken.text = '';
+        _teamStatus = 'Team sharing settings saved.';
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _teamSaving = false;
+        _teamError = 'Could not save team sharing settings: $error';
+      });
+    }
+  }
+
+  Future<void> _clearTeamToken() async {
+    try {
+      await _teamStore.clearToken();
+      if (!mounted) return;
+      setState(() {
+        _teamTokenStored = false;
+        _teamToken.text = '';
+        _teamStatus = 'Team sharing token removed.';
+        _teamError = null;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(
+        () => _teamError = 'Could not remove the team sharing token: $error',
+      );
     }
   }
 
@@ -7067,6 +7177,103 @@ class _SettingsPageState extends State<_SettingsPage> {
                         Text(
                           _diagnosticsError!,
                           key: const ValueKey('settings-diagnostics-error'),
+                          style: HtkType.numeric.copyWith(color: c.danger),
+                        ),
+                      ],
+                      const SizedBox(height: HtkSpace.x4),
+                      Row(
+                        children: [
+                          Text(
+                            'Team sharing (optional)',
+                            style: HtkType.title.copyWith(color: c.textPrimary),
+                          ),
+                          const Spacer(),
+                          if (_teamLoading)
+                            Text(
+                              'Loading…',
+                              style: HtkType.numeric.copyWith(
+                                color: c.textTertiary,
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Upload an encrypted team bundle to your own relay '
+                        'and copy a share link. Passphrases never leave this '
+                        'Mac and are never part of the link. The relay URL is '
+                        'saved in ~/.htk/team_share.json; the optional bearer '
+                        'token is stored in the macOS Keychain. Sharing is off '
+                        'by default.',
+                        style: HtkType.body.copyWith(color: c.textTertiary),
+                      ),
+                      const SizedBox(height: HtkSpace.x3),
+                      _SettingsToggle(
+                        key: const ValueKey('settings-team-share-enabled'),
+                        label: 'Enable relay sharing',
+                        hint: 'Off by default; uploads only on explicit action',
+                        value: _teamEnabled,
+                        enabled: !_teamLoading && !_teamSaving,
+                        onChanged: (value) =>
+                            setState(() => _teamEnabled = value),
+                      ),
+                      _SettingsField(
+                        key: const ValueKey('settings-team-share-url'),
+                        label: 'Relay base URL',
+                        hint: 'e.g. https://relay.example.com',
+                        controller: _teamRelayUrl,
+                        enabled: !_teamLoading && !_teamSaving,
+                      ),
+                      _SettingsField(
+                        key: const ValueKey('settings-team-share-token'),
+                        label: 'Bearer token (optional)',
+                        hint: _teamTokenStored
+                            ? 'Stored in Keychain; enter a value to replace it'
+                            : 'Not stored; write-only',
+                        controller: _teamToken,
+                        enabled: !_teamLoading && !_teamSaving,
+                        obscureText: true,
+                      ),
+                      const SizedBox(height: HtkSpace.x1),
+                      Row(
+                        children: [
+                          HtkButton(
+                            key: const ValueKey('settings-team-share-save'),
+                            label: _teamSaving
+                                ? 'Saving…'
+                                : 'Save team sharing',
+                            icon: HtkIcon.certificate,
+                            kind: HtkButtonKind.outline,
+                            onPressed: _teamLoading || _teamSaving
+                                ? null
+                                : () => unawaited(_saveTeamShare()),
+                          ),
+                          const SizedBox(width: HtkSpace.x2),
+                          HtkButton(
+                            key: const ValueKey(
+                              'settings-team-share-clear-token',
+                            ),
+                            label: 'Remove token',
+                            icon: HtkIcon.trash,
+                            onPressed: !_teamTokenStored || _teamSaving
+                                ? null
+                                : () => unawaited(_clearTeamToken()),
+                          ),
+                        ],
+                      ),
+                      if (_teamStatus != null) ...[
+                        const SizedBox(height: HtkSpace.x1),
+                        Text(
+                          _teamStatus!,
+                          key: const ValueKey('settings-team-share-status'),
+                          style: HtkType.numeric.copyWith(color: c.signal),
+                        ),
+                      ],
+                      if (_teamError != null) ...[
+                        const SizedBox(height: HtkSpace.x1),
+                        Text(
+                          _teamError!,
+                          key: const ValueKey('settings-team-share-error'),
                           style: HtkType.numeric.copyWith(color: c.danger),
                         ),
                       ],
