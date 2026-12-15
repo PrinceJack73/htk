@@ -406,10 +406,9 @@ end-to-end check against a throwaway daemon on loopback.
 - [ ] **E2E1** Build and run the tool:
 
   ```sh
-  export CARGO_TARGET_DIR=/Users/zari/Sources/htk-target
   (cd core && cargo build -p htk-cli --bin htk)
   cd apps/mobile
-  HTK_BIN=$CARGO_TARGET_DIR/debug/htk dart run tool/pairing_e2e.dart
+  HTK_BIN=../../core/target/debug/htk dart run tool/pairing_e2e.dart
   ```
 
   Expected: every check logs `ok` and the last line is `PASS: 50 checks`

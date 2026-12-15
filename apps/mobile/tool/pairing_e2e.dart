@@ -2,9 +2,8 @@
 //
 // Run from apps/mobile after building the daemon:
 //
-//   export CARGO_TARGET_DIR=/Users/zari/Sources/htk-target
 //   (cd ../../core && cargo build -p htk-cli --bin htk)
-//   HTK_BIN=$CARGO_TARGET_DIR/debug/htk dart run tool/pairing_e2e.dart
+//   HTK_BIN=../../core/target/debug/htk dart run tool/pairing_e2e.dart
 //
 // The tool starts its own daemon on loopback with remote access enabled, uses
 // the companion's real PinnedPairingGateway/GrpcCompanionClient over TLS and
@@ -16,6 +15,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:grpc/grpc.dart';
 import 'package:htk_companion/src/connection/companion_client.dart';
 import 'package:htk_companion/src/connection/errors.dart';
@@ -48,24 +48,39 @@ void main(List<String> args) async {
     final originPort = ports[3];
     final origin = await _startOrigin(originPort);
 
-    daemon = await Process.start(binary, [
-      'daemon',
-      '--grpc', '127.0.0.1:$controlPort',
-      '--socket', '${dataDir.path}/htk.sock',
-      '--proxy', '127.0.0.1:$proxyPort',
-      '--h3-listen', 'off',
-      '--ca-dir', '${dataDir.path}/ca',
-      '--capture', '${dataDir.path}/capture.jsonl',
-      '--store-dir', '${dataDir.path}/store',
-      '--token-file', '${dataDir.path}/daemon-token',
-      '--config', '${dataDir.path}/config.json',
-      '--rules', '${dataDir.path}/rules.json',
-      '--remote', 'on',
-      '--remote-listen', '127.0.0.1:$remotePort',
-      '--remote-host', '127.0.0.1',
-    ], environment: {
-      'HTK_E2E': '1',
-    });
+    daemon = await Process.start(
+      binary,
+      [
+        'daemon',
+        '--grpc',
+        '127.0.0.1:$controlPort',
+        '--socket',
+        '${dataDir.path}/htk.sock',
+        '--proxy',
+        '127.0.0.1:$proxyPort',
+        '--h3-listen',
+        'off',
+        '--ca-dir',
+        '${dataDir.path}/ca',
+        '--capture',
+        '${dataDir.path}/capture.jsonl',
+        '--store-dir',
+        '${dataDir.path}/store',
+        '--token-file',
+        '${dataDir.path}/daemon-token',
+        '--config',
+        '${dataDir.path}/config.json',
+        '--rules',
+        '${dataDir.path}/rules.json',
+        '--remote',
+        'on',
+        '--remote-listen',
+        '127.0.0.1:$remotePort',
+        '--remote-host',
+        '127.0.0.1',
+      ],
+      environment: {'HTK_E2E': '1'},
+    );
     daemon.stdout.transform(utf8.decoder).listen(logs.write);
     daemon.stderr.transform(utf8.decoder).listen(logs.write);
 
@@ -97,15 +112,16 @@ void main(List<String> args) async {
     // ---------------------------------------------------------------- offer
     _section('pairing offer');
     final offer = await local.beginPairing('iPhone E2E', 'ios');
-    _check(offer.host == '127.0.0.1', 'offer advertises 127.0.0.1 (${offer.host})');
+    _check(
+      offer.host == '127.0.0.1',
+      'offer advertises 127.0.0.1 (${offer.host})',
+    );
     _check(offer.port == remotePort, 'offer advertises the listener port');
     _check(
       offer.hostCertificateFingerprint.length == 32,
       'offer carries a SHA-256 leaf fingerprint',
     );
-    final offerFingerprint = Fingerprint.hex(
-      offer.hostCertificateFingerprint,
-    );
+    final offerFingerprint = Fingerprint.hex(offer.hostCertificateFingerprint);
     _check(
       offerFingerprint == Fingerprint.ofBytes(offer.hostCertificate),
       'fingerprint is the SHA-256 of the leaf DER certificate',
@@ -225,9 +241,8 @@ void main(List<String> args) async {
       ),
       'device list shows the claimed phone',
     );
-    final deviceFile = await File(
-      '${dataDir.path}/devices.json',
-    ).readAsString();
+    final deviceFile = await File('${dataDir.path}/devices.json')
+        .readAsString();
     _check(
       !deviceFile.contains(claimed.token),
       'plaintext token is not in devices.json',
@@ -269,8 +284,14 @@ void main(List<String> args) async {
       loaded?.certificatePem == claimed.certificatePem,
       'certificate survives the store',
     );
-    _check(loaded?.fingerprint == claimed.fingerprint, 'pin survives the store');
-    _check(loaded?.deviceId == claimed.deviceId, 'device id survives the store');
+    _check(
+      loaded?.fingerprint == claimed.fingerprint,
+      'pin survives the store',
+    );
+    _check(
+      loaded?.deviceId == claimed.deviceId,
+      'device id survives the store',
+    );
 
     // --------------------------------------------------------------- RPCs
     _section('remote RPCs');
@@ -297,11 +318,17 @@ void main(List<String> args) async {
       final event = await firstEvent.future.timeout(
         const Duration(seconds: 10),
       );
-      _check(event.sessionId == session.id, 'StreamEvents delivers the session');
+      _check(
+        event.sessionId == session.id,
+        'StreamEvents delivers the session',
+      );
       await streamSubscription.cancel();
 
       final page = await _waitForExchange(client, session.id);
-      _check(page.exchanges.isNotEmpty, 'GetSessionExchanges returns exchanges');
+      _check(
+        page.exchanges.isNotEmpty,
+        'GetSessionExchanges returns exchanges',
+      );
       final exchange = page.exchanges.first;
       _check(exchange.status == 200, 'proxied exchange completed with 200');
       _check(
@@ -319,10 +346,7 @@ void main(List<String> args) async {
         utf8.decode(blob).contains('e2e-ok'),
         'GetBlobRange returns the captured body',
       );
-      _check(
-        page.total >= 1,
-        'exchange total is reported',
-      );
+      _check(page.total >= 1, 'exchange total is reported');
 
       await client.pauseSession(session.id);
       final paused = await _waitForSessionState(
@@ -508,11 +532,10 @@ class _LocalControl {
     options: _options,
   );
 
-  Future<proto.Session> startSession(String name) =>
-      capture.startSession(
-        proto.StartSessionRequest(name: name),
-        options: _options,
-      );
+  Future<proto.Session> startSession(String name) => capture.startSession(
+    proto.StartSessionRequest(name: name),
+    options: _options,
+  );
 
   Future<proto.Session> stopSession(String id) => capture.stopSession(
     proto.StopSessionRequest(sessionId: id),
@@ -551,7 +574,11 @@ Future<HttpServer> _startOrigin(int port) async {
   return origin;
 }
 
-Future<void> _sendThroughProxy(int proxyPort, int originPort, String path) async {
+Future<void> _sendThroughProxy(
+  int proxyPort,
+  int originPort,
+  String path,
+) async {
   final http = HttpClient();
   http.findProxy = (_) => 'PROXY 127.0.0.1:$proxyPort';
   try {
@@ -686,7 +713,8 @@ String _resolveBinary() {
   }
   final candidates = [
     '${Directory.current.path}/../../core/target/debug/htk',
-    '/Users/zari/Sources/htk-target/debug/htk',
+    '${Directory.current.path}/core/target/debug/htk',
+    '${Directory.current.path}/../core/target/debug/htk',
   ];
   for (final candidate in candidates) {
     if (File(candidate).existsSync()) return candidate;

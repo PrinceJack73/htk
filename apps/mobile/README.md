@@ -204,9 +204,8 @@ throwaway `htk daemon` on loopback (never `~/.htk`), then drives the companion's
 real pinned TLS stack:
 
 ```sh
-export CARGO_TARGET_DIR=/Users/zari/Sources/htk-target
 (cd ../../core && cargo build -p htk-cli --bin htk)
-HTK_BIN=$CARGO_TARGET_DIR/debug/htk dart run tool/pairing_e2e.dart
+HTK_BIN=../../core/target/debug/htk dart run tool/pairing_e2e.dart
 # add --keep to keep the daemon data directory for inspection
 ```
 
