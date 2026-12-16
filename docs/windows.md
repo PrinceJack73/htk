@@ -110,4 +110,5 @@ path-separator assertions still assume `/` separators when run on Windows.
 
 See [`windows-manual-testing.md`](windows-manual-testing.md) for the complete
 Windows feature test guide with per-case steps, expected results and local
-test-origin/import samples.
+test-origin/import samples. Video walkthrough scripts are under
+[`video-scripts/`](video-scripts/README.md).
