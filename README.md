@@ -34,9 +34,7 @@ per-user Windows proxy and trust the capture CA (Windows shows its normal
 Security Warning for the `CurrentUser\Root` store). Recovery from a terminal:
 `.\htk.exe system-proxy off`. Integration notes and known gaps:
 [`docs/windows.md`](docs/windows.md); complete case-by-case test guide:
-[`docs/windows-manual-testing.md`](docs/windows-manual-testing.md). Video
-walkthrough scripts: [`docs/video-scripts/`](docs/video-scripts/README.md)
-(rendered MP4s/SRTs/voiceovers in `dist/videos/`).
+[`docs/windows-manual-testing.md`](docs/windows-manual-testing.md).
 
 ## macOS app
 
