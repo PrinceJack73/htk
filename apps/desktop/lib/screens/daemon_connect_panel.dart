@@ -139,7 +139,7 @@ class DaemonConnectPanel extends StatelessWidget {
                     : trusted == null
                     ? 'Checking…'
                     : trusted!
-                    ? 'Trusted in $credentialStoreLabel'
+                    ? certificateTrustLabel
                     : 'Not trusted — HTTPS sites will fail',
                 done: connected && trusted == true,
                 action: connected

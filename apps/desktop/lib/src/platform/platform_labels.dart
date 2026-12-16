@@ -23,3 +23,9 @@ String get machineLabel {
   if (Platform.isMacOS) return 'Mac';
   return 'computer';
 }
+
+/// Status detail for the capture CA in the setup/setup-card copy.
+String get certificateTrustLabel {
+  if (Platform.isWindows) return 'Trusted in Windows certificate store';
+  return 'Trusted in the login keychain';
+}
