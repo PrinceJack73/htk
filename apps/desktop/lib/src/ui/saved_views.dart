@@ -9,6 +9,7 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import '../platform/platform_paths.dart';
 import 'capture_filter.dart';
 
 /// One named filter set.
@@ -45,10 +46,13 @@ class SavedViewsStore {
   /// `~/.htk/views.json`, with a working-directory fallback when `HOME` is
   /// missing (unusual outside tests, but avoids a null dereference).
   static String defaultPath() {
-    final environment = Platform.environment;
-    final home = environment['HOME'] ?? environment['USERPROFILE'];
-    if (home != null && home.isNotEmpty) return '$home/.htk/views.json';
-    return '${Directory.current.path}/.htk/views.json';
+    final home = userHomeDirectory;
+    if (home != null && home.isNotEmpty) {
+      return '$home${Platform.pathSeparator}.htk'
+          '${Platform.pathSeparator}views.json';
+    }
+    return '${Directory.current.path}${Platform.pathSeparator}.htk'
+        '${Platform.pathSeparator}views.json';
   }
 
   Future<List<SavedView>> load() async {

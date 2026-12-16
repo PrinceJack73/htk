@@ -12,6 +12,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import '../../data/capture_sample.dart';
+import '../platform/platform_paths.dart';
 import '../proto/htk.pb.dart';
 import '../ui/capture_filter.dart';
 import 'htk_client.dart';
@@ -942,7 +943,7 @@ class LiveCaptureSource extends ChangeNotifier {
   }
 
   static String _defaultExportDirectory() {
-    final home = Platform.environment['HOME'];
+    final home = userHomeDirectory;
     if (home == null || home.isEmpty) return Directory.current.path;
     final separator = Platform.pathSeparator;
     final downloads = '$home${separator}Downloads';

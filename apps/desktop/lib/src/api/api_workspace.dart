@@ -14,6 +14,7 @@ import 'package:flutter/foundation.dart';
 import '../app_version.dart';
 import '../auth/cookie_jar.dart';
 import '../daemon/htk_client.dart';
+import '../platform/platform_paths.dart';
 import '../proto/htk.pb.dart' hide ApiHistoryEntry;
 import '../share/team_bundle.dart';
 import 'api_environment_store.dart';
@@ -1975,7 +1976,7 @@ class ApiWorkspaceController extends ChangeNotifier {
   }
 
   static String _defaultDownloadDirectory() {
-    final home = Platform.environment['HOME'];
+    final home = userHomeDirectory;
     if (home == null || home.isEmpty) return Directory.current.path;
     final separator = Platform.pathSeparator;
     final downloads = '$home${separator}Downloads';

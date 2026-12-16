@@ -22,6 +22,7 @@ import '../design/primitives.dart';
 import '../design/selectable_text.dart';
 import '../design/tokens.dart';
 import '../src/proto/htk.pb.dart';
+import '../src/platform/platform_paths.dart';
 
 /// Which representation of the payload is shown.
 enum FrameViewMode { text, json, hex }
@@ -105,7 +106,8 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
     super.didUpdateWidget(oldWidget);
     final previous = oldWidget.frame;
     final next = widget.frame;
-    final changed = previous.payloadBlobId != next.payloadBlobId ||
+    final changed =
+        previous.payloadBlobId != next.payloadBlobId ||
         previous.sequence != next.sequence ||
         previous.payloadSize != next.payloadSize ||
         previous.messageBytes != next.messageBytes ||
@@ -209,7 +211,9 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
       out.write(' |');
       for (var i = offset; i < end; i++) {
         final byte = bytes[i];
-        out.write(byte >= 0x20 && byte <= 0x7e ? String.fromCharCode(byte) : '.');
+        out.write(
+          byte >= 0x20 && byte <= 0x7e ? String.fromCharCode(byte) : '.',
+        );
       }
       out.write('|');
       if (end < bytes.length) out.write('\n');
@@ -218,20 +222,19 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
   }
 
   static String _opcodeLabel(int opcode) => switch (opcode) {
-        0 => 'Continuation',
-        1 => 'Text',
-        2 => 'Binary',
-        8 => 'Close',
-        9 => 'Ping',
-        10 => 'Pong',
-        final other => '0x${other.toRadixString(16)}',
-      };
+    0 => 'Continuation',
+    1 => 'Text',
+    2 => 'Binary',
+    8 => 'Close',
+    9 => 'Ping',
+    10 => 'Pong',
+    final other => '0x${other.toRadixString(16)}',
+  };
 
   static String _timeLabel(WebSocketFrame frame) {
     if (!frame.hasTimestampMs() || frame.timestampMs == 0) return '—';
-    final time = DateTime.fromMillisecondsSinceEpoch(
-      frame.timestampMs.toInt(),
-    ).toLocal();
+    final time = DateTime.fromMillisecondsSinceEpoch(frame.timestampMs.toInt())
+        .toLocal();
     String two(int value) => value.toString().padLeft(2, '0');
     return '${two(time.hour)}:${two(time.minute)}:${two(time.second)}'
         '.${time.millisecond.toString().padLeft(3, '0')}';
@@ -277,10 +280,10 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
   }
 
   String get _saveExtension => switch (_mode) {
-        FrameViewMode.text => 'txt',
-        FrameViewMode.json => 'json',
-        FrameViewMode.hex => 'bin',
-      };
+    FrameViewMode.text => 'txt',
+    FrameViewMode.json => 'json',
+    FrameViewMode.hex => 'bin',
+  };
 
   void _save() {
     final bytes = _bytes;
@@ -297,10 +300,10 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
       );
       file.parent.createSync(recursive: true);
       final data = switch (_mode) {
-        FrameViewMode.text =>
-          Uint8List.fromList(utf8.encode(_text ?? '')),
-        FrameViewMode.json =>
-          Uint8List.fromList(utf8.encode(_prettyJson ?? _text ?? '')),
+        FrameViewMode.text => Uint8List.fromList(utf8.encode(_text ?? '')),
+        FrameViewMode.json => Uint8List.fromList(
+          utf8.encode(_prettyJson ?? _text ?? ''),
+        ),
         FrameViewMode.hex => bytes,
       };
       // Synchronous so the click-to-confirmation path has no partially
@@ -319,7 +322,7 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
   }
 
   static String _defaultSaveDirectory() {
-    final home = Platform.environment['HOME'];
+    final home = userHomeDirectory;
     if (home == null || home.isEmpty) return Directory.current.path;
     final downloads = '$home${Platform.pathSeparator}Downloads';
     try {
@@ -399,7 +402,10 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
             ),
           if (_isMessageStart) _Tag(label: 'reassembled', color: c.info),
           if (_isContinuation)
-            _Tag(label: 'fragment #${frame.messageFirstSequence}', color: c.info),
+            _Tag(
+              label: 'fragment #${frame.messageFirstSequence}',
+              color: c.info,
+            ),
           if (frame.injected) _Tag(label: 'injected', color: c.warn),
           if (widget.onEditAndSend != null)
             HtkButton(
@@ -477,9 +483,9 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
               'first frame.'
         : _isTruncated
         ? 'Only the first ${preview.length} B were retained; the rest was '
-            'dropped by the capture budget.'
+              'dropped by the capture budget.'
         : 'The daemon did not store this frame body; the preview below is all '
-            'that was retained.';
+              'that was retained.';
     final previewText = frame.opcode == 2
         ? (preview.isEmpty ? 'No preview available' : _hexString(preview))
         : (preview.isEmpty
@@ -539,21 +545,21 @@ class _FrameDetailPaneState extends State<FrameDetailPane> {
     ];
     final content = switch (_mode) {
       FrameViewMode.text => _scrollingText(
-          c,
-          _text ?? '',
-          style: _dataStyle(c, false),
-        ),
+        c,
+        _text ?? '',
+        style: _dataStyle(c, false),
+      ),
       FrameViewMode.json => _scrollingText(
-          c,
-          _prettyJson ?? '',
-          style: _dataStyle(c, false),
-        ),
+        c,
+        _prettyJson ?? '',
+        style: _dataStyle(c, false),
+      ),
       FrameViewMode.hex => _scrollingText(
-          c,
-          _hexDump ?? '',
-          style: _dataStyle(c, true),
-          hex: true,
-        ),
+        c,
+        _hexDump ?? '',
+        style: _dataStyle(c, true),
+        hex: true,
+      ),
     };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,

@@ -10,6 +10,8 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import '../platform/platform_paths.dart';
+
 /// Extension used when the export output gives no better hint.
 const String pluginExportDefaultExtension = 'md';
 
@@ -175,8 +177,7 @@ String safePluginExportFilename(
 /// with the home directory and system temp as fallbacks for sandboxed or
 /// read-only environments.
 String defaultPluginExportDirectory() {
-  final environment = Platform.environment;
-  final home = environment['HOME'] ?? environment['USERPROFILE'];
+  final home = userHomeDirectory;
   if (home == null || home.isEmpty) return Directory.systemTemp.path;
   final downloads = '$home${Platform.pathSeparator}Downloads';
   try {

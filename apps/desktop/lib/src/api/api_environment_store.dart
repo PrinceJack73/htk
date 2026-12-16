@@ -9,6 +9,7 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import '../platform/platform_paths.dart';
 import 'api_models.dart';
 
 class ApiEnvironmentStore {
@@ -22,8 +23,7 @@ class ApiEnvironmentStore {
   /// `~/.htk/api-environments`, with a working-directory fallback when HOME is
   /// unavailable.
   static String defaultDirectory() {
-    final home =
-        Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'];
+    final home = userHomeDirectory;
     if (home != null && home.isNotEmpty) {
       return '$home${Platform.pathSeparator}.htk'
           '${Platform.pathSeparator}api-environments';
@@ -33,8 +33,7 @@ class ApiEnvironmentStore {
   }
 
   static String defaultGlobalsPath() {
-    final home =
-        Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'];
+    final home = userHomeDirectory;
     if (home != null && home.isNotEmpty) {
       return '$home${Platform.pathSeparator}.htk'
           '${Platform.pathSeparator}api-globals.json';

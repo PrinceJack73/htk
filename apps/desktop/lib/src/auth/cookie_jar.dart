@@ -7,6 +7,7 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import '../platform/platform_paths.dart';
 import 'cookies.dart';
 
 class JarCookie {
@@ -125,10 +126,7 @@ class JarCookie {
 }
 
 String defaultCookieJarPath({String? home}) {
-  final resolved =
-      home ??
-      Platform.environment['HOME'] ??
-      Platform.environment['USERPROFILE'];
+  final resolved = home ?? userHomeDirectory;
   if (resolved == null || resolved.isEmpty) {
     return '${Directory.systemTemp.path}${Platform.pathSeparator}'
         'cookies.json';

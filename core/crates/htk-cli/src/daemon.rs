@@ -3401,12 +3401,9 @@ fn load_or_create_token(path: &Path) -> Result<String> {
         }
     }
 
-    use std::io::Read;
+    use rand::RngCore;
     let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .context("open /dev/urandom")?
-        .read_exact(&mut bytes)
-        .context("read token entropy")?;
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
     let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
 
     if let Some(parent) = path.parent() {

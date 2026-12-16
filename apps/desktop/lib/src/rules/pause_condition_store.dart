@@ -9,6 +9,7 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import '../platform/platform_paths.dart';
 import 'rules_model.dart';
 
 String pauseConditionKey(String name) {
@@ -17,10 +18,7 @@ String pauseConditionKey(String name) {
 }
 
 String defaultPauseConditionsPath({String? home}) {
-  final resolved =
-      home ??
-      Platform.environment['HOME'] ??
-      Platform.environment['USERPROFILE'];
+  final resolved = home ?? userHomeDirectory;
   if (resolved == null || resolved.isEmpty) {
     return '${Directory.systemTemp.path}${Platform.pathSeparator}'
         'pause_conditions.json';

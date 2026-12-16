@@ -10,6 +10,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../api/api_secrets.dart';
+import '../platform/platform_paths.dart';
 
 const String aiAssistSecretAccount = 'ai.provider.apiKey';
 
@@ -68,10 +69,7 @@ class AiAssistSettings {
 
 /// `~/.htk/ai_assist.json` by default; tests inject a temp path.
 String defaultAiAssistPath({String? home}) {
-  final resolved =
-      home ??
-      Platform.environment['HOME'] ??
-      Platform.environment['USERPROFILE'];
+  final resolved = home ?? userHomeDirectory;
   if (resolved == null || resolved.isEmpty) {
     return '${Directory.systemTemp.path}${Platform.pathSeparator}'
         'ai_assist.json';

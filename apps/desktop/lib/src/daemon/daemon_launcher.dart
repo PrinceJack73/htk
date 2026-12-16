@@ -6,6 +6,8 @@ library;
 
 import 'dart:io';
 
+import '../platform/platform_paths.dart';
+
 class DaemonLaunchResult {
   const DaemonLaunchResult({required this.started, required this.message});
 
@@ -18,7 +20,27 @@ List<String> daemonBinaryCandidates({
   String? home,
 }) {
   final env = environment ?? Platform.environment;
-  final homeDir = home ?? env['HOME'] ?? '';
+  final homeDir = home ?? homeDirectoryFrom(env) ?? '';
+  final windowsPaths =
+      RegExp(r'^[A-Za-z]:[/\\]').hasMatch(homeDir) ||
+      (homeDir.isEmpty && Platform.isWindows) ||
+      (!homeDir.startsWith('/') && homeDir.contains(r'\'));
+  if (windowsPaths) {
+    final separator = r'\';
+    final localAppData = env['LOCALAPPDATA']?.trim() ?? '';
+    final programFiles = env['ProgramFiles']?.trim() ?? '';
+    return [
+      if ((env['HTK_BIN'] ?? '').trim().isNotEmpty) env['HTK_BIN']!.trim(),
+      if (homeDir.isNotEmpty)
+        '$homeDir$separator.cargo${separator}bin${separator}htk.exe',
+      if (homeDir.isNotEmpty)
+        '$homeDir$separator.cargo${separator}bin${separator}htk',
+      if (localAppData.isNotEmpty)
+        '$localAppData${separator}Programs${separator}HTK${separator}htk.exe',
+      if (programFiles.isNotEmpty)
+        '$programFiles${separator}HTK${separator}htk.exe',
+    ];
+  }
   return [
     if ((env['HTK_BIN'] ?? '').trim().isNotEmpty) env['HTK_BIN']!.trim(),
     if (homeDir.isNotEmpty) '$homeDir/.cargo/bin/htk',
@@ -93,7 +115,7 @@ Future<DaemonLaunchResult> launchDaemon({
     started: false,
     message:
         'Started $binary, but nothing is listening on $host:$port yet. '
-        'Check `~/.htk/daemon.log` or run it in a terminal.',
+        'Check ~/.htk/daemon.log or run it in a terminal.',
   );
 }
 

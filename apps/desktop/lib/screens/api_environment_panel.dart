@@ -18,6 +18,7 @@ import '../design/tooltip.dart';
 import '../src/api/api_models.dart';
 import '../src/api/api_variables.dart';
 import '../src/api/api_workspace.dart';
+import '../src/platform/platform_labels.dart';
 
 class ApiEnvironmentPanel extends StatefulWidget {
   const ApiEnvironmentPanel({
@@ -600,7 +601,7 @@ class _ApiEnvironmentPanelState extends State<ApiEnvironmentPanel> {
             _globalsDraft
                 ? 'Globals are the lowest-precedence scope: '
                       'request → environment → collection → globals.'
-                : 'Secrets are written to the macOS Keychain and stored as '
+                : 'Secrets are written to the $credentialStoreLabel and stored as '
                       '$apiSecretMask in the environment file.',
             style: HtkType.body.copyWith(color: c.textTertiary, fontSize: 11),
           ),

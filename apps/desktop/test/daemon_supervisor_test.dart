@@ -367,7 +367,13 @@ void main() {
         },
         logPath: '${root.path}/daemon.managed.log',
       );
-      addTearDown(supervisor.dispose);
+      // Stop the fake process before deleting the temp directory: Windows
+      // keeps the open log file locked until the sink has finished closing.
+      addTearDown(() async {
+        await supervisor.stopOwned();
+        supervisor.dispose();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      });
 
       final first = await supervisor.ensureRunning(port: 8097);
       expect(first.owned, isTrue);

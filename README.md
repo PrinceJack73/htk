@@ -17,6 +17,25 @@ response inspection. On the desktop, open **Devices**, enable **Remote access**
 and choose **Pair a phone**. See [apps/mobile/README.md](apps/mobile/README.md).
 On-device capture is available on Android 10+ through a proxy-only VpnService that tunnels to the desktop over the paired TLS connection. iOS on-device capture (Network Extension) is a later phase.
 
+## Windows app
+
+The Windows x64 build bundles `htk.exe` beside `htk_desktop.exe`; launching the
+app starts the daemon over TCP (`--grpc 127.0.0.1:8090`). Build and package from
+the repository root (Flutter + Visual Studio C++ tools, Rust MSVC toolchain and
+`protoc` required):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File apps\desktop\tool\build_windows.ps1
+```
+
+Outputs: `apps\desktop\build\windows\x64\runner\Release\htk_desktop.exe` and
+`dist\htk-0.10.20-windows-x64.zip`. Use **System** in the app to enable the
+per-user Windows proxy and trust the capture CA (Windows shows its normal
+Security Warning for the `CurrentUser\Root` store). Recovery from a terminal:
+`.\htk.exe system-proxy off`. Integration notes and known gaps:
+[`docs/windows.md`](docs/windows.md); complete case-by-case test guide:
+[`docs/windows-manual-testing.md`](docs/windows-manual-testing.md).
+
 ## macOS app
 
 The release artifact is a DMG containing `htk_desktop.app` and an `/Applications`
@@ -52,7 +71,8 @@ core/                 Rust workspace
   crates/htk-core     proxy engine, CA, capture, storage (library)
   crates/htk-cli      headless CLI / daemon binary (spike: `htk proxy`)
   crates/htk-proto    protobuf contract (source of truth for every client)
-apps/desktop/         Flutter desktop UI (macOS first)
+apps/desktop/         Flutter desktop UI (macOS + Windows runners)
+apps/desktop/windows/ Win32 runner, tray bridge (bundles htk.exe)
 docs/                 ADRs, scope, design language, phase plans
 ```
 

@@ -1205,11 +1205,14 @@ pub(crate) fn websocket_handshake(
 
 fn websocket_key() -> String {
     let mut bytes = [0u8; 16];
-    let random = std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut bytes));
-    if random.is_err() {
+    // `getrandom` uses the OS CSPRNG on every desktop platform (BCrypt on
+    // Windows, getentropy/urandom on Unix). The timestamp/process fallback is
+    // only reachable if the OS RNG itself fails.
+    if getrandom::getrandom(&mut bytes).is_err() {
         let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        bytes.copy_from_slice(&now.to_be_bytes());
+        bytes[..8].copy_from_slice(&now.to_be_bytes());
+        let seed = (u64::from(std::process::id()) ^ (now as u64)).rotate_left(17);
+        bytes[8..].copy_from_slice(&seed.to_be_bytes());
     }
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }

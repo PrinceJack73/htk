@@ -1,8 +1,8 @@
-/// Bridge to the native macOS shell: menu-bar item, login item and the
-/// close-to-tray / menu-bar-mode preferences.
+/// Bridge to the native desktop shell: status/tray item, login item,
+/// close-to-tray preferences and OS credential storage.
 ///
-/// The app is a plain Flutter app, so every native capability is optional:
-/// on other platforms, in tests, or when the Swift side is missing the
+/// The app is a plain Flutter app, so every native capability is optional: on
+/// unsupported platforms, in tests, or when the native side is missing the
 /// wrapper degrades to a no-op with `available == false`.
 library;
 
@@ -117,17 +117,27 @@ class MethodChannelAppShellTransport implements AppShellTransport {
 }
 
 class AppShell extends ChangeNotifier {
-  AppShell({AppShellTransport? transport, bool? isMacOS})
+  AppShell({AppShellTransport? transport, bool? isMacOS, bool? isWindows})
     : _transport = transport ?? MethodChannelAppShellTransport(),
-      _isMacOS = isMacOS ?? (!kIsWeb && Platform.isMacOS) {
+      _isMacOS = isMacOS ?? (!kIsWeb && Platform.isMacOS),
+      // Passing an explicit isMacOS (the existing test seam) keeps the wrapper
+      // inert unless `true`, so tests stay deterministic on every host.
+      _isWindows =
+          isWindows ?? (isMacOS == null && !kIsWeb && Platform.isWindows) {
     _transport?.setMethodCallHandler(_handleNativeCall);
   }
 
   /// A wrapper that never talks to a platform (tests, Linux/Windows).
-  AppShell.unavailable() : _transport = null, _isMacOS = false;
+  AppShell.unavailable()
+    : _transport = null,
+      _isMacOS = false,
+      _isWindows = false;
 
   final AppShellTransport? _transport;
   final bool _isMacOS;
+  final bool _isWindows;
+
+  bool get _nativeSupported => _isMacOS || _isWindows;
 
   AppShellState _state = const AppShellState();
   bool _initialized = false;
@@ -137,13 +147,18 @@ class AppShell extends ChangeNotifier {
   /// True when the native shell answered and the options can be shown.
   bool get available => _state.available;
 
-  /// True on macOS where the Keychain bridge is expected to exist. Older
-  /// Runner builds without the bridge return null/false from the calls below.
-  bool get canStoreSecrets => _isMacOS;
+  /// True when the OS credential bridge is expected to exist (macOS Keychain
+  /// or Windows Credential Manager). Older builds without the bridge return
+  /// null/false from the calls below.
+  bool get canStoreSecrets => _nativeSupported;
 
-  /// Read one API secret (Keychain generic password, service = bundle id).
+  /// Only macOS has a menu-bar (Dock-hidden) mode; Windows keeps its taskbar
+  /// button, so Settings hides that toggle there.
+  bool get supportsMenuBarMode => _isMacOS;
+
+  /// Read one secret from the OS credential store.
   Future<String?> secretGet(String account) async {
-    if (!_isMacOS) return null;
+    if (!_nativeSupported) return null;
     try {
       final result = await _transport!.invokeMethod('secretGet', {
         'account': account,
@@ -158,7 +173,7 @@ class AppShell extends ChangeNotifier {
 
   /// Store or replace one API secret. Returns false when unavailable.
   Future<bool> secretSet(String account, String value) async {
-    if (!_isMacOS) return false;
+    if (!_nativeSupported) return false;
     try {
       final result = await _transport!.invokeMethod('secretSet', {
         'account': account,
@@ -174,7 +189,7 @@ class AppShell extends ChangeNotifier {
 
   /// Delete one API secret. Missing items count as success.
   Future<bool> secretDelete(String account) async {
-    if (!_isMacOS) return false;
+    if (!_nativeSupported) return false;
     try {
       final result = await _transport!.invokeMethod('secretDelete', {
         'account': account,
@@ -191,14 +206,14 @@ class AppShell extends ChangeNotifier {
   void Function(AppShellAction action)? onAction;
 
   Future<void> init() async {
-    if (!_isMacOS || _initialized) return;
+    if (!_nativeSupported || _initialized) return;
     _initialized = true;
     await refresh();
   }
 
   /// Re-read the native state (menu toggles, login item).
   Future<void> refresh() async {
-    if (!_isMacOS) return;
+    if (!_nativeSupported) return;
     try {
       final result = await _transport!.invokeMethod('init');
       _applyMap(result);
@@ -210,7 +225,7 @@ class AppShell extends ChangeNotifier {
   }
 
   Future<void> setLaunchAtLogin(bool enabled) async {
-    if (!_isMacOS || !_state.launchAtLoginSupported) {
+    if (!_nativeSupported || !_state.launchAtLoginSupported) {
       _setState(_state.copyWith(launchAtLogin: enabled));
       return;
     }
@@ -218,7 +233,7 @@ class AppShell extends ChangeNotifier {
   }
 
   Future<void> setMenuBarMode(bool enabled) async {
-    if (!_isMacOS) {
+    if (!_nativeSupported) {
       _setState(_state.copyWith(menuBarMode: enabled));
       return;
     }
@@ -226,7 +241,7 @@ class AppShell extends ChangeNotifier {
   }
 
   Future<void> setCloseToTray(bool enabled) async {
-    if (!_isMacOS) {
+    if (!_nativeSupported) {
       _setState(_state.copyWith(closeToTray: enabled));
       return;
     }
@@ -246,7 +261,7 @@ class AppShell extends ChangeNotifier {
     );
     if (next == _state) return;
     _setState(next);
-    if (!_isMacOS) return;
+    if (!_nativeSupported) return;
     try {
       await _transport!.invokeMethod('updateStatus', {
         'recording': next.recording,
@@ -263,26 +278,26 @@ class AppShell extends ChangeNotifier {
   /// Match the native window chrome (title bar, menus) to the app palette.
   /// `system` clears the override so macOS follows its own appearance.
   Future<void> setAppearance(String appearance) async {
-    if (!_isMacOS) return;
+    if (!_nativeSupported) return;
     await _invokeQuietly('setAppearance', {'appearance': appearance});
   }
 
   /// Tell the native first-frame watchdog that Flutter rendered its first
   /// frame, so it does not force a redraw.
   Future<void> appReady() async {
-    if (!_isMacOS) return;
+    if (!_nativeSupported) return;
     await _invokeQuietly('appReady');
   }
 
   Future<void> openWindow() async {
-    if (!_isMacOS) return;
+    if (!_nativeSupported) return;
     await _invokeQuietly('openWindow');
   }
 
   /// Ask the native shell to terminate the app. The exit handler on the screen
   /// has already stopped the owned daemon at this point.
   Future<void> terminateApp() async {
-    if (!_isMacOS) return;
+    if (!_nativeSupported) return;
     await _invokeQuietly('quit');
   }
 

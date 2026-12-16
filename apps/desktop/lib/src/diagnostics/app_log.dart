@@ -9,10 +9,12 @@ import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 
+import '../platform/platform_paths.dart';
+
 const int appLogMaxBytes = 512 * 1024;
 
 String get appLogPath {
-  final home = Platform.environment['HOME'];
+  final home = userHomeDirectory;
   if (home == null || home.isEmpty) return 'htk-app.log';
   return '$home${Platform.pathSeparator}.htk${Platform.pathSeparator}app.log';
 }

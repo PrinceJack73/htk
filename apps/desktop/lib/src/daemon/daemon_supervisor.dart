@@ -16,11 +16,22 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 
 import '../diagnostics/app_log.dart';
+import '../platform/platform_paths.dart';
 import 'daemon_launcher.dart';
 
 /// Where the bundled daemon lives inside a macOS app bundle, relative to the
-/// executable's `Contents/MacOS/<exe>` directory.
+/// executable's `Contents/MacOS/<exe>` directory. On Windows the bundled
+/// `htk.exe` sits beside the runner executable.
 const String bundledDaemonRelativePath = '../Resources/bin/htk';
+
+bool _isWindowsExecutablePath(String path) {
+  if (path.contains(r'\') || RegExp(r'^[A-Za-z]:[/\\]').hasMatch(path)) {
+    return true;
+  }
+  return Platform.isWindows &&
+      path.toLowerCase().endsWith('.exe') &&
+      !path.contains('/Contents/MacOS/');
+}
 
 /// Result of [DaemonSupervisor.ensureRunning].
 class DaemonStartResult {
@@ -66,15 +77,30 @@ enum DaemonSupervisorPhase {
   stopped,
 }
 
-/// The bundled daemon path for a macOS bundle executable, or null when the
-/// executable does not live in `Contents/MacOS` (e.g. `flutter test` or a
-/// plain `htk_desktop` binary during development).
+/// The bundled daemon path for an app executable, or null when the executable
+/// is not laid out like an installed bundle (e.g. `flutter test`).
+///
+/// macOS: `.../Contents/MacOS/htk_desktop` → `.../Contents/Resources/bin/htk`.
+/// Windows: `<install dir>\htk_desktop.exe` → `<install dir>\htk.exe`.
 String? bundledDaemonBinary(String resolvedExecutable) {
+  // Check the macOS bundle layout first: tests on Windows build macOS-style
+  // paths under a Windows temp directory, which contain backslashes.
   const marker = '/Contents/MacOS/';
   final index = resolvedExecutable.indexOf(marker);
-  if (index <= 0) return null;
-  final bundle = resolvedExecutable.substring(0, index);
-  return '$bundle/Contents/Resources/bin/htk';
+  if (index > 0) {
+    final bundle = resolvedExecutable.substring(0, index);
+    return '$bundle/Contents/Resources/bin/htk';
+  }
+  if (_isWindowsExecutablePath(resolvedExecutable)) {
+    final normalized = resolvedExecutable.replaceAll(r'\', '/');
+    final slash = normalized.lastIndexOf('/');
+    if (slash <= 0) return null;
+    final directory = normalized
+        .substring(0, slash)
+        .replaceAll('/', Platform.pathSeparator);
+    return '$directory${Platform.pathSeparator}htk.exe';
+  }
+  return null;
 }
 
 /// Bundle first, then `HTK_BIN` and the developer install locations.
@@ -135,7 +161,7 @@ class DaemonSupervisor extends ChangeNotifier {
     this.maxRestarts = 5,
   }) : _environment = environment ?? Platform.environment,
        _resolvedExecutable = resolvedExecutable ?? Platform.resolvedExecutable,
-       _home = home ?? (environment ?? Platform.environment)['HOME'],
+       _home = home ?? homeDirectoryFrom(environment ?? Platform.environment),
        _startProcess =
            startProcess ??
            ((executable, arguments) =>
@@ -144,10 +170,20 @@ class DaemonSupervisor extends ChangeNotifier {
        _runProcess =
            runProcess ??
            ((executable, arguments) => Process.run(executable, arguments)),
-       _logPath =
-           logPath ??
-           '${home ?? (environment ?? Platform.environment)['HOME'] ?? ''}'
-               '/.htk/daemon.managed.log';
+       _logPath = logPath ?? _defaultLogPath(home, environment);
+
+  static String _defaultLogPath(
+    String? home,
+    Map<String, String>? environment,
+  ) {
+    final resolved =
+        home ?? homeDirectoryFrom(environment ?? Platform.environment);
+    final separator = Platform.pathSeparator;
+    if (resolved == null || resolved.isEmpty) {
+      return 'htk-daemon.managed.log';
+    }
+    return '$resolved$separator.htk${separator}daemon.managed.log';
+  }
 
   final Duration readinessTimeout;
   final Duration readinessPollInterval;
@@ -281,9 +317,9 @@ class DaemonSupervisor extends ChangeNotifier {
       _phase = DaemonSupervisorPhase.failed;
       _lastError =
           'Could not find the htk binary. This build may be a development '
-          'build without Contents/Resources/bin/htk (use the packaged app in '
-          '/Applications), or the bundled file was removed. Set HTK_BIN, '
-          'install htk, or start `htk daemon --grpc $host:$port` yourself.';
+          'build without a bundled daemon, or the bundled file was removed. '
+          'Set HTK_BIN, install htk, or start `htk daemon --grpc $host:$port` '
+          'yourself.';
       appendAppLog(_lastError!);
       _notify();
       return DaemonStartResult(started: false, message: _lastError!);

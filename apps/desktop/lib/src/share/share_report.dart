@@ -10,6 +10,7 @@ import 'dart:io';
 
 import '../../data/capture_sample.dart';
 import '../api/api_models.dart';
+import '../platform/platform_paths.dart';
 import '../ui/capture_actions.dart';
 
 enum ShareReportFormat {
@@ -668,10 +669,7 @@ String _html(String value) => const HtmlEscape().convert(value);
 /// `~/Downloads`, created lazily by the caller; a temp directory is the
 /// fallback when HOME is unavailable.
 String defaultShareDirectory({String? home}) {
-  final resolved =
-      home ??
-      Platform.environment['HOME'] ??
-      Platform.environment['USERPROFILE'];
+  final resolved = home ?? userHomeDirectory;
   if (resolved == null || resolved.isEmpty) {
     return Directory.systemTemp.path;
   }

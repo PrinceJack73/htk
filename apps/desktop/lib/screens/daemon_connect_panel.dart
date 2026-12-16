@@ -7,6 +7,7 @@ import 'package:flutter/widgets.dart';
 import '../design/icons.dart';
 import '../design/primitives.dart';
 import '../design/tokens.dart';
+import '../src/platform/platform_labels.dart';
 
 class DaemonConnectPanel extends StatelessWidget {
   const DaemonConnectPanel({
@@ -138,7 +139,7 @@ class DaemonConnectPanel extends StatelessWidget {
                     : trusted == null
                     ? 'Checking…'
                     : trusted!
-                    ? 'Trusted in the login keychain'
+                    ? 'Trusted in $credentialStoreLabel'
                     : 'Not trusted — HTTPS sites will fail',
                 done: connected && trusted == true,
                 action: connected

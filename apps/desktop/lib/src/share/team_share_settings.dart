@@ -11,6 +11,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../api/api_secrets.dart';
+import '../platform/platform_paths.dart';
 
 /// Keychain account used for the optional relay bearer token.
 const String teamShareTokenAccount = 'team.share.token';
@@ -62,10 +63,7 @@ class TeamShareSettings {
 
 /// `~/.htk/team_share.json` by default; tests inject a temporary path.
 String defaultTeamShareSettingsPath({String? home}) {
-  final resolved =
-      home ??
-      Platform.environment['HOME'] ??
-      Platform.environment['USERPROFILE'];
+  final resolved = home ?? userHomeDirectory;
   if (resolved == null || resolved.isEmpty) {
     return '${Directory.systemTemp.path}${Platform.pathSeparator}'
         'team_share.json';

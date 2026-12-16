@@ -43,6 +43,9 @@ import '../src/share/share_report.dart';
 import '../src/share/team_share_settings.dart';
 import '../src/platform/app_shell.dart';
 import '../src/platform/macos_system.dart';
+import '../src/platform/platform_labels.dart';
+import '../src/platform/platform_paths.dart';
+import '../src/platform/platform_system.dart';
 import '../src/plugins/plugin.dart';
 import '../src/plugins/plugin_hook.dart';
 import '../src/plugins/plugin_runner_factory.dart';
@@ -224,7 +227,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   LiveCaptureSource? _source;
   String? _error;
   bool _connecting = true;
-  late final SystemIntegration _system = widget.system ?? MacosSystem();
+  late final SystemIntegration _system =
+      widget.system ?? defaultSystemIntegration();
   _Section _section = _Section.capture;
 
   /// Collections, drafts, the last send and history. Owned here so switching
@@ -516,6 +520,14 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         _connecting = false;
       });
       unawaited(_checkOrphanProxy());
+      // The supervisor may have brought the daemon up while this first
+      // connect was failing (cold start). Retry once now that it is ready;
+      // `_connect` throwing before a source exists used to leave the screen
+      // stuck offline until a manual Retry.
+      if (_supervisor.running && !_supervisorRetried) {
+        _supervisorRetried = true;
+        unawaited(_retry());
+      }
     }
   }
 
@@ -635,13 +647,15 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       if (!_supervisor.owned) _supervisorRetried = false;
       return;
     }
+    if (_supervisorRetried || _connecting) return;
     final source = _source;
-    if (source == null ||
-        source.connected ||
-        _connecting ||
-        _supervisorRetried) {
+    if (source == null) {
+      // First connect failed before the daemon was ready; retry now.
+      _supervisorRetried = true;
+      unawaited(_retry());
       return;
     }
+    if (source.connected) return;
     // The supervisor brought a daemon up after the first connect failed (the
     // common cold-start case); retry once so the app lands on capture.
     _supervisorRetried = true;
@@ -1833,7 +1847,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     final source = _source;
     final daemon = source?.daemon;
     final supervisor = _supervisor;
-    final home = Platform.environment['HOME'];
+    final home = userHomeDirectory;
 
     String? settingsJson;
     String? settingsError;
@@ -6273,7 +6287,7 @@ class _SetupOverlay extends StatelessWidget {
         if (busy) ...[
           const SizedBox(height: HtkSpace.x3),
           Text(
-            'Waiting for macOS authorisation…',
+            _systemBusyLabel,
             style: HtkType.numeric.copyWith(color: c.textTertiary),
           ),
         ],
@@ -6286,7 +6300,7 @@ class _SetupOverlay extends StatelessWidget {
           children: [
             Expanded(
               child: Text(
-                'Proxy changes ask for administrator; certificate trust applies to your user.',
+                _systemTrustNote,
                 style: HtkType.body.copyWith(color: c.textTertiary),
               ),
             ),
@@ -6319,7 +6333,7 @@ class _SetupOverlay extends StatelessWidget {
                   const SizedBox(width: HtkSpace.x2),
                   Expanded(
                     child: Text(
-                      'Route this Mac through the proxy and trust the capture CA',
+                      'Route this PC through the proxy and trust the capture CA',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: HtkType.numeric.copyWith(color: c.textTertiary),
@@ -6395,6 +6409,20 @@ class _SetupOverlay extends StatelessWidget {
       ],
     );
   }
+}
+
+String get _systemBusyLabel {
+  if (Platform.isMacOS) return 'Waiting for macOS authorisation…';
+  if (Platform.isWindows) return 'Waiting for Windows confirmation…';
+  return 'Waiting for authorisation…';
+}
+
+String get _systemTrustNote {
+  if (Platform.isWindows) {
+    return 'Proxy changes apply to the current Windows user. Trusting the CA '
+        'shows the Windows Security Warning for the current user store.';
+  }
+  return 'Proxy changes ask for administrator; certificate trust applies to your user.';
 }
 
 class _SetupRow extends StatelessWidget {
@@ -6723,8 +6751,8 @@ class _SettingsPageState extends State<_SettingsPage> {
       if (key.isNotEmpty) {
         stored = await _aiStore.writeKey(key);
         if (!stored) {
-          throw const FormatException(
-            'The Keychain did not accept the API key.',
+          throw FormatException(
+            'The $credentialStoreLabel did not accept the API key.',
           );
         }
       }
@@ -6812,8 +6840,8 @@ class _SettingsPageState extends State<_SettingsPage> {
       if (token.isNotEmpty) {
         stored = await _teamStore.writeToken(token);
         if (!stored) {
-          throw const FormatException(
-            'The Keychain did not accept the team sharing token.',
+          throw FormatException(
+            'The $credentialStoreLabel did not accept the team sharing token.',
           );
         }
       }
@@ -7201,10 +7229,10 @@ class _SettingsPageState extends State<_SettingsPage> {
                       Text(
                         'Upload an encrypted team bundle to your own relay '
                         'and copy a share link. Passphrases never leave this '
-                        'Mac and are never part of the link. The relay URL is '
-                        'saved in ~/.htk/team_share.json; the optional bearer '
-                        'token is stored in the macOS Keychain. Sharing is off '
-                        'by default.',
+                        '$machineLabel and are never part of the link. The '
+                        'relay URL is saved in ~/.htk/team_share.json; the '
+                        'optional bearer token is stored in the '
+                        '$credentialStoreLabel. Sharing is off by default.',
                         style: HtkType.body.copyWith(color: c.textTertiary),
                       ),
                       const SizedBox(height: HtkSpace.x3),
@@ -7228,7 +7256,7 @@ class _SettingsPageState extends State<_SettingsPage> {
                         key: const ValueKey('settings-team-share-token'),
                         label: 'Bearer token (optional)',
                         hint: _teamTokenStored
-                            ? 'Stored in Keychain; enter a value to replace it'
+                            ? 'Stored in $credentialStoreShortLabel; enter a value to replace it'
                             : 'Not stored; write-only',
                         controller: _teamToken,
                         enabled: !_teamLoading && !_teamSaving,
@@ -7299,7 +7327,7 @@ class _SettingsPageState extends State<_SettingsPage> {
                         'Local explain always works offline. Enabling a model '
                         'provider sends only the redacted explanation, after a '
                         'preview and explicit Send. The API key is stored in '
-                        'the macOS Keychain; the URL and model live in '
+                        'the $credentialStoreLabel; the URL and model live in '
                         '~/.htk/ai_assist.json.',
                         style: HtkType.body.copyWith(color: c.textTertiary),
                       ),
@@ -7332,7 +7360,7 @@ class _SettingsPageState extends State<_SettingsPage> {
                         key: const ValueKey('settings-ai-key'),
                         label: 'API key',
                         hint: _aiKeyStored
-                            ? 'Stored in Keychain; enter a value to replace it'
+                            ? 'Stored in $credentialStoreShortLabel; enter a value to replace it'
                             : 'Not stored; write-only',
                         controller: _aiKey,
                         enabled: !_aiLoading && !_aiSaving,
@@ -7385,8 +7413,8 @@ class _SettingsPageState extends State<_SettingsPage> {
                       const SizedBox(height: 4),
                       Text(
                         'Theme changes apply immediately. System follows the '
-                        'macOS appearance; the rail toggle switches between '
-                        'dark and light.',
+                        '${Platform.isWindows ? 'Windows' : 'macOS'} appearance; '
+                        'the rail toggle switches between dark and light.',
                         style: HtkType.body.copyWith(color: c.textTertiary),
                       ),
                       const SizedBox(height: HtkSpace.x3),
@@ -7436,9 +7464,16 @@ class _SettingsPageState extends State<_SettingsPage> {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        'Menu bar and login behaviour applies immediately. '
-                        'Menu bar mode hides the Dock icon; close-to-tray keeps '
-                        'HTK running when the window is closed.',
+                        Platform.isWindows
+                            ? 'Startup and tray behaviour applies immediately. '
+                                  'Launch at login adds HTK to the current '
+                                  'user\'s Windows startup items; close-to-tray '
+                                  'keeps HTK running in the notification area '
+                                  'when the window is closed.'
+                            : 'Menu bar and login behaviour applies immediately. '
+                                  'Menu bar mode hides the Dock icon; '
+                                  'close-to-tray keeps HTK running when the '
+                                  'window is closed.',
                         style: HtkType.body.copyWith(color: c.textTertiary),
                       ),
                       const SizedBox(height: HtkSpace.x3),
@@ -7446,7 +7481,7 @@ class _SettingsPageState extends State<_SettingsPage> {
                         key: const ValueKey('settings-launch-at-login'),
                         label: 'Launch at login',
                         hint: shellState.launchAtLoginSupported
-                            ? 'Start HTK when you log in'
+                            ? 'Start HTK when you sign in'
                             : 'Requires macOS 13 or later',
                         value: shellState.launchAtLogin,
                         enabled:
@@ -7455,19 +7490,22 @@ class _SettingsPageState extends State<_SettingsPage> {
                         onChanged: (value) =>
                             unawaited(shell.setLaunchAtLogin(value)),
                       ),
-                      _SettingsToggle(
-                        key: const ValueKey('settings-menu-bar-mode'),
-                        label: 'Menu bar mode',
-                        hint: 'Hide the Dock icon, keep the status item',
-                        value: shellState.menuBarMode,
-                        enabled: shellState.available,
-                        onChanged: (value) =>
-                            unawaited(shell.setMenuBarMode(value)),
-                      ),
+                      if (shell.supportsMenuBarMode)
+                        _SettingsToggle(
+                          key: const ValueKey('settings-menu-bar-mode'),
+                          label: 'Menu bar mode',
+                          hint: 'Hide the Dock icon, keep the status item',
+                          value: shellState.menuBarMode,
+                          enabled: shellState.available,
+                          onChanged: (value) =>
+                              unawaited(shell.setMenuBarMode(value)),
+                        ),
                       _SettingsToggle(
                         key: const ValueKey('settings-close-to-tray'),
                         label: 'Close to tray',
-                        hint: 'Keep running when the window is closed',
+                        hint: Platform.isWindows
+                            ? 'Keep running in the notification area when the window is closed'
+                            : 'Keep running when the window is closed',
                         value: shellState.closeToTray,
                         enabled: shellState.available,
                         onChanged: (value) =>
@@ -7476,8 +7514,9 @@ class _SettingsPageState extends State<_SettingsPage> {
                       if (!shellState.available) ...[
                         const SizedBox(height: HtkSpace.x1),
                         Text(
-                          'The native menu bar shell is unavailable in this '
-                          'build.',
+                          Platform.isWindows
+                              ? 'The native tray shell is unavailable in this build.'
+                              : 'The native menu bar shell is unavailable in this build.',
                           style: HtkType.body.copyWith(color: c.textTertiary),
                         ),
                       ],

@@ -14,6 +14,7 @@ import 'package:fixnum/fixnum.dart';
 import 'package:grpc/grpc.dart';
 
 import '../proto/htk.pbgrpc.dart';
+import '../platform/platform_paths.dart';
 import 'pairing_link.dart';
 
 class HtkClientException implements Exception {
@@ -91,9 +92,6 @@ class SseEventPage {
   final List<SseEvent> events;
   final int total;
 }
-
-/// Token file written by `htk daemon` (0600).
-const _defaultTokenRelativePath = '.htk/daemon-token';
 
 /// The client surface the UI depends on; faked in tests.
 abstract class CaptureClient {
@@ -275,13 +273,14 @@ class HtkClient implements CaptureClient {
   }
 
   static Future<String> _readToken(String? tokenPath) async {
-    final home = Platform.environment['HOME'];
+    final home = userHomeDirectory;
     final path =
         tokenPath ??
         Platform.environment['HTK_TOKEN_FILE'] ??
         (home == null
             ? null
-            : '$home${Platform.pathSeparator}$_defaultTokenRelativePath');
+            : '$home${Platform.pathSeparator}.htk'
+                  '${Platform.pathSeparator}daemon-token');
     if (path == null) {
       throw HtkClientException(
         'HOME is not set; pass an explicit daemon token path',

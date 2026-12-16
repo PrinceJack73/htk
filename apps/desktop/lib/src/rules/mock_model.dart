@@ -9,6 +9,7 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import '../platform/platform_paths.dart';
 import 'rules_model.dart';
 
 const String mockRulePrefix = 'mock:';
@@ -117,10 +118,7 @@ List<CaptureRule> applyMocksToRules(
 
 /// `~/.htk/mocks.json` by default; tests inject a temp path.
 String defaultMocksPath({String? home}) {
-  final resolved =
-      home ??
-      Platform.environment['HOME'] ??
-      Platform.environment['USERPROFILE'];
+  final resolved = home ?? userHomeDirectory;
   if (resolved == null || resolved.isEmpty) {
     return '${Directory.systemTemp.path}${Platform.pathSeparator}mocks.json';
   }

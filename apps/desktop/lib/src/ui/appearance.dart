@@ -11,10 +11,11 @@ import 'dart:io';
 import 'package:flutter/widgets.dart';
 
 import '../../design/tokens.dart';
+import '../platform/platform_paths.dart';
 
 /// Theme choice surfaced in Settings and the rail toggle.
 enum AppThemeMode {
-  system('system', 'System', 'Follow the macOS appearance'),
+  system('system', 'System', 'Follow the desktop appearance'),
   dark('dark', 'Dark', 'Obsidian & Signal (default)'),
   light('light', 'Light', 'High-contrast daylight palette');
 
@@ -45,8 +46,9 @@ class AppearanceStore {
   final String path;
 
   static String defaultPath() {
-    final home = Platform.environment['HOME'];
-    return home == null ? '.htk/ui.json' : '$home/.htk/ui.json';
+    final home = userHomeDirectory;
+    if (home == null) return '.htk/ui.json';
+    return '$home${Platform.pathSeparator}.htk${Platform.pathSeparator}ui.json';
   }
 
   AppThemeMode load() {
