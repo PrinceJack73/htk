@@ -3,6 +3,16 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.24] — 2026-12-18
+
+### Desktop
+
+- **API Client New menu polish:** the sidebar button now shows **+ New**, and
+  every item in the create menu (HTTP request, GraphQL request, gRPC request,
+  Folder, Collection, and the gRPC streaming choices) has a matching icon.
+- **Expanded icon set:** added hand-drawn glyphs for plus, HTTP request,
+  GraphQL, gRPC, Collection, server streaming and bidirectional streaming.
+
 ## [0.10.23] — 2026-12-18
 
 ### Desktop

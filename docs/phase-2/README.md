@@ -203,7 +203,7 @@ Full suite: **1147 passed, 5 skipped**; `flutter analyze` is clean. The live
 files skip unless `HTK_LIVE=1`. `apps/desktop/tool/soak.sh` adds a bounded
 2,000-request local soak (monotonic capture/store growth, an RSS ceiling,
 status and pause/resume after the load), and
-`apps/desktop/tool/verify_release.sh` checks the 0.10.23 DMG end to end
+`apps/desktop/tool/verify_release.sh` checks the 0.10.24 DMG end to end
 (checksum, image, read-only mount, bundle layout and plist/xcconfig/daemon
 versions). The `http_10_close_origin_does_not_poison_the_upstream_pool` daemon
 test drives two concurrent waves through a close-per-request origin;

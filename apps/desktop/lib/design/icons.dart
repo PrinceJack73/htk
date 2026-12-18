@@ -29,6 +29,13 @@ enum HtkIcon {
   trash,
   download,
   info,
+  plus,
+  http,
+  graphql,
+  grpc,
+  collection,
+  stream,
+  bidi,
 }
 
 class HtkGlyph extends StatelessWidget {
@@ -260,6 +267,76 @@ class _GlyphPainter extends CustomPainter {
         circle(8, 8, 6);
         circle(8, 4.9, 0.75, fill: true);
         line(8, 7.2, 8, 11.2);
+      case HtkIcon.plus:
+        line(8, 3, 8, 13);
+        line(3, 8, 13, 8);
+      case HtkIcon.http:
+        // Request/response arrows: two opposing horizontal arrows.
+        line(2.6, 5.4, 13, 5.4);
+        line(10.6, 3.1, 13, 5.4);
+        line(10.6, 7.7, 13, 5.4);
+        line(13.4, 10.6, 3, 10.6);
+        line(5.4, 8.3, 3, 10.6);
+        line(5.4, 12.9, 3, 10.6);
+      case HtkIcon.graphql:
+        // Hexagon with an inner operation triangle.
+        path
+          ..moveTo(8 * s, 1.8 * s)
+          ..lineTo(13.4 * s, 4.9 * s)
+          ..lineTo(13.4 * s, 11.1 * s)
+          ..lineTo(8 * s, 14.2 * s)
+          ..lineTo(2.6 * s, 11.1 * s)
+          ..lineTo(2.6 * s, 4.9 * s)
+          ..close();
+        canvas.drawPath(path, p);
+        path
+          ..moveTo(8 * s, 4.9 * s)
+          ..lineTo(11.2 * s, 10.4 * s)
+          ..lineTo(4.8 * s, 10.4 * s)
+          ..close();
+        canvas.drawPath(path, p);
+      case HtkIcon.grpc:
+        // Two endpoints linked by a call arrow.
+        circle(3.8, 8, 1.8);
+        circle(12.2, 8, 1.8);
+        line(5.8, 8, 10.1, 8);
+        line(8.4, 6.4, 10.1, 8);
+        line(8.4, 9.6, 10.1, 8);
+      case HtkIcon.collection:
+        // Stacked layers.
+        path
+          ..moveTo(8 * s, 2.2 * s)
+          ..lineTo(13.8 * s, 5.2 * s)
+          ..lineTo(8 * s, 8.2 * s)
+          ..lineTo(2.2 * s, 5.2 * s)
+          ..close();
+        canvas.drawPath(path, p);
+        path
+          ..moveTo(2.2 * s, 8.1 * s)
+          ..lineTo(8 * s, 11.1 * s)
+          ..lineTo(13.8 * s, 8.1 * s);
+        canvas.drawPath(path, p);
+        path
+          ..moveTo(2.2 * s, 10.9 * s)
+          ..lineTo(8 * s, 13.9 * s)
+          ..lineTo(13.8 * s, 10.9 * s);
+        canvas.drawPath(path, p);
+      case HtkIcon.stream:
+        // Server-streamed events.
+        circle(3, 3.6, 1.15, fill: true);
+        line(6.2, 3.6, 13, 3.6);
+        circle(3, 8, 1.15, fill: true);
+        line(6.2, 8, 13, 8);
+        circle(3, 12.4, 1.15, fill: true);
+        line(6.2, 12.4, 13, 12.4);
+      case HtkIcon.bidi:
+        // Two-way stream arrows.
+        line(5.2, 13, 5.2, 3);
+        line(3, 5.2, 5.2, 3);
+        line(7.4, 5.2, 5.2, 3);
+        line(10.8, 3, 10.8, 13);
+        line(8.6, 10.8, 10.8, 13);
+        line(13, 10.8, 10.8, 13);
     }
   }
 

@@ -5,6 +5,7 @@ import 'package:fixnum/fixnum.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:htk_desktop/design/icons.dart';
 import 'package:htk_desktop/design/primitives.dart';
 import 'package:htk_desktop/design/text_field.dart';
 import 'package:htk_desktop/design/tokens.dart';
@@ -676,7 +677,7 @@ void main() {
     expect(find.byKey(const ValueKey('api-add-folder')), findsNothing);
     await _tap(tester, find.byKey(const ValueKey('api-new-menu')));
     expect(find.byKey(const ValueKey('api-new-menu-panel')), findsOneWidget);
-    expect(find.text('+'), findsOneWidget);
+    expect(find.text('New'), findsOneWidget);
 
     final order = [
       'api-new-http-request',
@@ -699,6 +700,24 @@ void main() {
     expect(find.text('Folder'), findsOneWidget);
     expect(find.text('Collection'), findsOneWidget);
     expect(find.textContaining('WebSocket'), findsNothing);
+    final icons = {
+      'api-new-http-request': HtkIcon.http,
+      'api-new-graphql-request': HtkIcon.graphql,
+      'api-new-grpc-request': HtkIcon.grpc,
+      'api-new-folder': HtkIcon.folder,
+      'api-new-collection': HtkIcon.collection,
+    };
+    for (final entry in icons.entries) {
+      final glyph = tester.widget<HtkGlyph>(
+        find
+            .descendant(
+              of: find.byKey(ValueKey(entry.key)),
+              matching: find.byType(HtkGlyph),
+            )
+            .first,
+      );
+      expect(glyph.icon, entry.value);
+    }
 
     await _tap(tester, find.byKey(const ValueKey('api-new-grpc-request')));
     expect(find.byKey(const ValueKey('api-new-grpc-stream')), findsOneWidget);

@@ -2868,16 +2868,20 @@ class _ApiGraphqlResponseSummarySlotState
 class _NewMenuItem extends StatefulWidget {
   const _NewMenuItem({
     super.key,
+    required this.icon,
     required this.label,
     this.onTap,
     this.enabled = true,
     this.trailing,
+    this.iconRotateQuarterTurns = 0,
   });
 
+  final HtkIcon icon;
   final String label;
   final VoidCallback? onTap;
   final bool enabled;
   final Widget? trailing;
+  final int iconRotateQuarterTurns;
 
   @override
   State<_NewMenuItem> createState() => _NewMenuItemState();
@@ -2907,6 +2911,15 @@ class _NewMenuItemState extends State<_NewMenuItem> {
           ),
           child: Row(
             children: [
+              RotatedBox(
+                quarterTurns: widget.iconRotateQuarterTurns,
+                child: HtkGlyph(
+                  widget.icon,
+                  size: 14,
+                  color: enabled ? c.textSecondary : c.textTertiary,
+                ),
+              ),
+              const SizedBox(width: HtkSpace.x2),
               Expanded(
                 child: Text(
                   widget.label,
@@ -3268,6 +3281,7 @@ class _ApiSidebarState extends State<_ApiSidebar> {
         ? <Widget>[
             _NewMenuItem(
               key: const ValueKey('api-new-grpc-stream'),
+              icon: HtkIcon.stream,
               label: 'Server streaming',
               enabled: controller.canStreamApi,
               onTap: controller.canStreamApi
@@ -3276,6 +3290,7 @@ class _ApiSidebarState extends State<_ApiSidebar> {
             ),
             _NewMenuItem(
               key: const ValueKey('api-new-grpc-bidi'),
+              icon: HtkIcon.bidi,
               label: 'Bidirectional streaming',
               enabled: controller.canBidiApi,
               onTap: controller.canBidiApi
@@ -3288,6 +3303,8 @@ class _ApiSidebarState extends State<_ApiSidebar> {
             ),
             _NewMenuItem(
               key: const ValueKey('api-new-grpc-back'),
+              icon: HtkIcon.chevronRight,
+              iconRotateQuarterTurns: 2,
               label: 'Back',
               onTap: () => setState(() => _newMenuPage = _NewMenuPage.root),
             ),
@@ -3295,16 +3312,19 @@ class _ApiSidebarState extends State<_ApiSidebar> {
         : <Widget>[
             _NewMenuItem(
               key: const ValueKey('api-new-http-request'),
+              icon: HtkIcon.http,
               label: 'HTTP request',
               onTap: () => _activateMenuItem(widget.onNewHttpRequest),
             ),
             _NewMenuItem(
               key: const ValueKey('api-new-graphql-request'),
+              icon: HtkIcon.graphql,
               label: 'GraphQL request',
               onTap: () => _activateMenuItem(widget.onNewGraphqlRequest),
             ),
             _NewMenuItem(
               key: const ValueKey('api-new-grpc-request'),
+              icon: HtkIcon.grpc,
               label: 'gRPC request',
               trailing: HtkGlyph(
                 HtkIcon.chevronRight,
@@ -3319,11 +3339,13 @@ class _ApiSidebarState extends State<_ApiSidebar> {
             ),
             _NewMenuItem(
               key: const ValueKey('api-new-folder'),
+              icon: HtkIcon.folder,
               label: 'Folder',
               onTap: () => _activateMenuItem(widget.onAddFolder),
             ),
             _NewMenuItem(
               key: const ValueKey('api-new-collection'),
+              icon: HtkIcon.collection,
               label: 'Collection',
               onTap: () => _activateMenuItem(widget.onNewCollection),
             ),
@@ -3377,7 +3399,8 @@ class _ApiSidebarState extends State<_ApiSidebar> {
                     onTapOutside: _onNewMenuTapOutside,
                     child: HtkButton(
                       key: const ValueKey('api-new-menu'),
-                      label: '+',
+                      label: 'New',
+                      icon: HtkIcon.plus,
                       tooltip: 'Create',
                       onPressed: _toggleNewMenu,
                     ),
