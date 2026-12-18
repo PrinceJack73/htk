@@ -3,6 +3,21 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.23] — 2026-12-18
+
+### Desktop
+
+- **Cleaner API Client sidebar:** removed the Request/Folder buttons under the
+  search box and replaced the old **New** folder button with a **+** button.
+  Its menu offers **HTTP request**, **GraphQL request**, **gRPC request**
+  (server-streaming or bidirectional streaming when the connected daemon
+  supports it), **Folder**, and **Collection**.
+- **GraphQL request preset:** creating a GraphQL request opens a POST request
+  with the GraphQL body mode, starter query and variables already selected.
+- WebSocket request creation is intentionally not listed: the API Client
+  currently supports WebSocket capture and frame inspection, not sending
+  WebSocket requests.
+
 ## [0.10.22] — 2026-12-18
 
 ### Desktop

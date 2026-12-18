@@ -15,5 +15,5 @@ PRODUCT_COPYRIGHT = Copyright © 2026 tools.htk. All rights reserved.
 
 // Version metadata, kept in sync with pubspec.yaml by
 // tool/package_macos.sh (CFBundleShortVersionString / CFBundleVersion).
-FLUTTER_BUILD_NAME = 0.10.22
-FLUTTER_BUILD_NUMBER = 44
+FLUTTER_BUILD_NAME = 0.10.23
+FLUTTER_BUILD_NUMBER = 45

@@ -1595,21 +1595,27 @@ class ApiWorkspaceController extends ChangeNotifier {
     _notify();
   }
 
-  Future<ApiRequest> addRequest({String? name}) async {
+  Future<ApiRequest> addRequest({String? name, ApiRequestSpec? spec}) async {
     final collection = selectedCollection;
     if (collection == null) {
       final created = await createCollection('New collection');
-      return addRequestTo(created, name: name, folderId: null);
+      return addRequestTo(created, name: name, folderId: null, spec: spec);
     }
-    return addRequestTo(collection, name: name, folderId: selectedFolderId);
+    return addRequestTo(
+      collection,
+      name: name,
+      folderId: selectedFolderId,
+      spec: spec,
+    );
   }
 
   Future<ApiRequest> addRequestTo(
     ApiCollection collection, {
     String? name,
     String? folderId,
+    ApiRequestSpec? spec,
   }) async {
-    final request = ApiRequest(name: name ?? 'New request');
+    final request = ApiRequest(name: name ?? 'New request', spec: spec);
     collection.addItem(request, folderId: folderId);
     _drafts[request.id] = request.copy();
     _collectionVersion++;

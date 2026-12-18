@@ -652,6 +652,8 @@ void main() {
     final controller = await _controller(tester, client);
     await _pump(tester, _page(controller));
 
+    await _tap(tester, find.byKey(const ValueKey('api-new-menu')));
+    expect(find.byKey(const ValueKey('api-new-menu-panel')), findsOneWidget);
     await _tap(tester, find.byKey(const ValueKey('api-new-collection')));
     final field = tester.widget<HtkTextField>(
       find.byKey(const ValueKey('api-prompt-input')),
@@ -661,6 +663,111 @@ void main() {
       field.controller.selection,
       const TextSelection(baseOffset: 0, extentOffset: 10),
     );
+  });
+
+  testWidgets('plus menu replaces the old request and folder buttons', (
+    tester,
+  ) async {
+    final controller = await _controller(tester, _FakeApiClient());
+    controller.selectCollection(await controller.createCollection('Payments'));
+    await _pump(tester, _page(controller));
+
+    expect(find.byKey(const ValueKey('api-add-request')), findsNothing);
+    expect(find.byKey(const ValueKey('api-add-folder')), findsNothing);
+    await _tap(tester, find.byKey(const ValueKey('api-new-menu')));
+    expect(find.byKey(const ValueKey('api-new-menu-panel')), findsOneWidget);
+    expect(find.text('+'), findsOneWidget);
+
+    final order = [
+      'api-new-http-request',
+      'api-new-graphql-request',
+      'api-new-grpc-request',
+      'api-new-folder',
+      'api-new-collection',
+    ];
+    var previous = -1.0;
+    for (final key in order) {
+      final item = find.byKey(ValueKey(key));
+      expect(item, findsOneWidget);
+      final y = tester.getTopLeft(item).dy;
+      expect(y, greaterThan(previous));
+      previous = y;
+    }
+    expect(find.text('HTTP request'), findsOneWidget);
+    expect(find.text('GraphQL request'), findsOneWidget);
+    expect(find.text('gRPC request'), findsOneWidget);
+    expect(find.text('Folder'), findsOneWidget);
+    expect(find.text('Collection'), findsOneWidget);
+    expect(find.textContaining('WebSocket'), findsNothing);
+
+    await _tap(tester, find.byKey(const ValueKey('api-new-grpc-request')));
+    expect(find.byKey(const ValueKey('api-new-grpc-stream')), findsOneWidget);
+    expect(find.byKey(const ValueKey('api-new-grpc-bidi')), findsOneWidget);
+    await _tap(tester, find.byKey(const ValueKey('api-new-grpc-back')));
+    expect(find.byKey(const ValueKey('api-new-http-request')), findsOneWidget);
+
+    await _tap(tester, find.byKey(const ValueKey('api-new-menu')));
+    expect(find.byKey(const ValueKey('api-new-menu-panel')), findsNothing);
+  });
+
+  testWidgets('plus menu creates an HTTP request', (tester) async {
+    final controller = await _controller(tester, _FakeApiClient());
+    final collection = await controller.createCollection('Payments');
+    controller.selectCollection(collection);
+    await _pump(tester, _page(controller));
+
+    await _tap(tester, find.byKey(const ValueKey('api-new-menu')));
+    await _tap(tester, find.byKey(const ValueKey('api-new-http-request')));
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('api-new-menu-panel')), findsNothing);
+    final field = tester.widget<HtkTextField>(
+      find.byKey(const ValueKey('api-prompt-input')),
+    );
+    expect(field.controller.text, 'HTTP request');
+    final request = controller.selectedStoredRequest!;
+    expect(request.name, 'HTTP request');
+    expect(request.spec.method, 'GET');
+    expect(request.spec.body.mode, ApiBodyMode.none);
+  });
+
+  testWidgets('plus menu creates a GraphQL request preset', (tester) async {
+    final controller = await _controller(tester, _FakeApiClient());
+    final collection = await controller.createCollection('Payments');
+    controller.selectCollection(collection);
+    await _pump(tester, _page(controller));
+
+    await _tap(tester, find.byKey(const ValueKey('api-new-menu')));
+    await _tap(tester, find.byKey(const ValueKey('api-new-graphql-request')));
+    await tester.pump();
+
+    final field = tester.widget<HtkTextField>(
+      find.byKey(const ValueKey('api-prompt-input')),
+    );
+    expect(field.controller.text, 'GraphQL request');
+    final draft = controller.selectedDraft!;
+    expect(draft.name, 'GraphQL request');
+    expect(draft.spec.method, 'POST');
+    expect(draft.spec.body.mode, ApiBodyMode.graphql);
+    expect(draft.spec.body.text, contains('query'));
+    expect(draft.spec.body.graphqlVariables, '{}');
+  });
+
+  testWidgets('plus menu creates a folder', (tester) async {
+    final controller = await _controller(tester, _FakeApiClient());
+    final collection = await controller.createCollection('Payments');
+    controller.selectCollection(collection);
+    await _pump(tester, _page(controller));
+
+    await _tap(tester, find.byKey(const ValueKey('api-new-menu')));
+    await _tap(tester, find.byKey(const ValueKey('api-new-folder')));
+    await tester.pump();
+
+    final field = tester.widget<HtkTextField>(
+      find.byKey(const ValueKey('api-prompt-input')),
+    );
+    expect(field.controller.text, 'New folder');
+    expect(collection.items.whereType<ApiFolder>(), hasLength(1));
   });
 
   testWidgets('a failed send shows an inline error', (tester) async {

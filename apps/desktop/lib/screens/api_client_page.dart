@@ -47,6 +47,8 @@ import 'team_bundle_dialog.dart';
 
 enum _SidebarTab { collections, history, runner }
 
+enum _NewMenuPage { root, grpc }
+
 enum _BuilderTab { params, headers, body, auth, tests, comments, settings }
 
 enum _ResponseTab { body, headers, trailers }
@@ -195,8 +197,11 @@ class _ApiClientPageState extends State<ApiClientPage> {
       onOpenExport: _openExport,
       onOpenTeamBundle: () => setState(() => _teamBundleOpen = true),
       onNewCollection: _newCollection,
-      onAddRequest: () => unawaited(_addRequest()),
+      onNewHttpRequest: () => unawaited(_addHttpRequest()),
+      onNewGraphqlRequest: () => unawaited(_addGraphqlRequest()),
       onAddFolder: () => unawaited(_addFolder()),
+      onOpenGrpcStream: () => setState(() => _grpcStreamOpen = true),
+      onOpenGrpcBidi: () => setState(() => _grpcBidiOpen = true),
       onRenameSelection: _renameSelection,
       onDeleteSelection: _deleteSelection,
       onHistoryReopened: _onHistoryReopened,
@@ -651,8 +656,29 @@ class _ApiClientPageState extends State<ApiClientPage> {
     );
   }
 
-  Future<void> _addRequest() async {
-    final request = await widget.controller.addRequest(name: 'New request');
+  Future<void> _addHttpRequest() => _createRequest(name: 'HTTP request');
+
+  Future<void> _addGraphqlRequest() async {
+    if (mounted) setState(() => _builderTab = _BuilderTab.body);
+    await _createRequest(
+      name: 'GraphQL request',
+      spec: ApiRequestSpec(
+        method: 'POST',
+        body: ApiBody(
+          mode: ApiBodyMode.graphql,
+          text: 'query {\n  \n}',
+          graphqlVariables: '{}',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _createRequest({
+    required String name,
+    ApiRequestSpec? spec,
+  }) async {
+    final request = await widget.controller.addRequest(name: name, spec: spec);
+    if (!mounted) return;
     _openPrompt(
       title: 'Request name',
       initial: request.name,
@@ -955,7 +981,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
           kind: HtkButtonKind.outline,
           onPressed: widget.controller.selectedCollection == null
               ? null
-              : () => unawaited(_addRequest()),
+              : () => unawaited(_addHttpRequest()),
         ),
       );
     }
@@ -2839,6 +2865,82 @@ class _ApiGraphqlResponseSummarySlotState
   }
 }
 
+class _NewMenuItem extends StatefulWidget {
+  const _NewMenuItem({
+    super.key,
+    required this.label,
+    this.onTap,
+    this.enabled = true,
+    this.trailing,
+  });
+
+  final String label;
+  final VoidCallback? onTap;
+  final bool enabled;
+  final Widget? trailing;
+
+  @override
+  State<_NewMenuItem> createState() => _NewMenuItemState();
+}
+
+class _NewMenuItemState extends State<_NewMenuItem> {
+  bool _hovered = false;
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final enabled = widget.enabled && widget.onTap != null;
+    final row = MouseRegion(
+      cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: enabled ? widget.onTap : null,
+        child: Container(
+          height: 28,
+          padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
+          decoration: BoxDecoration(
+            color: enabled && _hovered ? c.raised : const Color(0x00000000),
+            borderRadius: const BorderRadius.all(HtkRadius.control),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  widget.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: HtkType.body.copyWith(
+                    color: enabled ? c.textPrimary : c.textTertiary,
+                  ),
+                ),
+              ),
+              if (widget.trailing != null) ...[
+                const SizedBox(width: HtkSpace.x1),
+                widget.trailing!,
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      label: widget.label,
+      child: Focus(
+        canRequestFocus: enabled,
+        onFocusChange: (value) => setState(() => _focused = value),
+        onKeyEvent: (_, event) =>
+            htkActivateOnKey(event, enabled ? widget.onTap : null),
+        child: HtkFocusRing(visible: _focused, inset: true, child: row),
+      ),
+    );
+  }
+}
+
 class _ApiSidebar extends StatefulWidget {
   const _ApiSidebar({
     super.key,
@@ -2849,8 +2951,11 @@ class _ApiSidebar extends StatefulWidget {
     required this.onOpenExport,
     required this.onOpenTeamBundle,
     required this.onNewCollection,
-    required this.onAddRequest,
+    required this.onNewHttpRequest,
+    required this.onNewGraphqlRequest,
     required this.onAddFolder,
+    required this.onOpenGrpcStream,
+    required this.onOpenGrpcBidi,
     required this.onRenameSelection,
     required this.onDeleteSelection,
     required this.onHistoryReopened,
@@ -2863,8 +2968,11 @@ class _ApiSidebar extends StatefulWidget {
   final VoidCallback onOpenExport;
   final VoidCallback onOpenTeamBundle;
   final VoidCallback onNewCollection;
-  final VoidCallback onAddRequest;
+  final VoidCallback onNewHttpRequest;
+  final VoidCallback onNewGraphqlRequest;
   final VoidCallback onAddFolder;
+  final VoidCallback onOpenGrpcStream;
+  final VoidCallback onOpenGrpcBidi;
   final VoidCallback onRenameSelection;
   final VoidCallback onDeleteSelection;
   final VoidCallback onHistoryReopened;
@@ -2875,6 +2983,9 @@ class _ApiSidebar extends StatefulWidget {
 
 class _ApiSidebarState extends State<_ApiSidebar> {
   _SidebarTab _sidebarTab = _SidebarTab.collections;
+  bool _newMenuOpen = false;
+  _NewMenuPage _newMenuPage = _NewMenuPage.root;
+  final Object _newMenuGroup = Object();
   final TextEditingController _search = TextEditingController();
   final Set<String> _expanded = {};
 
@@ -3036,8 +3147,7 @@ class _ApiSidebarState extends State<_ApiSidebar> {
                     key: const ValueKey('api-sidebar-collections'),
                     label: 'Collections',
                     selected: _sidebarTab == _SidebarTab.collections,
-                    onTap: () =>
-                        setState(() => _sidebarTab = _SidebarTab.collections),
+                    onTap: () => _setSidebarTab(_SidebarTab.collections),
                   ),
                   const SizedBox(width: HtkSpace.x4),
                   HtkTab(
@@ -3048,7 +3158,7 @@ class _ApiSidebarState extends State<_ApiSidebar> {
                         : controller.historyTotal,
                     selected: _sidebarTab == _SidebarTab.history,
                     onTap: () {
-                      setState(() => _sidebarTab = _SidebarTab.history);
+                      _setSidebarTab(_SidebarTab.history);
                       unawaited(controller.loadHistory());
                     },
                   ),
@@ -3057,8 +3167,7 @@ class _ApiSidebarState extends State<_ApiSidebar> {
                     key: const ValueKey('api-sidebar-runner'),
                     label: 'Runner',
                     selected: _sidebarTab == _SidebarTab.runner,
-                    onTap: () =>
-                        setState(() => _sidebarTab = _SidebarTab.runner),
+                    onTap: () => _setSidebarTab(_SidebarTab.runner),
                   ),
                 ],
               ),
@@ -3117,162 +3226,287 @@ class _ApiSidebarState extends State<_ApiSidebar> {
     );
   }
 
+  void _closeNewMenu() {
+    if (!_newMenuOpen && _newMenuPage == _NewMenuPage.root) return;
+    setState(() {
+      _newMenuOpen = false;
+      _newMenuPage = _NewMenuPage.root;
+    });
+  }
+
+  void _toggleNewMenu() {
+    setState(() {
+      _newMenuOpen = !_newMenuOpen;
+      _newMenuPage = _NewMenuPage.root;
+    });
+  }
+
+  void _activateMenuItem(VoidCallback action) {
+    setState(() {
+      _newMenuOpen = false;
+      _newMenuPage = _NewMenuPage.root;
+    });
+    action();
+  }
+
+  void _onNewMenuTapOutside(PointerDownEvent event) {
+    if (!_newMenuOpen) return;
+    _closeNewMenu();
+  }
+
+  void _setSidebarTab(_SidebarTab tab) {
+    setState(() {
+      _sidebarTab = tab;
+      _newMenuOpen = false;
+      _newMenuPage = _NewMenuPage.root;
+    });
+  }
+
+  Widget _buildNewMenu(HtkPalette c) {
+    final controller = widget.controller;
+    final items = _newMenuPage == _NewMenuPage.grpc
+        ? <Widget>[
+            _NewMenuItem(
+              key: const ValueKey('api-new-grpc-stream'),
+              label: 'Server streaming',
+              enabled: controller.canStreamApi,
+              onTap: controller.canStreamApi
+                  ? () => _activateMenuItem(widget.onOpenGrpcStream)
+                  : null,
+            ),
+            _NewMenuItem(
+              key: const ValueKey('api-new-grpc-bidi'),
+              label: 'Bidirectional streaming',
+              enabled: controller.canBidiApi,
+              onTap: controller.canBidiApi
+                  ? () => _activateMenuItem(widget.onOpenGrpcBidi)
+                  : null,
+            ),
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: HtkSpace.x1),
+              child: Hairline(),
+            ),
+            _NewMenuItem(
+              key: const ValueKey('api-new-grpc-back'),
+              label: 'Back',
+              onTap: () => setState(() => _newMenuPage = _NewMenuPage.root),
+            ),
+          ]
+        : <Widget>[
+            _NewMenuItem(
+              key: const ValueKey('api-new-http-request'),
+              label: 'HTTP request',
+              onTap: () => _activateMenuItem(widget.onNewHttpRequest),
+            ),
+            _NewMenuItem(
+              key: const ValueKey('api-new-graphql-request'),
+              label: 'GraphQL request',
+              onTap: () => _activateMenuItem(widget.onNewGraphqlRequest),
+            ),
+            _NewMenuItem(
+              key: const ValueKey('api-new-grpc-request'),
+              label: 'gRPC request',
+              trailing: HtkGlyph(
+                HtkIcon.chevronRight,
+                size: 10,
+                color: c.textTertiary,
+              ),
+              onTap: () => setState(() => _newMenuPage = _NewMenuPage.grpc),
+            ),
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: HtkSpace.x1),
+              child: Hairline(),
+            ),
+            _NewMenuItem(
+              key: const ValueKey('api-new-folder'),
+              label: 'Folder',
+              onTap: () => _activateMenuItem(widget.onAddFolder),
+            ),
+            _NewMenuItem(
+              key: const ValueKey('api-new-collection'),
+              label: 'Collection',
+              onTap: () => _activateMenuItem(widget.onNewCollection),
+            ),
+          ];
+    return Container(
+      key: const ValueKey('api-new-menu-panel'),
+      width: 208,
+      padding: const EdgeInsets.all(HtkSpace.x1),
+      decoration: BoxDecoration(
+        color: c.overlay,
+        border: Border.all(color: c.borderStrong),
+        borderRadius: const BorderRadius.all(HtkRadius.panel),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x33000000),
+            blurRadius: 12,
+            offset: Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: items,
+      ),
+    );
+  }
+
   Widget _buildCollections(HtkPalette c) {
     final controller = widget.controller;
     final collection = controller.selectedCollection;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+    return Stack(
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(
-            HtkSpace.x2,
-            HtkSpace.x2,
-            HtkSpace.x2,
-            HtkSpace.x1,
-          ),
-          child: Wrap(
-            spacing: HtkSpace.x1,
-            runSpacing: HtkSpace.x1,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              HtkButton(
-                key: const ValueKey('api-new-collection'),
-                label: 'New',
-                icon: HtkIcon.folder,
-                onPressed: widget.onNewCollection,
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                HtkSpace.x2,
+                HtkSpace.x2,
+                HtkSpace.x2,
+                HtkSpace.x1,
               ),
-              HtkButton(
-                key: const ValueKey('api-import-menu'),
-                label: 'Import',
-                icon: HtkIcon.folder,
-                onPressed: widget.onOpenImport,
-              ),
-              HtkButton(
-                key: const ValueKey('api-export-postman'),
-                label: 'Export',
-                onPressed: collection == null ? null : widget.onOpenExport,
-              ),
-              HtkButton(
-                key: const ValueKey('api-team-bundle'),
-                label: 'Team bundle',
-                icon: HtkIcon.certificate,
-                onPressed: widget.onOpenTeamBundle,
-              ),
-            ],
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
-          child: Container(
-            height: 28,
-            padding: const EdgeInsets.symmetric(horizontal: 6),
-            decoration: BoxDecoration(
-              color: c.canvas,
-              border: Border.all(color: c.hairline),
-              borderRadius: const BorderRadius.all(HtkRadius.control),
-            ),
-            child: Row(
-              children: [
-                HtkGlyph(HtkIcon.search, size: 12, color: c.textTertiary),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: HtkTextField(
-                    key: const ValueKey('api-search'),
-                    controller: _search,
-                    placeholder: 'Search collections…',
-                    padding: EdgeInsets.zero,
-                    minHeight: 22,
-                    onChanged: (_) => setState(() {}),
-                  ),
-                ),
-                if (_search.text.isNotEmpty)
-                  GestureDetector(
-                    key: const ValueKey('api-search-clear'),
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () {
-                      _search.clear();
-                      setState(() {});
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.all(4),
-                      child: HtkGlyph(
-                        HtkIcon.close,
-                        size: 11,
-                        color: c.textSecondary,
-                      ),
+              child: Wrap(
+                spacing: HtkSpace.x1,
+                runSpacing: HtkSpace.x1,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  TapRegion(
+                    groupId: _newMenuGroup,
+                    onTapOutside: _onNewMenuTapOutside,
+                    child: HtkButton(
+                      key: const ValueKey('api-new-menu'),
+                      label: '+',
+                      tooltip: 'Create',
+                      onPressed: _toggleNewMenu,
                     ),
                   ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: HtkSpace.x1),
-        if (collection != null)
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
-            child: Wrap(
-              spacing: 4,
-              runSpacing: 2,
-              children: [
-                HtkButton(
-                  key: const ValueKey('api-add-request'),
-                  label: 'Request',
-                  icon: HtkIcon.send,
-                  onPressed: widget.onAddRequest,
-                ),
-                HtkButton(
-                  key: const ValueKey('api-add-folder'),
-                  label: 'Folder',
-                  icon: HtkIcon.folder,
-                  onPressed: widget.onAddFolder,
-                ),
-              ],
-            ),
-          ),
-        const SizedBox(height: HtkSpace.x1),
-        const Hairline(),
-        Expanded(
-          child: controller.loadingCollections && controller.collections.isEmpty
-              ? Center(
-                  child: Text(
-                    'Loading collections…',
-                    style: HtkType.body.copyWith(color: c.textSecondary),
+                  HtkButton(
+                    key: const ValueKey('api-import-menu'),
+                    label: 'Import',
+                    icon: HtkIcon.folder,
+                    onPressed: widget.onOpenImport,
                   ),
-                )
-              : controller.collections.isEmpty
-              ? _EmptyPane(
-                  title: controller.connected
-                      ? 'No collections yet'
-                      : 'No collections loaded',
-                  detail: controller.connected
-                      ? 'Create a collection or import a Postman document.'
-                      : 'Reconnect to load your saved collections.',
-                  action: controller.connected
-                      ? HtkButton(
-                          key: const ValueKey('api-empty-new'),
-                          label: 'New collection',
-                          icon: HtkIcon.folder,
-                          kind: HtkButtonKind.outline,
-                          onPressed: widget.onNewCollection,
-                        )
-                      : null,
-                )
-              : ListView(
-                  key: const ValueKey('api-collection-tree'),
-                  padding: const EdgeInsets.symmetric(vertical: HtkSpace.x1),
+                  HtkButton(
+                    key: const ValueKey('api-export-postman'),
+                    label: 'Export',
+                    onPressed: collection == null ? null : widget.onOpenExport,
+                  ),
+                  HtkButton(
+                    key: const ValueKey('api-team-bundle'),
+                    label: 'Team bundle',
+                    icon: HtkIcon.certificate,
+                    onPressed: widget.onOpenTeamBundle,
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
+              child: Container(
+                height: 28,
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                decoration: BoxDecoration(
+                  color: c.canvas,
+                  border: Border.all(color: c.hairline),
+                  borderRadius: const BorderRadius.all(HtkRadius.control),
+                ),
+                child: Row(
                   children: [
-                    for (final entry in controller.collections)
-                      if (_collectionVisible(entry))
-                        ..._buildCollectionRows(entry, c),
-                    if (controller.collectionsError != null)
-                      _InlineNotice(
-                        key: const ValueKey('api-collections-error'),
-                        color: c.danger,
-                        text: controller.collectionsError!,
+                    HtkGlyph(HtkIcon.search, size: 12, color: c.textTertiary),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: HtkTextField(
+                        key: const ValueKey('api-search'),
+                        controller: _search,
+                        placeholder: 'Search collections…',
+                        padding: EdgeInsets.zero,
+                        minHeight: 22,
+                        onChanged: (_) => setState(() {}),
+                      ),
+                    ),
+                    if (_search.text.isNotEmpty)
+                      GestureDetector(
+                        key: const ValueKey('api-search-clear'),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () {
+                          _search.clear();
+                          setState(() {});
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.all(4),
+                          child: HtkGlyph(
+                            HtkIcon.close,
+                            size: 11,
+                            color: c.textSecondary,
+                          ),
+                        ),
                       ),
                   ],
                 ),
+              ),
+            ),
+            const SizedBox(height: HtkSpace.x1),
+            const Hairline(),
+            Expanded(
+              child:
+                  controller.loadingCollections &&
+                      controller.collections.isEmpty
+                  ? Center(
+                      child: Text(
+                        'Loading collections…',
+                        style: HtkType.body.copyWith(color: c.textSecondary),
+                      ),
+                    )
+                  : controller.collections.isEmpty
+                  ? _EmptyPane(
+                      title: controller.connected
+                          ? 'No collections yet'
+                          : 'No collections loaded',
+                      detail: controller.connected
+                          ? 'Create a collection or import a Postman document.'
+                          : 'Reconnect to load your saved collections.',
+                      action: controller.connected
+                          ? HtkButton(
+                              key: const ValueKey('api-empty-new'),
+                              label: 'New collection',
+                              icon: HtkIcon.folder,
+                              kind: HtkButtonKind.outline,
+                              onPressed: widget.onNewCollection,
+                            )
+                          : null,
+                    )
+                  : ListView(
+                      key: const ValueKey('api-collection-tree'),
+                      padding: const EdgeInsets.symmetric(
+                        vertical: HtkSpace.x1,
+                      ),
+                      children: [
+                        for (final entry in controller.collections)
+                          if (_collectionVisible(entry))
+                            ..._buildCollectionRows(entry, c),
+                        if (controller.collectionsError != null)
+                          _InlineNotice(
+                            key: const ValueKey('api-collections-error'),
+                            color: c.danger,
+                            text: controller.collectionsError!,
+                          ),
+                      ],
+                    ),
+            ),
+          ],
         ),
+        if (_newMenuOpen)
+          Positioned(
+            left: HtkSpace.x2,
+            top: 40,
+            child: TapRegion(
+              groupId: _newMenuGroup,
+              onTapOutside: _onNewMenuTapOutside,
+              child: _buildNewMenu(c),
+            ),
+          ),
       ],
     );
   }
