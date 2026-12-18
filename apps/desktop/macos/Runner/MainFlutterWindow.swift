@@ -1,9 +1,13 @@
 import Cocoa
 import FlutterMacOS
+import UniformTypeIdentifiers
 
 class MainFlutterWindow: NSWindow, NSWindowDelegate {
   /// Native menu-bar/login-item bridge; owns the channel for this window.
   private(set) var shellBridge: ShellBridge?
+
+  /// Native file picker for the `htk/files` channel.
+  private(set) var fileBridge: FileBridge?
 
   /// Window frame persistence. Frames are stored as an `NSRect` string in
   /// `UserDefaults` under `htk.windowFrame`, separate from the shell toggles.
@@ -29,6 +33,10 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     // Installed after plugins so the engine messenger is ready. The bridge
     // creates the status item and applies the persisted menu-bar mode.
     shellBridge = ShellBridge(
+      window: self,
+      messenger: flutterViewController.engine.binaryMessenger
+    )
+    fileBridge = FileBridge(
       window: self,
       messenger: flutterViewController.engine.binaryMessenger
     )
@@ -125,5 +133,64 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     guard let bridge = shellBridge, bridge.hidesOnClose else { return true }
     bridge.hideWindow()
     return false
+  }
+}
+
+
+/// Native half of the `htk/files` method channel: macOS open-file dialog.
+final class FileBridge: NSObject {
+  private weak var window: NSWindow?
+  private let channel: FlutterMethodChannel
+
+  init(window: NSWindow, messenger: FlutterBinaryMessenger) {
+    self.window = window
+    channel = FlutterMethodChannel(
+      name: "htk/files",
+      binaryMessenger: messenger
+    )
+    super.init()
+    channel.setMethodCallHandler { [weak self] call, result in
+      self?.handle(call, result: result)
+    }
+  }
+
+  private func handle(
+    _ call: FlutterMethodCall,
+    result: @escaping FlutterResult
+  ) {
+    guard call.method == "pickFile" else {
+      result(FlutterMethodNotImplemented)
+      return
+    }
+    let args = call.arguments as? [String: Any]
+    let title = (args?["title"] as? String)?.trimmingCharacters(
+      in: .whitespacesAndNewlines
+    ) ?? ""
+    let extensions = (args?["extensions"] as? [String] ?? []).map {
+      $0.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+    }.filter { !$0.isEmpty }
+
+    let panel = NSOpenPanel()
+    panel.title = title.isEmpty ? "Select file" : title
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    if !extensions.isEmpty {
+      if #available(macOS 11.0, *) {
+        let types = extensions.compactMap { UTType(filenameExtension: $0) }
+        if !types.isEmpty { panel.allowedContentTypes = types }
+      } else {
+        panel.allowedFileTypes = extensions.map { ".\($0)" }
+      }
+    }
+
+    if let window = window, window.isVisible {
+      panel.beginSheetModal(for: window) { response in
+        result(response == .OK ? panel.url?.path : nil)
+      }
+    } else {
+      let response = panel.runModal()
+      result(response == .OK ? panel.url?.path : nil)
+    }
   }
 }

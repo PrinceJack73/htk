@@ -3,6 +3,15 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.21] — 2026-12-18
+
+### Desktop
+
+- **macOS native file picker:** the API import dialog now shows **Choose file**
+  on macOS. `NSOpenPanel` is exposed through the existing `htk/files` channel
+  with the selected format's extensions, matching the Windows Browse button.
+  The macOS app also recognizes the native bridge as supported.
+
 ## [0.10.20] — 2026-12-05
 
 ### Desktop

@@ -1,4 +1,4 @@
-/// Native file picker and window file-drop bridge for the Windows runner.
+/// Native file picker and window file-drop bridge for the Windows and macOS runners.
 ///
 /// Uses the `htk/files` method channel:
 /// - Dart -> native `pickFile` opens the native file dialog and returns the
@@ -30,7 +30,7 @@ class NativeFileBridge {
   final StreamController<bool> _dragActive = StreamController<bool>.broadcast();
 
   /// True when the running platform has a native file picker implementation.
-  bool get isSupported => Platform.isWindows;
+  bool get isSupported => Platform.isWindows || Platform.isMacOS;
 
   /// File paths dropped onto the app window, in drop order.
   Stream<List<String>> get fileDrops => _drops.stream;
