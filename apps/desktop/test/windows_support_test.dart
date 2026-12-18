@@ -54,21 +54,25 @@ void main() {
       expect(bundledDaemonBinary('/usr/local/bin/htk_desktop'), isNull);
     });
 
-    test('resolveDaemonBinary prefers the sibling htk.exe', () {
-      final dir = Directory.systemTemp.createTempSync('htk-win-bundle');
-      addTearDown(() => dir.deleteSync(recursive: true));
-      final desktop = File('${dir.path}${sep}htk_desktop.exe')
-        ..writeAsStringSync('');
-      final daemon = File('${dir.path}${sep}htk.exe')..writeAsStringSync('');
-      expect(
-        resolveDaemonBinary(
-          resolvedExecutable: desktop.path,
-          environment: {'USERPROFILE': dir.path},
-          home: dir.path,
-        ),
-        daemon.path,
-      );
-    });
+    test(
+      'resolveDaemonBinary prefers the sibling htk.exe',
+      skip: !Platform.isWindows,
+      () {
+        final dir = Directory.systemTemp.createTempSync('htk-win-bundle');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final desktop = File('${dir.path}${sep}htk_desktop.exe')
+          ..writeAsStringSync('');
+        final daemon = File('${dir.path}${sep}htk.exe')..writeAsStringSync('');
+        expect(
+          resolveDaemonBinary(
+            resolvedExecutable: desktop.path,
+            environment: {'USERPROFILE': dir.path},
+            home: dir.path,
+          ),
+          daemon.path,
+        );
+      },
+    );
 
     test('developer candidates probe cargo bin htk.exe on Windows paths', () {
       final candidates = daemonBinaryCandidates(
@@ -94,7 +98,11 @@ void main() {
       'init adopts tray/login state and exposes Credential Manager',
       () async {
         final transport = _WindowsShellTransport();
-        final shell = AppShell(transport: transport, isWindows: true);
+        final shell = AppShell(
+          transport: transport,
+          isMacOS: false,
+          isWindows: true,
+        );
         addTearDown(shell.dispose);
 
         await shell.init();

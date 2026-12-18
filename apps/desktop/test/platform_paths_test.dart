@@ -25,9 +25,10 @@ void main() {
   });
 
   test('resolves the app data directory from an explicit environment', () {
+    const windowsHome = r'C:\Users\Ada';
     expect(
-      htkDataDirectory(environment: {'USERPROFILE': r'C:\Users\Ada'}),
-      'C:${sep}Users${sep}Ada$sep.htk',
+      htkDataDirectory(environment: {'USERPROFILE': windowsHome}),
+      '$windowsHome$sep.htk',
     );
     expect(
       htkDataDirectory(environment: {'HOME': '/home/ada'}),
@@ -37,9 +38,10 @@ void main() {
   });
 
   test('resolves Downloads under the chosen home', () {
+    const windowsHome = r'C:\Users\Ada';
     expect(
-      downloadsDirectory(environment: {'USERPROFILE': r'C:\Users\Ada'}),
-      'C:${sep}Users${sep}Ada${sep}Downloads',
+      downloadsDirectory(environment: {'USERPROFILE': windowsHome}),
+      '$windowsHome${sep}Downloads',
     );
     expect(
       homeChildPath('.htk', environment: {'HOME': '/home/ada'}),
