@@ -9,6 +9,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'assertions.dart';
+import '../graphql/operations.dart';
 
 /// Current collection document version. Readers accept older documents and
 /// keep unknown future versions intact on a best-effort basis.
@@ -687,6 +688,7 @@ class ApiBody {
     List<ApiMultipartField>? multipart,
     this.graphqlVariables = '',
     this.persistedQueryId = '',
+    this.operationName = '',
   }) : multipart = multipart ?? [];
 
   ApiBodyMode mode;
@@ -701,7 +703,41 @@ class ApiBody {
   /// `extensions.persistedQuery.sha256Hash` instead of the full query text.
   String persistedQueryId;
 
+  /// Explicit operation selected for a multi-operation GraphQL document.
+  String operationName;
+
   String get trimmedPersistedQueryId => persistedQueryId.trim();
+
+  /// Operation name used for send, validation and UI selection.
+  ///
+  /// Prefers the explicit [operationName], then a legacy JSON-envelope
+  /// operationName, then the first named operation in [text]. Returns '' for
+  /// anonymous-only or unparseable documents.
+  String get effectiveOperationName {
+    final explicit = operationName.trim();
+    if (explicit.isNotEmpty) return explicit;
+    final trimmed = text.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is Map && decoded['operationName'] is String) {
+          final name = (decoded['operationName'] as String).trim();
+          if (name.isNotEmpty) return name;
+        }
+      } catch (_) {
+        // Fall through to operation syntax scanning.
+      }
+    }
+    for (final operation in parseGraphqlOperations(text)) {
+      final name = operation.name?.trim() ?? '';
+      if (name.isNotEmpty) return name;
+    }
+    return '';
+  }
+
+  /// Nullable alias of [effectiveOperationName] for optional call sites.
+  String? get effectiveGraphqlOperationName =>
+      effectiveOperationName.isEmpty ? null : effectiveOperationName;
 
   /// True when a non-empty, valid persisted-query id should be used.
   bool get usesPersistedQuery =>
@@ -750,6 +786,7 @@ class ApiBody {
     multipart: [for (final field in multipart) field.copy()],
     graphqlVariables: graphqlVariables,
     persistedQueryId: persistedQueryId,
+    operationName: operationName,
   );
 
   /// Storage document, tolerant of older fields.
@@ -769,6 +806,7 @@ class ApiBody {
       'graphql_variables': graphqlVariables,
       if (persistedQueryId.trim().isNotEmpty)
         'persisted_query_id': persistedQueryId,
+      if (operationName.trim().isNotEmpty) 'operation_name': operationName,
     },
     _ => {'mode': mode.name, 'text': text, 'base64': base64},
   };
@@ -795,40 +833,23 @@ class ApiBody {
   /// query with the Apollo automatic-persisted-query extension.
   Map<String, dynamic> _graphqlPayload() {
     final variables = _graphqlVariablesObject();
+    final selectedOperationName = effectiveOperationName;
     if (!usesPersistedQuery) {
-      return {'query': text, 'variables': variables};
+      return {
+        'query': text,
+        'variables': variables,
+        if (selectedOperationName.isNotEmpty)
+          'operationName': selectedOperationName,
+      };
     }
-    final operationName = _graphqlOperationName();
     return {
       'extensions': {
         'persistedQuery': {'version': 1, 'sha256Hash': trimmedPersistedQueryId},
       },
       'variables': variables,
-      if (operationName != null && operationName.isNotEmpty)
-        'operationName': operationName,
+      if (selectedOperationName.isNotEmpty)
+        'operationName': selectedOperationName,
     };
-  }
-
-  /// Best-effort operation name for a persisted-query payload.
-  ///
-  /// GraphQL's normal operation syntax is `query Name { … }`; a JSON envelope
-  /// with an explicit `operationName` is accepted too.
-  String? _graphqlOperationName() {
-    final trimmed = text.trim();
-    if (trimmed.isEmpty) return null;
-    if (trimmed.startsWith('{')) {
-      try {
-        final decoded = jsonDecode(trimmed);
-        if (decoded is Map && decoded['operationName'] is String) {
-          return decoded['operationName'] as String;
-        }
-      } catch (_) {
-        // Fall through to the operation-syntax match.
-      }
-    }
-    return RegExp(
-      r'^\s*(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)',
-    ).firstMatch(text)?.group(1);
   }
 
   Object? _graphqlVariablesObject() {
@@ -907,6 +928,8 @@ class ApiBody {
     var persistedQueryId = _string(
       map['persisted_query_id'] ?? map['persistedQueryId'],
     ).trim();
+    var operationName = _string(map['operation_name'] ?? map['operationName'])
+        .trim();
     if ((mode ?? ApiBodyMode.raw) == ApiBodyMode.graphql) {
       // A GraphQL body stores its query in `text`, but accept the Postman /
       // envelope form too: {"query": "...", "variables": {...}}.
@@ -930,6 +953,9 @@ class ApiBody {
               persisted['sha256Hash'] ?? persisted['id'],
             ).trim();
           }
+          if (operationName.isEmpty && decoded['operationName'] is String) {
+            operationName = (decoded['operationName'] as String).trim();
+          }
         }
       } catch (_) {
         // Plain query text is the normal storage form.
@@ -946,6 +972,7 @@ class ApiBody {
       multipart: multipart,
       graphqlVariables: graphqlVariables,
       persistedQueryId: persistedQueryId,
+      operationName: operationName,
     );
   }
 }
@@ -1388,6 +1415,7 @@ class ApiRequest extends ApiItem {
     List<String>? requestPluginIds,
     List<String>? responsePluginIds,
     Map<String, dynamic>? documentation,
+    this.graphqlSchemaUrl = '',
   }) : id = id ?? apiNewId('req'),
        spec = spec ?? ApiRequestSpec(),
        params = params ?? [],
@@ -1441,6 +1469,12 @@ class ApiRequest extends ApiItem {
   /// from the collection document when null.
   Map<String, dynamic>? documentation;
 
+  /// Shared/exported GraphQL schema attachment URL. Device-local file
+  /// references live in GraphqlSchemaStore and are never serialized here.
+  String graphqlSchemaUrl;
+
+  bool get isGraphqlRequest => spec.body.mode == ApiBodyMode.graphql;
+
   ApiRequest copy() => ApiRequest(
     id: id,
     name: name,
@@ -1454,6 +1488,7 @@ class ApiRequest extends ApiItem {
     requestPluginIds: List.of(requestPluginIds),
     responsePluginIds: List.of(responsePluginIds),
     documentation: documentation,
+    graphqlSchemaUrl: graphqlSchemaUrl,
   );
 
   @override
@@ -1470,6 +1505,8 @@ class ApiRequest extends ApiItem {
     'comments': [for (final comment in comments) comment.toJson()],
     'plugins': {'request': requestPluginIds, 'response': responsePluginIds},
     if (documentation != null) 'documentation': documentation,
+    if (graphqlSchemaUrl.trim().isNotEmpty)
+      'graphql_schema_url': graphqlSchemaUrl,
   };
 
   /// The exact JSON sent to `SendApiRequest`.
@@ -1516,7 +1553,12 @@ class ApiRequest extends ApiItem {
     }
 
     final document = <String, dynamic>{
-      'method': spec.method.toUpperCase(),
+      // GraphQL requests always execute as POST; the method picker is not part
+      // of the GraphQL request UI and older/imported drafts may carry another
+      // method value.
+      'method': spec.body.mode == ApiBodyMode.graphql
+          ? 'POST'
+          : spec.method.toUpperCase(),
       'url': url,
       'headers': headers,
       'body': spec.body.toWireJson(),
@@ -1593,6 +1635,9 @@ class ApiRequest extends ApiItem {
       documentation: map['documentation'] is Map
           ? _cloneJsonObject(_map(map['documentation']))
           : null,
+      graphqlSchemaUrl: _string(
+        map['graphql_schema_url'] ?? map['graphqlSchemaUrl'],
+      ).trim(),
     );
   }
 

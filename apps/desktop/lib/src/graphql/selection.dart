@@ -6,10 +6,11 @@
 /// fragments. Arguments, variables, directives, comments and string literals
 /// are skipped safely.
 ///
-/// The request UI does not receive an `operationName`, so documents with more
-/// than one operation cannot be validated deterministically. Those documents
-/// (and any syntax the parser does not understand) return a [error] reason and
-/// callers should fall back to envelope validation.
+/// The request can pass an `operationName` to select one operation from a
+/// multi-operation document. Without one, documents with more than one
+/// operation cannot be validated deterministically. Those documents (and any
+/// syntax the parser does not understand) return an `error` reason and callers
+/// should fall back to envelope validation.
 library;
 
 import 'dart:math' as math;
@@ -58,6 +59,7 @@ class GraphqlFieldSelection extends GraphqlSelectionNode {
     required this.name,
     required this.alias,
     required this.selections,
+    this.argumentNames = const [],
   });
 
   /// Schema field name.
@@ -66,6 +68,9 @@ class GraphqlFieldSelection extends GraphqlSelectionNode {
   /// Response key override (`alias: name`), or null.
   final String? alias;
   final List<GraphqlSelectionNode> selections;
+
+  /// Top-level argument names supplied on the field.
+  final List<String> argumentNames;
 
   /// Key used in the JSON response.
   String get responseKey => alias ?? name;
@@ -104,13 +109,20 @@ class GraphqlSelectionDocument {
   bool get canValidate => operation != null && error == null;
 }
 
-/// Parses [source] into the single operation and its fragments.
+/// Parses [source] into the selected operation and its fragments.
+///
+/// Without [operationName], a document must declare exactly one operation.
+/// When [operationName] is non-empty its matching named operation is selected;
+/// a missing name is returned as a document error.
 ///
 /// Never throws for malformed input; inspect [GraphqlSelectionDocument.error].
-GraphqlSelectionDocument parseGraphqlSelection(String source) {
+GraphqlSelectionDocument parseGraphqlSelection(
+  String source, {
+  String? operationName,
+}) {
   try {
     final parser = _DocumentParser(source);
-    return parser.parseDocument();
+    return parser.parseDocument(operationName: operationName);
   } on _ParseError catch (error) {
     return GraphqlSelectionDocument(error: error.message);
   }
@@ -288,7 +300,7 @@ class _DocumentParser {
   int _index = 0;
   int _selectionNodes = 0;
 
-  GraphqlSelectionDocument parseDocument() {
+  GraphqlSelectionDocument parseDocument({String? operationName}) {
     final operations = <GraphqlOperation>[];
     final fragments = <String, GraphqlFragment>{};
 
@@ -327,22 +339,44 @@ class _DocumentParser {
         error: 'The query does not contain an operation.',
       );
     }
-    if (operations.length > 1) {
-      final names = operations
-          .map((operation) => operation.name ?? '(anonymous)')
-          .join(', ');
-      return GraphqlSelectionDocument(
-        fragments: Map.unmodifiable(fragments),
-        error:
-            'The document declares ${operations.length} operations ($names); '
-            'an operationName is required to choose one.',
-      );
+
+    final requested = operationName?.trim() ?? '';
+    GraphqlOperation selected;
+    if (requested.isNotEmpty) {
+      final match = operations
+          .where((operation) => operation.name == requested)
+          .toList();
+      if (match.isEmpty) {
+        final names = operations
+            .map((operation) => operation.name ?? '(anonymous)')
+            .join(', ');
+        return GraphqlSelectionDocument(
+          fragments: Map.unmodifiable(fragments),
+          error:
+              "The document has no operation named '$requested' (available "
+              'operations: $names); check the operationName.',
+        );
+      }
+      selected = match.first;
+    } else {
+      if (operations.length > 1) {
+        final names = operations
+            .map((operation) => operation.name ?? '(anonymous)')
+            .join(', ');
+        return GraphqlSelectionDocument(
+          fragments: Map.unmodifiable(fragments),
+          error:
+              'The document declares ${operations.length} operations ($names); '
+              'an operationName is required to choose one.',
+        );
+      }
+      selected = operations.single;
     }
 
-    _validateFragmentReferences(operations.single, fragments);
+    _validateFragmentReferences(selected, fragments);
 
     return GraphqlSelectionDocument(
-      operation: operations.single,
+      operation: selected,
       fragments: Map.unmodifiable(fragments),
     );
   }
@@ -438,7 +472,19 @@ class _DocumentParser {
       alias = first;
       name = _expectName();
     }
-    if (_peek().isPunct('(')) _skipBalanced('(', ')');
+    if (_peek().isPunct('(')) {
+      final argumentNames = _parseArgumentNames();
+      _skipDirectives();
+      final selections = _peek().isPunct('{')
+          ? _parseSelectionSet(depth + 1)
+          : const <GraphqlSelectionNode>[];
+      return GraphqlFieldSelection(
+        name: name,
+        alias: alias,
+        selections: selections,
+        argumentNames: argumentNames,
+      );
+    }
     _skipDirectives();
     final selections = _peek().isPunct('{')
         ? _parseSelectionSet(depth + 1)
@@ -447,6 +493,50 @@ class _DocumentParser {
       name: name,
       alias: alias,
       selections: selections,
+    );
+  }
+
+  List<String> _parseArgumentNames() {
+    _expectPunct('(');
+    final names = <String>[];
+    while (!_peek().isPunct(')')) {
+      if (_peek().kind == _TokenKind.eof) {
+        throw const _ParseError("The query ends before '(' is closed.");
+      }
+      names.add(_expectName());
+      _expectPunct(':');
+      _skipValue();
+    }
+    _expectPunct(')');
+    return List.unmodifiable(names);
+  }
+
+  void _skipValue() {
+    final token = _peek();
+    if (token.kind == _TokenKind.eof) {
+      throw const _ParseError('The query ends before its argument value.');
+    }
+    if (token.isPunct(r'$')) {
+      _index++;
+      _expectName();
+      return;
+    }
+    if (token.isPunct('[')) {
+      _skipBalanced('[', ']');
+      return;
+    }
+    if (token.isPunct('{')) {
+      _skipBalanced('{', '}');
+      return;
+    }
+    if (token.kind == _TokenKind.name ||
+        token.kind == _TokenKind.number ||
+        token.kind == _TokenKind.string) {
+      _index++;
+      return;
+    }
+    throw _ParseError(
+      "Expected an argument value in the query near '${_tokenLabel(token)}'.",
     );
   }
 

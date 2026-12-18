@@ -8,9 +8,9 @@
 /// fragments. See `recursive_validation.dart` for its documented limits.
 ///
 /// If the query cannot be parsed deterministically (for example a
-/// multi-operation document without an `operationName`), a warning notes that
-/// deep validation was skipped, and the old light root-shape heuristic is used
-/// instead.
+/// multi-operation document without a selected `operationName`), a warning
+/// notes that deep validation was skipped, and the old light root-shape
+/// heuristic is used instead.
 library;
 
 import 'dart:convert';
@@ -73,6 +73,7 @@ GraphqlResponseValidation validateGraphqlResponse({
   required Uint8List body,
   GraphqlSchema? schema,
   String? query,
+  String? operationName,
 }) {
   final findings = <GraphqlResponseFinding>[];
 
@@ -181,7 +182,10 @@ GraphqlResponseValidation validateGraphqlResponse({
   }
 
   if (hasData && data != null && schema != null) {
-    final document = parseGraphqlSelection(query ?? '');
+    final document = parseGraphqlSelection(
+      query ?? '',
+      operationName: operationName,
+    );
     if (document.canValidate) {
       final deep = validateGraphqlResponseData(
         schema: schema,

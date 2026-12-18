@@ -14,8 +14,9 @@
 ///  * Arguments and directives are ignored (including `@skip`/`@include`), and
 ///    variables are not evaluated. Fragments guarded by directives are always
 ///    walked.
-///  * The parser only accepts a single operation; multi-operation documents
-///    need an `operationName`, which the request UI does not expose.
+///  * Multi-operation documents are supported after the caller selects an
+///    operation with `parseGraphqlSelection(..., operationName: ...)`; the
+///    response validator passes the request's operationName through.
 ///
 /// Response size is bounded with depth, field-visit and finding caps. Hitting
 /// a cap adds a warning instead of silently returning a partial result.

@@ -10,6 +10,7 @@ GraphqlResponseValidation _validate(
   int status = 200,
   GraphqlSchema? schema,
   String? query,
+  String? operationName,
 }) => validateGraphqlResponse(
   status: status,
   body: body is String
@@ -17,6 +18,7 @@ GraphqlResponseValidation _validate(
       : Uint8List.fromList(utf8.encode(jsonEncode(body))),
   schema: schema,
   query: query,
+  operationName: operationName,
 );
 
 GraphqlResponseFinding _finding(
@@ -269,5 +271,45 @@ void main() {
       validation.findings.where((finding) => finding.code == 'root_shape'),
       isEmpty,
     );
+  });
+
+  test('deep validates a selected operation in a multi-operation document', () {
+    final validation = _validate(
+      {
+        'data': {
+          'updateViewer': {'id': '1', 'nickname': 'Ada'},
+        },
+      },
+      schema: _schema(),
+      query:
+          'query A { viewer { id } }\n'
+          'mutation B { updateViewer { id nickname } }',
+      operationName: 'B',
+    );
+
+    expect(
+      validation.findings.where((f) => f.code == 'deep_validation_skipped'),
+      isEmpty,
+    );
+    final unknown = _finding(validation, 'unknown_field');
+    expect(unknown.path, 'data.updateViewer.nickname');
+    expect(unknown.message, contains('nickname'));
+  });
+
+  test('reports a missing operation when operationName does not match', () {
+    final validation = _validate(
+      {
+        'data': {
+          'viewer': {'id': '1'},
+        },
+      },
+      schema: _schema(),
+      query: 'query A { viewer { id } }',
+      operationName: 'Missing',
+    );
+
+    final finding = _finding(validation, 'deep_validation_skipped');
+    expect(finding.message, contains('Missing'));
+    expect(finding.message, contains('A'));
   });
 }

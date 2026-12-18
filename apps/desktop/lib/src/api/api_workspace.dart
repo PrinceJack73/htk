@@ -20,6 +20,7 @@ import '../share/team_bundle.dart';
 import 'api_environment_store.dart';
 import 'api_history.dart';
 import 'api_runner.dart';
+import '../graphql/query_validation.dart';
 import '../graphql/schema.dart';
 import 'assertions.dart';
 import 'api_models.dart';
@@ -1023,8 +1024,9 @@ class ApiWorkspaceController extends ChangeNotifier {
   /// headers and auth, then return a compact schema for editor completion.
   Future<GraphqlSchema> fetchGraphqlSchema(
     ApiRequest draft,
-    ApiCollection collection,
-  ) async {
+    ApiCollection collection, {
+    String? urlOverride,
+  }) async {
     final client = _client;
     if (client == null || !_connected) {
       throw const GraphqlSchemaException(
@@ -1032,6 +1034,7 @@ class ApiWorkspaceController extends ChangeNotifier {
       );
     }
     final probe = draft.copy()
+      ..spec.method = 'POST'
       ..spec.body = ApiBody(
         mode: ApiBodyMode.graphql,
         text: graphqlIntrospectionQuery,
@@ -1039,6 +1042,16 @@ class ApiWorkspaceController extends ChangeNotifier {
       )
       ..tests = []
       ..extract = [];
+    final override = urlOverride?.trim() ?? '';
+    if (override.isNotEmpty) {
+      probe.spec.url = override;
+      probe.params = [];
+    }
+    if (probe.spec.url.trim().isEmpty) {
+      throw const GraphqlSchemaException(
+        'Enter a GraphQL endpoint URL before fetching a schema.',
+      );
+    }
     final document = jsonEncode(await buildSendDocument(probe, collection));
     final result = await client.sendApiRequest(document);
     if (result.error.isNotEmpty) {
@@ -1057,27 +1070,65 @@ class ApiWorkspaceController extends ChangeNotifier {
         'Introspection returned a non-JSON response.',
       );
     }
-    return GraphqlSchema.fromIntrospection(decoded);
+    try {
+      return GraphqlSchema.fromIntrospection(decoded);
+    } on GraphqlSchemaException catch (error) {
+      final errors = decoded is Map ? decoded['errors'] : null;
+      if (errors is List && errors.isNotEmpty) {
+        final first = errors.first;
+        final message = first is Map && first['message'] is String
+            ? first['message'] as String
+            : '$first';
+        if (message.trim().isNotEmpty) {
+          throw GraphqlSchemaException(
+            'Introspection returned GraphQL errors: ${message.trim()}',
+          );
+        }
+      }
+      throw GraphqlSchemaException(error.message);
+    }
   }
 
-  /// Validate multipart rows before a send so a missing file is a clear error
-  /// instead of a daemon-side failure.
+  /// Validate multipart rows and GraphQL text before a send so missing files
+  /// and malformed documents are clear errors instead of daemon failures.
   String? validateForSend(ApiRequest draft) {
-    if (draft.spec.body.mode != ApiBodyMode.multipart) return null;
-    final enabled = draft.spec.body.multipart
-        .where((field) => field.enabled && field.name.isNotEmpty)
-        .toList();
-    if (enabled.isEmpty) {
-      return 'Multipart body has no enabled fields.';
-    }
-    for (final field in enabled) {
-      if (!field.isFile) continue;
-      if (field.path.trim().isEmpty) {
-        return 'Multipart file field "${field.name}" has no file path.';
+    final body = draft.spec.body;
+    if (body.mode == ApiBodyMode.multipart) {
+      final enabled = body.multipart
+          .where((field) => field.enabled && field.name.isNotEmpty)
+          .toList();
+      if (enabled.isEmpty) {
+        return 'Multipart body has no enabled fields.';
       }
-      final path = field.path.trim();
-      if (!path.startsWith('~') && !File(path).existsSync()) {
-        return 'Multipart file "${field.path}" does not exist.';
+      for (final field in enabled) {
+        if (!field.isFile) continue;
+        if (field.path.trim().isEmpty) {
+          return 'Multipart file field "${field.name}" has no file path.';
+        }
+        final path = field.path.trim();
+        if (!path.startsWith('~') && !File(path).existsSync()) {
+          return 'Multipart file "${field.path}" does not exist.';
+        }
+      }
+      return null;
+    }
+    if (draft.isGraphqlRequest) {
+      if (body.hasInvalidGraphqlVariables) {
+        return 'GraphQL variables are not valid JSON.';
+      }
+      if (body.text.trim().isEmpty) {
+        if (!body.usesPersistedQuery) return 'GraphQL query is empty.';
+        return null;
+      }
+      final operationName = body.effectiveOperationName;
+      final validation = validateGraphqlQuery(
+        query: body.text,
+        operationName: operationName.isEmpty ? null : operationName,
+        schema: null,
+      );
+      if (validation.hasErrors) {
+        return validation.firstError?.message ??
+            validation.findings.first.message;
       }
     }
     return null;

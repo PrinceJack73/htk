@@ -26,8 +26,11 @@ import '../src/api/api_workspace.dart';
 import '../src/body/body_content.dart';
 import '../src/editor/monaco_pane.dart';
 import '../src/editor/monaco_variables.dart';
+import '../src/graphql/graphql_schema_store.dart';
+import '../src/graphql/operations.dart';
 import '../src/graphql/response_validation.dart';
 import '../src/graphql/schema.dart';
+import '../src/graphql/schema_loader.dart';
 import '../src/plugins/plugin.dart';
 import '../src/plugins/plugin_hook.dart';
 import '../src/plugins/plugin_runner_factory.dart';
@@ -38,7 +41,9 @@ import 'api_environment_panel.dart';
 import 'api_import_dialog.dart';
 import 'api_runner_view.dart';
 import 'api_session_panel.dart';
+import 'graphql_query_workspace.dart';
 import 'graphql_response_summary.dart';
+import 'graphql_schema_tab.dart';
 import 'grpc_bidi_dialog.dart';
 import 'grpc_stream_dialog.dart';
 import 'api_tests_view.dart';
@@ -49,7 +54,39 @@ enum _SidebarTab { collections, history, runner }
 
 enum _NewMenuPage { root, grpc }
 
-enum _BuilderTab { params, headers, body, auth, tests, comments, settings }
+enum _BuilderTab {
+  params,
+  headers,
+  body,
+  auth,
+  tests,
+  comments,
+  settings,
+  graphqlSchema,
+}
+
+enum _GraphqlSchemaSourceKind { file, url, introspection }
+
+class _GraphqlSchemaSource {
+  const _GraphqlSchemaSource(this.kind, this.value);
+
+  final _GraphqlSchemaSourceKind kind;
+  final String value;
+
+  String get signature => '${kind.name}:$value';
+}
+
+class _GraphqlRequestSchemaState {
+  GraphqlSchema? schema;
+  String? error;
+  bool busy = false;
+  bool initialized = false;
+  String signature = '';
+  String localFilePath = '';
+  bool localFileTouched = false;
+  String? autoAttemptedUrl;
+  int token = 0;
+}
 
 enum _ResponseTab { body, headers, trailers }
 
@@ -61,9 +98,13 @@ class ApiClientPage extends StatefulWidget {
     this.pluginStore,
     this.pluginHookRunner,
     this.pluginTransformTimeout = pluginHookDefaultTimeout,
+    this.graphqlSchemaStore,
+    this.graphqlSchemaLoader,
   });
 
   final ApiWorkspaceController controller;
+  final GraphqlSchemaStore? graphqlSchemaStore;
+  final GraphqlSchemaLoader? graphqlSchemaLoader;
 
   /// Tests disable the WebView-hosted JSON editor.
   final bool monacoEnabled;
@@ -135,6 +176,11 @@ class _ApiClientPageState extends State<ApiClientPage> {
   GraphqlSchema? _graphqlSchema;
   String? _graphqlSchemaError;
   bool _graphqlSchemaBusy = false;
+  final Map<String, _GraphqlRequestSchemaState> _graphqlSchemaStates = {};
+  Timer? _graphqlAutoIntrospectTimer;
+  String? _graphqlAutoIntrospectRequestId;
+  String? _graphqlAutoIntrospectUrl;
+  int _graphqlQueryRevision = 0;
   bool _grpcStreamOpen = false;
   bool _grpcBidiOpen = false;
 
@@ -163,6 +209,9 @@ class _ApiClientPageState extends State<ApiClientPage> {
   bool _pluginsLoading = true;
   String? _pluginsError;
 
+  GraphqlSchemaStore get _schemaStore =>
+      widget.graphqlSchemaStore ?? GraphqlSchemaStore.instance;
+
   PluginStore get _pluginStore =>
       widget.pluginStore ?? (_ownedPluginStore ??= PluginStore());
 
@@ -183,6 +232,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
     unawaited(_ensurePluginsLoaded());
     _syncFromDraft();
     _rebuildRegions();
+    unawaited(_ensureSchemaStoreLoaded());
   }
 
   void _rebuildRegions() {
@@ -216,7 +266,12 @@ class _ApiClientPageState extends State<ApiClientPage> {
 
   void _onHistoryReopened() {
     if (!mounted) return;
-    setState(() => _builderTab = _BuilderTab.params);
+    setState(
+      () => _builderTab =
+          widget.controller.selectedDraft?.isGraphqlRequest == true
+          ? _BuilderTab.body
+          : _BuilderTab.params,
+    );
   }
 
   void _openExport() {
@@ -304,15 +359,19 @@ class _ApiClientPageState extends State<ApiClientPage> {
       widget.controller.addListener(_onWorkspaceChanged);
       _controlledRequestId = null;
       _syncedPreviewRevision = -1;
+      _cancelAutoIntrospect();
+      _graphqlSchemaStates.clear();
       _rebuildRegions();
       unawaited(widget.controller.ensureLoaded());
       _syncFromDraft();
+      unawaited(_ensureSchemaStoreLoaded());
     }
   }
 
   @override
   void dispose() {
     widget.controller.removeListener(_onWorkspaceChanged);
+    _cancelAutoIntrospect();
     _graphqlSchemaNotifier.dispose();
     _pluginTransformStatus.dispose();
     _exportNotice.dispose();
@@ -352,6 +411,8 @@ class _ApiClientPageState extends State<ApiClientPage> {
     if (draft == null) {
       _controlledRequestId = null;
       _detailsOpen = false;
+      _cancelAutoIntrospect();
+      _applySchemaGlobals(null);
       return;
     }
     if (draft.id != _controlledRequestId) {
@@ -360,12 +421,19 @@ class _ApiClientPageState extends State<ApiClientPage> {
       _methodMenuOpen = false;
       _monacoReady = false;
       _graphqlMonacoReady = false;
+      _cancelAutoIntrospect();
       _graphqlSchema = null;
       _graphqlSchemaNotifier.value = null;
       _graphqlSchemaError = null;
       _graphqlSchemaBusy = false;
       _monacoKeySuffix = null;
+      _graphqlQueryRevision++;
       _pluginTransformStatus.value = null;
+      if (draft.isGraphqlRequest) {
+        _builderTab = _BuilderTab.body;
+      } else if (_builderTab == _BuilderTab.graphqlSchema) {
+        _builderTab = _BuilderTab.params;
+      }
       _url.text = draft.spec.url;
       _bodyText.text = draft.spec.body.text;
       _username.text = draft.auth.username;
@@ -383,7 +451,482 @@ class _ApiClientPageState extends State<ApiClientPage> {
       _timeout.text = '${draft.spec.settings.timeoutMs}';
       _maxRedirects.text = '${draft.spec.settings.maxRedirects}';
       _commentText.clear();
+      _syncSchemaForDraft(draft);
+      if (!_schemaStore.isLoaded) {
+        unawaited(_ensureSchemaStoreLoaded());
+      }
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // GraphQL schema state
+  // -------------------------------------------------------------------------
+
+  Future<void> _ensureSchemaStoreLoaded() async {
+    try {
+      await _schemaStore.ensureLoaded();
+    } on Object {
+      // Schema refs are best effort; fall back to URL/introspection sources.
+    }
+    if (!mounted) return;
+    _onSchemaStoreLoaded();
+  }
+
+  void _onSchemaStoreLoaded() {
+    if (!mounted) return;
+    final draft = widget.controller.selectedDraft;
+    if (draft != null && draft.isGraphqlRequest) {
+      final state = _graphqlSchemaStates[draft.id];
+      if (state != null && state.initialized && !state.localFileTouched) {
+        final source = _schemaSourceFor(draft, state);
+        if (source.signature != state.signature) {
+          _switchSchemaSource(
+            draft,
+            state,
+            source,
+            autoLoad: source.kind == _GraphqlSchemaSourceKind.introspection,
+            clearSchema: true,
+            rebuild: false,
+          );
+        }
+      }
+    }
+    setState(() {});
+  }
+
+  String _localSchemaPath(String requestId) {
+    final state = _graphqlSchemaStates[requestId];
+    if (state != null && state.localFileTouched) return state.localFilePath;
+    return _schemaStore.localFileFor(requestId) ?? '';
+  }
+
+  _GraphqlSchemaSource _schemaSourceFor(
+    ApiRequest draft,
+    _GraphqlRequestSchemaState state,
+  ) {
+    final attachedUrl = draft.graphqlSchemaUrl.trim();
+    if (attachedUrl.isNotEmpty) {
+      return _GraphqlSchemaSource(_GraphqlSchemaSourceKind.url, attachedUrl);
+    }
+    final local = _localSchemaPath(draft.id).trim();
+    if (local.isNotEmpty) {
+      return _GraphqlSchemaSource(_GraphqlSchemaSourceKind.file, local);
+    }
+    return _GraphqlSchemaSource(
+      _GraphqlSchemaSourceKind.introspection,
+      draft.spec.url.trim(),
+    );
+  }
+
+  GraphqlSchemaLoader _schemaLoaderFor(ApiRequest draft) {
+    final configured = widget.graphqlSchemaLoader;
+    Future<GraphqlSchema> introspect(String url) async {
+      final collection = widget.controller.selectedCollection;
+      if (collection == null) {
+        throw const GraphqlSchemaException(
+          'Select a collection before fetching a GraphQL schema.',
+        );
+      }
+      final selected = widget.controller.selectedDraft;
+      final request = selected != null && selected.id == draft.id
+          ? selected
+          : draft;
+      return widget.controller.fetchGraphqlSchema(
+        request,
+        collection,
+        urlOverride: url,
+      );
+    }
+
+    if (configured == null) {
+      return GraphqlSchemaLoader(introspect: introspect);
+    }
+    if (configured.introspect != null) return configured;
+    return GraphqlSchemaLoader(
+      fetchText: configured.fetchText,
+      readFile: configured.readFile,
+      introspect: introspect,
+    );
+  }
+
+  _GraphqlRequestSchemaState _ensureSchemaState(ApiRequest draft) {
+    final state = _graphqlSchemaStates.putIfAbsent(
+      draft.id,
+      _GraphqlRequestSchemaState.new,
+    );
+    if (!state.localFileTouched) {
+      state.localFilePath = _schemaStore.localFileFor(draft.id) ?? '';
+    }
+    return state;
+  }
+
+  void _applySchemaGlobals(String? requestId) {
+    final state = requestId == null ? null : _graphqlSchemaStates[requestId];
+    _graphqlSchema = state?.schema;
+    _graphqlSchemaError = state?.error;
+    _graphqlSchemaBusy = state?.busy ?? false;
+    if (_graphqlSchemaNotifier.value != _graphqlSchema) {
+      _graphqlSchemaNotifier.value = _graphqlSchema;
+    }
+  }
+
+  void _syncSchemaForDraft(ApiRequest draft) {
+    if (!draft.isGraphqlRequest) {
+      _cancelAutoIntrospect();
+      _applySchemaGlobals(null);
+      return;
+    }
+    final state = _ensureSchemaState(draft);
+    final source = _schemaSourceFor(draft, state);
+    if (!state.initialized) {
+      state.initialized = true;
+      state.signature = source.signature;
+      state.schema = null;
+      state.error = null;
+      state.busy = false;
+      state.autoAttemptedUrl = null;
+      state.token++;
+      _applySchemaGlobals(draft.id);
+      _startSchemaForSource(
+        draft,
+        state,
+        source,
+        auto: source.kind == _GraphqlSchemaSourceKind.introspection,
+      );
+      return;
+    }
+    if (source.signature != state.signature) {
+      _switchSchemaSource(
+        draft,
+        state,
+        source,
+        autoLoad: source.kind == _GraphqlSchemaSourceKind.introspection,
+        clearSchema: true,
+        rebuild: false,
+      );
+      return;
+    }
+    _applySchemaGlobals(draft.id);
+    if (source.kind == _GraphqlSchemaSourceKind.introspection) {
+      _maybeScheduleAutoIntrospect(draft, state, source);
+    }
+  }
+
+  void _startSchemaForSource(
+    ApiRequest draft,
+    _GraphqlRequestSchemaState state,
+    _GraphqlSchemaSource source, {
+    required bool auto,
+  }) {
+    if (source.kind == _GraphqlSchemaSourceKind.introspection) {
+      if (auto) {
+        _maybeScheduleAutoIntrospect(draft, state, source);
+        return;
+      }
+      _beginSchemaLoad(draft, state, source, auto: false, clearSchema: false);
+      return;
+    }
+    _beginSchemaLoad(draft, state, source, auto: false, clearSchema: false);
+  }
+
+  void _beginSchemaLoad(
+    ApiRequest draft,
+    _GraphqlRequestSchemaState state,
+    _GraphqlSchemaSource source, {
+    required bool auto,
+    required bool clearSchema,
+  }) {
+    final token = ++state.token;
+    state.busy = true;
+    state.error = null;
+    if (clearSchema) state.schema = null;
+    if (auto) state.autoAttemptedUrl = source.value;
+    _applySchemaGlobals(draft.id);
+    unawaited(_runSchemaLoad(draft, state, source, token));
+  }
+
+  Future<void> _runSchemaLoad(
+    ApiRequest draft,
+    _GraphqlRequestSchemaState state,
+    _GraphqlSchemaSource source,
+    int token,
+  ) async {
+    GraphqlSchema? schema;
+    String? errorText;
+    try {
+      switch (source.kind) {
+        case _GraphqlSchemaSourceKind.file:
+          schema = await _schemaLoaderFor(draft).loadFile(source.value);
+        case _GraphqlSchemaSourceKind.url:
+          schema = await _schemaLoaderFor(draft).loadUrl(source.value);
+        case _GraphqlSchemaSourceKind.introspection:
+          final collection = widget.controller.selectedCollection;
+          if (collection == null) {
+            throw const GraphqlSchemaException(
+              'Select a collection before fetching a GraphQL schema.',
+            );
+          }
+          schema = await widget.controller.fetchGraphqlSchema(
+            draft,
+            collection,
+          );
+      }
+    } on Object catch (error) {
+      errorText = _describe(error);
+    }
+    if (!mounted) return;
+    if (state.token != token) return;
+    if (state.signature != source.signature) return;
+    final selected = widget.controller.selectedDraft;
+    if (selected != null && selected.id == draft.id) {
+      final currentSource = _schemaSourceFor(selected, state);
+      if (currentSource.signature != source.signature) return;
+    }
+    state.busy = false;
+    if (errorText != null) {
+      state.error = errorText;
+    } else {
+      state.schema = schema;
+      state.error = null;
+      if (source.kind == _GraphqlSchemaSourceKind.file) {
+        unawaited(
+          _rememberRecentSchema(
+            GraphqlSchemaLocation(
+              kind: GraphqlSchemaLocationKind.file,
+              location: source.value,
+            ),
+          ),
+        );
+      } else if (source.kind == _GraphqlSchemaSourceKind.url) {
+        unawaited(
+          _rememberRecentSchema(
+            GraphqlSchemaLocation(
+              kind: GraphqlSchemaLocationKind.url,
+              location: source.value,
+            ),
+          ),
+        );
+      }
+    }
+    if (selected?.id == draft.id) {
+      _applySchemaGlobals(draft.id);
+      setState(() {});
+    }
+  }
+
+  Future<void> _rememberRecentSchema(GraphqlSchemaLocation location) async {
+    try {
+      await _schemaStore.rememberRecent(location);
+    } on Object {
+      // Persistence is best effort.
+    }
+  }
+
+  Future<void> _persistLocalSchemaFile(String requestId, String path) async {
+    try {
+      await _schemaStore.setLocalFile(requestId, path);
+    } on Object {
+      // Persistence is best effort.
+    }
+  }
+
+  Future<void> _clearLocalSchemaFile(String requestId) async {
+    try {
+      await _schemaStore.clearLocalFile(requestId);
+    } on Object {
+      // Persistence is best effort.
+    }
+  }
+
+  void _switchSchemaSource(
+    ApiRequest draft,
+    _GraphqlRequestSchemaState state,
+    _GraphqlSchemaSource source, {
+    required bool autoLoad,
+    required bool clearSchema,
+    bool rebuild = true,
+  }) {
+    _cancelAutoIntrospect();
+    state.token++;
+    state.signature = source.signature;
+    if (clearSchema) state.schema = null;
+    state.error = null;
+    state.busy = false;
+    state.autoAttemptedUrl = null;
+    _applySchemaGlobals(draft.id);
+    _startSchemaForSource(draft, state, source, auto: autoLoad);
+    _applySchemaGlobals(draft.id);
+    if (rebuild && mounted) setState(() {});
+  }
+
+  void _cancelAutoIntrospect() {
+    _graphqlAutoIntrospectTimer?.cancel();
+    _graphqlAutoIntrospectTimer = null;
+    _graphqlAutoIntrospectRequestId = null;
+    _graphqlAutoIntrospectUrl = null;
+  }
+
+  bool _validGraphqlUrl(String raw) {
+    final uri = Uri.tryParse(raw.trim());
+    return uri != null &&
+        (uri.scheme == 'http' || uri.scheme == 'https') &&
+        uri.host.isNotEmpty;
+  }
+
+  void _maybeScheduleAutoIntrospect(
+    ApiRequest draft,
+    _GraphqlRequestSchemaState state,
+    _GraphqlSchemaSource source,
+  ) {
+    if (!draft.isGraphqlRequest) return;
+    if (source.kind != _GraphqlSchemaSourceKind.introspection) return;
+    final url = source.value.trim();
+    if (!_validGraphqlUrl(url)) return;
+    if (state.autoAttemptedUrl == url) return;
+    if (state.busy || state.schema != null || state.error != null) return;
+    if (_graphqlAutoIntrospectTimer != null &&
+        _graphqlAutoIntrospectRequestId == draft.id &&
+        _graphqlAutoIntrospectUrl == url) {
+      return;
+    }
+    _cancelAutoIntrospect();
+    _graphqlAutoIntrospectRequestId = draft.id;
+    _graphqlAutoIntrospectUrl = url;
+    _graphqlAutoIntrospectTimer = Timer(const Duration(milliseconds: 600), () {
+      _graphqlAutoIntrospectTimer = null;
+      final requestId = _graphqlAutoIntrospectRequestId;
+      final targetUrl = _graphqlAutoIntrospectUrl;
+      _graphqlAutoIntrospectRequestId = null;
+      _graphqlAutoIntrospectUrl = null;
+      if (!mounted || requestId == null || targetUrl == null) return;
+      if (!widget.controller.connected) return;
+      final draft = widget.controller.selectedDraft;
+      if (draft == null || draft.id != requestId || !draft.isGraphqlRequest) {
+        return;
+      }
+      if (draft.spec.url.trim() != targetUrl) return;
+      final state = _graphqlSchemaStates[requestId];
+      if (state == null || !state.initialized) return;
+      if (state.signature != 'introspection:$targetUrl') return;
+      if (state.autoAttemptedUrl == targetUrl ||
+          state.busy ||
+          state.schema != null ||
+          state.error != null) {
+        return;
+      }
+      final source = _GraphqlSchemaSource(
+        _GraphqlSchemaSourceKind.introspection,
+        targetUrl,
+      );
+      _beginSchemaLoad(draft, state, source, auto: true, clearSchema: false);
+      if (mounted) setState(() {});
+    });
+  }
+
+  void _attachGraphqlSchemaFile(String rawPath) {
+    final path = rawPath.trim();
+    if (path.isEmpty) return;
+    final draft = widget.controller.selectedDraft;
+    if (draft == null) return;
+    _cancelAutoIntrospect();
+    final state = _ensureSchemaState(draft);
+    state.localFileTouched = true;
+    state.localFilePath = path;
+    if (draft.graphqlSchemaUrl.isNotEmpty) {
+      _mutate((draft) => draft.graphqlSchemaUrl = '');
+    }
+    unawaited(_persistLocalSchemaFile(draft.id, path));
+    final source = _GraphqlSchemaSource(_GraphqlSchemaSourceKind.file, path);
+    _switchSchemaSource(
+      draft,
+      state,
+      source,
+      autoLoad: false,
+      clearSchema: true,
+    );
+  }
+
+  void _attachGraphqlSchemaUrl(String rawUrl) {
+    final url = rawUrl.trim();
+    if (url.isEmpty) return;
+    final draft = widget.controller.selectedDraft;
+    if (draft == null) return;
+    _cancelAutoIntrospect();
+    final state = _ensureSchemaState(draft);
+    state.localFileTouched = true;
+    state.localFilePath = '';
+    unawaited(_clearLocalSchemaFile(draft.id));
+    _mutate((draft) => draft.graphqlSchemaUrl = url);
+    final source = _GraphqlSchemaSource(_GraphqlSchemaSourceKind.url, url);
+    _switchSchemaSource(
+      draft,
+      state,
+      source,
+      autoLoad: false,
+      clearSchema: true,
+    );
+  }
+
+  void _useGraphqlIntrospection() {
+    final draft = widget.controller.selectedDraft;
+    if (draft == null) return;
+    _cancelAutoIntrospect();
+    final state = _ensureSchemaState(draft);
+    state.localFileTouched = true;
+    state.localFilePath = '';
+    unawaited(_clearLocalSchemaFile(draft.id));
+    if (draft.graphqlSchemaUrl.isNotEmpty) {
+      _mutate((draft) => draft.graphqlSchemaUrl = '');
+    }
+    final source = _GraphqlSchemaSource(
+      _GraphqlSchemaSourceKind.introspection,
+      draft.spec.url.trim(),
+    );
+    _switchSchemaSource(
+      draft,
+      state,
+      source,
+      autoLoad: false,
+      clearSchema: true,
+    );
+  }
+
+  void _refreshGraphqlSchema() {
+    final draft = widget.controller.selectedDraft;
+    if (draft == null || !draft.isGraphqlRequest) return;
+    final state = _ensureSchemaState(draft);
+    if (state.busy) return;
+    _cancelAutoIntrospect();
+    final source = _schemaSourceFor(draft, state);
+    if (!state.initialized) {
+      state.initialized = true;
+      state.signature = source.signature;
+    } else if (source.signature != state.signature) {
+      state.signature = source.signature;
+      state.schema = null;
+      state.error = null;
+      state.autoAttemptedUrl = null;
+    }
+    _beginSchemaLoad(draft, state, source, auto: false, clearSchema: false);
+    if (mounted) setState(() {});
+  }
+
+  void _onGraphqlUrlChanged(ApiRequest draft) {
+    if (!draft.isGraphqlRequest) return;
+    final state = _graphqlSchemaStates[draft.id];
+    if (state == null || !state.initialized) {
+      _syncSchemaForDraft(draft);
+      return;
+    }
+    final source = _schemaSourceFor(draft, state);
+    if (source.signature == state.signature) return;
+    _switchSchemaSource(
+      draft,
+      state,
+      source,
+      autoLoad: source.kind == _GraphqlSchemaSourceKind.introspection,
+      clearSchema: true,
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -459,20 +1002,29 @@ class _ApiClientPageState extends State<ApiClientPage> {
   Future<void> _flushBody() async {
     final draft = widget.controller.selectedDraft;
     if (draft == null) return;
+    final id = draft.id;
+    final queryRevision = _graphqlQueryRevision;
+    final wasGraphql = draft.spec.body.mode == ApiBodyMode.graphql;
     if (_usesMonaco(draft) && _monacoReady) {
       final text = await _monaco.getValue();
-      if (text != draft.spec.body.text) {
-        draft.spec.body.text = text;
-        widget.controller.updateDraft(draft);
+      if (!mounted) return;
+      final current = widget.controller.selectedDraft;
+      if (current == null || current.id != id) return;
+      final staleReplace = wasGraphql && _graphqlQueryRevision != queryRevision;
+      if (!staleReplace && text != current.spec.body.text) {
+        current.spec.body.text = text;
+        widget.controller.updateDraft(current);
       }
     }
-    if (draft.spec.body.mode == ApiBodyMode.graphql &&
-        _usesMonaco(draft) &&
-        _graphqlMonacoReady) {
+    if (wasGraphql && _usesMonaco(draft) && _graphqlMonacoReady) {
       final variables = await _graphqlMonaco.getValue();
-      if (variables != draft.spec.body.graphqlVariables) {
-        draft.spec.body.graphqlVariables = variables;
-        widget.controller.updateDraft(draft);
+      if (!mounted) return;
+      final current = widget.controller.selectedDraft;
+      if (current == null || current.id != id) return;
+      if (current.spec.body.mode != ApiBodyMode.graphql) return;
+      if (variables != current.spec.body.graphqlVariables) {
+        current.spec.body.graphqlVariables = variables;
+        widget.controller.updateDraft(current);
       }
     }
   }
@@ -486,9 +1038,16 @@ class _ApiClientPageState extends State<ApiClientPage> {
 
   void _onUrlChanged(String value) {
     _mutate((draft) => draft.spec.url = value);
+    final draft = widget.controller.selectedDraft;
+    if (draft != null) _onGraphqlUrlChanged(draft);
   }
 
   void _onUrlSubmitted(String value) {
+    final draft = widget.controller.selectedDraft;
+    if (draft != null && draft.isGraphqlRequest) {
+      _onUrlChanged(value);
+      return;
+    }
     final (base, params) = splitUrlQuery(value);
     if (params.isEmpty) {
       _onUrlChanged(value);
@@ -499,6 +1058,9 @@ class _ApiClientPageState extends State<ApiClientPage> {
       draft.params = params;
     });
     _url.text = base;
+    if (widget.controller.selectedDraft?.isGraphqlRequest == true) {
+      _onGraphqlUrlChanged(widget.controller.selectedDraft!);
+    }
     setState(() => _builderTab = _BuilderTab.params);
   }
 
@@ -506,14 +1068,53 @@ class _ApiClientPageState extends State<ApiClientPage> {
     final draft = widget.controller.selectedDraft;
     if (draft == null) return;
     unawaited(_flushBody());
-    _mutate((draft) => draft.spec.body.mode = mode);
+    _cancelAutoIntrospect();
+    _mutate((draft) {
+      draft.spec.body.mode = mode;
+      if (mode == ApiBodyMode.graphql) draft.spec.method = 'POST';
+    });
     _bodyText.text = draft.spec.body.text;
     _graphqlVariables.text = draft.spec.body.graphqlVariables;
     _persistedQueryId.text = draft.spec.body.persistedQueryId;
     _monacoReady = false;
     _graphqlMonacoReady = false;
     _monacoKeySuffix = mode.name;
+    _graphqlQueryRevision++;
+    if (mode == ApiBodyMode.graphql) {
+      _builderTab = _BuilderTab.body;
+      _methodMenuOpen = false;
+    } else if (_builderTab == _BuilderTab.graphqlSchema) {
+      _builderTab = _BuilderTab.params;
+    }
+    _syncSchemaForDraft(draft);
     setState(() {});
+  }
+
+  void _replaceGraphqlQuery(String query) {
+    final draft = widget.controller.selectedDraft;
+    if (draft == null || !draft.isGraphqlRequest) return;
+    final operations = parseGraphqlOperations(query);
+    final names = {
+      for (final operation in operations)
+        if ((operation.name ?? '').trim().isNotEmpty) operation.name!.trim(),
+    };
+    final currentOperation = draft.spec.body.operationName.trim();
+    final nextOperation =
+        currentOperation.isNotEmpty && !names.contains(currentOperation)
+        ? ''
+        : currentOperation;
+    _graphqlQueryRevision++;
+    _mutate((draft) {
+      draft.spec.body.text = query;
+      if (nextOperation != draft.spec.body.operationName) {
+        draft.spec.body.operationName = nextOperation;
+      }
+    });
+    _bodyText.text = query;
+    if (_monacoReady) {
+      unawaited(_monaco.setValue(query));
+    }
+    if (mounted) setState(() {});
   }
 
   void _onBodyTextChanged(String value) {
@@ -559,6 +1160,10 @@ class _ApiClientPageState extends State<ApiClientPage> {
     final draft = widget.controller.selectedDraft;
     final collection = widget.controller.selectedCollection;
     if (draft == null || collection == null) return;
+    if (draft.isGraphqlRequest && draft.spec.method != 'POST') {
+      draft.spec.method = 'POST';
+      widget.controller.updateDraft(draft);
+    }
     final requestIds = List<String>.of(draft.requestPluginIds);
     final responseIds = List<String>.of(draft.responsePluginIds);
     if (requestIds.isNotEmpty || responseIds.isNotEmpty) {
@@ -666,8 +1271,9 @@ class _ApiClientPageState extends State<ApiClientPage> {
         method: 'POST',
         body: ApiBody(
           mode: ApiBodyMode.graphql,
-          text: 'query {\n  \n}',
+          text: 'query MyQuery {\n  \n}',
           graphqlVariables: '{}',
+          operationName: 'MyQuery',
         ),
       ),
     );
@@ -1007,7 +1613,10 @@ class _ApiClientPageState extends State<ApiClientPage> {
               children: [
                 Row(
                   children: [
-                    _methodButton(draft, c),
+                    if (draft.isGraphqlRequest)
+                      _graphqlBadge(c)
+                    else
+                      _methodButton(draft, c),
                     const SizedBox(width: HtkSpace.x1),
                     Expanded(
                       child: Container(
@@ -1093,7 +1702,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
                     ],
                   ],
                 ),
-                if (_methodMenuOpen)
+                if (!draft.isGraphqlRequest && _methodMenuOpen)
                   Padding(
                     padding: const EdgeInsets.only(top: HtkSpace.x1),
                     child: Wrap(
@@ -1131,15 +1740,17 @@ class _ApiClientPageState extends State<ApiClientPage> {
               scrollDirection: Axis.horizontal,
               child: Row(
                 children: [
-                  HtkTab(
-                    key: const ValueKey('api-tab-params'),
-                    label: 'Params',
-                    count: draft.params.length,
-                    selected: _builderTab == _BuilderTab.params,
-                    onTap: () =>
-                        setState(() => _builderTab = _BuilderTab.params),
-                  ),
-                  const SizedBox(width: HtkSpace.x3),
+                  if (!draft.isGraphqlRequest) ...[
+                    HtkTab(
+                      key: const ValueKey('api-tab-params'),
+                      label: 'Params',
+                      count: draft.params.length,
+                      selected: _builderTab == _BuilderTab.params,
+                      onTap: () =>
+                          setState(() => _builderTab = _BuilderTab.params),
+                    ),
+                    const SizedBox(width: HtkSpace.x3),
+                  ],
                   HtkTab(
                     key: const ValueKey('api-tab-headers'),
                     label: 'Headers',
@@ -1151,14 +1762,25 @@ class _ApiClientPageState extends State<ApiClientPage> {
                   const SizedBox(width: HtkSpace.x3),
                   HtkTab(
                     key: const ValueKey('api-tab-body'),
-                    label: 'Body',
+                    label: draft.isGraphqlRequest ? 'Query' : 'Body',
                     selected: _builderTab == _BuilderTab.body,
                     onTap: () => setState(() => _builderTab = _BuilderTab.body),
                   ),
+                  if (draft.isGraphqlRequest) ...[
+                    const SizedBox(width: HtkSpace.x3),
+                    HtkTab(
+                      key: const ValueKey('api-tab-graphql-schema'),
+                      label: 'Schema',
+                      selected: _builderTab == _BuilderTab.graphqlSchema,
+                      onTap: () => setState(
+                        () => _builderTab = _BuilderTab.graphqlSchema,
+                      ),
+                    ),
+                  ],
                   const SizedBox(width: HtkSpace.x3),
                   HtkTab(
                     key: const ValueKey('api-tab-auth'),
-                    label: 'Auth',
+                    label: draft.isGraphqlRequest ? 'Authorization' : 'Auth',
                     selected: _builderTab == _BuilderTab.auth,
                     onTap: () => setState(() => _builderTab = _BuilderTab.auth),
                   ),
@@ -1210,6 +1832,31 @@ class _ApiClientPageState extends State<ApiClientPage> {
           ),
           const Hairline(),
           Expanded(child: _buildBuilderTab(draft, c)),
+        ],
+      ),
+    );
+  }
+
+  Widget _graphqlBadge(HtkPalette c) {
+    final color = c.signal;
+    return Container(
+      key: const ValueKey('api-graphql-badge'),
+      height: 32,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.10),
+        border: Border.all(color: color.withValues(alpha: 0.35)),
+        borderRadius: const BorderRadius.all(HtkRadius.control),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          HtkGlyph(HtkIcon.graphql, size: 12, color: color),
+          const SizedBox(width: 4),
+          Text(
+            'GraphQL',
+            style: HtkType.pill.copyWith(color: color, fontSize: 11),
+          ),
         ],
       ),
     );
@@ -1267,7 +1914,9 @@ class _ApiClientPageState extends State<ApiClientPage> {
           onChanged: (rows) => _mutate((draft) => draft.spec.headers = rows),
         );
       case _BuilderTab.body:
-        return _buildBodyTab(draft, c);
+        return draft.isGraphqlRequest
+            ? _buildGraphqlQueryTab(draft, c)
+            : _buildBodyTab(draft, c);
       case _BuilderTab.auth:
         return _buildAuthTab(draft, c);
       case _BuilderTab.tests:
@@ -1285,6 +1934,18 @@ class _ApiClientPageState extends State<ApiClientPage> {
         return _buildCommentsTab(draft, c);
       case _BuilderTab.settings:
         return _buildSettingsTab(draft, c);
+      case _BuilderTab.graphqlSchema:
+        return draft.isGraphqlRequest
+            ? _buildGraphqlSchemaTab(draft)
+            : _KeyValueEditor(
+                key: ValueKey('api-params-${draft.id}'),
+                prefix: 'param',
+                rows: draft.params,
+                namePlaceholder: 'query key',
+                valuePlaceholder: 'value',
+                variables: _variables,
+                onChanged: (rows) => _mutate((draft) => draft.params = rows),
+              );
     }
   }
 
@@ -1328,7 +1989,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
               onChanged: (fields) =>
                   _mutate((draft) => draft.spec.body.multipart = fields),
             ),
-            ApiBodyMode.graphql => _buildGraphqlBody(draft, c),
+            ApiBodyMode.graphql => _buildGraphqlQueryTab(draft, c),
             _ => _buildTextBody(draft, c),
           },
         ),
@@ -1386,114 +2047,48 @@ class _ApiClientPageState extends State<ApiClientPage> {
     );
   }
 
-  Future<void> _fetchGraphqlSchema(ApiRequest draft) async {
-    final collection = widget.controller.selectedCollection;
-    if (collection == null || _graphqlSchemaBusy) return;
-    setState(() {
-      _graphqlSchemaBusy = true;
-      _graphqlSchemaError = null;
-    });
-    try {
-      final schema = await widget.controller.fetchGraphqlSchema(
-        draft,
-        collection,
-      );
-      if (!mounted) return;
-      _graphqlSchemaNotifier.value = schema;
-      setState(() => _graphqlSchema = schema);
-    } catch (error) {
-      if (!mounted) return;
-      setState(() => _graphqlSchemaError = _describe(error));
-    } finally {
-      if (mounted) setState(() => _graphqlSchemaBusy = false);
-    }
+  Widget _buildGraphqlFallbackEditor({
+    required Key fieldKey,
+    required VariableTextEditingController controller,
+    required ValueChanged<String> onChanged,
+    required String placeholder,
+    required HtkPalette c,
+    int maxLines = 20,
+  }) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final height = constraints.maxHeight;
+        final lines = height.isFinite
+            ? ((height - 12) / 17).floor().clamp(1, maxLines)
+            : maxLines;
+        return ApiVariableHover(
+          controller: controller,
+          variables: _variables,
+          onChanged: onChanged,
+          child: HtkTextField(
+            key: fieldKey,
+            controller: controller,
+            placeholder: placeholder,
+            maxLines: lines,
+            minHeight: 0,
+            padding: const EdgeInsets.symmetric(
+              horizontal: HtkSpace.x2,
+              vertical: 4,
+            ),
+            style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+            onChanged: onChanged,
+          ),
+        );
+      },
+    );
   }
 
-  Widget _buildGraphqlBody(ApiRequest draft, HtkPalette c) {
-    final body = draft.spec.body;
-    return ListView(
-      padding: const EdgeInsets.all(HtkSpace.x3),
+  Widget _buildGraphqlPersistedQueryEditor(ApiRequest draft, HtkPalette c) {
+    final error = draft.spec.body.persistedQueryIdError;
+    return Row(
       children: [
-        Row(
-          children: [
-            const HtkLabel('Query'),
-            const Spacer(),
-            if (_graphqlSchema != null)
-              Text(
-                '${_graphqlSchema!.typeCount} types',
-                key: const ValueKey('api-graphql-schema-count'),
-                style: HtkType.label.copyWith(color: c.signal),
-              ),
-            const SizedBox(width: HtkSpace.x2),
-            HtkButton(
-              key: const ValueKey('api-graphql-schema'),
-              label: _graphqlSchemaBusy ? 'Fetching…' : 'Fetch schema',
-              icon: HtkIcon.download,
-              kind: HtkButtonKind.quiet,
-              onPressed: _graphqlSchemaBusy
-                  ? null
-                  : () => unawaited(_fetchGraphqlSchema(draft)),
-            ),
-          ],
-        ),
-        if (_graphqlSchemaError != null)
-          Padding(
-            padding: const EdgeInsets.only(top: 2),
-            child: Text(
-              _graphqlSchemaError!,
-              key: const ValueKey('api-graphql-schema-error'),
-              style: HtkType.body.copyWith(color: c.danger, fontSize: 11),
-            ),
-          ),
-        const SizedBox(height: HtkSpace.x1),
-        Container(
-          height: 220,
-          decoration: BoxDecoration(
-            color: c.canvas,
-            border: Border.all(color: c.hairline),
-            borderRadius: const BorderRadius.all(HtkRadius.control),
-          ),
-          child: _usesMonaco(draft)
-              ? MonacoPane(
-                  key: ValueKey('api-graphql-query-${draft.id}'),
-                  text: body.text,
-                  language: 'graphql',
-                  controller: _monaco,
-                  variables: _monacoVariables(),
-                  graphqlSchema: _graphqlSchema?.toMonacoPayload(),
-                  onReady: () => _monacoReady = true,
-                  onChanged: () => unawaited(_flushBody()),
-                )
-              : Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x1),
-                  child: ApiVariableHover(
-                    controller: _bodyText,
-                    variables: _variables,
-                    onChanged: _onBodyTextChanged,
-                    child: HtkTextField(
-                      key: const ValueKey('api-graphql-query'),
-                      controller: _bodyText,
-                      placeholder: 'query { viewer { id } }',
-                      maxLines: 20,
-                      minHeight: 200,
-                      style: HtkType.dataStyle.copyWith(color: c.textPrimary),
-                      onChanged: _onBodyTextChanged,
-                    ),
-                  ),
-                ),
-        ),
-        const SizedBox(height: HtkSpace.x2),
-        const HtkLabel('Persisted query ID (optional)'),
-        const SizedBox(height: HtkSpace.x1),
-        Container(
-          decoration: BoxDecoration(
-            color: c.canvas,
-            border: Border.all(
-              color: body.persistedQueryIdError != null ? c.danger : c.hairline,
-            ),
-            borderRadius: const BorderRadius.all(HtkRadius.control),
-          ),
-          padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
+        Expanded(
+          flex: error == null ? 1 : 3,
           child: HtkTextField(
             key: const ValueKey('api-graphql-persisted-query'),
             controller: _persistedQueryId,
@@ -1505,83 +2100,98 @@ class _ApiClientPageState extends State<ApiClientPage> {
             },
           ),
         ),
-        if (body.persistedQueryIdError != null)
-          Padding(
-            padding: const EdgeInsets.only(top: 2),
-            child: Text(
-              body.persistedQueryIdError!,
-              key: const ValueKey('api-graphql-persisted-query-invalid'),
-              style: HtkType.body.copyWith(color: c.danger, fontSize: 11),
-            ),
-          ),
-        const SizedBox(height: HtkSpace.x2),
-        Row(
-          children: [
-            const HtkLabel('Variables (JSON)'),
-            const Spacer(),
-            if (body.hasInvalidGraphqlVariables)
-              Text(
-                'Invalid JSON — {} will be sent',
-                key: const ValueKey('api-graphql-variables-invalid'),
-                style: HtkType.body.copyWith(color: c.warn, fontSize: 11),
+        if (error != null)
+          Flexible(
+            flex: 2,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x1),
+              child: Text(
+                error,
+                key: const ValueKey('api-graphql-persisted-query-invalid'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.end,
+                style: HtkType.body.copyWith(color: c.danger, fontSize: 11),
               ),
-          ],
-        ),
-        const SizedBox(height: HtkSpace.x1),
-        Container(
-          height: 140,
-          decoration: BoxDecoration(
-            color: c.canvas,
-            border: Border.all(
-              color: body.hasInvalidGraphqlVariables ? c.warn : c.hairline,
             ),
-            borderRadius: const BorderRadius.all(HtkRadius.control),
           ),
-          child: _usesMonaco(draft)
-              ? MonacoPane(
-                  key: ValueKey('api-graphql-vars-${draft.id}'),
-                  text: body.graphqlVariables,
-                  language: 'json',
-                  controller: _graphqlMonaco,
-                  variables: _monacoVariables(),
-                  onReady: () => _graphqlMonacoReady = true,
-                  onChanged: () => unawaited(_flushBody()),
-                )
-              : Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x1),
-                  child: ApiVariableHover(
-                    controller: _graphqlVariables,
-                    variables: _variables,
-                    onChanged: (value) => _mutate(
-                      (draft) => draft.spec.body.graphqlVariables = value,
-                    ),
-                    child: HtkTextField(
-                      key: const ValueKey('api-graphql-variables'),
-                      controller: _graphqlVariables,
-                      placeholder: '{\n  "id": 1\n}',
-                      maxLines: 10,
-                      minHeight: 120,
-                      style: HtkType.dataStyle.copyWith(color: c.textPrimary),
-                      onChanged: (value) => _mutate(
-                        (draft) => draft.spec.body.graphqlVariables = value,
-                      ),
-                    ),
-                  ),
-                ),
-        ),
-        const SizedBox(height: HtkSpace.x1),
-        Text(
-          body.usesPersistedQuery
-              ? 'Sends {"extensions":{"persistedQuery":{"version":1,'
-                    '"sha256Hash":"<id>"}}} with operationName and variables; '
-                    'the full query text is not sent.'
-              : 'Sent as {"query": …, "variables": …} with '
-                    'application/json. A persisted query ID sends the '
-                    'Apollo-style extensions payload instead.',
-          key: const ValueKey('api-graphql-payload-help'),
-          style: HtkType.body.copyWith(color: c.textTertiary, fontSize: 11),
-        ),
       ],
+    );
+  }
+
+  Widget _buildGraphqlQueryTab(ApiRequest draft, HtkPalette c) {
+    final body = draft.spec.body;
+    final monaco = _usesMonaco(draft);
+    final queryEditor = monaco
+        ? MonacoPane(
+            key: ValueKey('api-graphql-query-${draft.id}'),
+            text: body.text,
+            language: 'graphql',
+            controller: _monaco,
+            variables: _monacoVariables(),
+            graphqlSchema: _graphqlSchema?.toMonacoPayload(),
+            onReady: () => _monacoReady = true,
+            onChanged: () => unawaited(_flushBody()),
+          )
+        : _buildGraphqlFallbackEditor(
+            fieldKey: const ValueKey('api-graphql-query'),
+            controller: _bodyText,
+            onChanged: _onBodyTextChanged,
+            placeholder: 'query { viewer { id } }',
+            c: c,
+          );
+    final variablesEditor = monaco
+        ? MonacoPane(
+            key: ValueKey('api-graphql-vars-${draft.id}'),
+            text: body.graphqlVariables,
+            language: 'json',
+            controller: _graphqlMonaco,
+            variables: _monacoVariables(),
+            onReady: () => _graphqlMonacoReady = true,
+            onChanged: () => unawaited(_flushBody()),
+          )
+        : _buildGraphqlFallbackEditor(
+            fieldKey: const ValueKey('api-graphql-variables'),
+            controller: _graphqlVariables,
+            onChanged: (value) =>
+                _mutate((draft) => draft.spec.body.graphqlVariables = value),
+            placeholder: '{\n  "id": 1\n}',
+            c: c,
+            maxLines: 10,
+          );
+    return GraphqlQueryWorkspace(
+      queryEditor: queryEditor,
+      variablesEditor: variablesEditor,
+      persistedQueryEditor: _buildGraphqlPersistedQueryEditor(draft, c),
+      queryText: body.text,
+      variablesText: body.graphqlVariables,
+      persistedQueryId: body.persistedQueryId,
+      selectedOperation: body.operationName,
+      onSelectOperation: (value) {
+        _mutate((draft) => draft.spec.body.operationName = value);
+        setState(() {});
+      },
+      onReplaceQuery: _replaceGraphqlQuery,
+      schema: _graphqlSchema,
+      schemaLoading: _graphqlSchemaBusy,
+      schemaError: _graphqlSchemaError,
+      onRefreshSchema: _refreshGraphqlSchema,
+    );
+  }
+
+  Widget _buildGraphqlSchemaTab(ApiRequest draft) {
+    return GraphqlSchemaTab(
+      requestId: draft.id,
+      attachedUrl: draft.graphqlSchemaUrl,
+      localFilePath: _localSchemaPath(draft.id),
+      store: _schemaStore,
+      schema: _graphqlSchema,
+      loading: _graphqlSchemaBusy,
+      error: _graphqlSchemaError ?? '',
+      onAttachFile: _attachGraphqlSchemaFile,
+      onAttachUrl: _attachGraphqlSchemaUrl,
+      onUseIntrospection: _useGraphqlIntrospection,
+      onRefresh: _refreshGraphqlSchema,
     );
   }
 
@@ -2761,11 +3371,13 @@ class _ApiGraphqlResponseSummarySlotState
   ApiResponseView? _validatedResponse;
   GraphqlSchema? _validatedSchema;
   String? _validatedQuery;
+  String? _validatedOperationName;
   GraphqlResponseValidation? _validation;
 
   String? _observedDraftId;
   bool _observedVisible = false;
   String? _observedQuery;
+  String? _observedOperationName;
 
   @override
   void initState() {
@@ -2798,9 +3410,13 @@ class _ApiGraphqlResponseSummarySlotState
 
   void _captureDraftState() {
     final draft = widget.controller.selectedDraft;
+    final visible = draft?.spec.body.mode == ApiBodyMode.graphql;
     _observedDraftId = draft?.id;
-    _observedVisible = draft?.spec.body.mode == ApiBodyMode.graphql;
-    _observedQuery = _observedVisible ? draft!.spec.body.text : null;
+    _observedVisible = visible;
+    _observedQuery = visible ? draft!.spec.body.text : null;
+    _observedOperationName = visible
+        ? draft!.spec.body.effectiveOperationName
+        : null;
   }
 
   void _onDraftChanged() {
@@ -2809,14 +3425,19 @@ class _ApiGraphqlResponseSummarySlotState
     final visible = draft?.spec.body.mode == ApiBodyMode.graphql;
     final id = draft?.id;
     final query = visible ? draft!.spec.body.text : null;
+    final operationName = visible
+        ? draft!.spec.body.effectiveOperationName
+        : null;
     if (visible == _observedVisible &&
         id == _observedDraftId &&
-        query == _observedQuery) {
+        query == _observedQuery &&
+        operationName == _observedOperationName) {
       return;
     }
     _observedDraftId = id;
     _observedVisible = visible;
     _observedQuery = query;
+    _observedOperationName = operationName;
     setState(() {});
   }
 
@@ -2830,20 +3451,24 @@ class _ApiGraphqlResponseSummarySlotState
     ApiRequest draft,
   ) {
     final query = draft.spec.body.text;
+    final operationName = draft.spec.body.effectiveOperationName;
     final schema = widget.schema.value;
     if (_validation == null ||
         !identical(_validatedResponse, response) ||
         _validatedSchema != schema ||
-        _validatedQuery != query) {
+        _validatedQuery != query ||
+        _validatedOperationName != operationName) {
       _validation = validateGraphqlResponse(
         status: response.status,
         body: response.body,
         schema: schema,
         query: query,
+        operationName: operationName.isEmpty ? null : operationName,
       );
       _validatedResponse = response;
       _validatedSchema = schema;
       _validatedQuery = query;
+      _validatedOperationName = operationName;
     }
     return _validation!;
   }

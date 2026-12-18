@@ -166,4 +166,43 @@ void main() {
     expect(document.canValidate, isFalse);
     expect(document.error, contains('Unsupported GraphQL document syntax'));
   });
+
+  test('selects a named operation from a multi-operation document', () {
+    final document = parseGraphqlSelection('''
+      query A { viewer { id } }
+      mutation B { updateViewer { id } }
+      ''', operationName: 'B');
+
+    expect(document.error, isNull);
+    expect(document.canValidate, isTrue);
+    expect(document.operation!.name, 'B');
+    expect(document.operation!.type, GraphqlOperationType.mutation);
+    final field = _field(document.operation!.selections.single);
+    expect(field.name, 'updateViewer');
+  });
+
+  test('reports a missing selected operation with available names', () {
+    final document = parseGraphqlSelection(
+      'query A { a } mutation B { b }',
+      operationName: 'Missing',
+    );
+
+    expect(document.canValidate, isFalse);
+    expect(document.error, contains('Missing'));
+    expect(document.error, contains('A'));
+    expect(document.error, contains('B'));
+    expect(document.error, contains('operationName'));
+  });
+
+  test('captures field argument names for validation', () {
+    final document = parseGraphqlSelection('''
+      query Viewer(\$id: ID!) {
+        user(id: \$id, filter: { name: "a)b" }) { id }
+      }
+    ''');
+
+    expect(document.canValidate, isTrue, reason: document.error);
+    final user = _field(document.operation!.selections.single);
+    expect(user.argumentNames, ['id', 'filter']);
+  });
 }

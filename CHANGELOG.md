@@ -3,6 +3,36 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.25] — 2026-12-19
+
+### Desktop
+
+- **GraphQL request workspace:** GraphQL requests are now a dedicated request
+  type in the API Client. The HTTP method picker and body-mode tabs are hidden;
+  the builder shows **Query** and **Schema** tabs, a GraphQL badge, and sends
+  GraphQL requests as POST.
+- **Operations and variables:** the Query tab lays out **OPERATIONS** and
+  **VARIABLES** editors, a multi-operation picker, persisted-query ID, and live
+  query validation. The selected operation name is sent as `operationName` in
+  GraphQL envelopes (including multi-operation documents).
+- **Schema explorer:** a collapsible **SCHEMA** panel browses Query, Mutation
+  and Subscription fields, arguments, nested types and descriptions, with
+  search, expand/collapse, checkbox selection and generated queries inserted
+  into the editor.
+- **Schema attachments:** a new **Schema** tab supports GraphQL introspection,
+  importing SDL/JSON schema documents from `.graphql`, `.gql`, `.graphqls`,
+  `.sdl` or `.json` files, attaching schema URLs, refreshing, and remembering
+  recent locations in `~/.htk/graphql_schema_refs.json`. URL attachments travel
+  with the request; local file references stay on this device.
+- **Auto-introspection and validation:** valid GraphQL endpoint URLs introspect
+  after a short debounce; failures stay inline and retryable. Invalid variables
+  or query syntax block sending with clear validation messages, while the Query
+  tab flags unknown schema fields and arguments before send.
+- **Context-aware Monaco completion:** GraphQL completion now understands
+  operation roots, nested selection types, field arguments, input objects,
+  enums, variable type definitions, and inline fragments using an enriched
+  schema payload.
+
 ## [0.10.24] — 2026-12-18
 
 ### Desktop

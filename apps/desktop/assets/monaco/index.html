@@ -63,7 +63,7 @@
   var variableDecorationTimer = null;
   var variableCommandRegistered = false;
   var variableCompletionLanguages = {};
-  var graphqlSchema = { types: [], fields: [], enums: [] };
+  var graphqlSchema = emptyGraphqlSchema();
 
   function post(message) {
     if (window.HtkMonaco) window.HtkMonaco.postMessage(message);
@@ -352,67 +352,1742 @@
 
 
   // Receives the compact introspection payload from Flutter.
+  function emptyGraphqlSchema() {
+    return {
+      types: [],
+      typeByName: {},
+      roots: { query: '', mutation: '', subscription: '' },
+      fields: [],
+      enums: [],
+      enumValuesByName: {},
+      allEnumValues: [],
+      inputTypes: [],
+      conditionTypes: [],
+      hasRichTypes: false,
+      raw: null
+    };
+  }
+
+  function graphqlTypeRefString(ref) {
+    if (ref == null) return '';
+    if (typeof ref === 'string') return ref;
+    if (typeof ref === 'number') return String(ref);
+    if (typeof ref === 'object') {
+      if (ref.kind === 'NON_NULL' && ref.ofType != null) {
+        var nonNull = graphqlTypeRefString(ref.ofType);
+        return nonNull ? nonNull + '!' : '';
+      }
+      if (ref.kind === 'LIST' && ref.ofType != null) {
+        var list = graphqlTypeRefString(ref.ofType);
+        return list ? '[' + list + ']' : '';
+      }
+      if (ref.name) return String(ref.name);
+      if (ref.ofType != null) return graphqlTypeRefString(ref.ofType);
+      if (ref.type != null) return graphqlTypeRefString(ref.type);
+    }
+    return String(ref);
+  }
+
+  function unwrapGraphqlTypeName(ref) {
+    var name = graphqlTypeRefString(ref).replace(/\s+/g, '');
+    while (name) {
+      if (name.charAt(name.length - 1) === '!') {
+        name = name.substring(0, name.length - 1);
+        continue;
+      }
+      if (name.charAt(0) === '[' && name.charAt(name.length - 1) === ']') {
+        name = name.substring(1, name.length - 1);
+        continue;
+      }
+      break;
+    }
+    return name;
+  }
+
+  function normalizeGraphqlDefault(value) {
+    if (value === undefined || value === null) return '';
+    if (typeof value === 'string') return value;
+    if (typeof value === 'number' || typeof value === 'boolean') {
+      return String(value);
+    }
+    try {
+      return JSON.stringify(value);
+    } catch (e) {
+      return String(value);
+    }
+  }
+
+  function normalizeGraphqlArgs(rawArgs) {
+    var args = [];
+    if (!rawArgs || typeof rawArgs.length !== 'number') return args;
+    for (var i = 0; i < rawArgs.length; i++) {
+      var raw = rawArgs[i];
+      if (!raw || typeof raw !== 'object' || !raw.name) continue;
+      args.push({
+        name: String(raw.name),
+        type: graphqlTypeRefString(raw.type),
+        defaultValue: normalizeGraphqlDefault(raw.defaultValue),
+        description: raw.description == null ? '' : String(raw.description)
+      });
+    }
+    return args;
+  }
+
+  function normalizeGraphqlFields(rawFields) {
+    var fields = [];
+    if (!rawFields || typeof rawFields.length !== 'number') return fields;
+    for (var i = 0; i < rawFields.length; i++) {
+      var raw = rawFields[i];
+      if (!raw || typeof raw !== 'object' || !raw.name) continue;
+      var args = normalizeGraphqlArgs(raw.args);
+      var argByName = {};
+      for (var ai = 0; ai < args.length; ai++) {
+        if (args[ai] && args[ai].name) argByName[args[ai].name] = args[ai];
+      }
+      fields.push({
+        name: String(raw.name),
+        type: graphqlTypeRefString(raw.type),
+        description: raw.description == null ? '' : String(raw.description),
+        args: args,
+        _argByName: argByName,
+        isDeprecated: !!raw.isDeprecated,
+        parent: raw.parent == null ? '' : String(raw.parent),
+        detail: raw.detail == null ? '' : String(raw.detail)
+      });
+    }
+    return fields;
+  }
+
+  function normalizeGraphqlInputFields(rawFields) {
+    var fields = [];
+    if (!rawFields || typeof rawFields.length !== 'number') return fields;
+    for (var i = 0; i < rawFields.length; i++) {
+      var raw = rawFields[i];
+      if (!raw || typeof raw !== 'object' || !raw.name) continue;
+      fields.push({
+        name: String(raw.name),
+        type: graphqlTypeRefString(raw.type),
+        defaultValue: normalizeGraphqlDefault(raw.defaultValue),
+        description: raw.description == null ? '' : String(raw.description)
+      });
+    }
+    return fields;
+  }
+
+  function normalizeGraphqlEnumValues(rawValues) {
+    var values = [];
+    if (!rawValues || typeof rawValues.length !== 'number') return values;
+    for (var i = 0; i < rawValues.length; i++) {
+      var raw = rawValues[i];
+      var value = '';
+      if (typeof raw === 'string') value = raw;
+      else if (raw && typeof raw === 'object' && raw.name != null) {
+        value = String(raw.name);
+      }
+      if (!value) continue;
+      if (values.indexOf(value) === -1) values.push(value);
+    }
+    return values;
+  }
+
+  function normalizeGraphqlNameList(rawList) {
+    var names = [];
+    if (!rawList || typeof rawList.length !== 'number') return names;
+    for (var i = 0; i < rawList.length; i++) {
+      var raw = rawList[i];
+      var name = '';
+      if (typeof raw === 'string') name = raw;
+      else if (raw && typeof raw === 'object' && raw.name != null) {
+        name = String(raw.name);
+      }
+      if (!name) continue;
+      if (names.indexOf(name) === -1) names.push(name);
+    }
+    return names;
+  }
+
+  function normalizeGraphqlSchema(schema) {
+    var normalized = emptyGraphqlSchema();
+    if (!schema || typeof schema !== 'object') return normalized;
+    normalized.raw = schema;
+
+    var roots = schema.roots && typeof schema.roots === 'object' ? schema.roots : {};
+    normalized.roots = {
+      query: roots.query == null ? '' : String(roots.query),
+      mutation: roots.mutation == null ? '' : String(roots.mutation),
+      subscription: roots.subscription == null ? '' : String(roots.subscription)
+    };
+
+    var rawTypes = schema.types && typeof schema.types.length === 'number'
+      ? schema.types
+      : [];
+    for (var i = 0; i < rawTypes.length; i++) {
+      var raw = rawTypes[i];
+      if (!raw || typeof raw !== 'object' || !raw.name) continue;
+      var type = {
+        name: String(raw.name),
+        kind: raw.kind == null ? '' : String(raw.kind),
+        description: raw.description == null ? '' : String(raw.description),
+        fields: normalizeGraphqlFields(raw.fields),
+        inputFields: normalizeGraphqlInputFields(raw.inputFields),
+        enumValues: normalizeGraphqlEnumValues(
+          raw.enumValues != null ? raw.enumValues : raw.values
+        ),
+        interfaces: normalizeGraphqlNameList(raw.interfaces),
+        possibleTypes: normalizeGraphqlNameList(raw.possibleTypes)
+      };
+      if (
+        Object.prototype.hasOwnProperty.call(raw, 'fields') ||
+        Object.prototype.hasOwnProperty.call(raw, 'inputFields') ||
+        Object.prototype.hasOwnProperty.call(raw, 'enumValues') ||
+        Object.prototype.hasOwnProperty.call(raw, 'interfaces') ||
+        Object.prototype.hasOwnProperty.call(raw, 'possibleTypes')
+      ) {
+        normalized.hasRichTypes = true;
+      }
+      type._fieldByName = {};
+      for (var fi = 0; fi < type.fields.length; fi++) {
+        if (type.fields[fi] && type.fields[fi].name) {
+          type._fieldByName[type.fields[fi].name] = type.fields[fi];
+        }
+      }
+      type._inputFieldByName = {};
+      for (var ii = 0; ii < type.inputFields.length; ii++) {
+        if (type.inputFields[ii] && type.inputFields[ii].name) {
+          type._inputFieldByName[type.inputFields[ii].name] = type.inputFields[ii];
+        }
+      }
+      normalized.types.push(type);
+      normalized.typeByName[type.name] = type;
+    }
+
+    var rawFields = schema.fields && typeof schema.fields.length === 'number'
+      ? schema.fields
+      : [];
+    normalized.fields = normalizeGraphqlFields(rawFields);
+
+    var rawEnums = schema.enums && typeof schema.enums.length === 'number'
+      ? schema.enums
+      : [];
+    for (var ei = 0; ei < rawEnums.length; ei++) {
+      var entry = rawEnums[ei];
+      if (!entry || typeof entry !== 'object' || !entry.name) continue;
+      normalized.enums.push({
+        name: String(entry.name),
+        values: normalizeGraphqlEnumValues(
+          entry.values != null ? entry.values : entry.enumValues
+        )
+      });
+    }
+
+    var enumValuesByName = {};
+    var allEnumValues = [];
+    var allEnumSeen = {};
+    function registerEnumValues(enumName, values) {
+      if (!enumName || !values || !values.length) return;
+      if (!enumValuesByName[enumName]) enumValuesByName[enumName] = [];
+      for (var vi = 0; vi < values.length; vi++) {
+        var value = values[vi];
+        if (!value) continue;
+        if (enumValuesByName[enumName].indexOf(value) === -1) {
+          enumValuesByName[enumName].push(value);
+        }
+        if (!allEnumSeen[value]) {
+          allEnumSeen[value] = true;
+          allEnumValues.push({ value: value, enumName: enumName });
+        }
+      }
+    }
+    for (var le = 0; le < normalized.enums.length; le++) {
+      registerEnumValues(normalized.enums[le].name, normalized.enums[le].values);
+    }
+    for (var ti = 0; ti < normalized.types.length; ti++) {
+      var entryType = normalized.types[ti];
+      if (entryType.enumValues && entryType.enumValues.length) {
+        registerEnumValues(entryType.name, entryType.enumValues);
+      }
+    }
+    normalized.enumValuesByName = enumValuesByName;
+    normalized.allEnumValues = allEnumValues;
+
+    for (var ci = 0; ci < normalized.types.length; ci++) {
+      var candidate = normalized.types[ci];
+      if (!candidate || !candidate.name) continue;
+      if (
+        candidate.kind !== 'OBJECT' &&
+        candidate.kind !== 'INTERFACE' &&
+        candidate.kind !== 'UNION'
+      ) {
+        normalized.inputTypes.push(candidate);
+      }
+      if (
+        !candidate.kind ||
+        candidate.kind === 'OBJECT' ||
+        candidate.kind === 'INTERFACE' ||
+        candidate.kind === 'UNION'
+      ) {
+        normalized.conditionTypes.push(candidate);
+      }
+    }
+    return normalized;
+  }
+
   window.setGraphqlSchema = function (schema) {
-    graphqlSchema = schema || { types: [], fields: [], enums: [] };
+    graphqlSchema = normalizeGraphqlSchema(schema);
   };
+
+  function graphqlCompletionKind(name, fallbackName) {
+    var languages = monaco && monaco.languages;
+    var kinds = languages && languages.CompletionItemKind;
+    if (!kinds) return 0;
+    if (kinds[name] !== undefined) return kinds[name];
+    if (fallbackName && kinds[fallbackName] !== undefined) {
+      return kinds[fallbackName];
+    }
+    return 0;
+  }
+
+  function graphqlFirstLine(text) {
+    var value = String(text == null ? '' : text)
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (value.length > 80) value = value.substring(0, 79) + '...';
+    return value;
+  }
+
+  function formatGraphqlArgs(args) {
+    if (!args || !args.length) return '';
+    var parts = [];
+    for (var i = 0; i < args.length; i++) {
+      var arg = args[i];
+      if (!arg || !arg.name) continue;
+      var text = arg.name + ': ' + (arg.type || '');
+      if (
+        arg.defaultValue !== undefined &&
+        arg.defaultValue !== null &&
+        arg.defaultValue !== ''
+      ) {
+        text += ' = ' + arg.defaultValue;
+      }
+      parts.push(text);
+    }
+    return parts.join(', ');
+  }
+
+  function formatGraphqlFieldDetail(field) {
+    if (!field) return '';
+    if (!field.type && (field.detail || field.parent)) {
+      return (field.parent ? field.parent + ' · ' : '') + (field.detail || '');
+    }
+    var detail = field.type || '';
+    var args = formatGraphqlArgs(field.args);
+    if (args) detail += (detail ? ' · ' : '') + '(' + args + ')';
+    if (field.isDeprecated) detail += (detail ? ' · ' : '') + 'deprecated';
+    return detail;
+  }
+
+  function formatGraphqlInputFieldDetail(field) {
+    if (!field) return '';
+    var detail = field.type || '';
+    if (
+      field.defaultValue !== undefined &&
+      field.defaultValue !== null &&
+      field.defaultValue !== ''
+    ) {
+      detail += (detail ? ' = ' : '= ') + field.defaultValue;
+    }
+    return detail;
+  }
+
+  function addGraphqlSuggestion(suggestions, seen, suggestion) {
+    if (!suggestion || !suggestion.label) return;
+    var key =
+      suggestion.label + '\u0000' + (suggestion.insertText || suggestion.label);
+    if (seen[key]) return;
+    seen[key] = true;
+    suggestions.push(suggestion);
+  }
+
+  function addGraphqlTypeSuggestions(suggestions, seen, range, mode) {
+    var source = graphqlSchema.types || [];
+    var candidates = source;
+    if (
+      mode === 'input' &&
+      graphqlSchema.inputTypes &&
+      graphqlSchema.inputTypes.length
+    ) {
+      candidates = graphqlSchema.inputTypes;
+    } else if (
+      mode === 'condition' &&
+      graphqlSchema.conditionTypes &&
+      graphqlSchema.conditionTypes.length
+    ) {
+      candidates = graphqlSchema.conditionTypes;
+    }
+    for (var i = 0; i < candidates.length; i++) {
+      var type = candidates[i];
+      if (!type || !type.name) continue;
+      var kind = graphqlCompletionKind('Keyword', null);
+      if (type.kind === 'OBJECT') {
+        kind = graphqlCompletionKind('Class', 'Keyword');
+      } else if (type.kind === 'INPUT_OBJECT') {
+        kind = graphqlCompletionKind('Struct', 'Class');
+      } else if (type.kind === 'ENUM') {
+        kind = graphqlCompletionKind('Enum', 'EnumMember');
+      } else if (type.kind === 'INTERFACE' || type.kind === 'UNION') {
+        kind = graphqlCompletionKind('Interface', 'Class');
+      } else if (type.kind === 'SCALAR') {
+        kind = graphqlCompletionKind('TypeParameter', 'Keyword');
+      }
+      var detail = type.kind || 'Type';
+      if (type.description) detail += ' · ' + graphqlFirstLine(type.description);
+      addGraphqlSuggestion(suggestions, seen, {
+        label: type.name,
+        kind: kind,
+        detail: detail,
+        insertText: type.name,
+        range: range
+      });
+    }
+  }
+
+  function addGraphqlEnumValueSuggestions(
+    suggestions,
+    seen,
+    range,
+    enumTypeName,
+    typeDef
+  ) {
+    var enumName = enumTypeName || '';
+    var values = [];
+    if (typeDef) {
+      if (typeDef.enumValues && typeDef.enumValues.length) {
+        values = typeDef.enumValues;
+      } else if (enumName && graphqlSchema.enumValuesByName[enumName]) {
+        values = graphqlSchema.enumValuesByName[enumName];
+      }
+      if (!enumName) enumName = typeDef.name || '';
+    } else if (enumName && graphqlSchema.enumValuesByName[enumName]) {
+      values = graphqlSchema.enumValuesByName[enumName];
+    }
+    if (!values || !values.length) return false;
+    for (var i = 0; i < values.length; i++) {
+      var value = values[i];
+      if (!value) continue;
+      addGraphqlSuggestion(suggestions, seen, {
+        label: value,
+        kind: graphqlCompletionKind('EnumMember', 'Enum'),
+        detail: enumName || 'Enum value',
+        insertText: value,
+        range: range
+      });
+    }
+    return true;
+  }
+
+  function addAllGraphqlEnumValueSuggestions(suggestions, seen, range) {
+    var values = graphqlSchema.allEnumValues || [];
+    for (var i = 0; i < values.length; i++) {
+      var entry = values[i];
+      if (!entry || !entry.value) continue;
+      addGraphqlSuggestion(suggestions, seen, {
+        label: entry.value,
+        kind: graphqlCompletionKind('EnumMember', 'Enum'),
+        detail: entry.enumName || 'Enum value',
+        insertText: entry.value,
+        range: range
+      });
+    }
+  }
+
+  function addGraphqlValueSuggestions(suggestions, seen, range, resolvedTypeName) {
+    addGraphqlTypeSuggestions(suggestions, seen, range, 'input');
+    var typeDef = resolvedTypeName
+      ? graphqlSchema.typeByName[resolvedTypeName]
+      : null;
+    var addedEnum = false;
+    if (
+      typeDef &&
+      (typeDef.kind === 'ENUM' ||
+        (typeDef.enumValues && typeDef.enumValues.length))
+    ) {
+      addedEnum = addGraphqlEnumValueSuggestions(
+        suggestions,
+        seen,
+        range,
+        resolvedTypeName,
+        typeDef
+      );
+    } else if (
+      resolvedTypeName &&
+      graphqlSchema.enumValuesByName[resolvedTypeName]
+    ) {
+      addedEnum = addGraphqlEnumValueSuggestions(
+        suggestions,
+        seen,
+        range,
+        resolvedTypeName,
+        typeDef
+      );
+    }
+    if (
+      !addedEnum &&
+      (!resolvedTypeName || !typeDef || typeDef.kind === 'ENUM')
+    ) {
+      addAllGraphqlEnumValueSuggestions(suggestions, seen, range);
+    }
+  }
+
+  function addLegacyGraphqlFieldSuggestions(
+    suggestions,
+    seen,
+    range,
+    prefix
+  ) {
+    var fields = graphqlSchema.fields || [];
+    for (var i = 0; i < fields.length; i++) {
+      var field = fields[i];
+      if (!field || !field.name) continue;
+      if (prefix && field.name === prefix) continue;
+      addGraphqlSuggestion(suggestions, seen, {
+        label: field.name,
+        kind: graphqlCompletionKind('Field', 'Property'),
+        detail: formatGraphqlFieldDetail(field),
+        insertText: field.name,
+        range: range
+      });
+    }
+  }
+
+  function addGraphqlFieldSuggestions(
+    suggestions,
+    seen,
+    range,
+    parentType,
+    prefix,
+    includeTypename
+  ) {
+    var typeDef = parentType ? graphqlSchema.typeByName[parentType] : null;
+    if (graphqlSchema.hasRichTypes && typeDef) {
+      var fields = typeDef.fields || [];
+      for (var i = 0; i < fields.length; i++) {
+        var field = fields[i];
+        if (!field || !field.name) continue;
+        if (prefix && field.name === prefix) continue;
+        var detail = formatGraphqlFieldDetail(field);
+        if (field.description) {
+          detail += (detail ? ' · ' : '') + graphqlFirstLine(field.description);
+        }
+        addGraphqlSuggestion(suggestions, seen, {
+          label: field.name,
+          kind: graphqlCompletionKind('Field', 'Property'),
+          detail: detail,
+          insertText: field.name,
+          range: range
+        });
+      }
+    } else {
+      addLegacyGraphqlFieldSuggestions(suggestions, seen, range, prefix);
+    }
+    if (includeTypename && prefix !== '__typename') {
+      addGraphqlSuggestion(suggestions, seen, {
+        label: '__typename',
+        kind: graphqlCompletionKind('Field', 'Property'),
+        detail: 'String!',
+        insertText: '__typename',
+        range: range
+      });
+    }
+  }
+
+  function addGraphqlInputFieldSuggestions(
+    suggestions,
+    seen,
+    range,
+    inputTypeName,
+    prefix
+  ) {
+    var typeDef = inputTypeName ? graphqlSchema.typeByName[inputTypeName] : null;
+    var fields = typeDef ? typeDef.inputFields : null;
+    if ((!fields || !fields.length) && typeDef && typeDef.fields && typeDef.fields.length) {
+      fields = typeDef.fields;
+    }
+    if (fields && fields.length) {
+      for (var i = 0; i < fields.length; i++) {
+        var field = fields[i];
+        if (!field || !field.name) continue;
+        if (prefix && field.name === prefix) continue;
+        var detail = formatGraphqlInputFieldDetail(field);
+        if (field.description) {
+          detail += (detail ? ' · ' : '') + graphqlFirstLine(field.description);
+        }
+        addGraphqlSuggestion(suggestions, seen, {
+          label: field.name,
+          kind: graphqlCompletionKind('Field', 'Property'),
+          detail: detail,
+          insertText: field.name,
+          range: range
+        });
+      }
+      return;
+    }
+    if (!graphqlSchema.hasRichTypes) {
+      addLegacyGraphqlFieldSuggestions(suggestions, seen, range, prefix);
+    }
+  }
+
+  function addGraphqlArgSuggestions(
+    suggestions,
+    seen,
+    range,
+    fieldDef,
+    directiveName
+  ) {
+    var args = fieldDef && fieldDef.args ? fieldDef.args : null;
+    if (!args || !args.length) {
+      if (directiveName === 'skip' || directiveName === 'include') {
+        addGraphqlSuggestion(suggestions, seen, {
+          label: 'if',
+          kind: graphqlCompletionKind('Property', 'Field'),
+          detail: 'Boolean!',
+          insertText: 'if',
+          range: range
+        });
+      }
+      return;
+    }
+    for (var i = 0; i < args.length; i++) {
+      var arg = args[i];
+      if (!arg || !arg.name) continue;
+      var detail = arg.type || '';
+      if (
+        arg.defaultValue !== undefined &&
+        arg.defaultValue !== null &&
+        arg.defaultValue !== ''
+      ) {
+        detail += (detail ? ' = ' : '= ') + arg.defaultValue;
+      }
+      if (arg.description) {
+        detail += (detail ? ' · ' : '') + graphqlFirstLine(arg.description);
+      }
+      addGraphqlSuggestion(suggestions, seen, {
+        label: arg.name,
+        kind: graphqlCompletionKind('Property', 'Field'),
+        detail: detail,
+        insertText: arg.name,
+        range: range
+      });
+    }
+  }
+
+  function graphqlRootTypeName(operation) {
+    var op = operation || 'query';
+    var roots = graphqlSchema.roots || {};
+    var rootName = roots[op];
+    if (rootName) return String(rootName);
+    var defaults = {
+      query: 'Query',
+      mutation: 'Mutation',
+      subscription: 'Subscription'
+    };
+    var fallback = defaults[op] || 'Query';
+    if (graphqlSchema.typeByName && graphqlSchema.typeByName[fallback]) {
+      return fallback;
+    }
+    var types = graphqlSchema.types || [];
+    for (var i = 0; i < types.length; i++) {
+      if (
+        types[i] &&
+        types[i].name &&
+        types[i].name.toLowerCase() === fallback.toLowerCase()
+      ) {
+        return types[i].name;
+      }
+    }
+    return fallback;
+  }
+
+  function getGraphqlPossibleTypes(parentType) {
+    var result = [];
+    if (!parentType) return result;
+    var seen = {};
+    function add(name) {
+      if (!name) return;
+      name = String(name);
+      if (name === parentType || seen[name]) return;
+      seen[name] = true;
+      result.push(name);
+    }
+    var parentDef = graphqlSchema.typeByName[parentType];
+    if (parentDef) {
+      for (var pi = 0; pi < parentDef.possibleTypes.length; pi++) {
+        add(parentDef.possibleTypes[pi]);
+      }
+      for (var fi = 0; fi < parentDef.interfaces.length; fi++) {
+        add(parentDef.interfaces[fi]);
+      }
+    }
+    var types = graphqlSchema.types || [];
+    for (var i = 0; i < types.length; i++) {
+      var type = types[i];
+      if (!type || !type.name) continue;
+      if (type.interfaces && type.interfaces.indexOf(parentType) !== -1) {
+        add(type.name);
+      }
+    }
+    return result;
+  }
+
+  function addGraphqlInlineFragmentSuggestions(
+    suggestions,
+    seen,
+    range,
+    parentType
+  ) {
+    var candidates = getGraphqlPossibleTypes(parentType);
+    for (var i = 0; i < candidates.length; i++) {
+      var name = candidates[i];
+      var typeDef = graphqlSchema.typeByName[name];
+      var insertText = '... on ' + name;
+      addGraphqlSuggestion(suggestions, seen, {
+        label: insertText,
+        kind: graphqlCompletionKind('Interface', 'Class'),
+        detail: (typeDef && typeDef.kind ? typeDef.kind : 'Type') + ' fragment',
+        insertText: insertText,
+        filterText: insertText,
+        range: range
+      });
+    }
+  }
+
+  function addGraphqlOperationKeywordSuggestions(suggestions, seen, range) {
+    var keywords = [
+      { name: 'query', detail: 'Query operation' },
+      { name: 'mutation', detail: 'Mutation operation' },
+      { name: 'subscription', detail: 'Subscription operation' }
+    ];
+    for (var i = 0; i < keywords.length; i++) {
+      addGraphqlSuggestion(suggestions, seen, {
+        label: keywords[i].name,
+        kind: graphqlCompletionKind('Keyword', null),
+        detail: keywords[i].detail,
+        insertText: keywords[i].name,
+        range: range
+      });
+    }
+  }
+
+  function isGraphqlNameStartCode(code) {
+    return (
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      code === 95
+    );
+  }
+
+  function isGraphqlNameCode(code) {
+    return (
+      isGraphqlNameStartCode(code) || (code >= 48 && code <= 57)
+    );
+  }
+
+  function tokenizeGraphql(text) {
+    var tokens = [];
+    var i = 0;
+    var len = text.length;
+    while (i < len) {
+      var code = text.charCodeAt(i);
+      if (
+        code === 32 ||
+        code === 9 ||
+        code === 10 ||
+        code === 13 ||
+        code === 12 ||
+        code === 65279
+      ) {
+        i++;
+        continue;
+      }
+      if (code === 35) {
+        i++;
+        while (i < len) {
+          var commentCode = text.charCodeAt(i);
+          if (commentCode === 10 || commentCode === 13) break;
+          i++;
+        }
+        continue;
+      }
+      if (code === 34) {
+        var stringStart = i;
+        if (text.substr(i, 3) === '"""') {
+          i += 3;
+          while (i < len) {
+            if (text.substr(i, 4) === '\\"""') {
+              i += 4;
+              continue;
+            }
+            if (text.substr(i, 3) === '"""') {
+              i += 3;
+              break;
+            }
+            i++;
+          }
+        } else {
+          i++;
+          while (i < len) {
+            var stringCode = text.charCodeAt(i);
+            if (stringCode === 92) {
+              i += 2;
+              continue;
+            }
+            if (stringCode === 34) {
+              i++;
+              break;
+            }
+            if (stringCode === 10 || stringCode === 13) break;
+            i++;
+          }
+        }
+        tokens.push({
+          type: 'string',
+          value: text.substring(stringStart, i),
+          start: stringStart,
+          end: i
+        });
+        continue;
+      }
+      if (code === 46 && text.substr(i, 3) === '...') {
+        tokens.push({ type: 'punct', value: '...', start: i, end: i + 3 });
+        i += 3;
+        continue;
+      }
+      if (isGraphqlNameStartCode(code)) {
+        var nameStart = i;
+        i++;
+        while (i < len && isGraphqlNameCode(text.charCodeAt(i))) i++;
+        tokens.push({
+          type: 'name',
+          value: text.substring(nameStart, i),
+          start: nameStart,
+          end: i
+        });
+        continue;
+      }
+      if (
+        (code >= 48 && code <= 57) ||
+        (code === 45 &&
+          i + 1 < len &&
+          text.charCodeAt(i + 1) >= 48 &&
+          text.charCodeAt(i + 1) <= 57)
+      ) {
+        var numStart = i;
+        i++;
+        while (i < len) {
+          var numCode = text.charCodeAt(i);
+          if (
+            (numCode >= 48 && numCode <= 57) ||
+            numCode === 46 ||
+            numCode === 101 ||
+            numCode === 69 ||
+            numCode === 43 ||
+            numCode === 45
+          ) {
+            i++;
+          } else {
+            break;
+          }
+        }
+        tokens.push({
+          type: 'number',
+          value: text.substring(numStart, i),
+          start: numStart,
+          end: i
+        });
+        continue;
+      }
+      var ch = text.charAt(i);
+      if ('{}()[]:!$=@|&,;'.indexOf(ch) !== -1) {
+        tokens.push({ type: 'punct', value: ch, start: i, end: i + 1 });
+        i++;
+        continue;
+      }
+      i++;
+    }
+    return tokens;
+  }
+
+  function analyzeGraphqlContext(text) {
+    var tokens = tokenizeGraphql(text);
+    var prefixToken = null;
+    if (tokens.length) {
+      var lastToken = tokens[tokens.length - 1];
+      if (lastToken && lastToken.type === 'name' && lastToken.end === text.length) {
+        prefixToken = tokens.pop();
+      }
+    }
+    var frames = [];
+    var topLevel = {
+      opType: null,
+      opHeaderSeen: false,
+      fragmentSeen: false,
+      fragmentType: null,
+      fragmentStage: '',
+      afterDefinition: false,
+      afterAt: false,
+      afterDirectiveName: false,
+      pendingDirectiveName: null
+    };
+
+    function resetTopLevelAfterDefinition() {
+      topLevel.opType = null;
+      topLevel.opHeaderSeen = false;
+      topLevel.fragmentSeen = false;
+      topLevel.fragmentType = null;
+      topLevel.fragmentStage = '';
+      topLevel.afterAt = false;
+      topLevel.afterDirectiveName = false;
+      topLevel.pendingDirectiveName = null;
+      topLevel.afterDefinition = true;
+    }
+
+    function pushSelection(parentType, isRoot) {
+      frames.push({
+        kind: 'selection',
+        parentType: parentType || null,
+        isRoot: !!isRoot,
+        currentField: null,
+        currentFieldName: null,
+        awaitAliasColon: false,
+        awaitAliasFieldName: false,
+        afterSpread: false,
+        expectTypeCondition: false,
+        pendingFragmentCondition: null,
+        afterAt: false,
+        afterDirectiveName: false,
+        pendingDirectiveName: null
+      });
+    }
+
+    function pushArgs(fieldDef, directiveName) {
+      frames.push({
+        kind: 'args',
+        fieldDef: fieldDef || null,
+        directiveName: directiveName || '',
+        state: 'name',
+        currentArgDef: null,
+        currentArgName: null,
+        listDepth: 0
+      });
+    }
+
+    function pushVarDefs() {
+      frames.push({
+        kind: 'varDefs',
+        state: 'var',
+        currentVarName: null,
+        currentVarType: null
+      });
+    }
+
+    function pushInput(inputType) {
+      frames.push({
+        kind: 'input',
+        inputType: inputType || null,
+        typeDef: inputType ? graphqlSchema.typeByName[inputType] : null,
+        state: 'field',
+        currentFieldDef: null,
+        currentFieldName: null,
+        listDepth: 0
+      });
+    }
+
+    function findFieldDef(parentType, name) {
+      if (!name) return null;
+      var type = parentType ? graphqlSchema.typeByName[parentType] : null;
+      if (type) {
+        if (type._fieldByName && type._fieldByName[name]) {
+          return type._fieldByName[name];
+        }
+        return null;
+      }
+      if (!graphqlSchema.hasRichTypes) {
+        var best = null;
+        var fields = graphqlSchema.fields || [];
+        for (var i = 0; i < fields.length; i++) {
+          var field = fields[i];
+          if (!field || field.name !== name) continue;
+          if (parentType && field.parent && field.parent === parentType) {
+            return field;
+          }
+          if (!best) best = field;
+        }
+        return best;
+      }
+      return null;
+    }
+
+    function findArgDef(fieldDef, name) {
+      if (!fieldDef || !name) return null;
+      if (fieldDef._argByName && fieldDef._argByName[name]) {
+        return fieldDef._argByName[name];
+      }
+      var args = fieldDef.args || [];
+      for (var i = 0; i < args.length; i++) {
+        if (args[i] && args[i].name === name) return args[i];
+      }
+      return null;
+    }
+
+    function findInputFieldDef(inputType, name) {
+      if (!inputType || !name) return null;
+      var type = graphqlSchema.typeByName[inputType];
+      if (!type) return null;
+      if (type._inputFieldByName && type._inputFieldByName[name]) {
+        return type._inputFieldByName[name];
+      }
+      if (type._fieldByName && type._fieldByName[name]) {
+        return type._fieldByName[name];
+      }
+      return null;
+    }
+
+    function processTopLevelToken(tok) {
+      if (tok.type === 'punct') {
+        var value = tok.value;
+        if (value === '{') {
+          var parentType;
+          if (topLevel.fragmentSeen && topLevel.fragmentType) {
+            parentType = topLevel.fragmentType;
+          } else if (topLevel.opHeaderSeen) {
+            parentType = graphqlRootTypeName(topLevel.opType || 'query');
+          } else {
+            parentType = graphqlRootTypeName('query');
+          }
+          pushSelection(parentType, true);
+          return;
+        }
+        if (value === '(') {
+          if (topLevel.afterDirectiveName) {
+            pushArgs(null, topLevel.pendingDirectiveName || '');
+            topLevel.afterDirectiveName = false;
+            topLevel.pendingDirectiveName = null;
+          } else {
+            pushVarDefs();
+          }
+          return;
+        }
+        if (value === '@') {
+          topLevel.afterAt = true;
+          topLevel.afterDirectiveName = false;
+          return;
+        }
+        return;
+      }
+      if (tok.type !== 'name') return;
+      var name = tok.value;
+      if (topLevel.afterAt) {
+        topLevel.afterAt = false;
+        topLevel.afterDirectiveName = true;
+        topLevel.pendingDirectiveName = name;
+        return;
+      }
+      if (topLevel.fragmentSeen) {
+        if (topLevel.fragmentStage === 'name') {
+          topLevel.fragmentStage = 'on';
+          return;
+        }
+        if (topLevel.fragmentStage === 'on') {
+          if (name === 'on') topLevel.fragmentStage = 'type';
+          return;
+        }
+        if (topLevel.fragmentStage === 'type') {
+          topLevel.fragmentType = name;
+          topLevel.fragmentStage = 'done';
+          return;
+        }
+        return;
+      }
+      if (name === 'query' || name === 'mutation' || name === 'subscription') {
+        topLevel.opType = name;
+        topLevel.opHeaderSeen = true;
+        topLevel.afterDefinition = false;
+        topLevel.afterDirectiveName = false;
+        topLevel.pendingDirectiveName = null;
+        return;
+      }
+      if (name === 'fragment' && !topLevel.opHeaderSeen) {
+        topLevel.fragmentSeen = true;
+        topLevel.fragmentStage = 'name';
+        topLevel.opHeaderSeen = false;
+        topLevel.opType = null;
+        topLevel.fragmentType = null;
+        topLevel.afterDefinition = false;
+        return;
+      }
+      topLevel.afterDirectiveName = false;
+      topLevel.pendingDirectiveName = null;
+    }
+
+    function processSelectionToken(tok) {
+      var frame = frames[frames.length - 1];
+      if (!frame) return;
+      if (
+        frame.awaitAliasColon &&
+        !(tok.type === 'punct' && tok.value === ':')
+      ) {
+        frame.awaitAliasColon = false;
+      }
+      if (tok.type === 'punct') {
+        var value = tok.value;
+        if (value === '}') {
+          frames.pop();
+          if (frames.length === 0) resetTopLevelAfterDefinition();
+          return;
+        }
+        if (value === '...') {
+          frame.afterSpread = true;
+          frame.expectTypeCondition = false;
+          frame.pendingFragmentCondition = null;
+          frame.afterAt = false;
+          frame.afterDirectiveName = false;
+          frame.pendingDirectiveName = null;
+          frame.awaitAliasColon = false;
+          frame.awaitAliasFieldName = false;
+          frame.currentField = null;
+          frame.currentFieldName = null;
+          return;
+        }
+        if (value === '@') {
+          frame.afterAt = true;
+          frame.afterDirectiveName = false;
+          frame.awaitAliasColon = false;
+          frame.awaitAliasFieldName = false;
+          return;
+        }
+        if (value === '(') {
+          if (frame.afterDirectiveName) {
+            pushArgs(null, frame.pendingDirectiveName || '');
+            frame.afterDirectiveName = false;
+            frame.pendingDirectiveName = null;
+          } else {
+            var fieldDef = frame.awaitAliasColon ? null : frame.currentField;
+            pushArgs(fieldDef, '');
+            frame.awaitAliasColon = false;
+            frame.awaitAliasFieldName = false;
+          }
+          return;
+        }
+        if (value === '{') {
+          var childType = null;
+          if (frame.pendingFragmentCondition) {
+            childType = frame.pendingFragmentCondition;
+          } else if (frame.afterSpread && !frame.expectTypeCondition) {
+            childType = frame.parentType;
+          } else if (frame.currentField && !frame.awaitAliasColon) {
+            childType = unwrapGraphqlTypeName(frame.currentField.type);
+          } else if (frame.currentFieldName && !frame.awaitAliasColon) {
+            var lookedUp = findFieldDef(frame.parentType, frame.currentFieldName);
+            if (lookedUp) childType = unwrapGraphqlTypeName(lookedUp.type);
+          }
+          pushSelection(childType, false);
+          frame.pendingFragmentCondition = null;
+          frame.afterSpread = false;
+          frame.expectTypeCondition = false;
+          frame.currentField = null;
+          frame.currentFieldName = null;
+          frame.awaitAliasColon = false;
+          frame.awaitAliasFieldName = false;
+          frame.afterAt = false;
+          frame.afterDirectiveName = false;
+          frame.pendingDirectiveName = null;
+          return;
+        }
+        if (value === ':') {
+          if (frame.awaitAliasColon) {
+            frame.awaitAliasColon = false;
+            frame.awaitAliasFieldName = true;
+            frame.currentField = null;
+            frame.currentFieldName = null;
+          }
+          return;
+        }
+        return;
+      }
+      if (tok.type !== 'name') return;
+      var name = tok.value;
+      if (frame.afterAt) {
+        frame.afterAt = false;
+        frame.afterDirectiveName = true;
+        frame.pendingDirectiveName = name;
+        return;
+      }
+      if (frame.afterSpread) {
+        if (name === 'on') frame.expectTypeCondition = true;
+        frame.afterSpread = false;
+        return;
+      }
+      if (frame.expectTypeCondition) {
+        frame.pendingFragmentCondition = name;
+        frame.expectTypeCondition = false;
+        return;
+      }
+      if (frame.awaitAliasFieldName) {
+        frame.currentFieldName = name;
+        frame.currentField = findFieldDef(frame.parentType, name);
+        frame.awaitAliasFieldName = false;
+        frame.awaitAliasColon = false;
+        return;
+      }
+      frame.currentFieldName = name;
+      frame.currentField = findFieldDef(frame.parentType, name);
+      frame.awaitAliasColon = true;
+      frame.awaitAliasFieldName = false;
+      frame.afterDirectiveName = false;
+      frame.pendingDirectiveName = null;
+    }
+
+    function processArgsToken(tok) {
+      var frame = frames[frames.length - 1];
+      if (!frame) return;
+      if (tok.type === 'punct') {
+        var value = tok.value;
+        if (value === ')') {
+          frames.pop();
+          return;
+        }
+        if (value === ',') {
+          if (frame.listDepth === 0) {
+            frame.state = 'name';
+            frame.currentArgDef = null;
+            frame.currentArgName = null;
+          }
+          return;
+        }
+        if (value === ':') {
+          if (frame.state === 'colon') frame.state = 'value';
+          return;
+        }
+        if (value === '$') {
+          if (frame.state === 'value') frame.state = 'varName';
+          return;
+        }
+        if (value === '[') {
+          if (frame.state === 'value') frame.listDepth += 1;
+          return;
+        }
+        if (value === ']') {
+          if (frame.listDepth > 0) {
+            frame.listDepth -= 1;
+            if (frame.listDepth === 0 && frame.state === 'value') {
+              frame.state = 'name';
+              frame.currentArgDef = null;
+              frame.currentArgName = null;
+            }
+          }
+          return;
+        }
+        if (value === '{') {
+          if (frame.state === 'value') {
+            var inputType = frame.currentArgDef
+              ? unwrapGraphqlTypeName(frame.currentArgDef.type)
+              : null;
+            pushInput(inputType);
+            if (frame.listDepth === 0) {
+              frame.state = 'name';
+              frame.currentArgDef = null;
+              frame.currentArgName = null;
+            }
+          }
+          return;
+        }
+        return;
+      }
+      if (tok.type === 'name') {
+        var name = tok.value;
+        if (frame.state === 'name') {
+          frame.currentArgName = name;
+          frame.currentArgDef = findArgDef(frame.fieldDef, name);
+          frame.state = 'colon';
+          return;
+        }
+        if (frame.state === 'value') {
+          if (frame.listDepth === 0) {
+            frame.state = 'name';
+            frame.currentArgDef = null;
+            frame.currentArgName = null;
+          }
+          return;
+        }
+        if (frame.state === 'varName') {
+          if (frame.listDepth === 0) {
+            frame.state = 'name';
+            frame.currentArgDef = null;
+            frame.currentArgName = null;
+          } else {
+            frame.state = 'value';
+          }
+          return;
+        }
+        return;
+      }
+      if (tok.type === 'string' || tok.type === 'number') {
+        if (frame.state === 'value' || frame.state === 'varName') {
+          if (frame.listDepth === 0) {
+            frame.state = 'name';
+            frame.currentArgDef = null;
+            frame.currentArgName = null;
+          } else if (frame.state === 'varName') {
+            frame.state = 'value';
+          }
+        }
+        return;
+      }
+    }
+
+    function processInputToken(tok) {
+      var frame = frames[frames.length - 1];
+      if (!frame) return;
+      if (tok.type === 'punct') {
+        var value = tok.value;
+        if (value === '}') {
+          frames.pop();
+          return;
+        }
+        if (value === ',') {
+          if (frame.listDepth === 0) {
+            frame.state = 'field';
+            frame.currentFieldDef = null;
+            frame.currentFieldName = null;
+          }
+          return;
+        }
+        if (value === ':') {
+          if (frame.state === 'colon') frame.state = 'value';
+          return;
+        }
+        if (value === '$') {
+          if (frame.state === 'value') frame.state = 'varName';
+          return;
+        }
+        if (value === '[') {
+          if (frame.state === 'value') frame.listDepth += 1;
+          return;
+        }
+        if (value === ']') {
+          if (frame.listDepth > 0) {
+            frame.listDepth -= 1;
+            if (frame.listDepth === 0 && frame.state === 'value') {
+              frame.state = 'field';
+              frame.currentFieldDef = null;
+              frame.currentFieldName = null;
+            }
+          }
+          return;
+        }
+        if (value === '{') {
+          if (frame.state === 'value') {
+            var nestedType = frame.currentFieldDef
+              ? unwrapGraphqlTypeName(frame.currentFieldDef.type)
+              : null;
+            pushInput(nestedType);
+            if (frame.listDepth === 0) {
+              frame.state = 'field';
+              frame.currentFieldDef = null;
+              frame.currentFieldName = null;
+            }
+          }
+          return;
+        }
+        return;
+      }
+      if (tok.type === 'name') {
+        var name = tok.value;
+        if (frame.state === 'field') {
+          frame.currentFieldName = name;
+          frame.currentFieldDef = findInputFieldDef(frame.inputType, name);
+          frame.state = 'colon';
+          return;
+        }
+        if (frame.state === 'value') {
+          if (frame.listDepth === 0) {
+            frame.state = 'field';
+            frame.currentFieldDef = null;
+            frame.currentFieldName = null;
+          }
+          return;
+        }
+        if (frame.state === 'varName') {
+          if (frame.listDepth === 0) {
+            frame.state = 'field';
+            frame.currentFieldDef = null;
+            frame.currentFieldName = null;
+          } else {
+            frame.state = 'value';
+          }
+          return;
+        }
+        return;
+      }
+      if (tok.type === 'string' || tok.type === 'number') {
+        if (frame.state === 'value' || frame.state === 'varName') {
+          if (frame.listDepth === 0) {
+            frame.state = 'field';
+            frame.currentFieldDef = null;
+            frame.currentFieldName = null;
+          } else if (frame.state === 'varName') {
+            frame.state = 'value';
+          }
+        }
+        return;
+      }
+    }
+
+    function processVarDefsToken(tok) {
+      var frame = frames[frames.length - 1];
+      if (!frame) return;
+      if (tok.type === 'punct') {
+        var value = tok.value;
+        if (value === ')') {
+          frames.pop();
+          return;
+        }
+        if (value === ',') {
+          frame.state = 'var';
+          frame.currentVarName = null;
+          frame.currentVarType = null;
+          return;
+        }
+        if (value === '$') {
+          if (
+            frame.state === 'expectDefault' ||
+            frame.state === 'default' ||
+            frame.state === 'defaultVarName'
+          ) {
+            frame.state = 'defaultVarName';
+          } else if (
+            frame.state === 'var' ||
+            frame.state === 'type' ||
+            frame.state === 'afterDefault'
+          ) {
+            frame.state = 'varName';
+          }
+          return;
+        }
+        if (value === ':') {
+          if (frame.state === 'afterVar') frame.state = 'expectType';
+          return;
+        }
+        if (value === '=') {
+          if (frame.state === 'type') frame.state = 'expectDefault';
+          return;
+        }
+        return;
+      }
+      if (tok.type === 'name') {
+        var name = tok.value;
+        if (frame.state === 'varName') {
+          frame.currentVarName = name;
+          frame.state = 'afterVar';
+          return;
+        }
+        if (frame.state === 'expectType') {
+          frame.currentVarType = name;
+          frame.state = 'type';
+          return;
+        }
+        if (
+          frame.state === 'expectDefault' ||
+          frame.state === 'default' ||
+          frame.state === 'defaultVarName'
+        ) {
+          frame.state = 'afterDefault';
+          return;
+        }
+        return;
+      }
+      if (tok.type === 'string' || tok.type === 'number') {
+        if (
+          frame.state === 'expectDefault' ||
+          frame.state === 'default' ||
+          frame.state === 'defaultVarName'
+        ) {
+          frame.state = 'afterDefault';
+        }
+        return;
+      }
+    }
+
+    for (var i = 0; i < tokens.length; i++) {
+      var tok = tokens[i];
+      var top = frames.length ? frames[frames.length - 1] : null;
+      if (!top) {
+        processTopLevelToken(tok);
+      } else if (top.kind === 'selection') {
+        processSelectionToken(tok);
+      } else if (top.kind === 'args') {
+        processArgsToken(tok);
+      } else if (top.kind === 'input') {
+        processInputToken(tok);
+      } else if (top.kind === 'varDefs') {
+        processVarDefsToken(tok);
+      }
+    }
+
+    return {
+      tokens: tokens,
+      prefixToken: prefixToken,
+      frames: frames,
+      topLevel: topLevel
+    };
+  }
+
+  function isGraphqlTypeConditionContext(analysis) {
+    var tokens = analysis.tokens || [];
+    var prefixToken = analysis.prefixToken;
+    var prefix = prefixToken ? prefixToken.value : '';
+    var n = tokens.length;
+    function isSpread(index) {
+      return (
+        index >= 0 &&
+        tokens[index] &&
+        tokens[index].type === 'punct' &&
+        tokens[index].value === '...'
+      );
+    }
+    function isName(index, value) {
+      return (
+        index >= 0 &&
+        tokens[index] &&
+        tokens[index].type === 'name' &&
+        tokens[index].value === value
+      );
+    }
+    if (prefix === 'on' && isSpread(n - 1)) return true;
+    if (isSpread(n - 2) && isName(n - 1, 'on')) return true;
+    if (
+      n >= 3 &&
+      isName(n - 3, 'fragment') &&
+      tokens[n - 2].type === 'name' &&
+      isName(n - 1, 'on')
+    ) {
+      return true;
+    }
+    if (
+      prefix === 'on' &&
+      n >= 2 &&
+      isName(n - 2, 'fragment') &&
+      tokens[n - 1].type === 'name'
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function getGraphqlTextBefore(model, position) {
+    if (!model || !position) return '';
+    try {
+      if (typeof model.getValueInRange === 'function') {
+        var value = model.getValueInRange({
+          startLineNumber: 1,
+          startColumn: 1,
+          endLineNumber: position.lineNumber,
+          endColumn: position.column
+        });
+        if (typeof value === 'string') return value;
+      }
+    } catch (e) {}
+    try {
+      if (
+        typeof model.getLineCount === 'function' &&
+        typeof model.getLineContent === 'function'
+      ) {
+        var lines = [];
+        var count = model.getLineCount();
+        var lineNumber = position.lineNumber || 1;
+        for (var i = 1; i <= lineNumber && i <= count; i++) {
+          var content = model.getLineContent(i);
+          if (i === lineNumber) {
+            content = content.substring(
+              0,
+              Math.max(0, (position.column || 1) - 1)
+            );
+          }
+          lines.push(content);
+        }
+        return lines.join('\n');
+      }
+    } catch (e2) {}
+    try {
+      if (typeof model.getValue === 'function') {
+        var full = model.getValue();
+        if (typeof model.getOffsetAt === 'function') {
+          var offset = model.getOffsetAt(position);
+          if (typeof offset === 'number') return full.substring(0, offset);
+        }
+        return full;
+      }
+    } catch (e3) {}
+    try {
+      if (typeof model.getLineContent === 'function') {
+        var line = model.getLineContent(position.lineNumber);
+        return line.substring(0, Math.max(0, position.column - 1));
+      }
+    } catch (e4) {}
+    return '';
+  }
+
+  function provideGraphqlCompletions(model, position) {
+    var word = model.getWordUntilPosition(position) || {};
+    var prefix =
+      word.word != null ? String(word.word) : (word.value || '').toString();
+    var range = {
+      startLineNumber: position.lineNumber,
+      endLineNumber: position.lineNumber,
+      startColumn: word.startColumn,
+      endColumn: word.endColumn
+    };
+    var suggestions = [];
+    var seen = {};
+    var textBefore = getGraphqlTextBefore(model, position);
+    var analysis = analyzeGraphqlContext(textBefore);
+    var frames = analysis.frames;
+    var topLevel = analysis.topLevel;
+    var topFrame = frames.length ? frames[frames.length - 1] : null;
+
+    if (isGraphqlTypeConditionContext(analysis)) {
+      addGraphqlTypeSuggestions(suggestions, seen, range, 'condition');
+      return { suggestions: suggestions };
+    }
+
+    if (topFrame && topFrame.kind === 'varDefs') {
+      if (topFrame.state === 'expectType') {
+        addGraphqlTypeSuggestions(suggestions, seen, range, 'input');
+        if (!graphqlSchema.hasRichTypes) {
+          addAllGraphqlEnumValueSuggestions(suggestions, seen, range);
+        }
+      } else if (topFrame.state === 'expectDefault') {
+        addGraphqlValueSuggestions(
+          suggestions,
+          seen,
+          range,
+          topFrame.currentVarType
+        );
+      }
+      return { suggestions: suggestions };
+    }
+
+    if (topFrame && topFrame.kind === 'args') {
+      if (topFrame.state === 'name') {
+        addGraphqlArgSuggestions(
+          suggestions,
+          seen,
+          range,
+          topFrame.fieldDef,
+          topFrame.directiveName
+        );
+      } else if (topFrame.state === 'value') {
+        var argTypeName = topFrame.currentArgDef
+          ? unwrapGraphqlTypeName(topFrame.currentArgDef.type)
+          : null;
+        addGraphqlValueSuggestions(suggestions, seen, range, argTypeName);
+      }
+      return { suggestions: suggestions };
+    }
+
+    if (topFrame && topFrame.kind === 'input') {
+      if (topFrame.state === 'field') {
+        addGraphqlInputFieldSuggestions(
+          suggestions,
+          seen,
+          range,
+          topFrame.inputType,
+          prefix
+        );
+      } else if (topFrame.state === 'value') {
+        var inputFieldTypeName = topFrame.currentFieldDef
+          ? unwrapGraphqlTypeName(topFrame.currentFieldDef.type)
+          : null;
+        addGraphqlValueSuggestions(
+          suggestions,
+          seen,
+          range,
+          inputFieldTypeName
+        );
+      }
+      return { suggestions: suggestions };
+    }
+
+    if (topFrame && topFrame.kind === 'selection') {
+      var parentType = topFrame.parentType;
+      if (!parentType && topFrame.isRoot) {
+        parentType = graphqlRootTypeName('query');
+      }
+      addGraphqlFieldSuggestions(
+        suggestions,
+        seen,
+        range,
+        parentType,
+        prefix,
+        true
+      );
+      addGraphqlInlineFragmentSuggestions(
+        suggestions,
+        seen,
+        range,
+        parentType
+      );
+      return { suggestions: suggestions };
+    }
+
+    if (topLevel.opHeaderSeen) {
+      addGraphqlFieldSuggestions(
+        suggestions,
+        seen,
+        range,
+        graphqlRootTypeName(topLevel.opType || 'query'),
+        prefix,
+        false
+      );
+      return { suggestions: suggestions };
+    }
+
+    if (topLevel.fragmentSeen && topLevel.fragmentType) {
+      addGraphqlFieldSuggestions(
+        suggestions,
+        seen,
+        range,
+        topLevel.fragmentType,
+        prefix,
+        false
+      );
+      return { suggestions: suggestions };
+    }
+
+    if (topLevel.afterDefinition || analysis.tokens.length === 0) {
+      addGraphqlOperationKeywordSuggestions(suggestions, seen, range);
+      return { suggestions: suggestions };
+    }
+
+    addGraphqlFieldSuggestions(
+      suggestions,
+      seen,
+      range,
+      graphqlRootTypeName('query'),
+      prefix,
+      false
+    );
+    return { suggestions: suggestions };
+  }
 
   function registerGraphqlCompletion(language) {
     monaco.languages.registerCompletionItemProvider(language, {
-      triggerCharacters: ['{', ' ', ':', '$'],
+      triggerCharacters: ['{', ' ', ':', '$', '(', ',', '.', '=', '[', ']', '@'],
       provideCompletionItems: function (model, position) {
-        var word = model.getWordUntilPosition(position);
-        var range = {
-          startLineNumber: position.lineNumber,
-          endLineNumber: position.lineNumber,
-          startColumn: word.startColumn,
-          endColumn: word.endColumn
-        };
-        var line = model.getLineContent(position.lineNumber);
-        var prefix = line.substring(0, position.column - 1);
-        var typeContext = /:\s*[A-Za-z_]*$/.test(prefix);
-        var suggestions = [];
-        if (typeContext) {
-          var kindMap = {
-            OBJECT: monaco.languages.CompletionItemKind.Class,
-            INPUT_OBJECT: monaco.languages.CompletionItemKind.Struct,
-            ENUM: monaco.languages.CompletionItemKind.Enum,
-            INTERFACE: monaco.languages.CompletionItemKind.Interface,
-            UNION: monaco.languages.CompletionItemKind.Interface
-          };
-          (graphqlSchema.types || []).forEach(function (type) {
-            if (!type || !type.name) return;
-            suggestions.push({
-              label: type.name,
-              kind: kindMap[type.kind] || monaco.languages.CompletionItemKind.Keyword,
-              detail: type.kind,
-              insertText: type.name,
-              range: range
-            });
-          });
-          (graphqlSchema.enums || []).forEach(function (entry) {
-            (entry.values || []).forEach(function (value) {
-              suggestions.push({
-                label: value,
-                kind: monaco.languages.CompletionItemKind.EnumMember,
-                detail: entry.name,
-                insertText: value,
-                range: range
-              });
-            });
-          });
-        } else {
-          (graphqlSchema.fields || []).forEach(function (field) {
-            if (!field || !field.name) return;
-            suggestions.push({
-              label: field.name,
-              kind: monaco.languages.CompletionItemKind.Field,
-              detail: (field.parent ? field.parent + ' · ' : '') + (field.detail || ''),
-              insertText: field.name,
-              range: range
-            });
-          });
+        try {
+          return provideGraphqlCompletions(model, position);
+        } catch (e) {
+          return { suggestions: [] };
         }
-        return { suggestions: suggestions };
       }
     });
   }

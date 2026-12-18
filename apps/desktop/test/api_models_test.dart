@@ -471,6 +471,19 @@ void main() {
       expect(ApiBody.fromJson(json, warnings: []).persistedQueryId, 'abc123');
     });
 
+    test('GraphQL requests always send POST regardless of stored method', () {
+      final request = ApiRequest(
+        spec: ApiRequestSpec(
+          method: 'GET',
+          url: 'https://api.test/graphql',
+          body: ApiBody(mode: ApiBodyMode.graphql, text: 'query { a }'),
+        ),
+      );
+      final sent = request.toSendJson();
+      expect(sent['method'], 'POST');
+      expect((sent['body'] as Map)['mode'], 'graphql');
+    });
+
     test(
       'sends the Apollo persisted-query extension instead of query text',
       () {
@@ -531,6 +544,136 @@ void main() {
       expect(body.persistedQueryId, 'abc123');
       expect(body.graphqlVariables, contains('"id": 1'));
       expect(body.usesPersistedQuery, isTrue);
+    });
+
+    test('resolves explicit, envelope and inferred operation names', () {
+      final anonymous = ApiBody(
+        mode: ApiBodyMode.graphql,
+        text: '{ viewer { id } }',
+      );
+      expect(anonymous.effectiveOperationName, '');
+      expect(anonymous.effectiveGraphqlOperationName, isNull);
+      expect(anonymous.toJson().containsKey('operation_name'), isFalse);
+
+      final explicit = ApiBody(
+        mode: ApiBodyMode.graphql,
+        text: 'query A { a } mutation B { b }',
+        operationName: '  B  ',
+      );
+      expect(explicit.effectiveOperationName, 'B');
+      final stored = explicit.toJson();
+      expect(stored['operation_name'], '  B  ');
+      expect(ApiBody.fromJson(stored, warnings: []).operationName, 'B');
+      expect(
+        ApiBody.fromJson({
+          'mode': 'graphql',
+          'text': 'query A { a }',
+          'operationName': ' A ',
+        }).operationName,
+        'A',
+      );
+
+      final envelopeText = jsonEncode({
+        'operationName': 'EnvelopeOp',
+        'query': 'query X { x }',
+      });
+      expect(
+        ApiBody(
+          mode: ApiBodyMode.graphql,
+          text: envelopeText,
+        ).effectiveOperationName,
+        'EnvelopeOp',
+      );
+      final imported = ApiBody.fromJson({
+        'mode': 'graphql',
+        'text': envelopeText,
+      });
+      expect(imported.operationName, 'EnvelopeOp');
+      expect(imported.text, 'query X { x }');
+
+      final inferred = ApiBody(
+        mode: ApiBodyMode.graphql,
+        text: 'query First { a } mutation Second { b }',
+      );
+      expect(inferred.effectiveOperationName, 'First');
+      final copied = inferred.copy()..operationName = 'Second';
+      expect(copied.resolveStrings((value) => value).operationName, 'Second');
+      expect(inferred.copy().operationName, '');
+    });
+
+    test(
+      'sends the resolved operationName for normal and persisted queries',
+      () {
+        final body = ApiBody(
+          mode: ApiBodyMode.graphql,
+          text: 'query A { a } mutation B { b }',
+          operationName: 'B',
+          graphqlVariables: '{"id": 1}',
+        );
+        final payload = jsonDecode(
+          body.toWireJson()['text'] as String,
+        ) as Map<String, dynamic>;
+        expect(payload['query'], body.text);
+        expect(payload['operationName'], 'B');
+        expect(payload['variables'], {'id': 1});
+
+        final persisted = ApiBody(
+          mode: ApiBodyMode.graphql,
+          text: 'query A { a } mutation B { b }',
+          operationName: 'B',
+          persistedQueryId: 'hash1',
+        );
+        final persistedPayload = jsonDecode(
+          persisted.toWireJson()['text'] as String,
+        ) as Map<String, dynamic>;
+        expect(persistedPayload['operationName'], 'B');
+        expect(persistedPayload.containsKey('query'), isFalse);
+        expect((persistedPayload['extensions'] as Map)['persistedQuery'], {
+          'version': 1,
+          'sha256Hash': 'hash1',
+        });
+
+        final anonymous = ApiBody(
+          mode: ApiBodyMode.graphql,
+          text: '{ a }',
+          graphqlVariables: '{}',
+        );
+        final anonymousPayload = jsonDecode(
+          anonymous.toWireJson()['text'] as String,
+        ) as Map<String, dynamic>;
+        expect(anonymousPayload.containsKey('operationName'), isFalse);
+      },
+    );
+
+    test('serializes the shared GraphQL schema URL on requests only', () {
+      final request = ApiRequest(
+        spec: ApiRequestSpec(
+          body: ApiBody(mode: ApiBodyMode.graphql, text: 'query A { a }'),
+        ),
+        graphqlSchemaUrl: 'https://api.test/schema.graphql',
+      );
+      expect(request.isGraphqlRequest, isTrue);
+      expect(
+        request.copy().graphqlSchemaUrl,
+        'https://api.test/schema.graphql',
+      );
+      expect(
+        request.toJson()['graphql_schema_url'],
+        'https://api.test/schema.graphql',
+      );
+      expect(request.toSendJson().containsKey('graphql_schema_url'), isFalse);
+      expect(
+        ApiRequest.fromJson({
+          'method': 'POST',
+          'url': 'https://api.test/graphql',
+          'graphqlSchemaUrl': ' https://api.test/schema.graphql ',
+        }).graphqlSchemaUrl,
+        'https://api.test/schema.graphql',
+      );
+
+      final plain = ApiRequest();
+      expect(plain.isGraphqlRequest, isFalse);
+      expect(plain.toJson().containsKey('graphql_schema_url'), isFalse);
     });
   });
 }
