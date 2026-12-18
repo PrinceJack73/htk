@@ -351,6 +351,16 @@ void main() {
         findsNothing,
       );
       expect(find.byKey(const ValueKey('api-url')), findsOneWidget);
+      final row = find.byKey(const ValueKey('api-request-req_gql'));
+      expect(row, findsOneWidget);
+      expect(
+        find.descendant(of: row, matching: find.text('POST')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('api-request-graphql-req_gql')),
+        findsOneWidget,
+      );
       expect(
         tester.widget<HtkTab>(find.byKey(const ValueKey('api-tab-body'))).label,
         'Query',
@@ -393,22 +403,35 @@ void main() {
   );
 
   testWidgets(
-    'switching an HTTP request body mode to GraphQL converts the UI and forces POST',
+    'HTTP body tab omits GraphQL and GraphQL requests still force POST',
     (tester) async {
       final store = await _schemaStore(tester);
-      final request = ApiRequest(
+      final httpRequest = ApiRequest(
         id: 'req_http',
         name: 'HTTP request',
-        spec: ApiRequestSpec(method: 'GET', url: 'https://api.test/graphql'),
+        spec: ApiRequestSpec(method: 'GET', url: 'https://api.test/http'),
+      );
+      final graphqlRequest = ApiRequest(
+        id: 'req_gql_get',
+        name: 'GraphQL GET draft',
+        spec: ApiRequestSpec(
+          method: 'GET',
+          url: 'https://api.test/graphql',
+          body: ApiBody(
+            mode: ApiBodyMode.graphql,
+            text: 'query GetThing { viewer { id } }',
+            graphqlVariables: '{}',
+          ),
+        ),
       );
       final client = _FakeApiClient(
         collections: [
-          _collection([request]),
+          _collection([httpRequest, graphqlRequest]),
         ],
       );
       final controller = await _controller(tester, client);
       controller.selectCollection(controller.collections.single);
-      controller.selectRequest(controller.collections.single.requests.single);
+      controller.selectRequest(controller.collections.single.requests.first);
       await _pump(
         tester,
         _page(
@@ -420,33 +443,36 @@ void main() {
 
       expect(find.byKey(const ValueKey('api-method-picker')), findsOneWidget);
       await _tap(tester, find.byKey(const ValueKey('api-tab-body')));
-      await _tap(tester, find.byKey(const ValueKey('api-body-mode-graphql')));
-
-      final draft = controller.selectedDraft!;
-      expect(draft.spec.method, 'POST');
-      expect(draft.spec.body.mode, ApiBodyMode.graphql);
-      expect(find.byKey(const ValueKey('api-graphql-badge')), findsOneWidget);
-      expect(find.byKey(const ValueKey('api-method-picker')), findsNothing);
-      expect(find.byKey(const ValueKey('api-tab-params')), findsNothing);
-      expect(find.byKey(const ValueKey('api-body-mode-json')), findsNothing);
+      expect(find.byKey(const ValueKey('api-body-mode-json')), findsOneWidget);
       expect(
-        tester.widget<HtkTab>(find.byKey(const ValueKey('api-tab-body'))).label,
-        'Query',
+        find.byKey(const ValueKey('api-body-mode-multipart')),
+        findsOneWidget,
       );
-      expect(find.byKey(const ValueKey('api-graphql-query')), findsOneWidget);
+      expect(find.byKey(const ValueKey('api-body-mode-graphql')), findsNothing);
       expect(tester.takeException(), isNull);
 
-      // A GraphQL draft whose method was forced back to GET still sends POST.
-      draft.spec.method = 'GET';
-      await tester.enterText(
-        find.byKey(const ValueKey('api-graphql-query')),
-        'query GetThing { viewer { id } }',
-      );
+      controller.selectRequest(controller.collections.single.requests.last);
       await tester.pump();
+      await tester.pump();
+      expect(find.byKey(const ValueKey('api-graphql-badge')), findsOneWidget);
+      expect(find.byKey(const ValueKey('api-method-picker')), findsNothing);
+      expect(find.byKey(const ValueKey('api-graphql-query')), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('api-request-req_gql_get')),
+          matching: find.text('POST'),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('api-request-graphql-req_gql_get')),
+        findsOneWidget,
+      );
+
       await _tap(tester, find.byKey(const ValueKey('api-send')));
       await _settle(tester);
       expect(client.sentDocuments.last['method'], 'POST');
-      expect(controller.selectedDraft!.spec.method, 'POST');
+      expect(tester.takeException(), isNull);
     },
   );
 

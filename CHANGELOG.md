@@ -3,6 +3,22 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.26] — 2026-12-19
+
+### Desktop
+
+- **GraphQL removed from the HTTP body tab:** GraphQL is now created only
+  through the sidebar **+ New → GraphQL request** entry; the HTTP Body tab lists
+  None, Raw, JSON, Base64 and Multipart.
+- **Cleaner API sidebar:** GraphQL requests show a GraphQL glyph in the
+  collection tree instead of a POST method pill. HTTP requests keep their
+  method pills.
+- **Cleaner URL field:** the uppercase collection-name prefix was removed from
+  the request URL field.
+- **Operation selection safety:** editing a GraphQL query clears a stale
+  selected operation name and falls back to the first named operation, so sends
+  never carry a mismatched `operationName`.
+
 ## [0.10.25] — 2026-12-19
 
 ### Desktop

@@ -294,9 +294,10 @@ void main() {
     await tester.pump();
     expect(controller.selectedDraft!.spec.body.text, '{"date":"2026-12-19"}');
 
-    await _tap(tester, find.byKey(const ValueKey('api-body-mode-graphql')));
+    await _tap(tester, find.byKey(const ValueKey('api-tab-body')));
+    expect(find.byKey(const ValueKey('api-body-mode-graphql')), findsNothing);
+    expect(find.byKey(const ValueKey('api-body-mode-json')), findsOneWidget);
     expect(tester.takeException(), isNull);
-    expect(find.byKey(const ValueKey('api-graphql-query')), findsOneWidget);
   });
 
   testWidgets('create, save and send produce the exact RequestSpec', (
@@ -787,6 +788,25 @@ void main() {
     );
     expect(field.controller.text, 'New folder');
     expect(collection.items.whereType<ApiFolder>(), hasLength(1));
+  });
+
+  testWidgets('URL field no longer shows the collection name prefix', (
+    tester,
+  ) async {
+    final client = _FakeApiClient(collections: [_seedCollection()]);
+    final controller = await _controller(tester, client);
+    controller.selectCollection(controller.collections.single);
+    controller.selectRequest(controller.collections.single.requests.single);
+    await _pump(tester, _page(controller));
+
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('api-builder')),
+        matching: find.text('PAYMENTS'),
+      ),
+      findsNothing,
+    );
+    expect(find.byKey(const ValueKey('api-url')), findsOneWidget);
   });
 
   testWidgets('a failed send shows an inline error', (tester) async {
@@ -1330,6 +1350,15 @@ void _phase2Main() {
     return controller.selectedDraft!;
   }
 
+  Future<void> openGraphqlFromMenu(WidgetTester tester) async {
+    await _tap(tester, find.byKey(const ValueKey('api-new-menu')));
+    await _tap(tester, find.byKey(const ValueKey('api-new-graphql-request')));
+    await tester.pump();
+    await _tap(tester, find.byKey(const ValueKey('api-prompt-cancel')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('api-graphql-query')), findsOneWidget);
+  }
+
   testWidgets('collection actions are icons and delete asks for confirmation', (
     tester,
   ) async {
@@ -1686,8 +1715,7 @@ void _phase2Main() {
       final controller = await phase2Controller(tester, client);
       await openSeededRequest(tester, client, controller);
 
-      await _tap(tester, find.byKey(const ValueKey('api-tab-body')));
-      await _tap(tester, find.byKey(const ValueKey('api-body-mode-graphql')));
+      await openGraphqlFromMenu(tester);
       await tester.enterText(
         find.byKey(const ValueKey('api-graphql-query')),
         'query { viewer { id } }',
@@ -1722,8 +1750,7 @@ void _phase2Main() {
       final controller = await phase2Controller(tester, client);
       await openSeededRequest(tester, client, controller);
 
-      await _tap(tester, find.byKey(const ValueKey('api-tab-body')));
-      await _tap(tester, find.byKey(const ValueKey('api-body-mode-graphql')));
+      await openGraphqlFromMenu(tester);
       await tester.enterText(
         find.byKey(const ValueKey('api-graphql-query')),
         'query Viewer { viewer { id } }',
@@ -1770,8 +1797,7 @@ void _phase2Main() {
       final client = _FakeApiClient(collections: [_seedCollection()]);
       final controller = await phase2Controller(tester, client);
       await openSeededRequest(tester, client, controller);
-      await _tap(tester, find.byKey(const ValueKey('api-tab-body')));
-      await _tap(tester, find.byKey(const ValueKey('api-body-mode-graphql')));
+      await openGraphqlFromMenu(tester);
       await tester.enterText(
         find.byKey(const ValueKey('api-graphql-variables')),
         '{bad',
@@ -1809,8 +1835,7 @@ void _phase2Main() {
       final controller = await phase2Controller(tester, client);
       await openSeededRequest(tester, client, controller);
 
-      await _tap(tester, find.byKey(const ValueKey('api-tab-body')));
-      await _tap(tester, find.byKey(const ValueKey('api-body-mode-graphql')));
+      await openGraphqlFromMenu(tester);
       await tester.enterText(
         find.byKey(const ValueKey('api-graphql-query')),
         'query Viewer { viewer { id } }',

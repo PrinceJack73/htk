@@ -1013,6 +1013,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
       final staleReplace = wasGraphql && _graphqlQueryRevision != queryRevision;
       if (!staleReplace && text != current.spec.body.text) {
         current.spec.body.text = text;
+        _reconcileGraphqlOperation(current);
         widget.controller.updateDraft(current);
       }
     }
@@ -1117,12 +1118,25 @@ class _ApiClientPageState extends State<ApiClientPage> {
     if (mounted) setState(() {});
   }
 
+  void _reconcileGraphqlOperation(ApiRequest draft) {
+    final selected = draft.spec.body.operationName.trim();
+    if (selected.isEmpty) return;
+    final operations = parseGraphqlOperations(draft.spec.body.text);
+    if (operations.any(
+      (operation) => (operation.name ?? '').trim() == selected,
+    )) {
+      return;
+    }
+    draft.spec.body.operationName = '';
+  }
+
   void _onBodyTextChanged(String value) {
     _mutate((draft) {
       draft.spec.body.mode = draft.spec.body.mode == ApiBodyMode.none
           ? ApiBodyMode.raw
           : draft.spec.body.mode;
       draft.spec.body.text = value;
+      _reconcileGraphqlOperation(draft);
     });
   }
 
@@ -1591,7 +1605,6 @@ class _ApiClientPageState extends State<ApiClientPage> {
         ),
       );
     }
-    final collection = widget.controller.selectedCollection;
     final dirty = widget.controller.isRequestDirty(draft);
     final variables = _syncVariablePreviews();
     return Container(
@@ -1629,32 +1642,19 @@ class _ApiClientPageState extends State<ApiClientPage> {
                             HtkRadius.control,
                           ),
                         ),
-                        child: Row(
-                          children: [
-                            Text(
-                              (collection?.name ?? '').toUpperCase(),
-                              style: HtkType.pill.copyWith(
-                                color: c.textTertiary,
-                              ),
-                            ),
-                            const SizedBox(width: HtkSpace.x2),
-                            Expanded(
-                              child: ApiVariableHover(
-                                controller: _url,
-                                variables: variables,
-                                onChanged: _onUrlChanged,
-                                child: HtkTextField(
-                                  key: const ValueKey('api-url'),
-                                  controller: _url,
-                                  placeholder: 'https://api.example.com/v1/…',
-                                  padding: EdgeInsets.zero,
-                                  minHeight: 28,
-                                  onChanged: _onUrlChanged,
-                                  onSubmitted: _onUrlSubmitted,
-                                ),
-                              ),
-                            ),
-                          ],
+                        child: ApiVariableHover(
+                          controller: _url,
+                          variables: variables,
+                          onChanged: _onUrlChanged,
+                          child: HtkTextField(
+                            key: const ValueKey('api-url'),
+                            controller: _url,
+                            placeholder: 'https://api.example.com/v1/…',
+                            padding: EdgeInsets.zero,
+                            minHeight: 28,
+                            onChanged: _onUrlChanged,
+                            onSubmitted: _onUrlSubmitted,
+                          ),
                         ),
                       ),
                     ),
@@ -1965,14 +1965,15 @@ class _ApiClientPageState extends State<ApiClientPage> {
             runSpacing: 4,
             children: [
               for (final mode in ApiBodyMode.values)
-                HtkButton(
-                  key: ValueKey('api-body-mode-${mode.name}'),
-                  label: _bodyModeLabel(mode),
-                  kind: body.mode == mode
-                      ? HtkButtonKind.outline
-                      : HtkButtonKind.quiet,
-                  onPressed: () => _setBodyMode(mode),
-                ),
+                if (mode != ApiBodyMode.graphql)
+                  HtkButton(
+                    key: ValueKey('api-body-mode-${mode.name}'),
+                    label: _bodyModeLabel(mode),
+                    kind: body.mode == mode
+                        ? HtkButtonKind.outline
+                        : HtkButtonKind.quiet,
+                    onPressed: () => _setBodyMode(mode),
+                  ),
             ],
           ),
         ),
@@ -1981,7 +1982,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
           child: switch (body.mode) {
             ApiBodyMode.none => const _EmptyPane(
               title: 'No request body',
-              detail: 'Choose Raw, JSON, Base64, Multipart or GraphQL.',
+              detail: 'Choose Raw, JSON, Base64 or Multipart.',
             ),
             ApiBodyMode.multipart => _MultipartEditor(
               key: ValueKey('api-multipart-${draft.id}'),
@@ -4304,7 +4305,34 @@ class _ApiSidebarState extends State<_ApiSidebar> {
         selected: selected,
         depth: depth,
         onTap: () => controller.selectRequest(request),
-        leading: MethodPill(request.spec.method),
+        leading: request.isGraphqlRequest
+            ? SizedBox(
+                width: 42,
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Semantics(
+                    label: 'GraphQL request',
+                    child: Container(
+                      key: ValueKey('api-request-graphql-${request.id}'),
+                      height: 18,
+                      padding: const EdgeInsets.symmetric(horizontal: 5),
+                      decoration: BoxDecoration(
+                        color: c.signal.withValues(alpha: 0.10),
+                        borderRadius: const BorderRadius.all(HtkRadius.pill),
+                        border: Border.all(
+                          color: c.signal.withValues(alpha: 0.22),
+                        ),
+                      ),
+                      child: HtkGlyph(
+                        HtkIcon.graphql,
+                        size: 11,
+                        color: c.signal,
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            : MethodPill(request.spec.method),
         label: request.name,
         trailing: dirty
             ? Container(
