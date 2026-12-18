@@ -10,6 +10,7 @@
 /// localisation.
 library;
 
+import 'package:flutter/rendering.dart' show SelectedContent;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -20,6 +21,11 @@ import 'tokens.dart';
 /// Rendered with the same [style], line count and text scaler as a plain
 /// [Text]; selection is painted with [selectionColor] and no cursor or
 /// Material selection toolbar is shown (keyboard copy is enough on desktop).
+///
+/// Dense panes (body viewers, JSON trees, header tables) should prefer a
+/// single [HtkSelectableRegion] around plain [Text] widgets: each
+/// [EditableText] here owns a controller, focus node and render editable, so
+/// one per cell does not scale to long documents or virtualized lists.
 class HtkSelectableText extends StatefulWidget {
   const HtkSelectableText(
     this.text, {
@@ -135,6 +141,50 @@ class _HtkSelectableTextState extends State<HtkSelectableText>
             onTapOutside: (_) => _focus.unfocus(),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// One selection region for a subtree of plain [Text] widgets.
+///
+/// [SelectableRegion] is a widgets-layer primitive, so this keeps the
+/// no-Material design system while letting dense read-only panes render cheap
+/// [Text] widgets instead of one [EditableText] per cell. Mouse drag,
+/// double/triple-click word/line selection and keyboard copy/select-all work
+/// across the whole region; no Material toolbar or handles are shown.
+class HtkSelectableRegion extends StatelessWidget {
+  const HtkSelectableRegion({
+    super.key,
+    required this.child,
+    this.focusNode,
+    this.selectionColor,
+    this.onSelectionChanged,
+  });
+
+  final Widget child;
+  final FocusNode? focusNode;
+  final Color? selectionColor;
+  final ValueChanged<SelectedContent?>? onSelectionChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final color = selectionColor ?? c.signal.withValues(alpha: 0.25);
+    // SelectableRegion requires an Overlay for its selection overlay. Product
+    // routes always have one (WidgetsApp's Navigator); detached previews and
+    // simple test hosts fall back to plain, non-selectable text.
+    if (Overlay.maybeOf(context) == null) {
+      return DefaultSelectionStyle(selectionColor: color, child: child);
+    }
+    return DefaultSelectionStyle(
+      selectionColor: color,
+      child: SelectableRegion(
+        focusNode: focusNode,
+        selectionControls: emptyTextSelectionControls,
+        magnifierConfiguration: TextMagnifierConfiguration.disabled,
+        onSelectionChanged: onSelectionChanged,
+        child: child,
       ),
     );
   }

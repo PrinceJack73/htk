@@ -8,6 +8,7 @@ library;
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -79,7 +80,6 @@ class ApiClientPage extends StatefulWidget {
 }
 
 class _ApiClientPageState extends State<ApiClientPage> {
-  final TextEditingController _search = TextEditingController();
   final VariableTextEditingController _url = VariableTextEditingController();
   final VariableTextEditingController _bodyText =
       VariableTextEditingController();
@@ -112,11 +112,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
   final MonacoController _monaco = MonacoController();
   final MonacoController _graphqlMonaco = MonacoController();
 
-  _SidebarTab _sidebarTab = _SidebarTab.collections;
   _BuilderTab _builderTab = _BuilderTab.params;
-  _ResponseTab _responseTab = _ResponseTab.body;
-
-  final Set<String> _expanded = {};
   String? _controlledRequestId;
   String? _monacoKeySuffix;
   bool _monacoReady = false;
@@ -140,17 +136,22 @@ class _ApiClientPageState extends State<ApiClientPage> {
   bool _grpcStreamOpen = false;
   bool _grpcBidiOpen = false;
 
-  // Response validation is synchronous but can decode a large body, so keep
-  // the last result until the response, schema or query text changes.
-  ApiResponseView? _graphqlValidatedResponse;
-  GraphqlSchema? _graphqlValidatedSchema;
-  String? _graphqlValidatedQuery;
-  GraphqlResponseValidation? _graphqlValidation;
+  // Shared with the isolated response pane so schema/transform updates do not
+  // rebuild the rest of the page.
+  final ValueNotifier<GraphqlSchema?> _graphqlSchemaNotifier = ValueNotifier(
+    null,
+  );
+  final ValueNotifier<String?> _pluginTransformStatus = ValueNotifier(null);
+  final ValueNotifier<({String? status, String? error})> _exportNotice =
+      ValueNotifier((status: null, error: null));
+
+  final GlobalKey _sidebarKey = GlobalKey(debugLabel: 'api-sidebar');
+  final GlobalKey _responseKey = GlobalKey(debugLabel: 'api-response-pane');
+  late Widget _sidebar;
+  late Widget _responsePane;
 
   bool _exportOpen = false;
   bool _exportBusy = false;
-  String? _exportStatus;
-  String? _exportError;
   bool _teamBundleOpen = false;
 
   PluginStore? _ownedPluginStore;
@@ -159,7 +160,6 @@ class _ApiClientPageState extends State<ApiClientPage> {
   List<Plugin> _plugins = const [];
   bool _pluginsLoading = true;
   String? _pluginsError;
-  String? _pluginTransformStatus;
 
   PluginStore get _pluginStore =>
       widget.pluginStore ?? (_ownedPluginStore ??= PluginStore());
@@ -180,6 +180,44 @@ class _ApiClientPageState extends State<ApiClientPage> {
     unawaited(widget.controller.ensureLoaded());
     unawaited(_ensurePluginsLoaded());
     _syncFromDraft();
+    _rebuildRegions();
+  }
+
+  void _rebuildRegions() {
+    final controller = widget.controller;
+    _sidebar = _ApiSidebar(
+      key: _sidebarKey,
+      controller: controller,
+      exportNotice: _exportNotice,
+      onOpenEnvironmentPanel: () =>
+          setState(() => _environmentPanelOpen = true),
+      onOpenImport: () => setState(() => _importOpen = true),
+      onOpenExport: _openExport,
+      onOpenTeamBundle: () => setState(() => _teamBundleOpen = true),
+      onNewCollection: _newCollection,
+      onAddRequest: () => unawaited(_addRequest()),
+      onAddFolder: () => unawaited(_addFolder()),
+      onRenameSelection: _renameSelection,
+      onDeleteSelection: _deleteSelection,
+      onHistoryReopened: _onHistoryReopened,
+    );
+    _responsePane = _ApiResponsePane(
+      key: _responseKey,
+      controller: controller,
+      transformStatus: _pluginTransformStatus,
+      graphqlSchema: _graphqlSchemaNotifier,
+    );
+  }
+
+  void _onHistoryReopened() {
+    if (!mounted) return;
+    setState(() => _builderTab = _BuilderTab.params);
+  }
+
+  void _openExport() {
+    if (widget.controller.selectedCollection == null) return;
+    _exportNotice.value = (status: null, error: null);
+    setState(() => _exportOpen = true);
   }
 
   Future<void> _ensurePluginsLoaded({bool force = false}) {
@@ -260,6 +298,8 @@ class _ApiClientPageState extends State<ApiClientPage> {
       oldWidget.controller.removeListener(_onWorkspaceChanged);
       widget.controller.addListener(_onWorkspaceChanged);
       _controlledRequestId = null;
+      _syncedPreviewRevision = -1;
+      _rebuildRegions();
       unawaited(widget.controller.ensureLoaded());
       _syncFromDraft();
     }
@@ -268,7 +308,9 @@ class _ApiClientPageState extends State<ApiClientPage> {
   @override
   void dispose() {
     widget.controller.removeListener(_onWorkspaceChanged);
-    _search.dispose();
+    _graphqlSchemaNotifier.dispose();
+    _pluginTransformStatus.dispose();
+    _exportNotice.dispose();
     _url.dispose();
     _bodyText.dispose();
     _username.dispose();
@@ -294,6 +336,8 @@ class _ApiClientPageState extends State<ApiClientPage> {
 
   void _onWorkspaceChanged() {
     if (!mounted) return;
+    final nextId = widget.controller.selectedDraft?.id;
+    if (nextId == _controlledRequestId) return;
     _syncFromDraft();
     setState(() {});
   }
@@ -312,10 +356,11 @@ class _ApiClientPageState extends State<ApiClientPage> {
       _monacoReady = false;
       _graphqlMonacoReady = false;
       _graphqlSchema = null;
+      _graphqlSchemaNotifier.value = null;
       _graphqlSchemaError = null;
       _graphqlSchemaBusy = false;
       _monacoKeySuffix = null;
-      _pluginTransformStatus = null;
+      _pluginTransformStatus.value = null;
       _url.text = draft.spec.url;
       _bodyText.text = draft.spec.body.text;
       _username.text = draft.auth.username;
@@ -334,11 +379,6 @@ class _ApiClientPageState extends State<ApiClientPage> {
       _maxRedirects.text = '${draft.spec.settings.maxRedirects}';
       _commentText.clear();
     }
-    if (widget.controller.collections.isNotEmpty &&
-        _expanded.isEmpty &&
-        widget.controller.selectedCollection != null) {
-      _expanded.add(widget.controller.selectedCollection!.id);
-    }
   }
 
   // -------------------------------------------------------------------------
@@ -354,14 +394,20 @@ class _ApiClientPageState extends State<ApiClientPage> {
 
   /// Latest display-only variable previews for the open draft.
   Map<String, ApiVariablePreview> _variables = const {};
+  int _syncedPreviewRevision = -1;
 
   /// Recompute previews and push them into the shared builder controllers.
   ///
   /// Called from [_buildBuilder] so every editable field renders the current
-  /// colours; this never touches draft text or send-time resolution.
+  /// colours; ordinary draft edits keep the same revision and skip the work.
   Map<String, ApiVariablePreview> _syncVariablePreviews() {
+    final revision = widget.controller.variablePreviewRevision;
+    if (revision == _syncedPreviewRevision) return _variables;
+    _syncedPreviewRevision = revision;
     final variables = widget.controller.previewVariables();
+    if (identical(variables, _variables)) return variables;
     _variables = variables;
+    _monacoVariablesCache = null;
     for (final controller in [
       _url,
       _bodyText,
@@ -382,16 +428,28 @@ class _ApiClientPageState extends State<ApiClientPage> {
     return variables;
   }
 
-  Map<String, MonacoVariable> _monacoVariables() => {
-    for (final entry in _variables.entries)
-      entry.key: MonacoVariable(
-        name: entry.value.name,
-        value: entry.value.displayValue,
-        scope: entry.value.scopeLabel,
-        secret: entry.value.secret,
-        undefined: !entry.value.defined,
-      ),
-  };
+  Map<String, MonacoVariable>? _monacoVariablesCache;
+  Map<String, ApiVariablePreview>? _monacoVariablesSource;
+
+  Map<String, MonacoVariable> _monacoVariables() {
+    if (identical(_monacoVariablesSource, _variables) &&
+        _monacoVariablesCache != null) {
+      return _monacoVariablesCache!;
+    }
+    final variables = {
+      for (final entry in _variables.entries)
+        entry.key: MonacoVariable(
+          name: entry.value.name,
+          value: entry.value.displayValue,
+          scope: entry.value.scopeLabel,
+          secret: entry.value.secret,
+          undefined: !entry.value.defined,
+        ),
+    };
+    _monacoVariablesSource = _variables;
+    _monacoVariablesCache = variables;
+    return variables;
+  }
 
   Future<void> _flushBody() async {
     final draft = widget.controller.selectedDraft;
@@ -503,11 +561,9 @@ class _ApiClientPageState extends State<ApiClientPage> {
     }
     await _flushBody();
     if (!mounted) return;
-    setState(() {
-      _pluginTransformStatus = requestIds.isEmpty
-          ? null
-          : 'Running ${requestIds.length} request transform(s)…';
-    });
+    _pluginTransformStatus.value = requestIds.isEmpty
+        ? null
+        : 'Running ${requestIds.length} request transform(s)…';
     try {
       await widget.controller.send(
         draft,
@@ -521,11 +577,9 @@ class _ApiClientPageState extends State<ApiClientPage> {
                   plugins: plugins,
                 );
                 if (mounted) {
-                  setState(() {
-                    _pluginTransformStatus =
-                        'Request transform applied: '
-                        '${plugins.map((plugin) => plugin.name).join(', ')}.';
-                  });
+                  _pluginTransformStatus.value =
+                      'Request transform applied: '
+                      '${plugins.map((plugin) => plugin.name).join(', ')}.';
                 }
                 return transformed;
               },
@@ -538,18 +592,16 @@ class _ApiClientPageState extends State<ApiClientPage> {
                   plugins: plugins,
                 );
                 if (mounted) {
-                  setState(() {
-                    _pluginTransformStatus =
-                        'Response transform applied: '
-                        '${plugins.map((plugin) => plugin.name).join(', ')}.';
-                  });
+                  _pluginTransformStatus.value =
+                      'Response transform applied: '
+                      '${plugins.map((plugin) => plugin.name).join(', ')}.';
                 }
                 return transformed;
               },
       );
     } finally {
       if (mounted && widget.controller.sendError != null) {
-        setState(() => _pluginTransformStatus = null);
+        _pluginTransformStatus.value = null;
       }
     }
   }
@@ -679,11 +731,8 @@ class _ApiClientPageState extends State<ApiClientPage> {
   Future<void> _runExport() async {
     final collection = widget.controller.selectedCollection;
     if (collection == null) return;
-    setState(() {
-      _exportBusy = true;
-      _exportError = null;
-      _exportStatus = null;
-    });
+    _exportNotice.value = (status: null, error: null);
+    setState(() => _exportBusy = true);
     try {
       final path = await widget.controller.exportPostman(collection);
       if (!mounted) return;
@@ -691,28 +740,23 @@ class _ApiClientPageState extends State<ApiClientPage> {
       setState(() {
         _exportBusy = false;
         _exportOpen = false;
-        _exportStatus = warnings.isEmpty
-            ? 'Exported to $path'
-            : 'Exported to $path — ${warnings.join(' ')}';
       });
+      _exportNotice.value = (
+        status: warnings.isEmpty
+            ? 'Exported to $path'
+            : 'Exported to $path — ${warnings.join(' ')}',
+        error: null,
+      );
     } catch (error) {
       if (!mounted) return;
-      setState(() {
-        _exportBusy = false;
-        _exportError = _describe(error);
-      });
+      setState(() => _exportBusy = false);
+      _exportNotice.value = (status: null, error: _describe(error));
     }
   }
 
   static String _describe(Object error) {
     final text = error.toString();
     return text.startsWith('Exception: ') ? text.substring(11) : text;
-  }
-
-  void _toggleExpanded(String id) {
-    setState(() {
-      if (!_expanded.add(id)) _expanded.remove(id);
-    });
   }
 
   // -------------------------------------------------------------------------
@@ -723,13 +767,6 @@ class _ApiClientPageState extends State<ApiClientPage> {
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
     final draft = widget.controller.selectedDraft;
-    final needsPluginSandbox =
-        draft != null &&
-        (draft.requestPluginIds.isNotEmpty ||
-            draft.responsePluginIds.isNotEmpty);
-    final pluginHost = needsPluginSandbox
-        ? _pluginRunner.buildHost(context)
-        : null;
     return ColoredBox(
       color: c.canvas,
       child: Stack(
@@ -737,19 +774,16 @@ class _ApiClientPageState extends State<ApiClientPage> {
           LayoutBuilder(
             builder: (context, constraints) {
               final sidebarWidth = constraints.maxWidth >= 1100 ? 248.0 : 220.0;
-              final sidebar = SizedBox(
-                width: sidebarWidth,
-                child: _buildSidebar(c),
-              );
+              final sidebar = SizedBox(width: sidebarWidth, child: _sidebar);
               if (constraints.maxWidth >= 1100) {
                 return Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     sidebar,
                     const Hairline(axis: Axis.vertical),
-                    Expanded(flex: 6, child: _buildBuilder(c)),
+                    Expanded(flex: 6, child: _buildBuilderRegion(c)),
                     const Hairline(axis: Axis.vertical),
-                    Expanded(flex: 5, child: _buildResponse(c)),
+                    Expanded(flex: 5, child: _responsePane),
                   ],
                 );
               }
@@ -762,12 +796,12 @@ class _ApiClientPageState extends State<ApiClientPage> {
                       children: [
                         sidebar,
                         const Hairline(axis: Axis.vertical),
-                        Expanded(child: _buildBuilder(c)),
+                        Expanded(child: _buildBuilderRegion(c)),
                       ],
                     ),
                   ),
                   const Hairline(),
-                  Expanded(child: _buildResponse(c)),
+                  Expanded(child: _responsePane),
                 ],
               );
             },
@@ -808,12 +842,26 @@ class _ApiClientPageState extends State<ApiClientPage> {
               controller: widget.controller,
               onClose: () => setState(() => _environmentPanelOpen = false),
             ),
-          if (pluginHost != null)
-            Positioned(
-              left: 0,
-              bottom: 0,
-              child: SizedBox(width: 1, height: 1, child: pluginHost),
-            ),
+          ListenableBuilder(
+            listenable: widget.controller.draftRevision,
+            builder: (context, _) {
+              final draft = widget.controller.selectedDraft;
+              final needsPluginSandbox =
+                  draft != null &&
+                  (draft.requestPluginIds.isNotEmpty ||
+                      draft.responsePluginIds.isNotEmpty);
+              if (!needsPluginSandbox) return const SizedBox.shrink();
+              return Positioned(
+                left: 0,
+                bottom: 0,
+                child: SizedBox(
+                  width: 1,
+                  height: 1,
+                  child: _pluginRunner.buildHost(context),
+                ),
+              );
+            },
+          ),
           if (_detailsOpen && draft != null && draft.documentation != null)
             Positioned.fill(
               child: ApiDetailsDialog(
@@ -825,6 +873,13 @@ class _ApiClientPageState extends State<ApiClientPage> {
           if (_deleteAction != null) _buildDeleteDialog(c),
         ],
       ),
+    );
+  }
+
+  Widget _buildBuilderRegion(HtkPalette c) {
+    return ListenableBuilder(
+      listenable: widget.controller.builderRevision,
+      builder: (context, _) => _buildBuilder(HtkTheme.of(context).c),
     );
   }
 
@@ -877,702 +932,6 @@ class _ApiClientPageState extends State<ApiClientPage> {
               ],
             ),
           ),
-        ),
-      ),
-    );
-  }
-
-  // -------------------------------------------------------------------------
-  // Sidebar
-  // -------------------------------------------------------------------------
-
-  Widget _buildSidebar(HtkPalette c) {
-    final controller = widget.controller;
-    return Container(
-      color: c.surface,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-              HtkSpace.x3,
-              HtkSpace.x2,
-              HtkSpace.x3,
-              HtkSpace.x1,
-            ),
-            child: Row(
-              children: [
-                const HtkLabel('API'),
-                const SizedBox(width: HtkSpace.x2),
-                StatusDot(
-                  color: controller.connected ? c.signal : c.textTertiary,
-                ),
-                const SizedBox(width: 5),
-                Text(
-                  controller.connected ? 'connected' : 'offline',
-                  key: const ValueKey('api-connection'),
-                  style: HtkType.numeric.copyWith(
-                    color: controller.connected
-                        ? c.textSecondary
-                        : c.textTertiary,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-              HtkSpace.x2,
-              0,
-              HtkSpace.x2,
-              HtkSpace.x1,
-            ),
-            child: GestureDetector(
-              key: const ValueKey('api-environment-selector'),
-              behavior: HitTestBehavior.opaque,
-              onTap: () => setState(() => _environmentPanelOpen = true),
-              child: Container(
-                height: 28,
-                padding: const EdgeInsets.symmetric(horizontal: 6),
-                decoration: BoxDecoration(
-                  color: c.canvas,
-                  border: Border.all(color: c.hairline),
-                  borderRadius: const BorderRadius.all(HtkRadius.control),
-                ),
-                child: Row(
-                  children: [
-                    HtkGlyph(HtkIcon.globe, size: 12, color: c.textTertiary),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        controller.activeEnvironment?.name ??
-                            (controller.globals.variables.isEmpty
-                                ? 'No environment'
-                                : 'Globals · '
-                                      '${controller.globals.variables.length}'),
-                        key: const ValueKey('api-environment-name'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: HtkType.bodyMedium.copyWith(
-                          color:
-                              controller.activeEnvironment == null &&
-                                  controller.globals.variables.isEmpty
-                              ? c.textTertiary
-                              : c.textPrimary,
-                        ),
-                      ),
-                    ),
-                    if (controller.activeEnvironment != null)
-                      Text(
-                        '${controller.activeEnvironment!.variables.length}',
-                        style: HtkType.numeric.copyWith(color: c.textTertiary),
-                      )
-                    else if (controller.globals.variables.isNotEmpty)
-                      Text(
-                        '${controller.globals.variables.length}',
-                        style: HtkType.numeric.copyWith(color: c.textTertiary),
-                      ),
-                    const SizedBox(width: 4),
-                    HtkGlyph(
-                      HtkIcon.chevronRight,
-                      size: 10,
-                      color: c.textTertiary,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  HtkTab(
-                    key: const ValueKey('api-sidebar-collections'),
-                    label: 'Collections',
-                    selected: _sidebarTab == _SidebarTab.collections,
-                    onTap: () =>
-                        setState(() => _sidebarTab = _SidebarTab.collections),
-                  ),
-                  const SizedBox(width: HtkSpace.x4),
-                  HtkTab(
-                    key: const ValueKey('api-sidebar-history'),
-                    label: 'History',
-                    count: controller.historyTotal == 0
-                        ? null
-                        : controller.historyTotal,
-                    selected: _sidebarTab == _SidebarTab.history,
-                    onTap: () {
-                      setState(() => _sidebarTab = _SidebarTab.history);
-                      unawaited(controller.loadHistory());
-                    },
-                  ),
-                  const SizedBox(width: HtkSpace.x4),
-                  HtkTab(
-                    key: const ValueKey('api-sidebar-runner'),
-                    label: 'Runner',
-                    selected: _sidebarTab == _SidebarTab.runner,
-                    onTap: () =>
-                        setState(() => _sidebarTab = _SidebarTab.runner),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const Hairline(),
-          if (!controller.connected)
-            _InlineNotice(
-              key: const ValueKey('api-offline'),
-              color: c.warn,
-              text:
-                  'Offline — connect to the daemon to load and save '
-                  'collections. Drafts stay local.',
-            ),
-          Expanded(
-            child: switch (_sidebarTab) {
-              _SidebarTab.collections => _buildCollections(c),
-              _SidebarTab.history => _buildHistory(c),
-              _SidebarTab.runner => ApiRunnerView(controller: controller),
-            },
-          ),
-          if (controller.importWarnings.isNotEmpty)
-            _InlineNotice(
-              key: const ValueKey('api-import-warnings'),
-              color: c.warn,
-              text: controller.importWarnings.join('\n'),
-            ),
-          if (_exportStatus != null)
-            _InlineNotice(
-              key: const ValueKey('api-export-status'),
-              color: c.signal,
-              text: _exportStatus!,
-            ),
-          if (_exportError != null)
-            _InlineNotice(
-              key: const ValueKey('api-export-error'),
-              color: c.danger,
-              text: _exportError!,
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildCollections(HtkPalette c) {
-    final controller = widget.controller;
-    final collection = controller.selectedCollection;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(
-            HtkSpace.x2,
-            HtkSpace.x2,
-            HtkSpace.x2,
-            HtkSpace.x1,
-          ),
-          child: Wrap(
-            spacing: HtkSpace.x1,
-            runSpacing: HtkSpace.x1,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              HtkButton(
-                key: const ValueKey('api-new-collection'),
-                label: 'New',
-                icon: HtkIcon.folder,
-                onPressed: _newCollection,
-              ),
-              HtkButton(
-                key: const ValueKey('api-import-menu'),
-                label: 'Import',
-                icon: HtkIcon.folder,
-                onPressed: () => setState(() => _importOpen = true),
-              ),
-              HtkButton(
-                key: const ValueKey('api-export-postman'),
-                label: 'Export',
-                onPressed: collection == null
-                    ? null
-                    : () => setState(() {
-                        _exportOpen = true;
-                        _exportError = null;
-                        _exportStatus = null;
-                      }),
-              ),
-              HtkButton(
-                key: const ValueKey('api-team-bundle'),
-                label: 'Team bundle',
-                icon: HtkIcon.certificate,
-                onPressed: () => setState(() => _teamBundleOpen = true),
-              ),
-            ],
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
-          child: Container(
-            height: 28,
-            padding: const EdgeInsets.symmetric(horizontal: 6),
-            decoration: BoxDecoration(
-              color: c.canvas,
-              border: Border.all(color: c.hairline),
-              borderRadius: const BorderRadius.all(HtkRadius.control),
-            ),
-            child: Row(
-              children: [
-                HtkGlyph(HtkIcon.search, size: 12, color: c.textTertiary),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: HtkTextField(
-                    key: const ValueKey('api-search'),
-                    controller: _search,
-                    placeholder: 'Search collections…',
-                    padding: EdgeInsets.zero,
-                    minHeight: 22,
-                    onChanged: (_) => setState(() {}),
-                  ),
-                ),
-                if (_search.text.isNotEmpty)
-                  GestureDetector(
-                    key: const ValueKey('api-search-clear'),
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () {
-                      _search.clear();
-                      setState(() {});
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.all(4),
-                      child: HtkGlyph(
-                        HtkIcon.close,
-                        size: 11,
-                        color: c.textSecondary,
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: HtkSpace.x1),
-        if (collection != null)
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
-            child: Wrap(
-              spacing: 4,
-              runSpacing: 2,
-              children: [
-                HtkButton(
-                  key: const ValueKey('api-add-request'),
-                  label: 'Request',
-                  icon: HtkIcon.send,
-                  onPressed: () => unawaited(_addRequest()),
-                ),
-                HtkButton(
-                  key: const ValueKey('api-add-folder'),
-                  label: 'Folder',
-                  icon: HtkIcon.folder,
-                  onPressed: () => unawaited(_addFolder()),
-                ),
-              ],
-            ),
-          ),
-        const SizedBox(height: HtkSpace.x1),
-        const Hairline(),
-        Expanded(
-          child: controller.loadingCollections && controller.collections.isEmpty
-              ? Center(
-                  child: Text(
-                    'Loading collections…',
-                    style: HtkType.body.copyWith(color: c.textSecondary),
-                  ),
-                )
-              : controller.collections.isEmpty
-              ? _EmptyPane(
-                  title: controller.connected
-                      ? 'No collections yet'
-                      : 'No collections loaded',
-                  detail: controller.connected
-                      ? 'Create a collection or import a Postman document.'
-                      : 'Reconnect to load your saved collections.',
-                  action: controller.connected
-                      ? HtkButton(
-                          key: const ValueKey('api-empty-new'),
-                          label: 'New collection',
-                          icon: HtkIcon.folder,
-                          kind: HtkButtonKind.outline,
-                          onPressed: _newCollection,
-                        )
-                      : null,
-                )
-              : ListView(
-                  key: const ValueKey('api-collection-tree'),
-                  padding: const EdgeInsets.symmetric(vertical: HtkSpace.x1),
-                  children: [
-                    for (final entry in controller.collections)
-                      if (_collectionVisible(entry))
-                        ..._buildCollectionRows(entry, c),
-                    if (controller.collectionsError != null)
-                      _InlineNotice(
-                        key: const ValueKey('api-collections-error'),
-                        color: c.danger,
-                        text: controller.collectionsError!,
-                      ),
-                  ],
-                ),
-        ),
-      ],
-    );
-  }
-
-  bool _collectionVisible(ApiCollection collection) {
-    final query = _search.text.trim().toLowerCase();
-    if (query.isEmpty) return true;
-    if (collection.name.toLowerCase().contains(query)) return true;
-    return collection.items.any((item) => _itemVisible(item, query));
-  }
-
-  bool _itemVisible(ApiItem item, String query) {
-    if (item.name.toLowerCase().contains(query)) return true;
-    if (item is ApiRequest) {
-      final method = item.spec.method.toLowerCase();
-      final url = mergeUrlParams(item.spec.url, item.params).toLowerCase();
-      if (method.contains(query) || url.contains(query)) return true;
-    }
-    if (item is ApiFolder) {
-      return item.items.any((child) => _itemVisible(child, query));
-    }
-    return false;
-  }
-
-  List<Widget> _buildCollectionRows(ApiCollection collection, HtkPalette c) {
-    final query = _search.text.trim().toLowerCase();
-    final nameMatches =
-        query.isEmpty || collection.name.toLowerCase().contains(query);
-    final expanded = query.isNotEmpty && !nameMatches
-        ? true
-        : _expanded.contains(collection.id);
-    final selected =
-        widget.controller.selectedCollectionId == collection.id &&
-        widget.controller.selectedRequestId == null &&
-        widget.controller.selectedFolderId == null;
-    return [
-      _treeRow(
-        key: ValueKey('api-collection-${collection.id}'),
-        selected: selected,
-        depth: 0,
-        onTap: () {
-          widget.controller.selectCollection(collection);
-          _toggleExpanded(collection.id);
-        },
-        leading: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Transform.rotate(
-              angle: expanded ? 1.5707963267948966 : 0,
-              child: HtkGlyph(
-                HtkIcon.chevronRight,
-                size: 12,
-                color: c.textTertiary,
-              ),
-            ),
-            const SizedBox(width: 2),
-            HtkGlyph(HtkIcon.folder, size: 14, color: c.textSecondary),
-          ],
-        ),
-        label: collection.name,
-        trailing: Text(
-          '${collection.requests.length}',
-          style: HtkType.numeric.copyWith(color: c.textTertiary),
-        ),
-        actions: selected ? _treeActions() : null,
-      ),
-      if (expanded)
-        for (final item in collection.items)
-          if (query.isEmpty || nameMatches || _itemVisible(item, query))
-            ..._buildItemRows(collection, item, 1, c, query, nameMatches),
-    ];
-  }
-
-  List<Widget> _buildItemRows(
-    ApiCollection collection,
-    ApiItem item,
-    int depth,
-    HtkPalette c,
-    String query,
-    bool nameMatches,
-  ) {
-    final controller = widget.controller;
-    if (item is ApiFolder) {
-      final expanded =
-          query.isNotEmpty &&
-              !nameMatches &&
-              !item.name.toLowerCase().contains(query)
-          ? true
-          : _expanded.contains(item.id);
-      final selected =
-          controller.selectedFolderId == item.id &&
-          controller.selectedRequestId == null;
-      return [
-        _treeRow(
-          key: ValueKey('api-folder-${item.id}'),
-          selected: selected,
-          depth: depth,
-          onTap: () {
-            controller.selectFolder(item);
-            _toggleExpanded(item.id);
-          },
-          leading: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Transform.rotate(
-                angle: expanded ? 1.5707963267948966 : 0,
-                child: HtkGlyph(
-                  HtkIcon.chevronRight,
-                  size: 12,
-                  color: c.textTertiary,
-                ),
-              ),
-              const SizedBox(width: 2),
-              HtkGlyph(HtkIcon.folder, size: 14, color: c.textSecondary),
-            ],
-          ),
-          label: item.name,
-          trailing: Text(
-            '${item.items.length}',
-            style: HtkType.numeric.copyWith(color: c.textTertiary),
-          ),
-          actions: selected ? _treeActions() : null,
-        ),
-        if (expanded)
-          for (final child in item.items)
-            if (query.isEmpty ||
-                nameMatches ||
-                item.name.toLowerCase().contains(query) ||
-                _itemVisible(child, query))
-              ..._buildItemRows(
-                collection,
-                child,
-                depth + 1,
-                c,
-                query,
-                nameMatches,
-              ),
-      ];
-    }
-    final request = item as ApiRequest;
-    final draft = controller.draftFor(request);
-    final dirty = controller.isRequestDirty(draft);
-    final selected = controller.selectedRequestId == request.id;
-    return [
-      _treeRow(
-        key: ValueKey('api-request-${request.id}'),
-        selected: selected,
-        depth: depth,
-        onTap: () => controller.selectRequest(request),
-        leading: MethodPill(request.spec.method),
-        label: request.name,
-        trailing: dirty
-            ? Container(
-                key: ValueKey('api-unsaved-${request.id}'),
-                width: 6,
-                height: 6,
-                decoration: BoxDecoration(
-                  color: c.warn,
-                  shape: BoxShape.circle,
-                ),
-              )
-            : null,
-        actions: selected ? _treeActions() : null,
-      ),
-    ];
-  }
-
-  Widget _treeRow({
-    required Key key,
-    required int depth,
-    required VoidCallback onTap,
-    required Widget leading,
-    required String label,
-    required bool selected,
-    Widget? trailing,
-    Widget? actions,
-  }) {
-    final c = HtkTheme.of(context).c;
-    return GestureDetector(
-      key: key,
-      behavior: HitTestBehavior.opaque,
-      onTap: onTap,
-      child: Container(
-        height: HtkSize.row,
-        padding: EdgeInsets.only(
-          left: HtkSpace.x2 + depth * 12,
-          right: HtkSpace.x2,
-        ),
-        color: selected ? c.signalDim : const Color(0x00000000),
-        child: Row(
-          children: [
-            leading,
-            const SizedBox(width: 6),
-            Expanded(
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: HtkType.bodyMedium.copyWith(
-                  color: selected ? c.textPrimary : c.textSecondary,
-                ),
-              ),
-            ),
-            if (trailing != null) ...[
-              const SizedBox(width: HtkSpace.x1),
-              trailing,
-            ],
-            if (actions != null) ...[const SizedBox(width: 2), actions],
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _treeActions() => Row(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      _TreeIconButton(
-        key: const ValueKey('api-rename'),
-        icon: HtkIcon.edit,
-        tooltip: 'Rename',
-        onTap: _renameSelection,
-      ),
-      _TreeIconButton(
-        key: const ValueKey('api-delete'),
-        icon: HtkIcon.trash,
-        tooltip: 'Delete',
-        color: HtkTheme.of(context).c.danger,
-        onTap: _deleteSelection,
-      ),
-    ],
-  );
-
-  Widget _buildHistory(HtkPalette c) {
-    final controller = widget.controller;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(
-            HtkSpace.x3,
-            HtkSpace.x2,
-            HtkSpace.x2,
-            HtkSpace.x1,
-          ),
-          child: Row(
-            children: [
-              const Expanded(child: HtkLabel('Recent sends')),
-              HtkButton(
-                key: const ValueKey('api-clear-history'),
-                label: 'Clear',
-                onPressed: controller.history.isEmpty
-                    ? null
-                    : () => unawaited(controller.clearHistory()),
-              ),
-            ],
-          ),
-        ),
-        const Hairline(),
-        if (controller.historyError != null)
-          _InlineNotice(
-            key: const ValueKey('api-history-error'),
-            color: c.danger,
-            text: controller.historyError!,
-          ),
-        Expanded(
-          child: controller.history.isEmpty
-              ? const _EmptyPane(
-                  title: 'No history yet',
-                  detail: 'Sent requests appear here with status and timing.',
-                )
-              : ListView(
-                  key: const ValueKey('api-history-list'),
-                  children: [
-                    for (final entry in controller.history)
-                      _historyRow(entry, c),
-                    if (controller.history.length < controller.historyTotal)
-                      Padding(
-                        padding: const EdgeInsets.all(HtkSpace.x2),
-                        child: HtkButton(
-                          key: const ValueKey('api-history-more'),
-                          label: 'Load more',
-                          onPressed: controller.historyLoading
-                              ? null
-                              : () => unawaited(
-                                  controller.loadHistory(append: true),
-                                ),
-                        ),
-                      ),
-                  ],
-                ),
-        ),
-      ],
-    );
-  }
-
-  Widget _historyRow(ApiHistoryEntry entry, HtkPalette c) {
-    final time = DateTime.fromMillisecondsSinceEpoch(entry.startedAtUnixMs)
-        .toLocal();
-    final stamp =
-        '${time.hour.toString().padLeft(2, '0')}:'
-        '${time.minute.toString().padLeft(2, '0')}:'
-        '${time.second.toString().padLeft(2, '0')}';
-    return GestureDetector(
-      key: ValueKey('api-history-${entry.id}'),
-      behavior: HitTestBehavior.opaque,
-      onTap: () {
-        widget.controller.reopenHistory(entry);
-        _controlledRequestId = null;
-        setState(() {
-          _sidebarTab = _SidebarTab.collections;
-          _builderTab = _BuilderTab.params;
-        });
-      },
-      child: Container(
-        padding: const EdgeInsets.symmetric(
-          horizontal: HtkSpace.x3,
-          vertical: HtkSpace.x1,
-        ),
-        decoration: BoxDecoration(
-          border: Border(bottom: BorderSide(color: c.hairline)),
-        ),
-        child: Row(
-          children: [
-            MethodPill(entry.method),
-            const SizedBox(width: HtkSpace.x1),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    widget.controller.redactSecret(entry.url),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
-                  ),
-                  Text(
-                    '$stamp · ${entry.durationMs} ms',
-                    style: HtkType.numeric.copyWith(color: c.textTertiary),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: HtkSpace.x1),
-            entry.status == 0
-                ? Text(
-                    '—',
-                    style: HtkType.numeric.copyWith(color: c.textTertiary),
-                  )
-                : StatusCode(entry.status),
-          ],
         ),
       ),
     );
@@ -2014,6 +1373,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
         collection,
       );
       if (!mounted) return;
+      _graphqlSchemaNotifier.value = schema;
       setState(() => _graphqlSchema = schema);
     } catch (error) {
       if (!mounted) return;
@@ -2949,218 +2309,6 @@ class _ApiClientPageState extends State<ApiClientPage> {
   }
 
   // -------------------------------------------------------------------------
-  // Response
-  // -------------------------------------------------------------------------
-
-  GraphqlResponseValidation _graphqlValidationFor(
-    ApiResponseView response,
-    ApiRequest draft,
-  ) {
-    final query = draft.spec.body.text;
-    if (_graphqlValidation == null ||
-        _graphqlValidatedResponse != response ||
-        _graphqlValidatedSchema != _graphqlSchema ||
-        _graphqlValidatedQuery != query) {
-      _graphqlValidation = validateGraphqlResponse(
-        status: response.status,
-        body: response.body,
-        schema: _graphqlSchema,
-        query: query,
-      );
-      _graphqlValidatedResponse = response;
-      _graphqlValidatedSchema = _graphqlSchema;
-      _graphqlValidatedQuery = query;
-    }
-    return _graphqlValidation!;
-  }
-
-  Widget _buildResponse(HtkPalette c) {
-    final controller = widget.controller;
-    final response = controller.response;
-    final draft = controller.selectedDraft;
-    return Container(
-      key: const ValueKey('api-response'),
-      color: c.surface,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Container(
-            height: 36,
-            padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
-            color: c.surface,
-            child: Row(
-              children: [
-                const HtkLabel('Response'),
-                if (response != null) ...[
-                  const SizedBox(width: HtkSpace.x2),
-                  StatusCode(response.status),
-                  const SizedBox(width: HtkSpace.x2),
-                  Text(
-                    '${response.durationMs} ms',
-                    style: HtkType.numeric.copyWith(color: c.textTertiary),
-                  ),
-                  const SizedBox(width: HtkSpace.x2),
-                  Text(
-                    describeBytes(response.body.length),
-                    style: HtkType.numeric.copyWith(color: c.textTertiary),
-                  ),
-                  if (response.protocol.isNotEmpty) ...[
-                    const SizedBox(width: HtkSpace.x2),
-                    Text(
-                      response.protocol.toUpperCase(),
-                      style: HtkType.pill.copyWith(color: c.info),
-                    ),
-                  ],
-                  if (response.redirectCount > 0) ...[
-                    const SizedBox(width: HtkSpace.x2),
-                    Text(
-                      '${response.redirectCount} redirects',
-                      style: HtkType.numeric.copyWith(color: c.textTertiary),
-                    ),
-                  ],
-                ],
-                const Spacer(),
-                if (response != null) ...[
-                  HtkButton(
-                    key: const ValueKey('api-response-copy-url'),
-                    label: 'Copy URL',
-                    icon: HtkIcon.copy,
-                    onPressed: () => unawaited(
-                      Clipboard.setData(
-                        ClipboardData(
-                          text: response.finalUrl.isEmpty
-                              ? ''
-                              : response.finalUrl,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          const Hairline(),
-          ApiSessionPanel(
-            key: const ValueKey('api-session-panel'),
-            controller: controller,
-          ),
-          if (_pluginTransformStatus != null &&
-              !controller.sending &&
-              controller.sendError == null)
-            _InlineNotice(
-              key: const ValueKey('api-plugin-transform-status'),
-              color: c.info,
-              text: _pluginTransformStatus!,
-            ),
-          if (controller.sending)
-            Expanded(
-              child: Center(
-                child: Text(
-                  'Sending…',
-                  key: const ValueKey('api-sending'),
-                  style: HtkType.body.copyWith(color: c.textSecondary),
-                ),
-              ),
-            )
-          else if (controller.sendError != null)
-            Expanded(
-              child: _ResponseError(
-                key: const ValueKey('api-response-error'),
-                message: controller.sendError!,
-              ),
-            )
-          else if (response == null)
-            const Expanded(
-              child: _EmptyPane(
-                key: ValueKey('api-response-empty'),
-                title: 'No response yet',
-                detail: 'Send the request to see status, headers and body.',
-              ),
-            )
-          else ...[
-            if (response.error.isNotEmpty)
-              _InlineNotice(
-                key: const ValueKey('api-response-transport-error'),
-                color: c.danger,
-                text: response.error,
-              ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
-              child: Row(
-                children: [
-                  HtkTab(
-                    key: const ValueKey('api-response-tab-body'),
-                    label: 'Body',
-                    selected: _responseTab == _ResponseTab.body,
-                    onTap: () =>
-                        setState(() => _responseTab = _ResponseTab.body),
-                  ),
-                  const SizedBox(width: HtkSpace.x4),
-                  HtkTab(
-                    key: const ValueKey('api-response-tab-headers'),
-                    label: 'Headers',
-                    count: response.headers.length,
-                    selected: _responseTab == _ResponseTab.headers,
-                    onTap: () =>
-                        setState(() => _responseTab = _ResponseTab.headers),
-                  ),
-                  const SizedBox(width: HtkSpace.x4),
-                  HtkTab(
-                    key: const ValueKey('api-response-tab-trailers'),
-                    label: 'Trailers',
-                    count: response.trailers.length,
-                    selected: _responseTab == _ResponseTab.trailers,
-                    onTap: () =>
-                        setState(() => _responseTab = _ResponseTab.trailers),
-                  ),
-                ],
-              ),
-            ),
-            const Hairline(),
-            Expanded(
-              child: switch (_responseTab) {
-                _ResponseTab.body => Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (draft != null &&
-                        draft.spec.body.mode == ApiBodyMode.graphql)
-                      GraphqlResponseSummary(
-                        key: ValueKey('api-graphql-response-${draft.id}'),
-                        validation: _graphqlValidationFor(response, draft),
-                      ),
-                    Expanded(
-                      child: BodyInspectorView(
-                        key: const ValueKey('api-response-body'),
-                        bytes: response.body,
-                        contentType: response.headerValue('content-type'),
-                        saveDirectory: controller.downloadDirectory,
-                      ),
-                    ),
-                  ],
-                ),
-                _ResponseTab.headers => _HeaderTable(
-                  key: const ValueKey('api-response-headers'),
-                  headers: response.headers,
-                ),
-                _ResponseTab.trailers =>
-                  response.trailers.isEmpty
-                      ? const _EmptyPane(
-                          title: 'No trailers',
-                          detail: 'The response ended without HTTP trailers.',
-                        )
-                      : _HeaderTable(
-                          key: const ValueKey('api-response-trailers'),
-                          headers: response.trailers,
-                        ),
-              },
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
-  // -------------------------------------------------------------------------
   // Overlays
   // -------------------------------------------------------------------------
 
@@ -3300,6 +2448,1185 @@ class _ApiClientPageState extends State<ApiClientPage> {
 // Reusable rows and editors
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Response pane
+// ---------------------------------------------------------------------------
+
+class _ApiResponsePane extends StatefulWidget {
+  const _ApiResponsePane({
+    super.key,
+    required this.controller,
+    required this.transformStatus,
+    required this.graphqlSchema,
+  });
+
+  final ApiWorkspaceController controller;
+  final ValueListenable<String?> transformStatus;
+  final ValueListenable<GraphqlSchema?> graphqlSchema;
+
+  @override
+  State<_ApiResponsePane> createState() => _ApiResponsePaneState();
+}
+
+class _ApiResponsePaneState extends State<_ApiResponsePane> {
+  _ResponseTab _responseTab = _ResponseTab.body;
+  BodyInspectorView? _bodyInspector;
+  Uint8List? _bodyBytes;
+  String? _bodyContentType;
+  String? _bodyDirectory;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.responseRevision.addListener(_onResponseChanged);
+  }
+
+  @override
+  void didUpdateWidget(_ApiResponsePane oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.responseRevision.removeListener(_onResponseChanged);
+      widget.controller.responseRevision.addListener(_onResponseChanged);
+      _bodyInspector = null;
+      _bodyBytes = null;
+      _bodyContentType = null;
+      _bodyDirectory = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.responseRevision.removeListener(_onResponseChanged);
+    super.dispose();
+  }
+
+  void _onResponseChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  /// Reuse the exact inspector widget instance while the body and its display
+  /// inputs are unchanged so unrelated pane repaints do not re-decode it.
+  Widget _bodyInspectorFor(ApiResponseView response) {
+    final contentType = response.headerValue('content-type');
+    final directory = widget.controller.downloadDirectory;
+    if (_bodyInspector == null ||
+        !identical(_bodyBytes, response.body) ||
+        _bodyContentType != contentType ||
+        _bodyDirectory != directory) {
+      _bodyBytes = response.body;
+      _bodyContentType = contentType;
+      _bodyDirectory = directory;
+      _bodyInspector = BodyInspectorView(
+        key: const ValueKey('api-response-body'),
+        bytes: response.body,
+        contentType: contentType,
+        saveDirectory: directory,
+      );
+    }
+    return _bodyInspector!;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final controller = widget.controller;
+    final response = controller.response;
+    return Container(
+      key: const ValueKey('api-response'),
+      color: c.surface,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            height: 36,
+            padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+            color: c.surface,
+            child: Row(
+              children: [
+                const HtkLabel('Response'),
+                if (response != null) ...[
+                  const SizedBox(width: HtkSpace.x2),
+                  StatusCode(response.status),
+                  const SizedBox(width: HtkSpace.x2),
+                  Text(
+                    '${response.durationMs} ms',
+                    style: HtkType.numeric.copyWith(color: c.textTertiary),
+                  ),
+                  const SizedBox(width: HtkSpace.x2),
+                  Text(
+                    describeBytes(response.body.length),
+                    style: HtkType.numeric.copyWith(color: c.textTertiary),
+                  ),
+                  if (response.protocol.isNotEmpty) ...[
+                    const SizedBox(width: HtkSpace.x2),
+                    Text(
+                      response.protocol.toUpperCase(),
+                      style: HtkType.pill.copyWith(color: c.info),
+                    ),
+                  ],
+                  if (response.redirectCount > 0) ...[
+                    const SizedBox(width: HtkSpace.x2),
+                    Text(
+                      '${response.redirectCount} redirects',
+                      style: HtkType.numeric.copyWith(color: c.textTertiary),
+                    ),
+                  ],
+                ],
+                const Spacer(),
+                if (response != null) ...[
+                  HtkButton(
+                    key: const ValueKey('api-response-copy-url'),
+                    label: 'Copy URL',
+                    icon: HtkIcon.copy,
+                    onPressed: () => unawaited(
+                      Clipboard.setData(
+                        ClipboardData(
+                          text: response.finalUrl.isEmpty
+                              ? ''
+                              : response.finalUrl,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const Hairline(),
+          ApiSessionPanel(
+            key: const ValueKey('api-session-panel'),
+            controller: controller,
+          ),
+          ValueListenableBuilder<String?>(
+            valueListenable: widget.transformStatus,
+            builder: (context, status, _) {
+              if (status != null &&
+                  !controller.sending &&
+                  controller.sendError == null) {
+                return _InlineNotice(
+                  key: const ValueKey('api-plugin-transform-status'),
+                  color: c.info,
+                  text: status,
+                );
+              }
+              return const SizedBox.shrink();
+            },
+          ),
+          if (controller.sending)
+            Expanded(
+              child: Center(
+                child: Text(
+                  'Sending…',
+                  key: const ValueKey('api-sending'),
+                  style: HtkType.body.copyWith(color: c.textSecondary),
+                ),
+              ),
+            )
+          else if (controller.sendError != null)
+            Expanded(
+              child: _ResponseError(
+                key: const ValueKey('api-response-error'),
+                message: controller.sendError!,
+              ),
+            )
+          else if (response == null)
+            const Expanded(
+              child: _EmptyPane(
+                key: ValueKey('api-response-empty'),
+                title: 'No response yet',
+                detail: 'Send the request to see status, headers and body.',
+              ),
+            )
+          else ...[
+            if (response.error.isNotEmpty)
+              _InlineNotice(
+                key: const ValueKey('api-response-transport-error'),
+                color: c.danger,
+                text: response.error,
+              ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+              child: Row(
+                children: [
+                  HtkTab(
+                    key: const ValueKey('api-response-tab-body'),
+                    label: 'Body',
+                    selected: _responseTab == _ResponseTab.body,
+                    onTap: () =>
+                        setState(() => _responseTab = _ResponseTab.body),
+                  ),
+                  const SizedBox(width: HtkSpace.x4),
+                  HtkTab(
+                    key: const ValueKey('api-response-tab-headers'),
+                    label: 'Headers',
+                    count: response.headers.length,
+                    selected: _responseTab == _ResponseTab.headers,
+                    onTap: () =>
+                        setState(() => _responseTab = _ResponseTab.headers),
+                  ),
+                  const SizedBox(width: HtkSpace.x4),
+                  HtkTab(
+                    key: const ValueKey('api-response-tab-trailers'),
+                    label: 'Trailers',
+                    count: response.trailers.length,
+                    selected: _responseTab == _ResponseTab.trailers,
+                    onTap: () =>
+                        setState(() => _responseTab = _ResponseTab.trailers),
+                  ),
+                ],
+              ),
+            ),
+            const Hairline(),
+            Expanded(
+              child: switch (_responseTab) {
+                _ResponseTab.body => Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _ApiGraphqlResponseSummarySlot(
+                      controller: controller,
+                      schema: widget.graphqlSchema,
+                    ),
+                    Expanded(child: _bodyInspectorFor(response)),
+                  ],
+                ),
+                _ResponseTab.headers => _HeaderTable(
+                  key: const ValueKey('api-response-headers'),
+                  headers: response.headers,
+                ),
+                _ResponseTab.trailers =>
+                  response.trailers.isEmpty
+                      ? const _EmptyPane(
+                          title: 'No trailers',
+                          detail: 'The response ended without HTTP trailers.',
+                        )
+                      : _HeaderTable(
+                          key: const ValueKey('api-response-trailers'),
+                          headers: response.trailers,
+                        ),
+              },
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Renders the GraphQL response summary only when the selected draft is a
+/// GraphQL request and a response exists. It listens to draft/schema changes
+/// itself so typing in unrelated request fields never rebuilds it.
+class _ApiGraphqlResponseSummarySlot extends StatefulWidget {
+  const _ApiGraphqlResponseSummarySlot({
+    required this.controller,
+    required this.schema,
+  });
+
+  final ApiWorkspaceController controller;
+  final ValueListenable<GraphqlSchema?> schema;
+
+  @override
+  State<_ApiGraphqlResponseSummarySlot> createState() =>
+      _ApiGraphqlResponseSummarySlotState();
+}
+
+class _ApiGraphqlResponseSummarySlotState
+    extends State<_ApiGraphqlResponseSummarySlot> {
+  ApiResponseView? _validatedResponse;
+  GraphqlSchema? _validatedSchema;
+  String? _validatedQuery;
+  GraphqlResponseValidation? _validation;
+
+  String? _observedDraftId;
+  bool _observedVisible = false;
+  String? _observedQuery;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.builderRevision.addListener(_onDraftChanged);
+    widget.schema.addListener(_onSchemaChanged);
+    _captureDraftState();
+  }
+
+  @override
+  void didUpdateWidget(_ApiGraphqlResponseSummarySlot oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.builderRevision.removeListener(_onDraftChanged);
+      widget.controller.builderRevision.addListener(_onDraftChanged);
+      _captureDraftState();
+    }
+    if (oldWidget.schema != widget.schema) {
+      oldWidget.schema.removeListener(_onSchemaChanged);
+      widget.schema.addListener(_onSchemaChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.builderRevision.removeListener(_onDraftChanged);
+    widget.schema.removeListener(_onSchemaChanged);
+    super.dispose();
+  }
+
+  void _captureDraftState() {
+    final draft = widget.controller.selectedDraft;
+    _observedDraftId = draft?.id;
+    _observedVisible = draft?.spec.body.mode == ApiBodyMode.graphql;
+    _observedQuery = _observedVisible ? draft!.spec.body.text : null;
+  }
+
+  void _onDraftChanged() {
+    if (!mounted) return;
+    final draft = widget.controller.selectedDraft;
+    final visible = draft?.spec.body.mode == ApiBodyMode.graphql;
+    final id = draft?.id;
+    final query = visible ? draft!.spec.body.text : null;
+    if (visible == _observedVisible &&
+        id == _observedDraftId &&
+        query == _observedQuery) {
+      return;
+    }
+    _observedDraftId = id;
+    _observedVisible = visible;
+    _observedQuery = query;
+    setState(() {});
+  }
+
+  void _onSchemaChanged() {
+    if (!mounted || !_observedVisible) return;
+    setState(() {});
+  }
+
+  GraphqlResponseValidation _validationFor(
+    ApiResponseView response,
+    ApiRequest draft,
+  ) {
+    final query = draft.spec.body.text;
+    final schema = widget.schema.value;
+    if (_validation == null ||
+        !identical(_validatedResponse, response) ||
+        _validatedSchema != schema ||
+        _validatedQuery != query) {
+      _validation = validateGraphqlResponse(
+        status: response.status,
+        body: response.body,
+        schema: schema,
+        query: query,
+      );
+      _validatedResponse = response;
+      _validatedSchema = schema;
+      _validatedQuery = query;
+    }
+    return _validation!;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = widget.controller;
+    final draft = controller.selectedDraft;
+    final response = controller.response;
+    if (draft == null ||
+        draft.spec.body.mode != ApiBodyMode.graphql ||
+        response == null) {
+      return const SizedBox.shrink();
+    }
+    return GraphqlResponseSummary(
+      key: ValueKey('api-graphql-response-${draft.id}'),
+      validation: _validationFor(response, draft),
+    );
+  }
+}
+
+class _ApiSidebar extends StatefulWidget {
+  const _ApiSidebar({
+    super.key,
+    required this.controller,
+    required this.exportNotice,
+    required this.onOpenEnvironmentPanel,
+    required this.onOpenImport,
+    required this.onOpenExport,
+    required this.onOpenTeamBundle,
+    required this.onNewCollection,
+    required this.onAddRequest,
+    required this.onAddFolder,
+    required this.onRenameSelection,
+    required this.onDeleteSelection,
+    required this.onHistoryReopened,
+  });
+
+  final ApiWorkspaceController controller;
+  final ValueListenable<({String? status, String? error})> exportNotice;
+  final VoidCallback onOpenEnvironmentPanel;
+  final VoidCallback onOpenImport;
+  final VoidCallback onOpenExport;
+  final VoidCallback onOpenTeamBundle;
+  final VoidCallback onNewCollection;
+  final VoidCallback onAddRequest;
+  final VoidCallback onAddFolder;
+  final VoidCallback onRenameSelection;
+  final VoidCallback onDeleteSelection;
+  final VoidCallback onHistoryReopened;
+
+  @override
+  State<_ApiSidebar> createState() => _ApiSidebarState();
+}
+
+class _ApiSidebarState extends State<_ApiSidebar> {
+  _SidebarTab _sidebarTab = _SidebarTab.collections;
+  final TextEditingController _search = TextEditingController();
+  final Set<String> _expanded = {};
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.sidebarRevision.addListener(_onControllerChanged);
+    _ensureExpanded();
+  }
+
+  @override
+  void didUpdateWidget(_ApiSidebar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.sidebarRevision.removeListener(_onControllerChanged);
+      widget.controller.sidebarRevision.addListener(_onControllerChanged);
+      _ensureExpanded();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.sidebarRevision.removeListener(_onControllerChanged);
+    _search.dispose();
+    super.dispose();
+  }
+
+  void _ensureExpanded() {
+    final controller = widget.controller;
+    if (controller.collections.isNotEmpty &&
+        _expanded.isEmpty &&
+        controller.selectedCollection != null) {
+      _expanded.add(controller.selectedCollection!.id);
+    }
+  }
+
+  void _onControllerChanged() {
+    if (!mounted) return;
+    _ensureExpanded();
+    setState(() {});
+  }
+
+  void _toggleExpanded(String id) {
+    setState(() {
+      if (!_expanded.add(id)) _expanded.remove(id);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Sidebar
+  // -------------------------------------------------------------------------
+
+  @override
+  Widget build(BuildContext context) {
+    final c = HtkTheme.of(context).c;
+    final controller = widget.controller;
+    return Container(
+      color: c.surface,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+              HtkSpace.x3,
+              HtkSpace.x2,
+              HtkSpace.x3,
+              HtkSpace.x1,
+            ),
+            child: Row(
+              children: [
+                const HtkLabel('API'),
+                const SizedBox(width: HtkSpace.x2),
+                StatusDot(
+                  color: controller.connected ? c.signal : c.textTertiary,
+                ),
+                const SizedBox(width: 5),
+                Text(
+                  controller.connected ? 'connected' : 'offline',
+                  key: const ValueKey('api-connection'),
+                  style: HtkType.numeric.copyWith(
+                    color: controller.connected
+                        ? c.textSecondary
+                        : c.textTertiary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+              HtkSpace.x2,
+              0,
+              HtkSpace.x2,
+              HtkSpace.x1,
+            ),
+            child: GestureDetector(
+              key: const ValueKey('api-environment-selector'),
+              behavior: HitTestBehavior.opaque,
+              onTap: widget.onOpenEnvironmentPanel,
+              child: Container(
+                height: 28,
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                decoration: BoxDecoration(
+                  color: c.canvas,
+                  border: Border.all(color: c.hairline),
+                  borderRadius: const BorderRadius.all(HtkRadius.control),
+                ),
+                child: Row(
+                  children: [
+                    HtkGlyph(HtkIcon.globe, size: 12, color: c.textTertiary),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        controller.activeEnvironment?.name ??
+                            (controller.globals.variables.isEmpty
+                                ? 'No environment'
+                                : 'Globals · '
+                                      '${controller.globals.variables.length}'),
+                        key: const ValueKey('api-environment-name'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: HtkType.bodyMedium.copyWith(
+                          color:
+                              controller.activeEnvironment == null &&
+                                  controller.globals.variables.isEmpty
+                              ? c.textTertiary
+                              : c.textPrimary,
+                        ),
+                      ),
+                    ),
+                    if (controller.activeEnvironment != null)
+                      Text(
+                        '${controller.activeEnvironment!.variables.length}',
+                        style: HtkType.numeric.copyWith(color: c.textTertiary),
+                      )
+                    else if (controller.globals.variables.isNotEmpty)
+                      Text(
+                        '${controller.globals.variables.length}',
+                        style: HtkType.numeric.copyWith(color: c.textTertiary),
+                      ),
+                    const SizedBox(width: 4),
+                    HtkGlyph(
+                      HtkIcon.chevronRight,
+                      size: 10,
+                      color: c.textTertiary,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x3),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  HtkTab(
+                    key: const ValueKey('api-sidebar-collections'),
+                    label: 'Collections',
+                    selected: _sidebarTab == _SidebarTab.collections,
+                    onTap: () =>
+                        setState(() => _sidebarTab = _SidebarTab.collections),
+                  ),
+                  const SizedBox(width: HtkSpace.x4),
+                  HtkTab(
+                    key: const ValueKey('api-sidebar-history'),
+                    label: 'History',
+                    count: controller.historyTotal == 0
+                        ? null
+                        : controller.historyTotal,
+                    selected: _sidebarTab == _SidebarTab.history,
+                    onTap: () {
+                      setState(() => _sidebarTab = _SidebarTab.history);
+                      unawaited(controller.loadHistory());
+                    },
+                  ),
+                  const SizedBox(width: HtkSpace.x4),
+                  HtkTab(
+                    key: const ValueKey('api-sidebar-runner'),
+                    label: 'Runner',
+                    selected: _sidebarTab == _SidebarTab.runner,
+                    onTap: () =>
+                        setState(() => _sidebarTab = _SidebarTab.runner),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const Hairline(),
+          if (!controller.connected)
+            _InlineNotice(
+              key: const ValueKey('api-offline'),
+              color: c.warn,
+              text:
+                  'Offline — connect to the daemon to load and save '
+                  'collections. Drafts stay local.',
+            ),
+          Expanded(
+            child: switch (_sidebarTab) {
+              _SidebarTab.collections => _buildCollections(c),
+              _SidebarTab.history => _buildHistory(c),
+              _SidebarTab.runner => ApiRunnerView(controller: controller),
+            },
+          ),
+          if (controller.importWarnings.isNotEmpty)
+            _InlineNotice(
+              key: const ValueKey('api-import-warnings'),
+              color: c.warn,
+              text: controller.importWarnings.join('\n'),
+            ),
+          ValueListenableBuilder<({String? status, String? error})>(
+            valueListenable: widget.exportNotice,
+            builder: (context, notice, _) {
+              if (notice.status == null && notice.error == null) {
+                return const SizedBox.shrink();
+              }
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (notice.status != null)
+                    _InlineNotice(
+                      key: const ValueKey('api-export-status'),
+                      color: c.signal,
+                      text: notice.status!,
+                    ),
+                  if (notice.error != null)
+                    _InlineNotice(
+                      key: const ValueKey('api-export-error'),
+                      color: c.danger,
+                      text: notice.error!,
+                    ),
+                ],
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCollections(HtkPalette c) {
+    final controller = widget.controller;
+    final collection = controller.selectedCollection;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+            HtkSpace.x2,
+            HtkSpace.x2,
+            HtkSpace.x2,
+            HtkSpace.x1,
+          ),
+          child: Wrap(
+            spacing: HtkSpace.x1,
+            runSpacing: HtkSpace.x1,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              HtkButton(
+                key: const ValueKey('api-new-collection'),
+                label: 'New',
+                icon: HtkIcon.folder,
+                onPressed: widget.onNewCollection,
+              ),
+              HtkButton(
+                key: const ValueKey('api-import-menu'),
+                label: 'Import',
+                icon: HtkIcon.folder,
+                onPressed: widget.onOpenImport,
+              ),
+              HtkButton(
+                key: const ValueKey('api-export-postman'),
+                label: 'Export',
+                onPressed: collection == null ? null : widget.onOpenExport,
+              ),
+              HtkButton(
+                key: const ValueKey('api-team-bundle'),
+                label: 'Team bundle',
+                icon: HtkIcon.certificate,
+                onPressed: widget.onOpenTeamBundle,
+              ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
+          child: Container(
+            height: 28,
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            decoration: BoxDecoration(
+              color: c.canvas,
+              border: Border.all(color: c.hairline),
+              borderRadius: const BorderRadius.all(HtkRadius.control),
+            ),
+            child: Row(
+              children: [
+                HtkGlyph(HtkIcon.search, size: 12, color: c.textTertiary),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: HtkTextField(
+                    key: const ValueKey('api-search'),
+                    controller: _search,
+                    placeholder: 'Search collections…',
+                    padding: EdgeInsets.zero,
+                    minHeight: 22,
+                    onChanged: (_) => setState(() {}),
+                  ),
+                ),
+                if (_search.text.isNotEmpty)
+                  GestureDetector(
+                    key: const ValueKey('api-search-clear'),
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      _search.clear();
+                      setState(() {});
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: HtkGlyph(
+                        HtkIcon.close,
+                        size: 11,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: HtkSpace.x1),
+        if (collection != null)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: HtkSpace.x2),
+            child: Wrap(
+              spacing: 4,
+              runSpacing: 2,
+              children: [
+                HtkButton(
+                  key: const ValueKey('api-add-request'),
+                  label: 'Request',
+                  icon: HtkIcon.send,
+                  onPressed: widget.onAddRequest,
+                ),
+                HtkButton(
+                  key: const ValueKey('api-add-folder'),
+                  label: 'Folder',
+                  icon: HtkIcon.folder,
+                  onPressed: widget.onAddFolder,
+                ),
+              ],
+            ),
+          ),
+        const SizedBox(height: HtkSpace.x1),
+        const Hairline(),
+        Expanded(
+          child: controller.loadingCollections && controller.collections.isEmpty
+              ? Center(
+                  child: Text(
+                    'Loading collections…',
+                    style: HtkType.body.copyWith(color: c.textSecondary),
+                  ),
+                )
+              : controller.collections.isEmpty
+              ? _EmptyPane(
+                  title: controller.connected
+                      ? 'No collections yet'
+                      : 'No collections loaded',
+                  detail: controller.connected
+                      ? 'Create a collection or import a Postman document.'
+                      : 'Reconnect to load your saved collections.',
+                  action: controller.connected
+                      ? HtkButton(
+                          key: const ValueKey('api-empty-new'),
+                          label: 'New collection',
+                          icon: HtkIcon.folder,
+                          kind: HtkButtonKind.outline,
+                          onPressed: widget.onNewCollection,
+                        )
+                      : null,
+                )
+              : ListView(
+                  key: const ValueKey('api-collection-tree'),
+                  padding: const EdgeInsets.symmetric(vertical: HtkSpace.x1),
+                  children: [
+                    for (final entry in controller.collections)
+                      if (_collectionVisible(entry))
+                        ..._buildCollectionRows(entry, c),
+                    if (controller.collectionsError != null)
+                      _InlineNotice(
+                        key: const ValueKey('api-collections-error'),
+                        color: c.danger,
+                        text: controller.collectionsError!,
+                      ),
+                  ],
+                ),
+        ),
+      ],
+    );
+  }
+
+  bool _collectionVisible(ApiCollection collection) {
+    final query = _search.text.trim().toLowerCase();
+    if (query.isEmpty) return true;
+    if (collection.name.toLowerCase().contains(query)) return true;
+    return collection.items.any((item) => _itemVisible(item, query));
+  }
+
+  bool _itemVisible(ApiItem item, String query) {
+    if (item.name.toLowerCase().contains(query)) return true;
+    if (item is ApiRequest) {
+      final method = item.spec.method.toLowerCase();
+      final url = mergeUrlParams(item.spec.url, item.params).toLowerCase();
+      if (method.contains(query) || url.contains(query)) return true;
+    }
+    if (item is ApiFolder) {
+      return item.items.any((child) => _itemVisible(child, query));
+    }
+    return false;
+  }
+
+  List<Widget> _buildCollectionRows(ApiCollection collection, HtkPalette c) {
+    final query = _search.text.trim().toLowerCase();
+    final nameMatches =
+        query.isEmpty || collection.name.toLowerCase().contains(query);
+    final expanded = query.isNotEmpty && !nameMatches
+        ? true
+        : _expanded.contains(collection.id);
+    final selected =
+        widget.controller.selectedCollectionId == collection.id &&
+        widget.controller.selectedRequestId == null &&
+        widget.controller.selectedFolderId == null;
+    return [
+      _treeRow(
+        key: ValueKey('api-collection-${collection.id}'),
+        selected: selected,
+        depth: 0,
+        onTap: () {
+          widget.controller.selectCollection(collection);
+          _toggleExpanded(collection.id);
+        },
+        leading: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Transform.rotate(
+              angle: expanded ? 1.5707963267948966 : 0,
+              child: HtkGlyph(
+                HtkIcon.chevronRight,
+                size: 12,
+                color: c.textTertiary,
+              ),
+            ),
+            const SizedBox(width: 2),
+            HtkGlyph(HtkIcon.folder, size: 14, color: c.textSecondary),
+          ],
+        ),
+        label: collection.name,
+        trailing: Text(
+          '${collection.requests.length}',
+          style: HtkType.numeric.copyWith(color: c.textTertiary),
+        ),
+        actions: selected ? _treeActions() : null,
+      ),
+      if (expanded)
+        for (final item in collection.items)
+          if (query.isEmpty || nameMatches || _itemVisible(item, query))
+            ..._buildItemRows(collection, item, 1, c, query, nameMatches),
+    ];
+  }
+
+  List<Widget> _buildItemRows(
+    ApiCollection collection,
+    ApiItem item,
+    int depth,
+    HtkPalette c,
+    String query,
+    bool nameMatches,
+  ) {
+    final controller = widget.controller;
+    if (item is ApiFolder) {
+      final expanded =
+          query.isNotEmpty &&
+              !nameMatches &&
+              !item.name.toLowerCase().contains(query)
+          ? true
+          : _expanded.contains(item.id);
+      final selected =
+          controller.selectedFolderId == item.id &&
+          controller.selectedRequestId == null;
+      return [
+        _treeRow(
+          key: ValueKey('api-folder-${item.id}'),
+          selected: selected,
+          depth: depth,
+          onTap: () {
+            controller.selectFolder(item);
+            _toggleExpanded(item.id);
+          },
+          leading: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Transform.rotate(
+                angle: expanded ? 1.5707963267948966 : 0,
+                child: HtkGlyph(
+                  HtkIcon.chevronRight,
+                  size: 12,
+                  color: c.textTertiary,
+                ),
+              ),
+              const SizedBox(width: 2),
+              HtkGlyph(HtkIcon.folder, size: 14, color: c.textSecondary),
+            ],
+          ),
+          label: item.name,
+          trailing: Text(
+            '${item.items.length}',
+            style: HtkType.numeric.copyWith(color: c.textTertiary),
+          ),
+          actions: selected ? _treeActions() : null,
+        ),
+        if (expanded)
+          for (final child in item.items)
+            if (query.isEmpty ||
+                nameMatches ||
+                item.name.toLowerCase().contains(query) ||
+                _itemVisible(child, query))
+              ..._buildItemRows(
+                collection,
+                child,
+                depth + 1,
+                c,
+                query,
+                nameMatches,
+              ),
+      ];
+    }
+    final request = item as ApiRequest;
+    final draft = controller.draftFor(request);
+    final dirty = controller.isRequestDirty(draft);
+    final selected = controller.selectedRequestId == request.id;
+    return [
+      _treeRow(
+        key: ValueKey('api-request-${request.id}'),
+        selected: selected,
+        depth: depth,
+        onTap: () => controller.selectRequest(request),
+        leading: MethodPill(request.spec.method),
+        label: request.name,
+        trailing: dirty
+            ? Container(
+                key: ValueKey('api-unsaved-${request.id}'),
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  color: c.warn,
+                  shape: BoxShape.circle,
+                ),
+              )
+            : null,
+        actions: selected ? _treeActions() : null,
+      ),
+    ];
+  }
+
+  Widget _treeRow({
+    required Key key,
+    required int depth,
+    required VoidCallback onTap,
+    required Widget leading,
+    required String label,
+    required bool selected,
+    Widget? trailing,
+    Widget? actions,
+  }) {
+    final c = HtkTheme.of(context).c;
+    return GestureDetector(
+      key: key,
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        height: HtkSize.row,
+        padding: EdgeInsets.only(
+          left: HtkSpace.x2 + depth * 12,
+          right: HtkSpace.x2,
+        ),
+        color: selected ? c.signalDim : const Color(0x00000000),
+        child: Row(
+          children: [
+            leading,
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: HtkType.bodyMedium.copyWith(
+                  color: selected ? c.textPrimary : c.textSecondary,
+                ),
+              ),
+            ),
+            if (trailing != null) ...[
+              const SizedBox(width: HtkSpace.x1),
+              trailing,
+            ],
+            if (actions != null) ...[const SizedBox(width: 2), actions],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _treeActions() => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      _TreeIconButton(
+        key: const ValueKey('api-rename'),
+        icon: HtkIcon.edit,
+        tooltip: 'Rename',
+        onTap: widget.onRenameSelection,
+      ),
+      _TreeIconButton(
+        key: const ValueKey('api-delete'),
+        icon: HtkIcon.trash,
+        tooltip: 'Delete',
+        color: HtkTheme.of(context).c.danger,
+        onTap: widget.onDeleteSelection,
+      ),
+    ],
+  );
+
+  Widget _buildHistory(HtkPalette c) {
+    final controller = widget.controller;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+            HtkSpace.x3,
+            HtkSpace.x2,
+            HtkSpace.x2,
+            HtkSpace.x1,
+          ),
+          child: Row(
+            children: [
+              const Expanded(child: HtkLabel('Recent sends')),
+              HtkButton(
+                key: const ValueKey('api-clear-history'),
+                label: 'Clear',
+                onPressed: controller.history.isEmpty
+                    ? null
+                    : () => unawaited(controller.clearHistory()),
+              ),
+            ],
+          ),
+        ),
+        const Hairline(),
+        if (controller.historyError != null)
+          _InlineNotice(
+            key: const ValueKey('api-history-error'),
+            color: c.danger,
+            text: controller.historyError!,
+          ),
+        Expanded(
+          child: controller.history.isEmpty
+              ? const _EmptyPane(
+                  title: 'No history yet',
+                  detail: 'Sent requests appear here with status and timing.',
+                )
+              : ListView(
+                  key: const ValueKey('api-history-list'),
+                  children: [
+                    for (final entry in controller.history)
+                      _historyRow(entry, c),
+                    if (controller.history.length < controller.historyTotal)
+                      Padding(
+                        padding: const EdgeInsets.all(HtkSpace.x2),
+                        child: HtkButton(
+                          key: const ValueKey('api-history-more'),
+                          label: 'Load more',
+                          onPressed: controller.historyLoading
+                              ? null
+                              : () => unawaited(
+                                  controller.loadHistory(append: true),
+                                ),
+                        ),
+                      ),
+                  ],
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _historyRow(ApiHistoryEntry entry, HtkPalette c) {
+    final time = DateTime.fromMillisecondsSinceEpoch(entry.startedAtUnixMs)
+        .toLocal();
+    final stamp =
+        '${time.hour.toString().padLeft(2, '0')}:'
+        '${time.minute.toString().padLeft(2, '0')}:'
+        '${time.second.toString().padLeft(2, '0')}';
+    return GestureDetector(
+      key: ValueKey('api-history-${entry.id}'),
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        widget.controller.reopenHistory(entry);
+        setState(() => _sidebarTab = _SidebarTab.collections);
+        widget.onHistoryReopened();
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(
+          horizontal: HtkSpace.x3,
+          vertical: HtkSpace.x1,
+        ),
+        decoration: BoxDecoration(
+          border: Border(bottom: BorderSide(color: c.hairline)),
+        ),
+        child: Row(
+          children: [
+            MethodPill(entry.method),
+            const SizedBox(width: HtkSpace.x1),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    widget.controller.redactSecret(entry.url),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                  ),
+                  Text(
+                    '$stamp · ${entry.durationMs} ms',
+                    style: HtkType.numeric.copyWith(color: c.textTertiary),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: HtkSpace.x1),
+            entry.status == 0
+                ? Text(
+                    '—',
+                    style: HtkType.numeric.copyWith(color: c.textTertiary),
+                  )
+                : StatusCode(entry.status),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _InlineNotice extends StatelessWidget {
   const _InlineNotice({super.key, required this.color, required this.text});
 
@@ -3315,9 +3642,11 @@ class _InlineNotice extends StatelessWidget {
         vertical: HtkSpace.x1,
       ),
       color: color.withValues(alpha: 0.10),
-      child: HtkSelectableText(
-        text,
-        style: HtkType.body.copyWith(color: color, fontSize: 12),
+      child: HtkSelectableRegion(
+        child: Text(
+          text,
+          style: HtkType.body.copyWith(color: color, fontSize: 12),
+        ),
       ),
     );
   }
@@ -3432,9 +3761,11 @@ class _CommentCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: HtkSpace.x1),
-          HtkSelectableText(
-            comment.text,
-            style: HtkType.body.copyWith(color: c.textSecondary),
+          HtkSelectableRegion(
+            child: Text(
+              comment.text,
+              style: HtkType.body.copyWith(color: c.textSecondary),
+            ),
           ),
         ],
       ),
@@ -3467,9 +3798,11 @@ class _ResponseError extends StatelessWidget {
             style: HtkType.title.copyWith(color: c.danger),
           ),
           const SizedBox(height: HtkSpace.x1),
-          HtkSelectableText(
-            message,
-            style: HtkType.dataStyle.copyWith(color: c.textSecondary),
+          HtkSelectableRegion(
+            child: Text(
+              message,
+              style: HtkType.dataStyle.copyWith(color: c.textSecondary),
+            ),
           ),
         ],
       ),
@@ -4071,33 +4404,35 @@ class _HeaderTable extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
-    return ListView(
-      padding: const EdgeInsets.all(HtkSpace.x3),
-      children: [
-        for (final header in headers)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 3),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(
-                  width: 180,
-                  child: HtkSelectableText(
-                    header.key,
-                    style: HtkType.dataStyle.copyWith(color: c.textSecondary),
+    return HtkSelectableRegion(
+      child: ListView(
+        padding: const EdgeInsets.all(HtkSpace.x3),
+        children: [
+          for (final header in headers)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 3),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: 180,
+                    child: Text(
+                      header.key,
+                      style: HtkType.dataStyle.copyWith(color: c.textSecondary),
+                    ),
                   ),
-                ),
-                const SizedBox(width: HtkSpace.x2),
-                Expanded(
-                  child: HtkSelectableText(
-                    header.value,
-                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                  const SizedBox(width: HtkSpace.x2),
+                  Expanded(
+                    child: Text(
+                      header.value,
+                      style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-      ],
+        ],
+      ),
     );
   }
 }

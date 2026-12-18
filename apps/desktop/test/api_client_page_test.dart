@@ -12,6 +12,7 @@ import 'package:htk_desktop/screens/api_client_page.dart';
 import 'package:htk_desktop/src/api/api_environment_store.dart';
 import 'package:htk_desktop/src/api/api_models.dart';
 import 'package:htk_desktop/src/api/api_secrets.dart';
+import 'package:htk_desktop/src/api/api_variables.dart';
 import 'package:htk_desktop/src/api/api_workspace.dart';
 import 'package:htk_desktop/src/daemon/htk_client.dart';
 import 'package:htk_desktop/src/plugins/plugin.dart';
@@ -133,6 +134,16 @@ class _FakeApiClient implements CaptureClient {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _CountingWorkspaceController extends ApiWorkspaceController {
+  int previewCalls = 0;
+
+  @override
+  Map<String, ApiVariablePreview> previewVariables() {
+    previewCalls++;
+    return super.previewVariables();
+  }
 }
 
 class _MemoryPluginStore extends PluginStore {
@@ -1096,6 +1107,33 @@ Content-Type: application/json
           .onPressed,
       isNull,
     );
+  });
+
+  testWidgets('typing in the request skips variable preview recomputation', (
+    tester,
+  ) async {
+    final client = _FakeApiClient(collections: [_seedCollection()]);
+    final controller = _CountingWorkspaceController();
+    addTearDown(controller.dispose);
+    controller.setClient(client, connected: true);
+    await controller.loadCollections();
+    await controller.loadHistory();
+    controller.selectCollection(controller.collections.single);
+    controller.selectRequest(controller.collections.single.requests.single);
+
+    await _pump(tester, _page(controller));
+    final baseline = controller.previewCalls;
+    expect(baseline, greaterThan(0));
+
+    final url = find.byKey(const ValueKey('api-url'));
+    await tester.enterText(url, 'https://api.test/v1/a');
+    await tester.pump();
+    await tester.enterText(url, 'https://api.test/v1/ab');
+    await tester.pump();
+
+    expect(controller.previewCalls, baseline);
+    expect(controller.selectedDraft!.spec.url, 'https://api.test/v1/ab');
+    expect(find.byKey(const ValueKey('api-dirty')), findsOneWidget);
   });
 
   testWidgets('response stacks below the builder under 1100 px', (

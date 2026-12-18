@@ -16,7 +16,14 @@ import 'package:htk_desktop/src/proto/htk.pb.dart';
 /// Builds the smallest app-like tree needed for text selection: design theme,
 /// text direction, media query and the platform text-editing shortcuts that
 /// [WidgetsApp] would normally install.
-Widget _host(Widget child, {Size size = const Size(1000, 800)}) {
+Widget _host(
+  Widget child, {
+  Size size = const Size(1000, 800),
+  bool overlay = false,
+}) {
+  final content = overlay
+      ? Overlay(initialEntries: [OverlayEntry(builder: (context) => child)])
+      : child;
   return HtkThemeScope(
     brightness: Brightness.dark,
     child: DefaultTextEditingShortcuts(
@@ -24,7 +31,11 @@ Widget _host(Widget child, {Size size = const Size(1000, 800)}) {
         textDirection: TextDirection.ltr,
         child: MediaQuery(
           data: MediaQueryData(size: size),
-          child: SizedBox(width: size.width, height: size.height, child: child),
+          child: SizedBox(
+            width: size.width,
+            height: size.height,
+            child: content,
+          ),
         ),
       ),
     ),
@@ -62,8 +73,19 @@ Widget _bodyView(
       allowSave: false,
     ),
     size: size,
+    overlay: true,
   );
 }
+
+Finder _bodyText(String text) => find.descendant(
+  of: find.byType(BodyInspectorView),
+  matching: find.text(text),
+);
+
+Finder get _bodyRegion => find.descendant(
+  of: find.byType(BodyInspectorView),
+  matching: find.byType(SelectableRegion),
+);
 
 Widget _framePane(String payload) {
   final frame = WebSocketFrame(
@@ -339,16 +361,24 @@ void main() {
         to: rect.bottomLeft + Offset(4, -6),
       );
 
-      final value = _editableValue(tester, _editableUnder(target));
-      expect(value.selection.isCollapsed, isFalse);
-      expect(value.selection.textInside(value.text), contains('second'));
+      await _shortcut(tester, LogicalKeyboardKey.keyC);
+      expect(_clipboardText(clipboard), contains('second'));
 
       await _shortcut(tester, LogicalKeyboardKey.keyA);
       await _shortcut(tester, LogicalKeyboardKey.keyC);
       expect(_clipboardText(clipboard), raw);
+      expect(_bodyRegion, findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(BodyInspectorView),
+          matching: find.byType(EditableText),
+        ),
+        findsNothing,
+      );
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
     testWidgets('hex body text is drag-selectable', (tester) async {
+      final clipboard = _mockClipboard(tester);
       await tester.pumpWidget(
         _bodyView('hello hex', contentType: 'application/octet-stream'),
       );
@@ -359,9 +389,10 @@ void main() {
       final target = find.byKey(const ValueKey('body-hex-text'));
       await _mouseDrag(tester, target);
 
-      final value = _editableValue(tester, _editableUnder(target));
-      expect(value.selection.isCollapsed, isFalse);
-      expect(value.selection.textInside(value.text).trim(), isNotEmpty);
+      await _shortcut(tester, LogicalKeyboardKey.keyC);
+      final copied = _clipboardText(clipboard);
+      expect(copied, isNotNull);
+      expect(copied!.trim(), isNotEmpty);
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
     testWidgets('JSON tree values are drag-selectable and copy', (
@@ -376,19 +407,16 @@ void main() {
       );
       await tester.pump();
 
-      final target = _selectable('"Ada"');
+      final target = _bodyText('"Ada"');
       expect(target, findsOneWidget);
       await _mouseDrag(tester, target);
-
-      final value = _editableValue(tester, _editableUnder(target));
-      expect(value.selection.isCollapsed, isFalse);
-      expect(value.selection.textInside(value.text), '"Ada"');
 
       await _shortcut(tester, LogicalKeyboardKey.keyC);
       expect(_clipboardText(clipboard), '"Ada"');
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
     testWidgets('form key/value rows are drag-selectable', (tester) async {
+      final clipboard = _mockClipboard(tester);
       await tester.pumpWidget(
         _bodyView(
           'name=Ada&role=engineer',
@@ -397,13 +425,12 @@ void main() {
       );
       await tester.pump();
 
-      final target = _selectable('Ada');
+      final target = _bodyText('Ada');
       expect(target, findsOneWidget);
       await _mouseDrag(tester, target);
 
-      final value = _editableValue(tester, _editableUnder(target));
-      expect(value.selection.isCollapsed, isFalse);
-      expect(value.selection.textInside(value.text), 'Ada');
+      await _shortcut(tester, LogicalKeyboardKey.keyC);
+      expect(_clipboardText(clipboard), 'Ada');
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
     testWidgets('frame payload text is drag-selectable and copies', (

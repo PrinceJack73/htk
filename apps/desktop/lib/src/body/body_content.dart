@@ -59,31 +59,29 @@ BodyKind detectBodyKind(String? contentType, Uint8List bytes) {
   return _sniff(bytes);
 }
 
+/// Decodes [text] as JSON while distinguishing valid JSON `null` from failure.
+///
+/// A leading UTF-8 BOM is tolerated because browsers and some APIs emit one.
+({bool valid, Object? value}) tryDecodeJson(String text) {
+  final source = _jsonSource(text);
+  if (source.isEmpty) return (valid: false, value: null);
+  try {
+    return (valid: true, value: jsonDecode(source));
+  } on FormatException {
+    return (valid: false, value: null);
+  }
+}
+
 /// True when [text] is valid JSON according to `dart:convert`.
 ///
 /// A leading UTF-8 BOM is tolerated because browsers and some APIs emit one.
-bool isJson(String text) {
-  final source = _jsonSource(text);
-  if (source.isEmpty) return false;
-  try {
-    jsonDecode(source);
-    return true;
-  } on FormatException {
-    return false;
-  }
-}
+bool isJson(String text) => tryDecodeJson(text).valid;
 
 /// Decodes [text] as JSON, returning null when it is not valid JSON.
 ///
 /// JSON `null` is also valid, so callers that need to distinguish the two
-/// should check [isJson] first.
-Object? decodeJson(String text) {
-  try {
-    return jsonDecode(_jsonSource(text));
-  } on FormatException {
-    return null;
-  }
-}
+/// should use [tryDecodeJson] or check [isJson] first.
+Object? decodeJson(String text) => tryDecodeJson(text).value;
 
 /// Pretty-prints a decoded JSON value with two-space indentation.
 String prettyJson(Object? value) {
@@ -97,8 +95,9 @@ String prettyJson(Object? value) {
 
 /// Pretty-prints raw JSON [text], or null when it is not valid JSON.
 String? prettyPrintJson(String text) {
-  if (!isJson(text)) return null;
-  return prettyJson(decodeJson(text));
+  final decoded = tryDecodeJson(text);
+  if (!decoded.valid) return null;
+  return prettyJson(decoded.value);
 }
 
 /// One decoded part of a `multipart/*` body.

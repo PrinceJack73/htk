@@ -374,10 +374,27 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   final TextEditingController _jumpController = TextEditingController();
 
   /// Rebuild scopes: live row updates touch the list, command bar and status
-  /// bar, not the inspector. Follow only rebuilds the command-bar toggle.
+  /// bar, not the inspector. Each bar has its own notifier so row-body/SSE
+  /// churn does not rebuild UI whose inputs did not change. Follow only
+  /// rebuilds the command-bar toggle.
   final ValueNotifier<int> _listRevision = ValueNotifier<int>(0);
+  final ValueNotifier<int> _commandBarRevision = ValueNotifier<int>(0);
+  final ValueNotifier<int> _statusBarRevision = ValueNotifier<int>(0);
   final ValueNotifier<int> _inspectorRevision = ValueNotifier<int>(0);
   final ValueNotifier<bool> _follow = ValueNotifier<bool>(true);
+
+  /// Previous source-derived inputs for side-effecting sync work. Row-only
+  /// notifications must not repeat shell IPC, pause polling or proxy probes.
+  CaptureClient? _lastApiClient;
+  bool? _lastApiConnected;
+  LiveCaptureSource? _pausePollSource;
+  bool? _pausePollConnected;
+  LiveCaptureSource? _orphanCheckSource;
+  bool? _orphanCheckConnected;
+  Object? _lastShellSnapshot;
+  Object? _lastListSnapshot;
+  Object? _lastCommandBarSnapshot;
+  Object? _lastStatusBarSnapshot;
 
   /// Last inspector inputs; used to skip inspector rebuilds for row bursts
   /// that do not change the selected exchange.
@@ -504,13 +521,20 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
         _bodyExchangeId = source.selectedId;
       });
       _api.setClient(source.client, connected: source.connected);
+      _lastApiClient = source.client;
+      _lastApiConnected = source.connected;
+      if (_section == _Section.api) unawaited(_api.ensureLoaded());
       if (previous != null && !identical(previous, source)) {
         previous.removeListener(_onSourceChanged);
         previous.dispose();
       }
       _supervisorRetried = false;
       _lastRowCount = source.rows.length;
+      _pausePollSource = source;
+      _pausePollConnected = source.connected;
       _syncPausePolling();
+      _orphanCheckSource = source;
+      _orphanCheckConnected = source.connected ? true : null;
       unawaited(_syncShell());
       unawaited(_refreshSystem());
     } catch (exception) {
@@ -673,8 +697,36 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   Future<void> _syncNativeAppearance() =>
       _shell.setAppearance(_appearance.mode.id);
 
+  /// Inputs that the native shell mirrors. Including daemon/proxy/session
+  /// identity means reconnects and proxy changes still sync, while row-only
+  /// updates keep the snapshot unchanged.
+  Object _shellSnapshot() {
+    final source = _source;
+    final daemon = source?.daemon;
+    final proxy = _proxy;
+    return (
+      source,
+      source?.connected ?? false,
+      source?.recording ?? false,
+      _pausedCount,
+      source?.sessionId,
+      source?.stateLabel,
+      daemon?.proxyHost,
+      daemon?.proxyPort,
+      daemon?.caPath,
+      daemon?.storePath,
+      daemon?.h3Address,
+      daemon != null && (proxy?.enabled ?? false),
+      proxy?.enabled ?? false,
+      proxy?.host,
+      proxy?.port,
+      _service,
+    );
+  }
+
   /// Mirror recording/pause/proxy state into the status-item menu.
   Future<void> _syncShell() async {
+    _lastShellSnapshot = _shellSnapshot();
     final source = _source;
     final daemon = source?.daemon;
     final proxyOn = daemon != null && (_proxy?.enabled ?? false);
@@ -685,17 +737,133 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     );
   }
 
+  void _syncShellIfChanged() {
+    if (_lastShellSnapshot == _shellSnapshot()) return;
+    unawaited(_syncShell());
+  }
+
+  Object _listSnapshot(LiveCaptureSource? source) {
+    final daemon = source?.daemon;
+    final proxy = _proxy;
+    return (
+      source,
+      source?.revision,
+      source?.selected,
+      source?.rows.length,
+      source?.sessionId,
+      source?.activeSessionId,
+      source?.searching ?? false,
+      source?.searchQuery,
+      source?.searchError,
+      source?.searchLoaded,
+      source?.searchTotal,
+      source?.searchLoadingMore,
+      source?.searching == true && source?.hasMoreSearch == true,
+      source?.sessionTotal,
+      source?.sessionLoaded,
+      source?.sessionLoadingOlder,
+      source?.sessionOlderError,
+      source?.recording ?? false,
+      source?.canControl ?? false,
+      source?.connected ?? false,
+      source?.reconnecting ?? false,
+      source?.reconnectAttempt,
+      source?.error,
+      daemon?.proxyHost,
+      daemon?.proxyPort,
+      daemon != null &&
+          (proxy?.matches(daemon.proxyHost, daemon.proxyPort) ?? false),
+      _trusted,
+      _filter,
+      _annotations,
+    );
+  }
+
+  Object _commandBarSnapshot(LiveCaptureSource? source) {
+    return (
+      source,
+      source?.connected ?? false,
+      source?.reconnecting ?? false,
+      source?.sessionId,
+      source?.sessionLabel,
+      source?.stateLabel,
+      source?.canControl ?? false,
+      source?.sessionBusy ?? false,
+      source?.recording ?? false,
+      source?.searching ?? false,
+      source?.searchLoaded,
+      source?.searchTotal,
+      source?.rows.length,
+      _section == _Section.capture,
+    );
+  }
+
+  Object _statusBarSnapshot(LiveCaptureSource? source) {
+    return (
+      source,
+      source?.connected ?? false,
+      source?.reconnecting ?? false,
+      source?.stateLabel,
+      source?.droppedEvents,
+      source?.rows.length,
+      _pauseAutoResumeStatus,
+      _pauseAutoResumeError,
+    );
+  }
+
+  /// Bump only the scoped notifiers whose displayed inputs changed.
+  void _syncCaptureNotifiers() {
+    final source = _source;
+    final list = _listSnapshot(source);
+    if (list != _lastListSnapshot) {
+      _lastListSnapshot = list;
+      _listRevision.value++;
+    }
+    final commandBar = _commandBarSnapshot(source);
+    if (commandBar != _lastCommandBarSnapshot) {
+      _lastCommandBarSnapshot = commandBar;
+      _commandBarRevision.value++;
+    }
+    final statusBar = _statusBarSnapshot(source);
+    if (statusBar != _lastStatusBarSnapshot) {
+      _lastStatusBarSnapshot = statusBar;
+      _statusBarRevision.value++;
+    }
+  }
+
   void _onSourceChanged() {
     if (!mounted) return;
-    _api.setClient(_source?.client, connected: _source?.connected ?? false);
-    if (_section == _Section.api) unawaited(_api.ensureLoaded());
-    _syncBodyExchange();
-    if (_source?.connected == false) {
-      unawaited(_checkOrphanProxy());
-    }
-    _syncPausePolling();
-    unawaited(_syncShell());
     final source = _source;
+    final connected = source?.connected ?? false;
+    final client = source?.client;
+
+    if (!identical(client, _lastApiClient) || connected != _lastApiConnected) {
+      _lastApiClient = client;
+      _lastApiConnected = connected;
+      _api.setClient(client, connected: connected);
+      if (_section == _Section.api) unawaited(_api.ensureLoaded());
+    }
+
+    _syncBodyExchange();
+
+    if (!connected) {
+      if (_orphanCheckConnected != false ||
+          !identical(_orphanCheckSource, source)) {
+        unawaited(_checkOrphanProxy());
+      }
+    }
+    _orphanCheckSource = source;
+    _orphanCheckConnected = connected;
+
+    if (!identical(_pausePollSource, source) ||
+        connected != _pausePollConnected) {
+      _pausePollSource = source;
+      _pausePollConnected = connected;
+      _syncPausePolling();
+    }
+
+    _syncShellIfChanged();
+
     if (source?.sessionId != _filterSessionId) {
       _filterSessionId = source?.sessionId;
       _pruneInvalidTags();
@@ -704,8 +872,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     final count = filtered?.length ?? source?.rows.length ?? 0;
     final grew = count > _lastRowCount;
     _lastRowCount = count;
-    // Live row bursts rebuild the list, command bar and status bar only.
-    _listRevision.value++;
+    // Live row bursts rebuild only the scoped regions they affect.
+    _syncCaptureNotifiers();
     _refreshInspectorIfNeeded();
     if (grew && _follow.value && _scroll.hasClients) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1945,6 +2113,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     _searchFocus.dispose();
     _screenScope.dispose();
     _listRevision.dispose();
+    _commandBarRevision.dispose();
+    _statusBarRevision.dispose();
     _inspectorRevision.dispose();
     _follow.dispose();
     if (_ownsAppearance) _appearance.dispose();
@@ -2176,6 +2346,52 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     }
   }
 
+  void _notifyInspector() {
+    if (!mounted) return;
+    _inspectorRevision.value++;
+  }
+
+  bool _resetInspectorForRowSelection() {
+    var changed = false;
+    if (_replayStatus != null) {
+      _replayStatus = null;
+      changed = true;
+    }
+    if (_frames.isNotEmpty) {
+      _frames = const [];
+      changed = true;
+    }
+    if (_framesError != null) {
+      _framesError = null;
+      changed = true;
+    }
+    if (_framesLive) {
+      _framesLive = false;
+      changed = true;
+    }
+    if (_sseEvents.isNotEmpty) {
+      _sseEvents = const [];
+      changed = true;
+    }
+    if (_sseError != null) {
+      _sseError = null;
+      changed = true;
+    }
+    if (_sseLoading) {
+      _sseLoading = false;
+      changed = true;
+    }
+    if (_sseTotal != 0) {
+      _sseTotal = 0;
+      changed = true;
+    }
+    if (_tab == _InspectorTab.frames || _tab == _InspectorTab.events) {
+      _tab = _InspectorTab.body;
+      changed = true;
+    }
+    return changed;
+  }
+
   Future<void> _selectRow(int index) async {
     if (index != _source?.selected) {
       // Header edits are scoped to one exchange; switching rows drops them
@@ -2183,20 +2399,16 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       _retireHeaderDraft(_headerDraft);
       _headerDraft = null;
     }
-    setState(() {
-      _replayStatus = null;
-      _frames = const [];
-      _framesError = null;
-      _framesLive = false;
-      _sseEvents = const [];
-      _sseError = null;
-      _sseLoading = false;
-      _sseTotal = 0;
-      if (_tab == _InspectorTab.frames || _tab == _InspectorTab.events) {
-        _tab = _InspectorTab.body;
-      }
-    });
-    await _source?.select(index);
+    final resetChanged = _resetInspectorForRowSelection();
+    final inspectorBeforeSelect = _inspectorRevision.value;
+    // select() notifies synchronously, refreshing the inspector when the
+    // selected exchange changes. If nothing in the source changed (same row),
+    // still repaint the cleared inspector-local state.
+    final selection = _source?.select(index);
+    if (resetChanged && _inspectorRevision.value == inspectorBeforeSelect) {
+      _notifyInspector();
+    }
+    await selection;
   }
 
   static bool _isHttp2(CapturedExchange exchange) {
@@ -2221,7 +2433,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
   }
 
   void _selectTab(_InspectorTab tab, CapturedExchange exchange) {
-    setState(() => _tab = tab);
+    if (_tab != tab) {
+      _tab = tab;
+      _notifyInspector();
+    }
     if (tab == _InspectorTab.frames) {
       unawaited(_loadFrames());
     } else if (tab == _InspectorTab.events) {
@@ -2251,7 +2466,8 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
 
   void _selectBodySide(LiveCaptureSource source, _BodySide side) {
     if (_bodySide == side) return;
-    setState(() => _bodySide = side);
+    _bodySide = side;
+    _notifyInspector();
     if (side == _BodySide.request) _ensureRequestBody(source);
   }
 
@@ -2267,10 +2483,9 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
 
   void _selectBodyMode(LiveCaptureSource source, _BodyMode mode) {
     if (_bodyMode == mode) return;
-    setState(() {
-      _bodyMode = mode;
-      if (mode == _BodyMode.edit) _bodyEditFor = source.selectedId;
-    });
+    _bodyMode = mode;
+    if (mode == _BodyMode.edit) _bodyEditFor = source.selectedId;
+    _notifyInspector();
   }
 
   Future<void> _loadFrames() async {
@@ -2278,26 +2493,25 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     final id = source?.selectedId;
     if (source == null || id == null) return;
 
-    setState(() {
+    if (!_framesLoading || _framesError != null) {
       _framesLoading = true;
       _framesError = null;
-    });
+      _notifyInspector();
+    }
     try {
       final page = await source.frames(id);
       if (!mounted || _source?.selectedId != id) return;
-      setState(() {
-        _frames = page.frames;
-        _framesLive = page.live;
-        _framesMaxPayload = page.maxPayloadBytes;
-        _framesLoading = false;
-      });
+      _frames = page.frames;
+      _framesLive = page.live;
+      _framesMaxPayload = page.maxPayloadBytes;
+      _framesLoading = false;
+      _notifyInspector();
     } catch (exception) {
       if (!mounted) return;
-      setState(() {
-        _framesError = '$exception';
-        _framesLive = false;
-        _framesLoading = false;
-      });
+      _framesError = '$exception';
+      _framesLive = false;
+      _framesLoading = false;
+      _notifyInspector();
     }
   }
 
@@ -2308,25 +2522,24 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     final id = source?.selectedId;
     if (source == null || id == null) return;
 
-    setState(() {
+    if (_sseExchangeId != id || !_sseLoading || _sseError != null) {
       _sseExchangeId = id;
       _sseLoading = true;
       _sseError = null;
-    });
+      _notifyInspector();
+    }
     try {
       final page = await source.sseEvents(id);
       if (!mounted || _source?.selectedId != id) return;
-      setState(() {
-        _sseEvents = _mergeSse(page.events, source.liveSseEvents(id));
-        _sseTotal = page.total;
-        _sseLoading = false;
-      });
+      _sseEvents = _mergeSse(page.events, source.liveSseEvents(id));
+      _sseTotal = page.total;
+      _sseLoading = false;
+      _notifyInspector();
     } catch (exception) {
       if (!mounted || _source?.selectedId != id) return;
-      setState(() {
-        _sseError = '$exception';
-        _sseLoading = false;
-      });
+      _sseError = '$exception';
+      _sseLoading = false;
+      _notifyInspector();
     }
   }
 
@@ -2451,10 +2664,11 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     final id = source?.selectedId;
     if (source == null || id == null) return;
 
-    setState(() {
+    if (!_replayBusy || _replayStatus != null) {
       _replayBusy = true;
       _replayStatus = null;
-    });
+      _notifyInspector();
+    }
 
     try {
       final exchange = source.selectedExchange;
@@ -2484,20 +2698,24 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       );
       if (!mounted) return;
       if (!result.hasCompleted()) {
-        setState(() => _replayStatus = 'Replay sent');
+        _replayStatus = 'Replay sent';
+        _notifyInspector();
         return;
       }
       final completed = result.completed;
-      setState(() {
-        _replayStatus =
-            'Replay → ${completed.statusCode} in '
-            '${completed.hasTiming() ? completed.timing.ttfbMs : 0} ms';
-      });
+      _replayStatus =
+          'Replay → ${completed.statusCode} in '
+          '${completed.hasTiming() ? completed.timing.ttfbMs : 0} ms';
+      _notifyInspector();
     } catch (exception) {
       if (!mounted) return;
-      setState(() => _replayStatus = 'Replay failed: $exception');
+      _replayStatus = 'Replay failed: $exception';
+      _notifyInspector();
     } finally {
-      if (mounted) setState(() => _replayBusy = false);
+      if (mounted && _replayBusy) {
+        _replayBusy = false;
+        _notifyInspector();
+      }
     }
   }
 
@@ -3057,24 +3275,27 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                 ValueListenableBuilder<bool>(
                   valueListenable: _follow,
                   builder: (context, follow, _) => ValueListenableBuilder<int>(
-                    valueListenable: _listRevision,
-                    builder: (context, _, _) => _CommandBar(
-                      source: _source,
-                      follow: follow,
-                      capture: _section == _Section.capture,
-                      onToggleFollow: _toggleFollow,
-                      onOpenSetup: () => unawaited(_openSystem()),
-                      onOpenSessions: _openSessions,
-                      onStopSession: () => unawaited(_stopSession()),
-                      onNewSession: _requestNewSession,
-                      searchController: _searchController,
-                      searchFocus: _searchFocus,
-                      searching: _source?.searching ?? false,
-                      onSearchChanged: _onSearchChanged,
-                      onSearchSubmitted: _submitSearch,
-                      onClearSearch: _clearSearch,
-                      onCancelSearch: _cancelSearch,
-                    ),
+                    valueListenable: _commandBarRevision,
+                    builder: (context, _, _) {
+                      _lastCommandBarSnapshot = _commandBarSnapshot(_source);
+                      return _CommandBar(
+                        source: _source,
+                        follow: follow,
+                        capture: _section == _Section.capture,
+                        onToggleFollow: _toggleFollow,
+                        onOpenSetup: () => unawaited(_openSystem()),
+                        onOpenSessions: _openSessions,
+                        onStopSession: () => unawaited(_stopSession()),
+                        onNewSession: _requestNewSession,
+                        searchController: _searchController,
+                        searchFocus: _searchFocus,
+                        searching: _source?.searching ?? false,
+                        onSearchChanged: _onSearchChanged,
+                        onSearchSubmitted: _submitSearch,
+                        onClearSearch: _clearSearch,
+                        onCancelSearch: _cancelSearch,
+                      );
+                    },
                   ),
                 ),
                 const Hairline(),
@@ -3102,12 +3323,15 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                 ),
                 const Hairline(),
                 ValueListenableBuilder<int>(
-                  valueListenable: _listRevision,
-                  builder: (context, _, _) => _StatusBar(
-                    source: _source,
-                    pauseStatus: _pauseAutoResumeStatus,
-                    pauseError: _pauseAutoResumeError,
-                  ),
+                  valueListenable: _statusBarRevision,
+                  builder: (context, _, _) {
+                    _lastStatusBarSnapshot = _statusBarSnapshot(_source);
+                    return _StatusBar(
+                      source: _source,
+                      pauseStatus: _pauseAutoResumeStatus,
+                      pauseError: _pauseAutoResumeError,
+                    );
+                  },
                 ),
               ],
             ),
@@ -3433,7 +3657,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
           flex: 61,
           child: ValueListenableBuilder<int>(
             valueListenable: _listRevision,
-            builder: (context, _, _) => _buildList(),
+            builder: (context, _, _) {
+              _lastListSnapshot = _listSnapshot(_source);
+              return _buildList();
+            },
           ),
         ),
         const Hairline(axis: Axis.vertical),
@@ -4003,7 +4230,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                     label: 'Reset all',
                     kind: HtkButtonKind.quiet,
                     onPressed: draft.isDirty
-                        ? () => setState(draft.resetAll)
+                        ? () {
+                            draft.resetAll();
+                            _notifyInspector();
+                          }
                         : null,
                   ),
                 ],
@@ -4024,12 +4254,24 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
                   _RequestHeaderRow(
                     key: ValueKey('header-row-${row.key}'),
                     row: row,
-                    onChanged: () => setState(() {}),
-                    onReset: () => setState(() => row.reset()),
-                    onRemove: () => setState(() => draft.remove(row)),
+                    onChanged: _notifyInspector,
+                    onReset: () {
+                      row.reset();
+                      _notifyInspector();
+                    },
+                    onRemove: () {
+                      draft.remove(row);
+                      _notifyInspector();
+                    },
                     onSubmitValue: () => _submitHeaderValue(draft, row),
-                    onRevertName: () => setState(row.revertName),
-                    onRevertValue: () => setState(row.revertValue),
+                    onRevertName: () {
+                      row.revertName();
+                      _notifyInspector();
+                    },
+                    onRevertValue: () {
+                      row.revertValue();
+                      _notifyInspector();
+                    },
                   ),
               const SizedBox(height: HtkSpace.x2),
               Align(
@@ -4065,7 +4307,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
 
   void _addHeaderRow(_HeaderDraft draft) {
     final row = draft.addRow();
-    setState(() {});
+    _notifyInspector();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) row.nameFocus.requestFocus();
     });
@@ -4079,7 +4321,7 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
       return;
     }
     final next = draft.addRow();
-    setState(() {});
+    _notifyInspector();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) next.nameFocus.requestFocus();
     });
@@ -5260,32 +5502,34 @@ class _HeaderTable extends StatelessWidget {
         style: HtkType.dataStyle.copyWith(color: c.textTertiary),
       );
     }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        for (final entry in headers.entries)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 2),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(
-                  width: 170,
-                  child: HtkSelectableText(
-                    entry.key,
-                    style: HtkType.dataStyle.copyWith(color: c.textSecondary),
+    return HtkSelectableRegion(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (final entry in headers.entries)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: 170,
+                    child: Text(
+                      entry.key,
+                      style: HtkType.dataStyle.copyWith(color: c.textSecondary),
+                    ),
                   ),
-                ),
-                Expanded(
-                  child: HtkSelectableText(
-                    entry.value,
-                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                  Expanded(
+                    child: Text(
+                      entry.value,
+                      style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-      ],
+        ],
+      ),
     );
   }
 }
@@ -5536,32 +5780,34 @@ class _KeyValueList extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        for (final (key, value) in entries)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 3),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(
-                  width: 90,
-                  child: HtkSelectableText(
-                    key,
-                    style: HtkType.label.copyWith(color: c.textTertiary),
+    return HtkSelectableRegion(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final (key, value) in entries)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 3),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: 90,
+                    child: Text(
+                      key,
+                      style: HtkType.label.copyWith(color: c.textTertiary),
+                    ),
                   ),
-                ),
-                Expanded(
-                  child: HtkSelectableText(
-                    value,
-                    style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                  Expanded(
+                    child: Text(
+                      value,
+                      style: HtkType.dataStyle.copyWith(color: c.textPrimary),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-      ],
+        ],
+      ),
     );
   }
 }
@@ -5690,53 +5936,55 @@ class _DiagnosisSection extends StatelessWidget {
               'and body.',
               style: HtkType.body.copyWith(color: c.textTertiary),
             )
-          : Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (final finding in findings)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: HtkSpace.x2),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Container(
-                          width: 7,
-                          height: 7,
-                          margin: const EdgeInsets.only(top: 5),
-                          decoration: BoxDecoration(
-                            color: switch (finding.severity) {
-                              FindingSeverity.info => c.info,
-                              FindingSeverity.warning => c.warn,
-                              FindingSeverity.error => c.danger,
-                            },
-                            shape: BoxShape.circle,
+          : HtkSelectableRegion(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (final finding in findings)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: HtkSpace.x2),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Container(
+                            width: 7,
+                            height: 7,
+                            margin: const EdgeInsets.only(top: 5),
+                            decoration: BoxDecoration(
+                              color: switch (finding.severity) {
+                                FindingSeverity.info => c.info,
+                                FindingSeverity.warning => c.warn,
+                                FindingSeverity.error => c.danger,
+                              },
+                              shape: BoxShape.circle,
+                            ),
                           ),
-                        ),
-                        const SizedBox(width: HtkSpace.x2),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                finding.title,
-                                style: HtkType.bodyMedium.copyWith(
-                                  color: c.textPrimary,
+                          const SizedBox(width: HtkSpace.x2),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  finding.title,
+                                  style: HtkType.bodyMedium.copyWith(
+                                    color: c.textPrimary,
+                                  ),
                                 ),
-                              ),
-                              const SizedBox(height: 2),
-                              HtkSelectableText(
-                                finding.detail,
-                                style: HtkType.body.copyWith(
-                                  color: c.textSecondary,
+                                const SizedBox(height: 2),
+                                Text(
+                                  finding.detail,
+                                  style: HtkType.body.copyWith(
+                                    color: c.textSecondary,
+                                  ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
     );
   }

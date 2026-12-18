@@ -531,4 +531,108 @@ Content-Type: application/json
     );
     expect(last.hasMore, isFalse);
   });
+
+  test('dirty state is cached and follows edits, reverts and saves', () async {
+    final client = _FakeApiClient(collections: [_collection()]);
+    final controller = ApiWorkspaceController();
+    addTearDown(controller.dispose);
+    controller.setClient(client, connected: true);
+    await controller.loadCollections();
+    final collection = controller.collections.single;
+    controller.selectCollection(collection);
+    controller.selectRequest(collection.requests.single);
+
+    final draft = controller.selectedDraft!;
+    expect(controller.isRequestDirty(draft), isFalse);
+    draft.spec.url = 'https://api.test/changed';
+    controller.updateDraft(draft);
+    expect(controller.isRequestDirty(draft), isTrue);
+    // Reading through another draft copy (the collection row path) is cached
+    // against stored JSON too.
+    final rowDraft = controller.draftFor(collection.requests.single);
+    expect(controller.isRequestDirty(rowDraft), isTrue);
+
+    // Reverting to the stored text clears the unsaved indicator.
+    draft.spec.url = 'https://api.test/v1/0';
+    controller.updateDraft(draft);
+    expect(controller.isRequestDirty(draft), isFalse);
+
+    draft.spec.method = 'POST';
+    controller.updateDraft(draft);
+    expect(controller.isRequestDirty(draft), isTrue);
+    await controller.saveRequest(draft);
+    expect(controller.isRequestDirty(draft), isFalse);
+    expect(controller.isRequestDirty(controller.selectedDraft!), isFalse);
+  });
+
+  test('request edits leave response and sidebar revisions quiet', () async {
+    final client = _FakeApiClient(collections: [_collection()]);
+    final controller = ApiWorkspaceController();
+    addTearDown(controller.dispose);
+    controller.setClient(client, connected: true);
+    await controller.loadCollections();
+    final collection = controller.collections.single;
+    controller.selectCollection(collection);
+    controller.selectRequest(collection.requests.single);
+    final draft = controller.selectedDraft!;
+
+    final responseBefore = controller.responseRevision.value;
+    final sidebarBefore = controller.sidebarRevision.value;
+    draft.spec.url = 'https://api.test/v1/edited';
+    controller.updateDraft(draft);
+    // First edit changes dirty state, so the tree indicator updates.
+    expect(controller.builderRevision.value, greaterThan(0));
+    expect(controller.responseRevision.value, responseBefore);
+    expect(controller.sidebarRevision.value, greaterThan(sidebarBefore));
+
+    final sidebarAfterDirty = controller.sidebarRevision.value;
+    final responseAfterEdit = controller.responseRevision.value;
+    draft.spec.url = 'https://api.test/v1/edited-more';
+    controller.updateDraft(draft);
+    // Further edits while already dirty do not repaint the response or tree.
+    expect(controller.responseRevision.value, responseAfterEdit);
+    expect(controller.sidebarRevision.value, sidebarAfterDirty);
+  });
+
+  test('variable previews are cached until a preview input changes', () async {
+    final client = _FakeApiClient(collections: [_collection()]);
+    final controller = ApiWorkspaceController();
+    addTearDown(controller.dispose);
+    controller.setClient(client, connected: true);
+    await controller.loadCollections();
+    final collection = controller.collections.single;
+    controller.selectCollection(collection);
+    controller.selectRequest(collection.requests.single);
+    final draft = controller.selectedDraft!;
+
+    final first = controller.previewVariables();
+    expect(identical(controller.previewVariables(), first), isTrue);
+    final revision = controller.variablePreviewRevision;
+
+    draft.spec.url = 'https://api.test/{{base}}';
+    controller.updateDraft(draft);
+    expect(controller.variablePreviewRevision, revision);
+    expect(identical(controller.previewVariables(), first), isTrue);
+
+    draft.variables.add(
+      ApiVariable(key: 'base', value: 'https://request.test'),
+    );
+    controller.updateDraft(draft);
+    expect(controller.variablePreviewRevision, greaterThan(revision));
+    final updated = controller.previewVariables();
+    expect(updated['base']?.value, 'https://request.test');
+    expect(identical(controller.previewVariables(), updated), isTrue);
+
+    final afterRequest = controller.variablePreviewRevision;
+    await controller.saveGlobals(
+      ApiGlobals(
+        variables: [ApiVariable(key: 'base', value: 'https://global.test')],
+      ),
+    );
+    expect(controller.variablePreviewRevision, greaterThan(afterRequest));
+    expect(
+      controller.previewVariables()['base']?.value,
+      'https://request.test',
+    );
+  });
 }

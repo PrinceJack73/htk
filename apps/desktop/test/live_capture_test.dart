@@ -4979,7 +4979,17 @@ void main() {
     );
 
     await tester.pumpWidget(
-      DefaultTextEditingShortcuts(child: _liveScreen(source)),
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Overlay(
+          initialEntries: [
+            OverlayEntry(
+              builder: (_) =>
+                  DefaultTextEditingShortcuts(child: _liveScreen(source)),
+            ),
+          ],
+        ),
+      ),
     );
     await tester.pump();
     await tester.pump();
@@ -4991,11 +5001,7 @@ void main() {
     await tester.tap(find.text('Overview'));
     await tester.pump();
 
-    Finder selectable(String text) => find.byWidgetPredicate(
-      (widget) => widget is HtkSelectableText && widget.text == text,
-    );
-
-    final url = selectable('https://api.example.com/items');
+    final url = find.text('https://api.example.com/items');
     expect(url, findsOneWidget);
     final rect = tester.getRect(url);
     final drag = await tester.createGesture(kind: PointerDeviceKind.mouse);
@@ -5006,13 +5012,17 @@ void main() {
     await drag.up();
     await tester.pump();
 
-    final editable = find.descendant(
-      of: url,
-      matching: find.byType(EditableText),
+    // The mouse drag selects part of the URL; a plain copy copies only it.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyC);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyC);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pump();
+    expect(
+      (clipboardCalls.single.arguments as Map)['text'],
+      contains('api.example.com'),
     );
-    final value = tester.state<EditableTextState>(editable).textEditingValue;
-    expect(value.selection.isCollapsed, isFalse);
-    expect(value.selection.textInside(value.text), contains('api.example.com'));
+    clipboardCalls.clear();
 
     await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA);
@@ -5023,13 +5033,14 @@ void main() {
     await tester.pump();
     expect(
       (clipboardCalls.single.arguments as Map)['text'],
-      'https://api.example.com/items',
+      contains('https://api.example.com/items'),
     );
+    clipboardCalls.clear();
 
     await tester.tap(find.text('Headers'));
     await tester.pump();
 
-    final headerValue = selectable('application/json');
+    final headerValue = find.text('application/json');
     expect(headerValue, findsOneWidget);
     final headerRect = tester.getRect(headerValue);
     final headerDrag = await tester.createGesture(
@@ -5042,18 +5053,16 @@ void main() {
     await headerDrag.up();
     await tester.pump();
 
-    final headerEditable = find.descendant(
-      of: headerValue,
-      matching: find.byType(EditableText),
-    );
-    final headerText = tester
-        .state<EditableTextState>(headerEditable)
-        .textEditingValue;
-    expect(headerText.selection.isCollapsed, isFalse);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyC);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyC);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pump();
     expect(
-      headerText.selection.textInside(headerText.text),
+      (clipboardCalls.single.arguments as Map)['text'],
       contains('application'),
     );
+    clipboardCalls.clear();
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
   testWidgets('copies the captured scheme for non-loopback http', (

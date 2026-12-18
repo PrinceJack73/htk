@@ -150,6 +150,49 @@ class ApiWorkspaceController extends ChangeNotifier {
   /// Saved document JSON per collection id, used for the unsaved indicator.
   final Map<String, String> _savedJson = {};
 
+  // Granular change signals so the API page can rebuild only the region whose
+  // data changed. The public [ChangeNotifier] still fires for every mutation
+  // for compatibility with existing listeners (session panel, tests).
+  final ValueNotifier<int> _builderRevision = ValueNotifier<int>(0);
+  final ValueNotifier<int> _responseRevision = ValueNotifier<int>(0);
+  final ValueNotifier<int> _sidebarRevision = ValueNotifier<int>(0);
+
+  /// Changes that can affect the request builder (selected draft, draft
+  /// content, test results, connection/variable scope previews).
+  ValueListenable<int> get builderRevision => _builderRevision;
+
+  /// Alias for draft-selection/listener consumers that only need request
+  /// identity/content changes (plugin sandbox host).
+  ValueListenable<int> get draftRevision => _builderRevision;
+
+  /// Changes that can affect the response pane (response, sending/send error).
+  ValueListenable<int> get responseRevision => _responseRevision;
+
+  /// Changes that can affect the collection/history/runner sidebar.
+  ValueListenable<int> get sidebarRevision => _sidebarRevision;
+
+  /// Bumps only when the inputs to [previewVariables] change, so the builder
+  /// can skip syncing variable highlights on ordinary keystrokes.
+  int get variablePreviewRevision => _previewRevision;
+
+  // Cached request JSON and dirty results. Drafts are mutated in place before
+  // `updateDraft` is called, so draft content versions are tracked explicitly.
+  final Map<String, int> _draftVersions = {};
+  final Map<String, ({int version, ApiRequest draft, String json})>
+  _draftJsonCache = {};
+  final Map<String, String> _storedRequestJson = {};
+  final Map<String, ({int version, ApiRequest draft, bool dirty})> _dirtyCache =
+      {};
+
+  // Variable-preview cache keyed by the scopes that can affect resolution.
+  int _collectionVersion = 0;
+  int _environmentVersion = 0;
+  int _globalsVersion = 0;
+  int _previewRevision = 0;
+  String _lastPreviewRequestFingerprint = '';
+  String? _previewCacheKey;
+  Map<String, ApiVariablePreview>? _previewCache;
+
   ApiResponseView? response;
 
   /// Results of the draft's assertions for the last send.
@@ -246,12 +289,44 @@ class ApiWorkspaceController extends ChangeNotifier {
   Map<String, ApiVariablePreview> previewVariables() {
     final request = selectedDraft;
     if (request == null) return const {};
-    return apiPreviewVariables(
+    final requestFingerprint = _apiVariablesFingerprint(request.variables);
+    _lastPreviewRequestFingerprint = requestFingerprint;
+    final key =
+        '${request.id}\u0001'
+        '$requestFingerprint\u0001'
+        '${selectedCollectionId ?? ''}\u0001$_collectionVersion\u0001'
+        '${activeEnvironmentId ?? ''}\u0001$_environmentVersion\u0001'
+        '$_globalsVersion';
+    if (key == _previewCacheKey && _previewCache != null) {
+      return _previewCache!;
+    }
+    final preview = apiPreviewVariables(
       request: request,
       collection: selectedCollection,
       environment: activeEnvironment,
       globals: globals,
     );
+    _previewCacheKey = key;
+    _previewCache = preview;
+    return preview;
+  }
+
+  static String _apiVariablesFingerprint(Iterable<ApiVariable> variables) {
+    if (variables.isEmpty) return '';
+    final buffer = StringBuffer();
+    for (final variable in variables) {
+      buffer
+        ..write(variable.id)
+        ..write('\u0002')
+        ..write(variable.key)
+        ..write('\u0002')
+        ..write(variable.value)
+        ..write('\u0002')
+        ..write(variable.enabled ? '1' : '0')
+        ..write(variable.secret ? '1' : '0')
+        ..write('\u0003');
+    }
+    return buffer.toString();
   }
 
   /// Display-only preview of one `{{name}}`, or an undefined preview when no
@@ -309,6 +384,7 @@ class ApiWorkspaceController extends ChangeNotifier {
     _client = client;
     _connected = connected;
     if (!connected) _loaded = false;
+    _notify();
   }
 
   Future<void> ensureLoaded() async {
@@ -362,6 +438,10 @@ class ApiWorkspaceController extends ChangeNotifier {
         if (saved) globals = cleaned;
       }
       _storedGlobalSecrets = _secretKeys(globals.variables);
+      _environmentVersion++;
+      _previewRevision++;
+      _globalsVersion++;
+      _previewRevision++;
       final storedActive = await environmentStore.loadActiveEnvironmentId(
         warnings: warnings,
       );
@@ -391,7 +471,7 @@ class ApiWorkspaceController extends ChangeNotifier {
       environmentsError = _describe(error);
     } finally {
       environmentsLoading = false;
-      _notify();
+      _notify(builder: true, response: false, sidebar: true);
     }
   }
 
@@ -401,8 +481,10 @@ class ApiWorkspaceController extends ChangeNotifier {
 
   void selectEnvironment(String? id) {
     activeEnvironmentId = id;
+    _environmentVersion++;
+    _previewRevision++;
     _persistActiveEnvironment(id);
-    _notify();
+    _notify(builder: true, response: false, sidebar: true);
   }
 
   Future<ApiEnvironment> createEnvironment(String name) async {
@@ -410,10 +492,12 @@ class ApiWorkspaceController extends ChangeNotifier {
       name: name.trim().isEmpty ? 'New environment' : name.trim(),
     );
     environments = [...environments, environment];
+    _environmentVersion++;
+    _previewRevision++;
     environmentsError = null;
     activeEnvironmentId = environment.id;
     _persistActiveEnvironment(environment.id);
-    _notify();
+    _notify(builder: true, response: false, sidebar: true);
     await saveEnvironment(environment);
     return environment;
   }
@@ -432,6 +516,8 @@ class ApiWorkspaceController extends ChangeNotifier {
   /// store and removed from the JSON document before it touches disk.
   Future<bool> saveEnvironment(ApiEnvironment environment) async {
     final warnings = <String>[];
+    _environmentVersion++;
+    _previewRevision++;
     final previousSecrets =
         _storedEnvironmentSecrets[environment.id] ?? const <String>{};
     final stillSecret = <String>{};
@@ -463,7 +549,7 @@ class ApiWorkspaceController extends ChangeNotifier {
       environmentsError = warnings.isEmpty
           ? 'Could not save the environment.'
           : warnings.last;
-      _notify();
+      _notify(builder: true, response: false, sidebar: true);
       return false;
     }
     final index = environments.indexWhere((item) => item.id == environment.id);
@@ -478,12 +564,14 @@ class ApiWorkspaceController extends ChangeNotifier {
     _storedEnvironmentSecrets[environment.id] = stillSecret;
     environmentsError = null;
     environmentStatus = 'Saved "${environment.name}"';
-    _notify();
+    _notify(builder: true, response: false, sidebar: true);
     return true;
   }
 
   Future<bool> deleteEnvironment(ApiEnvironment environment) async {
     final warnings = <String>[];
+    _environmentVersion++;
+    _previewRevision++;
     for (final variable in environment.variables) {
       if (!variable.secret || variable.key.trim().isEmpty) continue;
       await secretStore.delete(
@@ -505,12 +593,14 @@ class ApiWorkspaceController extends ChangeNotifier {
     environmentWarnings = warnings;
     environmentStatus = deleted ? 'Deleted "${environment.name}"' : null;
     environmentsError = deleted ? null : 'Could not delete the environment.';
-    _notify();
+    _notify(builder: true, response: false, sidebar: true);
     return deleted;
   }
 
   Future<bool> saveGlobals(ApiGlobals next) async {
     final warnings = <String>[];
+    _globalsVersion++;
+    _previewRevision++;
     final previousSecrets = _storedGlobalSecrets;
     final stillSecret = <String>{};
     for (final variable in next.variables) {
@@ -538,12 +628,12 @@ class ApiWorkspaceController extends ChangeNotifier {
       environmentWarnings = warnings;
       environmentsError = null;
       environmentStatus = 'Saved globals';
-      _notify();
+      _notify(builder: true, response: false, sidebar: true);
     } else {
       environmentsError = warnings.isEmpty
           ? 'Could not save globals.'
           : warnings.last;
-      _notify();
+      _notify(builder: true, response: false, sidebar: true);
     }
     return saved;
   }
@@ -572,7 +662,9 @@ class ApiWorkspaceController extends ChangeNotifier {
     // until the user types one. Keep the flag so the Keychain path is used.
     await saveEnvironment(result.environment);
     environmentWarnings = result.warnings;
-    _notify();
+    _environmentVersion++;
+    _previewRevision++;
+    _notify(builder: true, response: false, sidebar: true);
     return result.environment;
   }
 
@@ -588,7 +680,7 @@ class ApiWorkspaceController extends ChangeNotifier {
       flush: true,
     );
     environmentStatus = 'Exported environment to $path';
-    _notify();
+    _notify(builder: false, response: false, sidebar: false);
     return path;
   }
 
@@ -712,7 +804,7 @@ class ApiWorkspaceController extends ChangeNotifier {
       sessionWarnings = [
         for (final message in sessionMessages) redactSecret(message),
       ];
-      _notify();
+      _notify(builder: true, response: false, sidebar: false);
     }
     return document;
   }
@@ -813,7 +905,7 @@ class ApiWorkspaceController extends ChangeNotifier {
     final saved = await sessionStore.save(session, warnings: warnings);
     if (saved) {
       _rememberSessionSecret(session.token);
-      _notify();
+      _notify(builder: false, response: false, sidebar: false);
     }
     return saved;
   }
@@ -837,7 +929,7 @@ class ApiWorkspaceController extends ChangeNotifier {
         );
       }
     }
-    if (ok) _notify();
+    if (ok) _notify(builder: false, response: false, sidebar: false);
     return ok;
   }
 
@@ -882,8 +974,11 @@ class ApiWorkspaceController extends ChangeNotifier {
       }
     }
 
+    _bumpDraftVersion(draft.id);
+    _draftJsonCache.remove(draft.id);
+    _invalidateStoredRequestCaches();
     if (!_savedJson.containsKey(collection.id)) {
-      _notify();
+      _notify(builder: true, response: false, sidebar: true);
       return;
     }
     await saveCollection(collection);
@@ -997,13 +1092,13 @@ class ApiWorkspaceController extends ChangeNotifier {
     final client = _client;
     if (client == null || !_connected) {
       _loaded = false;
-      _notify();
+      _notify(builder: true, response: false, sidebar: true);
       return;
     }
     if (_loaded && !force) return;
     loadingCollections = true;
     collectionsError = null;
-    _notify();
+    _notify(builder: true, response: false, sidebar: true);
     try {
       final documents = await client.listApiCollections();
       final next = <ApiCollection>[];
@@ -1030,6 +1125,9 @@ class ApiWorkspaceController extends ChangeNotifier {
       }
       collections = next;
       _loaded = true;
+      _collectionVersion++;
+      _previewRevision++;
+      _invalidateStoredRequestCaches();
       _reconcileSelection();
     } catch (error) {
       collectionsError = _describe(error);
@@ -1044,6 +1142,8 @@ class ApiWorkspaceController extends ChangeNotifier {
       selectedCollectionId = null;
       selectedRequestId = null;
       selectedFolderId = null;
+      _lastPreviewRequestFingerprint = '';
+      _previewRevision++;
       return;
     }
     if (!collections.any(
@@ -1052,6 +1152,8 @@ class ApiWorkspaceController extends ChangeNotifier {
       selectedCollectionId = collections.first.id;
       selectedRequestId = null;
       selectedFolderId = null;
+      _lastPreviewRequestFingerprint = '';
+      _previewRevision++;
       return;
     }
     final collection = selectedCollection;
@@ -1059,6 +1161,8 @@ class ApiWorkspaceController extends ChangeNotifier {
     if (selectedRequestId != null &&
         collection.findRequest(selectedRequestId!) == null) {
       selectedRequestId = null;
+      _lastPreviewRequestFingerprint = '';
+      _previewRevision++;
     }
     if (selectedFolderId != null &&
         collection.findItem(selectedFolderId!)?.isFolder != true) {
@@ -1074,6 +1178,8 @@ class ApiWorkspaceController extends ChangeNotifier {
     selectedCollectionId = collection.id;
     selectedRequestId = null;
     selectedFolderId = null;
+    _lastPreviewRequestFingerprint = '';
+    _previewRevision++;
     _notify();
   }
 
@@ -1081,6 +1187,8 @@ class ApiWorkspaceController extends ChangeNotifier {
     selectedCollectionId = selectedCollection?.id ?? selectedCollectionId;
     selectedFolderId = folder.id;
     selectedRequestId = null;
+    _lastPreviewRequestFingerprint = '';
+    _previewRevision++;
     _notify();
   }
 
@@ -1089,6 +1197,10 @@ class ApiWorkspaceController extends ChangeNotifier {
     selectedCollectionId = collection?.id ?? selectedCollectionId;
     selectedRequestId = request.id;
     selectedFolderId = collection?.parentFolder(request.id)?.id;
+    _lastPreviewRequestFingerprint = _apiVariablesFingerprint(
+      _drafts[request.id]?.variables ?? request.variables,
+    );
+    _previewRevision++;
     _notify();
   }
 
@@ -1096,6 +1208,9 @@ class ApiWorkspaceController extends ChangeNotifier {
   Future<bool> saveImportedCollection(ApiCollection collection) async {
     collection.id = '';
     collections = [...collections, collection];
+    _collectionVersion++;
+    _previewRevision++;
+    _invalidateStoredRequestCaches();
     selectedCollectionId = collection.id;
     selectedRequestId = null;
     selectedFolderId = null;
@@ -1226,7 +1341,7 @@ class ApiWorkspaceController extends ChangeNotifier {
         ? await writer(fileName, envelope)
         : _writeTeamBundleFile(fileName, envelope);
     lastTeamBundlePath = path;
-    _notify();
+    _notify(builder: false, response: false, sidebar: false);
     return path;
   }
 
@@ -1305,12 +1420,15 @@ class ApiWorkspaceController extends ChangeNotifier {
     }
 
     collections = [...collections, ...imported];
+    _collectionVersion++;
+    _previewRevision++;
     for (final collection in imported) {
       _savedJson.remove(collection.id);
     }
     selectedCollectionId = imported.first.id;
     selectedRequestId = null;
     selectedFolderId = null;
+    _invalidateStoredRequestCaches();
     _notify();
 
     if (!connected) {
@@ -1330,7 +1448,7 @@ class ApiWorkspaceController extends ChangeNotifier {
     }
 
     importWarnings = warnings;
-    _notify();
+    _notify(builder: false, response: false, sidebar: true);
     return TeamBundleImportSummary(
       added: imported.length,
       renamed: renamed,
@@ -1369,6 +1487,9 @@ class ApiWorkspaceController extends ChangeNotifier {
     // A locally generated id would be rejected as an unknown collection.
     collection.id = '';
     collections = [...collections, collection];
+    _collectionVersion++;
+    _previewRevision++;
+    _invalidateStoredRequestCaches();
     _savedJson.remove(collection.id);
     selectedCollectionId = collection.id;
     selectedRequestId = null;
@@ -1385,6 +1506,8 @@ class ApiWorkspaceController extends ChangeNotifier {
       return false;
     }
     collectionsError = null;
+    _collectionVersion++;
+    _previewRevision++;
     try {
       // Unsaved collections (and legacy drafts with a generated id) must be
       // sent with an empty id so the daemon creates them instead of returning
@@ -1407,12 +1530,13 @@ class ApiWorkspaceController extends ChangeNotifier {
       if (saved.name.isNotEmpty) collection.name = saved.name;
       collection.updatedAtUnixMs = saved.updatedAtUnixMs.toInt();
       _savedJson[collection.id] = collection.toJsonString();
+      _invalidateStoredRequestCaches();
       _replaceCollection(collection);
-      _notify();
+      _notify(builder: true, response: false, sidebar: true);
       return true;
     } catch (error) {
       collectionsError = _describe(error);
-      _notify();
+      _notify(builder: true, response: false, sidebar: true);
       return false;
     }
   }
@@ -1432,7 +1556,9 @@ class ApiWorkspaceController extends ChangeNotifier {
     final trimmed = name.trim();
     if (trimmed.isEmpty) return;
     collection.name = trimmed;
-    _notify();
+    _collectionVersion++;
+    _previewRevision++;
+    _notify(builder: true, response: false, sidebar: true);
     await saveCollection(collection);
   }
 
@@ -1443,7 +1569,7 @@ class ApiWorkspaceController extends ChangeNotifier {
         await client.deleteApiCollection(collection.id);
       } catch (error) {
         collectionsError = _describe(error);
-        _notify();
+        _notify(builder: false, response: false, sidebar: true);
         return;
       }
     }
@@ -1456,10 +1582,15 @@ class ApiWorkspaceController extends ChangeNotifier {
     collections = collections
         .where((item) => item.id != collection.id)
         .toList();
+    _collectionVersion++;
+    _previewRevision++;
     _savedJson.remove(collection.id);
     for (final request in collection.requests) {
       _drafts.remove(request.id);
+      _draftVersions.remove(request.id);
+      _draftJsonCache.remove(request.id);
     }
+    _invalidateStoredRequestCaches();
     _reconcileSelection();
     _notify();
   }
@@ -1481,6 +1612,9 @@ class ApiWorkspaceController extends ChangeNotifier {
     final request = ApiRequest(name: name ?? 'New request');
     collection.addItem(request, folderId: folderId);
     _drafts[request.id] = request.copy();
+    _collectionVersion++;
+    _previewRevision++;
+    _invalidateStoredRequestCaches();
     selectedCollectionId = collection.id;
     selectedRequestId = request.id;
     selectedFolderId = folderId;
@@ -1505,6 +1639,8 @@ class ApiWorkspaceController extends ChangeNotifier {
   }) async {
     final folder = ApiFolder(name: name ?? 'New folder');
     collection.addItem(folder, folderId: folderId);
+    _collectionVersion++;
+    _previewRevision++;
     selectedCollectionId = collection.id;
     selectedFolderId = folder.id;
     selectedRequestId = null;
@@ -1520,11 +1656,18 @@ class ApiWorkspaceController extends ChangeNotifier {
     if (item is ApiRequest) {
       item.name = trimmed;
       final draft = _drafts[item.id];
-      if (draft != null) draft.name = trimmed;
+      if (draft != null) {
+        draft.name = trimmed;
+        _bumpDraftVersion(draft.id);
+        _draftJsonCache.remove(draft.id);
+      }
+      _invalidateStoredRequestCaches();
     } else if (item is ApiFolder) {
       item.name = trimmed;
     }
-    _notify();
+    _collectionVersion++;
+    _previewRevision++;
+    _notify(builder: true, response: false, sidebar: true);
     await saveCollection(collection);
   }
 
@@ -1533,6 +1676,11 @@ class ApiWorkspaceController extends ChangeNotifier {
     if (collection == null) return;
     collection.removeItem(item.id);
     _drafts.remove(item.id);
+    _draftVersions.remove(item.id);
+    _draftJsonCache.remove(item.id);
+    _invalidateStoredRequestCaches();
+    _collectionVersion++;
+    _previewRevision++;
     if (selectedRequestId == item.id) selectedRequestId = null;
     if (selectedFolderId == item.id) selectedFolderId = null;
     _notify();
@@ -1548,31 +1696,94 @@ class ApiWorkspaceController extends ChangeNotifier {
   }
 
   void updateDraft(ApiRequest draft) {
-    _drafts[draft.id] = draft;
-    _notify();
+    final sidebarChanged = _recordDraftMutation(draft);
+    _notify(builder: true, response: false, sidebar: sidebarChanged);
   }
 
   /// Tests are part of the draft; changing them invalidates prior results.
   void updateTests(ApiRequest draft, List<ApiAssertion> tests) {
     draft.tests = tests;
-    _drafts[draft.id] = draft;
+    final sidebarChanged = _recordDraftMutation(draft);
     testResults = const [];
-    _notify();
+    _notify(builder: true, response: false, sidebar: sidebarChanged);
   }
 
   /// Extract rules are part of the draft too.
   void updateExtractions(ApiRequest draft, List<ApiExtraction> extractions) {
     draft.extract = extractions;
-    _drafts[draft.id] = draft;
+    final sidebarChanged = _recordDraftMutation(draft);
     extractionResults = const [];
-    _notify();
+    _notify(builder: true, response: false, sidebar: sidebarChanged);
+  }
+
+  static String _dirtyKey(ApiCollection collection, String requestId) =>
+      '${collection.id}\u0000$requestId';
+
+  void _bumpDraftVersion(String draftId) {
+    _draftVersions[draftId] = (_draftVersions[draftId] ?? 0) + 1;
+  }
+
+  void _invalidateStoredRequestCaches() {
+    _storedRequestJson.clear();
+    _dirtyCache.clear();
+  }
+
+  /// Record a draft mutated in place and report whether its dirty state
+  /// changed (the only draft edit the collection tree needs to repaint for).
+  bool _recordDraftMutation(ApiRequest draft) {
+    final collection = selectedCollection;
+    final key = collection == null ? null : _dirtyKey(collection, draft.id);
+    final previous = key == null ? null : _dirtyCache[key]?.dirty;
+    _drafts[draft.id] = draft;
+    _bumpDraftVersion(draft.id);
+    _draftJsonCache.remove(draft.id);
+    if (draft.id == selectedRequestId) {
+      final fingerprint = _apiVariablesFingerprint(draft.variables);
+      if (fingerprint != _lastPreviewRequestFingerprint) {
+        _lastPreviewRequestFingerprint = fingerprint;
+        _previewRevision++;
+      }
+    }
+    final nowDirty =
+        collection == null || collection.findRequest(draft.id) == null
+        ? true
+        : isRequestDirty(draft);
+    return previous != nowDirty;
   }
 
   bool isRequestDirty(ApiRequest draft) {
     final collection = selectedCollection;
     final stored = collection?.findRequest(draft.id);
     if (stored == null) return true;
-    return jsonEncode(stored.toJson()) != jsonEncode(draft.toJson());
+    final key = _dirtyKey(collection!, draft.id);
+    final version = _draftVersions[draft.id] ?? 0;
+    final cached = _dirtyCache[key];
+    if (cached != null &&
+        cached.version == version &&
+        identical(cached.draft, draft)) {
+      return cached.dirty;
+    }
+    final storedJson = _storedRequestJson.putIfAbsent(
+      key,
+      () => jsonEncode(stored.toJson()),
+    );
+    final draftJsonEntry = _draftJsonCache[draft.id];
+    final String draftJson;
+    if (draftJsonEntry != null &&
+        draftJsonEntry.version == version &&
+        identical(draftJsonEntry.draft, draft)) {
+      draftJson = draftJsonEntry.json;
+    } else {
+      draftJson = jsonEncode(draft.toJson());
+      _draftJsonCache[draft.id] = (
+        version: version,
+        draft: draft,
+        json: draftJson,
+      );
+    }
+    final dirty = storedJson != draftJson;
+    _dirtyCache[key] = (version: version, draft: draft, dirty: dirty);
+    return dirty;
   }
 
   bool isCollectionDirty(ApiCollection collection) =>
@@ -1582,12 +1793,25 @@ class ApiWorkspaceController extends ChangeNotifier {
     final collection = selectedCollection;
     if (collection == null) return false;
     final parent = collection.parentFolder(draft.id);
-    collection.upsertRequest(
-      draft.copy(),
-      folderId: parent?.id ?? selectedFolderId,
+    final saved = draft.copy();
+    collection.upsertRequest(saved, folderId: parent?.id ?? selectedFolderId);
+    final nextDraft = draft.copy();
+    _drafts[draft.id] = nextDraft;
+    _collectionVersion++;
+    _previewRevision++;
+    _bumpDraftVersion(draft.id);
+    _invalidateStoredRequestCaches();
+    final json = jsonEncode(nextDraft.toJson());
+    final version = _draftVersions[draft.id]!;
+    final key = _dirtyKey(collection, draft.id);
+    _draftJsonCache[draft.id] = (
+      version: version,
+      draft: nextDraft,
+      json: json,
     );
-    _drafts[draft.id] = draft.copy();
-    _notify();
+    _storedRequestJson[key] = jsonEncode(saved.toJson());
+    _dirtyCache[key] = (version: version, draft: nextDraft, dirty: false);
+    _notify(builder: true, response: false, sidebar: true);
     return saveCollection(collection);
   }
 
@@ -1612,6 +1836,10 @@ class ApiWorkspaceController extends ChangeNotifier {
     final draft = request.copy();
     collection.addItem(draft);
     _drafts[draft.id] = draft.copy();
+    _collectionVersion++;
+    _previewRevision++;
+    _draftJsonCache.remove(draft.id);
+    _invalidateStoredRequestCaches();
     selectedRequestId = draft.id;
     selectedFolderId = null;
     _notify();
@@ -1622,7 +1850,7 @@ class ApiWorkspaceController extends ChangeNotifier {
     final request = entry.toRequest();
     if (request == null) {
       historyError = 'This history entry has an unreadable request document.';
-      _notify();
+      _notify(builder: false, response: false, sidebar: true);
       return false;
     }
     request.name = entry.label.isEmpty ? 'History request' : entry.label;
@@ -1655,13 +1883,13 @@ class ApiWorkspaceController extends ChangeNotifier {
     final client = _client;
     if (client == null || !_connected) {
       sendError = 'Connect to the daemon to send requests.';
-      _notify();
+      _notify(builder: false, response: true, sidebar: false);
       return;
     }
     final validationError = validateForSend(draft);
     if (validationError != null) {
       sendError = validationError;
-      _notify();
+      _notify(builder: false, response: true, sidebar: false);
       return;
     }
     sending = true;
@@ -1671,7 +1899,7 @@ class ApiWorkspaceController extends ChangeNotifier {
     extractionResults = const [];
     variableWarnings = const [];
     sessionWarnings = const [];
-    _notify();
+    _notify(builder: true, response: true, sidebar: false);
     try {
       var document = await buildSendDocument(draft, collection);
       if (beforeSend != null) document = await beforeSend(document);
@@ -1701,7 +1929,7 @@ class ApiWorkspaceController extends ChangeNotifier {
       sendError = redactSecret(_describe(error));
     } finally {
       sending = false;
-      _notify();
+      _notify(builder: true, response: true, sidebar: false);
     }
     if (response != null) {
       await loadHistory();
@@ -1717,18 +1945,18 @@ class ApiWorkspaceController extends ChangeNotifier {
   void selectRunTarget(String? folderId) {
     runTargetFolderId = folderId;
     runError = null;
-    _notify();
+    _notify(builder: false, response: false, sidebar: true);
   }
 
   void setRunIterations(int iterations) {
     runIterations = iterations.clamp(1, 1000);
     runError = null;
-    _notify();
+    _notify(builder: false, response: false, sidebar: true);
   }
 
   void setRunStopOnFailure(bool value) {
     runStopOnFailure = value;
-    _notify();
+    _notify(builder: false, response: false, sidebar: true);
   }
 
   /// Set and immediately validate the optional data file so errors appear
@@ -1737,7 +1965,7 @@ class ApiWorkspaceController extends ChangeNotifier {
     runDataPath = path;
     runError = null;
     _validateRunData();
-    _notify();
+    _notify(builder: false, response: false, sidebar: true);
   }
 
   ApiRunData? _validateRunData() {
@@ -1796,32 +2024,32 @@ class ApiWorkspaceController extends ChangeNotifier {
     final collection = selectedCollection;
     if (collection == null) {
       runError = 'Select a collection before running.';
-      _notify();
+      _notify(builder: false, response: false, sidebar: true);
       return;
     }
     final client = _client;
     if (client == null || !_connected) {
       runError = 'Connect to the daemon to run collections.';
-      _notify();
+      _notify(builder: false, response: false, sidebar: true);
       return;
     }
     final folderId = runTargetFolderId;
     final folder = folderId == null ? null : collection.findItem(folderId);
     if (folderId != null && folder is! ApiFolder) {
       runError = 'The selected folder no longer exists.';
-      _notify();
+      _notify(builder: false, response: false, sidebar: true);
       return;
     }
     final requests = runRequests(collection, folderId);
     if (requests.isEmpty) {
       runError = 'This target has no requests to run.';
-      _notify();
+      _notify(builder: false, response: false, sidebar: true);
       return;
     }
 
     final data = _validateRunData();
     if (runDataError != null) {
-      _notify();
+      _notify(builder: false, response: false, sidebar: true);
       return;
     }
     final iterations = data == null
@@ -1829,12 +2057,12 @@ class ApiWorkspaceController extends ChangeNotifier {
         : data.rows.length;
     if (iterations <= 0) {
       runError = 'Add at least one data row or iteration.';
-      _notify();
+      _notify(builder: false, response: false, sidebar: true);
       return;
     }
     if (iterations > 1000) {
       runError = 'A run is capped at 1000 iterations.';
-      _notify();
+      _notify(builder: false, response: false, sidebar: true);
       return;
     }
 
@@ -1853,7 +2081,7 @@ class ApiWorkspaceController extends ChangeNotifier {
     run = next;
     _runActive = true;
     _stopRunRequested = false;
-    _notify();
+    _notify(builder: false, response: false, sidebar: true);
 
     final iterationRows =
         data?.rows ??
@@ -1888,7 +2116,7 @@ class ApiWorkspaceController extends ChangeNotifier {
             totalExtractions: entry.request.extract.length,
           );
           next.rows.add(row);
-          _notify();
+          _notify(builder: false, response: false, sidebar: true);
           await _runRequest(
             row,
             entry.request,
@@ -1913,7 +2141,7 @@ class ApiWorkspaceController extends ChangeNotifier {
       } finally {
         _runActive = false;
         _stopRunRequested = false;
-        _notify();
+        _notify(builder: false, response: false, sidebar: true);
       }
     }
   }
@@ -1922,7 +2150,7 @@ class ApiWorkspaceController extends ChangeNotifier {
   void stopRun() {
     if (!_runActive) return;
     _stopRunRequested = true;
-    _notify();
+    _notify(builder: false, response: false, sidebar: true);
   }
 
   Future<void> _runRequest(
@@ -1996,7 +2224,7 @@ class ApiWorkspaceController extends ChangeNotifier {
           : DateTime.now().difference(started).inMilliseconds;
     } finally {
       row.done = true;
-      _notify();
+      _notify(builder: false, response: false, sidebar: true);
     }
   }
 
@@ -2045,7 +2273,7 @@ class ApiWorkspaceController extends ChangeNotifier {
     file.writeAsStringSync(content, flush: true);
     current.reportPath = path;
     current.reportError = null;
-    _notify();
+    _notify(builder: false, response: false, sidebar: true);
     return path;
   }
 
@@ -2065,13 +2293,13 @@ class ApiWorkspaceController extends ChangeNotifier {
     if (client == null || !_connected) {
       history = const [];
       historyTotal = 0;
-      _notify();
+      _notify(builder: false, response: false, sidebar: true);
       return;
     }
     if (historyLoading) return;
     historyLoading = true;
     historyError = null;
-    _notify();
+    _notify(builder: false, response: false, sidebar: true);
     try {
       final offset = append ? history.length : 0;
       final result = await client.listApiHistory(offset: offset, limit: limit);
@@ -2095,7 +2323,7 @@ class ApiWorkspaceController extends ChangeNotifier {
       historyError = _describe(error);
     } finally {
       historyLoading = false;
-      _notify();
+      _notify(builder: false, response: false, sidebar: true);
     }
   }
 
@@ -2103,7 +2331,7 @@ class ApiWorkspaceController extends ChangeNotifier {
     final client = _client;
     if (client == null || !_connected) {
       historyError = 'Connect to the daemon to clear history.';
-      _notify();
+      _notify(builder: false, response: false, sidebar: true);
       return;
     }
     try {
@@ -2114,7 +2342,7 @@ class ApiWorkspaceController extends ChangeNotifier {
     } catch (error) {
       historyError = _describe(error);
     }
-    _notify();
+    _notify(builder: false, response: false, sidebar: true);
   }
 
   // -------------------------------------------------------------------------
@@ -2137,6 +2365,9 @@ class ApiWorkspaceController extends ChangeNotifier {
     );
     if (name?.trim().isNotEmpty == true) result.collection.name = name!.trim();
     collections = [...collections, result.collection];
+    _collectionVersion++;
+    _previewRevision++;
+    _invalidateStoredRequestCaches();
     _savedJson.remove(result.collection.id);
     selectedCollectionId = result.collection.id;
     selectedRequestId = null;
@@ -2177,6 +2408,9 @@ class ApiWorkspaceController extends ChangeNotifier {
       ),
     );
     collections = [...collections, result.collection];
+    _collectionVersion++;
+    _previewRevision++;
+    _invalidateStoredRequestCaches();
     _savedJson.remove(result.collection.id);
     selectedCollectionId = result.collection.id;
     selectedRequestId = null;
@@ -2190,7 +2424,7 @@ class ApiWorkspaceController extends ChangeNotifier {
         ...result.warnings,
         'Offline: the imported collection is local until the daemon reconnects.',
       ];
-      _notify();
+      _notify(builder: false, response: false, sidebar: true);
     }
     return importWarnings;
   }
@@ -2233,6 +2467,9 @@ class ApiWorkspaceController extends ChangeNotifier {
     );
     if (name?.trim().isNotEmpty == true) result.collection.name = name!.trim();
     collections = [...collections, result.collection];
+    _collectionVersion++;
+    _previewRevision++;
+    _invalidateStoredRequestCaches();
     _savedJson.remove(result.collection.id);
     selectedCollectionId = result.collection.id;
     selectedRequestId = null;
@@ -2246,7 +2483,7 @@ class ApiWorkspaceController extends ChangeNotifier {
         ...result.warnings,
         'Offline: the imported collection is local until the daemon reconnects.',
       ];
-      _notify();
+      _notify(builder: false, response: false, sidebar: true);
     }
     return importWarnings;
   }
@@ -2285,13 +2522,24 @@ class ApiWorkspaceController extends ChangeNotifier {
     return text;
   }
 
-  void _notify() {
-    if (!_disposed) notifyListeners();
+  void _notify({
+    bool builder = true,
+    bool response = true,
+    bool sidebar = true,
+  }) {
+    if (_disposed) return;
+    if (builder) _builderRevision.value++;
+    if (response) _responseRevision.value++;
+    if (sidebar) _sidebarRevision.value++;
+    notifyListeners();
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _builderRevision.dispose();
+    _responseRevision.dispose();
+    _sidebarRevision.dispose();
     super.dispose();
   }
 }

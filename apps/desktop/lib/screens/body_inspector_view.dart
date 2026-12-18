@@ -71,16 +71,52 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
   String? _saveError;
   int _generation = 0;
 
-  BodyKind get _kind => detectBodyKind(widget.contentType, widget.bytes);
+  BodyKind? _cachedKind;
+  String? _cachedRawText;
+  String? _cachedClippedRawText;
+  String? _cachedHexRenderDump;
+  ({bool valid, Object? value})? _cachedJsonParse;
+  _JsonBodyModel? _cachedJsonBody;
 
-  String get _rawText => utf8.decode(widget.bytes, allowMalformed: true);
+  BodyKind get _kind =>
+      _cachedKind ??= detectBodyKind(widget.contentType, widget.bytes);
+
+  String get _rawText =>
+      _cachedRawText ??= utf8.decode(widget.bytes, allowMalformed: true);
+
+  String get _clippedRawText =>
+      _cachedClippedRawText ??= widget.bytes.length > _rawRenderLimit
+      ? utf8.decode(
+          Uint8List.sublistView(widget.bytes, 0, _rawRenderLimit),
+          allowMalformed: true,
+        )
+      : _rawText;
+
+  String get _hexRenderDump =>
+      _cachedHexRenderDump ??= hexDump(widget.bytes, maxBytes: _hexRenderLimit);
+
+  ({bool valid, Object? value}) get _jsonParse =>
+      _cachedJsonParse ??= tryDecodeJson(_rawText);
+
+  _JsonBodyModel get _jsonBody => _cachedJsonBody ??= _prepareJsonBody();
+
+  void _resetBodyCaches() {
+    _cachedKind = null;
+    _cachedRawText = null;
+    _cachedClippedRawText = null;
+    _cachedHexRenderDump = null;
+    _cachedJsonParse = null;
+    _cachedJsonBody = null;
+  }
 
   @override
   void didUpdateWidget(BodyInspectorView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.bytes != widget.bytes ||
-        oldWidget.contentType != widget.contentType) {
+        oldWidget.contentType != widget.contentType ||
+        oldWidget.contentEncoding != widget.contentEncoding) {
       _generation++;
+      _resetBodyCaches();
       _copiedTimer?.cancel();
       _copied = false;
       _savePath = null;
@@ -105,11 +141,13 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
           _buildHeader(c),
           const Hairline(),
           Expanded(
-            child: ListenableBuilder(
-              listenable: ProtoSchemaStore.instance,
-              builder: (context, _) => KeyedSubtree(
-                key: ValueKey('body-content-$_generation'),
-                child: _buildContent(c),
+            child: HtkSelectableRegion(
+              child: ListenableBuilder(
+                listenable: ProtoSchemaStore.instance,
+                builder: (context, _) => KeyedSubtree(
+                  key: ValueKey('body-content-$_generation'),
+                  child: _buildContent(c),
+                ),
               ),
             ),
           ),
@@ -230,13 +268,6 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
 
   Widget _buildRaw(HtkPalette c) {
     if (widget.bytes.isEmpty) return _EmptyBody(c);
-    final text = _rawText;
-    final clipped = widget.bytes.length > _rawRenderLimit
-        ? utf8.decode(
-            Uint8List.sublistView(widget.bytes, 0, _rawRenderLimit),
-            allowMalformed: true,
-          )
-        : text;
     return _BodyScroll(
       children: [
         if (widget.bytes.length > _rawRenderLimit)
@@ -245,8 +276,8 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
             '${describeBytes(widget.bytes.length)}. Copy and Save use the '
             'full body.',
           ),
-        HtkSelectableText(
-          clipped,
+        Text(
+          _clippedRawText,
           key: const ValueKey('body-raw-text'),
           style: HtkType.dataStyle.copyWith(color: c.textPrimary, height: 1.45),
         ),
@@ -256,7 +287,7 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
 
   Widget _buildHex(HtkPalette c) {
     if (widget.bytes.isEmpty) return _EmptyBody(c);
-    final dump = hexDump(widget.bytes, maxBytes: _hexRenderLimit);
+    final dump = _hexRenderDump;
     final truncated = widget.bytes.length > _hexRenderLimit;
     return _BodyScroll(
       children: [
@@ -266,7 +297,7 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
             '${describeBytes(widget.bytes.length)}. Copy and Save use the '
             'full body.',
           ),
-        HtkSelectableText(
+        Text(
           dump,
           key: const ValueKey('body-hex-text'),
           style: HtkType.dataStyle.copyWith(
@@ -306,54 +337,54 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
   // Pretty renderers
   // ------------------------------------------------------------------
 
-  Widget _buildJson(HtkPalette c) {
-    if (widget.bytes.isEmpty) return _EmptyBody(c);
+  _JsonBodyModel _prepareJsonBody() {
+    if (widget.bytes.isEmpty) {
+      return const _JsonBodyModel(_JsonBodyStatus.empty);
+    }
     if (widget.bytes.length > _jsonTreeLimit) {
       final preview = utf8.decode(
         Uint8List.sublistView(widget.bytes, 0, _jsonTreeLimit),
         allowMalformed: true,
       );
-      return _BodyScroll(
-        children: [
-          _TruncationNote(
-            'JSON tree limited to ${describeBytes(_jsonTreeLimit)} of '
-            '${describeBytes(widget.bytes.length)}. Showing plain text; Copy '
-            'and Save use the full body.',
-          ),
-          _PreviewText(preview, c: c),
-        ],
-      );
+      return _JsonBodyModel(_JsonBodyStatus.limited, text: preview);
     }
-    final text = _rawText;
-    if (!isJson(text)) {
-      return _BodyScroll(
-        children: [
-          _TruncationNote('Not valid JSON. Showing the raw text instead.'),
-          _PreviewText(text, c: c),
-        ],
-      );
+    final parsed = _jsonParse;
+    if (!parsed.valid) {
+      return _JsonBodyModel(_JsonBodyStatus.invalid, text: _rawText);
     }
-    final value = decodeJson(text);
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(HtkSpace.x3),
-      child: _JsonNode(
-        value: value,
-        path: 'root',
-        depth: 0,
-        initiallyExpanded: true,
-      ),
-    );
+    return _JsonBodyModel(_JsonBodyStatus.tree, value: parsed.value);
+  }
+
+  Widget _buildJson(HtkPalette c) {
+    final model = _jsonBody;
+    switch (model.status) {
+      case _JsonBodyStatus.empty:
+        return _EmptyBody(c);
+      case _JsonBodyStatus.limited:
+        return _BodyScroll(
+          children: [
+            _TruncationNote(
+              'JSON tree limited to ${describeBytes(_jsonTreeLimit)} of '
+              '${describeBytes(widget.bytes.length)}. Showing plain text; Copy '
+              'and Save use the full body.',
+            ),
+            _PreviewText(model.text ?? '', c: c),
+          ],
+        );
+      case _JsonBodyStatus.invalid:
+        return _BodyScroll(
+          children: [
+            _TruncationNote('Not valid JSON. Showing the raw text instead.'),
+            _PreviewText(model.text ?? '', c: c),
+          ],
+        );
+      case _JsonBodyStatus.tree:
+        return _JsonTreeView(value: model.value);
+    }
   }
 
   Widget _buildText(HtkPalette c) {
     if (widget.bytes.isEmpty) return _EmptyBody(c);
-    final text = _rawText;
-    final clipped = widget.bytes.length > _rawRenderLimit
-        ? utf8.decode(
-            Uint8List.sublistView(widget.bytes, 0, _rawRenderLimit),
-            allowMalformed: true,
-          )
-        : text;
     return _BodyScroll(
       children: [
         if (widget.bytes.length > _rawRenderLimit)
@@ -362,8 +393,8 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
             '${describeBytes(widget.bytes.length)}. Copy and Save use the '
             'full body.',
           ),
-        HtkSelectableText(
-          clipped,
+        Text(
+          _clippedRawText,
           key: const ValueKey('body-pretty-text'),
           style: HtkType.dataStyle.copyWith(color: c.textPrimary, height: 1.5),
         ),
@@ -703,7 +734,7 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
     if (widget.bytes.isEmpty) return _EmptyBody(c);
     // A declared protobuf body that is actually text (or JSON) stays readable.
     if (isProbablyText(widget.bytes)) {
-      if (isJson(_rawText)) return _buildJson(c);
+      if (_jsonParse.valid) return _buildJson(c);
       return _buildText(c);
     }
 
@@ -745,7 +776,7 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
                 borderRadius: const BorderRadius.all(HtkRadius.panel),
                 border: Border.all(color: c.hairline),
               ),
-              child: HtkSelectableText(
+              child: Text(
                 transcript.isEmpty
                     ? '(empty ${_protoShortName(schema, protoMessage)})'
                     : transcript,
@@ -909,8 +940,8 @@ class _BodyInspectorViewState extends State<BodyInspectorView> {
       case _BodyMode.pretty:
         switch (_kind) {
           case BodyKind.json:
-            final pretty = prettyPrintJson(_rawText);
-            return pretty ?? _rawText;
+            final parsed = _jsonParse;
+            return parsed.valid ? prettyJson(parsed.value) : _rawText;
           case BodyKind.text:
           case BodyKind.html:
           case BodyKind.xml:
@@ -1156,7 +1187,7 @@ class _TruncationNote extends StatelessWidget {
     final c = HtkTheme.of(context).c;
     return Padding(
       padding: const EdgeInsets.only(bottom: HtkSpace.x2),
-      child: HtkSelectableText(
+      child: Text(
         message,
         key: const ValueKey('body-truncated'),
         style: HtkType.dataStyle.copyWith(color: c.warn, height: 1.4),
@@ -1193,7 +1224,7 @@ class _PreviewText extends StatelessWidget {
     final clipped = text.length > 6000
         ? '${text.substring(0, 6000)}\n… preview truncated'
         : text;
-    return HtkSelectableText(
+    return Text(
       clipped,
       style: HtkType.dataStyle.copyWith(color: c.textPrimary, height: 1.45),
     );
@@ -1215,7 +1246,7 @@ class _HexPreview extends StatelessWidget {
         borderRadius: const BorderRadius.all(HtkRadius.panel),
         border: Border.all(color: c.hairline),
       ),
-      child: HtkSelectableText(
+      child: Text(
         hexDump(bytes, maxBytes: 512),
         style: HtkType.dataStyle.copyWith(color: c.textSecondary, height: 1.4),
       ),
@@ -1227,54 +1258,230 @@ class _HexPreview extends StatelessWidget {
 // JSON tree
 // ---------------------------------------------------------------------------
 
-class _JsonNode extends StatefulWidget {
-  const _JsonNode({
-    required this.value,
-    required this.path,
-    required this.depth,
-    this.label,
-    this.initiallyExpanded = false,
-  });
+enum _JsonBodyStatus { empty, limited, invalid, tree }
 
+class _JsonBodyModel {
+  const _JsonBodyModel(this.status, {this.text, this.value});
+
+  final _JsonBodyStatus status;
+  final String? text;
   final Object? value;
-  final String path;
-  final int depth;
-  final String? label;
-  final bool initiallyExpanded;
-
-  @override
-  State<_JsonNode> createState() => _JsonNodeState();
 }
 
-class _JsonNodeState extends State<_JsonNode> {
-  late bool _expanded;
+enum _JsonRowKind { node, more, close }
+
+class _JsonRow {
+  const _JsonRow.node({
+    required this.depth,
+    required this.id,
+    required this.path,
+    required this.value,
+    required this.length,
+    required this.canExpand,
+    required this.expanded,
+    this.label,
+  }) : kind = _JsonRowKind.node,
+       hidden = 0,
+       closeText = null;
+
+  const _JsonRow.more({required this.depth, required this.hidden})
+    : kind = _JsonRowKind.more,
+      id = '',
+      path = '',
+      value = null,
+      length = 0,
+      canExpand = false,
+      expanded = false,
+      label = null,
+      closeText = null;
+
+  const _JsonRow.close({required this.depth, required String text})
+    : kind = _JsonRowKind.close,
+      id = '',
+      path = '',
+      value = null,
+      length = 0,
+      canExpand = false,
+      expanded = false,
+      label = null,
+      hidden = 0,
+      closeText = text;
+
+  final _JsonRowKind kind;
+  final int depth;
+  final String id;
+  final String path;
+  final Object? value;
+  final String? label;
+  final int length;
+  final bool canExpand;
+  final bool expanded;
+  final int hidden;
+  final String? closeText;
+}
+
+class _JsonTreeView extends StatefulWidget {
+  const _JsonTreeView({required this.value});
+
+  final Object? value;
 
   @override
-  void initState() {
-    super.initState();
-    _expanded = widget.initiallyExpanded;
+  State<_JsonTreeView> createState() => _JsonTreeViewState();
+}
+
+class _JsonTreeViewState extends State<_JsonTreeView> {
+  final Set<String> _expanded = {'root'};
+  List<_JsonRow>? _rows;
+
+  @override
+  void didUpdateWidget(_JsonTreeView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.value, widget.value)) {
+      _expanded
+        ..clear()
+        ..add('root');
+      _rows = null;
+    }
+  }
+
+  void _toggle(String id) {
+    setState(() {
+      if (!_expanded.remove(id)) _expanded.add(id);
+      _rows = null;
+    });
+  }
+
+  List<_JsonRow> _flatten() {
+    final rows = <_JsonRow>[];
+    _flattenNode(
+      value: widget.value,
+      id: 'root',
+      path: 'root',
+      depth: 0,
+      label: null,
+      rows: rows,
+    );
+    return rows;
+  }
+
+  void _flattenNode({
+    required Object? value,
+    required String id,
+    required String path,
+    required int depth,
+    required String? label,
+    required List<_JsonRow> rows,
+  }) {
+    final isMap = value is Map;
+    final isList = value is List;
+    final length = isMap
+        ? value.length
+        : isList
+        ? value.length
+        : 0;
+    final expanded = _expanded.contains(id);
+    final canExpand = (isMap || isList) && length > 0 && depth < _maxJsonDepth;
+    rows.add(
+      _JsonRow.node(
+        depth: depth,
+        id: id,
+        path: path,
+        value: value,
+        label: label,
+        length: length,
+        canExpand: canExpand,
+        expanded: expanded,
+      ),
+    );
+    if (!canExpand || !expanded) return;
+
+    final shown = length > _maxJsonChildren ? _maxJsonChildren : length;
+    var index = 0;
+    if (value is Map) {
+      for (final entry in value.entries) {
+        if (index >= shown) break;
+        final key = '${entry.key}';
+        _flattenNode(
+          value: entry.value,
+          id: '$id|k${key.length}:$key',
+          path: '$path/$key',
+          depth: depth + 1,
+          label: key,
+          rows: rows,
+        );
+        index++;
+      }
+    } else if (value is List) {
+      for (final item in value) {
+        if (index >= shown) break;
+        final key = '$index';
+        _flattenNode(
+          value: item,
+          id: '$id|i${key.length}:$key',
+          path: '$path/$key',
+          depth: depth + 1,
+          label: key,
+          rows: rows,
+        );
+        index++;
+      }
+    }
+
+    if (length > shown) {
+      rows.add(_JsonRow.more(depth: depth + 1, hidden: length - shown));
+    }
+    rows.add(_JsonRow.close(depth: depth + 1, text: isMap ? '}' : ']'));
   }
 
   @override
   Widget build(BuildContext context) {
     final c = HtkTheme.of(context).c;
-    final value = widget.value;
+    final rows = _rows ??= _flatten();
+    return ListView.builder(
+      padding: const EdgeInsets.all(HtkSpace.x3),
+      itemCount: rows.length,
+      itemBuilder: (context, index) => _buildRow(rows[index], c),
+    );
+  }
+
+  Widget _buildRow(_JsonRow row, HtkPalette c) {
+    final indent = Padding(
+      padding: EdgeInsets.only(left: 14.0 * row.depth),
+      child: _buildRowContent(row, c),
+    );
+    return indent;
+  }
+
+  Widget _buildRowContent(_JsonRow row, HtkPalette c) {
+    switch (row.kind) {
+      case _JsonRowKind.more:
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Text(
+            '… ${row.hidden} more',
+            style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+          ),
+        );
+      case _JsonRowKind.close:
+        return Text(
+          row.closeText ?? '',
+          style: HtkType.dataStyle.copyWith(color: c.textTertiary),
+        );
+      case _JsonRowKind.node:
+        break;
+    }
+
+    final value = row.value;
     final isMap = value is Map;
     final isList = value is List;
-    final entries = isMap
-        ? value.entries.toList(growable: false)
-        : isList
-        ? List.generate(value.length, (index) => index)
-        : const <Object>[];
-    final canExpand =
-        (isMap || isList) && entries.isNotEmpty && widget.depth < _maxJsonDepth;
-
-    final row = MouseRegion(
+    final isCollection = isMap || isList;
+    final canExpand = row.canExpand;
+    return MouseRegion(
       cursor: canExpand ? SystemMouseCursors.click : SystemMouseCursors.basic,
       child: GestureDetector(
-        key: canExpand ? ValueKey('json-toggle-${widget.path}') : null,
+        key: canExpand ? ValueKey('json-toggle-${row.path}') : null,
         behavior: HitTestBehavior.opaque,
-        onTap: canExpand ? () => setState(() => _expanded = !_expanded) : null,
+        onTap: canExpand ? () => _toggle(row.id) : null,
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 2),
           child: Row(
@@ -1283,13 +1490,13 @@ class _JsonNodeState extends State<_JsonNode> {
               SizedBox(
                 width: 14,
                 child: Text(
-                  canExpand ? (_expanded ? '▾' : '▸') : ' ',
+                  canExpand ? (row.expanded ? '▾' : '▸') : ' ',
                   style: HtkType.dataStyle.copyWith(color: c.textTertiary),
                 ),
               ),
-              if (widget.label != null) ...[
+              if (row.label != null) ...[
                 Text(
-                  jsonEncode(widget.label),
+                  jsonEncode(row.label),
                   style: HtkType.dataStyle.copyWith(
                     color: c.info,
                     fontWeight: FontWeight.w500,
@@ -1300,10 +1507,10 @@ class _JsonNodeState extends State<_JsonNode> {
                   style: HtkType.dataStyle.copyWith(color: c.textTertiary),
                 ),
               ],
-              if (isMap || isList)
+              if (isCollection)
                 Expanded(
                   child: Text(
-                    _collectionSummary(value, entries.length, _expanded),
+                    _collectionSummary(value, row.length, row.expanded),
                     style: HtkType.dataStyle.copyWith(
                       color: c.textSecondary,
                       height: 1.4,
@@ -1316,13 +1523,11 @@ class _JsonNodeState extends State<_JsonNode> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Flexible(
-                        child: IntrinsicWidth(
-                          child: HtkSelectableText(
-                            _scalarValue(value),
-                            style: HtkType.dataStyle.copyWith(
-                              color: c.textPrimary,
-                              height: 1.4,
-                            ),
+                        child: Text(
+                          _scalarValue(value),
+                          style: HtkType.dataStyle.copyWith(
+                            color: c.textPrimary,
+                            height: 1.4,
                           ),
                         ),
                       ),
@@ -1340,67 +1545,6 @@ class _JsonNodeState extends State<_JsonNode> {
           ),
         ),
       ),
-    );
-
-    if (!canExpand || !_expanded) return row;
-
-    final children = <Widget>[];
-    final shown = entries.length > _maxJsonChildren
-        ? _maxJsonChildren
-        : entries.length;
-    for (var i = 0; i < shown; i++) {
-      final entry = entries[i];
-      if (isMap) {
-        final mapEntry = entry as MapEntry;
-        children.add(
-          _JsonNode(
-            value: mapEntry.value,
-            path: '${widget.path}/${mapEntry.key}',
-            depth: widget.depth + 1,
-            label: '${mapEntry.key}',
-          ),
-        );
-      } else {
-        children.add(
-          _JsonNode(
-            value: (value as List)[entry as int],
-            path: '${widget.path}/$entry',
-            depth: widget.depth + 1,
-            label: '$entry',
-          ),
-        );
-      }
-    }
-    if (entries.length > shown) {
-      children.add(
-        Padding(
-          padding: const EdgeInsets.symmetric(vertical: 2),
-          child: Text(
-            '… ${entries.length - shown} more',
-            style: HtkType.dataStyle.copyWith(color: c.textTertiary),
-          ),
-        ),
-      );
-    }
-    children.add(
-      Text(
-        isMap ? '}' : ']',
-        style: HtkType.dataStyle.copyWith(color: c.textTertiary),
-      ),
-    );
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        row,
-        Padding(
-          padding: const EdgeInsets.only(left: 14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: children,
-          ),
-        ),
-      ],
     );
   }
 }
@@ -1488,7 +1632,7 @@ class _FormRow extends StatelessWidget {
         children: [
           SizedBox(
             width: 180,
-            child: HtkSelectableText(
+            child: Text(
               name,
               style: HtkType.dataStyle.copyWith(
                 color: c.textSecondary,
@@ -1497,7 +1641,7 @@ class _FormRow extends StatelessWidget {
             ),
           ),
           Expanded(
-            child: HtkSelectableText(
+            child: Text(
               value,
               style: HtkType.dataStyle.copyWith(
                 color: c.textPrimary,
@@ -1603,7 +1747,7 @@ class _MultipartPartCard extends StatelessWidget {
                   children: [
                     SizedBox(
                       width: 150,
-                      child: HtkSelectableText(
+                      child: Text(
                         entry.key,
                         style: HtkType.dataStyle.copyWith(
                           color: c.textTertiary,
@@ -1611,7 +1755,7 @@ class _MultipartPartCard extends StatelessWidget {
                       ),
                     ),
                     Expanded(
-                      child: HtkSelectableText(
+                      child: Text(
                         entry.value,
                         style: HtkType.dataStyle.copyWith(
                           color: c.textSecondary,
@@ -1630,7 +1774,7 @@ class _MultipartPartCard extends StatelessWidget {
                 color: c.canvas,
                 borderRadius: const BorderRadius.all(HtkRadius.control),
               ),
-              child: HtkSelectableText(
+              child: Text(
                 preview,
                 style: HtkType.dataStyle.copyWith(
                   color: c.textPrimary,
@@ -1653,7 +1797,7 @@ class _MultipartPartCard extends StatelessWidget {
                     style: HtkType.dataStyle.copyWith(color: c.warn),
                   ),
                   const SizedBox(height: HtkSpace.x1),
-                  HtkSelectableText(
+                  Text(
                     hexDump(part.body, maxBytes: 256),
                     style: HtkType.dataStyle.copyWith(
                       color: c.textSecondary,
@@ -1715,8 +1859,9 @@ class _GrpcMessageCard extends StatelessWidget {
             allowMalformed: true,
           )
         : null;
-    final isJsonPayload = text != null && isJson(text);
-    final pretty = isJsonPayload ? prettyPrintJson(text) : null;
+    final decodedJson = text == null ? null : tryDecodeJson(text);
+    final isJsonPayload = decodedJson?.valid ?? false;
+    final pretty = isJsonPayload ? prettyJson(decodedJson!.value) : null;
 
     ProtobufDecode? protobuf;
     final decompressedOrPlain = !message.compressed || message.decompressed;
@@ -1820,7 +1965,7 @@ class _GrpcMessageCard extends StatelessWidget {
               borderRadius: const BorderRadius.all(HtkRadius.control),
             ),
             child: transcript != null
-                ? HtkSelectableText(
+                ? Text(
                     transcript.isEmpty
                         ? '(empty ${schemaLabel ?? 'message'})'
                         : transcript,
@@ -1835,7 +1980,7 @@ class _GrpcMessageCard extends StatelessWidget {
                     fields: protobuf.fields,
                     path: pathPrefix ?? 'grpc-$index',
                   )
-                : HtkSelectableText(
+                : Text(
                     preview ?? hexDump(body, maxBytes: _grpcPreviewLimit),
                     style: HtkType.dataStyle.copyWith(
                       color: c.textPrimary,
@@ -1906,13 +2051,13 @@ class _GrpcTrailersCard extends StatelessWidget {
                 children: [
                   SizedBox(
                     width: 160,
-                    child: HtkSelectableText(
+                    child: Text(
                       entry.key,
                       style: HtkType.dataStyle.copyWith(color: c.textTertiary),
                     ),
                   ),
                   Expanded(
-                    child: HtkSelectableText(
+                    child: Text(
                       entry.value,
                       style: HtkType.dataStyle.copyWith(
                         color: c.textPrimary,
@@ -2044,7 +2189,7 @@ class _WireFieldNodeState extends State<_WireFieldNode> {
   Widget _wireValue(ProtobufField field, HtkPalette c) {
     final style = HtkType.dataStyle.copyWith(color: c.textPrimary, height: 1.4);
     if (field.varint != null) {
-      return HtkSelectableText(
+      return Text(
         '${_unsignedDecimal(field.varint!, 64)}'
         '  ${_unsignedHex(field.varint!, 64)}',
         style: style,
@@ -2052,7 +2197,7 @@ class _WireFieldNodeState extends State<_WireFieldNode> {
     }
     if (field.fixed != null) {
       final bits = field.wireType == 1 ? 64 : 32;
-      return HtkSelectableText(
+      return Text(
         '${_unsignedHex(field.fixed!, bits)}'
         '  ${_unsignedDecimal(field.fixed!, bits)}',
         style: style,
@@ -2063,18 +2208,18 @@ class _WireFieldNodeState extends State<_WireFieldNode> {
       final clipped = text.length > _maxScalarChars
           ? '${text.substring(0, _maxScalarChars)}…'
           : text;
-      return HtkSelectableText(jsonEncode(clipped), style: style);
+      return Text(jsonEncode(clipped), style: style);
     }
     if (field.message != null) {
       final count = field.message!.length;
-      return HtkSelectableText(
+      return Text(
         'message · $count ${count == 1 ? 'field' : 'fields'}'
         '${field.truncated ? ' · truncated' : ''}',
         style: HtkType.dataStyle.copyWith(color: c.textSecondary, height: 1.4),
       );
     }
     final bytes = field.bytes ?? Uint8List(0);
-    return HtkSelectableText(
+    return Text(
       bytes.isEmpty
           ? '(empty)'
           : '${_compactHex(bytes)}${field.truncated ? ' · truncated' : ''}',
