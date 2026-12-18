@@ -3,7 +3,21 @@ library;
 
 import 'dart:convert';
 
-enum ApiImportFormat { postman, openapi, httpFile, insomnia }
+import 'bruno_import.dart';
+import 'curl_import.dart';
+import 'har_collection_import.dart';
+import 'requestly_import.dart';
+
+enum ApiImportFormat {
+  postman,
+  openapi,
+  httpFile,
+  insomnia,
+  curl,
+  har,
+  bruno,
+  requestly,
+}
 
 /// Detect a supported API collection/spec format from pasted text.
 ///
@@ -21,6 +35,10 @@ ApiImportFormat? detectApiImportFormat(String source) {
       return null;
     }
     if (decoded is! Map) return null;
+    if (looksLikeRequestlyDocument(trimmed)) {
+      return ApiImportFormat.requestly;
+    }
+    if (looksLikeHarDocument(trimmed)) return ApiImportFormat.har;
     final map = Map<String, dynamic>.from(decoded);
     final type = '${map['_type'] ?? ''}'.toLowerCase();
     if (type == 'export' || type == 'workspace') {
@@ -55,6 +73,9 @@ ApiImportFormat? detectApiImportFormat(String source) {
   if (RegExp(r'^(openapi|swagger)\s*:', multiLine: true).hasMatch(trimmed)) {
     return ApiImportFormat.openapi;
   }
+  if (looksLikeBrunoDocument(trimmed)) {
+    return ApiImportFormat.bruno;
+  }
   if (trimmed.contains('###') ||
       RegExp(
         r'^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\S+',
@@ -62,6 +83,9 @@ ApiImportFormat? detectApiImportFormat(String source) {
         caseSensitive: false,
       ).hasMatch(trimmed)) {
     return ApiImportFormat.httpFile;
+  }
+  if (looksLikeCurlDocument(trimmed)) {
+    return ApiImportFormat.curl;
   }
   return null;
 }

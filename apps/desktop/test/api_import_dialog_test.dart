@@ -7,6 +7,7 @@ import 'package:htk_desktop/design/text_field.dart';
 import 'package:htk_desktop/design/tokens.dart';
 import 'package:htk_desktop/screens/api_import_dialog.dart';
 import 'package:htk_desktop/src/api/api_environment_store.dart';
+import 'package:htk_desktop/src/api/api_models.dart';
 import 'package:htk_desktop/src/api/api_workspace.dart';
 
 const String _openApiYaml = '''
@@ -26,6 +27,90 @@ paths:
       responses:
         200:
           description: ok
+''';
+
+const String _harDocument = '''
+{
+  "log": {
+    "version": "1.2",
+    "creator": {"name": "DevTools", "version": "1.0"},
+    "entries": [
+      {
+        "startedDateTime": "2026-01-01T00:00:00.000Z",
+        "time": 12,
+        "request": {
+          "method": "GET",
+          "url": "https://api.test/ping",
+          "httpVersion": "HTTP/1.1",
+          "headers": [],
+          "queryString": [],
+          "headersSize": -1,
+          "bodySize": 0
+        },
+        "response": {
+          "status": 200,
+          "statusText": "OK",
+          "httpVersion": "HTTP/1.1",
+          "headers": [],
+          "content": {"size": 0, "mimeType": "application/json"},
+          "redirectURL": "",
+          "headersSize": -1,
+          "bodySize": 0
+        },
+        "cache": {},
+        "timings": {"send": 0, "wait": 0, "receive": 0}
+      }
+    ]
+  }
+}
+''';
+
+const String _brunoDocument = '''
+meta {
+  name: Ping
+  type: http
+  seq: 1
+}
+
+get {
+  url: https://api.test/ping
+  body: none
+  auth: none
+}
+''';
+
+const String _requestlyDocument = '''
+{
+  "meta": {"version": "1.1.0"},
+  "records": [
+    {
+      "id": "col_1",
+      "name": "Payments",
+      "type": "collection",
+      "parentId": null,
+      "deleted": false,
+      "data": {}
+    },
+    {
+      "id": "req_1",
+      "name": "Create payment",
+      "type": "api",
+      "parentId": "col_1",
+      "deleted": false,
+      "data": {
+        "type": "http",
+        "request": {
+          "url": "https://api.test/payments",
+          "method": "POST",
+          "headers": [],
+          "queryParams": [],
+          "contentType": "json",
+          "body": {"contentType": "json", "raw": "{\\"amount\\":10}"}
+        }
+      }
+    }
+  ]
+}
 ''';
 
 Future<ApiWorkspaceController> _controller() async {
@@ -121,12 +206,20 @@ void main() {
         'openapi',
         'httpFile',
         'insomnia',
+        'curl',
+        'har',
+        'bruno',
+        'requestly',
       ]) {
         expect(
           find.byKey(ValueKey('api-import-format-option-$name')),
           findsOneWidget,
         );
       }
+      expect(
+        find.text('Requestly API Client .requestly.json export'),
+        findsOneWidget,
+      );
       await tester.tap(
         find.byKey(const ValueKey('api-import-format-option-postman')),
       );
@@ -438,5 +531,195 @@ void main() {
     expect(error, contains('Format mismatch'));
     expect(error, contains('OpenAPI 3 (JSON/YAML) was selected'));
     expect(error, contains('Postman collection'));
+  });
+
+  testWidgets('format dropdown labels cURL, HAR and Bruno choices', (
+    tester,
+  ) async {
+    final controller = await _controller();
+    await _pumpDialog(tester, controller);
+
+    for (final (name, label) in [
+      ('curl', 'cURL command'),
+      ('har', 'HAR 1.2 export'),
+      ('bruno', 'Bruno request'),
+      ('requestly', 'Requestly export'),
+    ]) {
+      await _selectFormat(tester, name);
+      expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('api-import-format-label')))
+            .data,
+        label,
+      );
+    }
+  });
+
+  testWidgets('auto-detect imports a single-line cURL command', (tester) async {
+    final controller = await _controller();
+    var closed = 0;
+    await _pumpDialog(tester, controller, onClosed: () => closed++);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('api-import-source')),
+      "curl -X POST https://api.test/payments -H 'Content-Type: application/json' -d '{\"amount\": 10}'",
+    );
+    await tester.tap(find.byKey(const ValueKey('api-import-submit')));
+    await tester.idle();
+    await tester.pump();
+    await tester.pump();
+
+    expect(closed, 1);
+    expect(find.byKey(const ValueKey('api-import-dialog')), findsNothing);
+    expect(controller.collections, hasLength(1));
+    expect(controller.collections.single.requests, hasLength(1));
+    final request = controller.collections.single.requests.single;
+    expect(request.spec.method, 'POST');
+    expect(request.spec.url, 'https://api.test/payments');
+  });
+
+  testWidgets('selecting cURL format imports with a collection name', (
+    tester,
+  ) async {
+    final controller = await _controller();
+    var closed = 0;
+    await _pumpDialog(tester, controller, onClosed: () => closed++);
+    await _selectFormat(tester, 'curl');
+
+    await tester.enterText(
+      find.byKey(const ValueKey('api-import-source')),
+      'curl https://api.test/ping',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('api-import-name')),
+      'Ping collection',
+    );
+    await tester.tap(find.byKey(const ValueKey('api-import-submit')));
+    await tester.idle();
+    await tester.pump();
+    await tester.pump();
+
+    expect(closed, 1);
+    expect(controller.collections.single.name, 'Ping collection');
+    expect(
+      controller.collections.single.requests.single.spec.url,
+      'https://api.test/ping',
+    );
+  });
+
+  testWidgets('auto-detect imports a HAR export', (tester) async {
+    final controller = await _controller();
+    var closed = 0;
+    await _pumpDialog(tester, controller, onClosed: () => closed++);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('api-import-source')),
+      _harDocument,
+    );
+    await tester.tap(find.byKey(const ValueKey('api-import-submit')));
+    await tester.idle();
+    await tester.pump();
+    await tester.pump();
+
+    expect(closed, 1);
+    expect(controller.collections, hasLength(1));
+    final request = controller.collections.single.requests.single;
+    expect(request.spec.method, 'GET');
+    expect(request.spec.url, 'https://api.test/ping');
+  });
+
+  testWidgets('auto-detect imports a Bruno .bru request', (tester) async {
+    final controller = await _controller();
+    var closed = 0;
+    await _pumpDialog(tester, controller, onClosed: () => closed++);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('api-import-source')),
+      _brunoDocument,
+    );
+    await tester.tap(find.byKey(const ValueKey('api-import-submit')));
+    await tester.idle();
+    await tester.pump();
+    await tester.pump();
+
+    expect(closed, 1);
+    expect(controller.collections, hasLength(1));
+    final request = controller.collections.single.requests.single;
+    expect(request.spec.method, 'GET');
+    expect(request.spec.url, 'https://api.test/ping');
+  });
+
+  testWidgets('auto-detect imports a Requestly export', (tester) async {
+    final controller = await _controller();
+    var closed = 0;
+    await _pumpDialog(tester, controller, onClosed: () => closed++);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('api-import-source')),
+      _requestlyDocument,
+    );
+    await tester.tap(find.byKey(const ValueKey('api-import-submit')));
+    await tester.idle();
+    await tester.pump();
+    await tester.pump();
+
+    expect(closed, 1);
+    expect(find.byKey(const ValueKey('api-import-dialog')), findsNothing);
+    expect(controller.collections, hasLength(1));
+    final collection = controller.collections.single;
+    expect(collection.name, 'Payments');
+    expect(collection.requests.single.name, 'Create payment');
+    expect(collection.requests.single.spec.method, 'POST');
+    expect(collection.requests.single.spec.url, 'https://api.test/payments');
+    expect(collection.requests.single.spec.body.mode, ApiBodyMode.json);
+  });
+
+  testWidgets('selecting Requestly format imports with a collection name', (
+    tester,
+  ) async {
+    final controller = await _controller();
+    var closed = 0;
+    await _pumpDialog(tester, controller, onClosed: () => closed++);
+    await _selectFormat(tester, 'requestly');
+
+    await tester.enterText(
+      find.byKey(const ValueKey('api-import-source')),
+      _requestlyDocument,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('api-import-name')),
+      'Renamed Requestly',
+    );
+    await tester.tap(find.byKey(const ValueKey('api-import-submit')));
+    await tester.idle();
+    await tester.pump();
+    await tester.pump();
+
+    expect(closed, 1);
+    expect(controller.collections.single.name, 'Renamed Requestly');
+  });
+
+  testWidgets('selecting HAR for a cURL command reports the new labels', (
+    tester,
+  ) async {
+    final controller = await _controller();
+    await _pumpDialog(tester, controller);
+    await _selectFormat(tester, 'har');
+
+    await tester.enterText(
+      find.byKey(const ValueKey('api-import-source')),
+      'curl https://api.test/ping',
+    );
+    await tester.tap(find.byKey(const ValueKey('api-import-submit')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('api-import-dialog')), findsOneWidget);
+    final error = tester
+        .widget<Text>(find.byKey(const ValueKey('api-import-error')))
+        .data!;
+    expect(error, contains('Format mismatch'));
+    expect(error, contains('HAR 1.2 export was selected'));
+    expect(error, contains('cURL command'));
   });
 }

@@ -3,6 +3,27 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.27] — 2026-12-19
+
+### Desktop
+
+- **Expanded API import formats:** the unified API Import dialog and
+  auto-detect now also accept:
+  - **Requestly export** (`.requestly.json`, current v1.1.0 and legacy v1.0.0;
+    HTTP/GraphQL requests, collections/folders, params, headers, auth, bodies
+    and schema URLs; unsupported request kinds/examples are reported as
+    warnings),
+  - **cURL** commands (multiple commands, headers, data/JSON, multipart forms,
+    auth, cookies, query mode, files),
+  - **HAR 1.2** exports (requests become API collection requests with params,
+    headers, cookies and JSON/form/multipart bodies),
+  - **Bruno** `.bru` request files and OpenCollection `.yml`/`.yaml` request
+    files.
+- **Intentionally skipped importers:** **gRPCurl** and **SoapUI/WSDL** are not
+  offered because our API collection model does not store gRPC or SOAP/WSDL
+  requests; adding them would create non-working toasts rather than usable
+  requests.
+
 ## [0.10.26] — 2026-12-19
 
 ### Desktop

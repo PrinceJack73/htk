@@ -1,7 +1,7 @@
 /// Unified API collection import dialog.
 ///
-/// One modal handles Postman, OpenAPI 3 (JSON/YAML), `.http` and Insomnia
-/// imports. The Format list defaults to Auto-detect; a file can be pasted,
+/// One modal handles Postman, OpenAPI 3 (JSON/YAML), `.http`, Insomnia, cURL,
+/// HAR, Bruno and Requestly exports. The Format list defaults to Auto-detect; a file can be pasted,
 /// typed as a path, chosen through the native file picker, or dragged onto the
 /// app window. Choosing or dropping a file imports it immediately and reports
 /// a clear mismatch when the selected format does not match the content.
@@ -22,7 +22,17 @@ import '../src/api/import_detect.dart';
 import '../src/api/openapi.dart';
 import '../src/platform/native_file_bridge.dart';
 
-enum ApiImportChoice { auto, postman, openapi, httpFile, insomnia }
+enum ApiImportChoice {
+  auto,
+  postman,
+  openapi,
+  httpFile,
+  insomnia,
+  curl,
+  har,
+  bruno,
+  requestly,
+}
 
 extension ApiImportChoiceInfo on ApiImportChoice {
   String get label => switch (this) {
@@ -31,6 +41,10 @@ extension ApiImportChoiceInfo on ApiImportChoice {
     ApiImportChoice.openapi => 'OpenAPI 3 (JSON/YAML)',
     ApiImportChoice.httpFile => '.http file',
     ApiImportChoice.insomnia => 'Insomnia export',
+    ApiImportChoice.curl => 'cURL command',
+    ApiImportChoice.har => 'HAR 1.2 export',
+    ApiImportChoice.bruno => 'Bruno request',
+    ApiImportChoice.requestly => 'Requestly export',
   };
 
   String get description => switch (this) {
@@ -40,6 +54,11 @@ extension ApiImportChoiceInfo on ApiImportChoice {
     ApiImportChoice.openapi => 'OpenAPI 3.0 or 3.1 JSON/YAML document',
     ApiImportChoice.httpFile => 'JetBrains / VS Code .http request file',
     ApiImportChoice.insomnia => 'Insomnia v4 JSON export',
+    ApiImportChoice.curl => 'One or more curl commands or a shell file path',
+    ApiImportChoice.har =>
+      'Browser DevTools HAR export imported as API requests',
+    ApiImportChoice.bruno => 'Bruno .bru file or OpenCollection YAML request',
+    ApiImportChoice.requestly => 'Requestly API Client .requestly.json export',
   };
 
   ApiImportFormat? get format => switch (this) {
@@ -48,14 +67,32 @@ extension ApiImportChoiceInfo on ApiImportChoice {
     ApiImportChoice.openapi => ApiImportFormat.openapi,
     ApiImportChoice.httpFile => ApiImportFormat.httpFile,
     ApiImportChoice.insomnia => ApiImportFormat.insomnia,
+    ApiImportChoice.curl => ApiImportFormat.curl,
+    ApiImportChoice.har => ApiImportFormat.har,
+    ApiImportChoice.bruno => ApiImportFormat.bruno,
+    ApiImportChoice.requestly => ApiImportFormat.requestly,
   };
 
   List<String> get extensions => switch (this) {
-    ApiImportChoice.auto => const ['json', 'yaml', 'yml', 'http', 'rest'],
+    ApiImportChoice.auto => const [
+      'json',
+      'yaml',
+      'yml',
+      'http',
+      'rest',
+      'har',
+      'bru',
+      'sh',
+      'curl',
+    ],
     ApiImportChoice.postman => const ['json'],
     ApiImportChoice.openapi => const ['json', 'yaml', 'yml'],
     ApiImportChoice.httpFile => const ['http', 'rest'],
     ApiImportChoice.insomnia => const ['json'],
+    ApiImportChoice.curl => const ['sh', 'curl', 'txt'],
+    ApiImportChoice.har => const ['har', 'json'],
+    ApiImportChoice.bruno => const ['bru', 'yml', 'yaml'],
+    ApiImportChoice.requestly => const ['json'],
   };
 }
 
@@ -64,6 +101,10 @@ String _formatLabel(ApiImportFormat format) => switch (format) {
   ApiImportFormat.openapi => 'OpenAPI 3 (JSON/YAML)',
   ApiImportFormat.httpFile => '.http file',
   ApiImportFormat.insomnia => 'Insomnia export',
+  ApiImportFormat.curl => 'cURL command',
+  ApiImportFormat.har => 'HAR 1.2 export',
+  ApiImportFormat.bruno => 'Bruno request',
+  ApiImportFormat.requestly => 'Requestly export',
 };
 
 class ApiImportDialog extends StatefulWidget {
@@ -243,6 +284,9 @@ class _ApiImportDialogState extends State<ApiImportDialog> {
     ).hasMatch(trimmed)) {
       return true;
     }
+    if (RegExp(r'^curl(?:\.exe)?\s+', caseSensitive: false).hasMatch(trimmed)) {
+      return true;
+    }
     return false;
   }
 
@@ -302,7 +346,8 @@ class _ApiImportDialogState extends State<ApiImportDialog> {
         if (detected == null) {
           throw const FormatException(
             'Could not detect the import format. Choose Postman, OpenAPI 3, '
-            '.http or Insomnia in the Format list.',
+            '.http, Insomnia, cURL, HAR, Bruno or Requestly in the Format '
+            'list.',
           );
         }
         target = detected;
@@ -338,6 +383,26 @@ class _ApiImportDialogState extends State<ApiImportDialog> {
           );
         case ApiImportFormat.insomnia:
           await widget.controller.importInsomnia(
+            input.content,
+            name: collectionName,
+          );
+        case ApiImportFormat.curl:
+          await widget.controller.importCurl(
+            input.content,
+            name: collectionName,
+          );
+        case ApiImportFormat.har:
+          await widget.controller.importHarCollection(
+            input.content,
+            name: collectionName,
+          );
+        case ApiImportFormat.bruno:
+          await widget.controller.importBruno(
+            input.content,
+            name: collectionName,
+          );
+        case ApiImportFormat.requestly:
+          await widget.controller.importRequestly(
             input.content,
             name: collectionName,
           );
@@ -411,8 +476,9 @@ class _ApiImportDialogState extends State<ApiImportDialog> {
                       const SizedBox(height: 4),
                       Text(
                         'Import a Postman collection, OpenAPI 3 spec, .http '
-                        'file or Insomnia export. Paste a document, choose a '
-                        'file, or drag and drop it here.',
+                        'file, Insomnia export, cURL command, HAR export, '
+                        'Bruno request or Requestly export. Paste a document, '
+                        'choose a file, or drag and drop it here.',
                         style: HtkType.body.copyWith(color: c.textSecondary),
                       ),
                       const SizedBox(height: HtkSpace.x4),
@@ -675,7 +741,7 @@ class _ApiImportDialogState extends State<ApiImportDialog> {
       child: HtkTextField(
         key: const ValueKey('api-import-source'),
         controller: _source,
-        placeholder: 'Paste a Postman, OpenAPI, Insomnia or .http document, or a file path',
+        placeholder: 'Paste a Postman, OpenAPI, .http, Insomnia, cURL, HAR, Bruno or Requestly document, or a file path',
         maxLines: 8,
         minHeight: 168,
         style: HtkType.dataStyle.copyWith(color: c.textPrimary),

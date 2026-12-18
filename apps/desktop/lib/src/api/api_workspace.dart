@@ -23,6 +23,10 @@ import 'api_runner.dart';
 import '../graphql/query_validation.dart';
 import '../graphql/schema.dart';
 import 'assertions.dart';
+import 'bruno_import.dart';
+import 'curl_import.dart';
+import 'har_collection_import.dart' as har_import;
+import 'requestly_import.dart' as requestly_import;
 import 'api_models.dart';
 import 'api_oauth.dart';
 import 'api_secrets.dart';
@@ -2538,6 +2542,203 @@ class ApiWorkspaceController extends ChangeNotifier {
     } else {
       importWarnings = [
         ...result.warnings,
+        'Offline: the imported collection is local until the daemon reconnects.',
+      ];
+      _notify(builder: false, response: false, sidebar: true);
+    }
+    return importWarnings;
+  }
+
+  /// Import one or more cURL commands from pasted text or a shell file path.
+  Future<List<String>> importCurl(String source, {String? name}) async {
+    final trimmed = source.trim();
+    if (trimmed.isEmpty) {
+      throw const FormatException('Paste a cURL command or a path to one.');
+    }
+    final isDocument = looksLikeCurlDocument(trimmed);
+    final document = isDocument ? source : _readImportFile(trimmed);
+    final result = importCurlCommands(
+      document,
+      fallbackName: _importCollectionName(
+        trimmed,
+        isDocument: isDocument,
+        name: name,
+        fallbackName: defaultCurlCollectionName,
+        extensions: const ['sh', 'curl', 'txt'],
+      ),
+    );
+    final override = name?.trim();
+    if (override != null && override.isNotEmpty) {
+      result.collection.name = override;
+    }
+    return _addImportedCollection(result.collection, result.warnings);
+  }
+
+  /// Import a HAR 1.2 export from pasted JSON or a file path.
+  Future<List<String>> importHarCollection(
+    String source, {
+    String? name,
+  }) async {
+    final trimmed = source.trim();
+    if (trimmed.isEmpty) {
+      throw const FormatException('Paste a HAR export or a path to one.');
+    }
+    final isDocument = har_import.looksLikeHarDocument(trimmed);
+    final document = isDocument ? source : _readImportFile(trimmed);
+    final result = har_import.importHarCollection(
+      document,
+      fallbackName: _importCollectionName(
+        trimmed,
+        isDocument: isDocument,
+        name: name,
+        fallbackName: har_import.defaultHarCollectionName,
+        extensions: const ['har', 'json'],
+      ),
+    );
+    final override = name?.trim();
+    if (override != null && override.isNotEmpty) {
+      result.collection.name = override;
+    }
+    return _addImportedCollection(result.collection, result.warnings);
+  }
+
+  /// Import a Bruno `.bru` file or OpenCollection YAML from pasted text/path.
+  Future<List<String>> importBruno(String source, {String? name}) async {
+    final trimmed = source.trim();
+    if (trimmed.isEmpty) {
+      throw const FormatException('Paste a Bruno request or a path to one.');
+    }
+    final isDocument = looksLikeBrunoDocument(trimmed);
+    final document = isDocument ? source : _readImportFile(trimmed);
+    final result = importBrunoRequest(
+      document,
+      fallbackName: _importCollectionName(
+        trimmed,
+        isDocument: isDocument,
+        name: name,
+        fallbackName: defaultBrunoCollectionName,
+        extensions: const ['bru', 'yml', 'yaml'],
+      ),
+    );
+    final override = name?.trim();
+    if (override != null && override.isNotEmpty) {
+      result.collection.name = override;
+    }
+    return _addImportedCollection(result.collection, result.warnings);
+  }
+
+  /// Import a Requestly API Client JSON export from pasted text or a path.
+  ///
+  /// Every root collection in the export is appended to the workspace. Nested
+  /// Requestly collections become folders, and unsupported request types or
+  /// body/script features are reported through [importWarnings].
+  Future<List<String>> importRequestly(String source, {String? name}) async {
+    final trimmed = source.trim();
+    if (trimmed.isEmpty) {
+      throw const FormatException('Paste a Requestly export or a path.');
+    }
+    final isDocument =
+        requestly_import.looksLikeRequestlyDocument(trimmed) ||
+        trimmed.startsWith('{') ||
+        trimmed.startsWith('[');
+    final document = isDocument ? source : _readImportFile(trimmed);
+    final result = requestly_import.importRequestly(
+      document,
+      fallbackName: requestly_import.defaultRequestlyCollectionName,
+    );
+    final warnings = [...result.warnings];
+    final override = name?.trim();
+    if (override != null && override.isNotEmpty) {
+      result.collections.first.name = override;
+      if (result.collections.length > 1) {
+        warnings.add(
+          'Collection name "$override" was applied only to the first of '
+          '${result.collections.length} imported collections.',
+        );
+      }
+    }
+    collections = [...collections, ...result.collections];
+    _collectionVersion++;
+    _previewRevision++;
+    _invalidateStoredRequestCaches();
+    for (final collection in result.collections) {
+      _savedJson.remove(collection.id);
+    }
+    selectedCollectionId = result.collections.first.id;
+    selectedRequestId = null;
+    selectedFolderId = null;
+    importWarnings = warnings;
+    _notify();
+    if (connected) {
+      for (final collection in result.collections) {
+        await saveCollection(collection);
+      }
+    } else {
+      importWarnings = [
+        ...warnings,
+        'Offline: the imported collection is local until the daemon reconnects.',
+      ];
+      _notify(builder: false, response: false, sidebar: true);
+    }
+    return importWarnings;
+  }
+
+  static String _readImportFile(String path) {
+    final file = File(path);
+    if (!file.existsSync()) {
+      throw FormatException('File not found: $path');
+    }
+    try {
+      return file.readAsStringSync();
+    } catch (error) {
+      throw FormatException('Could not read "$path": $error');
+    }
+  }
+
+  static String _importCollectionName(
+    String source, {
+    required bool isDocument,
+    required String fallbackName,
+    required List<String> extensions,
+    String? name,
+  }) {
+    final override = name?.trim();
+    if (override != null && override.isNotEmpty) return override;
+    if (!isDocument) {
+      final fileName = source.split(Platform.pathSeparator).last;
+      final dot = fileName.lastIndexOf('.');
+      if (dot > 0) {
+        final extension = fileName.substring(dot + 1).toLowerCase();
+        if (extensions.contains(extension)) {
+          final stem = fileName.substring(0, dot).trim();
+          if (stem.isNotEmpty) return stem;
+        }
+      }
+      final trimmedFile = fileName.trim();
+      if (trimmedFile.isNotEmpty) return trimmedFile;
+    }
+    return fallbackName;
+  }
+
+  Future<List<String>> _addImportedCollection(
+    ApiCollection collection,
+    List<String> warnings,
+  ) async {
+    collections = [...collections, collection];
+    _collectionVersion++;
+    _previewRevision++;
+    _invalidateStoredRequestCaches();
+    _savedJson.remove(collection.id);
+    selectedCollectionId = collection.id;
+    selectedRequestId = null;
+    selectedFolderId = null;
+    importWarnings = warnings;
+    _notify();
+    if (connected) {
+      await saveCollection(collection);
+    } else {
+      importWarnings = [
+        ...warnings,
         'Offline: the imported collection is local until the daemon reconnects.',
       ];
       _notify(builder: false, response: false, sidebar: true);
