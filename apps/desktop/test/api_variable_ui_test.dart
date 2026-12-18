@@ -277,13 +277,70 @@ void main() {
       tester,
       _caretCenter(tester, const ValueKey('api-url'), 4),
     );
+    expect(find.byKey(const ValueKey('api-variable-picker')), findsOneWidget);
     expect(find.text('baseUrl = https://api.test'), findsOneWidget);
     expect(find.textContaining('Environment “Local”'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('api-variable-option-baseUrl')),
+      findsOneWidget,
+    );
 
     // Editing hides the bubble immediately.
     await tester.enterText(find.byKey(const ValueKey('api-url')), 'x');
     await tester.pump();
+    expect(find.byKey(const ValueKey('api-variable-picker')), findsNothing);
     expect(find.text('baseUrl = https://api.test'), findsNothing);
+    await gesture.removePointer();
+  });
+
+  testWidgets('hover lists all variables and clicking one switches the token', (
+    tester,
+  ) async {
+    final client = _FakeApiClient(collections: [_seedCollection()]);
+    final controller = await _controller(
+      tester,
+      client,
+      environment: [
+        ApiVariable(key: 'baseUrl', value: 'https://api.test'),
+        ApiVariable(key: 'altBase', value: 'https://alt.test'),
+      ],
+    );
+    _openRequest(controller);
+    await _pump(tester, _page(controller));
+
+    final gesture = await _hover(
+      tester,
+      _caretCenter(tester, const ValueKey('api-url'), 4),
+    );
+    expect(
+      find.byKey(const ValueKey('api-variable-option-baseUrl')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('api-variable-option-altBase')),
+      findsOneWidget,
+    );
+    expect(find.text('altBase = https://alt.test'), findsOneWidget);
+
+    // Moving into the popup keeps it open long enough to pick a row.
+    final option = find.byKey(const ValueKey('api-variable-option-altBase'));
+    final center = tester.getCenter(option);
+    await gesture.moveTo(center);
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('api-variable-picker')), findsOneWidget);
+
+    await tester.tap(option);
+    await tester.pump();
+    expect(controller.selectedDraft!.spec.url, '{{altBase}}/v1');
+    expect(
+      tester
+          .widget<HtkTextField>(find.byKey(const ValueKey('api-url')))
+          .controller
+          .text,
+      '{{altBase}}/v1',
+    );
+    expect(find.byKey(const ValueKey('api-variable-picker')), findsNothing);
     await gesture.removePointer();
   });
 
@@ -320,7 +377,10 @@ void main() {
     await tester.pump();
     expect(find.text('missing'), findsOneWidget);
     expect(find.text('Undefined variable'), findsOneWidget);
-    expect(find.text('token = $apiSecretMask'), findsNothing);
+    // The list stays available while hovering the undefined token, with the
+    // secret still masked.
+    expect(find.text('token = $apiSecretMask'), findsOneWidget);
+    expect(find.textContaining('s3cret'), findsNothing);
     await gesture.removePointer();
   });
 

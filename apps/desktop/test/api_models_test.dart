@@ -227,6 +227,46 @@ void main() {
       expect(mergeUrlParams(base, params), 'https://api.test/p?a=1#frag');
     });
 
+    test('paths keep query rows and tolerate repeated names', () {
+      final (base, params) = splitUrlQuery('https://api.test/p?a=1&a=2');
+      expect(base, 'https://api.test/p');
+      expect(params.map((p) => p.value), ['1', '2']);
+    });
+
+    test('request documentation round-trips and stays out of sends', () {
+      final request = ApiRequest(
+        id: 'req_docs',
+        name: 'List pets',
+        documentation: {
+          'summary': 'List pets',
+          'operationId': 'listPets',
+          'responses': {
+            '200': {
+              'description': 'ok',
+              'content': {
+                'application/json': {
+                  'schema': {
+                    'type': 'object',
+                    'properties': {
+                      'success': {'type': 'boolean'},
+                    },
+                  },
+                },
+              },
+            },
+          },
+          'x-ai-tool': 'list_pets',
+        },
+      );
+      final json = request.toJson();
+      expect(json['documentation'], isA<Map>());
+      expect((json['documentation'] as Map)['x-ai-tool'], 'list_pets');
+      final restored = ApiRequest.fromJson(json);
+      expect(restored.documentation, json['documentation']);
+      expect(restored.copy().documentation, json['documentation']);
+      expect(request.toSendJson().containsKey('documentation'), isFalse);
+    });
+
     test('keeps {{variables}} readable', () {
       expect(
         mergeUrlParams('{{baseUrl}}/v1', [

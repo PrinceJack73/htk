@@ -27,7 +27,8 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
-  SetChildContent(flutter_controller_->view()->GetNativeWindow());
+  HWND view_window = flutter_controller_->view()->GetNativeWindow();
+  SetChildContent(view_window);
 
   // Center the window on the active monitor's work area.
   HWND window = GetHandle();
@@ -53,6 +54,10 @@ bool FlutterWindow::OnCreate() {
       window, flutter_controller_->engine()->messenger());
   shell_bridge_->Initialize();
 
+  file_bridge_ = std::make_unique<FileBridge>(
+      window, view_window, flutter_controller_->engine()->messenger());
+  file_bridge_->Initialize();
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -66,6 +71,10 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (file_bridge_) {
+    file_bridge_->Shutdown();
+    file_bridge_.reset();
+  }
   if (shell_bridge_) {
     shell_bridge_->Shutdown();
     shell_bridge_.reset();
@@ -100,6 +109,11 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         MulDiv(960, static_cast<int>(dpi), 96);
     info->ptMinTrackSize.y =
         MulDiv(600, static_cast<int>(dpi), 96);
+    return 0;
+  }
+
+  if (file_bridge_ &&
+      file_bridge_->HandleWindowMessage(hwnd, message, wparam, lparam)) {
     return 0;
   }
 

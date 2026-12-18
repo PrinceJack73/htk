@@ -37,6 +37,7 @@ class _FakeApiClient implements CaptureClient {
   final List<proto.ApiCollectionDocument> saved = [];
   final List<int> historyOffsets = [];
   List<proto.ApiHistoryEntry> historyEntries = [];
+  final List<String> clearedCookies = [];
   String? lastSendDocument;
   proto.ApiSendResponse sendResult = proto.ApiSendResponse(
     status: 200,
@@ -89,6 +90,11 @@ class _FakeApiClient implements CaptureClient {
   @override
   Future<void> clearApiHistory() async {
     historyEntries = [];
+  }
+
+  @override
+  Future<void> clearApiCookies(String id) async {
+    clearedCookies.add(id);
   }
 
   @override
@@ -178,6 +184,7 @@ Widget _page(
   Size size = const Size(1280, 820),
   PluginStore? pluginStore,
   PluginHookRunner? pluginRunner,
+  bool monacoEnabled = false,
 }) => HtkThemeScope(
   brightness: Brightness.dark,
   child: Directionality(
@@ -191,7 +198,7 @@ Widget _page(
           height: size.height,
           child: ApiClientPage(
             controller: controller,
-            monacoEnabled: false,
+            monacoEnabled: monacoEnabled,
             pluginStore: pluginStore,
             pluginHookRunner: pluginRunner,
           ),
@@ -241,12 +248,45 @@ Future<void> _tap(WidgetTester tester, Finder finder) async {
   await tester.pump();
 }
 
-Future<void> _openImportMenu(WidgetTester tester) async {
+Future<void> _openImportDialog(WidgetTester tester) async {
   await _tap(tester, find.byKey(const ValueKey('api-import-menu')));
   await tester.pump();
+  expect(find.byKey(const ValueKey('api-import-dialog')), findsOneWidget);
 }
 
 void main() {
+  testWidgets('body tab falls back to the text editor without a WebView', (
+    tester,
+  ) async {
+    // Windows and Linux register no WebView platform, as in this test host.
+    final collection = _seedCollection();
+    collection.requests.single.spec.body = ApiBody(
+      mode: ApiBodyMode.json,
+      text: '{"date":"2026-12-18"}',
+    );
+    final client = _FakeApiClient(collections: [collection]);
+    final controller = await _controller(tester, client);
+    controller.selectCollection(controller.collections.single);
+    controller.selectRequest(controller.collections.single.requests.single);
+    await _pump(tester, _page(controller, monacoEnabled: true));
+
+    await _tap(tester, find.byKey(const ValueKey('api-tab-body')));
+    expect(tester.takeException(), isNull);
+    final editor = find.byKey(const ValueKey('api-body-editor'));
+    expect(
+      tester.widget<HtkTextField>(editor).controller.text,
+      '{"date":"2026-12-18"}',
+    );
+
+    await tester.enterText(editor, '{"date":"2026-12-19"}');
+    await tester.pump();
+    expect(controller.selectedDraft!.spec.body.text, '{"date":"2026-12-19"}');
+
+    await _tap(tester, find.byKey(const ValueKey('api-body-mode-graphql')));
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const ValueKey('api-graphql-query')), findsOneWidget);
+  });
+
   testWidgets('create, save and send produce the exact RequestSpec', (
     tester,
   ) async {
@@ -322,6 +362,7 @@ void main() {
         'http_version': 'auto',
         'verify_tls': true,
         'cookies': true,
+        'send_cookies': false,
       },
       'context_id': 'col_1',
     });
@@ -700,10 +741,9 @@ void main() {
     );
     await _pump(tester, _page(controller));
 
-    await _openImportMenu(tester);
-    await _tap(tester, find.byKey(const ValueKey('api-import-postman')));
+    await _openImportDialog(tester);
     await tester.enterText(
-      find.byKey(const ValueKey('api-postman-source')),
+      find.byKey(const ValueKey('api-import-source')),
       jsonEncode({
         'info': {'name': 'Imported'},
         'item': [
@@ -714,10 +754,11 @@ void main() {
         ],
       }),
     );
-    await _tap(tester, find.byKey(const ValueKey('api-postman-import')));
+    await _tap(tester, find.byKey(const ValueKey('api-import-submit')));
     await tester.pump();
     await tester.pump();
 
+    expect(find.byKey(const ValueKey('api-import-dialog')), findsNothing);
     expect(find.text('Imported'), findsWidgets);
     expect(controller.collections.single.name, 'Imported');
     expect(client.saved, isNotEmpty);
@@ -760,63 +801,84 @@ void main() {
     );
   });
 
-  testWidgets('auto-detect opens only its own dialog', (tester) async {
+  testWidgets('import opens one dialog with a format dropdown', (tester) async {
     final client = _FakeApiClient();
     final controller = await _controller(tester, client);
     await _pump(tester, _page(controller));
 
-    await _openImportMenu(tester);
-    await _tap(tester, find.byKey(const ValueKey('api-import-auto')));
+    await _openImportDialog(tester);
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('api-import-format-label')))
+          .data,
+      'Auto-detect',
+    );
+    await _tap(tester, find.byKey(const ValueKey('api-import-format')));
+    for (final name in ['auto', 'postman', 'openapi', 'httpFile', 'insomnia']) {
+      expect(
+        find.byKey(ValueKey('api-import-format-option-$name')),
+        findsOneWidget,
+      );
+    }
+    await _tap(
+      tester,
+      find.byKey(const ValueKey('api-import-format-option-openapi')),
+    );
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('api-import-format-label')))
+          .data,
+      'OpenAPI 3 (JSON/YAML)',
+    );
+    expect(
+      find.byKey(const ValueKey('api-import-format-options')),
+      findsNothing,
+    );
 
-    expect(find.byKey(const ValueKey('api-auto-import-panel')), findsOneWidget);
-    expect(find.byKey(const ValueKey('api-postman-panel')), findsNothing);
-    expect(find.byKey(const ValueKey('api-http-panel')), findsNothing);
-    expect(find.byKey(const ValueKey('api-insomnia-panel')), findsNothing);
-
-    await _tap(tester, find.byKey(const ValueKey('api-auto-import-cancel')));
-    expect(find.byKey(const ValueKey('api-auto-import-panel')), findsNothing);
-    expect(find.byKey(const ValueKey('api-postman-panel')), findsNothing);
+    await _tap(tester, find.byKey(const ValueKey('api-import-close')));
+    expect(find.byKey(const ValueKey('api-import-dialog')), findsNothing);
   });
 
-  testWidgets('import menu auto-detects and routes a .http document', (
+  testWidgets('auto-detect imports a .http document from the unified dialog', (
     tester,
   ) async {
     final client = _FakeApiClient();
     final controller = await _controller(tester, client);
     await _pump(tester, _page(controller));
 
-    await _openImportMenu(tester);
-    await _tap(tester, find.byKey(const ValueKey('api-import-auto')));
-    expect(find.byKey(const ValueKey('api-auto-import-panel')), findsOneWidget);
-
+    await _openImportDialog(tester);
     await tester.enterText(
-      find.byKey(const ValueKey('api-auto-import-source')),
+      find.byKey(const ValueKey('api-import-source')),
       '### Ping\nGET https://api.test/ping\n',
     );
-    await _tap(tester, find.byKey(const ValueKey('api-auto-import-detect')));
+    await _tap(tester, find.byKey(const ValueKey('api-import-submit')));
+    await tester.pump();
     await tester.pump();
 
-    expect(find.byKey(const ValueKey('api-auto-import-panel')), findsNothing);
-    expect(find.byKey(const ValueKey('api-http-panel')), findsOneWidget);
-    final source = tester
-        .widget<HtkTextField>(find.byKey(const ValueKey('api-http-source')))
-        .controller
-        .text;
-    expect(source, contains('GET https://api.test/ping'));
+    expect(find.byKey(const ValueKey('api-import-dialog')), findsNothing);
+    expect(controller.collections.single.name, 'Imported .http requests');
+    expect(controller.collections.single.requests.single.name, 'Ping');
+    expect(
+      controller.collections.single.requests.single.spec.url,
+      'https://api.test/ping',
+    );
+    expect(client.saved, isNotEmpty);
   });
 
-  testWidgets('HTTP file import adds named requests and saves a collection', (
+  testWidgets('explicit .http format imports requests and saves a collection', (
     tester,
   ) async {
     final client = _FakeApiClient();
     final controller = await _controller(tester, client);
     await _pump(tester, _page(controller));
 
-    await _openImportMenu(tester);
-    await _tap(tester, find.byKey(const ValueKey('api-import-http')));
-    expect(find.byKey(const ValueKey('api-http-panel')), findsOneWidget);
-
-    await tester.enterText(find.byKey(const ValueKey('api-http-source')), '''
+    await _openImportDialog(tester);
+    await _tap(tester, find.byKey(const ValueKey('api-import-format')));
+    await _tap(
+      tester,
+      find.byKey(const ValueKey('api-import-format-option-httpFile')),
+    );
+    await tester.enterText(find.byKey(const ValueKey('api-import-source')), '''
 @base = https://api.test
 
 ### Ping
@@ -833,14 +895,14 @@ Content-Type: application/json
 %}
 ''');
     await tester.enterText(
-      find.byKey(const ValueKey('api-http-name')),
+      find.byKey(const ValueKey('api-import-name')),
       'HTTP requests',
     );
-    await _tap(tester, find.byKey(const ValueKey('api-http-import')));
+    await _tap(tester, find.byKey(const ValueKey('api-import-submit')));
     await tester.pump();
     await tester.pump();
 
-    expect(find.byKey(const ValueKey('api-http-panel')), findsNothing);
+    expect(find.byKey(const ValueKey('api-import-dialog')), findsNothing);
     expect(controller.collections.single.name, 'HTTP requests');
     expect(controller.collections.single.requests.length, 2);
     expect(controller.selectedCollection?.name, 'HTTP requests');
@@ -855,17 +917,20 @@ Content-Type: application/json
     expect((items.last as Map)['body']['mode'], 'json');
   });
 
-  testWidgets('Insomnia import creates and saves a collection', (tester) async {
+  testWidgets('Insomnia format imports and saves a collection', (tester) async {
     final client = _FakeApiClient();
     final controller = await _controller(tester, client);
     await _pump(tester, _page(controller));
 
-    await _openImportMenu(tester);
-    await _tap(tester, find.byKey(const ValueKey('api-import-insomnia')));
-    expect(find.byKey(const ValueKey('api-insomnia-panel')), findsOneWidget);
+    await _openImportDialog(tester);
+    await _tap(tester, find.byKey(const ValueKey('api-import-format')));
+    await _tap(
+      tester,
+      find.byKey(const ValueKey('api-import-format-option-insomnia')),
+    );
 
     await tester.enterText(
-      find.byKey(const ValueKey('api-insomnia-source')),
+      find.byKey(const ValueKey('api-import-source')),
       jsonEncode({
         '_type': 'export',
         '__export_format': 4,
@@ -883,14 +948,14 @@ Content-Type: application/json
       }),
     );
     await tester.enterText(
-      find.byKey(const ValueKey('api-insomnia-name')),
+      find.byKey(const ValueKey('api-import-name')),
       'From Insomnia',
     );
-    await _tap(tester, find.byKey(const ValueKey('api-insomnia-import')));
+    await _tap(tester, find.byKey(const ValueKey('api-import-submit')));
     await tester.pump();
     await tester.pump();
 
-    expect(find.byKey(const ValueKey('api-insomnia-panel')), findsNothing);
+    expect(find.byKey(const ValueKey('api-import-dialog')), findsNothing);
     expect(controller.collections.single.name, 'From Insomnia');
     expect(controller.collections.single.requests.single.name, 'Ping');
     expect(client.saved, isNotEmpty);
@@ -902,17 +967,27 @@ Content-Type: application/json
     expect(request['url'], 'https://api.test/ping');
   });
 
-  testWidgets('OpenAPI import creates and saves a collection', (tester) async {
+  testWidgets('OpenAPI import creates environment and details', (tester) async {
     final client = _FakeApiClient();
-    final controller = await _controller(tester, client);
+    final temp = Directory.systemTemp.createTempSync('htk-openapi-import');
+    addTearDown(() {
+      if (temp.existsSync()) temp.deleteSync(recursive: true);
+    });
+    final environmentStore = ApiEnvironmentStore(
+      directory: '${temp.path}/api-environments',
+      globalsPath: '${temp.path}/api-globals.json',
+    );
+    final controller = await _controller(
+      tester,
+      client,
+      environmentStore: environmentStore,
+    );
     await _pump(tester, _page(controller));
 
-    await _openImportMenu(tester);
-    await _tap(tester, find.byKey(const ValueKey('api-import-openapi')));
-    expect(find.byKey(const ValueKey('api-openapi-page')), findsOneWidget);
+    await _openImportDialog(tester);
 
     await tester.enterText(
-      find.byKey(const ValueKey('openapi-import-source')),
+      find.byKey(const ValueKey('api-import-source')),
       jsonEncode({
         'openapi': '3.1.0',
         'info': {'title': 'Pets', 'version': '1'},
@@ -923,6 +998,7 @@ Content-Type: application/json
           '/pets': {
             'get': {
               'summary': 'List pets',
+              'description': 'Returns every pet.',
               'responses': {
                 '200': {'description': 'ok'},
               },
@@ -931,17 +1007,69 @@ Content-Type: application/json
         },
       }),
     );
-    await _tap(tester, find.byKey(const ValueKey('openapi-import-submit')));
-    await tester.pump();
-    await tester.pump();
+    await _tap(tester, find.byKey(const ValueKey('api-import-submit')));
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
 
-    expect(find.byKey(const ValueKey('api-openapi-page')), findsNothing);
+    expect(find.byKey(const ValueKey('api-import-dialog')), findsNothing);
     expect(client.saved, isNotEmpty);
     final document = jsonDecode(client.saved.last.document) as Map;
     expect(document['name'], 'Pets');
+    expect(document['variables'], isEmpty);
     final request = (document['items'] as List).single as Map;
     expect(request['name'], 'List pets');
     expect(request['url'], '{{baseUrl}}/pets');
+    final details = request['documentation'] as Map;
+    expect(details['description'], 'Returns every pet.');
+    expect(controller.globals.variables, isEmpty);
+    expect(controller.environments, hasLength(1));
+    final environment = controller.environments.single;
+    expect(environment.name, 'Pets');
+    expect(environment.variables.single.key, 'baseUrl');
+    expect(environment.variables.single.value, 'https://api.test');
+    expect(controller.activeEnvironmentId, environment.id);
+  });
+
+  testWidgets('OpenAPI info icon opens and closes API details', (tester) async {
+    final collection = _seedCollection();
+    collection.requests.single.documentation = {
+      'summary': 'List payments',
+      'description': 'Returns every payment.',
+      'operationId': 'listPayments',
+      'responses': {
+        '200': {'description': 'ok'},
+      },
+    };
+    final client = _FakeApiClient(collections: [collection]);
+    final controller = await _controller(tester, client);
+    controller.selectCollection(collection);
+    controller.selectRequest(collection.requests.single);
+    await _pump(tester, _page(controller));
+
+    expect(find.byKey(const ValueKey('api-details-button')), findsOneWidget);
+    await _tap(tester, find.byKey(const ValueKey('api-details-button')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('api-details-dialog')), findsOneWidget);
+    expect(find.text('API details'), findsOneWidget);
+    expect(find.text('listPayments'), findsOneWidget);
+    expect(find.text('Returns every payment.'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('api-details-close')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('api-details-dialog')), findsNothing);
+  });
+
+  testWidgets('requests without OpenAPI details have no info icon', (
+    tester,
+  ) async {
+    final client = _FakeApiClient(collections: [_seedCollection()]);
+    final controller = await _controller(tester, client);
+    controller.selectCollection(controller.collections.single);
+    controller.selectRequest(controller.collections.single.requests.single);
+    await _pump(tester, _page(controller));
+
+    expect(find.byKey(const ValueKey('api-details-button')), findsNothing);
   });
 
   testWidgets('offline state is visible and network actions are disabled', (
@@ -1225,6 +1353,7 @@ void _phase2Main() {
 
       for (final type in [
         'inherit',
+        'session',
         'none',
         'basic',
         'bearer',
@@ -1234,6 +1363,11 @@ void _phase2Main() {
       ]) {
         expect(find.byKey(ValueKey('api-auth-$type')), findsOneWidget);
       }
+      await _tap(tester, find.byKey(const ValueKey('api-auth-session')));
+      expect(
+        find.byKey(const ValueKey('api-auth-session-note')),
+        findsOneWidget,
+      );
       await _tap(tester, find.byKey(const ValueKey('api-auth-apiKey')));
       await tester.enterText(
         find.byKey(const ValueKey('api-auth-apikey-name')),

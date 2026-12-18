@@ -6,6 +6,7 @@ import 'package:htk_desktop/src/api/api_environment_store.dart';
 import 'package:htk_desktop/src/api/api_models.dart';
 import 'package:htk_desktop/src/api/api_secrets.dart';
 import 'package:htk_desktop/src/api/api_workspace.dart';
+import 'package:htk_desktop/src/api/openapi.dart';
 import 'package:htk_desktop/src/daemon/htk_client.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart' as proto;
 
@@ -142,6 +143,153 @@ void main() {
         await secrets.read(_envAccount(environment.id, 'token')),
         's3cret',
       );
+    },
+  );
+
+  test(
+    'OpenAPI import creates only a collection environment, not globals',
+    () async {
+      const document = '''
+openapi: 3.0.3
+info: {title: SadaHisab POS, version: 0.1.0}
+servers:
+  - url: "{baseUrl}"
+    variables:
+      baseUrl:
+        default: http://localhost:5000/api
+paths:
+  /health:
+    get:
+      responses:
+        200: {description: ok}
+''';
+      final result = importOpenApi(document);
+      await controller.saveImportedOpenApi(result);
+
+      expect(controller.collections, hasLength(1));
+      expect(controller.collections.single.variables, isEmpty);
+      expect(controller.globals.variables, isEmpty);
+      expect(controller.environments, hasLength(1));
+      final environment = controller.environments.single;
+      expect(environment.name, 'SadaHisab POS');
+      expect(environment.variables.single.key, 'baseUrl');
+      expect(environment.variables.single.value, 'http://localhost:5000/api');
+      expect(controller.activeEnvironmentId, environment.id);
+
+      // Re-importing reuses the environment and preserves edited values.
+      environment.variables.single.value = 'http://edited:5000/api';
+      await controller.saveEnvironment(environment);
+      await controller.saveImportedOpenApi(importOpenApi(document));
+      expect(controller.environments, hasLength(1));
+      expect(
+        controller.environments.single.variables.single.value,
+        'http://edited:5000/api',
+      );
+      expect(controller.globals.variables, isEmpty);
+    },
+  );
+
+  test(
+    'OpenAPI import cleans default global duplicates and keeps custom',
+    () async {
+      const document = '''
+openapi: 3.0.3
+info: {title: SadaHisab POS, version: 0.1.0}
+servers:
+  - url: "{baseUrl}"
+    variables:
+      baseUrl:
+        default: http://localhost:5000/api
+paths:
+  /health:
+    get:
+      responses:
+        200: {description: ok}
+''';
+      await controller.saveGlobals(
+        ApiGlobals(
+          variables: [
+            ApiVariable(key: 'baseUrl', value: 'http://localhost:5000/api'),
+            ApiVariable(key: 'other', value: 'keep'),
+          ],
+        ),
+      );
+      await controller.saveImportedOpenApi(importOpenApi(document));
+      expect(controller.globals.variables.map((v) => v.key), ['other']);
+
+      await controller.saveGlobals(
+        ApiGlobals(
+          variables: [
+            ApiVariable(key: 'baseUrl', value: 'https://custom.test'),
+          ],
+        ),
+      );
+      await controller.saveImportedOpenApi(importOpenApi(document));
+      expect(controller.globals.variables.single.value, 'https://custom.test');
+    },
+  );
+
+  test(
+    'legacy duplicate globals are cleaned and sole environment adopted',
+    () async {
+      final env = ApiEnvironment(
+        name: 'SadaHisab POS',
+        variables: [
+          ApiVariable(key: 'baseUrl', value: 'http://192.168.1.10:5000/api'),
+        ],
+      );
+      await store.save(env);
+      await store.saveGlobals(
+        ApiGlobals(
+          variables: [
+            ApiVariable(
+              id: env.variables.single.id,
+              key: 'baseUrl',
+              value: 'http://localhost:5000/api',
+            ),
+            ApiVariable(key: 'keep', value: 'yes'),
+          ],
+        ),
+      );
+
+      final loaded = ApiWorkspaceController(
+        environmentStore: store,
+        secretStore: secrets,
+      );
+      addTearDown(loaded.dispose);
+      await loaded.loadLocalVariables();
+
+      expect(loaded.globals.variables.map((v) => v.key), ['keep']);
+      expect(loaded.activeEnvironmentId, env.id);
+      expect(await store.loadActiveEnvironmentId(), env.id);
+      final disk =
+          jsonDecode(File(store.globalsPath).readAsStringSync()) as Map;
+      expect((disk['variables'] as List).length, 1);
+    },
+  );
+
+  test(
+    'selected environment is restored after recreating the controller',
+    () async {
+      final environment = await controller.createEnvironment('SadaHisab');
+      expect(controller.activeEnvironmentId, environment.id);
+
+      final restored = ApiWorkspaceController(
+        environmentStore: store,
+        secretStore: secrets,
+      );
+      addTearDown(restored.dispose);
+      await restored.loadLocalVariables();
+      expect(restored.activeEnvironmentId, environment.id);
+
+      restored.selectEnvironment(null);
+      final cleared = ApiWorkspaceController(
+        environmentStore: store,
+        secretStore: secrets,
+      );
+      addTearDown(cleared.dispose);
+      await cleared.loadLocalVariables();
+      expect(cleared.activeEnvironmentId, isNull);
     },
   );
 

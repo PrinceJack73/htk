@@ -656,6 +656,12 @@ impl CaptureService for RemoteCapture {
     ) -> Result<Response<Empty>, Status> {
         Err(remote_unavailable())
     }
+    async fn clear_api_cookies(
+        &self,
+        _request: Request<ApiDocumentId>,
+    ) -> Result<Response<Empty>, Status> {
+        Err(remote_unavailable())
+    }
     async fn list_api_history(
         &self,
         _request: Request<ApiHistoryRequest>,

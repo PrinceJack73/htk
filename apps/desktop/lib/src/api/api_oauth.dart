@@ -188,8 +188,12 @@ class OAuth2TokenProvider {
       );
     }
     final type = decoded['token_type'];
-    final prefix = type is String && type.isNotEmpty ? type : 'Bearer';
-    final headerValue = '$prefix $accessToken';
+    final prefix = type is String && type.isNotEmpty ? type.trim() : 'Bearer';
+    final accessTokenValue = normalizeApiBearerToken(accessToken);
+    if (accessTokenValue.isEmpty) {
+      throw OAuth2Exception('Token endpoint returned an empty access_token.');
+    }
+    final headerValue = '$prefix $accessTokenValue';
 
     final rotated = decoded['refresh_token'];
     final refreshToken = rotated is String && rotated.isNotEmpty

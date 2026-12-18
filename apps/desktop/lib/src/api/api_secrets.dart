@@ -16,6 +16,10 @@ String apiGlobalsSecretAccount(String key) => 'api.globals.$key';
 String apiRequestSecretAccount(String requestId, String key) =>
     'api.request.$requestId.$key';
 
+/// One secure-store account per collection session token.
+String apiSessionSecretAccount(String collectionId) =>
+    'api.session.$collectionId';
+
 abstract class SecretStore {
   /// True when values survive an app restart.
   bool get persistent;

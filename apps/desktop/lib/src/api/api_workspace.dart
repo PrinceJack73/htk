@@ -25,9 +25,12 @@ import 'assertions.dart';
 import 'api_models.dart';
 import 'api_oauth.dart';
 import 'api_secrets.dart';
+import 'api_session.dart';
+import 'api_session_store.dart';
 import 'api_variables.dart';
 import 'http_file_import.dart';
 import 'insomnia_import.dart';
+import 'openapi.dart';
 import 'postman.dart';
 import 'postman_environment.dart' as postman_env;
 
@@ -61,11 +64,19 @@ class ApiWorkspaceController extends ChangeNotifier {
     this.teamBundleWorkFactor = teamBundleKdfIterations,
     SecretStore? secretStore,
     ApiEnvironmentStore? environmentStore,
+    ApiSessionStore? sessionStore,
     OAuth2TokenProvider? oauthTokens,
     CookieJarStore? cookieJarStore,
   }) : secretStore = secretStore ?? MemorySecretStore(),
        environmentStore = environmentStore ?? ApiEnvironmentStore(),
        cookieJarStore = cookieJarStore ?? CookieJarStore() {
+    final sessionParent = File(this.environmentStore.directory).parent.path;
+    this.sessionStore =
+        sessionStore ??
+        ApiSessionStore(
+          secretStore: this.secretStore,
+          path: '$sessionParent${Platform.pathSeparator}api-sessions.json',
+        );
     oauth = oauthTokens ?? OAuth2TokenProvider(send: _sendOAuthDocument);
   }
 
@@ -96,6 +107,10 @@ class ApiWorkspaceController extends ChangeNotifier {
   /// Local capture cookie jar. Tests inject a temp file; production uses
   /// `~/.htk/cookies.json`.
   final CookieJarStore cookieJarStore;
+
+  /// One active secure session per collection. Metadata lives beside the
+  /// environment files; tokens live in [secretStore].
+  late final ApiSessionStore sessionStore;
   late final OAuth2TokenProvider oauth;
 
   /// Environments and workspace globals, loaded from `~/.htk` independently of
@@ -110,6 +125,10 @@ class ApiWorkspaceController extends ChangeNotifier {
 
   /// Variable names referenced by the last send that were not defined.
   List<String> variableWarnings = const [];
+
+  /// Session lookup/injection notes from the last send (expired, cleared,
+  /// origin not allowed) without any token values.
+  List<String> sessionWarnings = const [];
   final Set<String> _sessionSecrets = {};
 
   /// Secret variable keys currently persisted, per environment and for
@@ -245,10 +264,15 @@ class ApiWorkspaceController extends ChangeNotifier {
   /// Display masking for values that have appeared during this session.
   String redactSecret(String text) {
     var redacted = text;
-    for (final secret in _sessionSecrets) {
-      if (secret.length >= 4) {
-        redacted = redacted.replaceAll(secret, apiSecretMask);
-      }
+    // Longest first so a secret that contains another secret is masked
+    // completely. Mask any non-empty value: even a very short session token
+    // must never survive in a report or error string.
+    final secrets = [
+      for (final secret in _sessionSecrets)
+        if (secret.isNotEmpty) secret,
+    ]..sort((left, right) => right.length.compareTo(left.length));
+    for (final secret in secrets) {
+      redacted = redacted.replaceAll(secret, apiSecretMask);
     }
     return redacted;
   }
@@ -313,10 +337,52 @@ class ApiWorkspaceController extends ChangeNotifier {
           ),
         );
       globals = await environmentStore.loadGlobals(warnings: warnings);
+      // One-time migration from builds that copied imported server variables
+      // into both globals and an environment: the two copies shared their
+      // variable id. Drop only those exact duplicate global rows.
+      final environmentVariableIds = <String>{
+        for (final environment in environments)
+          for (final variable in environment.variables)
+            if (variable.key.trim().isNotEmpty)
+              '${variable.key.trim()}\u0000${variable.id}',
+      };
+      final keptGlobals = [
+        for (final variable in globals.variables)
+          if (!environmentVariableIds.contains(
+            '${variable.key.trim()}\u0000${variable.id}',
+          ))
+            variable.copy(),
+      ];
+      if (keptGlobals.length != globals.variables.length) {
+        final cleaned = ApiGlobals(variables: keptGlobals);
+        final saved = await environmentStore.saveGlobals(
+          cleaned,
+          warnings: warnings,
+        );
+        if (saved) globals = cleaned;
+      }
       _storedGlobalSecrets = _secretKeys(globals.variables);
-      if (activeEnvironmentId != null &&
-          !environments.any((env) => env.id == activeEnvironmentId)) {
-        activeEnvironmentId = null;
+      final storedActive = await environmentStore.loadActiveEnvironmentId(
+        warnings: warnings,
+      );
+      final hadActiveRecord = environmentStore.hasActiveEnvironmentRecord();
+      if (storedActive != null &&
+          environments.any((env) => env.id == storedActive)) {
+        activeEnvironmentId = storedActive;
+      } else {
+        if (activeEnvironmentId != null &&
+            !environments.any((env) => env.id == activeEnvironmentId)) {
+          activeEnvironmentId = null;
+        }
+        // First run after upgrading from a build that did not persist the
+        // selection: adopt the only environment so collection variables keep
+        // resolving. An explicit "No environment" choice is preserved.
+        if (activeEnvironmentId == null &&
+            environments.length == 1 &&
+            !hadActiveRecord) {
+          activeEnvironmentId = environments.single.id;
+          _persistActiveEnvironment(activeEnvironmentId);
+        }
       }
       environmentWarnings = warnings;
       environmentStatus = null;
@@ -329,8 +395,13 @@ class ApiWorkspaceController extends ChangeNotifier {
     }
   }
 
+  void _persistActiveEnvironment(String? id) {
+    unawaited(environmentStore.saveActiveEnvironmentId(id));
+  }
+
   void selectEnvironment(String? id) {
     activeEnvironmentId = id;
+    _persistActiveEnvironment(id);
     _notify();
   }
 
@@ -341,6 +412,7 @@ class ApiWorkspaceController extends ChangeNotifier {
     environments = [...environments, environment];
     environmentsError = null;
     activeEnvironmentId = environment.id;
+    _persistActiveEnvironment(environment.id);
     _notify();
     await saveEnvironment(environment);
     return environment;
@@ -426,7 +498,10 @@ class ApiWorkspaceController extends ChangeNotifier {
     environments = environments
         .where((item) => item.id != environment.id)
         .toList();
-    if (activeEnvironmentId == environment.id) activeEnvironmentId = null;
+    if (activeEnvironmentId == environment.id) {
+      activeEnvironmentId = null;
+      _persistActiveEnvironment(null);
+    }
     environmentWarnings = warnings;
     environmentStatus = deleted ? 'Deleted "${environment.name}"' : null;
     environmentsError = deleted ? null : 'Could not delete the environment.';
@@ -613,6 +688,16 @@ class ApiWorkspaceController extends ChangeNotifier {
       oauthToken: oauthHeader,
       resolvedAuth: effectiveAuth,
     );
+    final sessionMessages = <String>[];
+    if (effectiveAuth.type == ApiAuthType.session ||
+        collection.auth.type == ApiAuthType.session) {
+      document = await _applySessionAuth(
+        document,
+        collection,
+        effectiveAuth,
+        sessionMessages,
+      );
+    }
     if (resolved.spec.settings.attachLocalCookieJar) {
       document = await _attachLocalCookies(document);
     }
@@ -624,9 +709,136 @@ class ApiWorkspaceController extends ChangeNotifier {
     _sessionSecrets.addAll(secrets.values);
     if (reportWarnings) {
       variableWarnings = warnings;
+      sessionWarnings = [
+        for (final message in sessionMessages) redactSecret(message),
+      ];
       _notify();
     }
     return document;
+  }
+
+  /// Apply collection-session behaviour to a resolved request document.
+  ///
+  /// Only an applied session is active:
+  /// - Body sessions inject `Authorization: Bearer ...` for allowed origins.
+  /// - Cookie sessions allow the daemon cookie jar to send cookies.
+  /// - Before Apply (or for body sessions / requests that disable session
+  ///   auth), cookie-jar sending is suppressed while response `Set-Cookie`
+  ///   values are still stored so a detected candidate can be applied later.
+  /// - A manual Authorization header wins for body sessions.
+  Future<Map<String, dynamic>> _applySessionAuth(
+    Map<String, dynamic> document,
+    ApiCollection collection,
+    ApiAuth effectiveAuth,
+    List<String> messages,
+  ) async {
+    final messagesFromStore = <String>[];
+    final session = await sessionStore.load(
+      collection.id,
+      warnings: messagesFromStore,
+    );
+    messages.addAll(messagesFromStore);
+    if (session != null) _rememberSessionSecret(session.token);
+    final sessionEnabled = effectiveAuth.type == ApiAuthType.session;
+    final allowJarCookies =
+        sessionEnabled &&
+        session != null &&
+        session.kind == ApiSessionTokenKind.cookie;
+    final rawSettings = document['settings'];
+    if (rawSettings is Map) {
+      document = {
+        ...document,
+        'settings': {...rawSettings, 'send_cookies': allowJarCookies},
+      };
+    }
+    if (!sessionEnabled || session == null) return document;
+    if (session.kind == ApiSessionTokenKind.cookie) return document;
+    final token = normalizeApiBearerToken(session.token);
+    if (token.isEmpty) {
+      messages.add(
+        'The active collection session has no usable token and was not sent.',
+      );
+      return document;
+    }
+
+    final url = document['url'];
+    if (url is! String || !session.allowsUrl(url)) {
+      final origin = url is String ? apiOriginOfUrl(url) : null;
+      messages.add(
+        origin == null
+            ? 'Session token was not sent because the request URL has no '
+                  'allowed HTTP(S) origin.'
+            : 'Session token was not sent because $origin is not in the '
+                  'session origin allow-list.',
+      );
+      return document;
+    }
+    final rawHeaders = document['headers'];
+    if (rawHeaders is! List) return document;
+    final headers = <dynamic>[];
+    for (final header in rawHeaders) {
+      headers.add(header);
+      if (header is Map &&
+          '${header['name']}'.trim().toLowerCase() == 'authorization') {
+        // A manually supplied Authorization header takes precedence.
+        return document;
+      }
+    }
+    headers.add({'name': 'Authorization', 'value': 'Bearer $token'});
+    return {...document, 'headers': headers};
+  }
+
+  void _rememberSessionSecret(String token) {
+    if (token.isEmpty) return;
+    _sessionSecrets.add(token);
+    final normalized = normalizeApiBearerToken(token);
+    if (normalized.isNotEmpty) _sessionSecrets.add(normalized);
+  }
+
+  /// Load the active session for [collection], or null when absent/expired.
+  Future<ApiSession?> loadCollectionSession(
+    ApiCollection collection, {
+    List<String>? warnings,
+  }) async {
+    final session = await sessionStore.load(collection.id, warnings: warnings);
+    if (session != null) _rememberSessionSecret(session.token);
+    return session;
+  }
+
+  /// Save or replace the one active session for a collection.
+  Future<bool> saveCollectionSession(
+    ApiSession session, {
+    List<String>? warnings,
+  }) async {
+    final saved = await sessionStore.save(session, warnings: warnings);
+    if (saved) {
+      _rememberSessionSecret(session.token);
+      _notify();
+    }
+    return saved;
+  }
+
+  /// Remove a collection's session token and daemon cookie-jar context.
+  Future<bool> clearCollectionSession(
+    ApiCollection collection, {
+    List<String>? warnings,
+  }) async {
+    final messages = warnings ?? <String>[];
+    var ok = await sessionStore.clear(collection.id, warnings: messages);
+    final client = _client;
+    if (client != null && _connected) {
+      try {
+        await client.clearApiCookies(collection.id);
+      } catch (error) {
+        ok = false;
+        messages.add(
+          'Could not clear collection cookies: '
+          '${redactSecret(_describe(error))}',
+        );
+      }
+    }
+    if (ok) _notify();
+    return ok;
   }
 
   /// Persist the safe parts of a token response. A rotated refresh token goes
@@ -898,6 +1110,77 @@ class ApiWorkspaceController extends ChangeNotifier {
     return saveCollection(collection);
   }
 
+  /// Save an OpenAPI import and materialise its declared server variables.
+  ///
+  /// Server variables (always including `baseUrl`) are added to an environment
+  /// named after the collection, which becomes active and stays selected
+  /// across restarts. Existing environment keys keep their current values so
+  /// re-imports do not discard edits. Matching collection-scoped variables
+  /// are removed from the saved collection, and an unchanged global duplicate
+  /// created by older builds (same default value) is removed as well.
+  Future<void> saveImportedOpenApi(OpenApiImportResult result) async {
+    final collection = result.collection;
+    final imported = [
+      for (final variable in result.variables)
+        if (variable.key.trim().isNotEmpty) variable,
+    ];
+    if (imported.isNotEmpty) {
+      final importedKeys = {
+        for (final variable in imported) variable.key.trim(),
+      };
+      collection.variables.removeWhere(
+        (variable) => importedKeys.contains(variable.key.trim()),
+      );
+    }
+    await saveImportedCollection(collection);
+    if (imported.isEmpty) return;
+
+    final baseName = collection.name.trim().isEmpty
+        ? 'OpenAPI environment'
+        : collection.name.trim();
+    ApiEnvironment? environment;
+    for (final candidate in environments) {
+      if (candidate.name.toLowerCase() == baseName.toLowerCase()) {
+        environment = candidate;
+        break;
+      }
+    }
+    environment ??= ApiEnvironment(name: baseName);
+    for (final variable in imported) {
+      final key = variable.key.trim();
+      if (environment.variables.any((row) => row.key.trim() == key)) continue;
+      environment.variables.add(variable.copy());
+    }
+    activeEnvironmentId = environment.id;
+    _persistActiveEnvironment(environment.id);
+    await saveEnvironment(environment);
+
+    // Remove global copies left by previous builds: either a matching id from
+    // an environment row or the imported default value. Globals with a
+    // user-customised id and value are kept untouched.
+    final defaults = {
+      for (final variable in imported) variable.key.trim(): variable.value,
+    };
+    final environmentIds = {
+      for (final variable in environment.variables)
+        '${variable.key.trim()}\u0000${variable.id}',
+    };
+    final globalsNext = globals.copy();
+    final before = globalsNext.variables.length;
+    globalsNext.variables.removeWhere((row) {
+      final key = row.key.trim();
+      if (!defaults.containsKey(key)) return false;
+      return row.value == defaults[key] ||
+          environmentIds.contains('$key\u0000${row.id}');
+    });
+    if (globalsNext.variables.length != before) {
+      await saveGlobals(globalsNext);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Team bundles
+
   /// Build the encrypted envelope for every collection, or for one selected
   /// collection, without writing it anywhere. Used by both the Downloads
   /// export and the explicit relay upload.
@@ -1164,6 +1447,12 @@ class ApiWorkspaceController extends ChangeNotifier {
         return;
       }
     }
+    try {
+      await sessionStore.clear(collection.id);
+    } catch (_) {
+      // Best effort: deleting the collection must still proceed if secure
+      // storage cleanup is unavailable.
+    }
     collections = collections
         .where((item) => item.id != collection.id)
         .toList();
@@ -1381,6 +1670,7 @@ class ApiWorkspaceController extends ChangeNotifier {
     testResults = const [];
     extractionResults = const [];
     variableWarnings = const [];
+    sessionWarnings = const [];
     _notify();
     try {
       var document = await buildSendDocument(draft, collection);
@@ -1408,7 +1698,7 @@ class ApiWorkspaceController extends ChangeNotifier {
         contentType: contentType,
       );
     } catch (error) {
-      sendError = _describe(error);
+      sendError = redactSecret(_describe(error));
     } finally {
       sending = false;
       _notify();
@@ -1619,7 +1909,7 @@ class ApiWorkspaceController extends ChangeNotifier {
       try {
         await exportRunReport();
       } catch (error) {
-        next.reportError = _describe(error);
+        next.reportError = redactSecret(_describe(error));
       } finally {
         _runActive = false;
         _stopRunRequested = false;
@@ -1665,7 +1955,7 @@ class ApiWorkspaceController extends ChangeNotifier {
       row.durationMs = response.durationMs > 0
           ? response.durationMs
           : DateTime.now().difference(started).inMilliseconds;
-      row.error = response.error;
+      row.error = redactSecret(response.error);
       final contentType = response.headerValue('content-type');
       row.assertions = evaluateApiAssertions(
         request.tests,
@@ -1700,7 +1990,7 @@ class ApiWorkspaceController extends ChangeNotifier {
         row.missingVariables = missing;
       }
     } catch (error) {
-      row.error = _describe(error);
+      row.error = redactSecret(_describe(error));
       row.durationMs = row.durationMs > 0
           ? row.durationMs
           : DateTime.now().difference(started).inMilliseconds;

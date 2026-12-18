@@ -496,6 +496,9 @@ class _FakeClient implements CaptureClient {
   }
 
   @override
+  Future<void> clearApiCookies(String id) async {}
+
+  @override
   Future<ApiHistoryResponse> listApiHistory({
     int offset = 0,
     int limit = 100,

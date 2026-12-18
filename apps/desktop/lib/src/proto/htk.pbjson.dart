@@ -1817,6 +1817,14 @@ const ApiSendResponse$json = {
     {'1': 'redirect_count', '3': 7, '4': 1, '5': 13, '10': 'redirectCount'},
     {'1': 'protocol', '3': 8, '4': 1, '5': 9, '10': 'protocol'},
     {'1': 'error', '3': 9, '4': 1, '5': 9, '10': 'error'},
+    {
+      '1': 'redirect_set_cookies',
+      '3': 10,
+      '4': 3,
+      '5': 11,
+      '6': '.htk.v1.Header',
+      '10': 'redirectSetCookies'
+    },
   ],
 };
 
@@ -1827,7 +1835,8 @@ final $typed_data.Uint8List apiSendResponseDescriptor = $convert.base64Decode(
     'bGVycxgEIAMoCzIOLmh0ay52MS5IZWFkZXJSCHRyYWlsZXJzEh8KC2R1cmF0aW9uX21zGAUgAS'
     'gDUgpkdXJhdGlvbk1zEhsKCWZpbmFsX3VybBgGIAEoCVIIZmluYWxVcmwSJQoOcmVkaXJlY3Rf'
     'Y291bnQYByABKA1SDXJlZGlyZWN0Q291bnQSGgoIcHJvdG9jb2wYCCABKAlSCHByb3RvY29sEh'
-    'QKBWVycm9yGAkgASgJUgVlcnJvcg==');
+    'QKBWVycm9yGAkgASgJUgVlcnJvchJAChRyZWRpcmVjdF9zZXRfY29va2llcxgKIAMoCzIOLmh0'
+    'ay52MS5IZWFkZXJSEnJlZGlyZWN0U2V0Q29va2llcw==');
 
 @$core.Deprecated('Use apiStreamEventDescriptor instead')
 const ApiStreamEvent$json = {

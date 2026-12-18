@@ -500,6 +500,7 @@ class PluginTransformService {
       status: status,
       headers: List.of(headers),
       trailers: response.trailers,
+      redirectSetCookies: response.redirectSetCookies,
       body: body,
       durationMs: response.durationMs,
       finalUrl: response.finalUrl,

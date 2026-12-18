@@ -47,6 +47,21 @@ void main() {
     );
   });
 
+  testWidgets('single-line fields strip CRLF pasted from Windows', (
+    tester,
+  ) async {
+    final controller = TextEditingController();
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(_field(controller, selectAll: false));
+    await tester.pump();
+
+    await tester.enterText(find.byType(EditableText), 'Bearer abc123\r\n');
+    await tester.pump();
+
+    expect(controller.text, 'Bearer abc123');
+  });
+
   testWidgets('double tap keeps the default word selection when disabled', (
     tester,
   ) async {

@@ -132,6 +132,8 @@ impl ApiClient {
     /// (connect/TLS/timeout/redirect loop) are returned in [`ApiResponse::error`]
     /// with status 0 instead of as an error, so the client can render them
     /// inline.
+    /// Follow redirects, returning the raw `Set-Cookie` headers from every
+    /// intermediate hop so response-cookie detection can see login redirects.
     pub async fn send(&self, spec: &RequestSpec) -> ApiResponse {
         let started = Instant::now();
         let deadline = started + spec.settings.timeout();
@@ -139,6 +141,7 @@ impl ApiClient {
         let mut redirects = 0u32;
         let mut digest_header: Option<String> = None;
         let mut digest_retried = false;
+        let mut redirect_set_cookies: Vec<(String, String)> = Vec::new();
 
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -147,6 +150,7 @@ impl ApiClient {
                     hop.url,
                     redirects,
                     started,
+                    redirect_set_cookies,
                     anyhow!("request timed out after {} ms", spec.settings.timeout_ms),
                 );
             }
@@ -158,7 +162,7 @@ impl ApiClient {
             if let Some(authorization) = &digest_header {
                 set_header(&mut headers, "authorization", authorization.clone());
             }
-            if spec.settings.cookies {
+            if spec.settings.cookies && spec.settings.send_cookies {
                 if let Some(jar) = &self.cookie_jar {
                     if let Some(cookie) = jar.cookie_header(&spec.context_id, &hop.url) {
                         merge_cookie_header(&mut headers, &cookie);
@@ -180,13 +184,14 @@ impl ApiClient {
             {
                 Ok(Ok(sent)) => sent,
                 Ok(Err(error)) => {
-                    return self.failure(hop.url, redirects, started, error);
+                    return self.failure(hop.url, redirects, started, redirect_set_cookies, error);
                 }
                 Err(_) => {
                     return self.failure(
                         hop.url,
                         redirects,
                         started,
+                        redirect_set_cookies,
                         anyhow!("request timed out after {} ms", spec.settings.timeout_ms),
                     );
                 }
@@ -203,7 +208,8 @@ impl ApiClient {
             if sent.status == 401 {
                 if let RequestAuth::Digest { username, password } = &spec.auth {
                     if digest_retried {
-                        let mut response = self.success(sent, hop.url, redirects, started);
+                        let mut response =
+                            self.success(sent, hop.url, redirects, started, redirect_set_cookies);
                         response.error = Some(
                             "digest authentication failed: the origin returned 401 after the \
                              authenticated retry; check the username and password"
@@ -221,7 +227,13 @@ impl ApiClient {
                         // response without retrying.
                         Ok(None) => {}
                         Err(error) => {
-                            let mut response = self.success(sent, hop.url, redirects, started);
+                            let mut response = self.success(
+                                sent,
+                                hop.url,
+                                redirects,
+                                started,
+                                redirect_set_cookies,
+                            );
                             response.error = Some(format!("digest authentication failed: {error}"));
                             return response;
                         }
@@ -230,10 +242,10 @@ impl ApiClient {
             }
 
             let Some(location) = redirect_location_for(sent.status, &sent.headers) else {
-                return self.success(sent, hop.url, redirects, started);
+                return self.success(sent, hop.url, redirects, started, redirect_set_cookies);
             };
             if !spec.settings.follow_redirects {
-                return self.success(sent, hop.url, redirects, started);
+                return self.success(sent, hop.url, redirects, started, redirect_set_cookies);
             }
             if redirects as usize >= spec.settings.max_redirects {
                 let current = hop.url.clone();
@@ -241,6 +253,7 @@ impl ApiClient {
                     current.clone(),
                     redirects,
                     started,
+                    redirect_set_cookies,
                     anyhow!(
                         "exceeded {} redirects (last {} -> {})",
                         spec.settings.max_redirects,
@@ -252,8 +265,11 @@ impl ApiClient {
             if hop.follow(sent.status, &location).is_none() {
                 // Unresolvable or non-HTTP target: surface the redirect as the
                 // final response, like replay.
-                return self.success(sent, hop.url, redirects, started);
+                return self.success(sent, hop.url, redirects, started, redirect_set_cookies);
             }
+            // The hop's Set-Cookie values are kept separately from the final
+            // response headers so cookie-token detection sees redirect logins.
+            redirect_set_cookies.extend(set_cookie_headers(&sent.headers));
             // A new origin needs its own challenge/response.
             digest_header = None;
             digest_retried = false;
@@ -267,6 +283,7 @@ impl ApiClient {
         final_url: String,
         redirects: u32,
         started: Instant,
+        redirect_set_cookies: Vec<(String, String)>,
     ) -> ApiResponse {
         let error = sent.truncated.then(|| {
             format!(
@@ -284,6 +301,7 @@ impl ApiClient {
             redirect_count: redirects,
             protocol: sent.protocol.to_string(),
             error,
+            redirect_set_cookies,
         }
     }
 
@@ -292,6 +310,7 @@ impl ApiClient {
         final_url: String,
         redirects: u32,
         started: Instant,
+        redirect_set_cookies: Vec<(String, String)>,
         error: anyhow::Error,
     ) -> ApiResponse {
         ApiResponse {
@@ -304,6 +323,14 @@ impl ApiClient {
             redirect_count: redirects,
             protocol: String::new(),
             error: Some(format!("{error:#}")),
+            redirect_set_cookies,
+        }
+    }
+
+    /// Drop the API cookie jar context for a collection/environment id.
+    pub fn clear_cookie_context(&self, context: &str) {
+        if let Some(jar) = &self.cookie_jar {
+            jar.clear_context(context);
         }
     }
 
@@ -512,7 +539,7 @@ impl ApiClient {
     /// (possibly redirected) URL.
     fn hop_headers(&self, spec: &RequestSpec, hop: &Hop) -> Vec<(String, String)> {
         let mut headers = hop.headers.clone();
-        if spec.settings.cookies {
+        if spec.settings.cookies && spec.settings.send_cookies {
             if let Some(jar) = &self.cookie_jar {
                 if let Some(cookie) = jar.cookie_header(&spec.context_id, &hop.url) {
                     merge_cookie_header(&mut headers, &cookie);
@@ -1383,6 +1410,10 @@ pub struct RequestSettings {
     pub verify_tls: bool,
     /// Apply and persist cookies in the configured jar (default true).
     pub cookies: bool,
+    /// Send jar cookies on outbound requests (default true). When false,
+    /// response `Set-Cookie` headers are still stored for a later applied
+    /// session, but existing jar cookies are not attached.
+    pub send_cookies: bool,
 }
 
 impl Default for RequestSettings {
@@ -1394,6 +1425,7 @@ impl Default for RequestSettings {
             http_version: "auto".to_string(),
             verify_tls: true,
             cookies: true,
+            send_cookies: true,
         }
     }
 }
@@ -1416,6 +1448,9 @@ pub struct ApiResponse {
     pub protocol: String,
     /// Transport/redirect/timeout/truncation note; empty on a clean response.
     pub error: Option<String>,
+    /// Raw `Set-Cookie` headers from intermediate redirect responses, in the
+    /// order they were followed. The final response's headers are in `headers`.
+    pub redirect_set_cookies: Vec<(String, String)>,
 }
 
 impl ApiResponse {
@@ -1754,6 +1789,8 @@ struct RawSettings {
     #[serde(alias = "verifyTls")]
     verify_tls: Option<bool>,
     cookies: Option<bool>,
+    #[serde(alias = "sendCookies")]
+    send_cookies: Option<bool>,
 }
 
 impl RequestSpec {
@@ -1913,6 +1950,7 @@ impl RequestSpec {
                 http_version,
                 verify_tls: settings.verify_tls.unwrap_or(true),
                 cookies: settings.cookies.unwrap_or(true),
+                send_cookies: settings.send_cookies.unwrap_or(true),
             },
         })
     }
@@ -1922,6 +1960,14 @@ fn has_header(headers: &[(String, String)], name: &str) -> bool {
     headers
         .iter()
         .any(|(key, _)| key.eq_ignore_ascii_case(name))
+}
+
+fn set_cookie_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+        .cloned()
+        .collect()
 }
 
 fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
@@ -2312,7 +2358,11 @@ impl Hop {
     /// usable HTTP URL, in which case the redirect response is final.
     fn follow(&mut self, status: u16, location: &str) -> Option<()> {
         let next = replay::resolve_location(&self.url, location)?;
-        split_target(&next).ok()?;
+        let next_target = split_target(&next).ok()?;
+        let current_target = split_target(&self.url).ok()?;
+        let origin_changed = current_target.tls != next_target.tls
+            || current_target.port != next_target.port
+            || !current_target.host.eq_ignore_ascii_case(&next_target.host);
 
         let method = self.method.to_ascii_uppercase();
         let switch_to_get = (status == 303 && method != "HEAD")
@@ -2323,6 +2373,14 @@ impl Hop {
             self.headers.retain(|(name, _)| {
                 let name = name.to_ascii_lowercase();
                 !name.starts_with("content-") && name != "trailer" && name != "expect"
+            });
+        }
+        if origin_changed {
+            // Never forward credentials to another origin. This covers
+            // manually-authored and session-injected Authorization headers.
+            self.headers.retain(|(name, _)| {
+                !name.eq_ignore_ascii_case("authorization")
+                    && !name.eq_ignore_ascii_case("proxy-authorization")
             });
         }
         self.url = next;

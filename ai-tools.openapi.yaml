@@ -1,0 +1,1568 @@
+openapi: 3.0.3
+info:
+  title: SadaHisab POS - APIs for the AI tools
+  version: 0.1.0
+  description: |
+    The native POS endpoints that the AI service's tools will call instead of
+    running their own SQL, so the AI and the POS reports show the same figures.
+
+    Everything here only reads data, apart from login. Some reports use `POST`
+    because they take a JSON body; they change nothing.
+
+    ## Testing today
+    1. Import this file into Postman, Insomnia or Bruno and pick a server.
+    2. Run **Log in**. The token is **not** in the response body: it is set as
+       an `authToken` cookie, which the client's cookie jar sends back
+       automatically.
+    3. Without a cookie jar, copy the `authToken` cookie value and send it as
+       `Authorization: Bearer <value>`. If both are sent, the cookie wins.
+
+    The login token opens **every** POS route, including ones that change data.
+    Use it for testing only, and never give it to the AI service.
+
+    ## How the AI service will sign in (planned, NOT built yet)
+    | | Chat token (exists) | Data token (planned) |
+    |---|---|---|
+    | Direction | POS to AI service | AI service to POS |
+    | Signed by | POS | POS |
+    | Checked by | AI service | POS |
+    | Secret | `AI_SERVICE_SECRET`, same on both sides | `AI_DATA_TOKEN_SECRET`, only on the POS |
+    | Lifetime | 60 seconds, one use | 5 minutes, reused within one answer |
+
+    - The POS sends the data token with each question in an
+      `X-POS-Data-Token` header.
+    - The AI service sends it back unchanged on every API call, as
+      `Authorization: Bearer <data token>`. It never signs, reads or stores it.
+    - The base URL becomes `/api/ai/data`, a read-only list of the routes
+      below. The paths after the base URL stay the same.
+    - ChatGPT and Claude users on `/mcp` have no data token, so those calls
+      stay on the SQL tools for now.
+
+    ## Rules that apply everywhere
+    - **Business:** always taken from the token. There is no `tenantId` input.
+    - **Dates:** send `YYYY-MM-DD`. Both ends are included, in
+      Asia/Karachi time.
+    - **Money:** fields read straight from a record (`netAmount`,
+      `grossAmount`, `price`...) arrive as **strings**, e.g. `"1500.5"`.
+      Calculated fields (`balance`, `outstanding`, `netProfit`, `stock`...) are
+      numbers. Convert before adding up.
+    - **Branch:** on reports, leave `branchId` out (or send `ALL`) for all
+      branches. On **list** endpoints, only leave it out: they do not
+      understand `ALL`. Users other than admins and warehouse users are limited
+      to their own branch, except where an endpoint below says otherwise.
+    - **Lists are large.** Invoice and product lists return full nested
+      records. Keep `limit` low, and pass only the needed fields to the model.
+
+    ## Known gaps to close before the AI uses these
+    - No sales summary for any date range grouped by customer, payment mode or
+      branch.
+    - No single list of unpaid sales invoices across all customers.
+    - No safe business profile. `/auth/profile` is left out on purpose: its
+      query reads the business's FBR API token.
+    - Financial reports and the ledger do not check for the admin role.
+    - Purchase dues and purchase invoice details do not enforce the user's
+      branch.
+servers:
+  - url: "{baseUrl}"
+    description: Local, or any other host
+    variables:
+      baseUrl:
+        default: http://localhost:5000/api
+        description: POS API address, including /api
+  - url: https://demoapi.sadahisab.com/api
+    description: Demo (confirm this host before relying on it)
+security:
+  - bearerAuth: []
+  - cookieAuth: []
+tags:
+  - name: Sign in
+  - name: Financial reports
+  - name: Accounts
+  - name: Sales
+  - name: Purchases
+  - name: Customers and vendors
+  - name: Products and stock
+  - name: Expenses
+  - name: Business
+
+paths:
+  /auth/login:
+    post:
+      tags: [Sign in]
+      operationId: login
+      summary: Log in (testing only)
+      description: Sets the `authToken` cookie, valid for 15 days.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string, format: password }
+            example:
+              username: your-username
+              password: your-password
+      responses:
+        "200":
+          description: Logged in.
+          headers:
+            Set-Cookie:
+              description: "`authToken=<jwt>; HttpOnly; SameSite=Strict`"
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          user:
+                            type: object
+                            properties:
+                              id: { type: string }
+                              username: { type: string }
+                              fullName: { type: string }
+                              role: { type: string, example: ADMIN }
+                              tenantId: { type: string }
+                              createdAt: { type: string, format: date-time }
+        "400":
+          description: Missing field or wrong password.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: Unknown username.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /report/profit-loss:
+    post:
+      tags: [Financial reports]
+      operationId: getProfitAndLoss
+      x-ai-tool: get_profit_and_loss
+      summary: Profit and loss for a period
+      description: |
+        Read-only. Use `totalIncome`, `totalExpense` and `netProfit` as given.
+        Adding up the account rows yourself can give a different figure, since
+        rows with `isLedger: false` are group headings.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [dateFrom, dateTo]
+              properties:
+                dateFrom: { type: string, format: date }
+                dateTo: { type: string, format: date }
+                branchId: { $ref: "#/components/schemas/ReportBranchId" }
+            example:
+              dateFrom: "2026-12-01"
+              dateTo: "2026-12-18"
+      responses:
+        "200":
+          description: The report.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          income:
+                            type: array
+                            items: { $ref: "#/components/schemas/ReportAccount" }
+                          expenses:
+                            type: array
+                            items: { $ref: "#/components/schemas/ReportAccount" }
+                          totalIncome: { type: number }
+                          totalExpense: { type: number }
+                          netProfit:
+                            type: number
+                            description: Negative means a loss.
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ReportingDisabled" }
+
+  /report/balance-sheet:
+    post:
+      tags: [Financial reports]
+      operationId: getBalanceSheet
+      x-ai-tool: get_balance_sheet
+      summary: Balance sheet as of a date
+      description: |
+        Read-only. `totalEquity` already includes `retainedEarnings`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AsOfDateBody" }
+            example:
+              date: "2026-12-18"
+      responses:
+        "200":
+          description: The report.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          assets:
+                            type: array
+                            items: { $ref: "#/components/schemas/ReportAccount" }
+                          liabilities:
+                            type: array
+                            items: { $ref: "#/components/schemas/ReportAccount" }
+                          equity:
+                            type: array
+                            items: { $ref: "#/components/schemas/ReportAccount" }
+                          retainedEarnings: { type: number }
+                          totalAssets: { type: number }
+                          totalLiabilities: { type: number }
+                          totalEquity: { type: number }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ReportingDisabled" }
+
+  /report/trial-balance:
+    post:
+      tags: [Financial reports]
+      operationId: getTrialBalance
+      x-ai-tool: get_trial_balance, get_cash_and_bank_balances
+      summary: Trial balance as of a date (also cash and bank balances)
+      description: |
+        Read-only. Returns accounts with a balance, plus their parent headings.
+
+        **Cash and bank balances:** take account code `10101` (Cash), and the
+        accounts whose `parentId` is the `id` of code `10103` (Banks). An
+        account that is missing from the list has a zero balance. For these
+        accounts, `balanceType: CREDIT` means the account is overdrawn.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AsOfDateBody" }
+            example:
+              date: "2026-12-18"
+      responses:
+        "200":
+          description: The report. `data` is the list itself.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          allOf:
+                            - $ref: "#/components/schemas/ReportAccount"
+                            - type: object
+                              properties:
+                                balanceType:
+                                  $ref: "#/components/schemas/Nature"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ReportingDisabled" }
+
+  /account/search:
+    get:
+      tags: [Accounts]
+      operationId: searchAccounts
+      x-ai-tool: list_accounts
+      summary: Search the chart of accounts
+      description: |
+        Use it to turn an account name or code into the id the ledger needs.
+        It returns no balances.
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit"
+        - name: search
+          in: query
+          description: Part of the account name or code.
+          schema: { type: string }
+          example: cash
+        - name: isLedger
+          in: query
+          description: |
+            `true` returns only accounts that can hold entries. To get all
+            accounts, leave it out: sending `false` also filters.
+          schema: { type: string, enum: ["true"] }
+        - name: accountId
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Matching accounts, by code.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          accounts:
+                            type: array
+                            items: { $ref: "#/components/schemas/Account" }
+                          pagination:
+                            $ref: "#/components/schemas/Pagination"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /account/ledger/{accountId}:
+    post:
+      tags: [Accounts]
+      operationId: getAccountLedger
+      x-ai-tool: get_account_ledger
+      summary: Ledger of one account for a period
+      description: |
+        Read-only. **Send `isOpeningBalance: true`**; otherwise the running
+        and closing balances start from 0 and cover only this period.
+        There is no paging: keep the period short for busy accounts.
+      parameters:
+        - name: accountId
+          in: path
+          required: true
+          description: From `GET /account/search`, or a party's `accountId`.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [dateFrom, dateTo]
+              properties:
+                dateFrom: { type: string, format: date }
+                dateTo: { type: string, format: date }
+                isOpeningBalance: { type: boolean, default: false }
+                branchId: { $ref: "#/components/schemas/ReportBranchId" }
+                userId:
+                  type: string
+                  description: Only entries made by this user.
+            example:
+              dateFrom: "2026-12-01"
+              dateTo: "2026-12-18"
+              isOpeningBalance: true
+      responses:
+        "200":
+          description: The ledger.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          accountName: { type: string }
+                          accountCode: { type: string }
+                          accountNature:
+                            $ref: "#/components/schemas/Nature"
+                          openingBalance:
+                            type: number
+                            description: Only with `isOpeningBalance`.
+                          openingDebit: { type: number }
+                          openingCredit: { type: number }
+                          entries:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                date: { type: string, format: date-time }
+                                refId: { type: string, nullable: true }
+                                refType: { type: string, nullable: true }
+                                narration: { type: string, nullable: true }
+                                debit: { type: number }
+                                credit: { type: number }
+                                balance:
+                                  type: number
+                                  description: Running balance.
+                                branch: { type: string }
+                                branchId: { type: string, nullable: true }
+                                userId: { type: string, nullable: true }
+                                user: { type: string, nullable: true }
+                          totalDebit:
+                            type: number
+                            description: |
+                              Includes the opening debit when
+                              `isOpeningBalance` is true.
+                          totalCredit: { type: number }
+                          closingBalance: { type: number }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /invoice:
+    get:
+      tags: [Sales]
+      operationId: listSalesInvoices
+      x-ai-tool: list_sales_invoices
+      summary: List sales invoices
+      description: |
+        **Send `status=COMPLETE` for real sales**; otherwise drafts, failed and
+        cancelled invoices are included. Do not add up `netAmount` across
+        pages to get a sales total: it includes tax and ignores returns.
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/InvoiceLimit"
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/InvoiceStatus" }
+          example: COMPLETE
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - name: search
+          in: query
+          description: |
+            Part of the invoice number, USIN or customer name. Results are then
+            sorted by invoice number instead of newest first.
+          schema: { type: string }
+        - name: buyerId
+          in: query
+          schema: { type: string }
+        - name: productId
+          in: query
+          description: Invoices that contain this product.
+          schema: { type: string }
+        - name: paymentMode
+          in: query
+          schema: { $ref: "#/components/schemas/PaymentMode" }
+        - name: paymentStatus
+          in: query
+          schema: { $ref: "#/components/schemas/PaymentStatus" }
+        - name: fbrStatus
+          in: query
+          schema:
+            type: string
+            enum: [VALID, INVALID, FAILED, CANCELLED]
+        - name: userId
+          in: query
+          description: Invoices created by this user.
+          schema: { type: string }
+        - $ref: "#/components/parameters/ListBranchId"
+      responses:
+        "200":
+          description: Invoices, newest first.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          invoices:
+                            type: array
+                            items: { $ref: "#/components/schemas/SalesInvoice" }
+                          pagination:
+                            $ref: "#/components/schemas/Pagination"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /invoice/{invoiceId}:
+    get:
+      tags: [Sales]
+      operationId: getSalesInvoice
+      x-ai-tool: get_sales_invoice
+      summary: One sales invoice with its lines
+      description: |
+        Takes the id, not the invoice number. Find the id with
+        `GET /invoice?search=<number>`.
+      parameters:
+        - $ref: "#/components/parameters/InvoiceId"
+      responses:
+        "200":
+          description: The invoice.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          invoice:
+                            $ref: "#/components/schemas/SalesInvoice"
+                          paymentSummary:
+                            type: object
+                            nullable: true
+                            description: Only for completed or cancelled credit invoices.
+                            additionalProperties: true
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /invoice/invoices-due:
+    get:
+      tags: [Sales]
+      operationId: listSalesInvoicesDue
+      x-ai-tool: get_outstanding_invoices
+      summary: Unpaid sales invoices of one customer
+      description: |
+        Needs `buyerId` or `accountId`. To see who owes money across all
+        customers, use the `balance` in `GET /buyer` instead.
+      parameters:
+        - name: buyerId
+          in: query
+          description: Required unless `accountId` is sent.
+          schema: { type: string }
+        - name: accountId
+          in: query
+          description: The customer's account. Required unless `buyerId` is sent.
+          schema: { type: string }
+        - $ref: "#/components/parameters/Page"
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, default: 50 }
+        - name: search
+          in: query
+          description: Part of the invoice number.
+          schema: { type: string }
+        - $ref: "#/components/parameters/BalanceType"
+        - $ref: "#/components/parameters/ListBranchId"
+      responses:
+        "200":
+          description: Open invoices. `buyer` is null when the customer is not found.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          buyer:
+                            type: object
+                            nullable: true
+                            properties:
+                              id: { type: string }
+                              businessName: { type: string }
+                              accountId: { type: string, nullable: true }
+                          invoices:
+                            type: array
+                            items: { $ref: "#/components/schemas/DueInvoice" }
+                          pagination:
+                            $ref: "#/components/schemas/Pagination"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /analytic/total-sales:
+    get:
+      tags: [Sales]
+      operationId: getSalesTrend
+      x-ai-tool: get_sales_summary (partial)
+      summary: Net sales today, last 7 days and last 30 days
+      description: |
+        The dashboard's sales figures: completed invoices, after discounts and
+        returns, **excluding sales tax**. FBR or PRA businesses count only
+        accepted invoices. The periods are fixed and include today.
+      parameters:
+        - $ref: "#/components/parameters/ReportBranchIdQuery"
+      responses:
+        "200":
+          description: Three series. Add up the values for a period's total.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          daily:
+                            type: array
+                            description: Today, 24 hours.
+                            items:
+                              type: object
+                              properties:
+                                hour: { type: string, example: "14:00" }
+                                value: { type: number }
+                          weekly:
+                            type: array
+                            description: Last 7 days, oldest first.
+                            items:
+                              type: object
+                              properties:
+                                day: { type: string, example: Monday }
+                                value: { type: number }
+                          monthly:
+                            type: array
+                            description: Last 30 days, oldest first.
+                            items:
+                              type: object
+                              properties:
+                                day: { type: string, example: "2026-12-18" }
+                                value: { type: number }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /report/trending-products:
+    post:
+      tags: [Sales]
+      operationId: getTrendingProducts
+      x-ai-tool: get_sales_summary (partial)
+      summary: Best-selling products for a period
+      description: |
+        Read-only. Sales by product for any range up to 366 days, compared with
+        the period before. It returns the top products only, so their sum is
+        not the total sales.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [dateFrom, dateTo]
+              properties:
+                dateFrom: { type: string, format: date }
+                dateTo: { type: string, format: date }
+                branchId: { $ref: "#/components/schemas/ReportBranchId" }
+                categoryIds:
+                  type: array
+                  items: { type: string }
+                brandIds:
+                  type: array
+                  items: { type: string }
+                sortBy:
+                  type: string
+                  enum: [qty, revenue, growth]
+                  default: qty
+                limit:
+                  type: integer
+                  enum: [10, 20, 50, 100]
+                  default: 20
+                includeCost:
+                  type: boolean
+                  default: false
+                  description: Ignored for users who are not admins.
+                compareUnit:
+                  type: string
+                  enum: [rolling, week, month, quarter, year]
+                  default: rolling
+            example:
+              dateFrom: "2026-12-01"
+              dateTo: "2026-12-18"
+              sortBy: revenue
+              limit: 10
+      responses:
+        "200":
+          description: |
+            One group per branch for multi-branch businesses when no branch is
+            chosen; otherwise a single group.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          range: { $ref: "#/components/schemas/DateRange" }
+                          prevRange: { $ref: "#/components/schemas/DateRange" }
+                          branchName: { type: string, nullable: true }
+                          groupByBranch: { type: boolean }
+                          includeCost: { type: boolean }
+                          sortBy: { type: string }
+                          limit: { type: integer }
+                          generatedAt: { type: string, format: date-time }
+                          groups:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                branchId: { type: string, nullable: true }
+                                branchName: { type: string, nullable: true }
+                                products:
+                                  type: array
+                                  items:
+                                    $ref: "#/components/schemas/TrendingProduct"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ReportingDisabled" }
+        "429":
+          description: The report is busy. Try again shortly.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503":
+          description: The report took too long. Use a shorter range or one branch.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /purchase-invoice:
+    get:
+      tags: [Purchases]
+      operationId: listPurchaseInvoices
+      x-ai-tool: list_purchase_invoices
+      summary: List purchase invoices
+      description: |
+        **Send `status=COMPLETE`** to leave out drafts and cancelled invoices.
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/InvoiceLimit"
+        - name: status
+          in: query
+          description: Any other value is ignored and returns every status.
+          schema:
+            type: string
+            enum: [DRAFT, COMPLETE, CANCELLED, ALL]
+          example: COMPLETE
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - name: search
+          in: query
+          description: Part of the invoice number or vendor name.
+          schema: { type: string }
+        - name: vendorId
+          in: query
+          schema: { type: string }
+        - name: productId
+          in: query
+          schema: { type: string }
+        - name: paymentMode
+          in: query
+          schema: { $ref: "#/components/schemas/PaymentMode" }
+        - name: paymentStatus
+          in: query
+          schema: { $ref: "#/components/schemas/PaymentStatus" }
+        - name: userId
+          in: query
+          schema: { type: string }
+        - $ref: "#/components/parameters/ListBranchId"
+      responses:
+        "200":
+          description: Invoices, newest first (by invoice number when searching).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          invoices:
+                            type: array
+                            items:
+                              $ref: "#/components/schemas/PurchaseInvoice"
+                          pagination:
+                            $ref: "#/components/schemas/Pagination"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /purchase-invoice/{invoiceId}:
+    get:
+      tags: [Purchases]
+      operationId: getPurchaseInvoice
+      x-ai-tool: get_purchase_invoice
+      summary: One purchase invoice with its lines
+      description: |
+        Takes the id, not the invoice number. **Gap:** it does not check the
+        user's branch.
+      parameters:
+        - $ref: "#/components/parameters/InvoiceId"
+      responses:
+        "200":
+          description: The invoice.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          invoice:
+                            $ref: "#/components/schemas/PurchaseInvoice"
+                          paymentSummary:
+                            type: object
+                            nullable: true
+                            description: Only for completed or cancelled credit invoices.
+                            additionalProperties: true
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /purchase-invoice/invoices-due:
+    get:
+      tags: [Purchases]
+      operationId: listPurchaseInvoicesDue
+      x-ai-tool: get_outstanding_invoices
+      summary: Unpaid purchase invoices
+      description: |
+        Works for one vendor or, without `vendorId`, for all vendors. Rows do
+        not include the vendor's name. **Gap:** it trusts the `branchId` sent
+        and does not enforce the user's branch. The paging fields are directly
+        in `data`, not in `pagination`.
+      parameters:
+        - name: vendorId
+          in: query
+          schema: { type: string }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/InvoiceLimit"
+        - name: search
+          in: query
+          description: Part of the invoice number.
+          schema: { type: string }
+        - $ref: "#/components/parameters/BalanceType"
+        - $ref: "#/components/parameters/ReportBranchIdQuery"
+      responses:
+        "200":
+          description: Open invoices, oldest first.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          invoices:
+                            type: array
+                            items: { $ref: "#/components/schemas/DueInvoice" }
+                          total: { type: integer }
+                          page: { type: integer }
+                          limit: { type: integer }
+                          pages: { type: integer }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /buyer:
+    get:
+      tags: [Customers and vendors]
+      operationId: searchCustomers
+      x-ai-tool: search_parties (customers)
+      summary: Search customers, with balances
+      description: |
+        `balanceType: DEBIT` with a balance above 0 means the customer owes
+        you. Sorted by name and not by balance, so read every page before
+        saying who owes the most.
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit"
+        - name: search
+          in: query
+          description: Part of the name, phone, NTN/CNIC, address, city or province.
+          schema: { type: string }
+        - name: registrationType
+          in: query
+          schema: { type: string, enum: [registered, unregistered] }
+        - $ref: "#/components/parameters/ListBranchId"
+      responses:
+        "200":
+          description: Customers, by name.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          buyers:
+                            type: array
+                            items: { $ref: "#/components/schemas/Customer" }
+                          pagination:
+                            $ref: "#/components/schemas/Pagination"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /vendor:
+    get:
+      tags: [Customers and vendors]
+      operationId: searchVendors
+      x-ai-tool: search_parties (vendors)
+      summary: Search vendors, with balances
+      description: |
+        `balanceType: CREDIT` with a balance above 0 means you owe the vendor.
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit"
+        - name: search
+          in: query
+          description: Part of the name, business, phone, NTN/CNIC, city or province.
+          schema: { type: string }
+        - $ref: "#/components/parameters/ListBranchId"
+      responses:
+        "200":
+          description: Vendors, by name.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          vendors:
+                            type: array
+                            items: { $ref: "#/components/schemas/Vendor" }
+                          pagination:
+                            $ref: "#/components/schemas/Pagination"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /product:
+    get:
+      tags: [Products and stock]
+      operationId: searchProducts
+      x-ai-tool: search_products
+      summary: Search products
+      description: |
+        Use it for names, prices and ids. **Do not show its `stock` to users:**
+        that number is in the base unit, while `uom` names the default unit.
+        Use `POST /report/stock-summary` for stock. Search does not cover
+        barcodes.
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit"
+        - name: search
+          in: query
+          description: Part of the name, description, HS code or a tag.
+          schema: { type: string }
+        - name: categoryId
+          in: query
+          schema: { type: string }
+        - name: brandId
+          in: query
+          schema: { type: string }
+        - name: productId
+          in: query
+          schema: { type: string }
+        - name: positiveStock
+          in: query
+          description: |
+            Only products in stock, plus products whose stock is not tracked.
+          schema: { type: string, enum: ["true"] }
+        - $ref: "#/components/parameters/ListBranchId"
+      responses:
+        "200":
+          description: Products, by name.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          products:
+                            type: array
+                            items: { $ref: "#/components/schemas/Product" }
+                          pagination:
+                            $ref: "#/components/schemas/Pagination"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /report/stock-summary:
+    post:
+      tags: [Products and stock]
+      operationId: getStockSummary
+      x-ai-tool: search_products (stock)
+      summary: Current stock in each product's default unit
+      description: |
+        Read-only. The correct source for stock questions. It is not paged:
+        without `productIds`, `categoryIds` or `brandIds` it returns every
+        tracked product. It has no reorder level, so it cannot say which items
+        are "low" by itself.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                branchId:
+                  type: string
+                  description: One branch. Leave out for all; `ALL` does not work here.
+                productIds:
+                  type: array
+                  items: { type: string }
+                categoryIds:
+                  type: array
+                  items: { type: string }
+                brandIds:
+                  type: array
+                  items: { type: string }
+                hideZero: { type: boolean }
+            example:
+              hideZero: true
+      responses:
+        "200":
+          description: Stock now.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          rows:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                id: { type: string }
+                                name: { type: string }
+                                stock: { type: number }
+                                uom: { type: string, example: ctn }
+                          branchName: { type: string, nullable: true }
+                          generatedAt: { type: string, format: date-time }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ReportingDisabled" }
+
+  /expense:
+    get:
+      tags: [Expenses]
+      operationId: listExpenses
+      x-ai-tool: list_expenses
+      summary: List expenses
+      description: |
+        **Send both `dateFrom` and `dateTo`.** With only one of them, the date
+        filter is silently ignored. For total expenses in a period, use
+        `totalExpense` from profit and loss, which also covers cost of goods
+        sold and entries made by voucher.
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 10 }
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - name: search
+          in: query
+          description: |
+            Part of the expense number, type, paid-from account or the name of
+            the user who added it.
+          schema: { type: string }
+        - name: expenseType
+          in: query
+          schema: { type: string }
+        - name: paymentMode
+          in: query
+          schema: { type: string, enum: [CASH, BANK] }
+        - name: userId
+          in: query
+          schema: { type: string }
+        - $ref: "#/components/parameters/ListBranchId"
+      responses:
+        "200":
+          description: Expenses, most recently added first.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          expenses:
+                            type: array
+                            items: { $ref: "#/components/schemas/Expense" }
+                          pagination:
+                            type: object
+                            properties:
+                              total: { type: integer }
+                              page: { type: integer }
+                              limit: { type: integer }
+                              pages: { type: integer }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /branch:
+    get:
+      tags: [Business]
+      operationId: listBranches
+      x-ai-tool: get_business_profile (partial)
+      summary: List branches
+      description: |
+        Use it to turn a branch name into a `branchId`. It does not return the
+        business's name, NTN or address.
+      responses:
+        "200":
+          description: Branches.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          branches:
+                            type: array
+                            items: { $ref: "#/components/schemas/Branch" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Today: the value of the `authToken` cookie from login. Planned: the
+        data token, with the `/api/ai/data` base URL.
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: authToken
+      description: Set by login.
+
+  parameters:
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, default: 10 }
+    InvoiceLimit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, default: 20 }
+    DateFrom:
+      name: dateFrom
+      in: query
+      description: First day, included.
+      schema: { type: string, format: date }
+      example: "2026-12-01"
+    DateTo:
+      name: dateTo
+      in: query
+      description: Last day, included.
+      schema: { type: string, format: date }
+      example: "2026-12-18"
+    ListBranchId:
+      name: branchId
+      in: query
+      description: One branch. Leave out for all; `ALL` does not work here.
+      schema: { type: string }
+    ReportBranchIdQuery:
+      name: branchId
+      in: query
+      description: One branch. Leave out, or send `ALL`, for all branches.
+      schema: { type: string }
+    InvoiceId:
+      name: invoiceId
+      in: path
+      required: true
+      schema: { type: string }
+    BalanceType:
+      name: balanceType
+      in: query
+      description: "`overpaid` lists invoices that were paid too much."
+      schema: { type: string, enum: [due, overpaid], default: due }
+
+  responses:
+    BadRequest:
+      description: Missing or invalid input. `message` says which.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: No token, or it is invalid or expired.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: The record belongs to another branch.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    ReportingDisabled:
+      description: Reporting is turned off for this business.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: Not found in this business.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Success:
+      type: object
+      properties:
+        success: { type: boolean, example: true }
+        message: { type: string }
+    Error:
+      type: object
+      properties:
+        success: { type: boolean, example: false }
+        message: { type: string }
+    Pagination:
+      type: object
+      properties:
+        page: { type: integer }
+        limit: { type: integer }
+        total: { type: integer, description: Rows across all pages. }
+        pages: { type: integer }
+        hasNext: { type: boolean }
+        hasPrev: { type: boolean }
+    Money:
+      type: string
+      description: A decimal number sent as text.
+      example: "1500.5"
+    ReportBranchId:
+      type: string
+      description: One branch. Leave out, or send `ALL`, for all branches.
+    AsOfDateBody:
+      type: object
+      required: [date]
+      properties:
+        date:
+          type: string
+          format: date
+          description: Balances up to the end of this day.
+        branchId: { $ref: "#/components/schemas/ReportBranchId" }
+    DateRange:
+      type: object
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+    Nature:
+      type: string
+      enum: [DEBIT, CREDIT]
+    AccountType:
+      type: string
+      enum: [ASSET, LIABILITY, EQUITY, INCOME, EXPENSE]
+    InvoiceStatus:
+      type: string
+      enum: [DRAFT, COMPLETE, FAILED, CANCELLED]
+    PaymentStatus:
+      type: string
+      enum: [DUE, PAID, OVERPAID]
+    PaymentMode:
+      type: string
+      description: Stored as free text. CASH, CREDIT and ONLINE are the usual values.
+      example: CASH
+    ReportAccount:
+      type: object
+      description: "`nature` is not included in the balance sheet."
+      properties:
+        id: { type: string }
+        parentId: { type: string, nullable: true }
+        code: { type: string, example: "10101" }
+        name: { type: string }
+        type: { $ref: "#/components/schemas/AccountType" }
+        nature: { $ref: "#/components/schemas/Nature" }
+        isLedger:
+          type: boolean
+          description: False for group headings.
+        balance: { type: number }
+    Account:
+      type: object
+      properties:
+        id: { type: string }
+        code: { type: string }
+        name: { type: string }
+        type: { $ref: "#/components/schemas/AccountType" }
+        nature: { $ref: "#/components/schemas/Nature" }
+        parentId: { type: string, nullable: true }
+        isActive: { type: boolean }
+        isLedger: { type: boolean }
+        children:
+          type: array
+          items: { type: object, additionalProperties: true }
+    DueInvoice:
+      type: object
+      properties:
+        id: { type: string }
+        invoiceNumber: { type: string }
+        netAmount: { type: number }
+        outstanding: { type: number, description: Still to be paid. }
+        totalPaidIn: { type: number }
+        totalPaidOut: { type: number }
+        totalReturnCredit: { type: number }
+        paymentStatus: { $ref: "#/components/schemas/PaymentStatus" }
+        createdAt: { type: string, format: date-time }
+        branchId: { type: string, nullable: true }
+    SalesInvoice:
+      type: object
+      description: Main fields only. The response has more.
+      additionalProperties: true
+      properties:
+        id: { type: string }
+        invoiceNumber: { type: string }
+        createdAt: { type: string, format: date-time }
+        status: { $ref: "#/components/schemas/InvoiceStatus" }
+        fbrStatus: { type: string, nullable: true }
+        paymentMode: { type: string, nullable: true }
+        paymentStatus:
+          type: string
+          nullable: true
+          description: DUE, PAID or OVERPAID.
+        grossAmount: { $ref: "#/components/schemas/Money" }
+        discount: { type: string, nullable: true }
+        extraDiscount: { type: string, nullable: true }
+        tax: { $ref: "#/components/schemas/Money" }
+        netAmount: { $ref: "#/components/schemas/Money" }
+        buyerId: { type: string }
+        branchId: { type: string, nullable: true }
+        buyer:
+          type: object
+          additionalProperties: true
+          properties:
+            businessName: { type: string }
+            phone: { type: string, nullable: true }
+        branch:
+          type: object
+          nullable: true
+          additionalProperties: true
+          properties:
+            name: { type: string }
+        user:
+          type: object
+          additionalProperties: true
+          properties:
+            fullName: { type: string }
+        invoiceItems:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            properties:
+              productId: { type: string }
+              quantity:
+                type: string
+                description: In the unit named by `internalUom`.
+              productPrice: { type: string, nullable: true }
+              totalValues: { $ref: "#/components/schemas/Money" }
+              product:
+                type: object
+                additionalProperties: true
+                properties:
+                  name: { type: string }
+              internalUom:
+                type: object
+                additionalProperties: true
+                properties:
+                  name: { type: string }
+    PurchaseInvoice:
+      type: object
+      description: Main fields only. The response has more.
+      additionalProperties: true
+      properties:
+        id: { type: string }
+        invoiceNumber: { type: string }
+        createdAt: { type: string, format: date-time }
+        status: { $ref: "#/components/schemas/InvoiceStatus" }
+        paymentMode: { type: string, nullable: true }
+        paymentStatus:
+          type: string
+          nullable: true
+          description: DUE, PAID or OVERPAID.
+        grossAmount: { $ref: "#/components/schemas/Money" }
+        discount: { type: string, nullable: true }
+        tax: { $ref: "#/components/schemas/Money" }
+        landedCost: { type: string, nullable: true }
+        netAmount: { $ref: "#/components/schemas/Money" }
+        vendorId: { type: string }
+        branchId: { type: string, nullable: true }
+        vendor:
+          type: object
+          additionalProperties: true
+          properties:
+            name: { type: string }
+        purchaseInvoiceItems:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            properties:
+              productId: { type: string }
+              quantity: { type: string }
+              productPrice: { type: string, nullable: true }
+              totalValues: { $ref: "#/components/schemas/Money" }
+              product:
+                type: object
+                additionalProperties: true
+                properties:
+                  name: { type: string }
+              internalUom:
+                type: object
+                additionalProperties: true
+                properties:
+                  name: { type: string }
+    TrendingProduct:
+      type: object
+      properties:
+        rank: { type: integer }
+        productId: { type: string }
+        name: { type: string }
+        uomAbbr: { type: string }
+        qty: { type: number, description: In the product's default unit. }
+        prevQty: { type: number }
+        change: { type: number }
+        changePct:
+          type: number
+          nullable: true
+          description: Null when nothing was sold in the previous period.
+        revenue: { type: number }
+        avgPrice: { type: number, nullable: true }
+        invoices: { type: integer, description: Number of invoices. }
+        stock:
+          type: number
+          nullable: true
+          description: Current stock in the default unit. Null if not tracked.
+        isStockTrackable: { type: boolean }
+        avgCost: { type: number, nullable: true }
+        marginPct: { type: number, nullable: true }
+    Customer:
+      type: object
+      additionalProperties: true
+      properties:
+        id: { type: string }
+        businessName: { type: string }
+        phone: { type: string, nullable: true }
+        ntnCnic: { type: string }
+        address: { type: string }
+        city: { type: string, nullable: true }
+        province: { type: string }
+        registrationType: { type: string }
+        branchId: { type: string, nullable: true }
+        accountId: { type: string, nullable: true }
+        balance: { type: number }
+        balanceType:
+          type: string
+          description: DEBIT, CREDIT, or empty without an account.
+    Vendor:
+      type: object
+      additionalProperties: true
+      properties:
+        id: { type: string }
+        name: { type: string }
+        business: { type: string, nullable: true }
+        phone: { type: string }
+        ntnCnic: { type: string, nullable: true }
+        city: { type: string, nullable: true }
+        province: { type: string, nullable: true }
+        branchId: { type: string, nullable: true }
+        accountId: { type: string, nullable: true }
+        balance: { type: number }
+        balanceType:
+          type: string
+          description: DEBIT, CREDIT, or empty without an account.
+    Product:
+      type: object
+      description: Main fields only. The response has more.
+      additionalProperties: true
+      properties:
+        id: { type: string }
+        name: { type: string }
+        productDescription: { type: string }
+        hsCode: { type: string, nullable: true }
+        price: { $ref: "#/components/schemas/Money" }
+        retailPrice: { type: string, nullable: true }
+        purchasePrice: { type: string, nullable: true }
+        isStockTrackable: { type: boolean }
+        isEnable: { type: boolean }
+        category:
+          type: object
+          properties:
+            name: { type: string }
+        brand:
+          type: object
+          nullable: true
+          properties:
+            name: { type: string }
+        stock: { type: number, description: "In the BASE unit, not in `uom`." }
+        unexpiredStock: { type: number, description: In the BASE unit. }
+        uom: { type: string, description: The default unit. }
+    Expense:
+      type: object
+      additionalProperties: true
+      properties:
+        id: { type: string }
+        expenseNo: { type: string }
+        date: { type: string, format: date-time }
+        expenseType: { type: string, nullable: true }
+        totalAmount:
+          description: The expense total. May arrive as text.
+          oneOf:
+            - type: string
+            - type: number
+        paymentMode: { type: string, enum: [CASH, BANK] }
+        paidFromAccount: { $ref: "#/components/schemas/AccountRef" }
+        user:
+          type: object
+          properties:
+            id: { type: string }
+            fullName: { type: string }
+        branch:
+          type: object
+          nullable: true
+          properties:
+            id: { type: string }
+            name: { type: string }
+        expenseLines:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            properties:
+              account: { $ref: "#/components/schemas/AccountRef" }
+    AccountRef:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        code: { type: string }
+    Branch:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        address: { type: string, nullable: true }
+        city: { type: string, nullable: true }
+        province: { type: string, nullable: true }
+        isWarehouse: { type: boolean }
+        createdAt: { type: string, format: date-time }

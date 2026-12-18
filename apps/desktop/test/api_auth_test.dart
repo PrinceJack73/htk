@@ -36,6 +36,57 @@ void main() {
       );
     });
 
+    test('pasted bearer tokens are normalized for Authorization', () {
+      for (final raw in [
+        '  tok\r\n',
+        'Bearer tok\n',
+        'bearer\t tok',
+        'to\r\nk',
+        '\uFEFF tok \u00A0',
+        '\n\tBearer   tok\r\n',
+      ]) {
+        final json = ApiRequest(
+          auth: ApiAuth(type: ApiAuthType.bearer, token: raw),
+        ).toSendJson();
+        final headers = (json['headers'] as List).cast<Map>();
+        expect(
+          headers.singleWhere((h) => h['name'] == 'Authorization')['value'],
+          'Bearer tok',
+          reason: 'raw token ${raw.codeUnits}',
+        );
+      }
+
+      for (final raw in [
+        '',
+        '   ',
+        '\r\n',
+        '\u200B',
+        'Bearer ',
+        'Bearer\r\n',
+      ]) {
+        final json = ApiRequest(
+          auth: ApiAuth(type: ApiAuthType.bearer, token: raw),
+        ).toSendJson();
+        expect(
+          (json['headers'] as List).cast<Map>().any(
+            (h) => h['name'] == 'Authorization',
+          ),
+          isFalse,
+          reason: 'raw token ${raw.codeUnits}',
+        );
+      }
+
+      final oauth = ApiRequest(
+        auth: ApiAuth(type: ApiAuthType.oauth2, token: 'Bearer  tok\r\n'),
+      ).toSendJson();
+      expect(
+        (oauth['headers'] as List).cast<Map>().singleWhere(
+          (h) => h['name'] == 'Authorization',
+        )['value'],
+        'Bearer tok',
+      );
+    });
+
     test('API key can be a header or a query parameter', () {
       final header = ApiRequest(
         auth: ApiAuth(

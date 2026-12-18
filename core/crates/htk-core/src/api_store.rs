@@ -209,17 +209,35 @@ pub fn redact_request_document(document: &str) -> String {
         let redacted = redact_query(url);
         value["url"] = serde_json::Value::String(redacted);
     }
-    if let Some(headers) = value.get_mut("headers").and_then(|h| h.as_array_mut()) {
-        for header in headers {
-            let name = header
-                .get("name")
-                .and_then(|name| name.as_str())
-                .unwrap_or_default()
-                .to_string();
-            if is_sensitive_name(&name) {
-                header["value"] = serde_json::Value::String("[redacted]".to_string());
+    match value.get_mut("headers") {
+        Some(serde_json::Value::Array(headers)) => {
+            for header in headers {
+                let Some(map) = header.as_object_mut() else {
+                    continue;
+                };
+                let name = map
+                    .get("name")
+                    .and_then(|name| name.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if is_sensitive_name(&name) {
+                    map.insert(
+                        "value".to_string(),
+                        serde_json::Value::String("[redacted]".to_string()),
+                    );
+                }
             }
         }
+        // The daemon also accepts headers as a JSON object; a hand-written
+        // request or future client must not bypass Authorization redaction.
+        Some(serde_json::Value::Object(headers)) => {
+            for (name, header_value) in headers.iter_mut() {
+                if is_sensitive_name(name) {
+                    *header_value = serde_json::Value::String("[redacted]".to_string());
+                }
+            }
+        }
+        _ => {}
     }
     if let Some(auth) = value.get_mut("auth").and_then(|auth| auth.as_object_mut()) {
         for key in [
@@ -238,23 +256,27 @@ pub fn redact_request_document(document: &str) -> String {
             }
         }
     }
-    let content_type = value
-        .get("headers")
-        .and_then(|headers| headers.as_array())
-        .map(|headers| {
-            headers
-                .iter()
-                .find(|header| {
-                    header
-                        .get("name")
-                        .and_then(|name| name.as_str())
-                        .is_some_and(|name| name.eq_ignore_ascii_case("content-type"))
-                })
-                .and_then(|header| header.get("value").and_then(|value| value.as_str()))
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-        })
-        .unwrap_or_default();
+    let content_type = match value.get("headers") {
+        Some(serde_json::Value::Array(headers)) => headers
+            .iter()
+            .find(|header| {
+                header
+                    .get("name")
+                    .and_then(|name| name.as_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case("content-type"))
+            })
+            .and_then(|header| header.get("value").and_then(|value| value.as_str()))
+            .unwrap_or_default()
+            .to_string(),
+        Some(serde_json::Value::Object(headers)) => headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .and_then(|(_, value)| value.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        _ => String::new(),
+    }
+    .to_ascii_lowercase();
     if let Some(body) = value.get_mut("body").and_then(|body| body.as_object_mut()) {
         let mode = body
             .get("mode")
@@ -924,6 +946,86 @@ mod tests {
         assert!(redacted.contains("avatar.png"));
         assert!(redacted.contains("image/png"));
         assert!(redacted.contains("\"value\":\"[redacted]\""));
+    }
+
+    #[test]
+    fn redacts_map_form_authorization_headers_and_json_bodies() {
+        let sentinel = "session-sentinel-map-9f3a";
+        let document = format!(
+            r#"{{"method":"POST","url":"https://api.test/a","headers":{{"Authorization":"Bearer {sentinel}","Content-Type":"application/json"}},"body":{{"mode":"raw","text":"{{\"token\":\"{sentinel}\",\"label\":\"ok\"}}"}}}}"#
+        );
+        let redacted = redact_request_document(&document);
+        assert!(
+            !redacted.contains(sentinel),
+            "map-form header/body leaked: {redacted}"
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&redacted).expect("redacted document json");
+        assert_eq!(value["headers"]["Authorization"], "[redacted]");
+        let body: serde_json::Value =
+            serde_json::from_str(value["body"]["text"].as_str().expect("body text"))
+                .expect("body json");
+        assert_eq!(body["token"], "[redacted]");
+        assert_eq!(body["label"], "ok");
+    }
+
+    #[test]
+    fn session_bearer_token_never_reaches_sqlite_history() {
+        let root = temp_root("session-history");
+        let store = ApiStore::open(&root).expect("open");
+        let sentinel = "htk-session-sentinel-4c1f9a2b7e";
+        let raw = serde_json::json!({
+            "method": "GET",
+            "url": "https://api.test/me",
+            "headers": [{
+                "name": "Authorization",
+                "value": format!("Bearer {sentinel}"),
+            }],
+            "body": {"mode": "none"}
+        })
+        .to_string();
+        let redacted = redact_request_document(&raw);
+        assert!(!redacted.contains(sentinel));
+
+        store
+            .record_history(HistoryInsert {
+                method: "GET".to_string(),
+                url: redact_api_url("https://api.test/me"),
+                status: 200,
+                duration_ms: 10,
+                started_at_unix_ms: 1,
+                request_document: redacted,
+            })
+            .expect("record");
+        let page = store.list_history(0, 10).expect("page");
+        assert_eq!(page.entries.len(), 1);
+        assert!(!page.entries[0].request_document.contains(sentinel));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&page.entries[0].request_document).expect("stored json");
+        assert_eq!(parsed["headers"][0]["value"], "[redacted]");
+
+        // Inspect the SQLite database and WAL directly: the raw token must
+        // never have been handed to SQLite at all.
+        for entry in fs::read_dir(&root).expect("read root") {
+            let path = entry.expect("entry").path();
+            let name = path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or_default();
+            if !name.starts_with("api-history.db") {
+                continue;
+            }
+            let bytes = fs::read(&path).expect("read history file");
+            assert!(
+                !bytes
+                    .windows(sentinel.len())
+                    .any(|window| window == sentinel.as_bytes()),
+                "sentinel persisted in {}",
+                path.display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

@@ -9,8 +9,13 @@
 /// JSON value first, then the JSON converter below runs unchanged.
 ///
 /// Conversion rules:
-/// - `servers[0].url` becomes the collection variable `baseUrl`; request URLs
-///   are `{{baseUrl}}<path>`.
+/// - The first server becomes the collection variable `baseUrl`; request URLs
+///   are `{{baseUrl}}<path>`. Declared server variables (including `baseUrl`)
+///   are also returned on [OpenApiImportResult.variables] so the host can
+///   create them in a collection-specific environment.
+/// - Each imported request keeps the standard operation metadata (resolved
+///   parameters, request body, responses, descriptions and vendor extensions)
+///   in [ApiRequest.documentation] for the API details dialog.
 /// - Tags become folders in declaration order; untagged operations stay at the
 ///   collection root. An operation with several tags uses the first.
 /// - Path parameters become request variables, `{id}` becomes `{{id}}`, query
@@ -22,6 +27,7 @@
 library;
 
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:yaml/yaml.dart';
 
@@ -40,6 +46,38 @@ const int _maxRefDepth = 32;
 const int _maxSchemaDepth = 64;
 const int _maxBodyProperties = 100;
 
+/// True when [source] looks like a pasted JSON document rather than a path.
+bool looksLikeOpenApiJson(String source) => source.trimLeft().startsWith('{');
+
+/// True when [source] is pasted document text (JSON or YAML) rather than a
+/// filesystem path.
+bool looksLikeOpenApiDocument(String source) {
+  final trimmed = source.trimLeft();
+  if (trimmed.isEmpty) return false;
+  if (trimmed.startsWith('{') || trimmed.startsWith('---')) return true;
+  if (RegExp(r'^openapi\s*:', multiLine: true).hasMatch(trimmed)) return true;
+  // Multi-line text cannot be a path; treat it as a document so the importer
+  // reports the real problem instead of "file not found".
+  return trimmed.contains('\n');
+}
+
+/// Read a pasted OpenAPI JSON/YAML document or a file path, then import it.
+Future<OpenApiImportResult> importOpenApiSource(
+  String source, {
+  String? name,
+}) async {
+  final trimmed = source.trim();
+  if (trimmed.isEmpty) {
+    throw const FormatException(
+      'Paste an OpenAPI 3 JSON or YAML document or enter a path to one.',
+    );
+  }
+  final document = looksLikeOpenApiDocument(trimmed)
+      ? trimmed
+      : await File(trimmed).readAsString();
+  return importOpenApi(document, name: name);
+}
+
 const Set<String> _httpMethods = {
   'get',
   'put',
@@ -52,11 +90,20 @@ const Set<String> _httpMethods = {
 };
 
 class OpenApiImportResult {
-  OpenApiImportResult({required this.collection, List<String>? warnings})
-    : warnings = warnings ?? const [];
+  OpenApiImportResult({
+    required this.collection,
+    List<String>? warnings,
+    List<ApiVariable>? variables,
+  }) : warnings = warnings ?? const [],
+       variables = variables ?? const [];
 
   final ApiCollection collection;
   final List<String> warnings;
+
+  /// Server variables declared by the document (always including `baseUrl`),
+  /// ready to merge into a collection-specific environment. Existing values
+  /// with the same keys should be preserved by the host.
+  final List<ApiVariable> variables;
 
   /// Requests at every depth of the imported tree.
   int get requestCount => collection.requests.length;
@@ -143,12 +190,15 @@ OpenApiImportResult importOpenApi(
   final title = _text(info['title']).trim();
   final documentName = title.isEmpty ? 'Imported OpenAPI collection' : title;
   final requestedName = (name ?? '').trim();
-  final baseUrl = _serverBaseUrl(root['servers'], warnings);
+  final server = _importServer(root['servers'], warnings);
+  final baseUrl = server.baseUrl;
 
   final collection = ApiCollection(
     name: requestedName.isEmpty ? documentName : requestedName,
     variables: [ApiKeyValue(key: 'baseUrl', value: baseUrl)],
-    auth: _documentAuth(root, resolver, warnings) ?? ApiAuth(),
+    auth:
+        _documentAuth(root, resolver, warnings) ??
+        ApiAuth(type: ApiAuthType.session),
   );
 
   final tagOrder = <String>[];
@@ -215,6 +265,12 @@ OpenApiImportResult importOpenApi(
           warnings: warnings,
           label: label,
         );
+        request.documentation = _operationDocumentation(
+          operation: operation,
+          pathItem: pathItem,
+          root: root,
+          resolver: resolver,
+        );
         final tags = _list(operation['tags'])
             .map((tag) => tag is String ? tag.trim() : '')
             .where((tag) => tag.isNotEmpty);
@@ -253,6 +309,7 @@ OpenApiImportResult importOpenApi(
   return OpenApiImportResult(
     collection: collection,
     warnings: warnings.finish(),
+    variables: server.variables,
   );
 }
 
@@ -361,38 +418,74 @@ bool _looksLikeYaml(String document) {
   return document.contains('\n');
 }
 
-String _serverBaseUrl(Object? raw, _WarningLog warnings) {
-  if (raw == null) return 'http://localhost';
+class _ImportedServer {
+  const _ImportedServer(this.baseUrl, this.variables);
+
+  final String baseUrl;
+  final List<ApiVariable> variables;
+}
+
+_ImportedServer _importServer(Object? raw, _WarningLog warnings) {
+  _ImportedServer fallback() => _ImportedServer('http://localhost', [
+    ApiVariable(key: 'baseUrl', value: 'http://localhost'),
+  ]);
+  if (raw == null) return fallback();
   if (raw is! List) {
     warnings.add('"servers" was not a list; using http://localhost.');
-    return 'http://localhost';
+    return fallback();
   }
-  if (raw.isEmpty) return 'http://localhost';
+  if (raw.isEmpty) return fallback();
   final server = _map(raw.first);
   var url = _text(server['url']).trim();
   if (url.isEmpty) {
     warnings.add('The first server has no URL; using http://localhost.');
-    return 'http://localhost';
+    return fallback();
   }
-  final variables = _map(server['variables']);
+  final declared = _map(server['variables']);
+  final variables = <String, ApiVariable>{};
+  void addVariable(String name, String value) {
+    final key = name.trim();
+    if (key.isEmpty) return;
+    variables.putIfAbsent(key, () => ApiVariable(key: key, value: value));
+  }
+
   url = url.replaceAllMapped(RegExp(r'\{([^{}]+)\}'), (match) {
     final variable = match.group(1)!;
-    final defaultValue = _text(_map(variables[variable])['default']);
+    final variableSpec = _map(declared[variable]);
+    final defaultValue = _text(variableSpec['default']);
     if (defaultValue.isEmpty) {
       warnings.add(
         'Server variable "$variable" has no default; left as {$variable}.',
       );
       return match.group(0)!;
     }
+    addVariable(variable, defaultValue);
     return defaultValue;
   });
+  // Variables declared by the selected server become workspace variables even
+  // when the URL template does not reference them.
+  for (final entry in declared.entries) {
+    final variable = entry.key.trim();
+    if (variable.isEmpty) continue;
+    final defaultValue = _text(_map(entry.value)['default']);
+    if (defaultValue.isEmpty) continue;
+    addVariable(variable, defaultValue);
+  }
   if (!url.contains('://')) {
     url = url.startsWith('/')
         ? 'http://localhost$url'
         : 'http://localhost/$url';
     warnings.add('Server URL is relative; used http://localhost.');
   }
-  return url.replaceAll(RegExp(r'/+$'), '');
+  url = url.replaceAll(RegExp(r'/+$'), '');
+  // `baseUrl` is always the resolved server URL; keep it first for a stable
+  // Globals/Environment order, then any additional declared server variables.
+  final ordered = <ApiVariable>[
+    ApiVariable(key: 'baseUrl', value: url),
+    for (final variable in variables.values)
+      if (variable.key != 'baseUrl') variable,
+  ];
+  return _ImportedServer(url, ordered);
 }
 
 ApiAuth? _documentAuth(
@@ -519,6 +612,79 @@ ApiRequest _requestFor({
     ],
     auth: auth ?? ApiAuth(),
   );
+}
+
+/// Resolve the standard OpenAPI operation metadata for the details dialog.
+///
+/// Local `$ref`s are expanded (cycle- and depth-safe) so the saved collection
+/// is self-contained. If a pathological document exhausts the shared node
+/// budget, fall back to the shallow operation object instead of bloating or
+/// failing the import.
+Map<String, dynamic> _operationDocumentation({
+  required Map<String, dynamic> operation,
+  required Map<String, dynamic> pathItem,
+  required Map<String, dynamic> root,
+  required _RefResolver resolver,
+}) {
+  Map<String, dynamic> shallow() => Map<String, dynamic>.from(operation);
+  try {
+    final raw = resolver.resolveDeeply(operation);
+    final docs = raw is Map
+        ? Map<String, dynamic>.from(raw)
+        : <String, dynamic>{};
+    final merged = <Map<String, dynamic>>[];
+    String parameterKey(Map<String, dynamic> parameter) {
+      final location = _text(parameter['in']).toLowerCase();
+      final name = _text(parameter['name']);
+      return '$location:${location == 'header' ? name.toLowerCase() : name}';
+    }
+
+    void addParameters(Object? rawList) {
+      for (final item in _list(rawList)) {
+        if (item is! Map) continue;
+        final resolved = item[r'$ref'] is String
+            ? resolver.resolveDeeply(item)
+            : item;
+        if (resolved is! Map) continue;
+        final parameter = Map<String, dynamic>.from(resolved);
+        final key = parameterKey(parameter);
+        if (key == ':') {
+          merged.add(parameter);
+          continue;
+        }
+        final index = merged.indexWhere(
+          (existing) => parameterKey(existing) == key,
+        );
+        if (index >= 0) {
+          merged[index] = parameter;
+        } else {
+          merged.add(parameter);
+        }
+      }
+    }
+
+    addParameters(pathItem['parameters']);
+    addParameters(docs['parameters']);
+    if (merged.isNotEmpty) {
+      docs['parameters'] = merged;
+    } else {
+      docs.remove('parameters');
+    }
+    if (!docs.containsKey('security') && root['security'] != null) {
+      final security = resolver.resolveDeeply(root['security']);
+      if (security != null) docs['security'] = security;
+    }
+    if (!docs.containsKey('servers')) {
+      final servers = pathItem['servers'] ?? root['servers'];
+      if (servers != null) {
+        final resolved = resolver.resolveDeeply(servers);
+        if (resolved != null) docs['servers'] = resolved;
+      }
+    }
+    return docs;
+  } on _DocLimitExceeded {
+    return shallow();
+  }
 }
 
 class _ImportedParameter {
@@ -1183,14 +1349,77 @@ class _WarningLog {
   }
 }
 
+class _DocLimitExceeded implements Exception {
+  const _DocLimitExceeded();
+}
+
 class _RefResolver {
   _RefResolver(this.root, this.warnings);
 
   final Map<String, dynamic> root;
   final _WarningLog warnings;
+  int _docNodeBudget = 250000;
 
   Map<String, dynamic>? resolve(Object? node, {required String context}) =>
       _resolve(node, <String>{}, 0, context);
+
+  /// Deep-copy [node] while expanding local `$ref`s for saved documentation.
+  ///
+  /// Cyclic or overly deep refs stay as `$ref` objects; external refs are left
+  /// untouched; the shared node budget bounds pathological expansion.
+  Object? resolveDeeply(Object? node, {int depth = 0, Set<String>? visiting}) {
+    if (--_docNodeBudget < 0) throw const _DocLimitExceeded();
+    if (depth > 24) return node;
+    if (node is Map) {
+      final map = Map<String, dynamic>.from(node);
+      final reference = map[r'$ref'];
+      if (reference is String && reference.startsWith('#/')) {
+        if (depth >= 20) return map;
+        final seen = visiting ?? <String>{};
+        if (!seen.add(reference)) return map;
+        try {
+          final target = _lookup(reference);
+          if (target == null) return map;
+          final resolved = resolveDeeply(
+            target,
+            depth: depth + 1,
+            visiting: seen,
+          );
+          final siblings = Map<String, dynamic>.from(map)..remove(r'$ref');
+          final resolvedSiblings = resolveDeeply(
+            siblings,
+            depth: depth + 1,
+            visiting: seen,
+          );
+          if (resolved is Map) {
+            return {
+              ...Map<String, dynamic>.from(resolved),
+              if (resolvedSiblings is Map)
+                ...Map<String, dynamic>.from(resolvedSiblings),
+            };
+          }
+          return resolved;
+        } finally {
+          seen.remove(reference);
+        }
+      }
+      return {
+        for (final entry in map.entries)
+          entry.key: resolveDeeply(
+            entry.value,
+            depth: depth + 1,
+            visiting: visiting,
+          ),
+      };
+    }
+    if (node is List) {
+      return [
+        for (final item in node)
+          resolveDeeply(item, depth: depth + 1, visiting: visiting),
+      ];
+    }
+    return node;
+  }
 
   Map<String, dynamic>? _resolve(
     Object? node,

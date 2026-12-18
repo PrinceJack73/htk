@@ -1,9 +1,9 @@
 /// Inline `{{variable}}` highlighting and hover previews for the API builder.
 ///
-/// Presentation only: the controller never rewrites the text and the hover
-/// layer never consumes pointers. The send path keeps using
-/// [ApiVariableScope] in `api_variables.dart`; this file only turns previews
-/// into colours and tooltips.
+/// Presentation only: the controller never rewrites the text except when the
+/// user explicitly picks a variable from the hover list. The send path keeps
+/// using [ApiVariableScope] in `api_variables.dart`; this file turns previews
+/// into colours and an interactive variable switcher.
 library;
 
 import 'dart:async';
@@ -15,7 +15,6 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
 import '../../design/tokens.dart';
-import '../../design/tooltip.dart';
 import 'api_variables.dart';
 
 /// One `{{name}}` match in the edited text.
@@ -198,20 +197,22 @@ class _VariableSegment {
   final TextStyle? style;
 }
 
-/// Shows a compact design-system bubble when the pointer is over a
-/// highlighted `{{name}}` inside [child].
+/// Shows an interactive variable list when the pointer is over a highlighted
+/// `{{name}}` inside [child].
 ///
 /// [child] is expected to contain an [EditableText] bound to [controller]
 /// (normally an `HtkTextField`). Hover is hit-tested through the editor's own
 /// [RenderEditable], so it follows wrapped lines and horizontal scrolling. The
-/// bubble uses an [OverlayPortal] (never Material's `Tooltip`), ignores
-/// pointers, hides on exit/edit and is a no-op when no [Overlay] exists.
+/// popup uses an [OverlayPortal] (never Material's `Tooltip`), hides on
+/// edit/leave and is a no-op when no [Overlay] exists. Clicking a row replaces
+/// the hovered `{{token}}` with `{{selectedName}}` and calls [onChanged].
 class ApiVariableHover extends StatefulWidget {
   const ApiVariableHover({
     super.key,
     required this.controller,
     required this.variables,
     required this.child,
+    this.onChanged,
     this.wait = const Duration(milliseconds: 120),
   });
 
@@ -219,8 +220,11 @@ class ApiVariableHover extends StatefulWidget {
   final Map<String, ApiVariablePreview> variables;
   final Widget child;
 
-  /// Delay before the first bubble; moving directly between two tokens keeps
-  /// the existing bubble and just follows the pointer.
+  /// Called with the full new text after picking a variable from the list.
+  final ValueChanged<String>? onChanged;
+
+  /// Delay before the first popup; moving directly between two tokens keeps
+  /// the existing popup and just follows the pointer.
   final Duration wait;
 
   @override
@@ -228,9 +232,13 @@ class ApiVariableHover extends StatefulWidget {
 }
 
 class _ApiVariableHoverState extends State<ApiVariableHover> {
+  static const double _popupWidth = 320;
+  static const double _maxListHeight = 230;
+
   final OverlayPortalController _portal = OverlayPortalController();
   final ValueNotifier<_HoveredVariable?> _hover = ValueNotifier(null);
   Timer? _timer;
+  Timer? _hideTimer;
 
   @override
   void initState() {
@@ -251,6 +259,7 @@ class _ApiVariableHoverState extends State<ApiVariableHover> {
   @override
   void dispose() {
     _timer?.cancel();
+    _hideTimer?.cancel();
     widget.controller.removeListener(_onTextChanged);
     _hover.dispose();
     super.dispose();
@@ -275,17 +284,44 @@ class _ApiVariableHoverState extends State<ApiVariableHover> {
   void _hideNow() {
     _timer?.cancel();
     _timer = null;
+    _hideTimer?.cancel();
+    _hideTimer = null;
     if (_hover.value == null) return;
     _hover.value = null;
     if (_portal.isShowing) _portal.hide();
   }
 
-  void _handleHover(PointerHoverEvent event) {
-    final token = _hitTest(event.position);
-    if (token == null) {
+  /// Keep an open popup around briefly so the pointer can travel from the
+  /// token to a list row; without an open popup hide immediately.
+  void _scheduleHide() {
+    _timer?.cancel();
+    _timer = null;
+    if (_hover.value == null) return;
+    if (!_portal.isShowing) {
       _hideNow();
       return;
     }
+    _hideTimer?.cancel();
+    _hideTimer = Timer(const Duration(milliseconds: 360), () {
+      if (mounted) _hideNow();
+    });
+  }
+
+  void _handlePopupExit() {
+    _hideTimer?.cancel();
+    _hideTimer = Timer(const Duration(milliseconds: 160), () {
+      if (mounted) _hideNow();
+    });
+  }
+
+  void _handleHover(PointerHoverEvent event) {
+    final token = _hitTest(event.position);
+    if (token == null) {
+      _scheduleHide();
+      return;
+    }
+    _hideTimer?.cancel();
+    _hideTimer = null;
     final current = _hover.value;
     if (current != null && current.token == token) {
       _hover.value = _HoveredVariable(token, event.position);
@@ -298,6 +334,31 @@ class _ApiVariableHoverState extends State<ApiVariableHover> {
       if (!mounted || _hover.value == null) return;
       _portal.show();
     });
+  }
+
+  void _select(String name) {
+    final hover = _hover.value;
+    if (hover == null) return;
+    final token = hover.token;
+    if (name == token.name) {
+      _hideNow();
+      return;
+    }
+    final text = widget.controller.text;
+    if (token.start < 0 || token.end > text.length) {
+      _hideNow();
+      return;
+    }
+    final replacement = '{{$name}}';
+    final next = text.replaceRange(token.start, token.end, replacement);
+    _hideNow();
+    widget.controller.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(
+        offset: token.start + replacement.length,
+      ),
+    );
+    widget.onChanged?.call(next);
   }
 
   ApiVariableToken? _hitTest(Offset globalPosition) {
@@ -330,7 +391,7 @@ class _ApiVariableHoverState extends State<ApiVariableHover> {
     return found;
   }
 
-  String _compact(String value) {
+  String _singleLine(String value) {
     final singleLine = value
         .replaceAll('\r\n', '\\n')
         .replaceAll('\n', '\\n')
@@ -339,24 +400,188 @@ class _ApiVariableHoverState extends State<ApiVariableHover> {
     return '${singleLine.substring(0, 95)}…';
   }
 
-  Widget _bubble(HtkPalette palette, ApiVariableToken token) {
-    final preview = widget.variables[token.name];
-    final defined = preview?.defined ?? false;
-    if (!defined) {
-      return HtkTooltipBubble(
-        message: token.name,
-        detail: 'Undefined variable',
-        messageColor: palette.warn,
-        palette: palette,
-      );
-    }
-    final secret = preview!.secret;
-    return HtkTooltipBubble(
-      message: '${token.name} = ${_compact(preview.displayValue)}',
-      detail: secret
-          ? '${preview.scopeLabel} · secret value'
-          : preview.scopeLabel,
-      palette: palette,
+  Widget _popup(HtkPalette palette, ApiVariableToken token, Size media) {
+    final defined = widget.variables[token.name]?.defined ?? false;
+    final entries = widget.variables.values.toList()
+      ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    final available = math.max(80.0, media.height - 132);
+    final listHeight = math.min(_maxListHeight, entries.length * 46.0);
+    return Container(
+      key: const ValueKey('api-variable-picker'),
+      width: _popupWidth,
+      constraints: BoxConstraints(
+        maxHeight: math.max(120.0, media.height - 24),
+      ),
+      decoration: BoxDecoration(
+        color: palette.overlay,
+        border: Border.all(color: palette.borderStrong),
+        borderRadius: const BorderRadius.all(HtkRadius.control),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x33000000),
+            blurRadius: 12,
+            offset: Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 8, 10, 6),
+            child: Row(
+              children: [
+                Text(
+                  'Variables',
+                  style: HtkType.label.copyWith(color: palette.textTertiary),
+                ),
+                const Spacer(),
+                Text(
+                  'Click to use',
+                  style: HtkType.body.copyWith(
+                    color: palette.textTertiary,
+                    fontSize: 10.5,
+                    height: 14 / 10.5,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (!defined) ...[
+            Container(height: 1, color: palette.hairline),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      token.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: HtkType.dataStyle.copyWith(
+                        color: palette.warn,
+                        fontSize: 11.5,
+                        height: 16 / 11.5,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    'Undefined variable',
+                    style: HtkType.body.copyWith(
+                      color: palette.warn,
+                      fontSize: 11,
+                      height: 14 / 11,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          Container(height: 1, color: palette.hairline),
+          if (entries.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+              child: Text(
+                'No variables defined yet.',
+                style: HtkType.body.copyWith(
+                  color: palette.textTertiary,
+                  fontSize: 12,
+                ),
+              ),
+            )
+          else
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: math.min(listHeight, math.max(76.0, available - 44)),
+              ),
+              child: ListView.builder(
+                key: const ValueKey('api-variable-list'),
+                shrinkWrap: true,
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                itemCount: entries.length,
+                itemBuilder: (context, index) => _optionRow(
+                  palette,
+                  entries[index],
+                  current: entries[index].name == token.name,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _optionRow(
+    HtkPalette palette,
+    ApiVariablePreview preview, {
+    required bool current,
+  }) {
+    final scope = preview.secret
+        ? '${preview.scopeLabel} · secret value'
+        : preview.scopeLabel;
+    return Semantics(
+      button: true,
+      label:
+          'Use variable ${preview.name}'
+          '${current ? ' (current)' : ''}, $scope',
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          key: ValueKey('api-variable-option-${preview.name}'),
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _select(preview.name),
+          child: Container(
+            color: current ? palette.signalDim : const Color(0x00000000),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '${preview.name} = ${_singleLine(preview.displayValue)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: HtkType.dataStyle.copyWith(
+                          color: preview.secret
+                              ? palette.info
+                              : palette.textPrimary,
+                          fontSize: 11.5,
+                          height: 16 / 11.5,
+                        ),
+                      ),
+                    ),
+                    if (current) ...[
+                      const SizedBox(width: 6),
+                      Text(
+                        'current',
+                        style: HtkType.pill.copyWith(
+                          color: palette.signal,
+                          fontSize: 9,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  scope,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: HtkType.body.copyWith(
+                    color: palette.textTertiary,
+                    fontSize: 11,
+                    height: 14 / 11,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -368,36 +593,53 @@ class _ApiVariableHoverState extends State<ApiVariableHover> {
       controller: _portal,
       overlayChildBuilder: (context) {
         return Positioned.fill(
-          child: IgnorePointer(
-            child: ValueListenableBuilder<_HoveredVariable?>(
-              valueListenable: _hover,
-              builder: (context, hover, _) {
-                if (hover == null) return const SizedBox.shrink();
-                final size =
-                    MediaQuery.maybeSizeOf(context) ?? const Size(1280, 800);
-                final left = (hover.position.dx + 12)
-                    .clamp(8.0, math.max(8.0, size.width - 328.0))
-                    .toDouble();
-                final top = (hover.position.dy + 18)
-                    .clamp(8.0, math.max(8.0, size.height - 80.0))
-                    .toDouble();
-                return Stack(
-                  children: [
-                    Positioned(
-                      left: left,
-                      top: top,
-                      child: _bubble(palette, hover.token),
+          child: ValueListenableBuilder<_HoveredVariable?>(
+            valueListenable: _hover,
+            builder: (context, hover, _) {
+              if (hover == null) return const SizedBox.shrink();
+              final size =
+                  MediaQuery.maybeSizeOf(context) ?? const Size(1280, 800);
+              final left = (hover.position.dx + 12)
+                  .clamp(8.0, math.max(8.0, size.width - _popupWidth - 8))
+                  .toDouble();
+              final listHeight = math.min(
+                _maxListHeight,
+                widget.variables.length * 46.0,
+              );
+              final estimatedHeight =
+                  48.0 +
+                  (widget.variables.isEmpty ? 38.0 : listHeight) +
+                  (widget.variables[hover.token.name] == null ? 34.0 : 0.0);
+              var top = hover.position.dy + 18;
+              if (top + estimatedHeight > size.height - 8) {
+                top = hover.position.dy - estimatedHeight - 12;
+              }
+              top = top
+                  .clamp(8.0, math.max(8.0, size.height - estimatedHeight - 8))
+                  .toDouble();
+              return Stack(
+                children: [
+                  Positioned(
+                    left: left,
+                    top: top,
+                    child: MouseRegion(
+                      onEnter: (_) {
+                        _hideTimer?.cancel();
+                        _hideTimer = null;
+                      },
+                      onExit: (_) => _handlePopupExit(),
+                      child: _popup(palette, hover.token, size),
                     ),
-                  ],
-                );
-              },
-            ),
+                  ),
+                ],
+              );
+            },
           ),
         );
       },
       child: MouseRegion(
         onHover: _handleHover,
-        onExit: (_) => _hideNow(),
+        onExit: (_) => _scheduleHide(),
         child: Listener(onPointerDown: (_) => _hideNow(), child: widget.child),
       ),
     );

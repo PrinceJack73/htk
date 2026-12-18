@@ -13,12 +13,23 @@ import '../platform/platform_paths.dart';
 import 'api_models.dart';
 
 class ApiEnvironmentStore {
-  ApiEnvironmentStore({String? directory, String? globalsPath})
-    : directory = directory ?? defaultDirectory(),
-      globalsPath = globalsPath ?? defaultGlobalsPath();
+  ApiEnvironmentStore({
+    String? directory,
+    String? globalsPath,
+    String? activePath,
+  }) : directory = directory ?? defaultDirectory(),
+       globalsPath = globalsPath ?? defaultGlobalsPath(),
+       activePath =
+           activePath ??
+           '${File(globalsPath ?? defaultGlobalsPath()).parent.path}'
+               '${Platform.pathSeparator}api-active-environment.json';
 
   final String directory;
   final String globalsPath;
+
+  /// Stores the selected environment id independently of the environment
+  /// documents so the same environment is active after an app restart.
+  final String activePath;
 
   /// `~/.htk/api-environments`, with a working-directory fallback when HOME is
   /// unavailable.
@@ -140,6 +151,48 @@ class ApiEnvironmentStore {
       return true;
     } catch (error) {
       warnings?.add('Could not save globals: $error');
+      return false;
+    }
+  }
+
+  /// Whether an active-environment selection has ever been saved.
+  bool hasActiveEnvironmentRecord() => File(activePath).existsSync();
+
+  /// Id of the environment selected last, or null when none is active.
+  Future<String?> loadActiveEnvironmentId({List<String>? warnings}) async {
+    try {
+      final file = File(activePath);
+      if (!file.existsSync()) return null;
+      final decoded = jsonDecode(file.readAsStringSync());
+      if (decoded is! Map) return null;
+      final id =
+          decoded['environment_id'] ??
+          decoded['environmentId'] ??
+          decoded['id'];
+      if (id is String && id.trim().isNotEmpty) return id.trim();
+      return null;
+    } catch (error) {
+      warnings?.add('Could not read the active environment: $error');
+      return null;
+    }
+  }
+
+  /// Persist the selected environment id (or null for no environment).
+  Future<bool> saveActiveEnvironmentId(
+    String? environmentId, {
+    List<String>? warnings,
+  }) async {
+    try {
+      final file = File(activePath);
+      file.parent.createSync(recursive: true);
+      _writeAtomic(
+        file,
+        const JsonEncoder.withIndent('  ')
+            .convert({'version': 1, 'environment_id': environmentId}),
+      );
+      return true;
+    } catch (error) {
+      warnings?.add('Could not save the active environment: $error');
       return false;
     }
   }

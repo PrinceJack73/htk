@@ -81,6 +81,11 @@ class HtkTextField extends StatefulWidget {
 
 class _HtkTextFieldState extends State<HtkTextField>
     implements TextSelectionGestureDetectorBuilderDelegate {
+  /// [EditableText]'s default single-line formatter denies `\n` only, which
+  /// leaves `\r` behind from Windows CRLF paste. Strip both on one-line fields.
+  static final TextInputFormatter _singleLineFormatter =
+      FilteringTextInputFormatter.deny(RegExp(r'[\r\n]'));
+
   FocusNode? _ownedFocus;
   final GlobalKey<EditableTextState> _editableKey =
       GlobalKey<EditableTextState>();
@@ -198,6 +203,9 @@ class _HtkTextFieldState extends State<HtkTextField>
                           obscureText: widget.obscureText,
                           autofocus: widget.autofocus,
                           maxLines: widget.maxLines,
+                          inputFormatters: widget.maxLines == 1
+                              ? <TextInputFormatter>[_singleLineFormatter]
+                              : null,
                           textInputAction: widget.maxLines > 1
                               ? TextInputAction.newline
                               : TextInputAction.done,

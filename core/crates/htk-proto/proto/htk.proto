@@ -219,6 +219,9 @@ service CaptureService {
   rpc ListApiCollections(Empty) returns (ApiCollectionList);
   rpc SaveApiCollection(ApiCollectionDocument) returns (ApiCollectionDocument);
   rpc DeleteApiCollection(ApiDocumentId) returns (Empty);
+  // Clear the daemon API cookie jar context for a collection/environment id.
+  // Additive.
+  rpc ClearApiCookies(ApiDocumentId) returns (Empty);
   rpc ListApiHistory(ApiHistoryRequest) returns (ApiHistoryResponse);
   rpc ClearApiHistory(Empty) returns (Empty);
   // Mobile on-device capture: raw proxy bytes tunnelled over the authenticated
@@ -761,6 +764,9 @@ message ApiSendResponse {
   // Empty on success; transport/validation errors are returned with OK status
   // so the client can show them inline (RPC errors remain for bad requests).
   string error = 9;
+  // Raw Set-Cookie headers from intermediate redirect responses, in hop
+  // order. The final response's headers stay in `headers`. Additive.
+  repeated Header redirect_set_cookies = 10;
 }
 
 // One event in a server-streamed API response. `kind` is one of `headers`,

@@ -61,6 +61,8 @@
   var variableMap = {};
   var variableDecorationIds = [];
   var variableDecorationTimer = null;
+  var variableCommandRegistered = false;
+  var variableCompletionLanguages = {};
   var graphqlSchema = { types: [], fields: [], enums: [] };
 
   function post(message) {
@@ -149,6 +151,113 @@
     variableDecorationTimer = setTimeout(updateVariableDecorations, 120);
   }
 
+  function escapeMarkdownText(value) {
+    return String(value == null ? '' : value)
+      .replace(/\\/g, '\\\\')
+      .replace(/([\[\]`*_])/g, '\\$1')
+      .replace(/[\r\n]+/g, ' ');
+  }
+
+  function variableMarkdownValue(entry) {
+    if (entry.secret) return '••••';
+    var value = String(entry.value == null ? '' : entry.value)
+      .replace(/[\r\n]+/g, ' ');
+    if (value.length > 72) value = value.substring(0, 71) + '…';
+    return value;
+  }
+
+  function registerVariableCommand() {
+    if (variableCommandRegistered) return;
+    if (!monaco.editor || typeof monaco.editor.registerCommand !== 'function') {
+      return;
+    }
+    variableCommandRegistered = true;
+    monaco.editor.registerCommand('htk.replaceVariable', function () {
+      var args = Array.prototype.slice.call(arguments);
+      if (
+        args.length > 0 &&
+        typeof args[0] !== 'number' &&
+        typeof args[0] !== 'string'
+      ) {
+        args.shift();
+      }
+      if (args.length < 5 || !editor) return;
+      var lineNumber = Number(args[0]);
+      var startColumn = Number(args[1]);
+      var endLineNumber = Number(args[2]);
+      var endColumn = Number(args[3]);
+      var targetName = String(args[4]);
+      if (
+        !isFinite(lineNumber) ||
+        !isFinite(startColumn) ||
+        !isFinite(endLineNumber) ||
+        !isFinite(endColumn) ||
+        !targetName
+      ) {
+        return;
+      }
+      var model = editor.getModel();
+      if (!model) return;
+      editor.pushUndoStop();
+      editor.executeEdits('htk-select-variable', [
+        {
+          range: new monaco.Range(
+            lineNumber,
+            startColumn,
+            endLineNumber,
+            endColumn
+          ),
+          text: '{{' + targetName + '}}'
+        }
+      ]);
+      editor.pushUndoStop();
+      editor.focus();
+    });
+  }
+
+  function registerVariableCompletion(language) {
+    if (variableCompletionLanguages[language]) return;
+    if (!monaco.languages.registerCompletionItemProvider) return;
+    variableCompletionLanguages[language] = true;
+    monaco.languages.registerCompletionItemProvider(language, {
+      triggerCharacters: ['{'],
+      provideCompletionItems: function (model, position) {
+        var line = model.getLineContent(position.lineNumber);
+        var prefix = line.substring(0, position.column - 1);
+        var match = /\{\{\s*([A-Za-z0-9_.-]*)$/.exec(prefix);
+        if (!match) return { suggestions: [] };
+        var startColumn = position.column - match[0].length;
+        var range = new monaco.Range(
+          position.lineNumber,
+          startColumn,
+          position.lineNumber,
+          position.column
+        );
+        var suggestions = Object.keys(variableMap)
+          .filter(function (name) {
+            var entry = variableMap[name];
+            return entry && !entry.undefined;
+          })
+          .sort()
+          .map(function (name) {
+            var entry = variableMap[name];
+            return {
+              label: name,
+              kind: monaco.languages.CompletionItemKind.Variable,
+              detail:
+                (entry.secret ? '••••' : String(entry.value || '')) +
+                ' · ' +
+                (entry.scope || ''),
+              insertText: '{{' + name + '}}',
+              filterText: match[1],
+              range: range
+            };
+          });
+        return { suggestions: suggestions };
+      }
+    });
+  }
+
   function provideVariableHover(model, position) {
     var line = model.getLineContent(position.lineNumber);
     var column = position.column - 1;
@@ -161,31 +270,81 @@
       }
       var name = match[2].trim();
       var entry = variableMap[name];
-      var contents;
+      var startColumn = match.index + 1;
+      var endColumn = startColumn + match[0].length;
+      var markdown;
       if (!entry || entry.undefined) {
-        contents = [
-          { value: '**' + name + '**' },
-          { value: 'Undefined variable' }
-        ];
+        markdown =
+          '**' +
+          escapeMarkdownText(name) +
+          '**\n\nUndefined variable';
       } else if (entry.secret) {
-        contents = [
-          { value: '**' + name + ' = ••••**' },
-          { value: entry.scope + ' · secret value' }
-        ];
+        markdown =
+          '**' +
+          escapeMarkdownText(name) +
+          ' = ••••**\n\n' +
+          escapeMarkdownText(entry.scope) +
+          ' · secret value';
       } else {
-        contents = [
-          { value: '**' + name + ' = ' + entry.value + '**' },
-          { value: entry.scope }
-        ];
+        markdown =
+          '**' +
+          escapeMarkdownText(name) +
+          ' = ' +
+          escapeMarkdownText(entry.value) +
+          '**\n\n' +
+          escapeMarkdownText(entry.scope);
+      }
+      var names = Object.keys(variableMap)
+        .filter(function (key) {
+          var item = variableMap[key];
+          return item && !item.undefined;
+        })
+        .sort();
+      if (names.length > 0) {
+        markdown +=
+          '\n\n---\n\n**Variables** — click one to switch `{{' +
+          escapeMarkdownText(name) +
+          '}}`';
+        var limit = Math.min(names.length, 60);
+        for (var i = 0; i < limit; i++) {
+          var option = names[i];
+          var item = variableMap[option];
+          var args = [
+            position.lineNumber,
+            startColumn,
+            position.lineNumber,
+            endColumn,
+            option
+          ];
+          var uri =
+            'command:htk.replaceVariable?' +
+            encodeURIComponent(JSON.stringify(args))
+              .replace(/\(/g, '%28')
+              .replace(/\)/g, '%29');
+          var label =
+            escapeMarkdownText(option) + (option === name ? ' (current)' : '');
+          markdown +=
+            '\n- [' +
+            label +
+            '](' +
+            uri +
+            ') — `' +
+            variableMarkdownValue(item).replace(/`/g, "'") +
+            '` · ' +
+            escapeMarkdownText(item.scope || '');
+        }
+        if (names.length > limit) {
+          markdown += '\n- …and ' + (names.length - limit) + ' more';
+        }
       }
       return {
         range: new monaco.Range(
           position.lineNumber,
-          match.index + 1,
+          startColumn,
           position.lineNumber,
-          match.index + 1 + match[0].length
+          endColumn
         ),
-        contents: contents
+        contents: [{ value: markdown, isTrusted: true }]
       };
     }
     return null;
@@ -292,9 +451,11 @@
       timer = setTimeout(function () { post('change'); }, 350);
     });
 
+    registerVariableCommand();
     monaco.languages.registerHoverProvider(config.language || 'plaintext', {
       provideHover: provideVariableHover
     });
+    registerVariableCompletion(config.language || 'plaintext');
     if ((config.language || '') === 'graphql') {
       registerGraphqlCompletion('graphql');
     }

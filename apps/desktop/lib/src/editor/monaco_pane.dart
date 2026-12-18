@@ -46,6 +46,13 @@ class MonacoPane extends StatefulWidget {
     this.graphqlSchema,
   });
 
+  /// Whether this platform can host the editor.
+  ///
+  /// `webview_flutter` registers no implementation on Windows or Linux, and
+  /// creating a [WebViewController] there throws. Callers must show a native
+  /// text field instead when this is false.
+  static bool get isSupported => WebViewPlatform.instance != null;
+
   final String text;
   final String language;
   final bool readOnly;

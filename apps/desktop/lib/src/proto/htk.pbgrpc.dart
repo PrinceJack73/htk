@@ -288,6 +288,15 @@ class CaptureServiceClient extends $grpc.Client {
     return $createUnaryCall(_$deleteApiCollection, request, options: options);
   }
 
+  /// Clear the daemon API cookie jar context for a collection/environment id.
+  /// Additive.
+  $grpc.ResponseFuture<$0.Empty> clearApiCookies(
+    $0.ApiDocumentId request, {
+    $grpc.CallOptions? options,
+  }) {
+    return $createUnaryCall(_$clearApiCookies, request, options: options);
+  }
+
   $grpc.ResponseFuture<$0.ApiHistoryResponse> listApiHistory(
     $0.ApiHistoryRequest request, {
     $grpc.CallOptions? options,
@@ -478,6 +487,11 @@ class CaptureServiceClient extends $grpc.Client {
   static final _$deleteApiCollection =
       $grpc.ClientMethod<$0.ApiDocumentId, $0.Empty>(
           '/htk.v1.CaptureService/DeleteApiCollection',
+          ($0.ApiDocumentId value) => value.writeToBuffer(),
+          $0.Empty.fromBuffer);
+  static final _$clearApiCookies =
+      $grpc.ClientMethod<$0.ApiDocumentId, $0.Empty>(
+          '/htk.v1.CaptureService/ClearApiCookies',
           ($0.ApiDocumentId value) => value.writeToBuffer(),
           $0.Empty.fromBuffer);
   static final _$listApiHistory =
@@ -758,6 +772,13 @@ abstract class CaptureServiceBase extends $grpc.Service {
     $addMethod($grpc.ServiceMethod<$0.ApiDocumentId, $0.Empty>(
         'DeleteApiCollection',
         deleteApiCollection_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) => $0.ApiDocumentId.fromBuffer(value),
+        ($0.Empty value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$0.ApiDocumentId, $0.Empty>(
+        'ClearApiCookies',
+        clearApiCookies_Pre,
         false,
         false,
         ($core.List<$core.int> value) => $0.ApiDocumentId.fromBuffer(value),
@@ -1050,6 +1071,14 @@ abstract class CaptureServiceBase extends $grpc.Service {
   }
 
   $async.Future<$0.Empty> deleteApiCollection(
+      $grpc.ServiceCall call, $0.ApiDocumentId request);
+
+  $async.Future<$0.Empty> clearApiCookies_Pre(
+      $grpc.ServiceCall $call, $async.Future<$0.ApiDocumentId> $request) async {
+    return clearApiCookies($call, await $request);
+  }
+
+  $async.Future<$0.Empty> clearApiCookies(
       $grpc.ServiceCall call, $0.ApiDocumentId request);
 
   $async.Future<$0.ApiHistoryResponse> listApiHistory_Pre(

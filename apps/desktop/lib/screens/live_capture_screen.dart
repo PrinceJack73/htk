@@ -4290,8 +4290,10 @@ class _LiveCaptureScreenState extends State<LiveCaptureScreen> {
     }
 
     // Edit keeps today's behaviour: Monaco for text when available, plain
-    // text for binaries and for tests without the WebView host.
-    if (body.startsWith('<binary') || !widget.monacoEnabled) {
+    // text for binaries and for platforms or tests without the WebView host.
+    if (body.startsWith('<binary') ||
+        !widget.monacoEnabled ||
+        !MonacoPane.isSupported) {
       return SingleChildScrollView(
         padding: const EdgeInsets.all(HtkSpace.x3),
         child: Text(

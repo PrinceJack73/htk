@@ -6,6 +6,7 @@
 
 #include <memory>
 
+#include "file_bridge.h"
 #include "shell_bridge.h"
 #include "win32_window.h"
 
@@ -32,6 +33,9 @@ class FlutterWindow : public Win32Window {
 
   // Native tray / login-item / credential bridge for the `htk/shell` channel.
   std::unique_ptr<ShellBridge> shell_bridge_;
+
+  // Native file dialog + drag-and-drop for the `htk/files` channel.
+  std::unique_ptr<FileBridge> file_bridge_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

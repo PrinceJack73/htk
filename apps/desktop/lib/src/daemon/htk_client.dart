@@ -215,6 +215,12 @@ abstract class CaptureClient {
     ApiCollectionDocument document,
   );
   Future<void> deleteApiCollection(String id);
+
+  /// Clear the daemon API cookie jar context for a collection/environment id.
+  Future<void> clearApiCookies(String id) async {
+    throw UnsupportedError('ClearApiCookies is not supported by this client');
+  }
+
   Future<ApiHistoryResponse> listApiHistory({int offset, int limit});
   Future<void> clearApiHistory();
   Stream<CaptureEvent> events({Filter? filter, String sessionId});
@@ -674,6 +680,11 @@ class HtkClient implements CaptureClient {
   @override
   Future<void> deleteApiCollection(String id) async {
     await _stub.deleteApiCollection(ApiDocumentId(id: id), options: _options);
+  }
+
+  @override
+  Future<void> clearApiCookies(String id) async {
+    await _stub.clearApiCookies(ApiDocumentId(id: id), options: _options);
   }
 
   @override

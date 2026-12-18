@@ -1291,6 +1291,14 @@ async fn cookie_jar_sets_sends_redirects_scopes_and_isolates_contexts() {
         String::from_utf8(result.body).unwrap(),
         "sid=secret-value; hop=1"
     );
+    assert_eq!(
+        result.redirect_set_cookies,
+        vec![("Set-Cookie".to_string(), "hop=1; Path=/".to_string())]
+    );
+    assert!(result
+        .headers
+        .iter()
+        .all(|(name, _)| !name.eq_ignore_ascii_case("set-cookie")));
 
     // Path scoping: `/api` cookie is not sent to `/other`.
     cookie_echo(&client, url("/api/set"), "ctx-a").await;
@@ -1375,6 +1383,10 @@ async fn cookie_jar_sets_sends_redirects_scopes_and_isolates_contexts() {
         assert_eq!(mode & 0o777, 0o600);
     }
 
+    // Clearing one context drops only that context's cookies.
+    client.clear_cookie_context("ctx-a");
+    assert_eq!(cookie_echo(&client, url("/echo"), "ctx-a").await, "");
+
     // A transport failure never echoes a cookie value.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let dead = listener.local_addr().expect("addr");
@@ -1389,6 +1401,136 @@ async fn cookie_jar_sets_sends_redirects_scopes_and_isolates_contexts() {
     assert!(!error.contains("secret-value"), "{error}");
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn cookie_jar_can_store_without_sending_until_enabled() {
+    let (addr, _seen) = start_h1_origin(|request| match request.path.as_str() {
+        "/set" => response(
+            "200 OK",
+            &[("Set-Cookie", "sid=kept-for-later; Path=/")],
+            b"set",
+        ),
+        "/echo" => response(
+            "200 OK",
+            &[],
+            request.header("cookie").unwrap_or("").as_bytes(),
+        ),
+        _ => response("404 Not Found", &[], b""),
+    });
+    let dir = temp_dir("cookie-send-gate");
+    let client = cookie_client(&dir);
+    let url = |path: &str| format!("http://{addr}{path}");
+
+    // `send_cookies:false` still stores the response cookie.
+    let stored = send(
+        &client,
+        &format!(
+            r#"{{"method":"GET","url":"{}","context_id":"ctx","settings":{{"cookies":true,"send_cookies":false}}}}"#,
+            url("/set")
+        ),
+    )
+    .await;
+    assert_eq!(stored.status, 200, "{:?}", stored.error);
+
+    // The stored cookie is not attached while sending is suppressed.
+    let hidden = send(
+        &client,
+        &format!(
+            r#"{{"method":"GET","url":"{}","context_id":"ctx","settings":{{"cookies":true,"send_cookies":false}}}}"#,
+            url("/echo")
+        ),
+    )
+    .await;
+    assert_eq!(hidden.status, 200, "{:?}", hidden.error);
+    assert_eq!(hidden.body, b"");
+
+    // Default settings send the stored cookie.
+    let sent = send(
+        &client,
+        &format!(
+            r#"{{"method":"GET","url":"{}","context_id":"ctx"}}"#,
+            url("/echo")
+        ),
+    )
+    .await;
+    assert_eq!(sent.body, b"sid=kept-for-later");
+
+    // `cookies:false` still disables both storing and sending.
+    let disabled = send(
+        &client,
+        &format!(
+            r#"{{"method":"GET","url":"{}","context_id":"ctx","settings":{{"cookies":false,"send_cookies":true}}}}"#,
+            url("/echo")
+        ),
+    )
+    .await;
+    assert_eq!(disabled.body, b"");
+
+    let defaults = spec(r#"{"method":"GET","url":"http://127.0.0.1:1/"}"#);
+    assert!(defaults.settings.send_cookies);
+    let gated =
+        spec(r#"{"method":"GET","url":"http://127.0.0.1:1/","settings":{"send_cookies":false}}"#);
+    assert!(!gated.settings.send_cookies);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn cross_origin_redirects_strip_authorization_but_same_origin_keeps_it() {
+    let (target_addr, target_seen) = start_h1_origin(|request| {
+        let authorization = request.header("authorization").unwrap_or("none");
+        response("200 OK", &[], authorization.as_bytes())
+    });
+    let (origin_addr, origin_seen) = start_h1_origin(move |request| match request.path.as_str() {
+        "/same-start" => response("302 Found", &[("Location", "/same-target")], b""),
+        "/same-target" => response("200 OK", &[], b"same"),
+        "/cross-start" => response(
+            "302 Found",
+            &[("Location", &format!("http://{target_addr}/cross-target"))],
+            b"",
+        ),
+        _ => response("404 Not Found", &[], b""),
+    });
+
+    // Same-origin redirects keep the Authorization header.
+    let same = send(
+        &client(),
+        &format!(
+            r#"{{"method":"GET","url":"http://{origin_addr}/same-start","headers":[{{"name":"Authorization","value":"Bearer same-origin"}}]}}"#
+        ),
+    )
+    .await;
+    assert_eq!(same.status, 200);
+    assert_eq!(same.body, b"same");
+    let origin_requests = origin_seen.lock().expect("seen").clone();
+    let same_target = origin_requests
+        .iter()
+        .find(|request| request.path == "/same-target")
+        .expect("same-origin target");
+    assert_eq!(
+        same_target.header("authorization"),
+        Some("Bearer same-origin")
+    );
+
+    // Cross-origin redirects strip Authorization and Proxy-Authorization while
+    // preserving ordinary headers.
+    let cross = send(
+        &client(),
+        &format!(
+            r#"{{"method":"GET","url":"http://{origin_addr}/cross-start","headers":[{{"name":"Authorization","value":"Bearer secret-session"}},{{"name":"Proxy-Authorization","value":"Basic secret-proxy"}},{{"name":"X-Trace","value":"kept"}}]}}"#
+        ),
+    )
+    .await;
+    assert_eq!(cross.status, 200);
+    assert_eq!(cross.body, b"none");
+    assert_eq!(cross.redirect_count, 1);
+
+    let seen = target_seen.lock().expect("seen").clone();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].header("authorization").is_none());
+    assert!(seen[0].header("proxy-authorization").is_none());
+    assert_eq!(seen[0].header("x-trace"), Some("kept"));
 }
 
 // --- Digest auth ----------------------------------------------------------

@@ -12,7 +12,7 @@ import 'assertions.dart';
 
 /// Current collection document version. Readers accept older documents and
 /// keep unknown future versions intact on a best-effort basis.
-const int apiCollectionVersion = 2;
+const int apiCollectionVersion = 3;
 
 /// Methods offered by the builder. Free-form methods are still accepted from
 /// imports and the URL bar.
@@ -90,6 +90,16 @@ Map<String, dynamic> _map(Object? value) {
 }
 
 List<dynamic> _list(Object? value) => value is List ? value : const [];
+
+Map<String, dynamic> _cloneJsonObject(Map<String, dynamic> source) => {
+  for (final entry in source.entries) entry.key: _cloneJsonValue(entry.value),
+};
+
+Object? _cloneJsonValue(Object? value) {
+  if (value is Map) return _cloneJsonObject(_map(value));
+  if (value is List) return [for (final item in value) _cloneJsonValue(item)];
+  return value;
+}
 
 // ---------------------------------------------------------------------------
 // Key/value pairs (headers, query params, variables)
@@ -275,7 +285,50 @@ class ApiGlobals {
 // Auth
 // ---------------------------------------------------------------------------
 
-enum ApiAuthType { inherit, none, basic, bearer, apiKey, oauth2, digest }
+const String _apiTokenNoiseChars =
+    r'\s\u0000-\u001F\u007F-\u009F\u00A0\u1680\u2000-\u200F'
+    r'\u2028-\u202F\u205F\u2060\u2066-\u2069\u3000\uFEFF';
+final RegExp _apiTokenNoise = RegExp('[$_apiTokenNoiseChars]+', unicode: true);
+final RegExp _apiBearerPrefix = RegExp(
+  '^bearer(?:[$_apiTokenNoiseChars]+|\$)',
+  caseSensitive: false,
+  unicode: true,
+);
+
+/// Normalize a Bearer/OAuth token for the `Authorization` header.
+///
+/// Pasting tokens from terminals, files or websites often brings surrounding
+/// whitespace, a trailing CR/LF, zero-width marks, or the whole `Bearer ...`
+/// header value. Those make a header value invalid when it reaches the daemon,
+/// so leading noise and an accidental `Bearer` scheme are removed, as are all
+/// whitespace/control characters. Other visible token characters are kept.
+String normalizeApiBearerToken(String raw) {
+  var value = raw.replaceFirst(
+    RegExp('^[$_apiTokenNoiseChars]+', unicode: true),
+    '',
+  );
+  final prefix = _apiBearerPrefix.firstMatch(value);
+  if (prefix != null) {
+    value = value.substring(prefix.end);
+  }
+  return value.replaceAll(_apiTokenNoise, '');
+}
+
+String? _bearerHeaderValue(String raw) {
+  final token = normalizeApiBearerToken(raw);
+  return token.isEmpty ? null : 'Bearer $token';
+}
+
+enum ApiAuthType {
+  inherit,
+  session,
+  none,
+  basic,
+  bearer,
+  apiKey,
+  oauth2,
+  digest,
+}
 
 enum ApiOAuth2Grant { clientCredentials, password, refreshToken }
 
@@ -330,6 +383,7 @@ class ApiAuth {
 
   bool get isConfigured => switch (type) {
     ApiAuthType.inherit => false,
+    ApiAuthType.session => true,
     ApiAuthType.none => false,
     ApiAuthType.basic => username.isNotEmpty || password.isNotEmpty,
     ApiAuthType.bearer => token.isNotEmpty,
@@ -410,12 +464,15 @@ class ApiAuth {
 
   /// Authorization header value, or null when there is nothing to send.
   String? get authorizationValue => switch (type) {
-    ApiAuthType.none || ApiAuthType.inherit || ApiAuthType.apiKey => null,
-    ApiAuthType.oauth2 => token.isEmpty ? null : 'Bearer $token',
+    ApiAuthType.none ||
+    ApiAuthType.inherit ||
+    ApiAuthType.session ||
+    ApiAuthType.apiKey => null,
+    ApiAuthType.oauth2 => _bearerHeaderValue(token),
     ApiAuthType.digest => null,
     ApiAuthType.basic =>
       'Basic ${base64Encode(utf8.encode('$username:$password'))}',
-    ApiAuthType.bearer => token.isEmpty ? null : 'Bearer $token',
+    ApiAuthType.bearer => _bearerHeaderValue(token),
   };
 
   /// API-key row applied to headers or the query string.
@@ -446,6 +503,7 @@ class ApiAuth {
     final parsed = switch (type) {
       '' || 'none' || 'noauth' => ApiAuthType.none,
       'inherit' || 'inherited' => ApiAuthType.inherit,
+      'session' => ApiAuthType.session,
       'basic' => ApiAuthType.basic,
       'bearer' => ApiAuthType.bearer,
       'apikey' => ApiAuthType.apiKey,
@@ -1329,6 +1387,7 @@ class ApiRequest extends ApiItem {
     List<ApiComment>? comments,
     List<String>? requestPluginIds,
     List<String>? responsePluginIds,
+    Map<String, dynamic>? documentation,
   }) : id = id ?? apiNewId('req'),
        spec = spec ?? ApiRequestSpec(),
        params = params ?? [],
@@ -1338,7 +1397,10 @@ class ApiRequest extends ApiItem {
        extract = extract ?? [],
        comments = comments ?? [],
        requestPluginIds = requestPluginIds ?? [],
-       responsePluginIds = responsePluginIds ?? [];
+       responsePluginIds = responsePluginIds ?? [],
+       documentation = documentation == null
+           ? null
+           : _cloneJsonObject(documentation);
 
   @override
   final String id;
@@ -1372,6 +1434,13 @@ class ApiRequest extends ApiItem {
   /// Plugin ids explicitly opted in to transform the response after a send.
   List<String> responsePluginIds;
 
+  /// Standard OpenAPI operation metadata captured at import time (resolved
+  /// parameters, request body, responses, descriptions and vendor extensions).
+  ///
+  /// Shown by the API details dialog. Never sent with the request and omitted
+  /// from the collection document when null.
+  Map<String, dynamic>? documentation;
+
   ApiRequest copy() => ApiRequest(
     id: id,
     name: name,
@@ -1384,6 +1453,7 @@ class ApiRequest extends ApiItem {
     comments: [for (final comment in comments) comment.copy()],
     requestPluginIds: List.of(requestPluginIds),
     responsePluginIds: List.of(responsePluginIds),
+    documentation: documentation,
   );
 
   @override
@@ -1399,6 +1469,7 @@ class ApiRequest extends ApiItem {
     'extract': [for (final row in extract) row.toJson()],
     'comments': [for (final comment in comments) comment.toJson()],
     'plugins': {'request': requestPluginIds, 'response': responsePluginIds},
+    if (documentation != null) 'documentation': documentation,
   };
 
   /// The exact JSON sent to `SendApiRequest`.
@@ -1519,6 +1590,9 @@ class ApiRequest extends ApiItem {
       responsePluginIds: _parsePluginIds(
         _map(map['plugins'])['response'] ?? map['response_plugins'],
       ),
+      documentation: map['documentation'] is Map
+          ? _cloneJsonObject(_map(map['documentation']))
+          : null,
     );
   }
 
@@ -1698,7 +1772,7 @@ class ApiCollection {
     this.updatedAtUnixMs = 0,
   }) : id = id ?? apiNewId('col'),
        variables = variables ?? [],
-       auth = auth ?? ApiAuth(),
+       auth = auth ?? ApiAuth(type: ApiAuthType.session),
        items = items ?? [];
 
   String id;
@@ -1755,6 +1829,7 @@ class ApiCollection {
     if (rawItems != null && rawItems is! List) {
       warnings?.add('Collection items were not a list; using an empty tree.');
     }
+    final rawAuth = map['auth'];
     final collection = ApiCollection(
       id: _nullableString(map['id']),
       name: _string(map['name'], 'Untitled collection'),
@@ -1764,7 +1839,9 @@ class ApiCollection {
           if (_map(variable).isNotEmpty)
             ApiKeyValue.fromJson(variable, warnings: warnings),
       ],
-      auth: ApiAuth.fromJson(map['auth'], warnings: warnings),
+      auth: rawAuth == null || (rawAuth is Map && rawAuth.isEmpty)
+          ? ApiAuth(type: ApiAuthType.session)
+          : ApiAuth.fromJson(rawAuth, warnings: warnings),
       items: [for (final item in _list(rawItems)) ?_parseItem(item, warnings)],
     );
     if (version < 2) {
@@ -1774,6 +1851,12 @@ class ApiCollection {
           request.auth.type = ApiAuthType.inherit;
         }
       }
+    }
+    if (version < 3 && collection.auth.type == ApiAuthType.inherit) {
+      // v3 introduces collection sessions: an unconfigured collection-level
+      // auth now inherits the collection's active session by default. Explicit
+      // `none` and configured auth types are preserved.
+      collection.auth = ApiAuth(type: ApiAuthType.session);
     }
     return collection;
   }

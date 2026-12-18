@@ -53,7 +53,9 @@ PostmanImportResult importPostmanCollection(
   }
 
   final info = _map(root['info']);
-  final collectionAuth = ApiAuth.fromJson(root['auth'], warnings: warnings);
+  final collectionAuth = root['auth'] == null
+      ? ApiAuth(type: ApiAuthType.session)
+      : ApiAuth.fromJson(root['auth'], warnings: warnings);
   final collection = ApiCollection(
     name: _string(info['name']).trim().isEmpty
         ? fallbackName
@@ -735,7 +737,8 @@ Map<String, dynamic> exportPostmanCollection(
           },
       ],
     if (collection.auth.type != ApiAuthType.none &&
-        collection.auth.type != ApiAuthType.inherit)
+        collection.auth.type != ApiAuthType.inherit &&
+        collection.auth.type != ApiAuthType.session)
       'auth': _exportAuth(collection.auth),
     'item': [for (final item in collection.items) _exportItem(item)],
   };
@@ -814,7 +817,8 @@ Map<String, dynamic> _exportRequest(ApiRequest request) {
   };
   if (body != null) result['body'] = body;
   if (request.auth.type != ApiAuthType.none &&
-      request.auth.type != ApiAuthType.inherit) {
+      request.auth.type != ApiAuthType.inherit &&
+      request.auth.type != ApiAuthType.session) {
     result['auth'] = _exportAuth(request.auth);
   }
   return result;
@@ -1018,6 +1022,7 @@ Map<String, dynamic> _exportAuth(ApiAuth auth) => switch (auth.type) {
     ],
   },
   ApiAuthType.inherit => {'type': 'noauth'},
+  ApiAuthType.session => {'type': 'noauth'},
   ApiAuthType.none => {'type': 'noauth'},
 };
 

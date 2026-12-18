@@ -2499,6 +2499,7 @@ impl CaptureService for Daemon {
             redirect_count: response.redirect_count,
             protocol: response.protocol,
             error: response.error.unwrap_or_default(),
+            redirect_set_cookies: to_proto_headers(&response.redirect_set_cookies),
         }))
     }
 
@@ -2638,14 +2639,31 @@ impl CaptureService for Daemon {
         if id.trim().is_empty() {
             return Err(Status::invalid_argument("collection id is required"));
         }
+        let delete_id = id.clone();
         let api = Arc::clone(&self.api);
-        let deleted = tokio::task::spawn_blocking(move || api.delete_collection(&id))
+        let deleted = tokio::task::spawn_blocking(move || api.delete_collection(&delete_id))
             .await
             .map_err(|error| Status::internal(format!("collection task failed: {error}")))?
             .map_err(api_store_status)?;
         if !deleted {
             return Err(Status::not_found("unknown collection"));
         }
+        // Deleting a collection also drops its API cookie-jar context so old
+        // session cookies can never be reattached to a future collection id.
+        self.api_client.clear_cookie_context(&id);
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn clear_api_cookies(
+        &self,
+        request: Request<ApiDocumentId>,
+    ) -> Result<Response<Empty>, Status> {
+        self.authorize(&request)?;
+        let id = request.into_inner().id;
+        if id.trim().is_empty() {
+            return Err(Status::invalid_argument("collection id is required"));
+        }
+        self.api_client.clear_cookie_context(&id);
         Ok(Response::new(Empty {}))
     }
 
@@ -4883,6 +4901,282 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn api_history_redacts_session_bearer_token_before_sqlite() {
+        let sentinel = "htk-session-daemon-sentinel-7b2e5c";
+        let (daemon, token, dir) = test_daemon("api-history-redact");
+        let documents = [
+            serde_json::json!({
+                "method": "GET",
+                "url": "http://127.0.0.1:1/session",
+                "headers": [{
+                    "name": "Authorization",
+                    "value": format!("Bearer {sentinel}"),
+                }],
+                "settings": {"timeout_ms": 1000}
+            })
+            .to_string(),
+            serde_json::json!({
+                "method": "GET",
+                "url": "http://127.0.0.1:1/map-session",
+                "headers": {
+                    "Authorization": format!("Bearer {sentinel}"),
+                    "Accept": "*/*",
+                },
+                "settings": {"timeout_ms": 1000}
+            })
+            .to_string(),
+        ];
+        for document in documents {
+            let response = daemon
+                .send_api_request(
+                    authorized(ApiSendRequest { document }, &token).expect("authorized"),
+                )
+                .await
+                .expect("send")
+                .into_inner();
+            assert_eq!(response.status, 0);
+        }
+
+        let history = daemon
+            .list_api_history(
+                authorized(
+                    ApiHistoryRequest {
+                        offset: 0,
+                        limit: 10,
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("history")
+            .into_inner();
+        assert_eq!(history.total, 2);
+        for entry in &history.entries {
+            assert!(
+                !entry.request_document.contains(sentinel),
+                "history request document leaked the bearer token: {}",
+                entry.request_document
+            );
+            let stored: serde_json::Value =
+                serde_json::from_str(&entry.request_document).expect("stored json");
+            match &stored["headers"] {
+                serde_json::Value::Array(items) => {
+                    assert_eq!(items[0]["value"], "[redacted]");
+                }
+                serde_json::Value::Object(map) => {
+                    assert_eq!(map["Authorization"], "[redacted]");
+                }
+                other => panic!("unexpected headers shape: {other:?}"),
+            }
+        }
+
+        // The raw bearer value must never have reached SQLite (including WAL).
+        for entry in std::fs::read_dir(dir.join("api")).expect("read api dir") {
+            let path = entry.expect("entry").path();
+            let name = path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or_default();
+            if !name.starts_with("api-history.db") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).expect("read history file");
+            assert!(
+                !bytes
+                    .windows(sentinel.len())
+                    .any(|window| window == sentinel.as_bytes()),
+                "sentinel persisted in {}",
+                path.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn api_redirect_cookies_are_surfaced_and_clear_rpc_and_delete_clear_jar() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let (head, _) = match htk_core::proxy::read_head(&mut socket).await {
+                        Ok(head) => head,
+                        Err(_) => return,
+                    };
+                    let mut lines = head.lines();
+                    let path = lines
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let cookie = lines
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.trim().eq_ignore_ascii_case("cookie"))
+                        .map(|(_, value)| value.trim().to_string())
+                        .unwrap_or_default();
+                    let response = match path {
+                        "/login" => "HTTP/1.1 302 Found\r\n\
+                            Location: /home\r\n\
+                            Set-Cookie: session=redirect-secret; Path=/\r\n\
+                            Content-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string(),
+                        "/home" => format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            cookie.len(),
+                            cookie
+                        ),
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string(),
+                    };
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let (daemon, token, dir) = test_daemon("api-cookie-rpc");
+        let created = daemon
+            .save_api_collection(
+                authorized(
+                    ApiCollectionDocument {
+                        id: String::new(),
+                        name: "Cookies".to_string(),
+                        document: r#"{"name":"Cookies","items":[]}"#.to_string(),
+                        updated_at_unix_ms: 0,
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("create")
+            .into_inner();
+        let context = created.id.clone();
+        let login_document =
+            format!(r#"{{"method":"GET","url":"http://{addr}/login","context_id":"{context}"}}"#);
+        let login = daemon
+            .send_api_request(
+                authorized(
+                    ApiSendRequest {
+                        document: login_document,
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("login")
+            .into_inner();
+        assert_eq!(login.status, 200);
+        assert_eq!(login.redirect_count, 1);
+        assert_eq!(login.body, b"session=redirect-secret");
+        assert_eq!(login.redirect_set_cookies.len(), 1);
+        assert_eq!(
+            login.redirect_set_cookies[0].name.to_ascii_lowercase(),
+            "set-cookie"
+        );
+        assert_eq!(
+            login.redirect_set_cookies[0].value,
+            "session=redirect-secret; Path=/"
+        );
+        assert!(login
+            .headers
+            .iter()
+            .all(|header| !header.name.eq_ignore_ascii_case("set-cookie")));
+
+        let home_document =
+            format!(r#"{{"method":"GET","url":"http://{addr}/home","context_id":"{context}"}}"#);
+        let home = |document: String| {
+            let daemon = Arc::clone(&daemon);
+            let token = Arc::clone(&token);
+            async move {
+                daemon
+                    .send_api_request(
+                        authorized(ApiSendRequest { document }, &token).expect("authorized"),
+                    )
+                    .await
+                    .expect("home")
+                    .into_inner()
+            }
+        };
+        assert_eq!(
+            home(home_document.clone()).await.body,
+            b"session=redirect-secret"
+        );
+
+        daemon
+            .clear_api_cookies(
+                authorized(
+                    ApiDocumentId {
+                        id: context.clone(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("clear cookies");
+        assert_eq!(home(home_document.clone()).await.body, b"");
+
+        // A fresh login repopulates the jar, and deleting the collection also
+        // clears its cookie context.
+        daemon
+            .send_api_request(
+                authorized(
+                    ApiSendRequest {
+                        document: format!(
+                            r#"{{"method":"GET","url":"http://{addr}/login","context_id":"{context}"}}"#
+                        ),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("relogin");
+        assert_eq!(
+            home(home_document.clone()).await.body,
+            b"session=redirect-secret"
+        );
+        daemon
+            .delete_api_collection(
+                authorized(
+                    ApiDocumentId {
+                        id: context.clone(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect("delete collection");
+        assert_eq!(home(home_document).await.body, b"");
+
+        let invalid = daemon
+            .clear_api_cookies(
+                authorized(
+                    ApiDocumentId {
+                        id: "  ".to_string(),
+                    },
+                    &token,
+                )
+                .expect("authorized"),
+            )
+            .await
+            .expect_err("empty id");
+        assert_eq!(invalid.code(), tonic::Code::InvalidArgument);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn stream_api_request_forwards_h2_events_and_records_history() {
         htk_core::init_crypto();
         let dir = test_dir("api-stream");
@@ -5884,7 +6178,10 @@ mod tests {
         let pause = Arc::new(htk_core::PauseStore::default());
         let api = Arc::new(ApiStore::open(&dir.join("api")).expect("api store"));
         let api_client = ApiClient::new(Arc::new(htk_core::UpstreamPool::default()), None)
-            .with_max_response_bytes(32 * 1024 * 1024);
+            .with_max_response_bytes(32 * 1024 * 1024)
+            .with_cookie_jar(Arc::new(htk_core::CookieJar::open(
+                dir.join("api-cookies.json"),
+            )));
         let token = Arc::new("test-token".to_string());
         let pairing = PairingState::new(
             dir.join("devices.json"),

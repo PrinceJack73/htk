@@ -6531,6 +6531,7 @@ class ApiSendResponse extends $pb.GeneratedMessage {
     $core.int? redirectCount,
     $core.String? protocol,
     $core.String? error,
+    $core.Iterable<Header>? redirectSetCookies,
   }) {
     final result = ApiSendResponse._();
     if (status != null) result.status = status;
@@ -6542,6 +6543,8 @@ class ApiSendResponse extends $pb.GeneratedMessage {
     if (redirectCount != null) result.redirectCount = redirectCount;
     if (protocol != null) result.protocol = protocol;
     if (error != null) result.error = error;
+    if (redirectSetCookies != null)
+      result.redirectSetCookies.addAll(redirectSetCookies);
     return result;
   }
 
@@ -6571,6 +6574,8 @@ class ApiSendResponse extends $pb.GeneratedMessage {
         fieldType: $pb.PbFieldType.OU3)
     ..aOS(8, _omitFieldNames ? '' : 'protocol')
     ..aOS(9, _omitFieldNames ? '' : 'error')
+    ..pPM<Header>(10, _omitFieldNames ? '' : 'redirectSetCookies',
+        subBuilder: Header.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -6665,6 +6670,11 @@ class ApiSendResponse extends $pb.GeneratedMessage {
   $core.bool hasError() => $_has(8);
   @$pb.TagNumber(9)
   void clearError() => $_clearField(9);
+
+  /// Raw Set-Cookie headers from intermediate redirect responses, in hop
+  /// order. The final response's headers stay in `headers`. Additive.
+  @$pb.TagNumber(10)
+  $pb.PbList<Header> get redirectSetCookies => $_getList(9);
 }
 
 /// One event in a server-streamed API response. `kind` is one of `headers`,

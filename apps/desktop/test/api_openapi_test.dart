@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:htk_desktop/screens/openapi_import_page.dart';
 import 'package:htk_desktop/src/api/api_models.dart';
 import 'package:htk_desktop/src/api/openapi.dart';
 
@@ -60,8 +59,11 @@ void main() {
 
     expect(result.collection.version, apiCollectionVersion);
     expect(result.collection.name, 'Fixture API');
+    expect(result.collection.auth.type, ApiAuthType.session);
     expect(result.collection.variables.single.key, 'baseUrl');
     expect(result.collection.variables.single.value, 'http://localhost');
+    expect(result.variables.single.key, 'baseUrl');
+    expect(result.variables.single.value, 'http://localhost');
     final request = result.collection.requests.single;
     expect(request.name, 'List pets');
     expect(request.spec.method, 'GET');
@@ -111,6 +113,13 @@ void main() {
     expect(
       result.collection.variables.single.value,
       'https://acme.example.test/v1',
+    );
+    expect(
+      [
+        for (final variable in result.variables)
+          '${variable.key}=${variable.value}',
+      ],
+      ['baseUrl=https://acme.example.test/v1', 'tenant=acme'],
     );
     expect(result.collection.items.map((item) => item.name), [
       'Pets',
@@ -762,6 +771,194 @@ paths:
     final result = _import(_doc(paths: {}));
     expect(result.collection.requests, isEmpty);
     expect(result.warnings.join('\n'), contains('no paths'));
+  });
+
+  test('server variables are returned for globals and environments', () {
+    final result = importOpenApi('''
+openapi: 3.0.3
+info: {title: SadaHisab POS, version: 0.1.0}
+servers:
+  - url: "{baseUrl}"
+    description: Local, or any other host
+    variables:
+      baseUrl:
+        default: http://localhost:5000/api
+        description: POS API address, including /api
+      region:
+        default: eu
+paths:
+  /health:
+    get:
+      responses:
+        200: {description: ok}
+''');
+
+    expect(
+      result.collection.variables.single.value,
+      'http://localhost:5000/api',
+    );
+    expect(
+      [
+        for (final variable in result.variables)
+          '${variable.key}=${variable.value}',
+      ],
+      ['baseUrl=http://localhost:5000/api', 'region=eu'],
+    );
+  });
+
+  test('operation documentation keeps resolved standard fields', () {
+    final result = _import(
+      _doc(
+        servers: [
+          {'url': 'https://api.test'},
+        ],
+        security: [
+          {'bearerAuth': <dynamic>[]},
+        ],
+        components: {
+          'securitySchemes': {
+            'bearerAuth': {'type': 'http', 'scheme': 'bearer'},
+          },
+          'parameters': {
+            'PetId': {
+              'name': 'petId',
+              'in': 'path',
+              'required': true,
+              'description': 'Pet identifier.',
+              'schema': {'type': 'string'},
+            },
+            'Limit': {
+              'name': 'limit',
+              'in': 'query',
+              'schema': {'type': 'integer', 'default': 10},
+            },
+          },
+          'responses': {
+            'BadRequest': {
+              'description': 'Invalid input.',
+              'content': {
+                'application/json': {
+                  'schema': {r'$ref': '#/components/schemas/Error'},
+                },
+              },
+            },
+          },
+          'schemas': {
+            'Pet': {
+              'type': 'object',
+              'required': ['name'],
+              'properties': {
+                'name': {'type': 'string', 'description': 'Pet name.'},
+                'tags': {
+                  'type': 'array',
+                  'items': {'type': 'string'},
+                },
+              },
+            },
+            'Success': {
+              'type': 'object',
+              'properties': {
+                'success': {'type': 'boolean', 'example': true},
+              },
+            },
+            'Error': {
+              'type': 'object',
+              'properties': {
+                'success': {'type': 'boolean', 'example': false},
+                'message': {'type': 'string'},
+              },
+            },
+          },
+        },
+        paths: {
+          '/pets/{petId}': {
+            'parameters': [
+              {r'$ref': '#/components/parameters/PetId'},
+            ],
+            'post': {
+              'tags': ['Pets'],
+              'operationId': 'updatePet',
+              'x-ai-tool': 'update_pet',
+              'summary': 'Update a pet',
+              'description': 'Updates **one** pet.',
+              'parameters': [
+                {r'$ref': '#/components/parameters/Limit'},
+              ],
+              'requestBody': {
+                'required': true,
+                'description': 'The new pet.',
+                'content': {
+                  'application/json': {
+                    'schema': {r'$ref': '#/components/schemas/Pet'},
+                    'example': {'name': 'Ada'},
+                  },
+                },
+              },
+              'responses': {
+                '200': {
+                  'description': 'Updated.',
+                  'content': {
+                    'application/json': {
+                      'schema': {r'$ref': '#/components/schemas/Success'},
+                    },
+                  },
+                },
+                '400': {r'$ref': '#/components/responses/BadRequest'},
+              },
+            },
+          },
+        },
+      ),
+    );
+
+    final docs = result.collection.requests.single.documentation!;
+    expect(docs['summary'], 'Update a pet');
+    expect(docs['description'], 'Updates **one** pet.');
+    expect(docs['operationId'], 'updatePet');
+    expect(docs['x-ai-tool'], 'update_pet');
+    expect(docs['tags'], ['Pets']);
+    expect(docs['security'], [
+      {'bearerAuth': <dynamic>[]},
+    ]);
+    final parameters = (docs['parameters'] as List).cast<Map>();
+    expect(parameters.map((p) => p['name']), ['petId', 'limit']);
+    expect(parameters.first['description'], 'Pet identifier.');
+    expect(parameters.first['required'], isTrue);
+
+    final requestBody = docs['requestBody'] as Map;
+    expect(requestBody['required'], isTrue);
+    expect(requestBody['description'], 'The new pet.');
+    final requestMedia =
+        (requestBody['content'] as Map)['application/json'] as Map;
+    expect(requestMedia['example'], {'name': 'Ada'});
+    final petSchema = requestMedia['schema'] as Map;
+    expect(petSchema['required'], ['name']);
+    final petProperties = petSchema['properties'] as Map;
+    expect(petProperties['name']['description'], 'Pet name.');
+    expect((petProperties['tags']['items'] as Map)['type'], 'string');
+
+    final responses = docs['responses'] as Map;
+    expect(responses['200']['description'], 'Updated.');
+    final successSchema =
+        (((responses['200']['content'] as Map)['application/json']
+                as Map)['schema']
+            as Map);
+    expect(
+      ((successSchema['properties'] as Map)['success'] as Map)['type'],
+      'boolean',
+    );
+    expect(responses['400']['description'], 'Invalid input.');
+    final errorSchema =
+        (((responses['400']['content'] as Map)['application/json']
+                as Map)['schema']
+            as Map);
+    expect(
+      ((errorSchema['properties'] as Map)['message'] as Map)['type'],
+      'string',
+    );
+
+    final server = (docs['servers'] as List).single as Map;
+    expect(server['url'], 'https://api.test');
   });
 
   test('operation and input caps are enforced', () {

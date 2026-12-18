@@ -804,8 +804,13 @@ final RegExp _sensitiveJsonFieldPattern = RegExp(
 /// every string written into a run report.
 String redactApiRunText(String text, Iterable<String> secrets) {
   var result = text;
-  for (final secret in secrets) {
-    if (secret.length < 3) continue;
+  // Longest first so a secret that contains another is masked completely.
+  // Mask any non-empty value: even a very short session token must not leak.
+  final ordered = [
+    for (final secret in secrets)
+      if (secret.isNotEmpty) secret,
+  ]..sort((left, right) => right.length.compareTo(left.length));
+  for (final secret in ordered) {
     result = result.replaceAll(secret, apiSecretMask);
   }
   result = result.replaceAllMapped(

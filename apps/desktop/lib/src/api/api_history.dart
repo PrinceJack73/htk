@@ -111,6 +111,7 @@ class ApiResponseView {
     required this.status,
     this.headers = const [],
     this.trailers = const [],
+    this.redirectSetCookies = const [],
     Uint8List? body,
     this.durationMs = 0,
     this.finalUrl = '',
@@ -122,6 +123,10 @@ class ApiResponseView {
   final int status;
   final List<ApiKeyValue> headers;
   final List<ApiKeyValue> trailers;
+
+  /// Raw `Set-Cookie` headers from intermediate redirect responses, in hop
+  /// order. The final response's own headers stay in [headers].
+  final List<ApiKeyValue> redirectSetCookies;
   final Uint8List body;
   final int durationMs;
   final String finalUrl;
@@ -149,6 +154,10 @@ class ApiResponseView {
         ],
         trailers: [
           for (final header in response.trailers)
+            ApiKeyValue(key: header.name, value: header.value),
+        ],
+        redirectSetCookies: [
+          for (final header in response.redirectSetCookies)
             ApiKeyValue(key: header.name, value: header.value),
         ],
         body: Uint8List.fromList(response.body),

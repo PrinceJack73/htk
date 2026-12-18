@@ -28,6 +28,7 @@ enum HtkIcon {
   edit,
   trash,
   download,
+  info,
 }
 
 class HtkGlyph extends StatelessWidget {
@@ -255,6 +256,10 @@ class _GlyphPainter extends CustomPainter {
           ..lineTo(2.2 * s, 12.8 * s)
           ..close();
         canvas.drawPath(path, p);
+      case HtkIcon.info:
+        circle(8, 8, 6);
+        circle(8, 4.9, 0.75, fill: true);
+        line(8, 7.2, 8, 11.2);
     }
   }
 
