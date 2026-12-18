@@ -3,6 +3,24 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.22] — 2026-12-18
+
+### Desktop
+
+- **Smoothed interactive UI:** typing in the API request builder no longer
+  rebuilds the response pane, reparses JSON, or re-encodes the whole request to
+  compute the dirty state. Variable previews and dirty checks are cached, and
+  the sidebar/response reuse isolated widgets.
+- **Faster body inspector:** decoded text, body kind, hex dumps and parsed JSON
+  are cached per body; JSON parses once instead of twice; the JSON tree is a
+  virtualized list of flattened rows instead of an eager nested column.
+- **Shared text selection:** dense read-only panes now use plain `Text` in one
+  lightweight `SelectableRegion` instead of an `EditableText` per cell, keeping
+  drag selection and keyboard copy without Material widgets.
+- **Scoped capture updates:** row bursts skip unrelated shell IPC, proxy and
+  pause polling work; selection, inspector tabs/body mode, replay status and
+  header drafts rebuild only the inspector/list scopes.
+
 ## [0.10.21] — 2026-12-18
 
 ### Desktop
