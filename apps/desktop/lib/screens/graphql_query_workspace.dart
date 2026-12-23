@@ -360,7 +360,9 @@ class _GraphqlQueryWorkspaceState extends State<GraphqlQueryWorkspace> {
                       ),
                     ),
                   )
-                : widget.queryText.trim().isNotEmpty && validation.isValid
+                : widget.queryText.trim().isNotEmpty &&
+                      validation.isValid &&
+                      !widget.schemaLoading
                 ? Align(
                     alignment: Alignment.topLeft,
                     child: Padding(
@@ -437,16 +439,19 @@ class _GraphqlQueryWorkspaceState extends State<GraphqlQueryWorkspace> {
       ),
     );
 
-    if (!_operationMenuOpen || displayed == null) return content;
+    // Keep the workspace subtree in the same Stack slot whether or not the
+    // operation menu is open; swapping the root widget would dispose and
+    // recreate the Monaco WebViews (visible white flash) on every menu toggle.
     return Stack(
       children: [
         Positioned.fill(child: content),
-        Positioned(
-          left: HtkSpace.x2,
-          right: HtkSpace.x2,
-          top: 70,
-          child: _buildOperationMenu(c, parsed, displayed),
-        ),
+        if (_operationMenuOpen && displayed != null)
+          Positioned(
+            left: HtkSpace.x2,
+            right: HtkSpace.x2,
+            top: 70,
+            child: _buildOperationMenu(c, parsed, displayed),
+          ),
       ],
     );
   }

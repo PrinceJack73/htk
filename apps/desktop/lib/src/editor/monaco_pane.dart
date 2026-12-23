@@ -23,6 +23,10 @@ const _monacoAsset = 'assets/monaco/index.html';
 class MonacoController {
   _MonacoPaneState? _state;
 
+  /// Whether a [MonacoPane] is currently mounted and attached to this
+  /// controller. A detached controller has no editor to read from or write to.
+  bool get isAttached => _state != null;
+
   Future<String> getValue() async => _state?.readValue() ?? '';
   Future<void> setValue(String text) async => _state?.writeValue(text);
 
@@ -183,14 +187,16 @@ class _MonacoPaneState extends State<MonacoPane> {
   }
 
   Future<void> writeValue(String text) async {
-    if (!_ready) return;
     _applied = text;
+    if (!_ready) return;
     // `runJavaScript` takes a script string; jsonEncode handles escaping.
     await _web.runJavaScript('window.setValue(${jsonEncode(text)});');
   }
 
   Future<String> readValue() async {
-    if (!_ready) return _applied;
+    // Before the WebView reports ready, the Flutter-provided widget text is
+    // the source of truth (and the value `onReady` will push to Monaco).
+    if (!_ready) return widget.text;
     final result = await _web.runJavaScriptReturningResult('window.getValue()');
     return result is String ? result : result.toString();
   }

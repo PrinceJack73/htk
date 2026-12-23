@@ -157,8 +157,6 @@ class _ApiClientPageState extends State<ApiClientPage> {
 
   _BuilderTab _builderTab = _BuilderTab.params;
   String? _controlledRequestId;
-  String? _monacoKeySuffix;
-  bool _monacoReady = false;
   bool _methodMenuOpen = false;
 
   String? _promptTitle;
@@ -172,7 +170,6 @@ class _ApiClientPageState extends State<ApiClientPage> {
 
   bool _environmentPanelOpen = false;
   bool _detailsOpen = false;
-  bool _graphqlMonacoReady = false;
   GraphqlSchema? _graphqlSchema;
   String? _graphqlSchemaError;
   bool _graphqlSchemaBusy = false;
@@ -421,14 +418,11 @@ class _ApiClientPageState extends State<ApiClientPage> {
       _controlledRequestId = draft.id;
       _detailsOpen = false;
       _methodMenuOpen = false;
-      _monacoReady = false;
-      _graphqlMonacoReady = false;
       _cancelAutoIntrospect();
       _graphqlSchema = null;
       _graphqlSchemaNotifier.value = null;
       _graphqlSchemaError = null;
       _graphqlSchemaBusy = false;
-      _monacoKeySuffix = null;
       _graphqlQueryRevision++;
       _pluginTransformStatus.value = null;
       if (draft.isGraphqlRequest) {
@@ -1007,7 +1001,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
     final id = draft.id;
     final queryRevision = _graphqlQueryRevision;
     final wasGraphql = draft.spec.body.mode == ApiBodyMode.graphql;
-    if (_usesMonaco(draft) && _monacoReady) {
+    if (_usesMonaco(draft) && _monaco.isAttached) {
       final text = await _monaco.getValue();
       if (!mounted) return;
       final current = widget.controller.selectedDraft;
@@ -1019,7 +1013,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
         widget.controller.updateDraft(current);
       }
     }
-    if (wasGraphql && _usesMonaco(draft) && _graphqlMonacoReady) {
+    if (wasGraphql && _usesMonaco(draft) && _graphqlMonaco.isAttached) {
       final variables = await _graphqlMonaco.getValue();
       if (!mounted) return;
       final current = widget.controller.selectedDraft;
@@ -1079,9 +1073,6 @@ class _ApiClientPageState extends State<ApiClientPage> {
     _bodyText.text = draft.spec.body.text;
     _graphqlVariables.text = draft.spec.body.graphqlVariables;
     _persistedQueryId.text = draft.spec.body.persistedQueryId;
-    _monacoReady = false;
-    _graphqlMonacoReady = false;
-    _monacoKeySuffix = mode.name;
     _graphqlQueryRevision++;
     if (mode == ApiBodyMode.graphql) {
       _builderTab = _BuilderTab.body;
@@ -1114,7 +1105,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
       }
     });
     _bodyText.text = query;
-    if (_monacoReady) {
+    if (_monaco.isAttached) {
       unawaited(_monaco.setValue(query));
     }
     if (mounted) setState(() {});
@@ -2034,15 +2025,11 @@ class _ApiClientPageState extends State<ApiClientPage> {
     final body = draft.spec.body;
     if (_usesMonaco(draft)) {
       return MonacoPane(
-        key: ValueKey(
-          'api-monaco-${draft.id}-${body.mode.name}-'
-          '${_monacoKeySuffix ?? '0'}',
-        ),
+        key: ValueKey('api-monaco-${body.mode.name}'),
         text: body.text,
         language: body.mode == ApiBodyMode.json ? 'json' : 'plaintext',
         controller: _monaco,
         variables: _monacoVariables(),
-        onReady: () => _monacoReady = true,
         onChanged: () => unawaited(_flushBody()),
       );
     }
@@ -2157,13 +2144,12 @@ class _ApiClientPageState extends State<ApiClientPage> {
     final monaco = _usesMonaco(draft);
     final queryEditor = monaco
         ? MonacoPane(
-            key: ValueKey('api-graphql-query-${draft.id}'),
+            key: const ValueKey('api-graphql-query-monaco'),
             text: body.text,
             language: 'graphql',
             controller: _monaco,
             variables: _monacoVariables(),
             graphqlSchema: _graphqlSchema?.toMonacoPayload(),
-            onReady: () => _monacoReady = true,
             onChanged: () => unawaited(_flushBody()),
           )
         : _buildGraphqlFallbackEditor(
@@ -2175,12 +2161,11 @@ class _ApiClientPageState extends State<ApiClientPage> {
           );
     final variablesEditor = monaco
         ? MonacoPane(
-            key: ValueKey('api-graphql-vars-${draft.id}'),
+            key: const ValueKey('api-graphql-vars-monaco'),
             text: body.graphqlVariables,
             language: 'json',
             controller: _graphqlMonaco,
             variables: _monacoVariables(),
-            onReady: () => _graphqlMonacoReady = true,
             onChanged: () => unawaited(_flushBody()),
           )
         : _buildGraphqlFallbackEditor(
@@ -3659,6 +3644,7 @@ class _ApiSidebarState extends State<_ApiSidebar> {
   final Object _newMenuGroup = Object();
   final TextEditingController _search = TextEditingController();
   final Set<String> _expanded = {};
+  bool _didInitialExpand = false;
 
   @override
   void initState() {
@@ -3673,6 +3659,8 @@ class _ApiSidebarState extends State<_ApiSidebar> {
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.sidebarRevision.removeListener(_onControllerChanged);
       widget.controller.sidebarRevision.addListener(_onControllerChanged);
+      _expanded.clear();
+      _didInitialExpand = false;
       _ensureExpanded();
     }
   }
@@ -3685,11 +3673,12 @@ class _ApiSidebarState extends State<_ApiSidebar> {
   }
 
   void _ensureExpanded() {
+    if (_didInitialExpand) return;
     final controller = widget.controller;
     if (controller.collections.isNotEmpty &&
-        _expanded.isEmpty &&
         controller.selectedCollection != null) {
       _expanded.add(controller.selectedCollection!.id);
+      _didInitialExpand = true;
     }
   }
 

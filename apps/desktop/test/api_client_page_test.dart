@@ -315,6 +315,33 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('a collapsed collection expands again on the next tap', (
+    tester,
+  ) async {
+    final client = _FakeApiClient(collections: [_seedCollection()]);
+    final controller = await _controller(tester, client);
+    await _pump(tester, _page(controller));
+
+    final collectionRow = find.byKey(const ValueKey('api-collection-col_1'));
+    final requestRow = find.byKey(const ValueKey('api-request-req_1'));
+    expect(collectionRow, findsOneWidget);
+    expect(requestRow, findsOneWidget);
+
+    await _tap(tester, collectionRow);
+    expect(requestRow, findsNothing);
+
+    await _tap(tester, collectionRow);
+    expect(requestRow, findsOneWidget);
+
+    // Repeated collapses and expansions stay reliable even when this is the
+    // only collection and the expanded set is temporarily empty.
+    await _tap(tester, collectionRow);
+    expect(requestRow, findsNothing);
+    await _tap(tester, collectionRow);
+    expect(requestRow, findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('create, save and send produce the exact RequestSpec', (
     tester,
   ) async {

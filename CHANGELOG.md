@@ -3,6 +3,25 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.30] — 2026-12-24
+
+### Desktop
+
+- **No more flash when switching between GraphQL requests:** the query and
+  variables Monaco editors now keep stable keys, so switching requests reuses
+  the same WKWebViews and updates their text instead of tearing down and
+  reloading Monaco. The operation-type menu overlay also keeps the workspace
+  subtree mounted instead of swapping the root widget.
+- **Collections expand again after collapsing:** the sidebar’s one-time initial
+  auto-expand no longer re-adds the collection during the same tap that
+  collapses it, and no longer fights the expand toggle when the expanded set is
+  empty. Clicking a collapsed collection now reliably expands it again.
+- Hide the “Query valid” label while a schema is still loading, so a
+  schema-only-valid query does not briefly claim success before validation
+  finishes.
+- Added regression tests for collection collapse/expand and loading-state
+  validation.
+
 ## [0.10.29] — 2026-12-24
 
 ### Desktop

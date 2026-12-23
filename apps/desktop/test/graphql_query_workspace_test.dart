@@ -355,6 +355,9 @@ void main() {
       find.byKey(const ValueKey('api-graphql-schema-loading')),
       findsOneWidget,
     );
+    // While the schema is still loading, syntax-only validation must not claim
+    // the query is valid (it may still fail schema checks once loaded).
+    expect(find.byKey(const ValueKey('api-graphql-query-valid')), findsNothing);
 
     await _pump(tester, error: 'Could not fetch schema');
     expect(
