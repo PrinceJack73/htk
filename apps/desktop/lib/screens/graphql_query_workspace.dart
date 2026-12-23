@@ -89,7 +89,9 @@ class _GraphqlQueryWorkspaceState extends State<GraphqlQueryWorkspace> {
     final c = HtkTheme.of(context).c;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final width = constraints.maxWidth.isFinite ? constraints.maxWidth : 800.0;
+        final width = constraints.maxWidth.isFinite
+            ? constraints.maxWidth
+            : 800.0;
         if (!constraints.hasBoundedHeight) {
           return SizedBox(height: 620, child: _buildLayout(c, width));
         }
@@ -127,15 +129,85 @@ class _GraphqlQueryWorkspaceState extends State<GraphqlQueryWorkspace> {
     );
   }
 
-  Widget _buildLeft(HtkPalette c) {
-    final parsed = parseGraphqlOperations(widget.queryText);
-    final validation = validateGraphqlQuery(
-      query: widget.queryText,
-      operationName: widget.selectedOperation.isEmpty
-          ? null
-          : widget.selectedOperation,
+  String? _cacheQuery;
+  String? _cacheSelected;
+  GraphqlSchema? _cacheSchema;
+  List<GraphqlOperationInfo> _cacheOperations = const [];
+  GraphqlQueryValidation? _cacheValidation;
+
+  void _refreshQueryCaches() {
+    final query = widget.queryText;
+    final selected = widget.selectedOperation;
+    if (_cacheValidation != null &&
+        _cacheQuery == query &&
+        _cacheSelected == selected &&
+        identical(_cacheSchema, widget.schema)) {
+      return;
+    }
+    _cacheQuery = query;
+    _cacheSelected = selected;
+    _cacheSchema = widget.schema;
+    _cacheOperations = parseGraphqlOperations(query);
+    _cacheValidation = validateGraphqlQuery(
+      query: query,
+      operationName: selected.isEmpty ? null : selected,
       schema: widget.schema,
     );
+  }
+
+  Widget _buildOperationMenu(
+    HtkPalette c,
+    List<GraphqlOperationInfo> parsed,
+    GraphqlOperationInfo displayed,
+  ) {
+    return Container(
+      key: const ValueKey('api-graphql-operation-menu'),
+      padding: const EdgeInsets.all(2),
+      decoration: BoxDecoration(
+        color: c.overlay,
+        borderRadius: const BorderRadius.all(HtkRadius.control),
+        border: Border.all(color: c.borderStrong),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x33000000),
+            blurRadius: 12,
+            offset: Offset(0, 4),
+          ),
+        ],
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxHeight: 150),
+        child: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var i = 0; i < parsed.length; i++)
+                _OperationOption(
+                  key: ValueKey(
+                    _opName(parsed[i]).isNotEmpty
+                        ? 'api-graphql-operation-option-${_opName(parsed[i])}'
+                        : 'api-graphql-operation-option-$i',
+                  ),
+                  label: _opLabel(parsed[i]),
+                  selected: identical(parsed[i], displayed),
+                  onTap: () {
+                    final name = _opName(parsed[i]);
+                    setState(() => _operationMenuOpen = false);
+                    widget.onSelectOperation(name);
+                  },
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLeft(HtkPalette c) {
+    _refreshQueryCaches();
+    final parsed = _cacheOperations;
+    final validation = _cacheValidation!;
     final findings = validation.findings;
     final variablesInvalid = _invalidJson(widget.variablesText);
     final selectedIsMissing =
@@ -157,7 +229,7 @@ class _GraphqlQueryWorkspaceState extends State<GraphqlQueryWorkspace> {
       );
     }
 
-    return Padding(
+    final content = Padding(
       padding: const EdgeInsets.fromLTRB(
         HtkSpace.x2,
         HtkSpace.x2,
@@ -180,193 +252,180 @@ class _GraphqlQueryWorkspaceState extends State<GraphqlQueryWorkspace> {
               ),
             ],
           ),
-          if (parsed.isNotEmpty && displayed != null) ...[
-            const SizedBox(height: HtkSpace.x1),
-            Row(
-              children: [
-                Expanded(
-                  child: _OperationPicker(
-                    key: const ValueKey('api-graphql-operation-picker'),
-                    label: _opLabel(displayed),
-                    open: _operationMenuOpen,
-                    onTap: () => setState(
-                      () => _operationMenuOpen = !_operationMenuOpen,
+          const SizedBox(height: HtkSpace.x1),
+          // Fixed-height operation row: the picker, hints and validation live
+          // in reserved slots so typing or schema loading never resizes the
+          // query/variables editors (which caused the visible layout flash).
+          SizedBox(
+            height: 28,
+            child: parsed.isNotEmpty && displayed != null
+                ? Row(
+                    children: [
+                      Expanded(
+                        child: _OperationPicker(
+                          key: const ValueKey('api-graphql-operation-picker'),
+                          label: _opLabel(displayed),
+                          open: _operationMenuOpen,
+                          onTap: () => setState(
+                            () => _operationMenuOpen = !_operationMenuOpen,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Container(
+                        key: const ValueKey('api-graphql-operation-type'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.signalDim,
+                          borderRadius: const BorderRadius.all(HtkRadius.pill),
+                          border: Border.all(
+                            color: c.signal.withValues(alpha: 0.3),
+                          ),
+                        ),
+                        child: Text(
+                          graphqlOperationTypeName(displayed.type)
+                              .toUpperCase(),
+                          style: HtkType.pill.copyWith(color: c.signal),
+                        ),
+                      ),
+                    ],
+                  )
+                : const SizedBox.shrink(),
+          ),
+          SizedBox(
+            height: 18,
+            child: selectedIsMissing
+                ? Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      'Selected operation "${widget.selectedOperation}" is not '
+                      'declared in this query.',
+                      key: const ValueKey('api-graphql-operation-missing'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: HtkType.body.copyWith(color: c.warn, fontSize: 11),
                     ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Container(
-                  key: const ValueKey('api-graphql-operation-type'),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 2,
-                  ),
-                  decoration: BoxDecoration(
-                    color: c.signalDim,
-                    borderRadius: const BorderRadius.all(HtkRadius.pill),
-                    border: Border.all(color: c.signal.withValues(alpha: 0.3)),
-                  ),
-                  child: Text(
-                    graphqlOperationTypeName(displayed.type).toUpperCase(),
-                    style: HtkType.pill.copyWith(color: c.signal),
-                  ),
-                ),
-              ],
-            ),
-            if (_operationMenuOpen)
-              Padding(
-                padding: const EdgeInsets.only(top: 2),
-                child: Container(
-                  padding: const EdgeInsets.all(2),
-                  decoration: BoxDecoration(
-                    color: c.overlay,
-                    borderRadius: const BorderRadius.all(HtkRadius.control),
-                    border: Border.all(color: c.borderStrong),
-                  ),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 150),
+                  )
+                : parsed.length > 1 && widget.selectedOperation.isEmpty
+                ? Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      'Multiple operations — choose one to validate and send.',
+                      key: const ValueKey('api-graphql-operation-ambiguous'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: HtkType.body.copyWith(color: c.warn, fontSize: 11),
+                    ),
+                  )
+                : const SizedBox.shrink(),
+          ),
+          const SizedBox(height: 4),
+          SizedBox(
+            height: 58,
+            child: findings.isNotEmpty
+                ? Container(
+                    key: const ValueKey('api-graphql-query-findings'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: HtkSpace.x2,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: c.raised,
+                      borderRadius: const BorderRadius.all(HtkRadius.control),
+                      border: Border.all(color: c.hairline),
+                    ),
                     child: SingleChildScrollView(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
-                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          for (var i = 0; i < parsed.length; i++)
-                            _OperationOption(
-                              key: ValueKey(
-                                _opName(parsed[i]).isNotEmpty
-                                    ? 'api-graphql-operation-option-'
-                                          '${_opName(parsed[i])}'
-                                    : 'api-graphql-operation-option-$i',
+                          for (var i = 0; i < findings.length; i++)
+                            Padding(
+                              padding: EdgeInsets.only(top: i == 0 ? 0 : 2),
+                              child: Text(
+                                findings[i].message,
+                                key: ValueKey('api-graphql-query-finding-$i'),
+                                style: HtkType.body.copyWith(
+                                  color: findings[i].isError
+                                      ? c.danger
+                                      : c.warn,
+                                  fontSize: 11,
+                                  height: 1.3,
+                                ),
                               ),
-                              label: _opLabel(parsed[i]),
-                              selected: identical(parsed[i], displayed),
-                              onTap: () {
-                                final name = _opName(parsed[i]);
-                                setState(() => _operationMenuOpen = false);
-                                widget.onSelectOperation(name);
-                              },
                             ),
                         ],
                       ),
                     ),
-                  ),
-                ),
-              ),
-            if (selectedIsMissing)
-              Padding(
-                padding: const EdgeInsets.only(top: HtkSpace.x1),
-                child: Text(
-                  'Selected operation "${widget.selectedOperation}" is not '
-                  'declared in this query.',
-                  key: const ValueKey('api-graphql-operation-missing'),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: HtkType.body.copyWith(color: c.warn, fontSize: 11),
-                ),
-              )
-            else if (parsed.length > 1 && widget.selectedOperation.isEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: HtkSpace.x1),
-                child: Text(
-                  'Multiple operations — choose one to validate and send.',
-                  key: const ValueKey('api-graphql-operation-ambiguous'),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: HtkType.body.copyWith(color: c.warn, fontSize: 11),
-                ),
-              ),
-          ],
-          if (findings.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: HtkSpace.x1),
-              child: Container(
-                key: const ValueKey('api-graphql-query-findings'),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: HtkSpace.x2,
-                  vertical: 4,
-                ),
-                decoration: BoxDecoration(
-                  color: c.raised,
-                  borderRadius: const BorderRadius.all(HtkRadius.control),
-                  border: Border.all(color: c.hairline),
-                ),
-                constraints: const BoxConstraints(maxHeight: 58),
-                child: SingleChildScrollView(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      for (var i = 0; i < findings.length; i++)
-                        Padding(
-                          padding: EdgeInsets.only(
-                            top: i == 0 ? 0 : 2,
-                          ),
-                          child: Text(
-                            findings[i].message,
-                            key: ValueKey('api-graphql-query-finding-$i'),
-                            style: HtkType.body.copyWith(
-                              color: findings[i].isError ? c.danger : c.warn,
-                              fontSize: 11,
-                              height: 1.3,
-                            ),
-                          ),
+                  )
+                : widget.queryText.trim().isNotEmpty && validation.isValid
+                ? Align(
+                    alignment: Alignment.topLeft,
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        'Query valid',
+                        key: const ValueKey('api-graphql-query-valid'),
+                        style: HtkType.body.copyWith(
+                          color: c.signal,
+                          fontSize: 11,
                         ),
-                    ],
-                  ),
-                ),
-              ),
-            )
-          else if (widget.queryText.trim().isNotEmpty && validation.isValid)
-            Padding(
-              padding: const EdgeInsets.only(top: HtkSpace.x1),
-              child: Text(
-                'Query valid',
-                key: const ValueKey('api-graphql-query-valid'),
-                style: HtkType.body.copyWith(color: c.signal, fontSize: 11),
-              ),
-            ),
+                      ),
+                    ),
+                  )
+                : const SizedBox.shrink(),
+          ),
           const SizedBox(height: HtkSpace.x1),
           Expanded(flex: 3, child: _editorFrame(c, widget.queryEditor)),
           const SizedBox(height: HtkSpace.x2),
-          Row(
-            children: [
-              const HtkLabel('VARIABLES'),
-              const SizedBox(width: HtkSpace.x2),
-              if (variablesInvalid)
-                Flexible(
-                  child: Text(
-                    'Invalid JSON — {} will be sent',
-                    key: const ValueKey('api-graphql-variables-invalid'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    textAlign: TextAlign.end,
-                    style: HtkType.body.copyWith(color: c.warn, fontSize: 11),
+          SizedBox(
+            height: 18,
+            child: Row(
+              children: [
+                const HtkLabel('VARIABLES'),
+                const SizedBox(width: HtkSpace.x2),
+                if (variablesInvalid)
+                  Flexible(
+                    child: Text(
+                      'Invalid JSON — {} will be sent',
+                      key: const ValueKey('api-graphql-variables-invalid'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.end,
+                      style: HtkType.body.copyWith(color: c.warn, fontSize: 11),
+                    ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
           const SizedBox(height: HtkSpace.x1),
           Expanded(flex: 2, child: _editorFrame(c, widget.variablesEditor)),
           if (widget.persistedQueryEditor != null) ...[
             const SizedBox(height: HtkSpace.x2),
-            Row(
-              children: [
-                const Expanded(
-                  child: HtkLabel('Persisted query ID (optional)'),
-                ),
-                if (widget.persistedQueryId.isNotEmpty)
-                  Flexible(
-                    child: Text(
-                      widget.persistedQueryId,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      textAlign: TextAlign.end,
-                      style: HtkType.dataStyle.copyWith(
-                        color: c.textTertiary,
-                        fontSize: 11,
+            SizedBox(
+              height: 18,
+              child: Row(
+                children: [
+                  const Expanded(
+                    child: HtkLabel('Persisted query ID (optional)'),
+                  ),
+                  if (widget.persistedQueryId.isNotEmpty)
+                    Flexible(
+                      child: Text(
+                        widget.persistedQueryId,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.end,
+                        style: HtkType.dataStyle.copyWith(
+                          color: c.textTertiary,
+                          fontSize: 11,
+                        ),
                       ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
             const SizedBox(height: HtkSpace.x1),
             SizedBox(
@@ -376,6 +435,19 @@ class _GraphqlQueryWorkspaceState extends State<GraphqlQueryWorkspace> {
           ],
         ],
       ),
+    );
+
+    if (!_operationMenuOpen || displayed == null) return content;
+    return Stack(
+      children: [
+        Positioned.fill(child: content),
+        Positioned(
+          left: HtkSpace.x2,
+          right: HtkSpace.x2,
+          top: 70,
+          child: _buildOperationMenu(c, parsed, displayed),
+        ),
+      ],
     );
   }
 

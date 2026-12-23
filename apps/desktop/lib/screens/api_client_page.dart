@@ -1422,16 +1422,25 @@ class _ApiClientPageState extends State<ApiClientPage> {
           LayoutBuilder(
             builder: (context, constraints) {
               final sidebarWidth = constraints.maxWidth >= 1100 ? 248.0 : 220.0;
-              final sidebar = SizedBox(width: sidebarWidth, child: _sidebar);
+              final sidebar = SizedBox(
+                width: sidebarWidth,
+                // Keep sidebar repaints (menu closing, hover) from repainting
+                // the request builder / Monaco platform views beside it.
+                child: RepaintBoundary(child: _sidebar),
+              );
+              final builderRegion = RepaintBoundary(
+                child: _buildBuilderRegion(c),
+              );
+              final responseRegion = RepaintBoundary(child: _responsePane);
               if (constraints.maxWidth >= 1100) {
                 return Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     sidebar,
                     const Hairline(axis: Axis.vertical),
-                    Expanded(flex: 6, child: _buildBuilderRegion(c)),
+                    Expanded(flex: 6, child: builderRegion),
                     const Hairline(axis: Axis.vertical),
-                    Expanded(flex: 5, child: _responsePane),
+                    Expanded(flex: 5, child: responseRegion),
                   ],
                 );
               }
@@ -1444,12 +1453,12 @@ class _ApiClientPageState extends State<ApiClientPage> {
                       children: [
                         sidebar,
                         const Hairline(axis: Axis.vertical),
-                        Expanded(child: _buildBuilderRegion(c)),
+                        Expanded(child: builderRegion),
                       ],
                     ),
                   ),
                   const Hairline(),
-                  Expanded(child: _responsePane),
+                  Expanded(child: responseRegion),
                 ],
               );
             },
@@ -1464,10 +1473,12 @@ class _ApiClientPageState extends State<ApiClientPage> {
                 if (!open || widget.controller.client == null) {
                   return const SizedBox.shrink();
                 }
-                return GrpcStreamDialog(
-                  send: widget.controller.streamApiRequest,
-                  initialUrl: _url.text,
-                  onClose: () => _grpcStreamOpen.value = false,
+                return RepaintBoundary(
+                  child: GrpcStreamDialog(
+                    send: widget.controller.streamApiRequest,
+                    initialUrl: _url.text,
+                    onClose: () => _grpcStreamOpen.value = false,
+                  ),
                 );
               },
             ),
@@ -1479,10 +1490,12 @@ class _ApiClientPageState extends State<ApiClientPage> {
                 if (!open || widget.controller.client == null) {
                   return const SizedBox.shrink();
                 }
-                return GrpcBidiDialog(
-                  bidiSend: widget.controller.bidiApiRequest,
-                  initialUrl: _url.text,
-                  onClose: () => _grpcBidiOpen.value = false,
+                return RepaintBoundary(
+                  child: GrpcBidiDialog(
+                    bidiSend: widget.controller.bidiApiRequest,
+                    initialUrl: _url.text,
+                    onClose: () => _grpcBidiOpen.value = false,
+                  ),
                 );
               },
             ),

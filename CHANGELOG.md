@@ -3,6 +3,21 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.29] — 2026-12-24
+
+### Desktop
+
+- **No more “Query valid” / variables flash in the GraphQL workspace:** the
+  operation row, hint row, validation findings and variables error now live in
+  reserved fixed-height slots, so the query and variables editors (and Monaco
+  panes) never resize when validation state changes or the operation menu opens.
+- Cached GraphQL operation parsing and query validation per query/selection/
+  schema so unrelated rebuilds no longer re-parse.
+- Isolated repaint layers (`RepaintBoundary`) around the API sidebar, builder,
+  response pane and gRPC overlays.
+- Added a widget regression test asserting the query/variables editor rects stay
+  unchanged between valid and invalid query states.
+
 ## [0.10.28] — 2026-12-23
 
 ### Desktop

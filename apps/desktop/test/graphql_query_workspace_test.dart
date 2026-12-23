@@ -187,60 +187,92 @@ void main() {
     expect(find.byKey(const ValueKey('variables-editor')), findsOneWidget);
     expect(find.byKey(const ValueKey('persisted-editor')), findsOneWidget);
     expect(find.text('PERSISTED QUERY ID (OPTIONAL)'), findsOneWidget);
-    expect(find.byKey(const ValueKey('api-graphql-operation-picker')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('api-graphql-operation-picker')),
+      findsOneWidget,
+    );
     expect(find.text('query GetThing'), findsOneWidget);
     expect(find.text('QUERY'), findsOneWidget);
-    expect(find.byKey(const ValueKey('api-graphql-schema-explorer')), findsOneWidget);
-    expect(find.byKey(const ValueKey('api-graphql-schema-toggle')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('api-graphql-schema-explorer')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('api-graphql-schema-toggle')),
+      findsOneWidget,
+    );
     expect(
       find.text('Fetch schema or attach a schema in the Schema tab.'),
       findsOneWidget,
     );
   });
 
-  testWidgets('selects among multiple operations and warns when ambiguous or missing', (
+  testWidgets(
+    'selects among multiple operations and warns when ambiguous or missing',
+    (tester) async {
+      const multi =
+          'query GetUser { viewer { id } }\n'
+          'mutation CreateUser { renameUser { id } }';
+      final log = await _pump(tester, initialQuery: multi);
+
+      expect(find.text('query GetUser'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('api-graphql-operation-ambiguous')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('api-graphql-operation-picker')),
+      );
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('api-graphql-operation-option-GetUser')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('api-graphql-operation-option-CreateUser')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('api-graphql-operation-option-CreateUser')),
+      );
+      await tester.pump();
+      expect(log.selected, ['CreateUser']);
+      expect(find.text('mutation CreateUser'), findsOneWidget);
+      expect(find.text('MUTATION'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('api-graphql-operation-ambiguous')),
+        findsNothing,
+      );
+
+      await _pump(tester, initialQuery: multi, initialSelected: 'MissingOp');
+      expect(
+        find.byKey(const ValueKey('api-graphql-operation-missing')),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets('validation state changes do not resize the editors', (
     tester,
   ) async {
-    const multi = 'query GetUser { viewer { id } }\n'
-        'mutation CreateUser { renameUser { id } }';
-    final log = await _pump(tester, initialQuery: multi);
-
-    expect(find.text('query GetUser'), findsOneWidget);
-    expect(
-      find.byKey(const ValueKey('api-graphql-operation-ambiguous')),
-      findsOneWidget,
+    await _pump(tester, initialQuery: 'query Ok { health }');
+    final validQueryRect = tester.getRect(
+      find.byKey(const ValueKey('query-editor')),
     );
-    await tester.tap(find.byKey(const ValueKey('api-graphql-operation-picker')));
-    await tester.pump();
-    expect(
-      find.byKey(const ValueKey('api-graphql-operation-option-GetUser')),
-      findsOneWidget,
-    );
-    expect(
-      find.byKey(const ValueKey('api-graphql-operation-option-CreateUser')),
-      findsOneWidget,
-    );
-    await tester.tap(
-      find.byKey(const ValueKey('api-graphql-operation-option-CreateUser')),
-    );
-    await tester.pump();
-    expect(log.selected, ['CreateUser']);
-    expect(find.text('mutation CreateUser'), findsOneWidget);
-    expect(find.text('MUTATION'), findsOneWidget);
-    expect(
-      find.byKey(const ValueKey('api-graphql-operation-ambiguous')),
-      findsNothing,
+    final validVariablesRect = tester.getRect(
+      find.byKey(const ValueKey('variables-editor')),
     );
 
-    await _pump(
-      tester,
-      initialQuery: multi,
-      initialSelected: 'MissingOp',
+    await _pump(tester, initialQuery: 'query Broken {');
+    final invalidQueryRect = tester.getRect(
+      find.byKey(const ValueKey('query-editor')),
     );
-    expect(
-      find.byKey(const ValueKey('api-graphql-operation-missing')),
-      findsOneWidget,
+    final invalidVariablesRect = tester.getRect(
+      find.byKey(const ValueKey('variables-editor')),
     );
+
+    expect(invalidQueryRect, validQueryRect);
+    expect(invalidVariablesRect, validVariablesRect);
   });
 
   testWidgets('shows validation findings and variables JSON warning', (
@@ -252,8 +284,14 @@ void main() {
       initialVariables: '{"id": ',
     );
 
-    expect(find.byKey(const ValueKey('api-graphql-query-findings')), findsOneWidget);
-    expect(find.byKey(const ValueKey('api-graphql-query-finding-0')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('api-graphql-query-findings')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('api-graphql-query-finding-0')),
+      findsOneWidget,
+    );
     expect(
       find.byKey(const ValueKey('api-graphql-variables-invalid')),
       findsOneWidget,
@@ -261,8 +299,14 @@ void main() {
     expect(find.text('Invalid JSON — {} will be sent'), findsOneWidget);
 
     await _pump(tester, initialQuery: 'query Ok { health }');
-    expect(find.byKey(const ValueKey('api-graphql-query-findings')), findsNothing);
-    expect(find.byKey(const ValueKey('api-graphql-query-valid')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('api-graphql-query-findings')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey('api-graphql-query-valid')),
+      findsOneWidget,
+    );
   });
 
   testWidgets('toggles and closes the schema explorer and calls refresh', (
@@ -277,17 +321,29 @@ void main() {
 
     await tester.tap(toggle);
     await tester.pump();
-    expect(find.byKey(const ValueKey('api-graphql-schema-explorer')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('api-graphql-schema-explorer')),
+      findsNothing,
+    );
     await tester.tap(toggle);
     await tester.pump();
-    expect(find.byKey(const ValueKey('api-graphql-schema-explorer')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('api-graphql-schema-explorer')),
+      findsOneWidget,
+    );
 
     await tester.tap(find.byKey(const ValueKey('api-graphql-schema-close')));
     await tester.pump();
-    expect(find.byKey(const ValueKey('api-graphql-schema-explorer')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('api-graphql-schema-explorer')),
+      findsNothing,
+    );
 
     final log2 = await _pump(tester, open: false);
-    expect(find.byKey(const ValueKey('api-graphql-schema-explorer')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('api-graphql-schema-explorer')),
+      findsNothing,
+    );
     expect(log2.replaced, isEmpty);
   });
 
@@ -295,10 +351,16 @@ void main() {
     tester,
   ) async {
     await _pump(tester, loading: true);
-    expect(find.byKey(const ValueKey('api-graphql-schema-loading')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('api-graphql-schema-loading')),
+      findsOneWidget,
+    );
 
     await _pump(tester, error: 'Could not fetch schema');
-    expect(find.byKey(const ValueKey('api-graphql-schema-error')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('api-graphql-schema-error')),
+      findsOneWidget,
+    );
     expect(find.text('Could not fetch schema'), findsOneWidget);
   });
 
@@ -306,7 +368,10 @@ void main() {
     tester,
   ) async {
     final log = await _pump(tester, schema: _schema());
-    expect(find.byKey(const ValueKey('api-graphql-root-query')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('api-graphql-root-query')),
+      findsOneWidget,
+    );
 
     await tester.tap(
       find.byKey(const ValueKey('api-graphql-field-expand-viewer')),
@@ -336,12 +401,21 @@ void main() {
   ) async {
     await _pump(tester, schema: _schema(), width: 420, height: 720);
     expect(tester.takeException(), isNull);
-    expect(find.byKey(const ValueKey('api-graphql-schema-explorer')), findsOneWidget);
-    expect(find.byKey(const ValueKey('api-graphql-root-query')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('api-graphql-schema-explorer')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('api-graphql-root-query')),
+      findsOneWidget,
+    );
     await tester.tap(find.byKey(const ValueKey('api-graphql-schema-toggle')));
     await tester.pump();
     expect(tester.takeException(), isNull);
-    expect(find.byKey(const ValueKey('api-graphql-schema-explorer')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('api-graphql-schema-explorer')),
+      findsNothing,
+    );
   });
 
   testWidgets('hides persisted query control when not supplied', (
