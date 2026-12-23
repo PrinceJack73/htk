@@ -181,8 +181,8 @@ class _ApiClientPageState extends State<ApiClientPage> {
   String? _graphqlAutoIntrospectRequestId;
   String? _graphqlAutoIntrospectUrl;
   int _graphqlQueryRevision = 0;
-  bool _grpcStreamOpen = false;
-  bool _grpcBidiOpen = false;
+  final ValueNotifier<bool> _grpcStreamOpen = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> _grpcBidiOpen = ValueNotifier<bool>(false);
 
   // Shared with the isolated response pane so schema/transform updates do not
   // rebuild the rest of the page.
@@ -250,8 +250,8 @@ class _ApiClientPageState extends State<ApiClientPage> {
       onNewHttpRequest: () => unawaited(_addHttpRequest()),
       onNewGraphqlRequest: () => unawaited(_addGraphqlRequest()),
       onAddFolder: () => unawaited(_addFolder()),
-      onOpenGrpcStream: () => setState(() => _grpcStreamOpen = true),
-      onOpenGrpcBidi: () => setState(() => _grpcBidiOpen = true),
+      onOpenGrpcStream: () => _grpcStreamOpen.value = true,
+      onOpenGrpcBidi: () => _grpcBidiOpen.value = true,
       onRenameSelection: _renameSelection,
       onDeleteSelection: _deleteSelection,
       onHistoryReopened: _onHistoryReopened,
@@ -373,6 +373,8 @@ class _ApiClientPageState extends State<ApiClientPage> {
     widget.controller.removeListener(_onWorkspaceChanged);
     _cancelAutoIntrospect();
     _graphqlSchemaNotifier.dispose();
+    _grpcStreamOpen.dispose();
+    _grpcBidiOpen.dispose();
     _pluginTransformStatus.dispose();
     _exportNotice.dispose();
     _url.dispose();
@@ -1452,22 +1454,39 @@ class _ApiClientPageState extends State<ApiClientPage> {
               );
             },
           ),
-          if (_grpcStreamOpen && widget.controller.client != null)
-            Positioned.fill(
-              child: GrpcStreamDialog(
-                send: widget.controller.streamApiRequest,
-                initialUrl: _url.text,
-                onClose: () => setState(() => _grpcStreamOpen = false),
-              ),
+          // The gRPC composers live in their own notifier-driven slots so
+          // opening/closing them never rebuilds the API page (or its Monaco
+          // platform view) behind the modal.
+          Positioned.fill(
+            child: ValueListenableBuilder<bool>(
+              valueListenable: _grpcStreamOpen,
+              builder: (context, open, _) {
+                if (!open || widget.controller.client == null) {
+                  return const SizedBox.shrink();
+                }
+                return GrpcStreamDialog(
+                  send: widget.controller.streamApiRequest,
+                  initialUrl: _url.text,
+                  onClose: () => _grpcStreamOpen.value = false,
+                );
+              },
             ),
-          if (_grpcBidiOpen && widget.controller.client != null)
-            Positioned.fill(
-              child: GrpcBidiDialog(
-                bidiSend: widget.controller.bidiApiRequest,
-                initialUrl: _url.text,
-                onClose: () => setState(() => _grpcBidiOpen = false),
-              ),
+          ),
+          Positioned.fill(
+            child: ValueListenableBuilder<bool>(
+              valueListenable: _grpcBidiOpen,
+              builder: (context, open, _) {
+                if (!open || widget.controller.client == null) {
+                  return const SizedBox.shrink();
+                }
+                return GrpcBidiDialog(
+                  bidiSend: widget.controller.bidiApiRequest,
+                  initialUrl: _url.text,
+                  onClose: () => _grpcBidiOpen.value = false,
+                );
+              },
             ),
+          ),
           if (_importOpen)
             Positioned.fill(
               child: ApiImportDialog(
@@ -1814,7 +1833,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
                     label: 'gRPC stream',
                     icon: HtkIcon.send,
                     onPressed: widget.controller.canStreamApi
-                        ? () => setState(() => _grpcStreamOpen = true)
+                        ? () => _grpcStreamOpen.value = true
                         : null,
                   ),
                   const SizedBox(width: HtkSpace.x1),
@@ -1823,7 +1842,7 @@ class _ApiClientPageState extends State<ApiClientPage> {
                     label: 'gRPC bidi',
                     icon: HtkIcon.send,
                     onPressed: widget.controller.canBidiApi
-                        ? () => setState(() => _grpcBidiOpen = true)
+                        ? () => _grpcBidiOpen.value = true
                         : null,
                   ),
                 ],

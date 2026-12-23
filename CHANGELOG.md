@@ -3,6 +3,17 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [0.10.28] — 2026-12-23
+
+### Desktop
+
+- **No more flash when opening gRPC requests:** the gRPC server-streaming and
+  bidirectional composers now live in dedicated notifier-driven overlay slots.
+  Opening or closing them no longer rebuilds the API page, request builder or
+  Monaco platform view underneath the modal.
+- Added a widget regression test covering the sidebar **+ → gRPC request**
+  submenu, composer opening/closing and remaining stable after the open.
+
 ## [0.10.27] — 2026-12-19
 
 ### Desktop

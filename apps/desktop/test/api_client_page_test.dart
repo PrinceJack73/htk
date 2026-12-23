@@ -21,6 +21,21 @@ import 'package:htk_desktop/src/plugins/plugin_hook.dart';
 import 'package:htk_desktop/src/plugins/plugin_store.dart';
 import 'package:htk_desktop/src/proto/htk.pb.dart' as proto;
 
+class _FakeStreamingClient implements HtkClient {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+
+  @override
+  Future<List<proto.ApiCollectionDocument>> listApiCollections() async =>
+      const [];
+
+  @override
+  Future<proto.ApiHistoryResponse> listApiHistory({
+    int offset = 0,
+    int limit = 100,
+  }) async => proto.ApiHistoryResponse(entries: const [], total: 0);
+}
+
 class _FakeApiClient implements CaptureClient {
   _FakeApiClient({List<ApiCollection>? collections}) {
     if (collections != null) {
@@ -728,6 +743,32 @@ void main() {
 
     await _tap(tester, find.byKey(const ValueKey('api-new-menu')));
     expect(find.byKey(const ValueKey('api-new-menu-panel')), findsNothing);
+  });
+
+  testWidgets('gRPC menu opens its composer and closing returns to the page', (
+    tester,
+  ) async {
+    final client = _FakeStreamingClient();
+    final controller = ApiWorkspaceController();
+    addTearDown(controller.dispose);
+    controller.setClient(client, connected: true);
+    await _pump(tester, _page(controller));
+
+    await _tap(tester, find.byKey(const ValueKey('api-new-menu')));
+    await _tap(tester, find.byKey(const ValueKey('api-new-grpc-request')));
+    expect(find.byKey(const ValueKey('api-new-grpc-stream')), findsOneWidget);
+    await _tap(tester, find.byKey(const ValueKey('api-new-grpc-stream')));
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('api-new-menu-panel')), findsNothing);
+    expect(find.byKey(const ValueKey('grpc-stream-dialog')), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.byKey(const ValueKey('grpc-stream-dialog')), findsOneWidget);
+
+    await _tap(tester, find.byKey(const ValueKey('grpc-stream-close')));
+    expect(find.byKey(const ValueKey('grpc-stream-dialog')), findsNothing);
+    expect(find.byKey(const ValueKey('api-builder-empty')), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('plus menu creates an HTTP request', (tester) async {
