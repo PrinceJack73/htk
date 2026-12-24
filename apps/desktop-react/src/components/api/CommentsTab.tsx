@@ -67,7 +67,7 @@ export function CommentsTab({ workspace }: { workspace: ApiWorkspace }) {
               className="rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-2.5"
             >
               <div className="flex items-center gap-2">
-                <span className="text-[11.5px] font-medium text-[var(--htk-text-primary)]">
+                <span className="text-[12px] font-medium text-[var(--htk-text-primary)]">
                   {comment.author.trim() || 'Unknown'}
                 </span>
                 <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">

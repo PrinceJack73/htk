@@ -243,7 +243,7 @@ function ProtoSchemaModal({
           rows={12}
           spellCheck={false}
           placeholder={'syntax = "proto3";\npackage demo;\nmessage HelloRequest {\n  string name = 1;\n}'}
-          className="htk-data w-full resize-y rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-2 text-[11.5px] text-[var(--htk-text-primary)] outline-none focus:border-[var(--htk-border-strong)]"
+          className="htk-data w-full resize-y rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-2 text-[12px] text-[var(--htk-text-primary)] outline-none focus:border-[var(--htk-border-strong)]"
         />
         {parsed?.error ? <Notice tone="danger">{parsed.error}</Notice> : null}
         {parsed?.schema ? (
@@ -788,7 +788,7 @@ export function GrpcComposer({
         <div className="flex w-[420px] shrink-0 flex-col gap-2 overflow-auto pr-1">
           <div className="flex items-center gap-2">
             <Label>Schema</Label>
-            <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-[var(--htk-text-secondary)]">
+            <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--htk-text-secondary)]">
               {activeSchema
                 ? schemaSourceName || 'schema.proto'
                 : 'No schema loaded'}
@@ -802,7 +802,7 @@ export function GrpcComposer({
               Load a .proto schema first; the composer needs the request message definition.
             </Notice>
           ) : (
-            <div className="text-[10.5px] text-[var(--htk-text-tertiary)]">
+            <div className="text-[11px] text-[var(--htk-text-tertiary)]">
               {activeSchema.userMessages.length} messages · schema-aware JSON
             </div>
           )}
@@ -861,7 +861,7 @@ export function GrpcComposer({
                 disabled={!!call?.running}
                 onClick={() => setCompression(item)}
                 className={cn(
-                  'h-6 rounded border px-2 text-[10.5px] uppercase outline-none disabled:opacity-50',
+                  'h-6 rounded border px-2 text-[11px] uppercase outline-none disabled:opacity-50',
                   compression === item
                     ? 'border-[var(--htk-signal)] bg-[var(--htk-signal-dim)] text-[var(--htk-signal)]'
                     : 'border-[var(--htk-hairline)] text-[var(--htk-text-secondary)] hover:bg-[var(--htk-raised)]',
@@ -880,7 +880,7 @@ export function GrpcComposer({
                 disabled={!!call?.running}
                 onClick={() => setTransport(item)}
                 className={cn(
-                  'h-6 rounded border px-2 text-[10.5px] uppercase outline-none disabled:opacity-50',
+                  'h-6 rounded border px-2 text-[11px] uppercase outline-none disabled:opacity-50',
                   transport === item
                     ? 'border-[var(--htk-signal)] bg-[var(--htk-signal-dim)] text-[var(--htk-signal)]'
                     : 'border-[var(--htk-hairline)] text-[var(--htk-text-secondary)] hover:bg-[var(--htk-raised)]',
@@ -910,7 +910,7 @@ export function GrpcComposer({
           <div>
             <div className="flex items-center gap-2">
               <Label className="flex-1">Message JSON</Label>
-              <span className="truncate font-mono text-[9.5px] text-[var(--htk-text-tertiary)]">
+              <span className="truncate font-mono text-[10px] text-[var(--htk-text-tertiary)]">
                 framed · application/grpc+proto
               </span>
             </div>
@@ -960,7 +960,7 @@ export function GrpcComposer({
               </Button>
             ) : null}
           </div>
-          <div className="font-mono text-[9.5px] text-[var(--htk-text-tertiary)]">
+          <div className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
             https required · auto prefers h3
           </div>
         </div>
@@ -999,7 +999,7 @@ export function GrpcComposer({
                     {call.status ? `HTTP ${call.status}` : 'awaiting headers'}
                   </span>
                   {call.protocol ? (
-                    <span className="font-mono text-[10.5px] text-[var(--htk-text-tertiary)]">
+                    <span className="font-mono text-[11px] text-[var(--htk-text-tertiary)]">
                       {call.protocol}
                     </span>
                   ) : null}
@@ -1044,7 +1044,7 @@ export function GrpcComposer({
               {Object.keys(call.headers).length > 0 ? (
                 <div className="max-h-[110px] shrink-0 overflow-auto border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2.5 py-1.5">
                   <Label>Headers</Label>
-                  <div className="mt-1 space-y-0.5 font-mono text-[10.5px]">
+                  <div className="mt-1 space-y-0.5 font-mono text-[11px]">
                     {Object.entries(call.headers).map(([key, value]) => (
                       <div key={key} className="flex gap-2">
                         <span className="w-[160px] shrink-0 truncate text-[var(--htk-text-tertiary)]">
@@ -1095,7 +1095,7 @@ export function GrpcComposer({
                         className="rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-2"
                       >
                         <div className="flex items-center gap-2">
-                          <span className="text-[11.5px] font-medium text-[var(--htk-text-primary)]">
+                          <span className="text-[12px] font-medium text-[var(--htk-text-primary)]">
                             Message {message.index}
                           </span>
                           <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
@@ -1121,7 +1121,7 @@ export function GrpcComposer({
               {Object.keys(call.trailers).length > 0 ? (
                 <div className="max-h-[110px] shrink-0 overflow-auto border-t border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2.5 py-1.5">
                   <Label>Trailers</Label>
-                  <div className="mt-1 space-y-0.5 font-mono text-[10.5px]">
+                  <div className="mt-1 space-y-0.5 font-mono text-[11px]">
                     {Object.entries(call.trailers).map(([key, value]) => (
                       <div key={key} className="flex gap-2">
                         <span className="w-[160px] shrink-0 truncate text-[var(--htk-text-tertiary)]">

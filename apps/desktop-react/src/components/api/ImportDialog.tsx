@@ -231,7 +231,7 @@ export function ImportDialog({
                         >
                           {option.label}
                         </div>
-                        <div className="text-[10.5px] text-[var(--htk-text-tertiary)]">
+                        <div className="text-[11px] text-[var(--htk-text-tertiary)]">
                           {option.description}
                         </div>
                       </div>

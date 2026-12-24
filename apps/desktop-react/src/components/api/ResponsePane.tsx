@@ -170,7 +170,7 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
               {formatBytes(size)}
             </span>
             {response.protocol ? (
-              <span className="rounded border border-[var(--htk-hairline)] px-1 font-mono text-[9.5px] uppercase text-[var(--htk-info)]">
+              <span className="rounded border border-[var(--htk-hairline)] px-1 font-mono text-[10px] uppercase text-[var(--htk-info)]">
                 {response.protocol}
               </span>
             ) : null}
@@ -359,10 +359,10 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
               </div>
             ) : response.trailers.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center gap-1 p-8 text-center">
-                <div className="text-[12.5px] text-[var(--htk-text-secondary)]">
+                <div className="text-[13px] text-[var(--htk-text-secondary)]">
                   No trailers
                 </div>
-                <div className="text-[11.5px] text-[var(--htk-text-tertiary)]">
+                <div className="text-[12px] text-[var(--htk-text-tertiary)]">
                   The response ended without HTTP trailers.
                 </div>
               </div>

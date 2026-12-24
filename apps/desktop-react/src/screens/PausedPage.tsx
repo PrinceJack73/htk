@@ -353,7 +353,7 @@ export function PausedPage({
                     : 'Nothing paused'}
               </div>
               {connected && !loading ? (
-                <div className="mt-1 font-mono text-[10.5px] leading-4 text-[var(--htk-text-tertiary)]">
+                <div className="mt-1 font-mono text-[11px] leading-4 text-[var(--htk-text-tertiary)]">
                   Add a rule with pause_request or pause_response to hold an
                   exchange here.
                 </div>
@@ -422,7 +422,7 @@ export function PausedPage({
               <div className="text-[12px] text-[var(--htk-text-tertiary)]">
                 Select a paused exchange
               </div>
-              <div className="font-mono text-[10.5px] text-[var(--htk-text-tertiary)]">
+              <div className="font-mono text-[11px] text-[var(--htk-text-tertiary)]">
                 Refresh to pick up new breakpoints.
               </div>
             </div>

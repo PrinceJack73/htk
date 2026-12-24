@@ -67,7 +67,7 @@ export function RunnerView({
           className="flex h-7 w-full items-center gap-1.5 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-2 text-left outline-none hover:border-[var(--htk-border-strong)] disabled:opacity-50"
         >
           <Folder size={11} className="shrink-0 text-[var(--htk-text-tertiary)]" />
-          <span className="min-w-0 flex-1 truncate text-[11.5px] text-[var(--htk-text-primary)]">
+          <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--htk-text-primary)]">
             {targetLabel}
           </span>
           <ChevronDown size={10} className="text-[var(--htk-text-tertiary)]" />
@@ -81,7 +81,7 @@ export function RunnerView({
                 setTargetOpen(false);
               }}
               className={cn(
-                'flex h-6 w-full items-center rounded px-1.5 text-left text-[11.5px] outline-none',
+                'flex h-6 w-full items-center rounded px-1.5 text-left text-[12px] outline-none',
                 workspace.runTargetFolderId == null
                   ? 'bg-[var(--htk-signal-dim)] text-[var(--htk-signal)]'
                   : 'text-[var(--htk-text-primary)] hover:bg-[var(--htk-raised)]',
@@ -98,7 +98,7 @@ export function RunnerView({
                   setTargetOpen(false);
                 }}
                 className={cn(
-                  'flex h-6 w-full items-center rounded px-1.5 text-left text-[11.5px] outline-none',
+                  'flex h-6 w-full items-center rounded px-1.5 text-left text-[12px] outline-none',
                   workspace.runTargetFolderId === folder.id
                     ? 'bg-[var(--htk-signal-dim)] text-[var(--htk-signal)]'
                     : 'text-[var(--htk-text-primary)] hover:bg-[var(--htk-raised)]',
@@ -122,7 +122,7 @@ export function RunnerView({
           className="h-6 w-[58px] rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-1.5 font-mono text-[11px] text-[var(--htk-text-primary)] outline-none focus:border-[var(--htk-border-strong)]"
           aria-label="Iterations"
         />
-        <span className="min-w-0 flex-1 truncate text-[10.5px] text-[var(--htk-text-tertiary)]">
+        <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--htk-text-tertiary)]">
           {workspace.runDataPreview ? 'from data file' : 'iterations'}
         </span>
         <Toggle
@@ -216,7 +216,7 @@ export function RunnerView({
             />
           </div>
           {run.stopped ? (
-            <div className="text-[10.5px] text-[var(--htk-warn)]">
+            <div className="text-[11px] text-[var(--htk-warn)]">
               Stopped after the in-flight request.
             </div>
           ) : null}
@@ -262,7 +262,7 @@ export function RunnerView({
             <div className="text-[12px] font-medium text-[var(--htk-text-primary)]">
               {connected ? 'No run yet' : 'Runner is offline'}
             </div>
-            <div className="mt-1 text-[11.5px] leading-[1.45] text-[var(--htk-text-secondary)]">
+            <div className="mt-1 text-[12px] leading-[1.45] text-[var(--htk-text-secondary)]">
               {connected
                 ? 'Choose a target, iterations and an optional data file, then Run. Requests execute in saved order.'
                 : 'Connect to the daemon to run collections.'}
@@ -285,7 +285,7 @@ export function RunnerView({
                     #{row.iteration}
                   </span>
                   <MethodPill method={row.method} />
-                  <span className="min-w-0 flex-1 truncate text-[11.5px] text-[var(--htk-text-primary)]">
+                  <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--htk-text-primary)]">
                     {row.name}
                   </span>
                   <span

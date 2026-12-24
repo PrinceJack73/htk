@@ -573,7 +573,7 @@ export function RulesPage({ daemon }: { daemon: DaemonState | null }) {
           >
             {rule.name || 'Untitled rule'}
           </span>
-          <span className="block truncate font-mono text-[9.5px] leading-[12px] text-[var(--htk-text-tertiary)]">
+          <span className="block truncate font-mono text-[10px] leading-[12px] text-[var(--htk-text-tertiary)]">
             {ruleListSummary(rule)}
           </span>
         </span>
@@ -626,7 +626,7 @@ export function RulesPage({ daemon }: { daemon: DaemonState | null }) {
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {dirty ? (
-            <span className="hidden h-[22px] items-center gap-1 rounded border border-[color-mix(in_srgb,var(--htk-warn)_35%,transparent)] bg-[color-mix(in_srgb,var(--htk-warn)_10%,transparent)] px-1.5 font-mono text-[9.5px] uppercase text-[var(--htk-warn)] sm:inline-flex">
+            <span className="hidden h-[22px] items-center gap-1 rounded border border-[color-mix(in_srgb,var(--htk-warn)_35%,transparent)] bg-[color-mix(in_srgb,var(--htk-warn)_10%,transparent)] px-1.5 font-mono text-[10px] uppercase text-[var(--htk-warn)] sm:inline-flex">
               <CircleAlert size={10} />
               Unsaved
             </span>
@@ -694,7 +694,7 @@ export function RulesPage({ daemon }: { daemon: DaemonState | null }) {
             ]}
           />
         ) : null}
-        <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-[var(--htk-text-tertiary)]">
+        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--htk-text-tertiary)]">
           {panel === 'mocks'
             ? '~/.htk/mocks.json'
             : mode === 'json'
@@ -704,7 +704,7 @@ export function RulesPage({ daemon }: { daemon: DaemonState | null }) {
         {panel === 'rules' ? (
           <span
             className={cn(
-              'shrink-0 rounded px-1.5 py-0.5 font-mono text-[9.5px]',
+              'shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px]',
               dirty
                 ? 'bg-[color-mix(in_srgb,var(--htk-warn)_12%,transparent)] text-[var(--htk-warn)]'
                 : 'bg-[var(--htk-signal-dim)] text-[var(--htk-signal)]',
@@ -728,7 +728,7 @@ export function RulesPage({ daemon }: { daemon: DaemonState | null }) {
         </div>
       ) : null}
       {activeWarnings.length > 0 ? (
-        <div className="max-h-24 shrink-0 overflow-auto whitespace-pre-wrap border-b border-[color-mix(in_srgb,var(--htk-warn)_30%,transparent)] bg-[color-mix(in_srgb,var(--htk-warn)_8%,transparent)] px-3 py-1.5 font-mono text-[10.5px] text-[var(--htk-warn)]">
+        <div className="max-h-24 shrink-0 overflow-auto whitespace-pre-wrap border-b border-[color-mix(in_srgb,var(--htk-warn)_30%,transparent)] bg-[color-mix(in_srgb,var(--htk-warn)_8%,transparent)] px-3 py-1.5 font-mono text-[11px] text-[var(--htk-warn)]">
           {activeWarnings.join('\n')}
         </div>
       ) : null}
@@ -767,7 +767,7 @@ export function RulesPage({ daemon }: { daemon: DaemonState | null }) {
             <span className="text-[11px] font-medium uppercase tracking-[0.4px] text-[var(--htk-text-tertiary)]">
               Rules JSON document
             </span>
-            <span className="font-mono text-[10.5px] text-[var(--htk-text-tertiary)]">
+            <span className="font-mono text-[11px] text-[var(--htk-text-tertiary)]">
               ~/.htk/rules.json
             </span>
             <span
@@ -840,7 +840,7 @@ export function RulesPage({ daemon }: { daemon: DaemonState | null }) {
                     <div className="text-[12px] text-[var(--htk-text-tertiary)]">
                       No rules yet
                     </div>
-                    <div className="mt-0.5 font-mono text-[10.5px] text-[var(--htk-text-tertiary)]">
+                    <div className="mt-0.5 font-mono text-[11px] text-[var(--htk-text-tertiary)]">
                       Add one to rewrite or mock traffic.
                     </div>
                   </div>
@@ -881,7 +881,7 @@ export function RulesPage({ daemon }: { daemon: DaemonState | null }) {
                 <div className="text-[12px] text-[var(--htk-text-tertiary)]">
                   Select a rule
                 </div>
-                <div className="font-mono text-[10.5px] text-[var(--htk-text-tertiary)]">
+                <div className="font-mono text-[11px] text-[var(--htk-text-tertiary)]">
                   Or add a new one on the left.
                 </div>
               </div>

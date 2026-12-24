@@ -196,7 +196,7 @@ export function ApiSidebar({
       }}
       onClick={(event) => event.stopPropagation()}
       spellCheck={false}
-      className="min-w-0 flex-1 rounded border border-[var(--htk-signal)] bg-[var(--htk-canvas)] px-1 py-0.5 text-[11.5px] text-[var(--htk-text-primary)] outline-none"
+      className="min-w-0 flex-1 rounded border border-[var(--htk-signal)] bg-[var(--htk-canvas)] px-1 py-0.5 text-[12px] text-[var(--htk-text-primary)] outline-none"
     />
   );
 
@@ -355,7 +355,7 @@ export function ApiSidebar({
                   </IconButton>
                 </span>
               ) : null}
-              <span className="w-4 shrink-0 text-right font-mono text-[9.5px] text-[var(--htk-text-tertiary)]">
+              <span className="w-4 shrink-0 text-right font-mono text-[10px] text-[var(--htk-text-tertiary)]">
                 {item.items.length}
               </span>
             </div>
@@ -392,7 +392,7 @@ export function ApiSidebar({
           color={connected ? 'var(--htk-signal)' : 'var(--htk-text-tertiary)'}
           pulse={connected}
         />
-        <span className="font-mono text-[10.5px] text-[var(--htk-text-tertiary)]">
+        <span className="font-mono text-[11px] text-[var(--htk-text-tertiary)]">
           {connected ? 'connected' : 'offline'}
         </span>
         <div className="flex-1" />
@@ -427,7 +427,7 @@ export function ApiSidebar({
                 : 'No environment'}
           </span>
           {workspace.activeEnvironment ? (
-            <span className="shrink-0 font-mono text-[9.5px] text-[var(--htk-text-tertiary)]">
+            <span className="shrink-0 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
               {workspace.activeEnvironment.variables.length}
             </span>
           ) : null}
@@ -569,7 +569,7 @@ export function ApiSidebar({
                         setNewMenuOpen(false);
                         item.action();
                       }}
-                      className="flex h-7 w-full items-center gap-2 rounded px-2 text-left text-[11.5px] text-[var(--htk-text-primary)] outline-none hover:bg-[var(--htk-raised)]"
+                      className="flex h-7 w-full items-center gap-2 rounded px-2 text-left text-[12px] text-[var(--htk-text-primary)] outline-none hover:bg-[var(--htk-raised)]"
                     >
                       <span className="flex w-4 justify-center text-[var(--htk-text-secondary)]">
                         {item.icon}
@@ -589,7 +589,7 @@ export function ApiSidebar({
                 onChange={(event) => setSearch(event.target.value)}
                 placeholder="Search collections…"
                 spellCheck={false}
-                className="min-w-0 flex-1 border-0 bg-transparent text-[11.5px] text-[var(--htk-text-primary)] outline-none placeholder:text-[var(--htk-text-tertiary)]"
+                className="min-w-0 flex-1 border-0 bg-transparent text-[12px] text-[var(--htk-text-primary)] outline-none placeholder:text-[var(--htk-text-tertiary)]"
               />
               {search ? (
                 <button type="button" onClick={() => setSearch('')} aria-label="Clear search">
@@ -720,7 +720,7 @@ export function ApiSidebar({
                           </IconButton>
                         </span>
                       ) : null}
-                      <span className="w-5 shrink-0 text-right font-mono text-[9.5px] text-[var(--htk-text-tertiary)]">
+                      <span className="w-5 shrink-0 text-right font-mono text-[10px] text-[var(--htk-text-tertiary)]">
                         {countRequests(collection.items)}
                       </span>
                     </div>

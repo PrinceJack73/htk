@@ -211,7 +211,7 @@ function RequestBuilder({
       {resolvedUrlPreview || warnings.length > 0 ? (
         <div className="shrink-0 space-y-1 border-b border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-3 py-1.5">
           {resolvedUrlPreview ? (
-            <div className="truncate font-mono text-[10.5px] text-[var(--htk-text-tertiary)]">
+            <div className="truncate font-mono text-[11px] text-[var(--htk-text-tertiary)]">
               <span className="uppercase tracking-[0.4px]">Preview</span>{' '}
               <span className="text-[var(--htk-text-secondary)]">{resolvedUrlPreview}</span>
             </div>
@@ -311,10 +311,10 @@ function RequestBuilder({
             </div>
             {request.body.mode === 'none' ? (
               <div className="flex flex-1 flex-col items-center justify-center gap-1 p-8 text-center">
-                <div className="text-[12.5px] text-[var(--htk-text-secondary)]">
+                <div className="text-[13px] text-[var(--htk-text-secondary)]">
                   No request body
                 </div>
-                <div className="text-[11.5px] text-[var(--htk-text-tertiary)]">
+                <div className="text-[12px] text-[var(--htk-text-tertiary)]">
                   Choose Raw, JSON, Base64 or Multipart.
                 </div>
               </div>

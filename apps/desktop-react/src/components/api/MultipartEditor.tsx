@@ -163,7 +163,7 @@ export function MultipartEditor({
                       className="h-6 text-[11px]"
                     />
                     {!field.path.trim() ? (
-                      <div className="col-span-2 text-[10.5px] text-[var(--htk-danger)]">
+                      <div className="col-span-2 text-[11px] text-[var(--htk-danger)]">
                         This file field needs a path before sending.
                       </div>
                     ) : null}

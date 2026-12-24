@@ -323,7 +323,7 @@ export function Note({
   return (
     <div
       className={cn(
-        'mt-1 whitespace-pre-wrap break-words font-mono text-[10.5px] leading-4',
+        'mt-1 whitespace-pre-wrap break-words font-mono text-[11px] leading-4',
         toneClass,
         className,
       )}

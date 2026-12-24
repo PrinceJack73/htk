@@ -125,11 +125,11 @@ export function PausedEditor({
         <div className="break-all font-mono text-[12px] text-[var(--htk-text-primary)]">
           {request.method} {request.url}
         </div>
-        <div className="mt-1 font-mono text-[10.5px] leading-4 text-[var(--htk-text-tertiary)]">
+        <div className="mt-1 font-mono text-[11px] leading-4 text-[var(--htk-text-tertiary)]">
           {describePausedBodyNote(request)}
         </div>
         {conditionSummary !== '' ? (
-          <div className="mt-1 break-words font-mono text-[10.5px] leading-4 text-[var(--htk-warn)]">
+          <div className="mt-1 break-words font-mono text-[11px] leading-4 text-[var(--htk-warn)]">
             Conditions (desktop): {conditionSummary}
           </div>
         ) : null}
@@ -161,7 +161,7 @@ export function PausedEditor({
             </span>
           ) : null}
         </div>
-        <div className="mt-2 font-mono text-[10.5px] text-[var(--htk-text-tertiary)]">
+        <div className="mt-2 font-mono text-[11px] text-[var(--htk-text-tertiary)]">
           {response
             ? 'Continue sends the response · Abort answers 502'
             : 'Continue edits and releases the request · Abort answers 403'}
@@ -218,7 +218,7 @@ export function PausedEditor({
             </span>
             <HtkButton
               variant={draft.bodyBase64Mode ? 'signal' : 'outline'}
-              className="h-6 text-[10.5px]"
+              className="h-6 text-[11px]"
               disabled={busy}
               onClick={toggleBase64}
             >

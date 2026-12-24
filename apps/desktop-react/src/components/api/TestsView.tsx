@@ -45,7 +45,7 @@ function SummaryChip({
   }
   return (
     <span
-      className="rounded border px-1.5 py-0.5 font-mono text-[9.5px]"
+      className="rounded border px-1.5 py-0.5 font-mono text-[10px]"
       style={{
         color: failed > 0 ? 'var(--htk-danger)' : 'var(--htk-signal)',
         borderColor:
@@ -151,7 +151,7 @@ function AssertionRow({
         />
         {result ? (
           <span
-            className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[9.5px]"
+            className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px]"
             style={{
               color: resultColor,
               borderColor: `color-mix(in srgb, ${resultColor} 35%, transparent)`,
@@ -239,7 +239,7 @@ function AssertionRow({
         ) : null}
       </div>
       {result ? (
-        <div className="mt-2 space-y-0.5 border-t border-[var(--htk-hairline)] pt-1.5 font-mono text-[10.5px]">
+        <div className="mt-2 space-y-0.5 border-t border-[var(--htk-hairline)] pt-1.5 font-mono text-[11px]">
           <div className="text-[var(--htk-text-secondary)]">
             expected: {result.expected || '—'}
           </div>
@@ -350,7 +350,7 @@ function ExtractionRow({
       ) : null}
       {result ? (
         <div
-          className="mt-2 rounded border px-2 py-1 font-mono text-[10.5px]"
+          className="mt-2 rounded border px-2 py-1 font-mono text-[11px]"
           style={{
             color: resultColor,
             borderColor: `color-mix(in srgb, ${resultColor} 30%, transparent)`,

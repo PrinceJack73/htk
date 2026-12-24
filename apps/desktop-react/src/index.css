@@ -244,7 +244,19 @@
     border-color: var(--border);
   }
 
-  html,
+  html {
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+    /* Keep Tailwind's rem scale at the standard 16px so 4px-grid metrics
+       (44px command bar, 48px rail, 24px status bar, 28px rows) render at
+       their exact integer pixel sizes instead of fractional values. */
+    font-size: 16px;
+    background: var(--htk-canvas);
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+
   body,
   #root {
     height: 100%;
@@ -255,8 +267,9 @@
     font-family: "Inter", system-ui, sans-serif;
     font-size: 13px;
     line-height: 18px;
-    -webkit-font-smoothing: antialiased;
-    text-rendering: optimizeLegibility;
+    /* Let the platform rasterizer choose its native hinting/antialiasing;
+       forced grayscale smoothing made small 11-13px UI text fuzzy. */
+    font-synthesis: none;
   }
 
   button,
@@ -290,7 +303,7 @@
 
   .htk-data {
     font-family: "JetBrainsMono", ui-monospace, monospace;
-    font-size: 12.5px;
+    font-size: 13px;
     line-height: 16px;
     font-weight: 400;
     letter-spacing: 0;

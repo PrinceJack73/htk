@@ -67,7 +67,7 @@ export function HeaderRowsEditor({
         type="button"
         disabled={disabled}
         onClick={() => onChange([...headers, { name: '', value: '' }])}
-        className="mt-1 inline-flex h-6 items-center gap-1 rounded-[4px] border border-[var(--htk-hairline)] px-1.5 text-[10.5px] text-[var(--htk-text-secondary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)] disabled:opacity-40"
+        className="mt-1 inline-flex h-6 items-center gap-1 rounded-[4px] border border-[var(--htk-hairline)] px-1.5 text-[11px] text-[var(--htk-text-secondary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)] disabled:opacity-40"
       >
         <Plus size={11} />
         {addLabel}
@@ -130,7 +130,7 @@ export function NameListEditor({
         type="button"
         disabled={disabled}
         onClick={() => onChange([...names, ''])}
-        className="mt-1 inline-flex h-6 items-center gap-1 rounded-[4px] border border-[var(--htk-hairline)] px-1.5 text-[10.5px] text-[var(--htk-text-secondary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)] disabled:opacity-40"
+        className="mt-1 inline-flex h-6 items-center gap-1 rounded-[4px] border border-[var(--htk-hairline)] px-1.5 text-[11px] text-[var(--htk-text-secondary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)] disabled:opacity-40"
       >
         <Plus size={11} />
         {addLabel}

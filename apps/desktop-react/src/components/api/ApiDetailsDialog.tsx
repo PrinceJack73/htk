@@ -44,7 +44,7 @@ function SchemaView({ schema }: { schema: Record<string, any> }) {
   const keys = Object.keys(properties);
   if (!keys.length) {
     return (
-      <pre className="htk-data overflow-auto rounded border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-2 text-[10.5px] text-[var(--htk-text-secondary)]">
+      <pre className="htk-data overflow-auto rounded border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-2 text-[11px] text-[var(--htk-text-secondary)]">
         {pretty(schema)}
       </pre>
     );
@@ -141,7 +141,7 @@ function ContentExamples({ content }: { content: Record<string, any> }) {
               </div>
             ) : null}
             {example != null ? (
-              <pre className="htk-data mb-1.5 max-h-[180px] overflow-auto rounded border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-2 text-[10.5px] text-[var(--htk-text-secondary)]">
+              <pre className="htk-data mb-1.5 max-h-[180px] overflow-auto rounded border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-2 text-[11px] text-[var(--htk-text-secondary)]">
                 {pretty(example)}
               </pre>
             ) : null}
@@ -198,7 +198,7 @@ export function ApiDetailsDialog({
           ))}
         </div>
         {summary && summary !== request.name.trim() ? (
-          <div className="text-[12.5px] font-medium text-[var(--htk-text-primary)]">
+          <div className="text-[13px] font-medium text-[var(--htk-text-primary)]">
             {summary}
           </div>
         ) : null}
@@ -219,7 +219,7 @@ export function ApiDetailsDialog({
                   className="rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-2"
                 >
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-[11.5px] text-[var(--htk-text-primary)]">
+                    <span className="font-mono text-[12px] text-[var(--htk-text-primary)]">
                       {String(parameter['name'] ?? '')}
                     </span>
                     <Tag>{String(parameter['in'] ?? '')}</Tag>
@@ -233,7 +233,7 @@ export function ApiDetailsDialog({
                       {String(parameter['description'])}
                     </div>
                   ) : null}
-                  <div className="mt-1 flex flex-wrap gap-3 font-mono text-[10.5px] text-[var(--htk-text-tertiary)]">
+                  <div className="mt-1 flex flex-wrap gap-3 font-mono text-[11px] text-[var(--htk-text-tertiary)]">
                     {parameter['example'] != null ? (
                       <span>example: {pretty(parameter['example'])}</span>
                     ) : null}
@@ -249,7 +249,7 @@ export function ApiDetailsDialog({
         {Object.keys(requestBody).length > 0 ? (
           <Section title="Request body">
             {requestBody['description'] ? (
-              <div className="text-[11.5px] text-[var(--htk-text-secondary)]">
+              <div className="text-[12px] text-[var(--htk-text-secondary)]">
                 {String(requestBody['description'])}
               </div>
             ) : null}
@@ -280,7 +280,7 @@ export function ApiDetailsDialog({
                       {status}
                     </Tag>
                     {response['description'] ? (
-                      <span className="text-[11.5px] text-[var(--htk-text-secondary)]">
+                      <span className="text-[12px] text-[var(--htk-text-secondary)]">
                         {String(response['description'])}
                       </span>
                     ) : null}
@@ -298,7 +298,7 @@ export function ApiDetailsDialog({
             {security.map((requirement, index) => {
               const names = Object.keys(requirement);
               return (
-                <div key={index} className="text-[11.5px] text-[var(--htk-text-secondary)]">
+                <div key={index} className="text-[12px] text-[var(--htk-text-secondary)]">
                   {names.length
                     ? names
                         .map((name) => {
@@ -315,7 +315,7 @@ export function ApiDetailsDialog({
         {servers.length > 0 ? (
           <Section title="Servers">
             {servers.map((server, index) => (
-              <div key={index} className="text-[11.5px] text-[var(--htk-text-secondary)]">
+              <div key={index} className="text-[12px] text-[var(--htk-text-secondary)]">
                 <span className="font-mono">{String(server['url'] ?? '')}</span>
                 {server['description'] ? ` — ${String(server['description'])}` : ''}
               </div>
@@ -328,7 +328,7 @@ export function ApiDetailsDialog({
               <button
                 type="button"
                 onClick={() => void window.htk.app?.openExternal(String(externalDocs['url']))}
-                className="text-left text-[11.5px] text-[var(--htk-info)] underline"
+                className="text-left text-[12px] text-[var(--htk-info)] underline"
               >
                 {String(externalDocs['description'] || externalDocs['url'])}
               </button>

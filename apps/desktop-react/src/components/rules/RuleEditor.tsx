@@ -681,7 +681,7 @@ export function RuleEditor({
                             />
                             <HtkButton
                               variant="outline"
-                              className="h-7 px-1.5 text-[10.5px]"
+                              className="h-7 px-1.5 text-[11px]"
                               title="Toggle frame payload type"
                               onClick={() => toggleFrameType(position)}
                             >
@@ -738,7 +738,7 @@ export function RuleEditor({
                   Request conditions
                 </span>
                 <HtkButton
-                  className="ml-auto h-6 text-[10.5px]"
+                  className="ml-auto h-6 text-[11px]"
                   variant="quiet"
                   onClick={() =>
                     clearConditions({
@@ -780,7 +780,7 @@ export function RuleEditor({
                   Response conditions
                 </span>
                 <HtkButton
-                  className="ml-auto h-6 text-[10.5px]"
+                  className="ml-auto h-6 text-[11px]"
                   variant="quiet"
                   onClick={() =>
                     clearConditions({
@@ -868,7 +868,7 @@ export function RuleEditor({
                 values/bodies/URLs are case-insensitive contains, and empty
                 conditions always pause.
               </Note>
-              <div className="whitespace-pre-wrap break-words font-mono text-[10.5px] leading-4 text-[var(--htk-text-tertiary)]">
+              <div className="whitespace-pre-wrap break-words font-mono text-[11px] leading-4 text-[var(--htk-text-tertiary)]">
                 {pauseConditionsSummary(conditions)}
               </div>
             </div>

@@ -131,7 +131,7 @@ export function MatchTester({
                   </div>
                   <div
                     className={cn(
-                      'break-words font-mono text-[10.5px] leading-4',
+                      'break-words font-mono text-[11px] leading-4',
                       match.applies
                         ? 'text-[var(--htk-text-secondary)]'
                         : 'text-[var(--htk-text-tertiary)]',

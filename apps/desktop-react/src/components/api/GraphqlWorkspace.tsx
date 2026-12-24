@@ -340,7 +340,7 @@ function SchemaExplorer({
                   ({field.effectiveArgNames.length})
                 </span>
               ) : null}
-              <span className="ml-auto shrink-0 truncate font-mono text-[9.5px] text-[var(--htk-info)]">
+              <span className="ml-auto shrink-0 truncate font-mono text-[10px] text-[var(--htk-info)]">
                 {field.type}
               </span>
             </button>
@@ -363,7 +363,7 @@ function SchemaExplorer({
             type="button"
             onClick={() => setActiveRoot(type)}
             className={cn(
-              'h-6 rounded px-2 text-[10.5px] outline-none',
+              'h-6 rounded px-2 text-[11px] outline-none',
               root === type
                 ? 'bg-[var(--htk-signal-dim)] text-[var(--htk-signal)]'
                 : 'text-[var(--htk-text-secondary)] hover:bg-[var(--htk-raised)]',
@@ -395,7 +395,7 @@ function SchemaExplorer({
         )}
       </div>
       <div className="flex shrink-0 items-center gap-1.5 border-t border-[var(--htk-hairline)] px-2 py-1.5">
-        <span className="font-mono text-[9.5px] text-[var(--htk-text-tertiary)]">
+        <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
           {selected[root].size} selected
         </span>
         <div className="flex-1" />
@@ -586,7 +586,7 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
             </>
           ) : null}
         </div>
-        <div className="mt-0.5 h-[18px] shrink-0 truncate text-[10.5px]">
+        <div className="mt-0.5 h-[18px] shrink-0 truncate text-[11px]">
           {selectedIsMissing ? (
             <span className="text-[var(--htk-warn)]">
               Selected operation "{operationName}" is not declared in this query.
@@ -603,7 +603,7 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
               {findings.map((finding, index) => (
                 <div
                   key={`${finding.code}-${index}`}
-                  className="text-[10.5px] leading-[1.3]"
+                  className="text-[11px] leading-[1.3]"
                   style={{
                     color: finding.isError
                       ? 'var(--htk-danger)'
@@ -615,7 +615,7 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
               ))}
             </div>
           ) : query.trim() && validation.isValid && !workspace.graphqlSchemaLoading ? (
-            <div className="pt-0.5 text-[10.5px] text-[var(--htk-signal)]">
+            <div className="pt-0.5 text-[11px] text-[var(--htk-signal)]">
               Query valid
             </div>
           ) : null}
@@ -631,7 +631,7 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
         <div className="mt-2 flex h-[18px] shrink-0 items-center gap-2">
           <Label>Variables</Label>
           {variablesInvalid ? (
-            <span className="ml-auto truncate text-[10.5px] text-[var(--htk-warn)]">
+            <span className="ml-auto truncate text-[11px] text-[var(--htk-warn)]">
               Invalid JSON — {'{}'} will be sent
             </span>
           ) : null}
@@ -661,7 +661,7 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
           />
         </div>
         {persistedError ? (
-          <div className="mt-1 shrink-0 text-[10.5px] text-[var(--htk-danger)]">
+          <div className="mt-1 shrink-0 text-[11px] text-[var(--htk-danger)]">
             {persistedError}
           </div>
         ) : null}
@@ -698,7 +698,7 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
             <div className="flex shrink-0 items-center gap-1 px-2 py-1.5">
               <Label>Schema</Label>
               {schema ? (
-                <span className="font-mono text-[9.5px] text-[var(--htk-signal)]">
+                <span className="font-mono text-[10px] text-[var(--htk-signal)]">
                   {schemaTypeCount(schema)} types
                 </span>
               ) : null}
@@ -719,12 +719,12 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
             </div>
             <div className="h-px shrink-0 bg-[var(--htk-hairline)]" />
             {workspace.graphqlSchemaError ? (
-              <div className="mx-2 mt-1.5 line-clamp-3 text-[10.5px] text-[var(--htk-danger)]">
+              <div className="mx-2 mt-1.5 line-clamp-3 text-[11px] text-[var(--htk-danger)]">
                 {workspace.graphqlSchemaError}
               </div>
             ) : null}
             {workspace.graphqlSchemaLoading ? (
-              <div className="mx-2 mt-1.5 flex items-center gap-1.5 text-[10.5px] text-[var(--htk-text-secondary)]">
+              <div className="mx-2 mt-1.5 flex items-center gap-1.5 text-[11px] text-[var(--htk-text-secondary)]">
                 <span className="h-3 w-3 animate-spin rounded-full border border-[var(--htk-hairline)] border-t-[var(--htk-signal)]" />
                 Loading schema…
               </div>

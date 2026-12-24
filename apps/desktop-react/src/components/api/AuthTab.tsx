@@ -54,7 +54,7 @@ function AuthFields({
   if (auth.type === 'inherit' || auth.type === 'none') return null;
   if (auth.type === 'session') {
     return (
-      <div className="text-[11.5px] leading-[1.45] text-[var(--htk-text-secondary)]">
+      <div className="text-[12px] leading-[1.45] text-[var(--htk-text-secondary)]">
         Uses the active collection session token for requests to its allowed origins. The session
         panel below the request lets you apply a token detected from a response or clear the
         active session.
@@ -216,7 +216,7 @@ function AuthFields({
           </>
         ) : null}
       </div>
-      <div className="space-y-1 font-mono text-[10.5px] text-[var(--htk-text-tertiary)]">
+      <div className="space-y-1 font-mono text-[11px] text-[var(--htk-text-tertiary)]">
         {auth.oauthLastRefreshAt ? (
           <div>Last refreshed: {new Date(auth.oauthLastRefreshAt).toLocaleString()}</div>
         ) : null}
@@ -283,7 +283,7 @@ export function AuthTab({ workspace }: { workspace: ApiWorkspace }) {
 
       {auth.type === 'inherit' ? (
         <div className="max-w-[640px] space-y-3 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-3">
-          <div className="text-[11.5px] text-[var(--htk-text-secondary)]">
+          <div className="text-[12px] text-[var(--htk-text-secondary)]">
             This request inherits the collection-level auth
             {collection.auth.type === 'inherit'
               ? ' (the collection itself inherits nothing).'

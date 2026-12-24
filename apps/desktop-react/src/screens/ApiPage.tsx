@@ -61,7 +61,7 @@ function ExportDialog({
         <div>
           <Label>Collection</Label>
           <div className="mt-1 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-2.5 py-2">
-            <div className="text-[12.5px] font-medium text-[var(--htk-text-primary)]">
+            <div className="text-[13px] font-medium text-[var(--htk-text-primary)]">
               {collection ? collection.name : 'No collection selected'}
             </div>
             <div className="mt-0.5 text-[11px] text-[var(--htk-text-tertiary)]">
@@ -71,7 +71,7 @@ function ExportDialog({
             </div>
           </div>
         </div>
-        <div className="text-[11.5px] leading-[1.45] text-[var(--htk-text-secondary)]">
+        <div className="text-[12px] leading-[1.45] text-[var(--htk-text-secondary)]">
           Postman export keeps requests, folders, headers, params, bodies, auth, comments and
           collection variables. Declarative tests and Extract rules are omitted and reported as
           warnings.

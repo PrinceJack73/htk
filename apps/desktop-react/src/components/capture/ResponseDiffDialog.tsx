@@ -136,7 +136,7 @@ export function ResponseDiffDialog({
           ) : error ? (
             <InlineError>{error}</InlineError>
           ) : (
-            <pre className="htk-data m-0 whitespace-pre-wrap break-words text-[11.5px] leading-[1.5]">
+            <pre className="htk-data m-0 whitespace-pre-wrap break-words text-[12px] leading-[1.5]">
               {diff.split('\n').map((line, index) => (
                 <span
                   key={index}

@@ -357,7 +357,7 @@ export function Modal({
               {title}
             </div>
             {subtitle ? (
-              <div className="mt-0.5 text-[11.5px] leading-[1.45] text-[var(--htk-text-secondary)]">
+              <div className="mt-0.5 text-[12px] leading-[1.45] text-[var(--htk-text-secondary)]">
                 {subtitle}
               </div>
             ) : null}
@@ -409,7 +409,7 @@ export function Segmented({
         >
           {option.label}
           {option.count != null ? (
-            <span className="font-mono text-[9.5px] text-[var(--htk-text-tertiary)]">
+            <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
               {option.count}
             </span>
           ) : null}
@@ -451,7 +451,7 @@ export function UnderlineTabs({
         >
           {option.label}
           {option.count != null ? (
-            <span className="font-mono text-[9.5px] text-[var(--htk-text-tertiary)]">
+            <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
               {option.count}
             </span>
           ) : null}

@@ -62,7 +62,7 @@ export function GraphqlSchemaTab({ workspace }: { workspace: ApiWorkspace }) {
       <div className="flex items-center gap-2">
         <Label>Schema</Label>
         {schema ? (
-          <span className="font-mono text-[10.5px] text-[var(--htk-signal)]">
+          <span className="font-mono text-[11px] text-[var(--htk-signal)]">
             {schemaTypeCount(schema)} types
           </span>
         ) : null}
@@ -99,7 +99,7 @@ export function GraphqlSchemaTab({ workspace }: { workspace: ApiWorkspace }) {
                   : 'No schema document attached. This request uses GraphQL introspection.'}
             </div>
             {source !== 'introspection' ? (
-              <div className="mt-0.5 break-all font-mono text-[10.5px] text-[var(--htk-text-tertiary)]">
+              <div className="mt-0.5 break-all font-mono text-[11px] text-[var(--htk-text-tertiary)]">
                 {source === 'file' ? localFile : attachedUrl}
               </div>
             ) : null}
@@ -185,7 +185,7 @@ export function GraphqlSchemaTab({ workspace }: { workspace: ApiWorkspace }) {
         {attachedUrl ? (
           <button
             type="button"
-            className="mt-1 text-[10.5px] text-[var(--htk-text-tertiary)] underline hover:text-[var(--htk-text-primary)]"
+            className="mt-1 text-[11px] text-[var(--htk-text-tertiary)] underline hover:text-[var(--htk-text-primary)]"
             onClick={() => void workspace.useGraphqlIntrospection()}
           >
             Detach schema URL
@@ -220,7 +220,7 @@ export function GraphqlSchemaTab({ workspace }: { workspace: ApiWorkspace }) {
                     <Globe size={12} className="text-[var(--htk-text-tertiary)]" />
                   )}
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-[11.5px] text-[var(--htk-text-primary)]">
+                    <div className="truncate text-[12px] text-[var(--htk-text-primary)]">
                       {workspace.locationDisplayName(location) || location.location}
                     </div>
                     <div className="truncate font-mono text-[10px] text-[var(--htk-text-tertiary)]">

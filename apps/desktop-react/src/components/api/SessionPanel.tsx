@@ -151,11 +151,11 @@ export function SessionPanel({ workspace }: { workspace: ApiWorkspace }) {
         </span>
       </div>
       {!collection ? (
-        <div className="mt-1 text-[11.5px] text-[var(--htk-text-tertiary)]">
+        <div className="mt-1 text-[12px] text-[var(--htk-text-tertiary)]">
           Select a collection to view its active session.
         </div>
       ) : !session ? (
-        <div className="mt-1 text-[11.5px] text-[var(--htk-text-secondary)]">
+        <div className="mt-1 text-[12px] text-[var(--htk-text-secondary)]">
           No active session for {collection.name}.
         </div>
       ) : (
@@ -185,7 +185,7 @@ export function SessionPanel({ workspace }: { workspace: ApiWorkspace }) {
               {busy ? 'Clearing…' : 'Clear session'}
             </Button>
           </div>
-          <div className="mt-1.5 space-y-0.5 font-mono text-[10.5px] leading-[1.45] text-[var(--htk-text-secondary)]">
+          <div className="mt-1.5 space-y-0.5 font-mono text-[11px] leading-[1.45] text-[var(--htk-text-secondary)]">
             <div>Token: {TOKEN_MASK}</div>
             <div>Kind: {kindLabel(session.kind)}</div>
             <div>Source: {session.path}</div>
@@ -211,7 +211,7 @@ export function SessionPanel({ workspace }: { workspace: ApiWorkspace }) {
       {candidates.length > 0 && collection ? (
         <div className="mt-2 border-t border-[var(--htk-hairline)] pt-2">
           <Label>Detected tokens</Label>
-          <div className="mt-0.5 text-[10.5px] text-[var(--htk-text-tertiary)]">
+          <div className="mt-0.5 text-[11px] text-[var(--htk-text-tertiary)]">
             Detected in the last response. Nothing is saved until you apply a candidate.
           </div>
           <div className="mt-1 space-y-1.5">
@@ -224,11 +224,11 @@ export function SessionPanel({ workspace }: { workspace: ApiWorkspace }) {
                   <div className="font-mono text-[11px] text-[var(--htk-text-primary)]">
                     #{index + 1} {kindLabel(candidate.kind)} · {candidate.path}
                   </div>
-                  <div className="mt-0.5 text-[10.5px] text-[var(--htk-text-secondary)]">
+                  <div className="mt-0.5 text-[11px] text-[var(--htk-text-secondary)]">
                     {formatExpiry(candidate.expiresAt, candidate.expirySource)}
                   </div>
                   {candidateOrigin ? (
-                    <div className="text-[10.5px] text-[var(--htk-text-tertiary)]">
+                    <div className="text-[11px] text-[var(--htk-text-tertiary)]">
                       Origin: {candidateOrigin}
                     </div>
                   ) : null}

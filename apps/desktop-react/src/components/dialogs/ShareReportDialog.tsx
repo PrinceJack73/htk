@@ -325,7 +325,7 @@ export function ShareReportDialog({
       ) : null}
 
       <div className="mt-3 max-h-[52vh] overflow-auto rounded-lg border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-3">
-        <pre className="htk-data whitespace-pre-wrap break-words text-[11.5px] leading-5 text-[var(--htk-text-primary)]">
+        <pre className="htk-data whitespace-pre-wrap break-words text-[12px] leading-5 text-[var(--htk-text-primary)]">
           {text}
         </pre>
       </div>

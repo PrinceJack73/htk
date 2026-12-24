@@ -62,7 +62,7 @@ export function GraphqlResponseSummary({
         >
           {validation.label}
         </span>
-        <span className="min-w-0 flex-1 truncate text-[11.5px] text-[var(--htk-text-secondary)]">
+        <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--htk-text-secondary)]">
           {validation.summary}
         </span>
         {canExpand ? (
@@ -92,18 +92,18 @@ export function GraphqlResponseSummary({
                     style={{ backgroundColor: findingColor }}
                   />
                   <div className="min-w-0 flex-1">
-                    <div className="text-[11.5px] text-[var(--htk-text-primary)]">
+                    <div className="text-[12px] text-[var(--htk-text-primary)]">
                       {finding.message}
                     </div>
                     {finding.path ? (
-                      <div className="mt-0.5 break-all font-mono text-[10.5px] text-[var(--htk-text-tertiary)]">
+                      <div className="mt-0.5 break-all font-mono text-[11px] text-[var(--htk-text-tertiary)]">
                         {finding.path}
                       </div>
                     ) : null}
                     {finding.details.map((detail, detailIndex) => (
                       <div
                         key={detailIndex}
-                        className="mt-0.5 break-all font-mono text-[10.5px] text-[var(--htk-text-secondary)]"
+                        className="mt-0.5 break-all font-mono text-[11px] text-[var(--htk-text-secondary)]"
                       >
                         {detail}
                       </div>

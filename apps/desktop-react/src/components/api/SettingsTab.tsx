@@ -186,11 +186,11 @@ export function SettingsTab({ workspace }: { workspace: ApiWorkspace }) {
                   className="mt-0.5 h-3 w-3 accent-[var(--htk-signal)]"
                 />
                 <div className="min-w-0 flex-1">
-                  <div className="text-[11.5px] text-[var(--htk-text-primary)]">
+                  <div className="text-[12px] text-[var(--htk-text-primary)]">
                     {plugin.name}
                   </div>
                   {plugin.description ? (
-                    <div className="text-[10.5px] text-[var(--htk-text-tertiary)]">
+                    <div className="text-[11px] text-[var(--htk-text-tertiary)]">
                       {plugin.description}
                     </div>
                   ) : null}
@@ -269,7 +269,7 @@ export function SettingsTab({ workspace }: { workspace: ApiWorkspace }) {
               type="button"
               onClick={() => update({ httpVersion: version })}
               className={cn(
-                'h-6 rounded px-2 font-mono text-[10.5px] uppercase outline-none',
+                'h-6 rounded px-2 font-mono text-[11px] uppercase outline-none',
                 settings.httpVersion === version
                   ? 'bg-[var(--htk-signal-dim)] text-[var(--htk-signal)]'
                   : 'text-[var(--htk-text-secondary)] hover:bg-[var(--htk-raised)]',

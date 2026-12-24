@@ -273,7 +273,7 @@ export function MocksPanel({
         </div>
       ) : null}
       {!connected ? (
-        <div className="border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3 py-1.5 font-mono text-[10.5px] text-[var(--htk-text-tertiary)]">
+        <div className="border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3 py-1.5 font-mono text-[11px] text-[var(--htk-text-tertiary)]">
           Daemon offline — mocks can be edited and saved locally, but not applied
           until the daemon connects.
         </div>
@@ -330,13 +330,13 @@ export function MocksPanel({
                     >
                       {mock.name || `Mock ${mock.method} ${mock.host}${mock.path}`}
                     </div>
-                    <div className="truncate font-mono text-[10.5px] text-[var(--htk-text-tertiary)]">
+                    <div className="truncate font-mono text-[11px] text-[var(--htk-text-tertiary)]">
                       {mock.host}
                       {mock.path}
                     </div>
                   </button>
                   {mock.delayMs > 0 ? (
-                    <span className="shrink-0 font-mono text-[10.5px] text-[var(--htk-text-tertiary)]">
+                    <span className="shrink-0 font-mono text-[11px] text-[var(--htk-text-tertiary)]">
                       {mock.delayMs} ms
                     </span>
                   ) : null}
@@ -491,7 +491,7 @@ export function MocksPanel({
                   >
                     Cancel
                   </HtkButton>
-                  <span className="ml-auto truncate font-mono text-[9.5px] text-[var(--htk-text-tertiary)]">
+                  <span className="ml-auto truncate font-mono text-[10px] text-[var(--htk-text-tertiary)]">
                     rule id mock:{editing.id}
                   </span>
                 </div>
