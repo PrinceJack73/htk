@@ -1,3 +1,4 @@
+import { forwardRef, type HTMLAttributes } from 'react';
 import { MoreHorizontal } from 'lucide-react';
 import type { ExchangeRow } from '@shared/contract';
 import { MethodPill } from '@/components/htk/MethodPill';
@@ -20,17 +21,16 @@ function protocolHint(row: ExchangeRow): { label: string; color: string } | null
   return null;
 }
 
-export function CaptureRow({
-  row,
-  selected,
-  onSelect,
-  onContextMenu,
-}: {
+export interface CaptureRowProps extends Omit<HTMLAttributes<HTMLDivElement>, 'children' | 'onSelect'> {
   row: ExchangeRow;
   selected: boolean;
   onSelect: () => void;
-  onContextMenu: (x: number, y: number) => void;
-}) {
+}
+
+export const CaptureRow = forwardRef<HTMLDivElement, CaptureRowProps>(function CaptureRow(
+  { row, selected, onSelect, className, onClick, ...rest },
+  ref,
+) {
   const parts = splitUrl(row.url);
   const hint = protocolHint(row);
   const durationTone =
@@ -38,18 +38,20 @@ export function CaptureRow({
 
   return (
     <div
+      ref={ref}
       role="option"
       aria-selected={selected}
-      onClick={onSelect}
-      onContextMenu={(event) => {
-        event.preventDefault();
-        onContextMenu(event.clientX, event.clientY);
+      {...rest}
+      onClick={(event) => {
+        onSelect();
+        onClick?.(event);
       }}
       className={cn(
         'group relative flex h-7 w-full cursor-default items-center gap-0 border-b border-[color-mix(in_srgb,var(--htk-hairline)_55%,transparent)] pl-3 pr-1 text-left outline-none transition-colors duration-75',
         selected
           ? 'bg-[var(--htk-raised)]'
           : 'bg-[var(--htk-canvas)] hover:bg-[color-mix(in_srgb,var(--htk-raised)_60%,transparent)]',
+        className,
       )}
     >
       {selected ? (
@@ -120,7 +122,14 @@ export function CaptureRow({
         onClick={(event) => {
           event.stopPropagation();
           const rect = event.currentTarget.getBoundingClientRect();
-          onContextMenu(rect.right - 4, rect.bottom + 2);
+          event.currentTarget.parentElement?.dispatchEvent(
+            new MouseEvent('contextmenu', {
+              bubbles: true,
+              cancelable: true,
+              clientX: rect.right - 4,
+              clientY: rect.bottom + 2,
+            }),
+          );
         }}
         className={cn(
           'ml-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--htk-text-tertiary)] outline-none opacity-0 transition-opacity hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)] focus-visible:opacity-100 group-hover:opacity-100',
@@ -131,4 +140,4 @@ export function CaptureRow({
       </button>
     </div>
   );
-}
+});

@@ -17,6 +17,14 @@ import {
 import type { AppInfo, DaemonState, ExchangeRow } from '@shared/contract';
 import { Hairline } from '@/components/htk/Hairline';
 import { StatusDot } from '@/components/htk/StatusDot';
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from '@/components/motion/context-menu';
 import { CaptureRow } from '@/components/capture/CaptureRow';
 import { CaptureInspector, type CapturedApiDraft } from '@/components/capture/Inspector';
 import { SessionsDialog } from '@/components/capture/SessionsDialog';
@@ -80,12 +88,6 @@ export interface CapturePageProps {
   onSelectionChange?: (row: ExchangeRow | null) => void;
 }
 
-interface CaptureRowMenu {
-  row: ExchangeRow;
-  x: number;
-  y: number;
-}
-
 function describeError(error: unknown): string {
   if (error instanceof Error) {
     return error.message.replace(/^Error invoking remote method '[^']+': /, '');
@@ -120,7 +122,6 @@ export function CapturePage({
   const [rowMessage, setRowMessage] = useState<{ text: string; error: boolean } | null>(null);
   const [jumpValue, setJumpValue] = useState('');
   const [jumpError, setJumpError] = useState<string | null>(null);
-  const [contextMenu, setContextMenu] = useState<CaptureRowMenu | null>(null);
   const [pendingRevealId, setPendingRevealId] = useState<string | null>(null);
 
   const listRef = useRef<HTMLDivElement>(null);
@@ -365,7 +366,7 @@ export function CapturePage({
             ? -1
             : 0;
       if (!delta) return;
-      if (contextMenu || viewsOpen || sessionsOpen || filtered.length === 0) return;
+      if (viewsOpen || sessionsOpen || filtered.length === 0) return;
       event.preventDefault();
       const currentIndex = filtered.findIndex((row) => row.id === selectedId);
       const nextIndex = steppedSelection({ current: currentIndex, delta, count: filtered.length });
@@ -376,7 +377,7 @@ export function CapturePage({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [filtered, selectedId, contextMenu, viewsOpen, sessionsOpen, virtualizer]);
+  }, [filtered, selectedId, viewsOpen, sessionsOpen, virtualizer]);
 
   useEffect(
     () => () => {
@@ -384,21 +385,6 @@ export function CapturePage({
     },
     [],
   );
-
-  // Close row context menu on scroll / resize / outside click.
-  useEffect(() => {
-    if (!contextMenu) return;
-    const close = () => setContextMenu(null);
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') close();
-    };
-    window.addEventListener('resize', close);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('resize', close);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [contextMenu]);
 
   // -------------------------------------------------------------------------
   // Action helpers
@@ -589,13 +575,6 @@ export function CapturePage({
         : sessionState === 'closed'
           ? 'var(--htk-text-tertiary)'
           : 'var(--htk-info)';
-
-  const menuStyle = contextMenu
-    ? {
-        left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 230)),
-        top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 200)),
-      }
-    : undefined;
 
   return (
     <div className="flex h-full min-h-0 min-w-0">
@@ -974,12 +953,54 @@ export function CapturePage({
                       transform: `translateY(${virtual.start}px)`,
                     }}
                   >
-                    <CaptureRow
-                      row={row}
-                      selected={row.id === selectedId}
-                      onSelect={() => setSelectedId(row.id)}
-                      onContextMenu={(x, y) => setContextMenu({ row, x, y })}
-                    />
+                    <ContextMenu>
+                      <ContextMenuTrigger>
+                        <CaptureRow
+                          row={row}
+                          selected={row.id === selectedId}
+                          onSelect={() => setSelectedId(row.id)}
+                        />
+                      </ContextMenuTrigger>
+                      <ContextMenuContent className="w-[224px]">
+                        <ContextMenuLabel className="max-w-[200px] truncate px-3 pb-1 pt-1.5 font-mono text-[10px] font-normal normal-case tracking-normal text-[var(--htk-text-tertiary)]">
+                          {row.method} {row.url}
+                        </ContextMenuLabel>
+                        <ContextMenuSeparator />
+                        <ContextMenuItem
+                          className="text-[12px]"
+                          onSelect={() => void copyRowUrl(row)}
+                        >
+                          <Copy size={12} /> Copy URL
+                        </ContextMenuItem>
+                        <ContextMenuItem
+                          className="text-[12px]"
+                          onSelect={() => void copyRowCurl(row)}
+                        >
+                          <Copy size={12} /> Copy as cURL
+                        </ContextMenuItem>
+                        <ContextMenuItem
+                          className="text-[12px]"
+                          onSelect={() => void replayRow(row)}
+                        >
+                          <Play size={12} /> Replay
+                        </ContextMenuItem>
+                        {onSendToApi ? (
+                          <ContextMenuItem
+                            className="text-[12px]"
+                            onSelect={() => void sendRowToApi(row)}
+                          >
+                            <Send size={12} /> Send to API client
+                          </ContextMenuItem>
+                        ) : null}
+                        <ContextMenuSeparator />
+                        <ContextMenuItem
+                          className="text-[12px]"
+                          onSelect={() => setSelectedId(row.id)}
+                        >
+                          <Globe size={12} /> Inspect
+                        </ContextMenuItem>
+                      </ContextMenuContent>
+                    </ContextMenu>
                   </div>
                 );
               })}
@@ -1058,77 +1079,6 @@ export function CapturePage({
           appInfo={appInfo}
         />
       </div>
-
-      {/* Row context menu */}
-      {contextMenu ? (
-        <>
-          <div
-            className="fixed inset-0 z-[69]"
-            onMouseDown={() => setContextMenu(null)}
-            onContextMenu={(event) => {
-              event.preventDefault();
-              setContextMenu(null);
-            }}
-          />
-          <div
-            role="menu"
-            className="fixed z-[70] w-[216px] overflow-hidden rounded-md border border-[var(--htk-border-strong)] bg-[var(--htk-overlay)] py-1 shadow-2xl"
-            style={menuStyle}
-          >
-            <div className="truncate px-3 py-1 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
-              {contextMenu.row.method} {contextMenu.row.url}
-            </div>
-            <div className="my-1 h-px bg-[var(--htk-hairline)]" />
-            <MenuButton
-              icon={<Copy size={12} />}
-              label="Copy URL"
-              onClick={() => {
-                const row = contextMenu.row;
-                setContextMenu(null);
-                void copyRowUrl(row);
-              }}
-            />
-            <MenuButton
-              icon={<Copy size={12} />}
-              label="Copy as cURL"
-              onClick={() => {
-                const row = contextMenu.row;
-                setContextMenu(null);
-                void copyRowCurl(row);
-              }}
-            />
-            <MenuButton
-              icon={<Play size={12} />}
-              label="Replay"
-              onClick={() => {
-                const row = contextMenu.row;
-                setContextMenu(null);
-                void replayRow(row);
-              }}
-            />
-            {onSendToApi ? (
-              <MenuButton
-                icon={<Send size={12} />}
-                label="Send to API client"
-                onClick={() => {
-                  const row = contextMenu.row;
-                  setContextMenu(null);
-                  void sendRowToApi(row);
-                }}
-              />
-            ) : null}
-            <div className="my-1 h-px bg-[var(--htk-hairline)]" />
-            <MenuButton
-              icon={<Globe size={12} />}
-              label="Inspect"
-              onClick={() => {
-                setSelectedId(contextMenu.row.id);
-                setContextMenu(null);
-              }}
-            />
-          </div>
-        </>
-      ) : null}
 
       {/* Saved views dialog */}
       {viewsOpen ? (
@@ -1215,24 +1165,3 @@ export function CapturePage({
   );
 }
 
-function MenuButton({
-  icon,
-  label,
-  onClick,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="menuitem"
-      onClick={onClick}
-      className="flex h-7 w-full items-center gap-2 px-3 text-left text-[11px] text-[var(--htk-text-secondary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]"
-    >
-      <span className="text-[var(--htk-text-tertiary)]">{icon}</span>
-      {label}
-    </button>
-  );
-}
