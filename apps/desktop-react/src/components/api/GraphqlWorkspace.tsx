@@ -25,6 +25,7 @@ import { CodeEditor } from '@/components/htk/CodeEditor';
 import { configureMonaco } from '@/lib/monaco-env';
 import { cn } from '@/lib/utils';
 import { Button, IconButton, Input, Label } from './ui';
+import { Switch } from '@/components/motion/switch';
 
 let graphqlLanguageRegistered = false;
 
@@ -309,11 +310,11 @@ function SchemaExplorer({
             ) : (
               <span className="w-4 shrink-0" />
             )}
-            <input
-              type="checkbox"
+            <Switch
+              size="sm"
               checked={checked}
-              onChange={() => toggle(path, field, depth, visited)}
-              className="h-2.5 w-2.5 shrink-0 accent-[var(--htk-signal)]"
+              onCheckedChange={() => toggle(path, field, depth, visited)}
+              ariaLabel={`Select field ${field.name}`}
             />
             <button
               type="button"

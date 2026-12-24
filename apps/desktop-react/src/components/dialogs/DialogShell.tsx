@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { Switch } from '@/components/motion/switch';
 import { Check, Copy, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -308,28 +309,11 @@ export function Toggle({
   disabled?: boolean;
 }) {
   return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
+    <Switch
+      checked={checked}
+      onCheckedChange={onChange}
       disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={cn(
-        'relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full border transition-colors outline-none disabled:opacity-40',
-        checked
-          ? 'border-[var(--htk-signal)] bg-[var(--htk-signal-dim)]'
-          : 'border-[var(--htk-border-strong)] bg-[var(--htk-canvas)]',
-      )}
-    >
-      <span
-        className={cn(
-          'inline-block h-3 w-3 rounded-full transition-transform',
-          checked
-            ? 'translate-x-[15px] bg-[var(--htk-signal)]'
-            : 'translate-x-[2px] bg-[var(--htk-text-tertiary)]',
-        )}
-      />
-    </button>
+      ariaLabel={label}
+    />
   );
 }

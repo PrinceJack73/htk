@@ -4,6 +4,7 @@ import type { ExchangeRow, Header } from '@shared/contract';
 import { ActionButton, SectionLabel } from './ui';
 import { ReplayBar } from './ReplayBar';
 import { cn } from '@/lib/utils';
+import { Switch } from '@/components/motion/switch';
 
 interface DraftRow {
   id: string;
@@ -221,19 +222,18 @@ export function HeadersTab({
                 <div
                   key={draft.id}
                   className={cn(
-                    'grid h-7 grid-cols-[22px_minmax(130px,30%)_1fr_54px_48px] items-center border-b border-[var(--htk-hairline)] last:border-b-0',
+                    'grid h-7 grid-cols-[40px_minmax(130px,30%)_1fr_54px_48px] items-center border-b border-[var(--htk-hairline)] last:border-b-0',
                     !draft.enabled && 'opacity-55',
                   )}
                 >
-                  <label className="flex h-7 items-center justify-center" title={draft.enabled ? 'Disable header for replay' : 'Enable header'}>
-                    <input
-                      type="checkbox"
+                  <span className="flex h-7 items-center justify-center" title={draft.enabled ? 'Disable header for replay' : 'Enable header'}>
+                    <Switch
+                      size="sm"
                       checked={draft.enabled}
-                      onChange={(event) => update(draft.id, { enabled: event.target.checked })}
-                      aria-label={`Enable ${draft.capturedName ?? (draft.name || 'header')}`}
-                      className="h-3 w-3 accent-[var(--htk-signal)]"
+                      onCheckedChange={(checked) => update(draft.id, { enabled: checked })}
+                      ariaLabel={`Enable ${draft.capturedName ?? (draft.name || 'header')}`}
                     />
-                  </label>
+                  </span>
                   {isNew ? (
                     <input
                       autoFocus={focusNameId === draft.id}

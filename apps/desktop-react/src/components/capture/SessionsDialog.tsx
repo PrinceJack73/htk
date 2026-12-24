@@ -22,6 +22,7 @@ import {
   inputClass,
 } from './ui';
 import { cn } from '@/lib/utils';
+import { Switch } from '@/components/motion/switch';
 
 function sessionState(session: SessionRow): 'recording' | 'paused' | 'closed' | 'historical' {
   if (session.endedAtUnixMs > 0) return 'closed';
@@ -294,20 +295,19 @@ export function SessionsDialog({
             </div>
           ) : (
             <>
-              <div className="mb-1 flex items-center gap-2 px-2">
-                <input
-                  type="checkbox"
-                  aria-label="Select all deletable sessions"
+              <div className="mb-1 flex items-center gap-2 px-2 py-1">
+                <Switch
+                  size="sm"
+                  ariaLabel="Select all deletable sessions"
                   checked={allSelected}
                   disabled={deletable.length === 0}
-                  onChange={(event) => {
+                  onCheckedChange={(checked) => {
                     const next = new Set<string>();
-                    if (event.target.checked) {
+                    if (checked) {
                       for (const session of deletable) next.add(session.id);
                     }
                     setSelected(next);
                   }}
-                  className="h-3 w-3 accent-[var(--htk-signal)]"
                 />
                 <SectionLabel>Sessions</SectionLabel>
               </div>
@@ -330,20 +330,19 @@ export function SessionsDialog({
                       )}
                     >
                       <div className="flex items-center gap-2">
-                        <input
-                          type="checkbox"
-                          aria-label={`Select ${name}`}
+                        <Switch
+                          size="sm"
+                          ariaLabel={`Select ${name}`}
                           checked={selected.has(session.id)}
                           disabled={!canDelete}
-                          onChange={(event) => {
+                          onCheckedChange={(checked) => {
                             setSelected((current) => {
                               const next = new Set(current);
-                              if (event.target.checked) next.add(session.id);
+                              if (checked) next.add(session.id);
                               else next.delete(session.id);
                               return next;
                             });
                           }}
-                          className="h-3 w-3 shrink-0 accent-[var(--htk-signal)]"
                         />
                         <span
                           className="h-1.5 w-1.5 shrink-0 rounded-full"

@@ -9,6 +9,7 @@ import {
 import { newId, type MultipartFieldModel } from '@/lib/api-model';
 import { cn } from '@/lib/utils';
 import { Button, IconButton, Input, Select } from './ui';
+import { Switch } from '@/components/motion/switch';
 
 function newField(isFile: boolean): MultipartFieldModel {
   return {
@@ -77,12 +78,11 @@ export function MultipartEditor({
               className="rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-2"
             >
               <div className="flex items-center gap-1.5">
-                <input
-                  type="checkbox"
+                <Switch
+                  size="sm"
                   checked={field.enabled}
-                  onChange={(event) => update(index, { enabled: event.target.checked })}
-                  className="h-3 w-3 accent-[var(--htk-signal)]"
-                  aria-label="Enable field"
+                  onCheckedChange={(enabled) => update(index, { enabled })}
+                  ariaLabel="Enable field"
                 />
                 <Select
                   value={field.isFile ? 'file' : 'text'}

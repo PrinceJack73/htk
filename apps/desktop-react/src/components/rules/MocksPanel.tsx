@@ -26,6 +26,7 @@ import {
   TextArea,
   Toggle,
 } from './ui';
+import { Switch } from '@/components/motion/switch';
 
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -306,13 +307,12 @@ export function MocksPanel({
                       : 'hover:bg-[color-mix(in_srgb,var(--htk-raised)_60%,transparent)]',
                   )}
                 >
-                  <input
-                    type="checkbox"
+                  <Switch
+                    size="sm"
                     checked={mock.enabled}
                     disabled={busy}
-                    onChange={() => toggleMock(mock)}
-                    aria-label={`Enable ${mock.name}`}
-                    className="h-3.5 w-3.5 accent-[var(--htk-signal)]"
+                    onCheckedChange={() => toggleMock(mock)}
+                    ariaLabel={`Enable ${mock.name}`}
                   />
                   <MethodPill method={mock.method} />
                   <button

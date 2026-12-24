@@ -19,10 +19,10 @@ import {
   DialogButton,
   DialogShell,
   StatusLine,
-  Toggle,
   dialogInputClass,
   dialogLabelClass,
 } from './DialogShell';
+import { Switch } from '@/components/motion/switch';
 
 export interface CookieJarDialogProps {
   open?: boolean;
@@ -362,22 +362,24 @@ export function CookieJarDialog({
                 />
               </Field>
               <div className="flex items-center gap-5 pt-4 text-[12px] text-[var(--htk-text-secondary)]">
-                <label className="inline-flex items-center gap-2">
-                  <Toggle
+                <span className="inline-flex items-center gap-2">
+                  <Switch
+                    size="sm"
                     checked={editor.secure}
-                    onChange={(value) => setEditor({ ...editor, secure: value })}
-                    label="Secure"
+                    onCheckedChange={(value) => setEditor({ ...editor, secure: value })}
+                    ariaLabel="Secure"
                   />
                   Secure
-                </label>
-                <label className="inline-flex items-center gap-2">
-                  <Toggle
+                </span>
+                <span className="inline-flex items-center gap-2">
+                  <Switch
+                    size="sm"
                     checked={editor.httpOnly}
-                    onChange={(value) => setEditor({ ...editor, httpOnly: value })}
-                    label="HttpOnly"
+                    onCheckedChange={(value) => setEditor({ ...editor, httpOnly: value })}
+                    ariaLabel="HttpOnly"
                   />
                   HttpOnly
-                </label>
+                </span>
               </div>
             </div>
             <div className="mt-3 flex items-center gap-2">

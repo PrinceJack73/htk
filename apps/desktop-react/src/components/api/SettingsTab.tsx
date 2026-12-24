@@ -3,6 +3,7 @@ import type { ApiWorkspace } from '@/lib/use-api';
 import { API_HTTP_VERSIONS, type RequestSettingsModel } from '@/lib/api-model';
 import { cn } from '@/lib/utils';
 import { Label, Notice, Toggle } from './ui';
+import { Switch } from '@/components/motion/switch';
 
 interface PluginRow {
   id: string;
@@ -175,16 +176,18 @@ export function SettingsTab({ workspace }: { workspace: ApiWorkspace }) {
         ) : (
           <div className="space-y-1">
             {available.map((plugin) => (
-              <label
+              <div
                 key={plugin.id}
                 className="flex cursor-pointer items-start gap-2 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2 py-1.5"
               >
-                <input
-                  type="checkbox"
-                  checked={selectedIds.includes(plugin.id)}
-                  onChange={() => togglePlugin(hook, plugin.id)}
-                  className="mt-0.5 h-3 w-3 accent-[var(--htk-signal)]"
-                />
+                <span className="pt-0.5">
+                  <Switch
+                    size="sm"
+                    checked={selectedIds.includes(plugin.id)}
+                    onCheckedChange={() => togglePlugin(hook, plugin.id)}
+                    ariaLabel={`${hook} plugin ${plugin.name}`}
+                  />
+                </span>
                 <div className="min-w-0 flex-1">
                   <div className="text-[12px] text-[var(--htk-text-primary)]">
                     {plugin.name}
@@ -195,7 +198,7 @@ export function SettingsTab({ workspace }: { workspace: ApiWorkspace }) {
                     </div>
                   ) : null}
                 </div>
-              </label>
+              </div>
             ))}
           </div>
         )}

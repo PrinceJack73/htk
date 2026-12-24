@@ -24,6 +24,7 @@ import {
   inputClass,
 } from './ui';
 import { cn } from '@/lib/utils';
+import { Switch } from '@/components/motion/switch';
 
 const COOKIES_DOC = 'cookies.json';
 
@@ -374,24 +375,24 @@ export function CookieJarDialog({
               </label>
             </div>
             <div className="mt-3 flex items-center gap-4">
-              <label className="flex items-center gap-1.5 text-[11px] text-[var(--htk-text-secondary)]">
-                <input
-                  type="checkbox"
+              <span className="flex items-center gap-1.5 text-[11px] text-[var(--htk-text-secondary)]">
+                <Switch
+                  size="sm"
                   checked={form.secure}
-                  onChange={(event) => setForm({ ...form, secure: event.target.checked })}
-                  className="h-3 w-3 accent-[var(--htk-signal)]"
+                  onCheckedChange={(secure) => setForm({ ...form, secure })}
+                  ariaLabel="Secure"
                 />
                 Secure
-              </label>
-              <label className="flex items-center gap-1.5 text-[11px] text-[var(--htk-text-secondary)]">
-                <input
-                  type="checkbox"
+              </span>
+              <span className="flex items-center gap-1.5 text-[11px] text-[var(--htk-text-secondary)]">
+                <Switch
+                  size="sm"
                   checked={form.httpOnly}
-                  onChange={(event) => setForm({ ...form, httpOnly: event.target.checked })}
-                  className="h-3 w-3 accent-[var(--htk-signal)]"
+                  onCheckedChange={(httpOnly) => setForm({ ...form, httpOnly })}
+                  ariaLabel="HttpOnly"
                 />
                 HttpOnly
-              </label>
+              </span>
               <div className="ml-auto flex items-center gap-2">
                 <ActionButton onClick={() => setFormOpen(false)} disabled={busy}>
                   Cancel

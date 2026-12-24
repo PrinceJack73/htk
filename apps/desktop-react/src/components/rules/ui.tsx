@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { StatusDot } from '@/components/htk/StatusDot';
+import { Switch } from '@/components/motion/switch';
 import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import { cn } from '@/lib/utils';
 
@@ -209,25 +210,19 @@ export function Toggle({
   title?: string;
 }) {
   return (
-    <button
-      type="button"
+    <span
       title={title}
-      aria-pressed={checked}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={cn(
-        'inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium outline-none transition-colors disabled:opacity-40',
-        checked
-          ? 'border-[color-mix(in_srgb,var(--htk-signal)_40%,transparent)] bg-[var(--htk-signal-dim)] text-[var(--htk-signal)]'
-          : 'border-[var(--htk-hairline)] text-[var(--htk-text-secondary)] hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]',
-      )}
+      className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium text-[var(--htk-text-secondary)]"
     >
-      <StatusDot
-        color={checked ? 'var(--htk-signal)' : 'var(--htk-text-tertiary)'}
-        size={5}
+      <Switch
+        size="sm"
+        checked={checked}
+        onCheckedChange={onChange}
+        disabled={disabled}
+        ariaLabel={label}
       />
-      {label}
-    </button>
+      <span>{label}</span>
+    </span>
   );
 }
 

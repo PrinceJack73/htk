@@ -43,6 +43,7 @@ import {
 } from './ui';
 import type { BlobCache } from './useBlobCache';
 import { cn } from '@/lib/utils';
+import { Switch } from '@/components/motion/switch';
 
 const DISPLAY_CAP = 64 * 1024;
 
@@ -498,30 +499,30 @@ function FrameComposer({
               { value: 'pong', label: 'Pong' },
             ]}
           />
-          <label className="inline-flex items-center gap-1.5 font-mono text-[10px] text-[var(--htk-text-secondary)]">
-            <input
-              type="checkbox"
+          <span className="inline-flex items-center gap-1.5 font-mono text-[10px] text-[var(--htk-text-secondary)]">
+            <Switch
+              size="sm"
               checked={masked}
-              onChange={(event) => setMasked(event.target.checked)}
+              onCheckedChange={setMasked}
               disabled={!live}
-              className="h-3 w-3 accent-[var(--htk-signal)]"
+              ariaLabel="Masked"
             />
             masked
-          </label>
-          <label className="inline-flex items-center gap-1.5 font-mono text-[10px] text-[var(--htk-text-secondary)]">
-            <input
-              type="checkbox"
+          </span>
+          <span className="inline-flex items-center gap-1.5 font-mono text-[10px] text-[var(--htk-text-secondary)]">
+            <Switch
+              size="sm"
               checked={fragments}
-              onChange={(event) => {
-                setFragments(event.target.checked);
+              onCheckedChange={(checked) => {
+                setFragments(checked);
                 setError(null);
                 setSent(false);
               }}
               disabled={isControl || !live}
-              className="h-3 w-3 accent-[var(--htk-signal)]"
+              ariaLabel="Fragments"
             />
             Fragments
-          </label>
+          </span>
           {fragments ? (
             <label className="inline-flex items-center gap-1.5 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
               frames

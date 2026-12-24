@@ -20,6 +20,7 @@ import { API_SECRET_MASK } from '@/lib/api/variables';
 import { base64ToBytes, bytesToUtf8 } from '@/lib/api/encoding';
 import { cn } from '@/lib/utils';
 import { Button, IconButton, Input, Label, Modal, Notice, Toggle } from './ui';
+import { Switch } from '@/components/motion/switch';
 
 type Selection = { kind: 'env'; id: string } | { kind: 'globals' };
 
@@ -345,14 +346,11 @@ export function EnvironmentPanel({
                   key={variable.id}
                   className="flex items-center gap-1.5 border-b border-[var(--htk-hairline)] py-1.5 last:border-b-0"
                 >
-                  <input
-                    type="checkbox"
+                  <Switch
+                    size="sm"
                     checked={variable.enabled}
-                    onChange={(event) =>
-                      updateRow(index, { enabled: event.target.checked })
-                    }
-                    className="h-3 w-3 shrink-0 accent-[var(--htk-signal)]"
-                    aria-label="Enable variable"
+                    onCheckedChange={(enabled) => updateRow(index, { enabled })}
+                    ariaLabel="Enable variable"
                   />
                   <Input
                     value={variable.key}

@@ -2,6 +2,7 @@ import { Plus, Trash2 } from 'lucide-react';
 import type { KeyValue } from '@/lib/api-model';
 import { newId } from '@/lib/api-model';
 import { cn } from '@/lib/utils';
+import { Switch } from '@/components/motion/switch';
 
 export function KeyValueEditor({
   rows,
@@ -33,17 +34,16 @@ export function KeyValueEditor({
           rows.map((row, index) => (
             <div
               key={row.id ?? index}
-              className="grid grid-cols-[24px_minmax(120px,32%)_1fr_28px] items-center border-b border-[var(--htk-hairline)] last:border-b-0"
+              className="grid grid-cols-[40px_minmax(120px,32%)_1fr_28px] items-center border-b border-[var(--htk-hairline)] last:border-b-0"
             >
-              <label className="flex h-8 items-center justify-center">
-                <input
-                  type="checkbox"
+              <span className="flex h-8 items-center justify-center">
+                <Switch
+                  size="sm"
                   checked={row.enabled}
-                  onChange={(event) => update(index, { enabled: event.target.checked })}
-                  className="h-3 w-3 accent-[var(--htk-signal)]"
-                  aria-label={`Enable ${row.key || 'row'}`}
+                  onCheckedChange={(checked) => update(index, { enabled: checked })}
+                  ariaLabel={`Enable ${row.key || 'row'}`}
                 />
-              </label>
+              </span>
               <input
                 value={row.key}
                 onChange={(event) => update(index, { key: event.target.value })}

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Switch } from '@/components/motion/switch';
 import QRCode from 'qrcode';
 import {
   Check,
@@ -505,29 +506,12 @@ export function DevicesPage({ connected: connectedProp, daemon, now }: DevicesPa
                   nothing listens until you enable it.
                 </div>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={pendingEnabled}
-                aria-label="Remote access"
+              <Switch
+                checked={pendingEnabled}
+                onCheckedChange={setPendingEnabled}
                 disabled={!editable || remoteBusy}
-                onClick={() => setPendingEnabled((value) => !value)}
-                className={cn(
-                  'relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full border transition-colors outline-none disabled:opacity-40',
-                  pendingEnabled
-                    ? 'border-[var(--htk-signal)] bg-[var(--htk-signal-dim)]'
-                    : 'border-[var(--htk-border-strong)] bg-[var(--htk-canvas)]',
-                )}
-              >
-                <span
-                  className={cn(
-                    'inline-block h-3 w-3 rounded-full transition-transform',
-                    pendingEnabled
-                      ? 'translate-x-[15px] bg-[var(--htk-signal)]'
-                      : 'translate-x-[2px] bg-[var(--htk-text-tertiary)]',
-                  )}
-                />
-              </button>
+                ariaLabel="Remote access"
+              />
             </div>
 
             <div className="mt-3">

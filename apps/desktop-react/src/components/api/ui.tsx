@@ -1,5 +1,6 @@
 import { useEffect, type ReactNode } from 'react';
 import { X } from 'lucide-react';
+import { Switch } from '@/components/motion/switch';
 import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import { cn } from '@/lib/utils';
 
@@ -297,16 +298,16 @@ export function Toggle({
   disabled?: boolean;
 }) {
   return (
-    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--htk-text-secondary)]">
-      <input
-        type="checkbox"
+    <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--htk-text-secondary)]">
+      <Switch
+        size="sm"
         checked={checked}
+        onCheckedChange={onChange}
         disabled={disabled}
-        onChange={(event) => onChange(event.target.checked)}
-        className="h-3 w-3 accent-[var(--htk-signal)]"
+        ariaLabel={label}
       />
       {label ? <span>{label}</span> : null}
-    </label>
+    </span>
   );
 }
 

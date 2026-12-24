@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Switch } from '@/components/motion/switch';
 import {
   Check,
   ChevronDown,
@@ -544,24 +545,17 @@ export function RulesPage({ daemon }: { daemon: DaemonState | null }) {
         <span className="htk-numeric w-4 shrink-0 text-[10px] text-[var(--htk-text-tertiary)]">
           {index + 1}
         </span>
-        <button
-          type="button"
-          aria-label={`${rule.enabled ? 'Disable' : 'Enable'} ${rule.name || 'rule'}`}
-          aria-pressed={rule.enabled}
-          onClick={(event) => {
-            event.stopPropagation();
-            toggleEnabled(index);
-          }}
-          className="flex h-5 w-4 shrink-0 items-center justify-center outline-none"
+        <span
+          className="flex h-5 shrink-0 items-center justify-center"
+          onClick={(event) => event.stopPropagation()}
         >
-          <StatusDot
-            color={
-              rule.enabled
-                ? 'var(--htk-signal)'
-                : 'var(--htk-text-tertiary)'
-            }
+          <Switch
+            size="sm"
+            checked={rule.enabled}
+            onCheckedChange={() => toggleEnabled(index)}
+            ariaLabel={`${rule.enabled ? 'Disable' : 'Enable'} ${rule.name || 'rule'}`}
           />
-        </button>
+        </span>
         <span className="min-w-0 flex-1">
           <span
             className={cn(

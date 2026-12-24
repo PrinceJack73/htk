@@ -1,5 +1,6 @@
 import { Plus, Trash2 } from 'lucide-react';
 import { newHeaderRow, type EditableHeaderRow } from './paused-model';
+import { Switch } from '@/components/motion/switch';
 
 export function PausedHeaderRows({
   rows,
@@ -26,18 +27,15 @@ export function PausedHeaderRows({
               key={row.id}
               className="grid grid-cols-[22px_minmax(90px,32%)_1fr_26px] items-center border-b border-[var(--htk-hairline)] last:border-b-0"
             >
-              <label className="flex h-7 items-center justify-center">
-                <input
-                  type="checkbox"
+              <span className="flex h-7 items-center justify-center">
+                <Switch
+                  size="sm"
                   checked={row.enabled}
                   disabled={disabled}
-                  onChange={(event) =>
-                    update(index, { enabled: event.target.checked })
-                  }
-                  aria-label={`Enable header ${row.name || index + 1}`}
-                  className="h-3 w-3 accent-[var(--htk-signal)]"
+                  onCheckedChange={(checked) => update(index, { enabled: checked })}
+                  ariaLabel={`Enable header ${row.name || index + 1}`}
                 />
-              </label>
+              </span>
               <input
                 value={row.name}
                 onChange={(event) => update(index, { name: event.target.value })}

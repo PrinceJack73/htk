@@ -26,6 +26,7 @@ import {
 } from '@/lib/api/assertions';
 import { cn } from '@/lib/utils';
 import { Button, IconButton, Input, Label, Select } from './ui';
+import { Switch } from '@/components/motion/switch';
 
 function SummaryChip({
   passed,
@@ -130,13 +131,12 @@ function AssertionRow({
   return (
     <div className="rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-2.5">
       <div className="flex flex-wrap items-center gap-1.5">
-        <input
-          type="checkbox"
+        <Switch
+          size="sm"
           checked={assertion.enabled}
           disabled={!enabled}
-          onChange={(event) => onChange({ ...assertion, enabled: event.target.checked })}
-          className="h-3 w-3 accent-[var(--htk-signal)]"
-          aria-label={`Enable assertion ${index + 1}`}
+          onCheckedChange={(checked) => onChange({ ...assertion, enabled: checked })}
+          ariaLabel={`Enable assertion ${index + 1}`}
         />
         <span className="w-5 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
           #{index + 1}
