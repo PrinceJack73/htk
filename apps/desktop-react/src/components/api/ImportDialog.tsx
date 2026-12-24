@@ -1,5 +1,12 @@
 import { useState } from 'react';
 import { ChevronDown, FolderOpen, Upload } from 'lucide-react';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from '@/components/motion/dropdown-menu';
 import type { ApiWorkspace } from '@/lib/use-api';
 import {
   API_IMPORT_FORMAT_LABELS,
@@ -96,7 +103,6 @@ export function ImportDialog({
   onClose: () => void;
 }) {
   const [choice, setChoice] = useState<Choice>('auto');
-  const [menuOpen, setMenuOpen] = useState(false);
   const [source, setSource] = useState('');
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
@@ -111,12 +117,10 @@ export function ImportDialog({
     const raw = sourceValue.trim();
     if (!raw) {
       setError('Paste a document, enter a file path, or choose/drop a file.');
-      setMenuOpen(false);
       return;
     }
     setBusy(true);
     setError(null);
-    setMenuOpen(false);
     try {
       const detected = detectApiImportFormat(raw);
       let target: ApiImportFormat;
@@ -148,7 +152,6 @@ export function ImportDialog({
     if (busy || choosing) return;
     setChoosing(true);
     setError(null);
-    setMenuOpen(false);
     try {
       const picked = await window.htk.dialogs.openFile([
         { name: selectedChoice.label, extensions: selectedChoice.extensions },
@@ -192,59 +195,56 @@ export function ImportDialog({
       >
         <div>
           <Label>Format</Label>
-          <div className="relative mt-1">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => setMenuOpen((open) => !open)}
-              className="flex h-8 w-full items-center gap-2 rounded-md border border-[var(--htk-border-strong)] bg-[var(--htk-canvas)] px-2 text-left text-[12px] text-[var(--htk-text-primary)] outline-none disabled:opacity-50"
-            >
-              <span className="min-w-0 flex-1 truncate">{selectedChoice.label}</span>
-              <ChevronDown size={12} className="text-[var(--htk-text-tertiary)]" />
-            </button>
-            {menuOpen ? (
-              <div className="absolute inset-x-0 top-[34px] z-20 max-h-[260px] overflow-auto rounded-md border border-[var(--htk-border-strong)] bg-[var(--htk-overlay)] p-1 shadow-xl">
-                {CHOICES.map((option) => {
-                  const selected = option.value === choice;
-                  return (
-                    <button
+          <div className="mt-1">
+            <DropdownMenu>
+              <DropdownMenuTrigger disabled={busy}>
+                <button
+                  type="button"
+                  disabled={busy}
+                  className="group flex h-8 w-full items-center gap-2 rounded-md border border-[var(--htk-border-strong)] bg-[var(--htk-canvas)] px-2 text-left text-[12px] text-[var(--htk-text-primary)] outline-none transition-colors hover:bg-[var(--htk-raised)] disabled:opacity-50"
+                >
+                  <span className="min-w-0 flex-1 truncate">{selectedChoice.label}</span>
+                  <ChevronDown
+                    size={12}
+                    aria-hidden="true"
+                    className="shrink-0 text-[var(--htk-text-tertiary)] transition-transform duration-200 group-data-[state=open]:rotate-180"
+                  />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                align="start"
+                side="bottom"
+                sideOffset={6}
+                className="max-h-[300px] w-[380px] max-w-[calc(100vw-48px)] overflow-auto"
+              >
+                <DropdownMenuRadioGroup
+                  value={choice}
+                  onValueChange={(value) => {
+                    setChoice(value as Choice);
+                    setError(null);
+                  }}
+                >
+                  {CHOICES.map((option) => (
+                    <DropdownMenuRadioItem
                       key={option.value}
-                      type="button"
-                      onClick={() => {
-                        setChoice(option.value);
-                        setMenuOpen(false);
-                        setError(null);
-                      }}
-                      className={`flex w-full items-start gap-2 rounded px-2 py-1.5 text-left outline-none ${
-                        selected
-                          ? 'bg-[var(--htk-signal-dim)]'
-                          : 'hover:bg-[var(--htk-raised)]'
-                      }`}
+                      value={option.value}
+                      closeOnSelect
+                      textValue={option.label}
+                      className="items-start py-1.5"
                     >
-                      <div className="min-w-0 flex-1">
-                        <div
-                          className={`text-[12px] ${
-                            selected
-                              ? 'text-[var(--htk-signal)]'
-                              : 'text-[var(--htk-text-primary)]'
-                          }`}
-                        >
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-[12px] font-medium text-[var(--htk-text-primary)]">
                           {option.label}
-                        </div>
-                        <div className="text-[11px] text-[var(--htk-text-tertiary)]">
-                          {option.description}
-                        </div>
-                      </div>
-                      {selected ? (
-                        <span className="mt-0.5 font-mono text-[9px] uppercase text-[var(--htk-signal)]">
-                          selected
                         </span>
-                      ) : null}
-                    </button>
-                  );
-                })}
-              </div>
-            ) : null}
+                        <span className="mt-0.5 block text-[11px] leading-4 text-[var(--htk-text-tertiary)]">
+                          {option.description}
+                        </span>
+                      </span>
+                    </DropdownMenuRadioItem>
+                  ))}
+                </DropdownMenuRadioGroup>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
         </div>
 
