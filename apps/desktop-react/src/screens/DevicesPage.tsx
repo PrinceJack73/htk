@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Switch } from '@/components/motion/switch';
-import QRCode from 'qrcode';
+import { AnimatedQrCode } from '@/components/motion/qr-code';
 import {
   Check,
   Copy,
@@ -156,8 +156,6 @@ export function DevicesPage({ connected: connectedProp, daemon, now }: DevicesPa
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [offer, setOffer] = useState<PairingOfferRow | null>(null);
   const [secondsLeft, setSecondsLeft] = useState(0);
-  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
-  const [qrFailed, setQrFailed] = useState(false);
 
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [revokeBusy, setRevokeBusy] = useState(false);
@@ -262,33 +260,6 @@ export function DevicesPage({ connected: connectedProp, daemon, now }: DevicesPa
     return () => window.clearInterval(timer);
   }, [offer, nowFn]);
 
-  useEffect(() => {
-    let cancelled = false;
-    setQrFailed(false);
-    if (!link) {
-      setQrDataUrl(null);
-      return undefined;
-    }
-    void QRCode.toDataURL(link, {
-      width: 164,
-      margin: 0,
-      color: { dark: '#10131A', light: '#FFFFFF' },
-      errorCorrectionLevel: 'M',
-    })
-      .then((url) => {
-        if (!cancelled) setQrDataUrl(url);
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setQrDataUrl(null);
-          setQrFailed(true);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [link]);
-
   const saveRemote = async (override?: boolean) => {
     setRemoteError(null);
     setRemoteNotice(null);
@@ -321,7 +292,6 @@ export function DevicesPage({ connected: connectedProp, daemon, now }: DevicesPa
       }
       if (!status.enabled) {
         setOffer(null);
-        setQrDataUrl(null);
       }
     } catch (err) {
       setRemoteError(`Could not update remote access: ${describeError(err)}`);
@@ -350,8 +320,6 @@ export function DevicesPage({ connected: connectedProp, daemon, now }: DevicesPa
     try {
       const next = await window.htk.devices.beginPairing(name, kind);
       setOffer(next);
-      setQrDataUrl(null);
-      setQrFailed(false);
       setSecondsLeft(0);
     } catch (err) {
       setPairingError(`Could not start pairing: ${describeError(err)}`);
@@ -660,20 +628,21 @@ export function DevicesPage({ connected: connectedProp, daemon, now }: DevicesPa
               <div className="mt-3 flex flex-col gap-4 sm:flex-row sm:items-start">
                 <div
                   className={cn(
-                    'shrink-0 rounded-lg border border-[var(--htk-border-strong)] bg-white p-2',
+                    'shrink-0 overflow-hidden rounded-lg border border-[var(--htk-border-strong)] bg-white p-2',
                     expired && 'opacity-30',
                   )}
                 >
-                  {link && qrDataUrl && !qrFailed ? (
-                    <img
-                      src={qrDataUrl}
-                      width={164}
-                      height={164}
-                      alt="Pairing QR code"
-                      className="block h-[164px] w-[164px]"
+                  {link ? (
+                    <AnimatedQrCode
+                      value={link}
+                      shown
+                      variant="swarm"
+                      size={176}
+                      ink="#10131A"
+                      paper="#FFFFFF"
                     />
                   ) : (
-                    <div className="flex h-[164px] w-[164px] items-center justify-center text-center text-[12px] text-[#10131A]">
+                    <div className="flex h-[176px] w-[176px] items-center justify-center text-center text-[12px] text-[#10131A]">
                       QR unavailable
                     </div>
                   )}
@@ -762,7 +731,6 @@ export function DevicesPage({ connected: connectedProp, daemon, now }: DevicesPa
                       onClick={() => {
                         setOffer(null);
                         setPairingError(null);
-                        setQrDataUrl(null);
                       }}
                       className="inline-flex h-7 items-center rounded-md px-2 text-[11px] text-[var(--htk-text-secondary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)] disabled:opacity-40"
                     >
