@@ -224,7 +224,7 @@ export function ApiSidebar({
             GQL
           </span>
         ) : (
-          <span className="w-[42px] shrink-0">
+          <span className="shrink-0">
             <MethodPill method={request.method} />
           </span>
         )}
