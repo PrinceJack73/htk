@@ -1,16 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
+  Bell,
   Braces,
   Cookie,
   Copy,
   FileJson,
+  Info,
   KeyRound,
+  List,
   Pencil,
   Play,
+  Radio,
   Search,
   Send,
   ShieldCheck,
+  Tag,
 } from 'lucide-react';
 import type {
   AppInfo,
@@ -558,36 +563,37 @@ export function CaptureInspector({
         value={currentTab}
         onValueChange={(value) => setTab(value as InspectorTab)}
         variant="underline"
+        icons="selected"
         className="flex min-h-0 flex-1 flex-col"
       >
         <TabsList
           className="shrink-0 gap-0 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3"
           wrapperClassName="shrink-0"
         >
-          <TabsTrigger value="overview" className="min-h-9 px-2.5 text-[12px]">
+          <TabsTrigger value="overview" icon={<Info size={12} />} className="min-h-9 px-2.5 text-[12px]">
             Overview
           </TabsTrigger>
-          <TabsTrigger value="headers" className="min-h-9 px-2.5 text-[12px]">
+          <TabsTrigger value="headers" icon={<List size={12} />} className="min-h-9 px-2.5 text-[12px]">
             Headers{' '}
             <span className="ml-1 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
               {row.requestHeaders.length + row.responseHeaders.length}
             </span>
           </TabsTrigger>
-          <TabsTrigger value="body" className="min-h-9 px-2.5 text-[12px]">
+          <TabsTrigger value="body" icon={<Braces size={12} />} className="min-h-9 px-2.5 text-[12px]">
             Body
           </TabsTrigger>
           {ws ? (
-            <TabsTrigger value="frames" className="min-h-9 px-2.5 text-[12px]">
+            <TabsTrigger value="frames" icon={<Radio size={12} />} className="min-h-9 px-2.5 text-[12px]">
               Frames
             </TabsTrigger>
           ) : null}
           {sse ? (
-            <TabsTrigger value="events" className="min-h-9 px-2.5 text-[12px]">
+            <TabsTrigger value="events" icon={<Bell size={12} />} className="min-h-9 px-2.5 text-[12px]">
               Events
             </TabsTrigger>
           ) : null}
           {hasTrailers(row) ? (
-            <TabsTrigger value="trailers" className="min-h-9 px-2.5 text-[12px]">
+            <TabsTrigger value="trailers" icon={<Tag size={12} />} className="min-h-9 px-2.5 text-[12px]">
               Trailers{' '}
               <span className="ml-1 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
                 {row.trailers.length + row.requestTrailers.length}

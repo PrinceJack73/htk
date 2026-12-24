@@ -243,8 +243,8 @@ export function TeamBundleDialog({
             value={tab}
             onChange={(value) => setTab(value as 'export' | 'import')}
             options={[
-              { value: 'export', label: 'Export' },
-              { value: 'import', label: 'Import' },
+              { value: 'export', label: 'Export', icon: <Download size={11} /> },
+              { value: 'import', label: 'Import', icon: <Upload size={11} /> },
             ]}
           />
           <span className="ml-auto font-mono text-[10px] text-[var(--htk-text-tertiary)]">

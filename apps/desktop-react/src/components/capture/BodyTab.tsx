@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDownLeft, ArrowUpRight, Eye, Pencil } from 'lucide-react';
 import type { ExchangeRow } from '@shared/contract';
 import { BodyViewer } from '@/components/htk/BodyViewer';
 import { CodeEditor } from '@/components/htk/CodeEditor';
@@ -223,8 +224,16 @@ export function BodyTab({
           value={side}
           onChange={selectSide}
           options={[
-            { value: 'request', label: `Request${sideSizes.request ? ` ${sideSizes.request}` : ''}` },
-            { value: 'response', label: `Response${sideSizes.response ? ` ${sideSizes.response}` : ''}` },
+            {
+              value: 'request',
+              label: `Request${sideSizes.request ? ` ${sideSizes.request}` : ''}`,
+              icon: <ArrowUpRight size={11} />,
+            },
+            {
+              value: 'response',
+              label: `Response${sideSizes.response ? ` ${sideSizes.response}` : ''}`,
+              icon: <ArrowDownLeft size={11} />,
+            },
           ]}
         />
         {side === 'response' ? (
@@ -243,8 +252,8 @@ export function BodyTab({
               value={mode}
               onChange={setMode}
               options={[
-                { value: 'view', label: 'View' },
-                { value: 'edit', label: 'Edit' },
+                { value: 'view', label: 'View', icon: <Eye size={11} /> },
+                { value: 'edit', label: 'Edit', icon: <Pencil size={11} /> },
               ]}
             />
           </div>

@@ -441,6 +441,7 @@ export function ApiSidebar({
           value={sidebarTab}
           onValueChange={(value) => setSidebarTab(value as SidebarTab)}
           variant="underline"
+          icons="selected"
           className="w-full min-w-0"
         >
           <TabsList

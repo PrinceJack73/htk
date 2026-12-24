@@ -986,6 +986,8 @@ export default function App() {
             <Tooltip content="Toggle appearance" side="right" sideOffset={8} delay={350}>
               <span className="inline-flex">
                 <ThemeToggle
+                  variant="circle"
+                  start="bottom-up"
                   className="flex h-9 w-9 items-center justify-center rounded-md text-[var(--htk-text-secondary)] outline-none transition-colors hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]"
                   iconClassName="h-4 w-4"
                 />

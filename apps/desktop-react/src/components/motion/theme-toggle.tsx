@@ -135,6 +135,45 @@ const CIRCLE_ORIGIN: Record<RectStart, string> = {
   "bottom-up":   "50% 100%",
 };
 
+function useThemeViewTransitionStyles() {
+  useEffect(() => {
+    if (document.getElementById(VT_STYLE_ID)) return;
+    const el = document.createElement("style");
+    el.id = VT_STYLE_ID;
+    el.textContent = VT_CSS;
+    document.head.appendChild(el);
+  }, []);
+}
+
+/** Circle-reveal transition for explicit theme choices (e.g. Settings). */
+export function useThemeCircleTransition({
+  start = "center",
+}: {
+  start?: RectStart;
+} = {}) {
+  const { setTheme } = useTheme();
+  const reduce = useReducedMotion() ?? false;
+  useThemeViewTransitionStyles();
+
+  return (next: string) => {
+    if (reduce || !("startViewTransition" in document)) {
+      setTheme(next);
+      return;
+    }
+    const root = document.documentElement;
+    root.style.setProperty("--beui-vt-origin", CIRCLE_ORIGIN[start]);
+    root.dataset.beuiVt = "circle";
+    const vt = (
+      document as Document & {
+        startViewTransition(cb: () => void): { finished: Promise<void> };
+      }
+    ).startViewTransition(() => setTheme(next));
+    vt.finished.finally(() => {
+      delete root.dataset.beuiVt;
+    });
+  };
+}
+
 export function useThemeToggle({
   variant = "rectangle",
   start = "bottom-up",
@@ -148,13 +187,7 @@ export function useThemeToggle({
   const reduce = useReducedMotion() ?? false;
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
-  useEffect(() => {
-    if (document.getElementById(VT_STYLE_ID)) return;
-    const el = document.createElement("style");
-    el.id = VT_STYLE_ID;
-    el.textContent = VT_CSS;
-    document.head.appendChild(el);
-  }, []);
+  useThemeViewTransitionStyles();
   const isDark = mounted && resolvedTheme === "dark";
 
   const toggle = () => {

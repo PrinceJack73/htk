@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { AppInfo, DaemonState, DesktopSettings } from '@shared/contract';
 import { Toggle } from '@/components/dialogs/DialogShell';
+import { useThemeCircleTransition } from '@/components/motion/theme-toggle';
 import {
   AiAssistSettingsStore,
   AppearanceStore,
@@ -282,6 +283,7 @@ export function SettingsPage({
   const daemonStatus = daemon?.status;
   const [info, setInfo] = useState<AppInfo | null>(null);
   const { theme, setTheme } = useTheme();
+  const setThemeWithCircle = useThemeCircleTransition({ start: 'center' });
   const [mounted, setMounted] = useState(false);
   const [appearanceReady, setAppearanceReady] = useState(false);
   const [appearanceNotice, setAppearanceNotice] = useState<string | null>(null);
@@ -399,7 +401,7 @@ export function SettingsPage({
 
   const chooseTheme = async (next: 'system' | 'dark' | 'light') => {
     lastPersistedTheme.current = next;
-    setTheme(next);
+    setThemeWithCircle(next);
     setAppearanceNotice(null);
     try {
       await appearanceStore.save(next);

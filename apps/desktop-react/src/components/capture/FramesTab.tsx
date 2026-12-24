@@ -1,13 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
+  ArrowDown,
   ArrowDownToLine,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  Binary,
+  Braces,
   Check,
   Copy,
+  Eye,
+  FileText,
+  List,
   MessageSquarePlus,
   Play,
   RefreshCw,
   Send,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import type { WebSocketFrameRow, WsFramePageResult } from '@shared/contract';
@@ -268,9 +278,9 @@ function FrameDetail({
           value={mode}
           onChange={setMode}
           options={[
-            { value: 'text', label: 'Text' },
-            ...(pretty ? [{ value: 'json' as const, label: 'JSON' }] : []),
-            { value: 'hex', label: 'Hex' },
+            { value: 'text', label: 'Text', icon: <FileText size={11} /> },
+            ...(pretty ? [{ value: 'json' as const, label: 'JSON', icon: <Braces size={11} /> }] : []),
+            { value: 'hex', label: 'Hex', icon: <Binary size={11} /> },
           ]}
         />
         {isTruncated ? (
@@ -481,8 +491,8 @@ function FrameComposer({
               setMasked(next);
             }}
             options={[
-              { value: 'c2s', label: 'Client→Server' },
-              { value: 's2c', label: 'Server→Client' },
+              { value: 'c2s', label: 'Client→Server', icon: <ArrowRight size={11} /> },
+              { value: 's2c', label: 'Server→Client', icon: <ArrowLeft size={11} /> },
             ]}
           />
           <Segmented
@@ -493,10 +503,10 @@ function FrameComposer({
               setSent(false);
             }}
             options={[
-              { value: 'text', label: 'Text' },
-              { value: 'binary', label: 'Binary (base64)' },
-              { value: 'ping', label: 'Ping' },
-              { value: 'pong', label: 'Pong' },
+              { value: 'text', label: 'Text', icon: <FileText size={11} /> },
+              { value: 'binary', label: 'Binary (base64)', icon: <Binary size={11} /> },
+              { value: 'ping', label: 'Ping', icon: <ArrowDown size={11} /> },
+              { value: 'pong', label: 'Pong', icon: <ArrowUp size={11} /> },
             ]}
           />
           <span className="inline-flex items-center gap-1.5 font-mono text-[10px] text-[var(--htk-text-secondary)]">
@@ -853,27 +863,27 @@ export function FramesTab({
           value={direction}
           onChange={setDirection}
           options={[
-            { value: 'all', label: 'All' },
-            { value: 'clientToServer', label: 'C→S' },
-            { value: 'serverToClient', label: 'S→C' },
+            { value: 'all', label: 'All', icon: <List size={11} /> },
+            { value: 'clientToServer', label: 'C→S', icon: <ArrowRight size={11} /> },
+            { value: 'serverToClient', label: 'S→C', icon: <ArrowLeft size={11} /> },
           ]}
         />
         <Segmented<FrameKindFilter>
           value={kind}
           onChange={setKind}
           options={[
-            { value: 'all', label: 'All' },
-            { value: 'text', label: 'Text' },
-            { value: 'binary', label: 'Binary' },
-            { value: 'control', label: 'Control' },
+            { value: 'all', label: 'All', icon: <List size={11} /> },
+            { value: 'text', label: 'Text', icon: <FileText size={11} /> },
+            { value: 'binary', label: 'Binary', icon: <Binary size={11} /> },
+            { value: 'control', label: 'Control', icon: <SlidersHorizontal size={11} /> },
           ]}
         />
         <Segmented<'preview' | 'payload'>
           value={scope}
           onChange={setScope}
           options={[
-            { value: 'preview', label: 'Preview' },
-            { value: 'payload', label: 'Full payload' },
+            { value: 'preview', label: 'Preview', icon: <Eye size={11} /> },
+            { value: 'payload', label: 'Full payload', icon: <FileText size={11} /> },
           ]}
         />
         <div className="relative flex min-w-[140px] flex-1 items-center">
