@@ -167,7 +167,7 @@ export function JwtDetailsDialog({
           className="inline-flex max-w-full min-w-0"
         >
           <TabsList
-            className="h-8 border-b border-[var(--htk-hairline)] bg-transparent px-0"
+            className="border-b border-[var(--htk-hairline)] bg-transparent px-0"
             wrapperClassName="shrink-0"
           >
             <TabsTrigger

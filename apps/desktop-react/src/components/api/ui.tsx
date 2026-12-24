@@ -397,7 +397,7 @@ export function Segmented({
       className={cn('inline-flex max-w-full min-w-0', className)}
     >
       <TabsList
-        className="h-8 border-b border-[var(--htk-hairline)] bg-transparent px-0"
+        className="border-b border-[var(--htk-hairline)] bg-transparent px-0"
         wrapperClassName="shrink-0"
       >
         {options.map((option) => (
@@ -439,7 +439,7 @@ export function UnderlineTabs({
     >
       <TabsList
         className={cn(
-          'h-9 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2',
+          'border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2',
           className,
         )}
         wrapperClassName="shrink-0"

@@ -1011,7 +1011,7 @@ export function BodyViewer({
             className="inline-flex min-w-0 max-w-full"
           >
             <TabsList
-              className="h-7 border-b border-[var(--htk-hairline)] bg-transparent px-0"
+              className="border-b border-[var(--htk-hairline)] bg-transparent px-0"
               wrapperClassName="shrink-0"
             >
               {(['pretty', 'raw', 'hex'] as ViewMode[]).map((item) => (
@@ -1033,7 +1033,7 @@ export function BodyViewer({
               className="ml-1 inline-flex min-w-0 max-w-full"
             >
               <TabsList
-                className="h-7 border-b border-[var(--htk-hairline)] bg-transparent px-0"
+                className="border-b border-[var(--htk-hairline)] bg-transparent px-0"
                 wrapperClassName="shrink-0"
               >
                 <TabsTrigger

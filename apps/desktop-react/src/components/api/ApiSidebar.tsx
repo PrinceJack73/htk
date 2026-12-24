@@ -444,7 +444,7 @@ export function ApiSidebar({
           className="w-full min-w-0"
         >
           <TabsList
-            className="h-8 w-full border-b border-[var(--htk-hairline)] bg-transparent px-0"
+            className="w-full border-b border-[var(--htk-hairline)] bg-transparent px-0"
             wrapperClassName="shrink-0"
           >
             <TabsTrigger

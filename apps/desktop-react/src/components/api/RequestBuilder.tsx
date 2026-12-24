@@ -336,7 +336,7 @@ function RequestBuilder({
                 className="inline-flex max-w-full min-w-0"
               >
                 <TabsList
-                  className="h-8 border-b-0 bg-transparent px-0"
+                  className="border-b-0 bg-transparent px-0"
                   wrapperClassName="shrink-0"
                 >
                   {BODY_MODES.map((mode) => (

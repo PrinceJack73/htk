@@ -422,7 +422,7 @@ export function TeamBundleDialog({
             className="inline-flex min-w-0"
           >
             <TabsList
-              className="h-8 border-b-0 bg-transparent px-0"
+              className="border-b-0 bg-transparent px-0"
               wrapperClassName="shrink-0"
             >
               <TabsTrigger

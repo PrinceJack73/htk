@@ -561,7 +561,7 @@ export function CaptureInspector({
         className="flex min-h-0 flex-1 flex-col"
       >
         <TabsList
-          className="h-9 shrink-0 gap-0 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3"
+          className="shrink-0 gap-0 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3"
           wrapperClassName="shrink-0"
         >
           <TabsTrigger value="overview" className="min-h-9 px-2.5 text-[12px]">
