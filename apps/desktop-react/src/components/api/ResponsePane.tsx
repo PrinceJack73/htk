@@ -1,14 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Braces,
   Check,
   Copy,
   Download,
   GitCompare,
-  List,
   Pencil,
   RefreshCw,
-  Tag,
 } from 'lucide-react';
 import type { ApiWorkspace } from '@/lib/use-api';
 import { bodyImpliedContentType } from '@/lib/api-model';
@@ -264,18 +261,12 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
               value={tab}
               onChange={(value) => setTab(value as ResponseTab)}
               options={[
-                { value: 'body', label: 'Body', icon: <Braces size={12} /> },
-                {
-                  value: 'headers',
-                  label: 'Headers',
-                  count: response.headers.length,
-                  icon: <List size={12} />,
-                },
+                { value: 'body', label: 'Body' },
+                { value: 'headers', label: 'Headers', count: response.headers.length },
                 {
                   value: 'trailers',
                   label: 'Trailers',
                   count: response.trailers.length || undefined,
-                  icon: <Tag size={12} />,
                 },
               ]}
               className="border-b-0"

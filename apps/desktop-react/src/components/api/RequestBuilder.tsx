@@ -1,23 +1,11 @@
 import { useMemo } from 'react';
 import {
-  Ban,
-  Binary,
-  Braces,
-  CheckCircle2,
   ChevronDown,
   Code2,
-  FileText,
   Info,
-  KeyRound,
-  List,
-  MessageSquare,
-  Paperclip,
   Plus,
   Save,
   Send,
-  Settings,
-  ShieldCheck,
-  SlidersHorizontal,
 } from 'lucide-react';
 import type { ApiWorkspace } from '@/lib/use-api';
 import {
@@ -46,12 +34,12 @@ import { SettingsTab } from './SettingsTab';
 import { TestsView } from './TestsView';
 import { Button, Label, Notice, UnderlineTabs } from './ui';
 
-const BODY_MODES: { value: BodyMode; label: string; icon: React.ReactNode }[] = [
-  { value: 'none', label: 'None', icon: <Ban size={12} /> },
-  { value: 'raw', label: 'Raw', icon: <FileText size={12} /> },
-  { value: 'json', label: 'JSON', icon: <Braces size={12} /> },
-  { value: 'base64', label: 'Base64', icon: <Binary size={12} /> },
-  { value: 'multipart', label: 'Multipart', icon: <Paperclip size={12} /> },
+const BODY_MODES: { value: BodyMode; label: string }[] = [
+  { value: 'none', label: 'None' },
+  { value: 'raw', label: 'Raw' },
+  { value: 'json', label: 'JSON' },
+  { value: 'base64', label: 'Base64' },
+  { value: 'multipart', label: 'Multipart' },
 ];
 
 function RequestBuilder({
@@ -130,30 +118,15 @@ function RequestBuilder({
             value: 'params',
             label: 'Params',
             count: request.params.length || undefined,
-            icon: <SlidersHorizontal size={12} />,
           },
         ]),
-    {
-      value: 'headers',
-      label: 'Headers',
-      count: request.headers.length || undefined,
-      icon: <List size={12} />,
-    },
-    {
-      value: 'body',
-      label: graphql ? 'Query' : 'Body',
-      icon: <FileText size={12} />,
-    },
-    ...(graphql ? [{ value: 'schema', label: 'Schema', icon: <ShieldCheck size={12} /> }] : []),
-    { value: 'auth', label: graphql ? 'Authorization' : 'Auth', icon: <KeyRound size={12} /> },
-    { value: 'tests', label: 'Tests', icon: <CheckCircle2 size={12} /> },
-    {
-      value: 'comments',
-      label: 'Comments',
-      count: request.comments.length || undefined,
-      icon: <MessageSquare size={12} />,
-    },
-    { value: 'settings', label: 'Settings', icon: <Settings size={12} /> },
+    { value: 'headers', label: 'Headers', count: request.headers.length || undefined },
+    { value: 'body', label: graphql ? 'Query' : 'Body' },
+    ...(graphql ? [{ value: 'schema', label: 'Schema' }] : []),
+    { value: 'auth', label: graphql ? 'Authorization' : 'Auth' },
+    { value: 'tests', label: 'Tests' },
+    { value: 'comments', label: 'Comments', count: request.comments.length || undefined },
+    { value: 'settings', label: 'Settings' },
   ];
 
   const setBodyMode = (mode: BodyMode) =>
@@ -360,7 +333,6 @@ function RequestBuilder({
                 value={request.body.mode}
                 onValueChange={(value) => setBodyMode(value as BodyMode)}
                 variant="underline"
-                icons="selected"
                 className="inline-flex max-w-full min-w-0"
               >
                 <TabsList
@@ -371,7 +343,6 @@ function RequestBuilder({
                     <TabsTrigger
                       key={mode.value}
                       value={mode.value}
-                      icon={mode.icon}
                       className="h-8 min-h-0 px-2 pb-0 pt-0 text-[11px]"
                     >
                       {mode.label}

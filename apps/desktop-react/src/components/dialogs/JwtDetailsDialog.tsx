@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Braces, FileJson, ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-react';
+import { ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-react';
 import {
   jwtSignatureStatus,
   parseJwt,
@@ -164,7 +164,6 @@ export function JwtDetailsDialog({
           value={tab}
           onValueChange={(value) => setTab(value as 'header' | 'payload')}
           variant="underline"
-          icons="selected"
           className="inline-flex max-w-full min-w-0"
         >
           <TabsList
@@ -173,14 +172,12 @@ export function JwtDetailsDialog({
           >
             <TabsTrigger
               value="header"
-              icon={<FileJson size={11} />}
               className="h-8 min-h-0 px-2 pb-0 pt-0 text-[12px] capitalize"
             >
               header
             </TabsTrigger>
             <TabsTrigger
               value="payload"
-              icon={<Braces size={11} />}
               className="h-8 min-h-0 px-2 pb-0 pt-0 text-[12px] capitalize"
             >
               payload

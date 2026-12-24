@@ -387,7 +387,7 @@ export function Segmented({
 }: {
   value: string;
   onChange: (value: string) => void;
-  options: { value: string; label: ReactNode; count?: number; icon?: ReactNode }[];
+  options: { value: string; label: ReactNode; count?: number }[];
   className?: string;
 }) {
   return (
@@ -395,7 +395,6 @@ export function Segmented({
       value={value}
       onValueChange={onChange}
       variant="underline"
-      icons="selected"
       className={cn('inline-flex max-w-full min-w-0', className)}
     >
       <TabsList
@@ -406,7 +405,6 @@ export function Segmented({
           <TabsTrigger
             key={option.value}
             value={option.value}
-            icon={option.icon}
             className="h-8 min-h-0 px-2 pb-0 pt-0 text-[11px]"
           >
             {option.label}
@@ -430,7 +428,7 @@ export function UnderlineTabs({
 }: {
   value: string;
   onChange: (value: string) => void;
-  options: { value: string; label: ReactNode; count?: number; icon?: ReactNode }[];
+  options: { value: string; label: ReactNode; count?: number }[];
   className?: string;
 }) {
   return (
@@ -438,7 +436,6 @@ export function UnderlineTabs({
       value={value}
       onValueChange={onChange}
       variant="underline"
-      icons="selected"
       className="inline-flex min-w-0 max-w-full"
     >
       <TabsList
@@ -452,7 +449,6 @@ export function UnderlineTabs({
           <TabsTrigger
             key={option.value}
             value={option.value}
-            icon={option.icon}
             className="h-9 min-h-0 px-2.5 pb-0 pt-0 text-[12px]"
           >
             {option.label}

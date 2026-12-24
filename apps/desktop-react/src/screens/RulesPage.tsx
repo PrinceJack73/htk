@@ -1,16 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Switch } from '@/components/motion/switch';
 import {
-  Braces,
   Check,
   ChevronDown,
   ChevronUp,
   CircleAlert,
   Download,
   FileJson,
-  Layers,
   ListFilter,
-  Pencil,
   Plus,
   RefreshCw,
   Save,
@@ -678,7 +675,7 @@ export function RulesPage({ daemon }: { daemon: DaemonState | null }) {
               label: 'Rules',
               icon: <ListFilter size={11} />,
             },
-            { value: 'mocks', label: 'Mocks', icon: <Layers size={11} /> },
+            { value: 'mocks', label: 'Mocks' },
           ]}
         />
         {panel === 'rules' ? (
@@ -686,8 +683,8 @@ export function RulesPage({ daemon }: { daemon: DaemonState | null }) {
             value={mode}
             onChange={switchMode}
             options={[
-              { value: 'editor', label: 'Editor', icon: <Pencil size={11} /> },
-              { value: 'json', label: 'JSON', icon: <Braces size={11} /> },
+              { value: 'editor', label: 'Editor' },
+              { value: 'json', label: 'JSON' },
             ]}
           />
         ) : null}

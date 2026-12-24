@@ -242,7 +242,6 @@ export function Segmented<T extends string>({
       value={value}
       onValueChange={(next) => onChange(next as T)}
       variant="underline"
-      icons="selected"
       className={cn('inline-flex max-w-full min-w-0', className)}
     >
       <TabsList

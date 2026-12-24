@@ -764,7 +764,7 @@ export function SettingsPage({
                           : 'border-[var(--htk-hairline)] text-[var(--htk-text-secondary)] hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]',
                       )}
                     >
-                      {option.icon}
+                      {active ? option.icon : null}
                       {option.label}
                     </button>
                   );

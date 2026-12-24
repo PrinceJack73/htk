@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Download, FolderOpen, Lock, Upload } from 'lucide-react';
+import { FolderOpen, Lock, Upload } from 'lucide-react';
 import type { ApiCollectionDocument } from '@shared/contract';
 import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import {
@@ -419,7 +419,6 @@ export function TeamBundleDialog({
             value={tab}
             onValueChange={(value) => setTab(value as BundleTab)}
             variant="underline"
-            icons="selected"
             className="inline-flex min-w-0"
           >
             <TabsList
@@ -428,14 +427,12 @@ export function TeamBundleDialog({
             >
               <TabsTrigger
                 value="export"
-                icon={<Upload size={11} />}
                 className="h-8 min-h-0 px-2 pb-0 pt-0 text-[12px]"
               >
                 Export bundle
               </TabsTrigger>
               <TabsTrigger
                 value="import"
-                icon={<Download size={11} />}
                 className="h-8 min-h-0 px-2 pb-0 pt-0 text-[12px]"
               >
                 Import bundle

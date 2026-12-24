@@ -1,15 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import {
-  ArrowDownToLine,
-  Binary,
-  ChevronDown,
-  ChevronRight,
-  Code2,
-  Copy,
-  Eye,
-  FileText,
-  Sparkles,
-} from 'lucide-react';
+import { ArrowDownToLine, ChevronDown, ChevronRight, Copy } from 'lucide-react';
 import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import {
   BODY_HEX_RENDER_LIMIT,
@@ -1018,7 +1008,6 @@ export function BodyViewer({
             value={mode}
             onValueChange={(value) => setMode(value as ViewMode)}
             variant="underline"
-            icons="selected"
             className="inline-flex min-w-0 max-w-full"
           >
             <TabsList
@@ -1029,7 +1018,6 @@ export function BodyViewer({
                 <TabsTrigger
                   key={item}
                   value={item}
-                  icon={item === 'pretty' ? <Sparkles size={11} /> : item === 'raw' ? <FileText size={11} /> : <Binary size={11} />}
                   className="h-7 min-h-0 px-1.5 pb-0 pt-0 font-mono text-[10px] font-medium capitalize"
                 >
                   {item}
@@ -1042,7 +1030,6 @@ export function BodyViewer({
               value={markupPreview ? 'preview' : 'source'}
               onValueChange={(value) => setMarkupPreview(value === 'preview')}
               variant="underline"
-              icons="selected"
               className="ml-1 inline-flex min-w-0 max-w-full"
             >
               <TabsList
@@ -1051,14 +1038,12 @@ export function BodyViewer({
               >
                 <TabsTrigger
                   value="source"
-                  icon={<Code2 size={11} />}
                   className="h-7 min-h-0 px-1.5 pb-0 pt-0 font-mono text-[10px]"
                 >
                   Source
                 </TabsTrigger>
                 <TabsTrigger
                   value="preview"
-                  icon={<Eye size={11} />}
                   className="h-7 min-h-0 px-1.5 pb-0 pt-0 font-mono text-[10px]"
                 >
                   Preview

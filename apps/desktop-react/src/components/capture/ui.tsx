@@ -181,7 +181,7 @@ export function Segmented<T extends string>({
   className,
 }: {
   value: T;
-  options: { value: T; label: ReactNode; title?: string; icon?: ReactNode }[];
+  options: { value: T; label: ReactNode; title?: string }[];
   onChange: (value: T) => void;
   className?: string;
 }) {
@@ -190,7 +190,6 @@ export function Segmented<T extends string>({
       value={value}
       onValueChange={(next) => onChange(next as T)}
       variant="underline"
-      icons="selected"
       className={cn('inline-flex max-w-full min-w-0', className)}
     >
       <TabsList
@@ -202,7 +201,6 @@ export function Segmented<T extends string>({
             key={option.value}
             value={option.value}
             title={option.title}
-            icon={option.icon}
             className="h-7 min-h-0 px-1.5 pb-0 pt-0 font-mono text-[10px] font-medium"
           >
             {option.label}
