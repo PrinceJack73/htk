@@ -8,6 +8,7 @@ import {
   type JwtToken,
   type JwtValidity,
 } from '@/lib/share';
+import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import { CopyButton, DialogShell, StatusLine } from './DialogShell';
 import { cn } from '@/lib/utils';
 
@@ -158,22 +159,31 @@ export function JwtDetailsDialog({
         </div>
       ) : null}
 
-      <div className="mt-3 flex items-center gap-4 border-b border-[var(--htk-hairline)]">
-        {(['header', 'payload'] as const).map((item) => (
-          <button
-            key={item}
-            type="button"
-            onClick={() => setTab(item)}
-            className={cn(
-              'border-b-2 px-1 pb-1.5 text-[12px] capitalize outline-none transition-colors',
-              tab === item
-                ? 'border-[var(--htk-signal)] text-[var(--htk-text-primary)]'
-                : 'border-transparent text-[var(--htk-text-tertiary)] hover:text-[var(--htk-text-primary)]',
-            )}
+      <div className="mt-3">
+        <Tabs
+          value={tab}
+          onValueChange={(value) => setTab(value as 'header' | 'payload')}
+          variant="underline"
+          className="inline-flex max-w-full min-w-0"
+        >
+          <TabsList
+            className="h-8 border-b border-[var(--htk-hairline)] bg-transparent px-0"
+            wrapperClassName="shrink-0"
           >
-            {item}
-          </button>
-        ))}
+            <TabsTrigger
+              value="header"
+              className="h-8 min-h-0 px-2 pb-0 pt-0 text-[12px] capitalize"
+            >
+              header
+            </TabsTrigger>
+            <TabsTrigger
+              value="payload"
+              className="h-8 min-h-0 px-2 pb-0 pt-0 text-[12px] capitalize"
+            >
+              payload
+            </TabsTrigger>
+          </TabsList>
+        </Tabs>
       </div>
 
       <div className="mt-3 grid gap-3 lg:grid-cols-[1fr_260px]">

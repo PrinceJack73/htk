@@ -1,5 +1,6 @@
 import { useEffect, type ReactNode } from 'react';
 import { X } from 'lucide-react';
+import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import { cn } from '@/lib/utils';
 
 export function Button({
@@ -389,33 +390,32 @@ export function Segmented({
   className?: string;
 }) {
   return (
-    <div
-      className={cn(
-        'inline-flex items-center gap-0.5 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-0.5',
-        className,
-      )}
+    <Tabs
+      value={value}
+      onValueChange={onChange}
+      variant="underline"
+      className={cn('inline-flex max-w-full min-w-0', className)}
     >
-      {options.map((option) => (
-        <button
-          key={option.value}
-          type="button"
-          onClick={() => onChange(option.value)}
-          className={cn(
-            'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] outline-none transition-colors',
-            value === option.value
-              ? 'bg-[var(--htk-raised)] text-[var(--htk-text-primary)]'
-              : 'text-[var(--htk-text-tertiary)] hover:text-[var(--htk-text-primary)]',
-          )}
-        >
-          {option.label}
-          {option.count != null ? (
-            <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
-              {option.count}
-            </span>
-          ) : null}
-        </button>
-      ))}
-    </div>
+      <TabsList
+        className="h-8 border-b border-[var(--htk-hairline)] bg-transparent px-0"
+        wrapperClassName="shrink-0"
+      >
+        {options.map((option) => (
+          <TabsTrigger
+            key={option.value}
+            value={option.value}
+            className="h-8 min-h-0 px-2 pb-0 pt-0 text-[11px]"
+          >
+            {option.label}
+            {option.count != null ? (
+              <span className="ml-1 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+                {option.count}
+              </span>
+            ) : null}
+          </TabsTrigger>
+        ))}
+      </TabsList>
+    </Tabs>
   );
 }
 
@@ -431,32 +431,34 @@ export function UnderlineTabs({
   className?: string;
 }) {
   return (
-    <div
-      className={cn(
-        'flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2',
-        className,
-      )}
+    <Tabs
+      value={value}
+      onValueChange={onChange}
+      variant="underline"
+      className="inline-flex min-w-0 max-w-full"
     >
-      {options.map((option) => (
-        <button
-          key={option.value}
-          type="button"
-          onClick={() => onChange(option.value)}
-          className={cn(
-            'relative inline-flex h-9 shrink-0 items-center gap-1 px-2.5 text-[12px] outline-none transition-colors',
-            value === option.value
-              ? 'text-[var(--htk-text-primary)] after:absolute after:inset-x-2 after:bottom-0 after:h-[2px] after:bg-[var(--htk-signal)]'
-              : 'text-[var(--htk-text-tertiary)] hover:text-[var(--htk-text-primary)]',
-          )}
-        >
-          {option.label}
-          {option.count != null ? (
-            <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
-              {option.count}
-            </span>
-          ) : null}
-        </button>
-      ))}
-    </div>
+      <TabsList
+        className={cn(
+          'h-9 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2',
+          className,
+        )}
+        wrapperClassName="shrink-0"
+      >
+        {options.map((option) => (
+          <TabsTrigger
+            key={option.value}
+            value={option.value}
+            className="h-9 min-h-0 px-2.5 pb-0 pt-0 text-[12px]"
+          >
+            {option.label}
+            {option.count != null ? (
+              <span className="ml-1 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+                {option.count}
+              </span>
+            ) : null}
+          </TabsTrigger>
+        ))}
+      </TabsList>
+    </Tabs>
   );
 }

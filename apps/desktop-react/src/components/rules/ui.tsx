@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { StatusDot } from '@/components/htk/StatusDot';
+import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import { cn } from '@/lib/utils';
 
 export const INPUT_CLASS =
@@ -242,31 +243,29 @@ export function Segmented<T extends string>({
   className?: string;
 }) {
   return (
-    <div
-      className={cn(
-        'inline-flex h-7 shrink-0 items-center rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-0.5',
-        className,
-      )}
+    <Tabs
+      value={value}
+      onValueChange={(next) => onChange(next as T)}
+      variant="underline"
+      className={cn('inline-flex max-w-full min-w-0', className)}
     >
-      {options.map((option) => (
-        <button
-          key={option.value}
-          type="button"
-          title={option.title}
-          aria-pressed={value === option.value}
-          onClick={() => onChange(option.value)}
-          className={cn(
-            'inline-flex h-6 items-center gap-1 rounded-[3px] px-2 text-[11px] outline-none transition-colors',
-            value === option.value
-              ? 'bg-[var(--htk-raised)] text-[var(--htk-text-primary)]'
-              : 'text-[var(--htk-text-tertiary)] hover:text-[var(--htk-text-primary)]',
-          )}
-        >
-          {option.icon}
-          {option.label}
-        </button>
-      ))}
-    </div>
+      <TabsList
+        className="h-8 border-b border-[var(--htk-hairline)] bg-transparent px-0"
+        wrapperClassName="shrink-0"
+      >
+        {options.map((option) => (
+          <TabsTrigger
+            key={option.value}
+            value={option.value}
+            title={option.title}
+            icon={option.icon}
+            className="h-8 min-h-0 px-2 pb-0 pt-0 text-[11px]"
+          >
+            {option.label}
+          </TabsTrigger>
+        ))}
+      </TabsList>
+    </Tabs>
   );
 }
 

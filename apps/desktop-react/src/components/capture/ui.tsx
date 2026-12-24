@@ -1,5 +1,6 @@
 import { useEffect, type ReactNode } from 'react';
 import { X } from 'lucide-react';
+import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import { Tooltip } from '@/components/motion/tooltip';
 import { cn } from '@/lib/utils';
 
@@ -185,35 +186,28 @@ export function Segmented<T extends string>({
   className?: string;
 }) {
   return (
-    <div
-      className={cn(
-        'inline-flex h-6 shrink-0 items-center gap-0.5 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-0.5',
-        className,
-      )}
-      role="tablist"
+    <Tabs
+      value={value}
+      onValueChange={(next) => onChange(next as T)}
+      variant="underline"
+      className={cn('inline-flex max-w-full min-w-0', className)}
     >
-      {options.map((option) => {
-        const active = option.value === value;
-        return (
-          <button
+      <TabsList
+        className="h-7 border-b border-[var(--htk-hairline)] bg-transparent px-0"
+        wrapperClassName="shrink-0"
+      >
+        {options.map((option) => (
+          <TabsTrigger
             key={option.value}
-            type="button"
-            role="tab"
-            aria-selected={active}
+            value={option.value}
             title={option.title}
-            onClick={() => onChange(option.value)}
-            className={cn(
-              'inline-flex h-[18px] items-center rounded-[3px] px-1.5 font-mono text-[10px] font-medium outline-none transition-colors',
-              active
-                ? 'bg-[var(--htk-signal-dim)] text-[var(--htk-signal)]'
-                : 'text-[var(--htk-text-tertiary)] hover:text-[var(--htk-text-primary)]',
-            )}
+            className="h-7 min-h-0 px-1.5 pb-0 pt-0 font-mono text-[10px] font-medium"
           >
             {option.label}
-          </button>
-        );
-      })}
-    </div>
+          </TabsTrigger>
+        ))}
+      </TabsList>
+    </Tabs>
   );
 }
 

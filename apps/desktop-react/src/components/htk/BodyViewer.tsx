@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowDownToLine, ChevronDown, ChevronRight, Copy } from 'lucide-react';
+import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import {
   BODY_HEX_RENDER_LIMIT,
   BODY_JSON_TREE_LIMIT,
@@ -1003,50 +1004,52 @@ export function BodyViewer({
           </span>
         </div>
         <div className="mt-2 flex min-w-0 items-center gap-1">
-          <div className="flex items-center gap-0.5 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-0.5">
-            {(['pretty', 'raw', 'hex'] as ViewMode[]).map((item) => (
-              <button
-                key={item}
-                type="button"
-                onClick={() => setMode(item)}
-                className={cn(
-                  'h-[20px] rounded-[3px] px-1.5 font-mono text-[10px] font-medium capitalize outline-none transition-colors',
-                  mode === item
-                    ? 'bg-[var(--htk-signal-dim)] text-[var(--htk-signal)]'
-                    : 'text-[var(--htk-text-tertiary)] hover:text-[var(--htk-text-primary)]',
-                )}
-              >
-                {item}
-              </button>
-            ))}
-          </div>
+          <Tabs
+            value={mode}
+            onValueChange={(value) => setMode(value as ViewMode)}
+            variant="underline"
+            className="inline-flex min-w-0 max-w-full"
+          >
+            <TabsList
+              className="h-7 border-b border-[var(--htk-hairline)] bg-transparent px-0"
+              wrapperClassName="shrink-0"
+            >
+              {(['pretty', 'raw', 'hex'] as ViewMode[]).map((item) => (
+                <TabsTrigger
+                  key={item}
+                  value={item}
+                  className="h-7 min-h-0 px-1.5 pb-0 pt-0 font-mono text-[10px] font-medium capitalize"
+                >
+                  {item}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+          </Tabs>
           {mode === 'pretty' && (kind === 'html' || kind === 'xml') ? (
-            <div className="ml-1 flex items-center gap-0.5 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-0.5">
-              <button
-                type="button"
-                onClick={() => setMarkupPreview(false)}
-                className={cn(
-                  'h-[20px] rounded-[3px] px-1.5 font-mono text-[10px] outline-none',
-                  !markupPreview
-                    ? 'bg-[var(--htk-raised)] text-[var(--htk-text-primary)]'
-                    : 'text-[var(--htk-text-tertiary)] hover:text-[var(--htk-text-primary)]',
-                )}
+            <Tabs
+              value={markupPreview ? 'preview' : 'source'}
+              onValueChange={(value) => setMarkupPreview(value === 'preview')}
+              variant="underline"
+              className="ml-1 inline-flex min-w-0 max-w-full"
+            >
+              <TabsList
+                className="h-7 border-b border-[var(--htk-hairline)] bg-transparent px-0"
+                wrapperClassName="shrink-0"
               >
-                Source
-              </button>
-              <button
-                type="button"
-                onClick={() => setMarkupPreview(true)}
-                className={cn(
-                  'h-[20px] rounded-[3px] px-1.5 font-mono text-[10px] outline-none',
-                  markupPreview
-                    ? 'bg-[var(--htk-raised)] text-[var(--htk-text-primary)]'
-                    : 'text-[var(--htk-text-tertiary)] hover:text-[var(--htk-text-primary)]',
-                )}
-              >
-                Preview
-              </button>
-            </div>
+                <TabsTrigger
+                  value="source"
+                  className="h-7 min-h-0 px-1.5 pb-0 pt-0 font-mono text-[10px]"
+                >
+                  Source
+                </TabsTrigger>
+                <TabsTrigger
+                  value="preview"
+                  className="h-7 min-h-0 px-1.5 pb-0 pt-0 font-mono text-[10px]"
+                >
+                  Preview
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
           ) : null}
           <div className="ml-auto flex shrink-0 items-center gap-1.5">
             {copied ? (

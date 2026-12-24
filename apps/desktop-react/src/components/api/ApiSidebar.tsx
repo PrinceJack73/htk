@@ -29,6 +29,7 @@ import {
   type CollectionModel,
   type RequestModel,
 } from '@/lib/api-model';
+import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import { MethodPill } from '@/components/htk/MethodPill';
 import { StatusDot } from '@/components/htk/StatusDot';
 import { formatClock, formatDuration, statusTone } from '@/lib/format';
@@ -435,39 +436,45 @@ export function ApiSidebar({
         </button>
       </div>
 
-      <div className="flex shrink-0 items-center gap-0.5 border-b border-[var(--htk-hairline)] px-2">
-        {(
-          [
-            { value: 'collections', label: 'Collections', icon: <Layers size={11} /> },
-            {
-              value: 'history',
-              label: 'History',
-              icon: <History size={11} />,
-              count: workspace.historyTotal || undefined,
-            },
-            { value: 'runner', label: 'Runner', icon: <Send size={11} /> },
-          ] as const
-        ).map((tab) => (
-          <button
-            key={tab.value}
-            type="button"
-            onClick={() => setSidebarTab(tab.value)}
-            className={cn(
-              'relative inline-flex h-8 items-center gap-1.5 px-2 text-[11px] outline-none',
-              sidebarTab === tab.value
-                ? 'text-[var(--htk-text-primary)] after:absolute after:inset-x-1.5 after:bottom-0 after:h-[2px] after:bg-[var(--htk-signal)]'
-                : 'text-[var(--htk-text-tertiary)] hover:text-[var(--htk-text-primary)]',
-            )}
+      <div className="shrink-0 px-2">
+        <Tabs
+          value={sidebarTab}
+          onValueChange={(value) => setSidebarTab(value as SidebarTab)}
+          variant="underline"
+          className="w-full min-w-0"
+        >
+          <TabsList
+            className="h-8 w-full border-b border-[var(--htk-hairline)] bg-transparent px-0"
+            wrapperClassName="shrink-0"
           >
-            {tab.icon}
-            {tab.label}
-            {'count' in tab && tab.count ? (
-              <span className="font-mono text-[9px] text-[var(--htk-text-tertiary)]">
-                {tab.count}
-              </span>
-            ) : null}
-          </button>
-        ))}
+            <TabsTrigger
+              value="collections"
+              icon={<Layers size={11} />}
+              className="h-8 min-h-0 px-1.5 pb-0 pt-0 text-[11px]"
+            >
+              Collections
+            </TabsTrigger>
+            <TabsTrigger
+              value="history"
+              icon={<History size={11} />}
+              className="h-8 min-h-0 px-1.5 pb-0 pt-0 text-[11px]"
+            >
+              History
+              {workspace.historyTotal ? (
+                <span className="ml-1 font-mono text-[9px] text-[var(--htk-text-tertiary)]">
+                  {workspace.historyTotal}
+                </span>
+              ) : null}
+            </TabsTrigger>
+            <TabsTrigger
+              value="runner"
+              icon={<Send size={11} />}
+              className="h-8 min-h-0 px-1.5 pb-0 pt-0 text-[11px]"
+            >
+              Runner
+            </TabsTrigger>
+          </TabsList>
+        </Tabs>
       </div>
 
       {!connected ? (

@@ -20,6 +20,7 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from '@/components/motion/dropdown-menu';
+import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import { CodeEditor } from '@/components/htk/CodeEditor';
 import { KeyValueEditor } from '@/components/htk/KeyValueEditor';
 import { methodTone } from '@/lib/format';
@@ -327,22 +328,28 @@ function RequestBuilder({
           </div>
         ) : (
           <div className="flex h-full min-h-0 flex-col">
-            <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3 py-1">
-              {BODY_MODES.map((mode) => (
-                <button
-                  key={mode.value}
-                  type="button"
-                  onClick={() => setBodyMode(mode.value)}
-                  className={cn(
-                    'h-6 rounded px-2 text-[11px] outline-none transition-colors',
-                    request.body.mode === mode.value
-                      ? 'border border-[var(--htk-border-strong)] bg-[var(--htk-raised)] text-[var(--htk-text-primary)]'
-                      : 'border border-transparent text-[var(--htk-text-tertiary)] hover:text-[var(--htk-text-primary)]',
-                  )}
+            <div className="flex shrink-0 items-center border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3">
+              <Tabs
+                value={request.body.mode}
+                onValueChange={(value) => setBodyMode(value as BodyMode)}
+                variant="underline"
+                className="inline-flex max-w-full min-w-0"
+              >
+                <TabsList
+                  className="h-8 border-b-0 bg-transparent px-0"
+                  wrapperClassName="shrink-0"
                 >
-                  {mode.label}
-                </button>
-              ))}
+                  {BODY_MODES.map((mode) => (
+                    <TabsTrigger
+                      key={mode.value}
+                      value={mode.value}
+                      className="h-8 min-h-0 px-2 pb-0 pt-0 text-[11px]"
+                    >
+                      {mode.label}
+                    </TabsTrigger>
+                  ))}
+                </TabsList>
+              </Tabs>
             </div>
             {request.body.mode === 'none' ? (
               <div className="flex flex-1 flex-col items-center justify-center gap-1 p-8 text-center">

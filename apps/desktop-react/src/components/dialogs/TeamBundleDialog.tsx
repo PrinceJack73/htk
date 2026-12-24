@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { FolderOpen, Lock, Upload } from 'lucide-react';
 import type { ApiCollectionDocument } from '@shared/contract';
+import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import {
   TeamBundleException,
   TeamShareException,
@@ -413,23 +414,32 @@ export function TeamBundleDialog({
       onClose={onClose}
       widthClass="w-full max-w-[760px]"
       footer={
-        <div className="flex items-center gap-4 border-b-0">
-          {(['export', 'import'] as const).map((item) => (
-            <button
-              key={item}
-              type="button"
-              onClick={() => setTab(item)}
-              className={cn(
-                'border-b-2 px-1 pb-1 text-[12px] capitalize outline-none transition-colors',
-                tab === item
-                  ? 'border-[var(--htk-signal)] text-[var(--htk-text-primary)]'
-                  : 'border-transparent text-[var(--htk-text-tertiary)] hover:text-[var(--htk-text-primary)]',
-              )}
+        <div className="flex min-w-0 flex-1 items-center gap-4 border-b-0">
+          <Tabs
+            value={tab}
+            onValueChange={(value) => setTab(value as BundleTab)}
+            variant="underline"
+            className="inline-flex min-w-0"
+          >
+            <TabsList
+              className="h-8 border-b-0 bg-transparent px-0"
+              wrapperClassName="shrink-0"
             >
-              {item === 'export' ? 'Export bundle' : 'Import bundle'}
-            </button>
-          ))}
-          <span className="ml-auto text-[11px] text-[var(--htk-text-tertiary)]">
+              <TabsTrigger
+                value="export"
+                className="h-8 min-h-0 px-2 pb-0 pt-0 text-[12px]"
+              >
+                Export bundle
+              </TabsTrigger>
+              <TabsTrigger
+                value="import"
+                className="h-8 min-h-0 px-2 pb-0 pt-0 text-[12px]"
+              >
+                Import bundle
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
+          <span className="ml-auto min-w-0 truncate text-[11px] text-[var(--htk-text-tertiary)]">
             Passphrases never leave this machine and are never part of a share link.
           </span>
         </div>
