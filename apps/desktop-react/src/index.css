@@ -422,3 +422,16 @@
     transform: scale(0.97);
   }
 }
+
+/* BeUI dropdown/menu hover: match the selected left-rail button — a primary
+   dim fill with the primary icon/label centered inside it. */
+[data-menu-item][data-highlighted] {
+  color: var(--htk-signal);
+}
+[data-menu-item][data-highlighted] span,
+[data-menu-item][data-highlighted] svg {
+  color: var(--htk-signal) !important;
+}
+[data-menu-item][data-highlighted] span[style*="color"] {
+  color: var(--htk-signal) !important;
+}

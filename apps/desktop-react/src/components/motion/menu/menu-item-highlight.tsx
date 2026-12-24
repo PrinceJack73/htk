@@ -33,7 +33,9 @@ export function MenuItemHighlight({
       layoutId={layoutId}
       className={cn(
         "absolute inset-0 -z-10 rounded-lg",
-        tone === "destructive" ? "bg-destructive/10" : "bg-foreground/[0.07]",
+        tone === "destructive"
+          ? "bg-destructive/10"
+          : "bg-[var(--htk-signal-dim)]",
       )}
       transition={reduce || instant ? { duration: 0 } : SPRING_LAYOUT}
     />
