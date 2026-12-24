@@ -375,5 +375,50 @@
   &::-webkit-scrollbar {
     display: none;
   }
-  scrollbar-width: none;
+    scrollbar-width: none;
+}
+/*
+ ---break---
+ */
+@utility mask-radial-fade {
+    mask-image: radial-gradient(ellipse at center, black 40%, transparent 75%);
+}
+/*
+ ---break---
+ */
+@utility mask-b-fade {
+    mask-image: linear-gradient(to bottom, black 60%, transparent);
+}
+/*
+ ---break---
+ */
+@utility glass {
+    background: var(--glass-bg);
+    backdrop-filter: blur(20px) saturate(160%);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 1px 0 0 rgb(255 255 255 / 0.06) inset, 0 24px 60px -24px rgb(0 0 0 / 0.45);
+}
+/*
+ ---break---
+ */
+@utility glass-strong {
+    background: var(--glass-strong-bg);
+    backdrop-filter: blur(16px);
+}
+/*
+ ---break---
+ */
+@utility glass-thin {
+    background: var(--glass-thin-bg);
+    backdrop-filter: blur(12px);
+    border: 1px solid var(--glass-border);
+}
+/*
+ ---break---
+ */
+@utility press {
+    transition: transform 120ms var(--ease-out);
+  &:active {
+    transform: scale(0.97);
+  }
 }

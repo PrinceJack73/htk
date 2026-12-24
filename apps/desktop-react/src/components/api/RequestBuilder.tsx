@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 import {
+  ChevronDown,
   Code2,
   Info,
   Plus,
@@ -12,8 +13,16 @@ import {
   type BodyMode,
   type RequestModel,
 } from '@/lib/api-model';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from '@/components/motion/dropdown-menu';
 import { CodeEditor } from '@/components/htk/CodeEditor';
 import { KeyValueEditor } from '@/components/htk/KeyValueEditor';
+import { methodTone } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { AuthTab } from './AuthTab';
 import { CommentsTab } from './CommentsTab';
@@ -133,20 +142,46 @@ function RequestBuilder({
             GQL
           </span>
         ) : (
-          <select
-            value={request.method}
-            onChange={(event) =>
-              update((current) => ({ ...current, method: event.target.value }))
-            }
-            className="h-8 shrink-0 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-1.5 font-mono text-[11px] font-medium text-[var(--htk-text-primary)] outline-none focus:border-[var(--htk-border-strong)]"
-            aria-label="Request method"
-          >
-            {methodOptions.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
+          <DropdownMenu>
+            <DropdownMenuTrigger>
+              <button
+                type="button"
+                aria-label="Request method"
+                className="group inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-2 font-mono text-[11px] font-medium outline-none transition-colors hover:bg-[var(--htk-raised)] focus-visible:border-[var(--htk-border-strong)]"
+              >
+                <span style={{ color: methodTone(request.method) }}>
+                  {request.method}
+                </span>
+                <ChevronDown
+                  size={11}
+                  aria-hidden="true"
+                  className="text-[var(--htk-text-tertiary)] transition-transform duration-200 group-data-[state=open]:rotate-180"
+                />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent className="w-40" align="start" sideOffset={6}>
+              <DropdownMenuRadioGroup
+                value={request.method}
+                onValueChange={(method) =>
+                  update((current) => ({ ...current, method }))
+                }
+              >
+                {methodOptions.map((option) => (
+                  <DropdownMenuRadioItem
+                    key={option.value}
+                    value={option.value}
+                    closeOnSelect
+                    textValue={option.label}
+                    className="font-mono text-[11px]"
+                  >
+                    <span style={{ color: methodTone(option.value) }}>
+                      {option.label}
+                    </span>
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
         )}
         <input
           value={request.url}
