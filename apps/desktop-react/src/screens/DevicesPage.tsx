@@ -21,6 +21,25 @@ import { cn } from '@/lib/utils';
 
 export const defaultRemoteListen = '0.0.0.0:8091';
 
+/** Mounts hidden so BeUI's swarm clocks in from zero, then replays per link. */
+function PairingQrCode({ value }: { value: string }) {
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setShown(true), 40);
+    return () => window.clearTimeout(timer);
+  }, []);
+  return (
+    <AnimatedQrCode
+      value={value}
+      shown={shown}
+      variant="swarm"
+      size={176}
+      ink="#10131A"
+      paper="#FFFFFF"
+    />
+  );
+}
+
 export interface DevicesPageProps {
   connected?: boolean;
   daemon?: DaemonState | null;
@@ -633,14 +652,7 @@ export function DevicesPage({ connected: connectedProp, daemon, now }: DevicesPa
                   )}
                 >
                   {link ? (
-                    <AnimatedQrCode
-                      value={link}
-                      shown
-                      variant="swarm"
-                      size={176}
-                      ink="#10131A"
-                      paper="#FFFFFF"
-                    />
+                    <PairingQrCode key={link} value={link} />
                   ) : (
                     <div className="flex h-[176px] w-[176px] items-center justify-center text-center text-[12px] text-[#10131A]">
                       QR unavailable
