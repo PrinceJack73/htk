@@ -1,0 +1,285 @@
+import {
+  newId,
+  makeNewRequest,
+  newCollectionModel,
+  type ApiAuthModel,
+  type ApiItemModel,
+  type CollectionModel,
+  type KeyValue,
+  type MultipartFieldModel,
+  type RequestBodyModel,
+  type RequestModel,
+  type RequestSettingsModel,
+} from '../../api-model';
+
+export function asMap(value: unknown): Record<string, any> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, any>)
+    : {};
+}
+
+export function asList(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+export function asString(value: unknown, fallback = ''): string {
+  if (typeof value === 'string') return value;
+  if (value == null) return fallback;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return fallback;
+}
+
+export function asBool(value: unknown, fallback = false): boolean {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  if (typeof value === 'string') {
+    const lower = value.toLowerCase();
+    if (lower === 'true' || lower === '1' || lower === 'yes') return true;
+    if (lower === 'false' || lower === '0' || lower === 'no') return false;
+  }
+  return fallback;
+}
+
+export function optionalBool(value: unknown): boolean | null {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase();
+    if (lower === 'true' || lower === 'yes' || lower === '1') return true;
+    if (lower === 'false' || lower === 'no' || lower === '0') return false;
+  }
+  return null;
+}
+
+export function optionalInt(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.trunc(value);
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number.parseInt(value.trim(), 10);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+export function optionalNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number.parseFloat(value.trim());
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+export function stringify(value: unknown): string {
+  if (value == null) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+export function makeImportedCollection(
+  name: string,
+  items: ApiItemModel[] = [],
+  options?: {
+    variables?: KeyValue[];
+    auth?: ApiAuthModel;
+    id?: string;
+  },
+): CollectionModel {
+  const base = newCollectionModel(name);
+  return {
+    ...base,
+    name,
+    items,
+    variables: options?.variables ?? [],
+    ...(options?.auth ? { auth: options.auth } : {}),
+    raw: {
+      version: 3,
+      id: options?.id ?? base.raw.id ?? newId('col'),
+    },
+  };
+}
+
+export function emptyMultipartField(init?: Partial<MultipartFieldModel>): MultipartFieldModel {
+  return {
+    id: init?.id ?? newId('mp'),
+    name: init?.name ?? '',
+    value: init?.value ?? '',
+    path: init?.path ?? '',
+    filename: init?.filename ?? '',
+    contentType: init?.contentType ?? '',
+    isFile: init?.isFile ?? false,
+    enabled: init?.enabled ?? true,
+  };
+}
+
+export function bodyNone(): RequestBodyModel {
+  return {
+    mode: 'none',
+    text: '',
+    base64: '',
+    multipart: [],
+    graphqlVariables: '',
+    persistedQueryId: '',
+    operationName: '',
+  };
+}
+
+export function bodyJson(text: string): RequestBodyModel {
+  return { ...bodyNone(), mode: 'json', text };
+}
+
+export function bodyRaw(text: string): RequestBodyModel {
+  return { ...bodyNone(), mode: 'raw', text };
+}
+
+export function bodyBase64(base64: string): RequestBodyModel {
+  return { ...bodyNone(), mode: 'base64', base64 };
+}
+
+export function bodyMultipart(fields: MultipartFieldModel[]): RequestBodyModel {
+  return { ...bodyNone(), mode: 'multipart', multipart: fields };
+}
+
+export function bodyGraphql(
+  query: string,
+  variables = '',
+  options?: { operationName?: string; persistedQueryId?: string },
+): RequestBodyModel {
+  return {
+    ...bodyNone(),
+    mode: 'graphql',
+    text: query,
+    graphqlVariables: variables,
+    operationName: options?.operationName ?? '',
+    persistedQueryId: options?.persistedQueryId ?? '',
+  };
+}
+
+export function makeAuth(
+  partial?: Partial<ApiAuthModel>,
+): ApiAuthModel {
+  return {
+    type: 'none',
+    username: '',
+    password: '',
+    token: '',
+    apiKeyName: '',
+    apiKeyValue: '',
+    apiKeyInHeader: true,
+    oauthTokenUrl: '',
+    oauthClientId: '',
+    oauthClientSecret: '',
+    oauthScope: '',
+    oauthGrant: 'clientCredentials',
+    oauthRefreshToken: '',
+    oauthLastRefreshAt: null,
+    oauthAccessTokenExpiresAt: null,
+    ...partial,
+  };
+}
+
+export function makeImportedRequest(init: {
+  id?: string;
+  name: string;
+  method?: string;
+  url: string;
+  headers?: KeyValue[];
+  params?: KeyValue[];
+  body?: RequestBodyModel;
+  settings?: Partial<RequestSettingsModel>;
+  auth?: ApiAuthModel;
+  variables?: KeyValue[];
+  graphqlSchemaUrl?: string;
+}): RequestModel {
+  const base = makeNewRequest(init.name, {
+    method: (init.method || 'GET').toUpperCase(),
+    url: init.url,
+  });
+  return {
+    ...base,
+    id: init.id ?? base.id,
+    headers: init.headers ?? [],
+    params: init.params ?? [],
+    body: init.body ?? bodyNone(),
+    settings: { ...base.settings, ...(init.settings ?? {}) },
+    auth: init.auth ?? makeAuth({ type: 'inherit' }),
+    variables: init.variables ?? [],
+    ...(init.graphqlSchemaUrl
+      ? { graphqlSchemaUrl: init.graphqlSchemaUrl }
+      : {}),
+  };
+}
+
+export function fallbackRequestName(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return 'New request';
+  try {
+    const parsed = new URL(trimmed.replace(/\{\{[^}]+\}\}/g, 'placeholder'));
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length) return segments[segments.length - 1];
+    if (parsed.hostname) return parsed.hostname;
+  } catch {
+    // Fall through.
+  }
+  return trimmed;
+}
+
+export class ImportWarningLog {
+  private items: string[] = [];
+  private seen = new Set<string>();
+  private dropped = 0;
+  private max: number;
+  constructor(max = 200) {
+    this.max = max;
+  }
+  add(message: string) {
+    if (this.seen.has(message)) return;
+    this.seen.add(message);
+    if (this.items.length >= this.max) {
+      this.dropped++;
+      return;
+    }
+    this.items.push(message);
+  }
+  finish(): string[] {
+    if (this.dropped === 0) return [...this.items];
+    return [...this.items, `${this.dropped} further warnings were dropped.`];
+  }
+}
+
+export const HTTP_METHODS = new Set([
+  'get',
+  'put',
+  'post',
+  'delete',
+  'options',
+  'head',
+  'patch',
+  'trace',
+]);
+
+export function makeNewIdSafe(prefix: string): string {
+  return newId(prefix);
+}
+
+export function ensureHeader(
+  headers: KeyValue[],
+  name: string,
+  value: string,
+) {
+  if (headers.some((header) => header.key.trim().toLowerCase() === name.toLowerCase())) {
+    return;
+  }
+  headers.push({ id: newId('kv'), key: name, value, enabled: true });
+}
+
+export function findHeader(headers: KeyValue[], name: string): string {
+  const match = headers.find(
+    (header) => header.key.toLowerCase() === name.toLowerCase(),
+  );
+  return match?.value ?? '';
+}

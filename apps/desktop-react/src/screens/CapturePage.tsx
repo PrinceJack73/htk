@@ -1,211 +1,332 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
-  ArrowDownToLine,
+  Bookmark,
   ChevronDown,
   Copy,
   FilterX,
   Globe,
+  Play,
+  Plus,
+  RefreshCw,
   Search,
+  Send,
+  Trash2,
+  X,
 } from 'lucide-react';
-import type {
-  DaemonState,
-  ExchangeRow,
-  Header,
-} from '@shared/contract';
-import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
-import { Tooltip } from '@/components/motion/tooltip';
-import { BodyViewer } from '@/components/htk/BodyViewer';
+import type { AppInfo, DaemonState, ExchangeRow } from '@shared/contract';
 import { Hairline } from '@/components/htk/Hairline';
-import { MethodPill } from '@/components/htk/MethodPill';
 import { StatusDot } from '@/components/htk/StatusDot';
-import type { CaptureWorkspace } from '@/lib/use-capture';
+import { CaptureRow } from '@/components/capture/CaptureRow';
+import { CaptureInspector, type CapturedApiDraft } from '@/components/capture/Inspector';
+import { SessionsDialog } from '@/components/capture/SessionsDialog';
 import {
-  formatBytes,
-  formatClock,
-  formatDuration,
-  formatTime,
-  headerValue,
-  splitUrl,
-  statusTone,
-} from '@/lib/format';
+  ActionButton,
+  CaptureDialog,
+  EmptyState,
+  InlineError,
+  InlineNote,
+  SectionLabel,
+  inputClass,
+} from '@/components/capture/ui';
+import { useBlobCache } from '@/components/capture/useBlobCache';
+import {
+  EMPTY_CAPTURE_FILTER,
+  METHOD_FILTERS,
+  STATUS_FILTERS,
+  annotationKey,
+  captureFilterSummary,
+  filterExchanges,
+  isAnnotationEmpty,
+  isCaptureFilterActive,
+  methodFilterLabel,
+  normalizeTag,
+  parseAnnotationsDocument,
+  parseSavedViews,
+  pruneInvalidTags,
+  serializeAnnotationsDocument,
+  serializeSavedViews,
+  sessionTagKeys,
+  statusFilterLabel,
+  statusFilterSample,
+  tagCountsForSession,
+  tagsByExchangeId,
+  type CaptureFilterState,
+  type ExchangeAnnotation,
+  type SavedView,
+} from '@/lib/capture-filter';
+import {
+  buildCurlCommand,
+  headersToRecord,
+  parseJarCookies,
+  steppedSelection,
+  withJarCookieHeader,
+} from '@/lib/capture-request';
+import { parseProtoSchema, type ProtoSchema } from '@/lib/capture-proto';
+import type { CaptureWorkspace } from '@/lib/use-capture';
+import { formatBytes, splitUrl, statusTone } from '@/lib/format';
 import { cn } from '@/lib/utils';
 
-type InspectorTab = 'body' | 'headers' | 'overview';
+export type { CapturedApiDraft };
 
-function HeaderTable({ headers }: { headers: Header[] }) {
-  if (headers.length === 0) {
-    return (
-      <div className="p-4 text-[12px] text-[var(--htk-text-tertiary)]">
-        No headers captured.
-      </div>
-    );
-  }
-  return (
-    <div className="divide-y divide-[var(--htk-hairline)]">
-      {headers.map((header, index) => (
-        <div
-          key={`${header.name}-${index}`}
-          className="grid grid-cols-[minmax(120px,32%)_1fr] gap-3 px-3 py-1.5"
-        >
-          <span className="htk-data break-all text-[var(--htk-info)]">
-            {header.name}
-            {header.sensitive ? (
-              <span className="ml-1.5 rounded bg-[var(--htk-warn)]/15 px-1 font-sans text-[9px] uppercase text-[var(--htk-warn)]">
-                redacted
-              </span>
-            ) : null}
-          </span>
-          <span className="htk-data break-all text-[var(--htk-text-primary)]">
-            {header.value}
-          </span>
-        </div>
-      ))}
-    </div>
-  );
+export interface CapturePageProps {
+  workspace: CaptureWorkspace;
+  daemon: DaemonState | null;
+  /** Optional bridge to the API client page for the "Send to API" action. */
+  onSendToApi?: (draft: CapturedApiDraft) => void | Promise<void>;
+  /** Increment to open the sessions overlay from the command palette. */
+  openSessionsSignal?: number;
+  /** Keeps the shell informed about the selected exchange. */
+  onSelectionChange?: (row: ExchangeRow | null) => void;
 }
 
-function CaptureRow({
-  row,
-  selected,
-  onSelect,
-}: {
+interface CaptureRowMenu {
   row: ExchangeRow;
-  selected: boolean;
-  onSelect: () => void;
-}) {
-  const parts = splitUrl(row.url);
-  return (
-    <button
-      type="button"
-      onClick={onSelect}
-      className={cn(
-        'group relative flex h-7 w-full items-center gap-2 border-b border-[var(--htk-hairline)] px-2 text-left outline-none transition-colors duration-75',
-        selected
-          ? 'bg-[var(--htk-raised)]'
-          : 'bg-transparent hover:bg-[color-mix(in_srgb,var(--htk-raised)_60%,transparent)] focus-visible:bg-[var(--htk-raised)]',
-      )}
-    >
-      {selected ? (
-        <span className="absolute inset-y-0 left-0 w-[2px] bg-[var(--htk-signal)]" />
-      ) : null}
-      <span className="htk-numeric w-[86px] shrink-0 text-[var(--htk-text-tertiary)]">
-        {formatClock(row.startedAtUnixMs)}
-      </span>
-      <span className="w-[48px] shrink-0">
-        <MethodPill method={row.method} />
-      </span>
-      <span
-        className="htk-numeric w-[42px] shrink-0"
-        style={{ color: statusTone(row.status) }}
-      >
-        {row.status || '—'}
-      </span>
-      <span className="htk-data flex min-w-0 flex-1 items-baseline gap-0 truncate">
-        <span className="shrink-0 text-[var(--htk-text-primary)]">
-          {parts.host || '(pending)'}
-        </span>
-        <span className="truncate text-[var(--htk-text-tertiary)]">
-          {parts.path}
-        </span>
-      </span>
-      <span className="htk-numeric w-[54px] shrink-0 text-right text-[var(--htk-text-secondary)]">
-        {row.responseBodyBytes ? formatBytes(row.responseBodyBytes) : '—'}
-      </span>
-      <span className="htk-numeric w-[62px] shrink-0 text-right text-[var(--htk-text-secondary)]">
-        {row.durationMs ? formatDuration(row.durationMs) : '—'}
-      </span>
-    </button>
-  );
+  x: number;
+  y: number;
+}
+
+function describeError(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message.replace(/^Error invoking remote method '[^']+': /, '');
+  }
+  return String(error);
 }
 
 export function CapturePage({
   workspace,
   daemon,
-}: {
-  workspace: CaptureWorkspace;
-  daemon: DaemonState | null;
-}) {
+  onSendToApi,
+  openSessionsSignal,
+  onSelectionChange,
+}: CapturePageProps) {
   const [query, setQuery] = useState('');
-  const [method, setMethod] = useState('');
-  const [statusClass, setStatusClass] = useState('');
+  const [filter, setFilter] = useState<CaptureFilterState>({
+    ...EMPTY_CAPTURE_FILTER,
+    tags: [],
+  });
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [tab, setTab] = useState<InspectorTab>('body');
-  const [bodySide, setBodySide] = useState<'response' | 'request'>('response');
-  const [blobCache, setBlobCache] = useState<
-    Record<string, { base64?: string; error?: string; loading?: boolean }>
-  >({});
+  const [views, setViews] = useState<SavedView[]>([]);
+  const [viewsOpen, setViewsOpen] = useState(false);
+  const [viewsError, setViewsError] = useState<string | null>(null);
+  const [viewName, setViewName] = useState('');
+  const [sessionsOpen, setSessionsOpen] = useState(false);
+  const [annotations, setAnnotations] = useState<Record<string, ExchangeAnnotation>>({});
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const [protoSource, setProtoSource] = useState('');
+  const [protoMessage, setProtoMessage] = useState('');
+  const [protoSchema, setProtoSchema] = useState<ProtoSchema | null>(null);
+  const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [rowMessage, setRowMessage] = useState<{ text: string; error: boolean } | null>(null);
+  const [jumpValue, setJumpValue] = useState('');
+  const [jumpError, setJumpError] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<CaptureRowMenu | null>(null);
+  const [pendingRevealId, setPendingRevealId] = useState<string | null>(null);
+
   const listRef = useRef<HTMLDivElement>(null);
+  const rowMessageTimer = useRef<number | null>(null);
+  const annotationsRef = useRef<Record<string, ExchangeAnnotation>>({});
+  annotationsRef.current = annotations;
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const filterRef = useRef(filter);
+  filterRef.current = filter;
 
-  const filtered = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    return workspace.rows.filter((row) => {
-      if (method && row.method.toUpperCase() !== method) return false;
-      if (statusClass && Math.floor(row.status / 100) !== Number(statusClass)) {
-        return false;
-      }
-      if (!needle) return true;
-      return (
-        row.url.toLowerCase().includes(needle) ||
-        row.method.toLowerCase().includes(needle) ||
-        String(row.status).includes(needle) ||
-        row.requestHeaders.some(
-          (header) =>
-            header.name.toLowerCase().includes(needle) ||
-            header.value.toLowerCase().includes(needle),
-        ) ||
-        row.responseHeaders.some(
-          (header) =>
-            header.name.toLowerCase().includes(needle) ||
-            header.value.toLowerCase().includes(needle),
-        )
-      );
-    });
-  }, [method, query, statusClass, workspace.rows]);
+  const blobCache = useBlobCache();
+  const activeSessionId = workspace.activeSession?.id ?? null;
+  const online = daemon?.phase === 'connected';
 
-  const selected =
-    workspace.rows.find((row) => row.id === selectedId) ?? null;
-
+  // -------------------------------------------------------------------------
+  // Persistence: annotations, views, proto schema, app info
+  // -------------------------------------------------------------------------
   useEffect(() => {
-    if (!selectedId && filtered.length > 0) {
-      setSelectedId(filtered[0].id);
-    } else if (selectedId && workspace.rows.length > 0 && !selected) {
-      setSelectedId(filtered[0]?.id ?? workspace.rows[0].id);
-    }
-  }, [filtered, selected, selectedId, workspace.rows]);
-
-  const blobRef = selected
-    ? bodySide === 'response'
-      ? selected.responseBody
-      : selected.requestBody
-    : null;
-
-  useEffect(() => {
-    if (!blobRef) return;
-    const blobId = blobRef.blobId;
-    if (blobCache[blobId]) return;
-    setBlobCache((cache) => ({
-      ...cache,
-      [blobId]: { loading: true },
-    }));
-    void window.htk.capture
-      .blob(blobId)
-      .then(({ base64 }) => {
-        setBlobCache((cache) => ({
-          ...cache,
-          [blobId]: { base64 },
-        }));
+    let cancelled = false;
+    void window.htk.storage
+      .read('annotations.json')
+      .then((raw) => {
+        if (!cancelled) setAnnotations(parseAnnotationsDocument(raw));
       })
-      .catch((error: unknown) => {
-        setBlobCache((cache) => ({
-          ...cache,
-          [blobId]: {
-            error: error instanceof Error ? error.message : String(error),
-          },
-        }));
+      .catch((err: unknown) => {
+        if (!cancelled) setStorageError(`Could not load annotations.json: ${describeError(err)}`);
       });
-  }, [blobCache, blobRef]);
+    void window.htk.storage
+      .read('views.json')
+      .then((raw) => {
+        if (!cancelled) setViews(parseSavedViews(raw));
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setViewsError(`Could not load views.json: ${describeError(err)}`);
+      });
+    void window.htk.storage
+      .read('proto-schema.json')
+      .then((raw) => {
+        if (cancelled || !raw) return;
+        try {
+          const parsed = JSON.parse(raw) as { source?: unknown; message?: unknown };
+          const source = typeof parsed.source === 'string' ? parsed.source : '';
+          const message = typeof parsed.message === 'string' ? parsed.message : '';
+          setProtoSource(source);
+          setProtoMessage(message);
+          if (source.trim()) {
+            try {
+              setProtoSchema(parseProtoSchema(source));
+            } catch {
+              setProtoSchema(null);
+            }
+          }
+        } catch {
+          // Malformed schema file: the dialog can re-import it.
+        }
+      })
+      .catch(() => undefined);
+    void window.htk.app
+      .info()
+      .then((info) => {
+        if (!cancelled) setAppInfo(info);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
+  // -------------------------------------------------------------------------
+  // Search debounce + session switching
+  // -------------------------------------------------------------------------
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      void workspace.clearSearch();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void workspace.search(query, filterRef.current);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [query, filter.method, filter.status, filter.host, workspace.search, workspace.clearSearch]);
+
+  const previousSessionRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (previousSessionRef.current === activeSessionId) return;
+    const hadPrevious = previousSessionRef.current !== null;
+    previousSessionRef.current = activeSessionId;
+    if (hadPrevious || activeSessionId !== null) {
+      setSelectedId(null);
+      setQuery('');
+      setJumpValue('');
+      setJumpError(null);
+    }
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    setFilter((current) => {
+      if (current.tags.length === 0) return current;
+      const next = pruneInvalidTags(current.tags, annotations, activeSessionId);
+      if (next.length === current.tags.length) return current;
+      return { ...current, tags: next };
+    });
+  }, [annotations, activeSessionId]);
+
+  // -------------------------------------------------------------------------
+  // Filtering
+  // -------------------------------------------------------------------------
+  const tagCounts = useMemo(
+    () => tagCountsForSession(annotations, activeSessionId),
+    [annotations, activeSessionId],
+  );
+  const tagsByExchange = useMemo(() => tagsByExchangeId(annotations), [annotations]);
+  const tagsOfRow = useCallback(
+    (row: ExchangeRow): string[] => {
+      if (activeSessionId) {
+        const exact = annotations[annotationKey(activeSessionId, row.id)];
+        if (exact) return exact.tags;
+        if (!workspace.searching) return [];
+      }
+      return tagsByExchange.get(row.id) ?? [];
+    },
+    [annotations, activeSessionId, workspace.searching, tagsByExchange],
+  );
+  const computedTagCounts = useMemo(() => {
+    if (tagCounts.length > 0) return tagCounts;
+    // While search results span sessions, still show tags attached to visible rows.
+    const lists = workspace.rows.map(tagsOfRow);
+    const map = new Map<string, { tag: string; count: number }>();
+    for (const tags of lists) {
+      const seen = new Set<string>();
+      for (const raw of tags) {
+        const tag = raw.trim();
+        if (!tag) continue;
+        const key = normalizeTag(tag);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const existing = map.get(key);
+        if (existing) existing.count += 1;
+        else map.set(key, { tag, count: 1 });
+      }
+    }
+    return Array.from(map.entries())
+      .map(([key, value]) => ({ key, tag: value.tag, count: value.count }))
+      .sort((a, b) => a.key.localeCompare(b.key));
+  }, [tagCounts, workspace.rows, tagsOfRow]);
+
+  const filtered = useMemo(
+    () =>
+      filterExchanges(workspace.rows, filter, {
+        query,
+        includeQuery: !workspace.searching,
+        tagsOf: tagsOfRow,
+      }),
+    [workspace.rows, filter, query, workspace.searching, tagsOfRow],
+  );
+
+  const selectedRow = useMemo(
+    () => (selectedId ? workspace.rows.find((row) => row.id === selectedId) ?? null : null),
+    [workspace.rows, selectedId],
+  );
+  useEffect(() => {
+    if (openSessionsSignal && openSessionsSignal > 0) setSessionsOpen(true);
+  }, [openSessionsSignal]);
+
+  useEffect(() => {
+    onSelectionChange?.(selectedRow ?? null);
+  }, [onSelectionChange, selectedRow]);
+
+  useEffect(() => {
+    const focus = () => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    };
+    const clear = () => {
+      setQuery('');
+      setFilter((current) => ({ ...current, method: 'any', status: 'any', host: '', tags: [] }));
+      void workspace.clearSearch();
+    };
+    const openSessions = () => setSessionsOpen(true);
+    window.addEventListener('htk-capture-focus-search', focus);
+    window.addEventListener('htk-capture-clear-search', clear);
+    window.addEventListener('htk-capture-open-sessions', openSessions);
+    return () => {
+      window.removeEventListener('htk-capture-focus-search', focus);
+      window.removeEventListener('htk-capture-clear-search', clear);
+      window.removeEventListener('htk-capture-open-sessions', openSessions);
+    };
+  }, [workspace]);
+
+  const selectedAnnotation: ExchangeAnnotation = selectedRow
+    ? annotations[annotationKey(activeSessionId ?? '', selectedRow.id)] ?? {
+        note: '',
+        tags: [],
+      }
+    : { note: '', tags: [] };
+
+  useEffect(() => {
+    if (selectedId && workspace.rows.some((row) => row.id === selectedId)) return;
+    const next = filtered[0]?.id ?? workspace.rows[0]?.id ?? null;
+    setSelectedId(next);
+  }, [selectedId, workspace.rows, filtered]);
+
+  // -------------------------------------------------------------------------
+  // Virtualization + keyboard navigation + jump reveal
+  // -------------------------------------------------------------------------
   const virtualizer = useVirtualizer({
     count: filtered.length,
     getScrollElement: () => listRef.current,
@@ -213,139 +334,633 @@ export function CapturePage({
     overscan: 16,
   });
 
-  const online = daemon?.phase === 'connected';
-  const parts = selected ? splitUrl(selected.url) : null;
-  const responseBlob = selected?.responseBody ?? null;
-  const requestBlob = selected?.requestBody ?? null;
-  const activeBlobState = blobRef ? blobCache[blobRef.blobId] : undefined;
-  const responseContentType =
-    selected
-      ? headerValue(selected.responseHeaders, 'content-type') ||
-        headerValue(selected.responseHeaders, 'Content-Type')
-      : '';
-  const requestContentType = selected
-    ? headerValue(selected.requestHeaders, 'content-type')
-    : '';
+  useEffect(() => {
+    if (!pendingRevealId) return;
+    const index = filtered.findIndex((row) => row.id === pendingRevealId);
+    if (index >= 0) {
+      virtualizer.scrollToIndex(index, { align: 'center' });
+      setPendingRevealId(null);
+    } else if (!workspace.rows.some((row) => row.id === pendingRevealId)) {
+      setPendingRevealId(null);
+    }
+  }, [pendingRevealId, filtered, workspace.rows, virtualizer]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const delta =
+        event.key === 'ArrowDown' || event.key === 'j'
+          ? 1
+          : event.key === 'ArrowUp' || event.key === 'k'
+            ? -1
+            : 0;
+      if (!delta) return;
+      if (contextMenu || viewsOpen || sessionsOpen || filtered.length === 0) return;
+      event.preventDefault();
+      const currentIndex = filtered.findIndex((row) => row.id === selectedId);
+      const nextIndex = steppedSelection({ current: currentIndex, delta, count: filtered.length });
+      if (nextIndex < 0) return;
+      const next = filtered[nextIndex];
+      setSelectedId(next.id);
+      virtualizer.scrollToIndex(nextIndex, { align: 'auto' });
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [filtered, selectedId, contextMenu, viewsOpen, sessionsOpen, virtualizer]);
+
+  useEffect(
+    () => () => {
+      if (rowMessageTimer.current !== null) window.clearTimeout(rowMessageTimer.current);
+    },
+    [],
+  );
+
+  // Close row context menu on scroll / resize / outside click.
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') close();
+    };
+    window.addEventListener('resize', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('resize', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [contextMenu]);
+
+  // -------------------------------------------------------------------------
+  // Action helpers
+  // -------------------------------------------------------------------------
+  const showRowMessage = useCallback((text: string, error = false) => {
+    setRowMessage({ text, error });
+    if (rowMessageTimer.current !== null) window.clearTimeout(rowMessageTimer.current);
+    rowMessageTimer.current = null;
+    if (!error) {
+      rowMessageTimer.current = window.setTimeout(() => setRowMessage(null), 2400);
+    }
+  }, []);
+
+  const saveAnnotation = useCallback(
+    async (rowId: string, note: string, tags: string[]) => {
+      const key = annotationKey(activeSessionId ?? '', rowId);
+      const annotation: ExchangeAnnotation = { note: note.trim(), tags };
+      const next = { ...annotationsRef.current };
+      if (isAnnotationEmpty(annotation)) delete next[key];
+      else next[key] = annotation;
+      await window.htk.storage.write('annotations.json', serializeAnnotationsDocument(next));
+      annotationsRef.current = next;
+      setAnnotations(next);
+    },
+    [activeSessionId],
+  );
+
+  const applyProtoSchema = useCallback(async (source: string, message: string) => {
+    const schema = parseProtoSchema(source);
+    await window.htk.storage.write(
+      'proto-schema.json',
+      JSON.stringify({ source, message }, null, 2),
+    );
+    setProtoSource(source);
+    setProtoMessage(message);
+    setProtoSchema(schema);
+  }, []);
+
+  const persistViews = async (next: SavedView[]): Promise<boolean> => {
+    setViewsError(null);
+    try {
+      await window.htk.storage.write('views.json', serializeSavedViews(next));
+      setViews(next);
+      return true;
+    } catch (err) {
+      setViewsError(`Could not write views.json: ${describeError(err)}`);
+      return false;
+    }
+  };
+
+  const saveCurrentView = async () => {
+    const name = viewName.trim();
+    if (!name) {
+      setViewsError('View name must not be empty.');
+      return;
+    }
+    const next: SavedView[] = [
+      ...views.filter((view) => view.name !== name),
+      { name, filter: { ...filter, tags: [...filter.tags] } },
+    ];
+    if (await persistViews(next)) setViewName('');
+  };
+
+  const applyView = (view: SavedView) => {
+    const valid = sessionTagKeys(annotations, activeSessionId);
+    const tags = view.filter.tags.filter((tag) => valid.has(normalizeTag(tag)));
+    setFilter({ ...view.filter, tags });
+    setViewsOpen(false);
+  };
+
+  const clearAllFilters = () => {
+    setQuery('');
+    setFilter({ ...EMPTY_CAPTURE_FILTER, tags: [] });
+    setJumpError(null);
+    void workspace.clearSearch();
+  };
+
+  const clearSearch = () => {
+    setQuery('');
+    void workspace.clearSearch();
+  };
+
+  const submitJump = async () => {
+    const value = Number.parseInt(jumpValue.trim(), 10);
+    if (!Number.isFinite(value) || value < 1 || value > workspace.sessionTotal) {
+      setJumpError(`Enter a request number between 1 and ${workspace.sessionTotal}.`);
+      return;
+    }
+    setJumpError(null);
+    setQuery('');
+    setFilter({ ...EMPTY_CAPTURE_FILTER, tags: [] });
+    const rowId = await workspace.jumpToSession(value);
+    if (!rowId) {
+      setJumpError('Could not load that request from the session store.');
+      return;
+    }
+    setSelectedId(rowId);
+    setPendingRevealId(rowId);
+  };
+
+  const copyRowUrl = async (row: ExchangeRow) => {
+    try {
+      await navigator.clipboard.writeText(row.url);
+      showRowMessage('Copied URL');
+    } catch (err) {
+      showRowMessage(`Copy failed: ${describeError(err)}`, true);
+    }
+  };
+
+  const copyRowCurl = async (row: ExchangeRow) => {
+    try {
+      await navigator.clipboard.writeText(
+        buildCurlCommand({
+          method: row.method,
+          url: row.url,
+          headers: headersToRecord(row.requestHeaders),
+        }),
+      );
+      showRowMessage('Copied cURL');
+    } catch (err) {
+      showRowMessage(`Copy failed: ${describeError(err)}`, true);
+    }
+  };
+
+  const replayRow = async (row: ExchangeRow) => {
+    try {
+      const result = await window.htk.capture.replay({ exchangeId: row.id });
+      showRowMessage(
+        result.status > 0
+          ? `Replay → ${result.status} in ${Math.round(result.durationMs)} ms`
+          : 'Replay sent',
+      );
+    } catch (err) {
+      showRowMessage(`Replay failed: ${describeError(err)}`, true);
+    }
+  };
+
+  const sendRowToApi = async (row: ExchangeRow) => {
+    if (!onSendToApi) return;
+    try {
+      const bodyBase64 = row.requestBody?.blobId
+        ? await blobCache.fetchBlobBase64(row.requestBody.blobId)
+        : '';
+      const host = splitUrl(row.url).host;
+      let headers = row.requestHeaders;
+      try {
+        const raw = await window.htk.storage.read('cookies.json');
+        headers = withJarCookieHeader(headers, host, parseJarCookies(raw));
+      } catch {
+        // A missing or unreadable jar must not block Send to API.
+      }
+      await onSendToApi({ method: row.method, url: row.url, headers, bodyBase64 });
+      showRowMessage('Sent to API client');
+    } catch (err) {
+      showRowMessage(`Send to API failed: ${describeError(err)}`, true);
+    }
+  };
+
+  // -------------------------------------------------------------------------
+  // Render
+  // -------------------------------------------------------------------------
+  const filtersActive = isCaptureFilterActive(filter);
+  const anyFilterActive = filtersActive || query.trim().length > 0;
+  const showSearchBanner =
+    workspace.searching ||
+    workspace.searchError !== null ||
+    workspace.searchFallback ||
+    workspace.searchQuery !== null;
+  const hasPagingBar = Boolean(
+    !workspace.searching &&
+      activeSessionId &&
+      workspace.sessionTotal > 0 &&
+      (workspace.sessionTotal > 500 ||
+        workspace.sessionLoaded < workspace.sessionTotal ||
+        workspace.sessionLoadingOlder ||
+        workspace.sessionOlderError),
+  );
+  const sessionState = workspace.activeSession
+    ? workspace.activeSession.endedAtUnixMs > 0
+      ? 'closed'
+      : workspace.activeSession.state || 'recording'
+    : 'none';
+  const sessionColor =
+    sessionState === 'recording'
+      ? 'var(--htk-signal)'
+      : sessionState === 'paused'
+        ? 'var(--htk-warn)'
+        : sessionState === 'closed'
+          ? 'var(--htk-text-tertiary)'
+          : 'var(--htk-info)';
+
+  const menuStyle = contextMenu
+    ? {
+        left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 230)),
+        top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 200)),
+      }
+    : undefined;
 
   return (
     <div className="flex h-full min-h-0 min-w-0">
       <div className="flex min-h-0 min-w-0 flex-col" style={{ flex: '61 1 0%' }}>
-        <div className="flex h-9 shrink-0 items-center gap-2 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2">
+        {/* Row 1: search, views, sessions */}
+        <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2">
           <div className="relative flex h-7 min-w-0 flex-1 items-center">
             <Search
               size={13}
-              className="pointer-events-none absolute left-2 text-[var(--htk-text-tertiary)]"
+              className={cn(
+                'pointer-events-none absolute left-2',
+                workspace.searching ? 'text-[var(--htk-signal)]' : 'text-[var(--htk-text-tertiary)]',
+              )}
             />
             <input
               id="capture-search"
+              ref={searchInputRef}
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search URL, headers…"
-              className="h-7 w-full rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] pl-7 pr-16 font-mono text-[12px] text-[var(--htk-text-primary)] outline-none placeholder:text-[var(--htk-text-tertiary)] focus:border-[var(--htk-border-strong)]"
-            />
-            <kbd className="pointer-events-none absolute right-2 rounded border border-[var(--htk-hairline)] px-1 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
-              ⌘F
-            </kbd>
-          </div>
-          <div className="relative flex h-7 items-center rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)]">
-            <select
-              value={method}
-              onChange={(event) => setMethod(event.target.value)}
-              className="h-7 appearance-none bg-transparent pl-2 pr-6 font-mono text-[11px] text-[var(--htk-text-secondary)] outline-none"
-            >
-              <option value="">Any</option>
-              {['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].map(
-                (value) => (
-                  <option key={value} value={value}>
-                    {value}
-                  </option>
-                ),
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  setQuery('');
+                  void workspace.clearSearch();
+                  event.currentTarget.blur();
+                }
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  if (query.trim()) void workspace.search(query, filterRef.current);
+                }
+              }}
+              placeholder="Search URL, headers, trailers…"
+              spellCheck={false}
+              className={cn(
+                'h-7 w-full rounded-md border bg-[var(--htk-canvas)] pl-7 pr-16 font-mono text-[12px] text-[var(--htk-text-primary)] outline-none placeholder:text-[var(--htk-text-tertiary)]',
+                workspace.searching
+                  ? 'border-[color-mix(in_srgb,var(--htk-signal)_55%,transparent)]'
+                  : 'border-[var(--htk-hairline)] focus:border-[var(--htk-border-strong)]',
               )}
-            </select>
-            <ChevronDown
-              size={11}
-              className="pointer-events-none absolute right-2 text-[var(--htk-text-tertiary)]"
             />
-          </div>
-          <div className="relative flex h-7 items-center rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)]">
-            <select
-              value={statusClass}
-              onChange={(event) => setStatusClass(event.target.value)}
-              className="h-7 appearance-none bg-transparent pl-2 pr-6 font-mono text-[11px] text-[var(--htk-text-secondary)] outline-none"
-            >
-              <option value="">All status</option>
-              <option value="2">2xx</option>
-              <option value="3">3xx</option>
-              <option value="4">4xx</option>
-              <option value="5">5xx</option>
-            </select>
-            <ChevronDown
-              size={11}
-              className="pointer-events-none absolute right-2 text-[var(--htk-text-tertiary)]"
-            />
-          </div>
-          {query || method || statusClass ? (
-            <Tooltip content="Clear filters" delay={350}>
+            {query ? (
               <button
                 type="button"
-                aria-label="Clear filters"
-                onClick={() => {
-                  setQuery('');
-                  setMethod('');
-                  setStatusClass('');
-                }}
-                className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--htk-text-tertiary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]"
+                aria-label="Clear search"
+                onClick={clearSearch}
+                className="absolute right-2 flex h-5 w-5 items-center justify-center rounded text-[var(--htk-text-tertiary)] hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]"
               >
-                <FilterX size={14} />
+                <X size={11} />
               </button>
-            </Tooltip>
+            ) : (
+              <kbd className="pointer-events-none absolute right-2 rounded border border-[var(--htk-hairline)] px-1 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+                ⌘F
+              </kbd>
+            )}
+          </div>
+          {anyFilterActive ? (
+            <ActionButton kind="quiet" onClick={clearAllFilters} title="Clear filters">
+              <FilterX size={12} /> Clear
+            </ActionButton>
           ) : null}
+          <ActionButton
+            kind="quiet"
+            onClick={() => {
+              setViewsError(null);
+              setViewsOpen(true);
+            }}
+            title="Saved views"
+          >
+            <Bookmark size={11} /> Views{views.length > 0 ? ` (${views.length})` : ''}
+          </ActionButton>
+          <button
+            type="button"
+            onClick={() => setSessionsOpen(true)}
+            className="inline-flex h-6 max-w-[150px] shrink-0 items-center gap-1.5 rounded-md border border-[var(--htk-hairline)] px-2 font-mono text-[11px] text-[var(--htk-text-secondary)] outline-none hover:border-[var(--htk-border-strong)] hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]"
+            title="Sessions, import/export HAR"
+          >
+            <StatusDot color={sessionColor} size={5} />
+            <span className="min-w-0 truncate">{workspace.sessionLabel || 'Sessions'}</span>
+            <ChevronDown size={11} className="shrink-0 text-[var(--htk-text-tertiary)]" />
+          </button>
         </div>
-        <div className="flex h-6 shrink-0 items-center gap-2 border-b border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-2 text-[10px] font-medium uppercase tracking-[0.4px] text-[var(--htk-text-tertiary)]">
-          <span className="w-[86px] shrink-0">Time</span>
-          <span className="w-[48px] shrink-0">Method</span>
-          <span className="w-[42px] shrink-0">Status</span>
+
+        {/* Row 2: method/status/host/tag filters */}
+        <div className="flex h-8 shrink-0 items-center gap-1.5 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2">
+          <div className="relative flex h-6 shrink-0 items-center rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)]">
+            <select
+              aria-label="Method filter"
+              value={filter.method}
+              onChange={(event) =>
+                setFilter((current) => ({
+                  ...current,
+                  method: event.target.value as CaptureFilterState['method'],
+                }))
+              }
+              className="h-6 appearance-none bg-transparent pl-2 pr-5 font-mono text-[10px] text-[var(--htk-text-secondary)] outline-none"
+            >
+              {METHOD_FILTERS.map((method) => (
+                <option key={method} value={method}>
+                  {methodFilterLabel(method)}
+                </option>
+              ))}
+            </select>
+            <ChevronDown size={10} className="pointer-events-none absolute right-1.5 text-[var(--htk-text-tertiary)]" />
+          </div>
+          <div className="relative flex h-6 shrink-0 items-center rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)]">
+            <select
+              aria-label="Status filter"
+              value={filter.status}
+              onChange={(event) =>
+                setFilter((current) => ({
+                  ...current,
+                  status: event.target.value as CaptureFilterState['status'],
+                }))
+              }
+              className="h-6 appearance-none bg-transparent pl-2 pr-5 font-mono text-[10px] text-[var(--htk-text-secondary)] outline-none"
+            >
+              {STATUS_FILTERS.map((status) => (
+                <option key={status} value={status}>
+                  {status === 'any' ? 'All status' : statusFilterLabel(status)}
+                </option>
+              ))}
+            </select>
+            <span
+              className="pointer-events-none absolute right-1.5 h-1.5 w-1.5 rounded-full"
+              style={{ backgroundColor: statusTone(statusFilterSample(filter.status)) }}
+            />
+          </div>
+          <input
+            value={filter.host}
+            onChange={(event) =>
+              setFilter((current) => ({ ...current, host: event.target.value }))
+            }
+            placeholder="Host filter…"
+            spellCheck={false}
+            aria-label="Host filter"
+            className="h-6 w-[112px] min-w-[70px] shrink-0 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-2 font-mono text-[10px] text-[var(--htk-text-primary)] outline-none placeholder:text-[var(--htk-text-tertiary)] focus:border-[var(--htk-border-strong)]"
+          />
+          {filtersActive ? (
+            <span className="hidden shrink-0 font-mono text-[10px] text-[var(--htk-text-tertiary)] xl:inline">
+              {captureFilterSummary(filter)}
+            </span>
+          ) : null}
+          <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto scrollbar-hide">
+            {computedTagCounts.length > 0 ? (
+              <>
+                <span className="shrink-0 font-mono text-[10px] text-[var(--htk-text-tertiary)]">#</span>
+                {computedTagCounts.map((tag) => {
+                  const selected = filter.tags.some(
+                    (current) => normalizeTag(current) === tag.key,
+                  );
+                  return (
+                    <button
+                      key={tag.key}
+                      type="button"
+                      onClick={() =>
+                        setFilter((current) => {
+                          const exists = current.tags.some(
+                            (item) => normalizeTag(item) === tag.key,
+                          );
+                          const nextTags = exists
+                            ? current.tags.filter((item) => normalizeTag(item) !== tag.key)
+                            : [...current.tags, tag.tag];
+                          return { ...current, tags: nextTags };
+                        })
+                      }
+                      className={cn(
+                        'inline-flex h-5 shrink-0 items-center gap-1 rounded-full border px-1.5 font-mono text-[10px] outline-none transition-colors',
+                        selected
+                          ? 'border-[color-mix(in_srgb,var(--htk-signal)_45%,transparent)] bg-[var(--htk-signal-dim)] text-[var(--htk-signal)]'
+                          : 'border-[var(--htk-hairline)] text-[var(--htk-text-secondary)] hover:text-[var(--htk-text-primary)]',
+                      )}
+                    >
+                      {tag.tag}
+                      <span className="text-[var(--htk-text-tertiary)]">{tag.count}</span>
+                    </button>
+                  );
+                })}
+                {filter.tags.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setFilter((current) => ({ ...current, tags: [] }))}
+                    className="shrink-0 font-mono text-[10px] text-[var(--htk-text-tertiary)] hover:text-[var(--htk-text-primary)]"
+                  >
+                    Clear tags
+                  </button>
+                ) : null}
+              </>
+            ) : null}
+          </div>
+        </div>
+
+        {/* Column header */}
+        <div className="flex h-6 shrink-0 items-center border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] pl-3 pr-1 text-[10px] font-medium uppercase tracking-[0.4px] text-[var(--htk-text-tertiary)]">
+          <span className="w-[92px] shrink-0">Time</span>
+          <span className="w-[54px] shrink-0">Method</span>
+          <span className="w-[6px] shrink-0" />
+          <span className="w-[48px] shrink-0">Status</span>
           <span className="min-w-0 flex-1">Host / Path</span>
-          <span className="w-[54px] shrink-0 text-right">Size</span>
-          <span className="w-[62px] shrink-0 text-right">Duration</span>
+          <span className="w-[46px] shrink-0">Hints</span>
+          <span className="w-[58px] shrink-0 text-right">Size</span>
+          <span className="w-[66px] shrink-0 text-right">Duration</span>
+          <span className="ml-0.5 w-5 shrink-0" />
         </div>
-        <div ref={listRef} className="min-h-0 flex-1 overflow-auto">
-          {filtered.length === 0 ? (
-            <div className="flex h-full flex-col items-center justify-center gap-2 p-8 text-center">
-              <Globe
-                size={22}
-                className="text-[var(--htk-text-tertiary)]"
-              />
-              <div className="text-[13px] font-medium text-[var(--htk-text-secondary)]">
-                {!online
-                  ? 'Waiting for the daemon'
-                  : workspace.loading
-                    ? 'Loading captured traffic…'
-                    : workspace.rows.length === 0
-                      ? 'Waiting for traffic'
-                      : 'No requests match these filters'}
-              </div>
-              <div className="max-w-[380px] text-[12px] text-[var(--htk-text-tertiary)]">
-                {!online
-                  ? daemon?.message || 'The local daemon is not connected.'
-                  : workspace.rows.length === 0
-                    ? 'Point a client at the system proxy, or configure it from System setup.'
-                    : 'Adjust the search or filters to see captured requests.'}
-              </div>
-              {!online ? (
-                <button
-                  type="button"
-                  onClick={() => void window.htk.daemon.ensureRunning()}
-                  className="mt-2 rounded-md border border-[var(--htk-border-strong)] px-3 py-1.5 text-[12px] text-[var(--htk-text-primary)] hover:bg-[var(--htk-raised)]"
+
+        {/* Search banner */}
+        {showSearchBanner ? (
+          <div className="flex h-[30px] shrink-0 items-center gap-2 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3">
+            <Search size={12} className="shrink-0 text-[var(--htk-text-tertiary)]" />
+            {workspace.searchError ? (
+              <span
+                className="min-w-0 flex-1 truncate font-mono text-[11px]"
+                style={{ color: workspace.searchFallback ? 'var(--htk-danger)' : 'var(--htk-text-secondary)' }}
+                title={workspace.searchError}
+              >
+                Search failed: {workspace.searchError}
+                {workspace.searchFallback ? ' · showing local matches from loaded rows' : ''}
+              </span>
+            ) : (
+              <>
+                <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--htk-text-secondary)]">
+                  Search “{workspace.searchQuery ?? query}”
+                </span>
+                {workspace.searching ? (
+                  <span className="shrink-0 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+                    {workspace.searchLoaded} of {workspace.searchTotal}{' '}
+                    {workspace.searchTotal === 1 ? 'match' : 'matches'}
+                  </span>
+                ) : null}
+              </>
+            )}
+            <ActionButton kind="quiet" onClick={clearSearch}>
+              Clear
+            </ActionButton>
+          </div>
+        ) : null}
+
+        {/* Search paging or session paging bar */}
+        {workspace.hasMoreSearch ? (
+          <div className="flex h-7 shrink-0 items-center gap-2 border-b border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-3">
+            <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+              {workspace.searchLoaded} of {workspace.searchTotal} matches
+            </span>
+            <ActionButton
+              kind="quiet"
+              disabled={workspace.searchLoadingMore}
+              onClick={() => void workspace.loadMoreSearch()}
+            >
+              {workspace.searchLoadingMore ? 'Loading…' : 'Load more'}
+            </ActionButton>
+          </div>
+        ) : hasPagingBar ? (
+          <div className="shrink-0 border-b border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-3 py-1">
+            <div className="flex h-5 items-center gap-2">
+              <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+                {workspace.sessionLoaded} of {workspace.sessionTotal} stored requests
+              </span>
+              {workspace.hasOlderSession || workspace.sessionLoadingOlder ? (
+                <ActionButton
+                  kind="quiet"
+                  disabled={workspace.sessionLoadingOlder}
+                  onClick={() => void workspace.loadOlderSession()}
                 >
-                  Retry connection
-                </button>
+                  {workspace.sessionLoadingOlder ? 'Loading…' : 'Load older'}
+                </ActionButton>
               ) : null}
             </div>
+            <div className="flex h-6 items-center justify-end gap-1.5">
+              <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+                Go to request #
+              </span>
+              <input
+                value={jumpValue}
+                onChange={(event) => setJumpValue(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') void submitJump();
+                }}
+                inputMode="numeric"
+                placeholder="1"
+                aria-label="Go to request number"
+                className="h-[22px] w-[58px] rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-1.5 text-right font-mono text-[10px] text-[var(--htk-text-primary)] outline-none focus:border-[var(--htk-border-strong)]"
+              />
+              <ActionButton
+                kind="quiet"
+                disabled={workspace.sessionLoadingOlder}
+                onClick={() => void submitJump()}
+              >
+                Go
+              </ActionButton>
+              <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+                of {workspace.sessionTotal}
+              </span>
+            </div>
+            {jumpError || workspace.sessionOlderError ? (
+              <div className="pb-0.5 font-mono text-[10px] text-[var(--htk-danger)]">
+                {jumpError ?? workspace.sessionOlderError}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+        {workspace.searching && workspace.searchError ? (
+          <div className="shrink-0 border-b border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-3 py-1 font-mono text-[10px] text-[var(--htk-danger)]">
+            {workspace.searchError}
+          </div>
+        ) : null}
+
+        {/* List */}
+        <div ref={listRef} className="min-h-0 flex-1 overflow-auto" role="listbox" aria-label="Captured requests">
+          {!online && workspace.rows.length === 0 ? (
+            <EmptyState
+              title="Waiting for the daemon"
+              detail={daemon?.message || 'The local daemon is not connected.'}
+              action={
+                <ActionButton
+                  kind="outline"
+                  onClick={() => void window.htk.daemon.ensureRunning().catch((err: unknown) => showRowMessage(describeError(err), true))}
+                >
+                  <RefreshCw size={11} /> Retry connection
+                </ActionButton>
+              }
+            />
+          ) : workspace.loading && workspace.rows.length === 0 ? (
+            <EmptyState title="Loading captured traffic…" detail="" />
+          ) : workspace.rows.length === 0 ? (
+            workspace.searching || workspace.searchQuery !== null ? (
+              <EmptyState
+                title="No matches"
+                detail="Nothing stored matches that query yet."
+                action={
+                  <ActionButton kind="outline" onClick={clearSearch}>
+                    Clear search
+                  </ActionButton>
+                }
+              />
+            ) : workspace.sessionPaused || workspace.activeSession?.state === 'paused' ? (
+              <EmptyState
+                title="Capture paused"
+                detail="Recording is paused. Resume to capture new traffic."
+                action={
+                  <ActionButton
+                    kind="signal"
+                    disabled={workspace.sessionBusy}
+                    onClick={() => void workspace.togglePause()}
+                  >
+                    <Play size={11} /> Resume
+                  </ActionButton>
+                }
+              />
+            ) : (
+              <EmptyState
+                title="Waiting for traffic"
+                detail="Point a client at the system proxy, or send a request through the proxy to see it here."
+              />
+            )
+          ) : filtered.length === 0 ? (
+            <EmptyState
+              title="No requests match the filters"
+              detail="Adjust the method, status, host or tag filter, or clear them to see all captured traffic."
+              action={
+                <ActionButton kind="outline" onClick={clearAllFilters}>
+                  Clear filters
+                </ActionButton>
+              }
+            />
           ) : (
-            <div
-              style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative' }}
-            >
+            <div style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative' }}>
               {virtualizer.getVirtualItems().map((virtual) => {
                 const row = filtered[virtual.index];
                 return (
@@ -361,11 +976,9 @@ export function CapturePage({
                   >
                     <CaptureRow
                       row={row}
-                      selected={selectedId === row.id}
-                      onSelect={() => {
-                        setSelectedId(row.id);
-                        setBodySide('response');
-                      }}
+                      selected={row.id === selectedId}
+                      onSelect={() => setSelectedId(row.id)}
+                      onContextMenu={(x, y) => setContextMenu({ row, x, y })}
                     />
                   </div>
                 );
@@ -373,224 +986,253 @@ export function CapturePage({
             </div>
           )}
         </div>
+
+        {/* Footer status */}
         <div className="flex h-6 shrink-0 items-center gap-3 border-t border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-2 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
-          <span>
-            {filtered.length} of {workspace.rows.length} requests
+          <span className="shrink-0">
+            {filtered.length} / {workspace.rows.length} requests
           </span>
+          {workspace.sessionTotal > 0 ? (
+            <span className="shrink-0 text-[var(--htk-text-tertiary)]">
+              {workspace.sessionTotal} stored
+            </span>
+          ) : null}
           {workspace.droppedEvents > 0 ? (
-            <span className="text-[var(--htk-warn)]">
-              {workspace.droppedEvents} dropped events
+            <span className="shrink-0 text-[var(--htk-warn)]">
+              dropped {workspace.droppedEvents}
+            </span>
+          ) : null}
+          {rowMessage ? (
+            <span
+              className="min-w-0 truncate"
+              style={{ color: rowMessage.error ? 'var(--htk-danger)' : 'var(--htk-signal)' }}
+              title={rowMessage.text}
+            >
+              {rowMessage.text}
             </span>
           ) : null}
           {workspace.error ? (
-            <span className="truncate text-[var(--htk-danger)]" title={workspace.error}>
+            <span className="min-w-0 truncate text-[var(--htk-danger)]" title={workspace.error}>
               {workspace.error}
             </span>
           ) : null}
+          {storageError ? (
+            <span className="min-w-0 truncate text-[var(--htk-danger)]" title={storageError}>
+              {storageError}
+            </span>
+          ) : null}
           {workspace.streamError ? (
-            <span
-              className="truncate text-[var(--htk-warn)]"
-              title={workspace.streamError}
-            >
+            <span className="min-w-0 truncate text-[var(--htk-warn)]" title={workspace.streamError}>
               {workspace.streamError}
+            </span>
+          ) : null}
+          {viewsError && !viewsOpen ? (
+            <span className="min-w-0 truncate text-[var(--htk-danger)]" title={viewsError}>
+              {viewsError}
             </span>
           ) : null}
         </div>
       </div>
+
       <Hairline vertical />
+
       <div className="flex min-h-0 min-w-0 flex-col" style={{ flex: '39 1 0%' }}>
-        {selected && parts ? (
-          <>
-            <div className="shrink-0 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3 pb-2 pt-2.5">
-              <div className="flex items-center gap-2">
-                <MethodPill method={selected.method} />
-                <h2
-                  className="htk-data min-w-0 flex-1 truncate text-[var(--htk-text-primary)]"
-                  title={selected.url}
-                >
-                  {selected.url || '(pending URL)'}
-                </h2>
-                <Tooltip content="Copy URL" delay={350}>
-                  <button
-                    type="button"
-                    aria-label="Copy URL"
-                    onClick={() => void navigator.clipboard.writeText(selected.url)}
-                    className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--htk-text-tertiary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]"
-                  >
-                    <Copy size={13} />
-                  </button>
-                </Tooltip>
-              </div>
-              <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-[var(--htk-text-secondary)]">
-                <span
-                  className="font-semibold"
-                  style={{ color: statusTone(selected.status) }}
-                >
-                  {selected.status || 'pending'}
-                </span>
-                <span>{formatDuration(selected.durationMs)}</span>
-                <span>{formatBytes(selected.responseBodyBytes)}</span>
-                {selected.httpVersion ? (
-                  <span className="rounded border border-[var(--htk-hairline)] px-1 text-[10px] uppercase text-[var(--htk-text-secondary)]">
-                    {selected.httpVersion}
-                  </span>
-                ) : null}
-                {selected.tls ? (
-                  <span className="flex items-center gap-1 text-[var(--htk-signal)]">
-                    <StatusDot color="var(--htk-signal)" size={5} /> TLS
-                  </span>
-                ) : null}
-                <span className="ml-auto text-[var(--htk-text-tertiary)]">
-                  {formatTime(selected.startedAtUnixMs)}
-                </span>
-              </div>
-            </div>
-            <Tabs
-              value={tab}
-              onValueChange={(value) => setTab(value as InspectorTab)}
-              variant="underline"
-              className="flex min-h-0 flex-1 flex-col"
-            >
-              <TabsList
-                className="h-9 shrink-0 gap-0 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3"
-                wrapperClassName="shrink-0"
-              >
-                <TabsTrigger value="body" className="min-h-9 px-2.5 text-[12px]">
-                  Body
-                </TabsTrigger>
-                <TabsTrigger value="headers" className="min-h-9 px-2.5 text-[12px]">
-                  Headers{' '}
-                  <span className="ml-1 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
-                    {selected.requestHeaders.length + selected.responseHeaders.length}
-                  </span>
-                </TabsTrigger>
-                <TabsTrigger value="overview" className="min-h-9 px-2.5 text-[12px]">
-                  Overview
-                </TabsTrigger>
-              </TabsList>
-              <div className="min-h-0 flex-1 overflow-auto">
-                {tab === 'body' ? (
-                  <div className="flex h-full min-h-0 flex-col">
-                    <div className="flex h-8 shrink-0 items-center gap-1 border-b border-[var(--htk-hairline)] px-3">
-                      {(['request', 'response'] as const).map((side) => {
-                        const count =
-                          side === 'response'
-                            ? responseBlob
-                              ? 1
-                              : 0
-                            : requestBlob
-                              ? 1
-                              : 0;
-                        return (
-                          <button
-                            key={side}
-                            type="button"
-                            onClick={() => setBodySide(side)}
-                            className={cn(
-                              'h-6 rounded px-2 text-[11px] capitalize outline-none transition-colors',
-                              bodySide === side
-                                ? 'bg-[var(--htk-raised)] text-[var(--htk-text-primary)]'
-                                : 'text-[var(--htk-text-tertiary)] hover:text-[var(--htk-text-primary)]',
-                            )}
-                          >
-                            {side}
-                            {count ? (
-                              <span className="ml-1.5 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
-                                {formatBytes(
-                                  side === 'response'
-                                    ? selected.responseBodyBytes
-                                    : selected.requestBodyBytes,
-                                )}
-                              </span>
-                            ) : null}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <div className="min-h-0 flex-1">
-                      <BodyViewer
-                        base64={activeBlobState?.base64 ?? null}
-                        loading={activeBlobState?.loading ?? false}
-                        error={activeBlobState?.error ?? null}
-                        emptyLabel={
-                          bodySide === 'response'
-                            ? 'No response body captured'
-                            : 'No request body captured'
-                        }
-                        contentType={
-                          bodySide === 'response'
-                            ? responseContentType
-                            : requestContentType
-                        }
-                      />
-                    </div>
-                  </div>
-                ) : tab === 'headers' ? (
-                  <div className="divide-y divide-[var(--htk-hairline)]">
-                    <div>
-                      <div className="sticky top-0 z-10 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3 py-1.5 text-[10px] font-medium uppercase tracking-[0.4px] text-[var(--htk-text-tertiary)]">
-                        Response headers · {selected.responseHeaders.length}
-                      </div>
-                      <HeaderTable headers={selected.responseHeaders} />
-                    </div>
-                    <div>
-                      <div className="border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3 py-1.5 text-[10px] font-medium uppercase tracking-[0.4px] text-[var(--htk-text-tertiary)]">
-                        Request headers · {selected.requestHeaders.length}
-                      </div>
-                      <HeaderTable headers={selected.requestHeaders} />
-                    </div>
-                  </div>
-                ) : (
-                  <div className="p-3">
-                    <div className="mb-3 flex items-center gap-2 text-[12px] text-[var(--htk-text-secondary)]">
-                      <ArrowDownToLine size={13} className="text-[var(--htk-text-tertiary)]" />
-                      Captured exchange
-                    </div>
-                    <dl className="grid grid-cols-[120px_1fr] gap-x-3 gap-y-2 text-[12px]">
-                      {[
-                        ['Exchange ID', selected.id],
-                        ['Method', selected.method],
-                        ['URL', selected.url],
-                        ['Scheme', parts.scheme || '—'],
-                        ['Host', parts.host || '—'],
-                        ['Path', parts.path || '—'],
-                        ['Status', String(selected.status || 'pending')],
-                        ['Protocol', selected.httpVersion || '—'],
-                        ['Duration', formatDuration(selected.durationMs)],
-                        ['Request body', formatBytes(selected.requestBodyBytes)],
-                        ['Response body', formatBytes(selected.responseBodyBytes)],
-                        ['Started', formatTime(selected.startedAtUnixMs)],
-                        ['Parent exchange', selected.parentExchangeId || '—'],
-                        ['Trailers', String(selected.trailers.length)],
-                      ].map(([label, value]) => (
-                        <div key={label} className="contents">
-                          <dt className="text-[11px] uppercase tracking-[0.4px] text-[var(--htk-text-tertiary)]">
-                            {label}
-                          </dt>
-                          <dd className="htk-data break-all text-[var(--htk-text-primary)]">
-                            {value}
-                          </dd>
-                        </div>
-                      ))}
-                    </dl>
-                  </div>
-                )}
-              </div>
-            </Tabs>
-          </>
-        ) : (
-          <div className="flex h-full flex-col items-center justify-center gap-2 p-8 text-center">
-            <Globe size={22} className="text-[var(--htk-text-tertiary)]" />
-            <div className="text-[13px] font-medium text-[var(--htk-text-secondary)]">
-              Select a request to inspect
-            </div>
-            <div className="max-w-[280px] text-[12px] text-[var(--htk-text-tertiary)]">
-              Headers, bodies and timing details appear here for the selected
-              exchange.
-            </div>
-          </div>
-        )}
+        <CaptureInspector
+          workspace={workspace}
+          row={selectedRow}
+          rows={workspace.rows}
+          daemon={daemon}
+          session={workspace.activeSession}
+          annotation={selectedAnnotation}
+          onSaveAnnotation={saveAnnotation}
+          blobCache={blobCache}
+          protoSource={protoSource}
+          protoSchema={protoSchema}
+          protoMessage={protoMessage}
+          onProtoSchemaApply={applyProtoSchema}
+          onSelectExchange={(id) => {
+            setSelectedId(id);
+            setPendingRevealId(id);
+          }}
+          onSendToApi={onSendToApi}
+          appInfo={appInfo}
+        />
       </div>
+
+      {/* Row context menu */}
+      {contextMenu ? (
+        <>
+          <div
+            className="fixed inset-0 z-[69]"
+            onMouseDown={() => setContextMenu(null)}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              setContextMenu(null);
+            }}
+          />
+          <div
+            role="menu"
+            className="fixed z-[70] w-[216px] overflow-hidden rounded-md border border-[var(--htk-border-strong)] bg-[var(--htk-overlay)] py-1 shadow-2xl"
+            style={menuStyle}
+          >
+            <div className="truncate px-3 py-1 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+              {contextMenu.row.method} {contextMenu.row.url}
+            </div>
+            <div className="my-1 h-px bg-[var(--htk-hairline)]" />
+            <MenuButton
+              icon={<Copy size={12} />}
+              label="Copy URL"
+              onClick={() => {
+                const row = contextMenu.row;
+                setContextMenu(null);
+                void copyRowUrl(row);
+              }}
+            />
+            <MenuButton
+              icon={<Copy size={12} />}
+              label="Copy as cURL"
+              onClick={() => {
+                const row = contextMenu.row;
+                setContextMenu(null);
+                void copyRowCurl(row);
+              }}
+            />
+            <MenuButton
+              icon={<Play size={12} />}
+              label="Replay"
+              onClick={() => {
+                const row = contextMenu.row;
+                setContextMenu(null);
+                void replayRow(row);
+              }}
+            />
+            {onSendToApi ? (
+              <MenuButton
+                icon={<Send size={12} />}
+                label="Send to API client"
+                onClick={() => {
+                  const row = contextMenu.row;
+                  setContextMenu(null);
+                  void sendRowToApi(row);
+                }}
+              />
+            ) : null}
+            <div className="my-1 h-px bg-[var(--htk-hairline)]" />
+            <MenuButton
+              icon={<Globe size={12} />}
+              label="Inspect"
+              onClick={() => {
+                setSelectedId(contextMenu.row.id);
+                setContextMenu(null);
+              }}
+            />
+          </div>
+        </>
+      ) : null}
+
+      {/* Saved views dialog */}
+      {viewsOpen ? (
+        <CaptureDialog
+          title="Saved views"
+          subtitle="Named filter sets persisted in ~/.htk/views.json."
+          icon={<Bookmark size={15} />}
+          onClose={() => setViewsOpen(false)}
+          className="w-[560px]"
+        >
+          <div className="space-y-3 p-4">
+            {viewsError ? <InlineError>{viewsError}</InlineError> : null}
+            <div className="rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-3">
+              <SectionLabel className="mb-1.5">Save current filter</SectionLabel>
+              <div className="mb-1.5 font-mono text-[11px] text-[var(--htk-text-secondary)]">
+                {captureFilterSummary(filter)}
+                {query.trim() ? ` · search “${query.trim()}”` : ''}
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  value={viewName}
+                  onChange={(event) => setViewName(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') void saveCurrentView();
+                  }}
+                  placeholder="View name"
+                  className={inputClass}
+                />
+                <ActionButton kind="signal" onClick={() => void saveCurrentView()}>
+                  <Plus size={11} /> Save view
+                </ActionButton>
+              </div>
+            </div>
+            <div>
+              <SectionLabel className="mb-1.5">Views ({views.length})</SectionLabel>
+              {views.length === 0 ? (
+                <div className="rounded-md border border-[var(--htk-hairline)] px-3 py-4 text-center font-mono text-[11px] text-[var(--htk-text-tertiary)]">
+                  No saved views yet.
+                </div>
+              ) : (
+                <div className="divide-y divide-[var(--htk-hairline)] rounded-md border border-[var(--htk-hairline)]">
+                  {views.map((view) => (
+                    <div key={view.name} className="flex items-center gap-2 px-3 py-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-mono text-[11px] text-[var(--htk-text-primary)]">
+                          {view.name}
+                        </div>
+                        <div className="truncate font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+                          {captureFilterSummary(view.filter)}
+                        </div>
+                      </div>
+                      <ActionButton kind="outline" onClick={() => applyView(view)}>
+                        Apply
+                      </ActionButton>
+                      <button
+                        type="button"
+                        aria-label={`Delete view ${view.name}`}
+                        onClick={() => {
+                          void persistViews(views.filter((item) => item.name !== view.name));
+                        }}
+                        className="flex h-6 w-6 items-center justify-center rounded text-[var(--htk-text-tertiary)] hover:bg-[var(--htk-raised)] hover:text-[var(--htk-danger)]"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            {viewsError === null ? (
+              <InlineNote>
+                Views store the method, status, host and tag filter; the search query stays local to the
+                capture bar.
+              </InlineNote>
+            ) : null}
+          </div>
+        </CaptureDialog>
+      ) : null}
+
+      {sessionsOpen ? (
+        <SessionsDialog workspace={workspace} onClose={() => setSessionsOpen(false)} />
+      ) : null}
     </div>
+  );
+}
+
+function MenuButton({
+  icon,
+  label,
+  onClick,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      onClick={onClick}
+      className="flex h-7 w-full items-center gap-2 px-3 text-left text-[11px] text-[var(--htk-text-secondary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]"
+    >
+      <span className="text-[var(--htk-text-tertiary)]">{icon}</span>
+      {label}
+    </button>
   );
 }

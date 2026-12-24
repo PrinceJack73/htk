@@ -1,6 +1,6 @@
 # Phase 4 — React desktop migration
 
-**Branch:** `feat/react-desktop-ui` · **Status:** in progress (first vertical slice)
+**Branch:** `feat/react-desktop-ui` · **Status:** full UI surface ported; packaging + cutover remaining
 
 The Flutter desktop app in `apps/desktop` remains the shipping app for
 `0.10.x`. The React + Electron app in `apps/desktop-react` is introduced beside
@@ -23,36 +23,27 @@ release path.
 - **Incremental vertical slices**: each slice must work against the real daemon
   and be verifiable, leaving placeholders where a slice has not landed.
 
-## Slice 1 — shell + capture + API + rules/paused (current)
+## Ported UI surface
 
-- Electron main/preload, daemon supervisor, `@grpc/grpc-js` client, IPC types.
-- React shell: command bar, rail, status bar, shortcuts, BeUI command palette,
-  BeUI tabs/tooltips/theme toggle, dark/light/system themes.
-- Live Capture: session start/adopt/stop/pause, `StreamEvents` live rows,
-  historical session page, virtualized list, filters, body blob viewer,
-  headers, overview.
-- API client: collection documents parsed/saved with unknown fields preserved,
-  tree expand/collapse, HTTP/GraphQL request creation, params/headers/body/auth
-  editor, send via `SendApiRequest`, response body/headers, history list.
-- Rules JSON load/format/apply; paused list/continue/abort; settings/system
-  daemon info; migration roadmap visible in Settings.
+- **Shell**: command bar, rail, status bar, command palette, shortcuts, themes,
+  desktop settings, tray/menu-bar actions.
+- **Capture**: sessions, paging/search/views/filters/annotations, virtualized
+  rows, replay/edit, full inspector tabs, WebSocket frames, SSE events,
+  advanced body viewer, capture tools/dialogs.
+- **API client**: collections + environments/secrets, all request tabs, GraphQL
+  workspace/schema, gRPC composers, response tools, runner/tests/extractions,
+  history, imports/exports, team bundles, Monaco editors.
+- **Rules/Paused/Mocks**: structured rule editor, match tester, pause conditions,
+  breakpoint edit-before-continue, mock library and mocks-from-capture.
+- **System/Devices/Settings/Plugins**: native proxy/CA controls, pairing QR,
+  daemon/local settings, plugin runner/transforms and tool dialogs.
 
-## Next slices
+## Remaining work
 
-1. **Editors + body intelligence**: Monaco/CodeMirror, JSON tree, hex,
-   GraphQL schema explorer/validation, gRPC stream/bidi composers.
-2. **API completeness**: environments/secrets, imports (Postman/OpenAPI/cURL/
-   HAR/Bruno/Requestly), runner/tests/extractions, collection session cookies,
-   history reopen.
-3. **Traffic tooling gap**: structured rules editor + match tester, mocks,
-   breakpoint edit-before-continue, WebSocket/SSE frames, replay with overrides,
-   HAR import/export, plugins, team bundles.
-4. **Native integration**: macOS menu bar item + proxy/CA via `networksetup`/
-   `security`; Windows tray + WinINet/root store; file pickers/drag-drop.
-5. **Packaging**: electron-builder targets for DMG/NSIS with universal/arch-
-   specific `htk`/`htk.exe`, notarization/signing parity, verifier updates.
-6. **Cutover**: make React the default desktop app, archive Flutter only after
-   feature parity and release verification.
+- gRPC server reflection target lookup (`.proto` import is available).
+- Electron Builder packaging scripts bundling `htk`/`htk.exe` for macOS and
+  Windows with signing/notarization/verifier parity.
+- Final visual/accessibility QA and cutover from `apps/desktop`.
 
 ## Verification
 
@@ -64,7 +55,9 @@ npm run build
 npm run dev   # end-to-end against the local htk daemon
 ```
 
-The first slice was smoke-tested in Electron against the Rust daemon: daemon
-adoption/spawn, live capture of a proxied request, blob body rendering, API
-collection load, request send and response body, rules document load, command
-palette and theme toggle.
+Electron was smoke-tested against the Rust daemon in development and production
+builds: daemon spawn/status, live capture and advanced body rendering, API
+send, GraphQL + Monaco workspace, Rules structured editor, Paused/System/
+Devices/Settings/HAR pages, command palette, mocks overlay, Send-to-API and
+theme switching. `npm run typecheck`, `npm test` (160 tests) and `npm run
+build` are green.

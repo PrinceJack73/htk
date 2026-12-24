@@ -1,5 +1,5 @@
 import { app } from 'electron';
-import { type ChildProcess, spawn } from 'node:child_process';
+import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -56,13 +56,27 @@ function daemonBinaryCandidates(): string[] {
   }
 
   // Development checkouts: repo/core/target/{debug,release}/htk plus the
-  // per-triple directories produced by universal builds.
+  // per-triple directories produced by cross/universal builds.
   candidates.push(path.resolve(appPath, '../../core/target/release', exe));
   candidates.push(path.resolve(appPath, '../../core/target/debug', exe));
   candidates.push(path.resolve(appPath, '../../../core/target/release', exe));
-  for (const triple of ['aarch64-apple-darwin', 'x86_64-apple-darwin']) {
-    candidates.push(path.resolve(appPath, `../../core/target/${triple}/release/htk`));
-    candidates.push(path.resolve(appPath, `../../core/target/${triple}/debug/htk`));
+  const triples = [
+    'aarch64-apple-darwin',
+    'x86_64-apple-darwin',
+    'x86_64-pc-windows-msvc',
+    'aarch64-pc-windows-msvc',
+    'x86_64-unknown-linux-gnu',
+    'aarch64-unknown-linux-gnu',
+  ];
+  for (const triple of triples) {
+    for (const prefix of ['../../', '../../../']) {
+      candidates.push(
+        path.resolve(appPath, `${prefix}core/target/${triple}/release`, exe),
+      );
+      candidates.push(
+        path.resolve(appPath, `${prefix}core/target/${triple}/debug`, exe),
+      );
+    }
   }
 
   const home = os.homedir();
@@ -74,7 +88,26 @@ function daemonBinaryCandidates(): string[] {
     candidates.push('/usr/local/bin/htk');
     candidates.push('/usr/bin/htk');
   }
-  return candidates;
+
+  // PATH lookup (covers Homebrew/Cargo/bin/scoop installs).
+  const pathEnv = process.env.PATH ?? '';
+  for (const directory of pathEnv.split(path.delimiter)) {
+    const dir = directory.trim();
+    if (!dir) continue;
+    if (process.platform === 'win32') {
+      candidates.push(path.join(dir, 'htk.exe'));
+      const extensions = (process.env.PATHEXT ?? '.EXE;.CMD;.BAT')
+        .split(';')
+        .map((ext) => ext.trim())
+        .filter(Boolean);
+      for (const extension of extensions) {
+        candidates.push(path.join(dir, `htk${extension}`));
+      }
+    } else {
+      candidates.push(path.join(dir, 'htk'));
+    }
+  }
+  return Array.from(new Set(candidates));
 }
 
 function resolveDaemonBinary(): string | null {
@@ -125,6 +158,7 @@ export class DaemonSupervisor extends EventEmitter {
   private restartCount = 0;
   private stopping = false;
   private ensureInFlight: Promise<DaemonState> | null = null;
+  private versionCache = new Map<string, string | undefined>();
   private state: DaemonState;
 
   constructor() {
@@ -178,10 +212,10 @@ export class DaemonSupervisor extends EventEmitter {
         });
         return this.getState();
       }
-      await this.terminateChild(this.child);
-      if (this.child) {
-        this.child = null;
-      }
+      const existing = this.child;
+      this.child = null;
+      await this.terminateChild(existing);
+      this.closeLog();
     }
 
     if (await probePort(this.host, this.port)) {
@@ -191,6 +225,7 @@ export class DaemonSupervisor extends EventEmitter {
         owned: false,
         pid: undefined,
         binaryPath: undefined,
+        version: undefined,
         message: `A daemon is already listening on ${this.host}:${this.port}.`,
         error: undefined,
       });
@@ -222,6 +257,7 @@ export class DaemonSupervisor extends EventEmitter {
     let child: ChildProcess;
     try {
       fs.mkdirSync(path.dirname(this.logPath), { recursive: true });
+      this.closeLog();
       this.logStream = fs.createWriteStream(this.logPath, { flags: 'a' });
       child = spawn(binary, ['daemon', '--grpc', `${this.host}:${this.port}`], {
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -229,6 +265,7 @@ export class DaemonSupervisor extends EventEmitter {
       });
     } catch (error) {
       const message = `Could not start ${binary}: ${String(error)}`;
+      this.closeLog();
       this.setState({ phase: 'failed', message, error: message });
       return this.getState();
     }
@@ -246,8 +283,9 @@ export class DaemonSupervisor extends EventEmitter {
 
     const ready = await this.waitUntilReady(child);
     if (!ready) {
-      await this.terminateChild(child);
       if (this.child === child) this.child = null;
+      await this.terminateChild(child);
+      this.closeLog();
       const message =
         `Started ${binary}, but nothing is listening on ${this.host}:${this.port}. ` +
         `Check ${this.logPath} or run it in a terminal.`;
@@ -255,16 +293,60 @@ export class DaemonSupervisor extends EventEmitter {
       return this.getState();
     }
 
+    const version = await this.binaryVersion(binary);
     this.restartCount = 0;
     this.setState({
       phase: 'connected',
       owned: true,
       pid: child.pid,
       binaryPath: binary,
+      version,
       message: `Managed daemon is listening on ${this.host}:${this.port}.`,
       error: undefined,
     });
     return this.getState();
+  }
+
+  private binaryVersion(binary: string): Promise<string | undefined> {
+    if (this.versionCache.has(binary)) {
+      return Promise.resolve(this.versionCache.get(binary));
+    }
+    return new Promise((resolve) => {
+      try {
+        execFile(
+          binary,
+          ['--version'],
+          { timeout: 800, windowsHide: true, encoding: 'utf8' },
+          (error, stdout) => {
+            if (error) {
+              this.versionCache.set(binary, undefined);
+              resolve(undefined);
+              return;
+            }
+            const output = String(stdout ?? '').trim();
+            const match = /\d+\.\d+\.\d+\S*/.exec(output);
+            const version = match ? match[0] : output || undefined;
+            this.versionCache.set(binary, version);
+            resolve(version);
+          },
+        );
+      } catch {
+        this.versionCache.set(binary, undefined);
+        resolve(undefined);
+      }
+    });
+  }
+
+  private closeLog(): void {
+    const stream = this.logStream;
+    this.logStream = null;
+    if (stream) {
+      try {
+        stream.end();
+      } catch {
+        // Logging must never take down the app.
+      }
+    }
   }
 
   private async waitUntilReady(child: ChildProcess): Promise<boolean> {
@@ -274,6 +356,7 @@ export class DaemonSupervisor extends EventEmitter {
       exited = true;
     };
     child.once('exit', onExit);
+    child.once('error', onExit);
     try {
       while (Date.now() < deadline) {
         if (exited) return false;
@@ -291,6 +374,7 @@ export class DaemonSupervisor extends EventEmitter {
       return false;
     } finally {
       child.off('exit', onExit);
+      child.off('error', onExit);
     }
   }
 
@@ -301,6 +385,7 @@ export class DaemonSupervisor extends EventEmitter {
   ) {
     if (this.child !== child) return;
     this.child = null;
+    this.closeLog();
     if (this.stopping) return;
     const detail = code === null ? `signal ${signal}` : `code ${code}`;
     const message = `The daemon exited unexpectedly (${detail}). Check ${this.logPath}.`;
@@ -317,20 +402,35 @@ export class DaemonSupervisor extends EventEmitter {
       if (this.restartTimer) clearTimeout(this.restartTimer);
       this.restartTimer = setTimeout(() => {
         this.restartTimer = null;
-        void this.ensureRunning();
+        void this.ensureRunning().catch(() => undefined);
       }, backoff);
     }
   }
 
   async restart(): Promise<DaemonState> {
-    if (this.child) {
-      await this.terminateChild(this.child);
-      this.child = null;
+    if (this.ensureInFlight) {
+      try {
+        await this.ensureInFlight;
+      } catch {
+        // Continue with the manual restart.
+      }
     }
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+    if (this.child) {
+      const child = this.child;
+      this.child = null;
+      await this.terminateChild(child);
+      this.closeLog();
+    }
+    this.restartCount = 0;
     this.setState({
       phase: 'idle',
       owned: false,
       pid: undefined,
+      version: undefined,
       message: 'Restarting daemon…',
       error: undefined,
     });
@@ -346,6 +446,7 @@ export class DaemonSupervisor extends EventEmitter {
     const child = this.child;
     this.child = null;
     if (child) await this.terminateChild(child);
+    this.closeLog();
     this.setState({ phase: 'stopped', owned: false, pid: undefined });
   }
 

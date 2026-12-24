@@ -1,0 +1,494 @@
+/**
+ * Local environment and globals storage under ~/.htk through window.htk.storage.
+ *
+ * Secret variable values are written to window.htk.secrets and blanked in the
+ * environment document, matching the Flutter desktop store.
+ */
+import {
+  apiEnvironmentSecretAccount,
+  apiGlobalsSecretAccount,
+} from './variables';
+import type { KeyValue } from '../api-model';
+
+export const ENVIRONMENTS_FILE = 'api-environments.json';
+export const GLOBALS_FILE = 'api-globals.json';
+export const ACTIVE_ENVIRONMENT_FILE = 'api-active-environment.json';
+
+export interface ApiVariableModel {
+  id: string;
+  key: string;
+  value: string;
+  secret: boolean;
+  enabled: boolean;
+}
+
+export interface ApiEnvironmentModel {
+  id: string;
+  name: string;
+  variables: ApiVariableModel[];
+}
+
+export interface ApiGlobalsModel {
+  variables: ApiVariableModel[];
+}
+
+let envIdCounter = 0;
+function envId(prefix: string): string {
+  envIdCounter++;
+  const random =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID().slice(0, 12)
+      : Math.random().toString(36).slice(2, 14);
+  return `${prefix}_${Date.now().toString(36)}_${random}_${envIdCounter}`;
+}
+
+const mapOf = (value: unknown): Record<string, unknown> =>
+  value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+const listOf = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+const str = (value: unknown, fallback = ''): string =>
+  typeof value === 'string'
+    ? value
+    : value == null
+      ? fallback
+      : typeof value === 'number' || typeof value === 'boolean'
+        ? String(value)
+        : fallback;
+const bool = (value: unknown, fallback: boolean): boolean =>
+  typeof value === 'boolean' ? value : fallback;
+
+export function parseApiVariable(raw: unknown): ApiVariableModel | null {
+  const map = mapOf(raw);
+  if (Object.keys(map).length === 0) return null;
+  return {
+    id: str(map['id']) || envId('var'),
+    key: str(map['key'] ?? map['name']),
+    value: str(map['value']),
+    secret:
+      bool(map['secret'], false) ||
+      str(map['type']).toLowerCase() === 'secret',
+    enabled:
+      !bool(map['disabled'], false) && bool(map['enabled'], true),
+  };
+}
+
+export function variableToJson(variable: ApiVariableModel) {
+  return {
+    id: variable.id,
+    key: variable.key,
+    value: variable.secret ? '' : variable.value,
+    secret: variable.secret,
+    enabled: variable.enabled,
+  };
+}
+
+export function newApiVariable(init?: Partial<ApiVariableModel>): ApiVariableModel {
+  return {
+    id: init?.id ?? envId('var'),
+    key: init?.key ?? '',
+    value: init?.value ?? '',
+    secret: init?.secret ?? false,
+    enabled: init?.enabled ?? true,
+  };
+}
+
+export function parseEnvironment(raw: unknown): ApiEnvironmentModel | null {
+  const map = mapOf(raw);
+  if (Object.keys(map).length === 0) return null;
+  const name = str(map['name']).trim();
+  const variables = listOf(map['variables'] ?? map['values'])
+    .map(parseApiVariable)
+    .filter((variable): variable is ApiVariableModel => variable !== null);
+  return {
+    id: str(map['id']) || envId('env'),
+    name: name || 'Untitled environment',
+    variables,
+  };
+}
+
+export function environmentToJson(environment: ApiEnvironmentModel) {
+  return {
+    version: 1,
+    id: environment.id,
+    name: environment.name,
+    variables: environment.variables.map(variableToJson),
+  };
+}
+
+export function parseGlobals(raw: unknown): ApiGlobalsModel {
+  const map = mapOf(raw);
+  return {
+    variables: listOf(map['variables'] ?? map['values'])
+      .map(parseApiVariable)
+      .filter((variable): variable is ApiVariableModel => variable !== null),
+  };
+}
+
+export function globalsToJson(globals: ApiGlobalsModel) {
+  return {
+    version: 1,
+    variables: globals.variables.map(variableToJson),
+  };
+}
+
+function variableArrayToKeyValues(variables: ApiVariableModel[]): KeyValue[] {
+  return variables.map((variable) => ({
+    id: variable.id,
+    key: variable.key,
+    value: variable.value,
+    secret: variable.secret,
+    enabled: variable.enabled,
+  }));
+}
+
+export function environmentKeyValues(
+  environment: ApiEnvironmentModel | null | undefined,
+): { id: string; name: string; variables: KeyValue[] } | null {
+  if (!environment) return null;
+  return {
+    id: environment.id,
+    name: environment.name,
+    variables: variableArrayToKeyValues(environment.variables),
+  };
+}
+
+export function globalsKeyValues(
+  globals: ApiGlobalsModel | null | undefined,
+): { variables: KeyValue[] } | null {
+  if (!globals) return null;
+  return { variables: variableArrayToKeyValues(globals.variables) };
+}
+
+function safeJsonParse<T>(raw: string | null): T | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+export interface LoadedEnvironmentData {
+  environments: ApiEnvironmentModel[];
+  globals: ApiGlobalsModel;
+  activeEnvironmentId: string | null;
+  hasActiveRecord: boolean;
+  warnings: string[];
+}
+
+export async function loadEnvironmentData(): Promise<LoadedEnvironmentData> {
+  const warnings: string[] = [];
+  const environments: ApiEnvironmentModel[] = [];
+  try {
+    const raw = await window.htk.storage.read(ENVIRONMENTS_FILE);
+    const decoded = safeJsonParse<unknown>(raw);
+    if (decoded) {
+      const map = mapOf(decoded);
+      const entries = Array.isArray(map['environments'])
+        ? listOf(map['environments'])
+        : Array.isArray(decoded)
+          ? (decoded as unknown[])
+          : [];
+      for (const entry of entries) {
+        const env = parseEnvironment(entry);
+        if (env) environments.push(env);
+        else warnings.push('Skipped an unreadable environment.');
+      }
+    }
+  } catch (error) {
+    warnings.push(
+      `Could not read environments: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  environments.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+
+  let globals: ApiGlobalsModel = { variables: [] };
+  try {
+    const raw = await window.htk.storage.read(GLOBALS_FILE);
+    const decoded = safeJsonParse<unknown>(raw);
+    if (decoded) globals = parseGlobals(decoded);
+  } catch (error) {
+    warnings.push(
+      `Could not read globals: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  let activeEnvironmentId: string | null = null;
+  let hasActiveRecord = false;
+  try {
+    const raw = await window.htk.storage.read(ACTIVE_ENVIRONMENT_FILE);
+    if (raw) {
+      hasActiveRecord = true;
+      const decoded = mapOf(safeJsonParse<unknown>(raw));
+      const id = decoded['environment_id'] ?? decoded['environmentId'] ?? decoded['id'];
+      if (typeof id === 'string' && id.trim()) activeEnvironmentId = id.trim();
+    }
+  } catch (error) {
+    warnings.push(
+      `Could not read the active environment: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  return { environments, globals, activeEnvironmentId, hasActiveRecord, warnings };
+}
+
+async function loadEnvironmentsRaw(): Promise<ApiEnvironmentModel[]> {
+  try {
+    const raw = await window.htk.storage.read(ENVIRONMENTS_FILE);
+    const decoded = safeJsonParse<unknown>(raw);
+    if (!decoded) return [];
+    const map = mapOf(decoded);
+    const entries = Array.isArray(map['environments'])
+      ? listOf(map['environments'])
+      : Array.isArray(decoded)
+        ? (decoded as unknown[])
+        : [];
+    return entries
+      .map(parseEnvironment)
+      .filter((env): env is ApiEnvironmentModel => env !== null);
+  } catch {
+    return [];
+  }
+}
+
+async function writeEnvironments(environments: ApiEnvironmentModel[]) {
+  await window.htk.storage.write(
+    ENVIRONMENTS_FILE,
+    JSON.stringify(
+      {
+        version: 1,
+        environments: [...environments]
+          .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+          .map(environmentToJson),
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+export async function saveEnvironment(
+  environment: ApiEnvironmentModel,
+): Promise<{ ok: boolean; warnings: string[] }> {
+  const warnings: string[] = [];
+  const environments = await loadEnvironmentsRaw();
+  const previous = environments.find((item) => item.id === environment.id);
+  const previousSecrets = new Set(
+    (previous?.variables ?? [])
+      .filter((variable) => variable.secret && variable.key.trim())
+      .map((variable) => variable.key.trim()),
+  );
+  const stillSecret = new Set<string>();
+  const savedVariables: ApiVariableModel[] = [];
+  for (const variable of environment.variables) {
+    const key = variable.key.trim();
+    if (variable.secret && key) {
+      stillSecret.add(key);
+      if (variable.value) {
+        try {
+          await window.htk.secrets.set(
+            apiEnvironmentSecretAccount(environment.id, key),
+            variable.value,
+          );
+        } catch (error) {
+          warnings.push(
+            `Secret "${key}" could not be stored; it will not be available after this session (${error instanceof Error ? error.message : String(error)}).`,
+          );
+        }
+      }
+    }
+    savedVariables.push({
+      ...variable,
+      value: variable.secret ? '' : variable.value,
+    });
+  }
+  for (const key of previousSecrets) {
+    if (!stillSecret.has(key)) {
+      try {
+        await window.htk.secrets.delete(
+          apiEnvironmentSecretAccount(environment.id, key),
+        );
+      } catch {
+        // Best effort cleanup.
+      }
+    }
+  }
+  const nextEnvironment: ApiEnvironmentModel = {
+    ...environment,
+    variables: savedVariables,
+  };
+  const index = environments.findIndex((item) => item.id === environment.id);
+  if (index >= 0) environments[index] = nextEnvironment;
+  else environments.push(nextEnvironment);
+  try {
+    await writeEnvironments(environments);
+    return { ok: true, warnings };
+  } catch (error) {
+    return {
+      ok: false,
+      warnings: [
+        ...warnings,
+        `Could not save environment "${environment.name}": ${error instanceof Error ? error.message : String(error)}`,
+      ],
+    };
+  }
+}
+
+export async function deleteEnvironment(
+  environment: ApiEnvironmentModel,
+): Promise<{ ok: boolean; warnings: string[] }> {
+  const warnings: string[] = [];
+  for (const variable of environment.variables) {
+    if (!variable.secret || !variable.key.trim()) continue;
+    try {
+      await window.htk.secrets.delete(
+        apiEnvironmentSecretAccount(environment.id, variable.key.trim()),
+      );
+    } catch {
+      // Best effort.
+    }
+  }
+  const environments = (await loadEnvironmentsRaw()).filter(
+    (item) => item.id !== environment.id,
+  );
+  try {
+    await writeEnvironments(environments);
+    return { ok: true, warnings };
+  } catch (error) {
+    return {
+      ok: false,
+      warnings: [
+        ...warnings,
+        `Could not delete environment: ${error instanceof Error ? error.message : String(error)}`,
+      ],
+    };
+  }
+}
+
+export async function saveGlobals(
+  globals: ApiGlobalsModel,
+): Promise<{ ok: boolean; warnings: string[]; saved: ApiGlobalsModel }> {
+  const warnings: string[] = [];
+  let previous: ApiGlobalsModel = { variables: [] };
+  try {
+    const raw = await window.htk.storage.read(GLOBALS_FILE);
+    const decoded = safeJsonParse<unknown>(raw);
+    if (decoded) previous = parseGlobals(decoded);
+  } catch {
+    // Ignore unreadable previous globals.
+  }
+  const previousSecrets = new Set(
+    previous.variables
+      .filter((variable) => variable.secret && variable.key.trim())
+      .map((variable) => variable.key.trim()),
+  );
+  const stillSecret = new Set<string>();
+  const savedVariables: ApiVariableModel[] = [];
+  for (const variable of globals.variables) {
+    const key = variable.key.trim();
+    if (variable.secret && key) {
+      stillSecret.add(key);
+      if (variable.value) {
+        try {
+          await window.htk.secrets.set(apiGlobalsSecretAccount(key), variable.value);
+        } catch (error) {
+          warnings.push(
+            `Secret "${key}" could not be stored (${error instanceof Error ? error.message : String(error)}).`,
+          );
+        }
+      }
+    }
+    savedVariables.push({ ...variable, value: variable.secret ? '' : variable.value });
+  }
+  for (const key of previousSecrets) {
+    if (!stillSecret.has(key)) {
+      try {
+        await window.htk.secrets.delete(apiGlobalsSecretAccount(key));
+      } catch {
+        // Best effort.
+      }
+    }
+  }
+  const next: ApiGlobalsModel = { variables: savedVariables };
+  try {
+    await window.htk.storage.write(
+      GLOBALS_FILE,
+      JSON.stringify(globalsToJson(next), null, 2),
+    );
+    return { ok: true, warnings, saved: next };
+  } catch (error) {
+    return {
+      ok: false,
+      warnings: [
+        ...warnings,
+        `Could not save globals: ${error instanceof Error ? error.message : String(error)}`,
+      ],
+      saved: globals,
+    };
+  }
+}
+
+export async function saveActiveEnvironmentId(id: string | null) {
+  try {
+    await window.htk.storage.write(
+      ACTIVE_ENVIRONMENT_FILE,
+      JSON.stringify({ version: 1, environment_id: id }, null, 2),
+    );
+  } catch {
+    // Best effort persistence.
+  }
+}
+
+export function newEnvironment(name: string): ApiEnvironmentModel {
+  return {
+    id: envId('env'),
+    name: name.trim() || 'New environment',
+    variables: [],
+  };
+}
+
+export async function readSecretsForScope(input: {
+  requestId: string;
+  globals?: ApiGlobalsModel | null;
+  environment?: ApiEnvironmentModel | null;
+  requestVariables?: KeyValue[];
+  environmentId?: string;
+}): Promise<{ values: Record<string, string>; names: Set<string> }> {
+  const values: Record<string, string> = {};
+  const names = new Set<string>();
+  const read = async (account: string, key: string) => {
+    try {
+      const stored = await window.htk.secrets.get(account);
+      if (stored) {
+        values[key] = stored;
+        names.add(key);
+      }
+    } catch {
+      // Treat unavailable secrets as absent.
+    }
+  };
+  for (const variable of input.globals?.variables ?? []) {
+    if (!variable.secret || !variable.enabled || !variable.key.trim()) continue;
+    const key = variable.key.trim();
+    await read(apiGlobalsSecretAccount(key), key);
+  }
+  if (input.environment) {
+    for (const variable of input.environment.variables) {
+      if (!variable.secret || !variable.enabled || !variable.key.trim()) continue;
+      const key = variable.key.trim();
+      await read(
+        apiEnvironmentSecretAccount(input.environment.id, key),
+        key,
+      );
+    }
+  }
+  for (const variable of input.requestVariables ?? []) {
+    if (!variable.secret || !variable.enabled || !variable.key.trim()) continue;
+    const key = variable.key.trim();
+    await read(
+      `api.request.${input.requestId}.${key}`,
+      key,
+    );
+  }
+  return { values, names };
+}

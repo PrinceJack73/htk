@@ -1,0 +1,311 @@
+import { app, ipcMain } from 'electron';
+import type {
+  ApiCollectionDocument,
+  DaemonState,
+  DesktopSettings,
+  FileFilter,
+  HttpRequestParams,
+  ReplayParams,
+  ResolvePausedParams,
+  SearchExchangesParams,
+  SendWsFrameParams,
+  SendWsFramesParams,
+  SessionExchangesParams,
+  StreamEventsParams,
+  TrayStatus,
+} from '../shared/contract';
+import type { DaemonSupervisor } from './daemon';
+import type { DesktopShell } from './desktop';
+import {
+  openFileDialog,
+  saveFileDialog,
+  saveTextDialog,
+} from './dialogs';
+import type { HtkGrpcClient } from './grpc';
+import { httpRequest } from './http';
+import { dataDirectory, describeError } from './paths';
+import { openExternalUrl } from './safe-url';
+import {
+  secretDelete,
+  secretGet,
+  secretSet,
+  storageRead,
+  storageRemove,
+  storageWrite,
+} from './storage';
+import {
+  getSystemStatus,
+  setSystemCaTrust,
+  setSystemProxy,
+} from './system';
+import type { WindowController } from './window';
+
+export interface IpcContext {
+  supervisor: DaemonSupervisor;
+  grpcClient: HtkGrpcClient;
+  desktop: DesktopShell;
+  windows: WindowController;
+  buildDaemonState(): Promise<DaemonState>;
+}
+
+export function registerIpc(ctx: IpcContext): void {
+  const { supervisor, grpcClient, desktop, windows } = ctx;
+
+  // ---------------------------------------------------------------- app / storage
+
+  ipcMain.handle('app:info', () => ({
+    name: app.getName(),
+    version: app.getVersion(),
+    platform: process.platform,
+    electron: process.versions.electron,
+    chrome: process.versions.chrome,
+    node: process.versions.node,
+    isPackaged: app.isPackaged,
+    dataDirectory: dataDirectory(),
+  }));
+
+  ipcMain.handle('app:openExternal', (_event, url: string) =>
+    openExternalUrl(url),
+  );
+
+  ipcMain.handle('storage:read', (_event, name: string) => storageRead(name));
+  ipcMain.handle('storage:write', (_event, name: string, text: string) =>
+    storageWrite(name, text),
+  );
+  ipcMain.handle('storage:remove', (_event, name: string) =>
+    storageRemove(name),
+  );
+
+  ipcMain.handle('secrets:get', (_event, name: string) => secretGet(name));
+  ipcMain.handle('secrets:set', (_event, name: string, value: string) =>
+    secretSet(name, value),
+  );
+  ipcMain.handle('secrets:delete', (_event, name: string) =>
+    secretDelete(name),
+  );
+
+  ipcMain.handle('dialogs:openFile', (_event, filters?: FileFilter[]) =>
+    openFileDialog(filters),
+  );
+  ipcMain.handle(
+    'dialogs:saveFile',
+    (_event, defaultName: string, base64: string) =>
+      saveFileDialog(defaultName, base64),
+  );
+  ipcMain.handle(
+    'dialogs:saveText',
+    (_event, defaultName: string, text: string) =>
+      saveTextDialog(defaultName, text),
+  );
+
+  // ---------------------------------------------------------------- daemon
+
+  ipcMain.handle('daemon:state', () => ctx.buildDaemonState());
+  ipcMain.handle('daemon:ensure', async () => {
+    await supervisor.ensureRunning();
+    return ctx.buildDaemonState();
+  });
+  ipcMain.handle('daemon:restart', async () => {
+    await supervisor.restart();
+    return ctx.buildDaemonState();
+  });
+
+  // ---------------------------------------------------------------- window
+
+  ipcMain.handle('window:isMaximized', () => windows.isMaximized());
+  ipcMain.on('window:minimize', () => windows.minimize());
+  ipcMain.on('window:toggleMaximize', () => windows.toggleMaximize());
+  ipcMain.on('window:close', () => windows.close());
+
+  // ---------------------------------------------------------------- capture
+
+  ipcMain.handle('capture:search', (_event, params: SearchExchangesParams) =>
+    grpcClient.searchExchanges(params),
+  );
+  ipcMain.handle(
+    'capture:sessionExchanges',
+    (_event, params: SessionExchangesParams) =>
+      grpcClient.sessionExchanges(params),
+  );
+  ipcMain.handle(
+    'capture:blob',
+    (_event, params: { blobId: string; offset?: number; length?: number }) =>
+      grpcClient.blob(params.blobId, params.offset ?? 0, params.length ?? 0),
+  );
+  ipcMain.handle('capture:subscribe', (event, params: StreamEventsParams) => {
+    try {
+      const sender = event.sender;
+      return grpcClient.subscribeCapture(
+        params,
+        (captureEvent) => {
+          if (!sender.isDestroyed()) sender.send('capture:event', captureEvent);
+        },
+        (message) => {
+          if (!sender.isDestroyed()) {
+            sender.send('capture:stream-error', message);
+          }
+        },
+      );
+    } catch (error) {
+      return { ok: false, error: describeError(error) };
+    }
+  });
+  ipcMain.handle('capture:unsubscribe', () => {
+    grpcClient.cancelCapture();
+  });
+  ipcMain.handle('capture:replay', (_event, params: ReplayParams) =>
+    grpcClient.replay(params),
+  );
+  ipcMain.handle('capture:exportSession', (_event, sessionId: string) =>
+    grpcClient.exportSession(sessionId),
+  );
+  ipcMain.handle(
+    'capture:importHar',
+    (_event, json: string, name?: string) =>
+      grpcClient.importHar(json, name ?? ''),
+  );
+  ipcMain.handle(
+    'capture:getSseEvents',
+    (_event, exchangeId: string, offset?: number, limit?: number) =>
+      grpcClient.getSseEvents(exchangeId, offset ?? 0, limit ?? 10_000),
+  );
+  ipcMain.handle(
+    'capture:wsFrames',
+    (
+      _event,
+      params: { exchangeId: string; limit?: number; query?: string },
+    ) => grpcClient.wsFrames(params),
+  );
+  ipcMain.handle('capture:sendWsFrame', (_event, params: SendWsFrameParams) =>
+    grpcClient.sendWsFrame(params),
+  );
+  ipcMain.handle('capture:sendWsFrames', (_event, params: SendWsFramesParams) =>
+    grpcClient.sendWsFrames(params),
+  );
+
+  // ---------------------------------------------------------------- sessions
+
+  ipcMain.handle('sessions:list', (_event, limit?: number) =>
+    grpcClient.listSessions(limit ?? 30),
+  );
+  ipcMain.handle('sessions:start', (_event, name?: string) =>
+    grpcClient.startSession(name),
+  );
+  ipcMain.handle('sessions:pause', () => grpcClient.pauseSession());
+  ipcMain.handle('sessions:resume', () => grpcClient.resumeSession());
+  ipcMain.handle('sessions:stop', (_event, sessionId?: string) =>
+    grpcClient.stopSession(sessionId),
+  );
+  ipcMain.handle(
+    'sessions:rename',
+    (_event, sessionId: string, name: string) =>
+      grpcClient.renameSession(sessionId, name),
+  );
+  ipcMain.handle('sessions:delete', (_event, sessionId: string) =>
+    grpcClient.deleteSession(sessionId),
+  );
+
+  // ---------------------------------------------------------------- API client
+
+  ipcMain.handle('api:listCollections', () => grpcClient.listApiCollections());
+  ipcMain.handle(
+    'api:saveCollection',
+    (_event, document: ApiCollectionDocument) =>
+      grpcClient.saveApiCollection(document),
+  );
+  ipcMain.handle('api:deleteCollection', (_event, id: string) =>
+    grpcClient.deleteApiCollection(id),
+  );
+  ipcMain.handle('api:sendRequest', (_event, document: string) =>
+    grpcClient.sendApiRequest(document),
+  );
+  ipcMain.handle('api:streamApiRequest', (_event, document: string) =>
+    grpcClient.streamApiRequest(document),
+  );
+  ipcMain.handle('api:bidiApiRequest', (_event, document: string) =>
+    grpcClient.bidiApiRequest(document),
+  );
+  ipcMain.handle(
+    'api:sendBidiData',
+    (_event, streamId: string, base64: string) =>
+      grpcClient.sendBidiData(streamId, base64),
+  );
+  ipcMain.handle('api:closeBidi', (_event, streamId: string) =>
+    grpcClient.closeBidi(streamId),
+  );
+  ipcMain.handle('api:cancelStream', (_event, streamId: string) =>
+    grpcClient.cancelStream(streamId),
+  );
+  ipcMain.handle(
+    'api:listHistory',
+    (_event, params: { offset?: number; limit?: number }) =>
+      grpcClient.listApiHistory(params.offset ?? 0, params.limit ?? 100),
+  );
+  ipcMain.handle('api:clearHistory', () => grpcClient.clearApiHistory());
+  ipcMain.handle('api:clearCookies', (_event, id: string) =>
+    grpcClient.clearApiCookies(id),
+  );
+
+  // ---------------------------------------------------------------- rules / settings / paused
+
+  ipcMain.handle('rules:get', () => grpcClient.getRules());
+  ipcMain.handle('rules:set', (_event, json: string) => grpcClient.setRules(json));
+
+  ipcMain.handle('settings:get', () => grpcClient.getSettings());
+  ipcMain.handle('settings:set', (_event, json: string) =>
+    grpcClient.setSettings(json),
+  );
+
+  ipcMain.handle('paused:list', () => grpcClient.listPaused());
+  ipcMain.handle('paused:resolve', (_event, params: ResolvePausedParams) =>
+    grpcClient.resolvePaused(params),
+  );
+
+  // ---------------------------------------------------------------- devices / pairing
+
+  ipcMain.handle(
+    'devices:beginPairing',
+    (_event, deviceName: string, deviceKind: string) =>
+      grpcClient.beginPairing(deviceName, deviceKind),
+  );
+  ipcMain.handle('devices:listDevices', () => grpcClient.listDevices());
+  ipcMain.handle('devices:revokeDevice', (_event, deviceId: string) =>
+    grpcClient.revokeDevice(deviceId),
+  );
+  ipcMain.handle('devices:remoteStatus', () => grpcClient.remoteStatus());
+  ipcMain.handle(
+    'devices:setRemoteAccess',
+    (_event, enabled: boolean, listen?: string) =>
+      grpcClient.setRemoteAccess(enabled, listen),
+  );
+
+  // ---------------------------------------------------------------- CA / HTTP / desktop / system
+
+  ipcMain.handle('ca:getCertificate', () => grpcClient.getCaCertificate());
+  ipcMain.handle('http:request', (_event, params: HttpRequestParams) =>
+    httpRequest(params),
+  );
+
+  ipcMain.handle('desktop:getSettings', () => desktop.getSettings());
+  ipcMain.handle(
+    'desktop:setSettings',
+    (_event, patch: Partial<DesktopSettings>) => desktop.setSettings(patch),
+  );
+  ipcMain.handle('desktop:updateTray', (_event, status: TrayStatus) => {
+    desktop.updateTray(status);
+  });
+
+  ipcMain.handle('system:status', (_event, caPath?: string) =>
+    getSystemStatus(caPath),
+  );
+  ipcMain.handle(
+    'system:setProxy',
+    (_event, enabled: boolean, host: string, port: number) =>
+      setSystemProxy(enabled, host, port),
+  );
+  ipcMain.handle(
+    'system:setCaTrust',
+    (_event, trusted: boolean, caPath: string) =>
+      setSystemCaTrust(trusted, caPath),
+  );
+}

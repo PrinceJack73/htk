@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTheme } from 'next-themes';
 import {
   CirclePause,
+  FileJson,
   Globe,
   Keyboard,
   ListFilter,
@@ -15,17 +16,36 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import type { AppInfo } from '@shared/contract';
+import type { AppInfo, ExchangeRow } from '@shared/contract';
 import {
   CommandPalette,
   type CommandItem,
 } from '@/components/motion/command-palette';
 import { ThemeToggle } from '@/components/motion/theme-toggle';
 import { Tooltip, TooltipProvider } from '@/components/motion/tooltip';
+import { ErrorBoundary } from '@/components/htk/ErrorBoundary';
 import { Hairline } from '@/components/htk/Hairline';
 import { RailButton } from '@/components/htk/RailButton';
 import { StatusDot } from '@/components/htk/StatusDot';
 import { ApiPage } from '@/screens/ApiPage';
+import { HarImportPage } from '@/components/dialogs';
+import { MocksOverlay } from '@/components/rules/MocksPanel';
+import {
+  applyMocksToRules,
+  loadMocksStore,
+  makeMockId,
+  mockFromCapture,
+  saveMocksStore,
+} from '@/lib/mocks-model';
+import {
+  clonePauseConditions,
+  autoResumeNonMatchingPauses,
+  isPauseConditionsEmpty,
+  loadPauseConditionStore,
+  pauseConditionKey,
+} from '@/lib/pause-conditions';
+import { createEmptyRule, encodeRules, parseRulesForLoad } from '@/lib/rules-model';
+import { bytesToText, decodeBase64 } from '@/lib/format';
 import { CapturePage } from '@/screens/CapturePage';
 import { PausedPage } from '@/screens/PausedPage';
 import { RulesPage } from '@/screens/RulesPage';
@@ -46,7 +66,8 @@ type Section =
   | 'paused'
   | 'system'
   | 'devices'
-  | 'settings';
+  | 'settings'
+  | 'harImport';
 
 const SECTION_SHORTCUTS: Record<Section, string> = {
   capture: '⌘1',
@@ -55,6 +76,7 @@ const SECTION_SHORTCUTS: Record<Section, string> = {
   system: '⌘4',
   devices: '⌘5',
   settings: '⌘6',
+  harImport: '⌘7',
   api: '⌘8',
 };
 
@@ -174,21 +196,163 @@ export default function App() {
   const [pausedCount, setPausedCount] = useState(0);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [systemProxyOn, setSystemProxyOn] = useState(false);
+  const [harSource, setHarSource] = useState('');
+  const [harAutoImport, setHarAutoImport] = useState(false);
+  const [sessionsSignal, setSessionsSignal] = useState(0);
+  const [mocksOpen, setMocksOpen] = useState(false);
+  const [selectedCaptureRow, setSelectedCaptureRow] = useState<ExchangeRow | null>(null);
+  const [shellNotice, setShellNotice] = useState<string | null>(null);
+  const shellNoticeTimer = useRef<number | null>(null);
+  const sectionRef = useRef<Section>(section);
+  const previousPausedCountRef = useRef(0);
+  const resolvedPauseIdsRef = useRef<Set<string>>(new Set());
+  sectionRef.current = section;
+
+  const showShellNotice = useCallback((message: string) => {
+    setShellNotice(message);
+    if (shellNoticeTimer.current !== null) {
+      window.clearTimeout(shellNoticeTimer.current);
+    }
+    shellNoticeTimer.current = window.setTimeout(() => {
+      shellNoticeTimer.current = null;
+      setShellNotice(null);
+    }, 3200);
+  }, []);
 
   useEffect(() => {
     void window.htk.app.info().then(setAppInfo).catch(() => undefined);
-  }, []);
+    void window.htk.desktop
+      .getSettings()
+      .then((settings) => setTheme(settings.theme))
+      .catch(() => undefined);
+  }, [setTheme]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const refresh = async () => {
+      try {
+        const status = await window.htk.system.status(daemon?.status?.caPath);
+        if (!cancelled) setSystemProxyOn(status.proxyEnabled);
+      } catch {
+        // system proxy integration is platform specific
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 8000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [daemon?.status?.caPath]);
+
+  useEffect(() => {
+    const off = window.htk.desktop.onAction((action) => {
+      if (action === 'pause' || action === 'resume') {
+        void capture.togglePause();
+      } else if (action === 'toggleProxy') {
+        void (async () => {
+          try {
+            const status = await window.htk.system.status(daemon?.status?.caPath);
+            const host = daemon?.status?.proxyHost || '127.0.0.1';
+            const port = daemon?.status?.proxyPort || 8081;
+            await window.htk.system.setProxy(!status.proxyEnabled, host, port);
+          } catch {
+            // reported on the System page
+          }
+        })();
+      }
+    });
+    return off;
+  }, [capture, daemon?.status?.caPath, daemon?.status?.proxyHost, daemon?.status?.proxyPort]);
+
+  useEffect(() => {
+    const live = Boolean(
+      capture.activeSession &&
+        capture.activeSession.endedAtUnixMs === 0 &&
+        capture.activeSession.state !== 'paused',
+    );
+    void window.htk.desktop
+      .updateTray({
+        recording: live,
+        pausedCount,
+        systemProxy: systemProxyOn,
+      })
+      .catch(() => undefined);
+  }, [capture.activeSession, pausedCount, systemProxyOn]);
 
   useEffect(() => {
     if (!connected) {
       setPausedCount(0);
+      previousPausedCountRef.current = 0;
       return;
     }
     let cancelled = false;
     const tick = async () => {
       try {
-        const items = await window.htk.paused.list();
-        if (!cancelled) setPausedCount(items.length);
+        let items = await window.htk.paused.list();
+        // Desktop pause conditions auto-resume anywhere in the shell; the
+        // Paused page also runs this while it is open.
+        if (items.length > 0 && sectionRef.current !== 'paused') {
+          try {
+            let rules: ReturnType<typeof parseRulesForLoad>['rules'] = [];
+            try {
+              const json = await window.htk.rules.get();
+              const loaded = parseRulesForLoad(json);
+              rules = loaded.error === null ? loaded.rules : [];
+            } catch {
+              rules = [];
+            }
+            const stored = await loadPauseConditionStore();
+            const byName: Record<string, ReturnType<typeof createEmptyRule>> = {};
+            for (const rule of rules) {
+              const storedConditions = stored[pauseConditionKey(rule.name)];
+              const effective =
+                storedConditions && !isPauseConditionsEmpty(storedConditions)
+                  ? clonePauseConditions(storedConditions)
+                  : rule.pauseConditions && !isPauseConditionsEmpty(rule.pauseConditions)
+                    ? clonePauseConditions(rule.pauseConditions)
+                    : null;
+              byName[rule.name] = { ...rule, pauseConditions: effective };
+            }
+            if (rules.length === 0) {
+              for (const [name, conditions] of Object.entries(stored)) {
+                if (isPauseConditionsEmpty(conditions)) continue;
+                byName[name] = {
+                  ...createEmptyRule(name),
+                  pauseConditions: clonePauseConditions(conditions),
+                };
+              }
+            }
+            const outcome = await autoResumeNonMatchingPauses(
+              items,
+              byName,
+              resolvedPauseIdsRef.current,
+              (id) => window.htk.paused.resolve({ id, continueRequest: true }),
+            );
+            if (outcome.resolvedIds.length > 0) {
+              items = await window.htk.paused.list();
+              if (!cancelled) {
+                showShellNotice(
+                  `Auto-resumed ${outcome.resolvedIds.length} pause${
+                    outcome.resolvedIds.length === 1 ? '' : 's'
+                  } · conditions not met`,
+                );
+              }
+            }
+          } catch {
+            // Auto-resume is best effort; the Paused page shows explicit errors.
+          }
+        }
+        if (cancelled) return;
+        setPausedCount(items.length);
+        if (
+          items.length > previousPausedCountRef.current &&
+          sectionRef.current === 'capture'
+        ) {
+          setSection('paused');
+        }
+        previousPausedCountRef.current = items.length;
       } catch {
         // Surfaces in the Paused page; keep the rail badge quiet here.
       }
@@ -199,7 +363,7 @@ export default function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [connected]);
+  }, [connected, showShellNotice]);
 
   useEffect(() => {
     const shortcutSections: Record<string, Section> = {
@@ -209,6 +373,7 @@ export default function App() {
       '4': 'system',
       '5': 'devices',
       '6': 'settings',
+      '7': 'harImport',
       '8': 'api',
     };
     const onKeyDown = (event: KeyboardEvent) => {
@@ -303,6 +468,37 @@ export default function App() {
         onSelect: () => setSection('devices'),
       },
       {
+        id: 'go-har-import',
+        label: 'Import HAR',
+        group: 'Sessions',
+        hint: '⌘7',
+        icon: FileJson,
+        onSelect: () => {
+          setHarSource('');
+          setHarAutoImport(false);
+          setSection('harImport');
+        },
+      },
+      {
+        id: 'import-har-clipboard',
+        label: 'Import HAR from clipboard',
+        group: 'Sessions',
+        keywords: ['paste', 'session'],
+        onSelect: () => {
+          void (async () => {
+            try {
+              const text = await navigator.clipboard.readText();
+              setHarSource(text);
+              setHarAutoImport(true);
+            } catch {
+              setHarSource('');
+              setHarAutoImport(false);
+            }
+            setSection('harImport');
+          })();
+        },
+      },
+      {
         id: 'go-settings',
         label: 'Go to Settings',
         group: 'Navigate',
@@ -352,6 +548,156 @@ export default function App() {
           setSection('api');
           void api.send();
         },
+      },
+      {
+        id: 'capture-focus-search',
+        label: 'Focus capture search',
+        group: 'Capture',
+        hint: '⌘F',
+        onSelect: () => {
+          setSection('capture');
+          window.setTimeout(() => {
+            window.dispatchEvent(new Event('htk-capture-focus-search'));
+          }, 30);
+        },
+      },
+      {
+        id: 'capture-clear-search',
+        label: 'Clear capture search and filters',
+        group: 'Capture',
+        onSelect: () => {
+          setSection('capture');
+          window.setTimeout(() => {
+            window.dispatchEvent(new Event('htk-capture-clear-search'));
+          }, 30);
+        },
+      },
+      {
+        id: 'open-sessions',
+        label: 'Open sessions',
+        group: 'Sessions',
+        onSelect: () => {
+          setSection('capture');
+          setSessionsSignal((value) => value + 1);
+          window.setTimeout(() => {
+            window.dispatchEvent(new Event('htk-capture-open-sessions'));
+          }, 30);
+        },
+      },
+      {
+        id: 'open-mocks',
+        label: 'Open mocks',
+        group: 'Capture',
+        keywords: ['mock', 'response', 'rules'],
+        onSelect: () => setMocksOpen(true),
+      },
+      {
+        id: 'mock-selected',
+        label: 'Mock selected response',
+        group: 'Capture',
+        keywords: ['mock', 'capture'],
+        onSelect: () => {
+          void (async () => {
+            const row = selectedCaptureRow;
+            if (!row) {
+              showShellNotice('Select a captured exchange first.');
+              return;
+            }
+            try {
+              let body = '';
+              if (row.responseBody?.blobId) {
+                const blob = await window.htk.capture.blob(row.responseBody.blobId);
+                body = bytesToText(decodeBase64(blob.base64));
+              }
+              const parsed = new URL(row.url);
+              const headers: Record<string, string> = {};
+              for (const header of row.responseHeaders) headers[header.name] = header.value;
+              const entry = mockFromCapture({
+                id: makeMockId(),
+                method: row.method,
+                host: parsed.host,
+                path: `${parsed.pathname}${parsed.search}`,
+                status: row.status,
+                responseHeaders: headers,
+                body,
+              });
+              const mocks = [...(await loadMocksStore()), entry];
+              await saveMocksStore(mocks);
+              const rulesJson = await window.htk.rules.get();
+              const loaded = parseRulesForLoad(rulesJson);
+              if (loaded.error !== null) throw new Error(loaded.error);
+              const merged = applyMocksToRules(loaded.rules, mocks);
+              await window.htk.rules.set(encodeRules(merged));
+              showShellNotice(`Mock created for ${row.method} ${parsed.host}${parsed.pathname}`);
+            } catch (err) {
+              showShellNotice(err instanceof Error ? err.message : String(err));
+            }
+          })();
+        },
+      },
+      {
+        id: 'new-api-folder',
+        label: 'New API folder',
+        group: 'API',
+        onSelect: () => {
+          setSection('api');
+          api.newFolder();
+        },
+      },
+      {
+        id: 'system-toggle-proxy',
+        label: systemProxyOn ? 'Turn off system proxy' : 'Turn on system proxy',
+        group: 'System',
+        keywords: ['proxy', 'network'],
+        onSelect: () => {
+          void (async () => {
+            try {
+              const status = await window.htk.system.status(daemon?.status?.caPath);
+              const enabled = !status.proxyEnabled;
+              const result = await window.htk.system.setProxy(
+                enabled,
+                daemon?.status?.proxyHost || '127.0.0.1',
+                daemon?.status?.proxyPort || 8081,
+              );
+              setSystemProxyOn(result.status?.proxyEnabled ?? enabled);
+              showShellNotice(result.message);
+            } catch (err) {
+              showShellNotice(err instanceof Error ? err.message : String(err));
+            }
+          })();
+        },
+      },
+      {
+        id: 'system-toggle-ca',
+        label: 'Trust / untrust capture CA',
+        group: 'System',
+        keywords: ['certificate', 'ca', 'tls'],
+        onSelect: () => {
+          void (async () => {
+            try {
+              const status = await window.htk.system.status(daemon?.status?.caPath);
+              const result = await window.htk.system.setCaTrust(
+                !status.caTrusted,
+                status.caPath || daemon?.status?.caPath || '',
+              );
+              showShellNotice(result.message);
+            } catch (err) {
+              showShellNotice(err instanceof Error ? err.message : String(err));
+            }
+          })();
+        },
+      },
+      {
+        id: 'retry-connection',
+        label: 'Retry daemon connection',
+        group: 'Daemon',
+        onSelect: () => void daemonHook.retry(),
+      },
+      {
+        id: 'pair-phone',
+        label: 'Pair a phone',
+        group: 'Devices',
+        onSelect: () => setSection('devices'),
       },
       {
         id: 'session-new',
@@ -408,7 +754,15 @@ export default function App() {
         onSelect: () => setShowShortcuts(true),
       },
     ],
-    [api, capture, daemonHook, setTheme],
+    [
+      api,
+      capture,
+      daemonHook,
+      selectedCaptureRow,
+      setTheme,
+      showShellNotice,
+      systemProxyOn,
+    ],
   );
 
   const activeSession = capture.activeSession;
@@ -436,7 +790,19 @@ export default function App() {
   const page = (() => {
     switch (section) {
       case 'capture':
-        return <CapturePage workspace={capture} daemon={daemon} />;
+        return (
+          <CapturePage
+            workspace={capture}
+            daemon={daemon}
+            openSessionsSignal={sessionsSignal}
+            onSelectionChange={setSelectedCaptureRow}
+            onSendToApi={(draft) => {
+              api.addCapturedRequest(draft);
+              setSection('api');
+              api.setNotice('Captured request added to the API client');
+            }}
+          />
+        );
       case 'api':
         return <ApiPage workspace={api} daemon={daemon} />;
       case 'rules':
@@ -452,12 +818,24 @@ export default function App() {
           />
         );
       case 'devices':
-        return <DevicesPage />;
+        return <DevicesPage connected={connected} daemon={daemon} />;
       case 'settings':
         return (
           <SettingsPage
             daemon={daemon}
             onRestartDaemon={() => void daemonHook.restart()}
+          />
+        );
+      case 'harImport':
+        return (
+          <HarImportPage
+            initialSource={harSource}
+            autoImport={harAutoImport}
+            onClose={() => setSection('capture')}
+            onSwitchSession={async (session) => {
+              await capture.selectSession(session);
+              setSection('capture');
+            }}
           />
         );
     }
@@ -629,7 +1007,11 @@ export default function App() {
             />
           </nav>
           <Hairline vertical />
-          <main className="min-h-0 min-w-0 flex-1 overflow-hidden">{page}</main>
+          <main className="min-h-0 min-w-0 flex-1 overflow-hidden">
+            <ErrorBoundary label={section === 'api' ? 'API client' : section === 'capture' ? 'Capture' : section}>
+              {page}
+            </ErrorBoundary>
+          </main>
         </div>
         <Hairline />
         <footer className="flex h-6 shrink-0 items-center gap-3 bg-[var(--htk-surface)] px-2.5 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
@@ -675,6 +1057,21 @@ export default function App() {
           recent="htk-react-command-recent"
           placeholder="Run a command or go to…"
         />
+        {mocksOpen ? (
+          <MocksOverlay daemon={daemon} onClose={() => setMocksOpen(false)} />
+        ) : null}
+        {shellNotice ? (
+          <div className="fixed bottom-9 left-1/2 z-[70] flex max-w-[640px] -translate-x-1/2 items-center gap-3 rounded-md border border-[var(--htk-border-strong)] bg-[var(--htk-overlay)] px-3 py-2 text-[12px] text-[var(--htk-text-primary)] shadow-xl">
+            <span className="min-w-0 flex-1">{shellNotice}</span>
+            <button
+              type="button"
+              onClick={() => setShellNotice(null)}
+              className="text-[11px] text-[var(--htk-text-secondary)] hover:text-[var(--htk-text-primary)]"
+            >
+              Dismiss
+            </button>
+          </div>
+        ) : null}
         {showShortcuts ? (
           <ShortcutSheet onClose={() => setShowShortcuts(false)} />
         ) : null}

@@ -1,13 +1,22 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
   ApiCollectionDocument,
+  ApiStreamEnvelope,
   CaptureEvent,
   DaemonState,
+  DesktopSettings,
+  FileFilter,
   HtkBridge,
+  HttpRequestParams,
+  ReplayParams,
   ResolvePausedParams,
   SearchExchangesParams,
+  SendWsFrameParams,
+  SendWsFramesParams,
   SessionExchangesParams,
+  ShellAction,
   StreamEventsParams,
+  TrayStatus,
 } from '../shared/contract';
 
 function subscription<T>(channel: string, callback: (value: T) => void): () => void {
@@ -19,6 +28,27 @@ function subscription<T>(channel: string, callback: (value: T) => void): () => v
 const bridge: HtkBridge = {
   app: {
     info: () => ipcRenderer.invoke('app:info'),
+    openExternal: (url: string) => ipcRenderer.invoke('app:openExternal', url),
+  },
+  storage: {
+    read: (name: string) => ipcRenderer.invoke('storage:read', name),
+    write: (name: string, text: string) =>
+      ipcRenderer.invoke('storage:write', name, text),
+    remove: (name: string) => ipcRenderer.invoke('storage:remove', name),
+  },
+  secrets: {
+    get: (name: string) => ipcRenderer.invoke('secrets:get', name),
+    set: (name: string, value: string) =>
+      ipcRenderer.invoke('secrets:set', name, value),
+    delete: (name: string) => ipcRenderer.invoke('secrets:delete', name),
+  },
+  dialogs: {
+    openFile: (filters?: FileFilter[]) =>
+      ipcRenderer.invoke('dialogs:openFile', filters),
+    saveFile: (defaultName: string, base64: string) =>
+      ipcRenderer.invoke('dialogs:saveFile', defaultName, base64),
+    saveText: (defaultName: string, text: string) =>
+      ipcRenderer.invoke('dialogs:saveText', defaultName, text),
   },
   daemon: {
     state: () => ipcRenderer.invoke('daemon:state'),
@@ -41,6 +71,20 @@ const bridge: HtkBridge = {
       subscription('capture:event', callback),
     onStreamError: (callback: (message: string) => void) =>
       subscription('capture:stream-error', callback),
+    replay: (params: ReplayParams) =>
+      ipcRenderer.invoke('capture:replay', params),
+    exportSession: (sessionId: string) =>
+      ipcRenderer.invoke('capture:exportSession', sessionId),
+    importHar: (json: string, name?: string) =>
+      ipcRenderer.invoke('capture:importHar', json, name),
+    getSseEvents: (exchangeId: string, offset = 0, limit = 10_000) =>
+      ipcRenderer.invoke('capture:getSseEvents', exchangeId, offset, limit),
+    wsFrames: (params: { exchangeId: string; limit?: number; query?: string }) =>
+      ipcRenderer.invoke('capture:wsFrames', params),
+    sendWsFrame: (params: SendWsFrameParams) =>
+      ipcRenderer.invoke('capture:sendWsFrame', params),
+    sendWsFrames: (params: SendWsFramesParams) =>
+      ipcRenderer.invoke('capture:sendWsFrames', params),
   },
   sessions: {
     list: (limit = 30) => ipcRenderer.invoke('sessions:list', limit),
@@ -48,24 +92,82 @@ const bridge: HtkBridge = {
     pause: () => ipcRenderer.invoke('sessions:pause'),
     resume: () => ipcRenderer.invoke('sessions:resume'),
     stop: (sessionId = '') => ipcRenderer.invoke('sessions:stop', sessionId),
+    rename: (sessionId: string, name: string) =>
+      ipcRenderer.invoke('sessions:rename', sessionId, name),
+    delete: (sessionId: string) =>
+      ipcRenderer.invoke('sessions:delete', sessionId),
   },
   api: {
     listCollections: () => ipcRenderer.invoke('api:listCollections'),
     saveCollection: (document: ApiCollectionDocument) =>
       ipcRenderer.invoke('api:saveCollection', document),
+    deleteCollection: (id: string) =>
+      ipcRenderer.invoke('api:deleteCollection', id),
     sendRequest: (document: string) =>
       ipcRenderer.invoke('api:sendRequest', document),
+    streamApiRequest: (document: string) =>
+      ipcRenderer.invoke('api:streamApiRequest', document),
+    bidiApiRequest: (document: string) =>
+      ipcRenderer.invoke('api:bidiApiRequest', document),
+    sendBidiData: (streamId: string, base64: string) =>
+      ipcRenderer.invoke('api:sendBidiData', streamId, base64),
+    closeBidi: (streamId: string) =>
+      ipcRenderer.invoke('api:closeBidi', streamId),
+    cancelStream: (streamId: string) =>
+      ipcRenderer.invoke('api:cancelStream', streamId),
+    onStreamEvent: (callback: (envelope: ApiStreamEnvelope) => void) =>
+      subscription('api:stream-event', callback),
     listHistory: (offset = 0, limit = 100) =>
       ipcRenderer.invoke('api:listHistory', { offset, limit }),
+    clearHistory: () => ipcRenderer.invoke('api:clearHistory'),
+    clearCookies: (id: string) => ipcRenderer.invoke('api:clearCookies', id),
   },
   rules: {
     get: () => ipcRenderer.invoke('rules:get'),
     set: (json: string) => ipcRenderer.invoke('rules:set', json),
   },
+  settings: {
+    get: () => ipcRenderer.invoke('settings:get'),
+    set: (json: string) => ipcRenderer.invoke('settings:set', json),
+  },
   paused: {
     list: () => ipcRenderer.invoke('paused:list'),
     resolve: (params: ResolvePausedParams) =>
       ipcRenderer.invoke('paused:resolve', params),
+  },
+  devices: {
+    beginPairing: (deviceName: string, deviceKind: string) =>
+      ipcRenderer.invoke('devices:beginPairing', deviceName, deviceKind),
+    listDevices: () => ipcRenderer.invoke('devices:listDevices'),
+    revokeDevice: (deviceId: string) =>
+      ipcRenderer.invoke('devices:revokeDevice', deviceId),
+    remoteStatus: () => ipcRenderer.invoke('devices:remoteStatus'),
+    setRemoteAccess: (enabled: boolean, listen?: string) =>
+      ipcRenderer.invoke('devices:setRemoteAccess', enabled, listen),
+  },
+  ca: {
+    getCertificate: () => ipcRenderer.invoke('ca:getCertificate'),
+  },
+  http: {
+    request: (params: HttpRequestParams) =>
+      ipcRenderer.invoke('http:request', params),
+  },
+  desktop: {
+    getSettings: () => ipcRenderer.invoke('desktop:getSettings'),
+    setSettings: (patch: Partial<DesktopSettings>) =>
+      ipcRenderer.invoke('desktop:setSettings', patch),
+    onAction: (callback: (action: ShellAction) => void) =>
+      subscription('desktop:action', callback),
+    updateTray: (status: TrayStatus) =>
+      ipcRenderer.invoke('desktop:updateTray', status),
+  },
+  system: {
+    status: (caPath?: string) =>
+      ipcRenderer.invoke('system:status', caPath),
+    setProxy: (enabled: boolean, host: string, port: number) =>
+      ipcRenderer.invoke('system:setProxy', enabled, host, port),
+    setCaTrust: (trusted: boolean, caPath: string) =>
+      ipcRenderer.invoke('system:setCaTrust', trusted, caPath),
   },
   window: {
     isMaximized: () => ipcRenderer.invoke('window:isMaximized'),

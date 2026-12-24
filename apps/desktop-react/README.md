@@ -72,32 +72,50 @@ visual work, but `window.htk` is only available inside Electron.
 
 ## Current migration slice
 
-Ported and working against the real daemon:
+The React/Electron app now covers the full Flutter desktop UI surface:
 
-- **Shell**: command bar with live/session status, capture pause/resume, new/stop
-  session, command palette (`⌘K`), rail navigation, status bar, keyboard
-  shortcuts (`⌘1`–`⌘6`, `⌘8`, `⌘F`, `?`), dark/light/system themes.
-- **Capture**: live + historical session exchanges, client-side filters and
-  virtualized 28px rows, lazy blob loading, pretty/raw/hex response and request
-  bodies, headers, overview.
-- **API client**: collections/history sidebar, expandable tree, new collection
-  and HTTP/GraphQL requests, request builder (method, URL, params, headers, raw
-  /JSON/base64 body, GraphQL query/variables, auth), save, send, response
-  body/headers, daemon history.
-- **Rules**: load/format/apply the rules JSON document.
-- **Paused**: polling list, header/body inspection, continue/abort.
-- **System / Settings / Devices**: daemon lifecycle and paths, appearance,
-  app/platform info, restart daemon, migration status. Devices is a placeholder.
+- **App shell**: command bar, 48px rail, 24px status bar, session controls,
+  command palette (`⌘K`), keyboard shortcuts (`⌘1`–`⌘8`, `⌘F`, `?`),
+  dark/light/system appearance persisted to `~/.htk/ui.json` + desktop settings,
+  tray/menu-bar actions, launch-at-login/menu-bar/close-to-tray settings.
+- **Capture**: sessions manager (start/stop/pause/resume/rename/delete/export
+  HAR/import HAR, history paging, jump-to-row), server search + saved views +
+  filters + tag annotations, virtualized rows, inspector Overview/Headers/Body/
+  Frames/Events/Trailers, replay with header/body overrides, editable body via
+  bundled Monaco, WebSocket frame composer/injection, SSE merge/paging,
+  advanced body viewer (JSON tree, HTML/XML preview, forms/multipart, images,
+  gRPC/protobuf/binary), cookie jar, JWT details, snippets, diff, OpenAPI
+  contract, explainer, share report, proto schema.
+- **API client**: collections/folders CRUD/rename/delete/search, environments
+  and globals with secrets, collection sessions/cookies, HTTP/GraphQL/gRPC
+  requests, full builder (params/headers/body/multipart/auth/OAuth2/tests/
+  comments/settings/plugins), GraphQL operations/schema explorer/validation/
+  auto-introspection/Monaco completion, gRPC stream/bidi composers with `.proto`
+  parsing and wire encoding, response pane with GraphQL summary/headers/
+  trailers/body editing/diff/snippets, assertions/extractions runner with
+  data files and JSON/JUnit/SARIF reports, history paging/reopen/clear,
+  Postman/OpenAPI/cURL/Bruno/Insomnia/Requestly/HAR/.http import/export,
+  encrypted team bundles.
+- **Rules / Paused / Mocks**: structured rules editor + raw JSON mode + import/
+  export + match tester + pause conditions, breakpoints with edit-before-
+  continue and auto-resume when conditions do not match, mock library overlay
+  and rule application, mock from selected capture.
+- **System / Devices / Settings / Plugins**: native macOS/Windows system proxy
+  and CA trust toggles, daemon lifecycle/status, remote access + pairing QR/
+  link + device revocation, daemon settings, team relay/AI assist settings,
+  plugin store/editor/worker runner with request/response transforms and
+  run/view/export dialogs, HAR import workspace.
+- **Shared tools**: cookie jar, JWT decoder, code snippets, response diff,
+  OpenAPI contract validation, exchange explainer, proto schema parser,
+  redacted share reports and encrypted team bundles.
 
-Not yet ported (next slices):
+Platform/limitation notes:
 
-- Monaco editors, weighted JSON tree, gRPC/GraphQL schema workspaces
-- API environments/secrets, imports/exports, runner, tests/extractions
-- Structured rules editor, mocks, edit-before-continue at breakpoints
-- Native system proxy + CA trust toggles (macOS `networksetup`, Windows
-  WinINet / root store), tray/menu-bar shell
-- Devices pairing, plugins, team bundles, HAR import
-- Electron Builder packaging + bundling `htk` / `htk.exe` for macOS and Windows
+- gRPC reflection is not wired yet (`.proto` paste/file import is supported).
+- OpenAPI YAML uses a compact YAML subset parser in the capture dialog; API
+  import uses the `yaml` package.
+- Installer/DMG/NSIS packaging with bundled `htk`/`htk.exe` is still the next
+  release-engineering step; `npm run package:mac|win` scaffolding exists.
 
 ## beUI components
 

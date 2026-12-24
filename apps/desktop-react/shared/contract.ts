@@ -69,6 +69,8 @@ export interface DaemonState {
   message: string;
   pid?: number;
   binaryPath?: string;
+  /** Version reported by `htk --version` when the binary is known. */
+  version?: string;
   logPath: string;
   status?: DaemonStatus;
   error?: string;
@@ -218,10 +220,227 @@ export interface AppInfo {
   dataDirectory: string;
 }
 
+
+export interface ReplayParams {
+  exchangeId: string;
+  headers?: Header[];
+  removeHeaders?: string[];
+  bodyBase64?: string;
+}
+
+export interface ReplayResultRow {
+  exchangeId: string;
+  method: string;
+  url: string;
+  status: number;
+  durationMs: number;
+  startedAtUnixMs: number;
+  requestHeaders: Header[];
+  responseHeaders: Header[];
+  trailers: Header[];
+  redirectCount: number;
+  requestBody: BlobRef | null;
+  responseBody: BlobRef | null;
+}
+
+export interface WebSocketFrameRow {
+  sequence: number;
+  clientToServer: boolean;
+  opcode: number;
+  length: number;
+  timestampMs: number;
+  previewBase64: string;
+  truncated: boolean;
+  payloadBlobId: string;
+  payloadTruncated: boolean;
+  payloadSize: number;
+  messageFirstSequence: number;
+  messageBytes: number;
+  reassembled: boolean;
+  payloadHexTruncated: boolean;
+  injected: boolean;
+}
+
+export interface WsFramePageResult {
+  frames: WebSocketFrameRow[];
+  matched: number;
+  total: number;
+  live: boolean;
+  maxFramePayloadBytes: number;
+}
+
+export interface SseEventRow {
+  exchangeId: string;
+  sequence: number;
+  event: string;
+  id: string;
+  retry?: number;
+  dataPreviewBase64: string;
+  dataBlobId: string;
+  dataSize: number;
+  dataBytes: number;
+  truncated: boolean;
+  timestampMs: number;
+  dataBase64: string;
+}
+
+export interface SseEventsResult {
+  events: SseEventRow[];
+  total: number;
+}
+
+export interface ApiStreamEventRow {
+  kind: string;
+  status: number;
+  headers: Header[];
+  dataBase64: string;
+  trailers: Header[];
+  durationMs: number;
+  finalUrl: string;
+  redirectCount: number;
+  protocol: string;
+  error: string;
+}
+
+export interface ApiStreamEnvelope {
+  streamId: string;
+  event: ApiStreamEventRow;
+}
+
+export interface PairingOfferRow {
+  pairingId: string;
+  code: string;
+  expiresAtUnixMs: number;
+  hostCertificateFingerprintBase64: string;
+  host: string;
+  port: number;
+  hostCertificateBase64: string;
+}
+
+export interface PairedDeviceRow {
+  id: string;
+  name: string;
+  kind: string;
+  createdAtUnixMs: number;
+  lastSeenUnixMs: number;
+}
+
+export interface RemoteStatusRow {
+  enabled: boolean;
+  listen: string;
+  certificateFingerprintBase64: string;
+  certificateBase64: string;
+  pairedDevices: number;
+  error: string;
+}
+
+export interface CaCertificateResult {
+  pemBase64: string;
+  path: string;
+}
+
+export type DesktopTheme = 'system' | 'dark' | 'light';
+
+export interface DesktopSettings {
+  theme: DesktopTheme;
+  launchAtLogin: boolean;
+  menuBarMode: boolean;
+  closeToTray: boolean;
+}
+
+export type ShellAction =
+  | 'pause'
+  | 'resume'
+  | 'toggleProxy'
+  | 'openWindow'
+  | 'quit';
+
+export interface TrayStatus {
+  recording: boolean;
+  pausedCount: number;
+  systemProxy: boolean;
+}
+
+export interface SystemStatus {
+  platform: string;
+  proxyEnabled: boolean;
+  proxyHost: string;
+  proxyPort: number;
+  proxyService: string;
+  caPath: string;
+  caTrusted: boolean;
+  detail: string;
+}
+
+export interface SystemActionResult {
+  ok: boolean;
+  message: string;
+  status?: SystemStatus;
+}
+
+export interface FileFilter {
+  name: string;
+  extensions: string[];
+}
+
+export interface PickedFile {
+  path: string;
+  name: string;
+  base64: string;
+}
+
+export interface HttpRequestParams {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  bodyBase64?: string;
+  timeoutMs?: number;
+}
+
+export interface HttpResponseData {
+  status: number;
+  headers: Header[];
+  bodyBase64: string;
+  error: string;
+}
+
+export interface SendWsFrameParams {
+  exchangeId: string;
+  clientToServer: boolean;
+  opcode: number;
+  payloadBase64: string;
+  fin?: boolean;
+  masked?: boolean;
+}
+
+export interface SendWsFramesParams {
+  exchangeId: string;
+  clientToServer: boolean;
+  frames: { opcode: number; payloadBase64: string; fin: boolean }[];
+}
+
 /** The object exposed as `window.htk` by `electron/preload.ts`. */
 export interface HtkBridge {
   app: {
     info(): Promise<AppInfo>;
+    openExternal(url: string): Promise<void>;
+  };
+  storage: {
+    /** Reads a UTF-8 document from ~/.htk/<name>; null when absent. */
+    read(name: string): Promise<string | null>;
+    /** Atomically writes a UTF-8 document under ~/.htk/<name>. */
+    write(name: string, text: string): Promise<void>;
+    remove(name: string): Promise<void>;
+  };
+  secrets: {
+    get(name: string): Promise<string | null>;
+    set(name: string, value: string): Promise<void>;
+    delete(name: string): Promise<void>;
+  };
+  dialogs: {
+    openFile(filters?: FileFilter[]): Promise<PickedFile | null>;
+    saveFile(defaultName: string, base64: string): Promise<string | null>;
+    saveText(defaultName: string, text: string): Promise<string | null>;
   };
   daemon: {
     state(): Promise<DaemonState>;
@@ -237,6 +456,13 @@ export interface HtkBridge {
     unsubscribe(): Promise<void>;
     onEvent(callback: (event: CaptureEvent) => void): () => void;
     onStreamError(callback: (message: string) => void): () => void;
+    replay(params: ReplayParams): Promise<ReplayResultRow>;
+    exportSession(sessionId: string): Promise<{ blobId: string; size: number }>;
+    importHar(json: string, name?: string): Promise<SessionRow>;
+    getSseEvents(exchangeId: string, offset?: number, limit?: number): Promise<SseEventsResult>;
+    wsFrames(params: { exchangeId: string; limit?: number; query?: string }): Promise<WsFramePageResult>;
+    sendWsFrame(params: SendWsFrameParams): Promise<WebSocketFrameRow | null>;
+    sendWsFrames(params: SendWsFramesParams): Promise<WebSocketFrameRow[]>;
   };
   sessions: {
     list(limit?: number): Promise<SessionRow[]>;
@@ -244,20 +470,59 @@ export interface HtkBridge {
     pause(): Promise<SessionRow>;
     resume(): Promise<SessionRow>;
     stop(sessionId?: string): Promise<SessionRow>;
+    rename(sessionId: string, name: string): Promise<SessionRow>;
+    delete(sessionId: string): Promise<void>;
   };
   api: {
     listCollections(): Promise<ApiCollectionDocument[]>;
     saveCollection(document: ApiCollectionDocument): Promise<ApiCollectionDocument>;
+    deleteCollection(id: string): Promise<void>;
     sendRequest(document: string): Promise<ApiSendResponse>;
+    streamApiRequest(document: string): Promise<{ streamId: string; error?: string }>;
+    bidiApiRequest(document: string): Promise<{ streamId: string; error?: string }>;
+    sendBidiData(streamId: string, base64: string): Promise<void>;
+    closeBidi(streamId: string): Promise<void>;
+    cancelStream(streamId: string): Promise<void>;
+    onStreamEvent(callback: (envelope: ApiStreamEnvelope) => void): () => void;
     listHistory(offset?: number, limit?: number): Promise<ApiHistoryPage>;
+    clearHistory(): Promise<void>;
+    clearCookies(id: string): Promise<void>;
   };
   rules: {
+    get(): Promise<string>;
+    set(json: string): Promise<string>;
+  };
+  settings: {
     get(): Promise<string>;
     set(json: string): Promise<string>;
   };
   paused: {
     list(): Promise<PausedRequest[]>;
     resolve(params: ResolvePausedParams): Promise<void>;
+  };
+  devices: {
+    beginPairing(deviceName: string, deviceKind: string): Promise<PairingOfferRow>;
+    listDevices(): Promise<PairedDeviceRow[]>;
+    revokeDevice(deviceId: string): Promise<void>;
+    remoteStatus(): Promise<RemoteStatusRow>;
+    setRemoteAccess(enabled: boolean, listen?: string): Promise<RemoteStatusRow>;
+  };
+  ca: {
+    getCertificate(): Promise<CaCertificateResult>;
+  };
+  http: {
+    request(params: HttpRequestParams): Promise<HttpResponseData>;
+  };
+  desktop: {
+    getSettings(): Promise<DesktopSettings>;
+    setSettings(patch: Partial<DesktopSettings>): Promise<DesktopSettings>;
+    onAction(callback: (action: ShellAction) => void): () => void;
+    updateTray(status: TrayStatus): Promise<void>;
+  };
+  system: {
+    status(caPath?: string): Promise<SystemStatus>;
+    setProxy(enabled: boolean, host: string, port: number): Promise<SystemActionResult>;
+    setCaTrust(trusted: boolean, caPath: string): Promise<SystemActionResult>;
   };
   window: {
     isMaximized(): Promise<boolean>;

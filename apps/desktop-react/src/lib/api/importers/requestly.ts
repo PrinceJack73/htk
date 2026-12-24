@@ -1,0 +1,1157 @@
+/** Requestly API Client export import (v1.1.0 + legacy v1.0.0). */
+import {
+  type ApiAuthModel,
+  type ApiItemModel,
+  type CollectionModel,
+  type KeyValue,
+  type MultipartFieldModel,
+  type RequestBodyModel,
+  type RequestModel,
+} from '../../api-model';
+import {
+  asBool,
+  asList,
+  asMap,
+  asString,
+  bodyGraphql,
+  bodyJson,
+  bodyMultipart,
+  bodyNone,
+  bodyRaw,
+  emptyMultipartField,
+  ensureHeader,
+  makeAuth,
+  makeImportedCollection,
+  makeImportedRequest,
+} from './common';
+
+export const DEFAULT_REQUESTLY_COLLECTION_NAME = 'Imported Requestly collections';
+const MAX_RECORDS = 5000;
+const MAX_REQUESTS = 5000;
+
+export interface RequestlyImportResult {
+  collections: CollectionModel[];
+  warnings: string[];
+  requestCount: number;
+}
+
+function stringify(value: unknown): string {
+  if (value == null) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function supportedMetaVersion(raw: unknown): boolean {
+  if (typeof raw === 'number') return raw === 1;
+  if (typeof raw === 'string') {
+    const text = raw.trim();
+    return text === '1.1.0' || text === '1' || text === '1.0.0';
+  }
+  return false;
+}
+
+export function looksLikeRequestlyDocument(source: string): boolean {
+  try {
+    const normalized = source.replace(/^\uFEFF/, '').trim();
+    if (!normalized) return false;
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(normalized);
+    } catch {
+      return false;
+    }
+    if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) return false;
+    const root = asMap(decoded);
+    if (!Array.isArray(root['records'])) return false;
+    const meta = root['meta'];
+    if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+      if (supportedMetaVersion(asMap(meta)['version'])) return true;
+    }
+    return typeof root['schema_version'] === 'string' && root['schema_version'].trim() === '1.0.0';
+  } catch {
+    return false;
+  }
+}
+
+function enabledRow(row: Record<string, any>): boolean {
+  if (typeof row['isEnabled'] === 'boolean') return row['isEnabled'];
+  if (typeof row['disabled'] === 'boolean') return !row['disabled'];
+  if (typeof row['enabled'] === 'boolean') return row['enabled'];
+  return true;
+}
+
+function mappedPairs(raw: unknown, headers: boolean): KeyValue[] {
+  const result: KeyValue[] = [];
+  for (const item of asList(raw)) {
+    const row = asMap(item);
+    if (Object.keys(row).length === 0) continue;
+    const key = stringify(row['key'] ?? row['name']).trim();
+    if (!key) continue;
+    if (headers) {
+      const lower = key.toLowerCase();
+      if (lower === 'host' || lower === 'content-length') continue;
+    }
+    const id = stringify(row['id']).trim();
+    result.push({
+      ...(id ? { id } : {}),
+      key,
+      value: stringify(row['value']),
+      enabled: enabledRow(row),
+    });
+  }
+  return result;
+}
+
+function applyPathVariables(url: string, raw: unknown): string {
+  const entries: [string, string][] = [];
+  for (const item of asList(raw)) {
+    const row = asMap(item);
+    const key = stringify(row['key'] ?? row['name']).trim();
+    const value = stringify(row['value']);
+    if (key && value) entries.push([key, value]);
+  }
+  if (entries.length === 0) return url;
+  entries.sort((a, b) => b[0].length - a[0].length);
+  let result = url;
+  for (const [key, value] of entries) {
+    result = result.split(`{${key}}`).join(value).split(`:${key}`).join(value);
+  }
+  return result;
+}
+
+function multipartFields(entries: unknown[], warnings: string[]): MultipartFieldModel[] {
+  const fields: MultipartFieldModel[] = [];
+  for (const raw of entries) {
+    const row = asMap(raw);
+    if (Object.keys(row).length === 0) continue;
+    const name = stringify(row['key'] ?? row['name']).trim();
+    if (!name) continue;
+    const enabled = enabledRow(row);
+    const contentType = stringify(row['contentType']).trim();
+    const id = stringify(row['id']).trim();
+    const value = row['value'];
+    if (typeof value === 'string') {
+      fields.push(
+        emptyMultipartField({
+          ...(id ? { id } : {}),
+          name,
+          value,
+          contentType,
+          enabled,
+        }),
+      );
+    } else if (Array.isArray(value)) {
+      for (const item of value) {
+        if (typeof item === 'string') {
+          fields.push(emptyMultipartField({ name, value: item, contentType, enabled }));
+        } else if (item && typeof item === 'object') {
+          fields.push(fileField(name, asMap(item), contentType, enabled, warnings));
+        } else if (item != null) {
+          fields.push(
+            emptyMultipartField({ name, value: stringify(item), contentType, enabled }),
+          );
+        }
+      }
+    } else if (value && typeof value === 'object') {
+      fields.push(fileField(name, asMap(value), contentType, enabled, warnings));
+    } else {
+      fields.push(
+        emptyMultipartField({
+          ...(id ? { id } : {}),
+          name,
+          value: stringify(value),
+          contentType,
+          enabled,
+        }),
+      );
+    }
+  }
+  return fields;
+}
+
+function fileField(
+  fieldName: string,
+  ref: Record<string, any>,
+  parentContentType: string,
+  enabled: boolean,
+  warnings: string[],
+): MultipartFieldModel {
+  const name = stringify(ref['name']).trim();
+  let path = stringify(ref['path']).trim();
+  if (!path) {
+    warnings.push(
+      `A Requestly multipart file "${fieldName}" had no path; using its filename instead.`,
+    );
+    path = name;
+  }
+  const refContentType = stringify(ref['contentType']).trim();
+  const contentType = refContentType || parentContentType;
+  let filename = name;
+  if (!filename && path) {
+    const segments = path.split(/[/\\]/);
+    filename = segments[segments.length - 1] ?? '';
+  }
+  const id = stringify(ref['id']).trim();
+  return emptyMultipartField({
+    ...(id ? { id } : {}),
+    name: fieldName,
+    path,
+    filename,
+    contentType,
+    isFile: true,
+    enabled,
+  });
+}
+
+function bodyType(raw: unknown): string {
+  const text = stringify(raw).trim().toLowerCase();
+  switch (text) {
+    case '':
+    case 'none':
+      return 'none';
+    case 'json':
+    case 'application/json':
+      return 'json';
+    case 'raw':
+      return 'raw';
+    case 'form':
+    case 'application/x-www-form-urlencoded':
+    case 'x-www-form-urlencoded':
+      return 'form';
+    case 'multipart/form-data':
+    case 'multipart':
+    case 'form-data':
+      return 'multipart';
+    case 'binary':
+    case 'application/octet-stream':
+    case 'octet-stream':
+      return 'binary';
+    default:
+      return text;
+  }
+}
+
+function mimeKind(contentType: string): string {
+  const text = contentType.trim().toLowerCase();
+  if (!text || text === 'none') return 'none';
+  if (text === 'json' || text.includes('json')) return 'json';
+  if (text === 'raw') return 'raw';
+  if (text === 'form' || text.includes('x-www-form-urlencoded')) return 'form';
+  if (text === 'multipart' || text === 'form-data' || text.includes('multipart/form-data')) {
+    return 'multipart';
+  }
+  if (
+    text === 'binary' ||
+    text.includes('octet-stream') ||
+    text.startsWith('image/') ||
+    text.startsWith('audio/') ||
+    text.startsWith('video/') ||
+    text.includes('pdf') ||
+    text.includes('zip')
+  ) {
+    return 'binary';
+  }
+  return 'raw';
+}
+
+function parseCurrentBody(
+  request: Record<string, any>,
+  headers: KeyValue[],
+  warnings: string[],
+): RequestBodyModel {
+  const bodyRaw = request['body'];
+  const body = bodyRaw && typeof bodyRaw === 'object' && !Array.isArray(bodyRaw) ? asMap(bodyRaw) : {};
+  const raw = typeof bodyRaw === 'string' ? bodyRaw : stringify(body['raw']);
+  let typeRaw = body['contentType'];
+  if (!stringify(typeRaw).trim()) typeRaw = request['contentType'];
+  const type = bodyType(typeRaw);
+  const formDataList = Array.isArray(body['formData']) ? body['formData'] : null;
+  const formUrlList = Array.isArray(body['formUrlEncoded']) ? body['formUrlEncoded'] : null;
+  if (type === 'multipart' || (formDataList && formDataList.length > 0)) {
+    if (formDataList && formDataList.length > 0) {
+      const fields = multipartFields(formDataList, warnings);
+      if (fields.length) return bodyMultipart(fields);
+      if (raw) {
+        warnings.push(
+          'A Requestly multipart request had no usable form fields; its raw body was imported as text.',
+        );
+        return bodyRaw(raw);
+      }
+      return bodyMultipart(fields);
+    }
+    if (raw) {
+      warnings.push('A Requestly multipart body without form fields was imported as raw text.');
+      return bodyRaw(raw);
+    }
+    return bodyNone();
+  }
+  if (type === 'form' || (type === 'none' && formUrlList && formUrlList.length > 0)) {
+    ensureHeader(headers, 'Content-Type', 'application/x-www-form-urlencoded');
+    if (formUrlList) {
+      const parts: string[] = [];
+      for (const entry of formUrlList) {
+        const row = asMap(entry);
+        if (Object.keys(row).length === 0 || !enabledRow(row)) continue;
+        const key = stringify(row['key'] ?? row['name']);
+        if (!key.trim()) continue;
+        parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(stringify(row['value']))}`);
+      }
+      return bodyRaw(parts.join('&'));
+    }
+    return bodyRaw(raw);
+  }
+  if (type === 'json') return bodyJson(raw);
+  if (type === 'raw') {
+    const rawContentType = stringify(body['rawContentType']).trim();
+    if (rawContentType) ensureHeader(headers, 'Content-Type', rawContentType);
+    return bodyRaw(raw);
+  }
+  if (type === 'binary') {
+    const binary = stringify(body['binary']) || raw;
+    if (!binary) return bodyNone();
+    warnings.push(
+      'A Requestly binary body was imported as raw text; review it before sending.',
+    );
+    return bodyRaw(binary);
+  }
+  if (type === 'none') return raw ? bodyRaw(raw) : bodyNone();
+  if (raw) {
+    warnings.push(
+      `Unsupported Requestly body content type "${stringify(typeRaw)}"; imported as raw text.`,
+    );
+    return bodyRaw(raw);
+  }
+  warnings.push(
+    `Unsupported Requestly body content type "${stringify(typeRaw)}"; the body was imported empty.`,
+  );
+  return bodyNone();
+}
+
+function legacyFormValue(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value == null) return '';
+  if (Array.isArray(value)) {
+    return value
+      .map((item) =>
+        item && typeof item === 'object'
+          ? stringify(asMap(item)['name'] ?? asMap(item)['path'] ?? asMap(item)['id'])
+          : stringify(item),
+      )
+      .join(',');
+  }
+  if (typeof value === 'object') {
+    const map = asMap(value);
+    return stringify(map['name'] ?? map['path'] ?? map['value'] ?? map['id']);
+  }
+  return stringify(value);
+}
+
+function legacyTextBody(
+  text: string,
+  contentType: string,
+  kind: string,
+  headers: KeyValue[],
+  warnings: string[],
+): RequestBodyModel {
+  switch (kind) {
+    case 'json':
+      return bodyJson(text);
+    case 'form':
+      ensureHeader(headers, 'Content-Type', 'application/x-www-form-urlencoded');
+      return bodyRaw(text);
+    case 'multipart':
+      warnings.push(
+        'A Requestly multipart body was imported as raw text; review it before sending.',
+      );
+      return bodyRaw(text);
+    case 'binary':
+      warnings.push(
+        'A Requestly binary body was imported as raw text; review it before sending.',
+      );
+      return bodyRaw(text);
+    case 'raw':
+      if (contentType) ensureHeader(headers, 'Content-Type', contentType);
+      return bodyRaw(text);
+    case 'none':
+      return text ? bodyRaw(text) : bodyNone();
+    default:
+      if (contentType) ensureHeader(headers, 'Content-Type', contentType);
+      return bodyRaw(text);
+  }
+}
+
+function hasContainerValue(raw: unknown): boolean {
+  if (raw == null) return false;
+  if (Array.isArray(raw)) return raw.length > 0;
+  if (typeof raw === 'string') return raw.length > 0;
+  if (typeof raw === 'object') return Object.keys(asMap(raw)).length > 0;
+  return true;
+}
+
+function legacyFormValueBody(
+  raw: unknown,
+  headers: KeyValue[],
+): RequestBodyModel | null {
+  ensureHeader(headers, 'Content-Type', 'application/x-www-form-urlencoded');
+  const parts: string[] = [];
+  const addPair = (key: unknown, value: unknown) => {
+    const keyText = stringify(key);
+    if (!keyText.trim()) return;
+    parts.push(`${encodeURIComponent(keyText)}=${encodeURIComponent(legacyFormValue(value))}`);
+  };
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      const row = asMap(entry);
+      if (Object.keys(row).length === 0) continue;
+      if (!enabledRow(row)) continue;
+      addPair(row['key'] ?? row['name'], row['value']);
+    }
+  } else if (raw && typeof raw === 'object') {
+    for (const [key, value] of Object.entries(asMap(raw))) addPair(key, value);
+  } else if (typeof raw === 'string') {
+    return bodyRaw(raw);
+  } else {
+    return null;
+  }
+  return bodyRaw(parts.join('&'));
+}
+
+function legacyContainerBody(
+  container: Record<string, any>,
+  contentType: string,
+  kind: string,
+  headers: KeyValue[],
+  warnings: string[],
+): RequestBodyModel | null {
+  if (Object.keys(container).length === 0) return null;
+  const textRaw = container['text'];
+  const formRaw = container['form'];
+  const multipartRaw = container['multipartForm'];
+  if (kind === 'multipart' && Array.isArray(multipartRaw)) {
+    return bodyMultipart(multipartFields(multipartRaw, warnings));
+  }
+  if (kind === 'form' && hasContainerValue(formRaw)) {
+    const body = legacyFormValueBody(formRaw, headers);
+    if (body) return body;
+  }
+  if (Array.isArray(multipartRaw) && multipartRaw.length > 0) {
+    return bodyMultipart(multipartFields(multipartRaw, warnings));
+  }
+  if (hasContainerValue(formRaw)) {
+    const body = legacyFormValueBody(formRaw, headers);
+    if (body) return body;
+  }
+  if (textRaw != null && (kind !== 'none' || stringify(textRaw))) {
+    return legacyTextBody(stringify(textRaw), contentType, kind, headers, warnings);
+  }
+  return null;
+}
+
+function parseLegacyBody(
+  request: Record<string, any>,
+  headers: KeyValue[],
+  warnings: string[],
+): RequestBodyModel {
+  const contentType = stringify(request['contentType']).trim();
+  const kind = mimeKind(contentType);
+  const body = request['body'];
+  const container = asMap(request['bodyContainer']);
+  if (typeof body === 'string') {
+    if (body || kind !== 'none') {
+      return legacyTextBody(body, contentType, kind, headers, warnings);
+    }
+  } else if (Array.isArray(body)) {
+    if (kind === 'multipart') {
+      return bodyMultipart(multipartFields(body, warnings));
+    }
+    ensureHeader(headers, 'Content-Type', 'application/x-www-form-urlencoded');
+    const parts: string[] = [];
+    for (const entry of body) {
+      const row = asMap(entry);
+      if (Object.keys(row).length === 0 || !enabledRow(row)) continue;
+      const key = stringify(row['key'] ?? row['name']);
+      if (!key.trim()) continue;
+      parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(legacyFormValue(row['value']))}`);
+    }
+    return bodyRaw(parts.join('&'));
+  } else if (body && typeof body === 'object') {
+    const bodyMap = asMap(body);
+    const currentKeys = ['raw', 'formData', 'formUrlEncoded', 'binary', 'rawContentType'];
+    if (Object.keys(bodyMap).some((key) => currentKeys.includes(key))) {
+      return parseCurrentBody({ ...request, body: bodyMap }, headers, warnings);
+    }
+    const fromBody = legacyContainerBody(bodyMap, contentType, kind, headers, warnings);
+    if (fromBody) return fromBody;
+  }
+  if (Object.keys(container).length > 0) {
+    const fromContainer = legacyContainerBody(container, contentType, kind, headers, warnings);
+    if (fromContainer) return fromContainer;
+  }
+  return bodyNone();
+}
+
+function parseLegacyAuth(map: Record<string, any>, warnings: string[]): ApiAuthModel {
+  const current = stringify(map['currentAuthType']).trim().toUpperCase();
+  const store = asMap(map['authConfigStore']);
+  switch (current) {
+    case 'NO_AUTH':
+      return makeAuth({ type: 'none' });
+    case 'INHERIT':
+      return makeAuth({ type: 'inherit' });
+    case 'BEARER_TOKEN': {
+      const config = asMap(store['BEARER_TOKEN']);
+      return makeAuth({
+        type: 'bearer',
+        token: stringify(config['bearer'] ?? config['token']),
+      });
+    }
+    case 'BASIC_AUTH': {
+      const config = asMap(store['BASIC_AUTH']);
+      return makeAuth({
+        type: 'basic',
+        username: stringify(config['username']),
+        password: stringify(config['password']),
+      });
+    }
+    case 'API_KEY': {
+      const config = asMap(store['API_KEY']);
+      const addTo = stringify(config['addTo']).trim().toUpperCase();
+      return makeAuth({
+        type: 'apikey',
+        apiKeyName: stringify(config['key'] ?? config['name']),
+        apiKeyValue: stringify(config['value']),
+        apiKeyInHeader: addTo !== 'QUERY' && addTo !== 'QUERY_PARAM',
+      });
+    }
+    case '':
+      return makeAuth({ type: 'inherit' });
+    default:
+      warnings.push(
+        `Unsupported Requestly auth type "${current}" was imported as inherited auth.`,
+      );
+      return makeAuth({ type: 'inherit' });
+  }
+}
+
+function parseRequestlyAuth(raw: unknown, warnings: string[]): ApiAuthModel {
+  if (raw == null) return makeAuth({ type: 'inherit' });
+  const map = asMap(raw);
+  if (Object.keys(map).length === 0) return makeAuth({ type: 'inherit' });
+  if (
+    Object.prototype.hasOwnProperty.call(map, 'currentAuthType') ||
+    Object.prototype.hasOwnProperty.call(map, 'authConfigStore')
+  ) {
+    return parseLegacyAuth(map, warnings);
+  }
+  const rawType = stringify(map['type']).trim();
+  const type = rawType.toLowerCase();
+  if (!type) return makeAuth({ type: 'inherit' });
+  switch (type) {
+    case 'inherit':
+      return makeAuth({ type: 'inherit' });
+    case 'none':
+    case 'no_auth':
+    case 'noauth':
+      return makeAuth({ type: 'none' });
+    case 'basic_auth':
+    case 'basic':
+      return makeAuth({
+        type: 'basic',
+        username: stringify(map['username']),
+        password: stringify(map['password']),
+      });
+    case 'bearer_token':
+    case 'bearer': {
+      const prefix = map['headerPrefix'];
+      if (prefix == null) {
+        warnings.push(
+          'Requestly bearer auth headerPrefix was missing; imported using the standard "Bearer" prefix.',
+        );
+      } else {
+        const prefixText = stringify(prefix).trim();
+        if (prefixText && prefixText !== 'Bearer') {
+          warnings.push(
+            `Requestly bearer auth headerPrefix "${prefixText}" was not imported; using "Bearer".`,
+          );
+        }
+      }
+      return makeAuth({
+        type: 'bearer',
+        token: stringify(map['token'] ?? map['bearer']),
+      });
+    }
+    case 'api_key':
+    case 'apikey': {
+      const placement = stringify(map['placement']).trim().toLowerCase();
+      return makeAuth({
+        type: 'apikey',
+        apiKeyName: stringify(map['key'] ?? map['name'] ?? map['headerName']),
+        apiKeyValue: stringify(map['value']),
+        apiKeyInHeader: placement !== 'query_param' && placement !== 'query',
+      });
+    }
+    case 'digest_auth':
+    case 'digest':
+      return makeAuth({
+        type: 'digest',
+        username: stringify(map['username']),
+        password: stringify(map['password']),
+      });
+    case 'oauth_2':
+    case 'oauth2':
+    case 'oauth': {
+      const config = map['config'] && typeof map['config'] === 'object' ? asMap(map['config']) : map;
+      const field = (name: string) => stringify(config[name] ?? map[name]);
+      const grantRaw = stringify(config['grantType'] ?? map['grantType']).trim();
+      const grant = grantRaw.toLowerCase();
+      if (grant === 'client_credentials') {
+        return makeAuth({
+          type: 'oauth2',
+          oauthTokenUrl: field('tokenUrl'),
+          oauthClientId: field('clientId'),
+          oauthClientSecret: field('clientSecret'),
+          oauthScope: field('scope'),
+          oauthGrant: 'clientCredentials',
+          oauthRefreshToken: field('refreshToken'),
+        });
+      }
+      if (grant === 'password') {
+        return makeAuth({
+          type: 'oauth2',
+          username: field('username'),
+          password: field('password'),
+          oauthTokenUrl: field('tokenUrl'),
+          oauthClientId: field('clientId'),
+          oauthClientSecret: field('clientSecret'),
+          oauthScope: field('scope'),
+          oauthGrant: 'password',
+          oauthRefreshToken: field('refreshToken'),
+        });
+      }
+      warnings.push(
+        `OAuth 2.0 grant "${grantRaw || 'unknown'}" was not imported; reconfigure auth.`,
+      );
+      return makeAuth({ type: 'inherit' });
+    }
+    default:
+      warnings.push(
+        `Unsupported Requestly auth type "${rawType}" was imported as inherited auth.`,
+      );
+      return makeAuth({ type: 'inherit' });
+  }
+}
+
+function httpMethod(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const value = raw.trim().toUpperCase();
+  if (!value || !/^[A-Za-z!#$%&'*+\-.^_`|~0-9]+$/.test(value)) return fallback;
+  return value;
+}
+
+function requestName(recordName: string, url: string): string {
+  const name = recordName.trim();
+  if (name) return name;
+  const trimmedUrl = url.trim();
+  if (!trimmedUrl) return 'Untitled request';
+  try {
+    const parsed = new URL(trimmedUrl.replace(/\{\{[^}]+\}\}/g, 'placeholder'));
+    if (parsed.pathname && parsed.pathname !== '/') {
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      if (segments.length) return segments[segments.length - 1];
+    }
+    if (parsed.hostname) return parsed.hostname;
+  } catch {
+    // Fall through.
+  }
+  return trimmedUrl;
+}
+
+function parseHttpApi(
+  record: Record<string, any>,
+  data: Record<string, any>,
+  legacy: boolean,
+  warnings: string[],
+): RequestModel {
+  const requestRaw = data['request'];
+  if (!requestRaw || typeof requestRaw !== 'object' || Array.isArray(requestRaw)) {
+    throw new Error('Missing Requestly request object.');
+  }
+  const request = asMap(requestRaw);
+  const headers = mappedPairs(request['headers'], true);
+  const params = mappedPairs(request['queryParams'] ?? request['query_params'], false);
+  const url = applyPathVariables(
+    stringify(request['url']),
+    request['pathVariables'] ?? request['path_variables'],
+  );
+  const method = httpMethod(request['method'], 'GET');
+  const body = legacy
+    ? parseLegacyBody(request, headers, warnings)
+    : parseCurrentBody(request, headers, warnings);
+  const auth = parseRequestlyAuth(data['auth'] ?? request['auth'], warnings);
+  const id = stringify(record['id']).trim();
+  return makeImportedRequest({
+    id: id || undefined,
+    name: requestName(stringify(record['name']), url),
+    method,
+    url,
+    headers,
+    params,
+    body,
+    auth,
+  });
+}
+
+function parseGraphqlApi(
+  record: Record<string, any>,
+  data: Record<string, any>,
+  legacy: boolean,
+  warnings: string[],
+): RequestModel {
+  const requestRaw = data['request'];
+  if (!requestRaw || typeof requestRaw !== 'object' || Array.isArray(requestRaw)) {
+    throw new Error('Missing Requestly GraphQL request object.');
+  }
+  const request = asMap(requestRaw);
+  const headers = mappedPairs(request['headers'], true);
+  const params = mappedPairs(request['queryParams'] ?? request['query_params'], false);
+  const url = applyPathVariables(
+    stringify(request['url']),
+    request['pathVariables'] ?? request['path_variables'],
+  );
+  const method = httpMethod(request['method'], 'POST');
+  const query = stringify(request['query'] ?? request['operation']);
+  const variables = request['variables'];
+  const variablesText =
+    typeof variables === 'string'
+      ? variables
+      : variables && typeof variables === 'object'
+        ? JSON.stringify(variables, null, 2)
+        : variables != null
+          ? stringify(variables)
+          : '';
+  const body = bodyGraphql(query, variablesText, {
+    operationName: stringify(request['operationName']).trim(),
+  });
+  const auth = parseRequestlyAuth(data['auth'] ?? request['auth'], warnings);
+  const schemaSource = asMap(data['schemaSource'] ?? request['schemaSource']);
+  const schemaKind = stringify(schemaSource['kind']).trim().toLowerCase();
+  let schemaUrl = '';
+  if (schemaKind === 'url') schemaUrl = stringify(schemaSource['documentUrl']).trim();
+  else if (schemaKind === 'file') {
+    warnings.push(
+      'A Requestly GraphQL schema file was not attached; re-attach it in the GraphQL tab.',
+    );
+  }
+  const id = stringify(record['id']).trim();
+  return makeImportedRequest({
+    id: id || undefined,
+    name: requestName(stringify(record['name']), url),
+    method,
+    url,
+    headers,
+    params,
+    body,
+    auth,
+    graphqlSchemaUrl: schemaUrl,
+  });
+}
+
+function isDeleted(
+  record: Record<string, any>,
+  byId: Record<string, Record<string, any>>,
+): boolean {
+  if (record['deleted'] === true) return true;
+  const stack = [record];
+  const visited = new Set<string>();
+  while (stack.length) {
+    const current = stack.pop()!;
+    if (current['deleted'] === true) return true;
+    for (const field of ['parentId', 'collectionId']) {
+      const parentId = stringify(current[field]).trim();
+      if (!parentId || visited.has(parentId)) continue;
+      visited.add(parentId);
+      const parent = byId[parentId];
+      if (parent) {
+        if (parent['deleted'] === true) return true;
+        stack.push(parent);
+      }
+    }
+  }
+  return false;
+}
+
+function hasScripts(raw: unknown): boolean {
+  if (raw == null) return false;
+  if (typeof raw === 'string') return raw.trim().length > 0;
+  if (Array.isArray(raw)) return raw.length > 0;
+  if (typeof raw === 'object') return Object.keys(asMap(raw)).length > 0;
+  return true;
+}
+
+function unsupportedTypeLabel(type: string): string {
+  switch (type) {
+    case 'grpc':
+      return 'gRPC';
+    case 'websocket':
+      return 'WebSocket';
+    case 'mqtt':
+      return 'MQTT';
+    case 'socketio':
+      return 'Socket.IO';
+    default:
+      return type;
+  }
+}
+
+class CollectionNode {
+  key: string;
+  id: string;
+  name: string;
+  record: Record<string, any>;
+  parentKey: string | null = null;
+  children: (string | RequestModel)[] = [];
+  constructor(key: string, id: string, name: string, record: Record<string, any>) {
+    this.key = key;
+    this.id = id;
+    this.name = name;
+    this.record = record;
+  }
+}
+
+function collectionVariables(raw: unknown): KeyValue[] {
+  const map = asMap(raw);
+  const result: KeyValue[] = [];
+  for (const [rawKey, rawValue] of Object.entries(map)) {
+    const key = stringify(rawKey).trim();
+    if (!key) continue;
+    const valueMap = asMap(rawValue);
+    const sync = valueMap['syncValue'];
+    const local = valueMap['localValue'];
+    const value = sync != null ? stringify(sync) : local != null ? stringify(local) : '';
+    const isEnabled = valueMap['isEnabled'];
+    const id = stringify(valueMap['id']).trim();
+    result.push({
+      ...(id ? { id } : {}),
+      key,
+      value,
+      enabled: typeof isEnabled === 'boolean' ? isEnabled : true,
+    });
+  }
+  return result;
+}
+
+export function importRequestly(
+  document: string,
+  options?: { fallbackName?: string },
+): RequestlyImportResult {
+  const normalized = document.replace(/^\uFEFF/, '');
+  if (!normalized.trim()) throw new Error('The Requestly export is empty.');
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(normalized);
+  } catch (error) {
+    throw new Error(
+      `Requestly export is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+    throw new Error('Requestly export must be a JSON object.');
+  }
+  const root = asMap(decoded);
+  const warnings: string[] = [];
+  const hasMeta = Object.prototype.hasOwnProperty.call(root, 'meta');
+  const metaRaw = root['meta'];
+  const schemaText = typeof root['schema_version'] === 'string' ? root['schema_version'].trim() : '';
+  let legacy: boolean;
+  if (hasMeta) {
+    if (!metaRaw || typeof metaRaw !== 'object' || Array.isArray(metaRaw)) {
+      throw new Error('Requestly export has an invalid "meta" block.');
+    }
+    const version = asMap(metaRaw)['version'];
+    if (typeof version === 'number' && version === 1) legacy = false;
+    else if (typeof version === 'string') {
+      const text = version.trim();
+      if (text === '1.1.0' || text === '1') legacy = false;
+      else if (text === '1.0.0') legacy = true;
+      else {
+        throw new Error(
+          `Unsupported Requestly export version "${text}". Only 1.1.0 and 1.0.0 exports are supported.`,
+        );
+      }
+    } else {
+      throw new Error(
+        `Unsupported Requestly export version "${version ?? ''}". Only 1.1.0 and 1.0.0 exports are supported.`,
+      );
+    }
+  } else {
+    if (schemaText && schemaText !== '1.0.0') {
+      throw new Error(
+        `Unsupported Requestly export version "${schemaText}". Only 1.1.0 and 1.0.0 exports are supported.`,
+      );
+    }
+    if (schemaText !== '1.0.0') {
+      throw new Error(
+        'Document is not a Requestly export (missing meta or schema_version "1.0.0").',
+      );
+    }
+    legacy = true;
+  }
+  const rawRecords = root['records'];
+  if (!Array.isArray(rawRecords)) {
+    throw new Error('Requestly export is missing a records list.');
+  }
+  if (rawRecords.length === 0) {
+    throw new Error('The Requestly export contains no records to import.');
+  }
+  let sourceRecords = rawRecords;
+  if (rawRecords.length > MAX_RECORDS) {
+    warnings.push(
+      `Requestly export was truncated to the first ${MAX_RECORDS} records.`,
+    );
+    sourceRecords = rawRecords.slice(0, MAX_RECORDS);
+  }
+  const records: Record<string, any>[] = [];
+  let malformedRecords = 0;
+  for (const raw of sourceRecords) {
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) records.push(asMap(raw));
+    else malformedRecords++;
+  }
+  const byId: Record<string, Record<string, any>> = {};
+  for (const record of records) {
+    const id = stringify(record['id']).trim();
+    if (id && !byId[id]) byId[id] = record;
+  }
+  const activeRecords = records.filter((record) => !isDeleted(record, byId));
+  let exampleCount = 0;
+  const nodesByKey: Record<string, CollectionNode> = {};
+  const orderedNodes: CollectionNode[] = [];
+  const nodeByRecord = new Map<Record<string, any>, CollectionNode>();
+  let anonymousCollections = 0;
+  for (const record of activeRecords) {
+    const type = stringify(record['type']).trim().toLowerCase();
+    if (type === 'example' || type === 'example_api') {
+      exampleCount++;
+      continue;
+    }
+    if (type !== 'collection') continue;
+    const id = stringify(record['id']).trim();
+    let key = id || `__requestly_collection_${anonymousCollections++}`;
+    if (id && nodesByKey[key]) {
+      key = `${id}__requestly_dup_${anonymousCollections++}`;
+    }
+    const node = new CollectionNode(key, id, stringify(record['name']).trim(), record);
+    nodesByKey[key] = node;
+    orderedNodes.push(node);
+    nodeByRecord.set(record, node);
+  }
+  for (const node of orderedNodes) {
+    const record = node.record;
+    let candidate: string | null = null;
+    if (legacy) {
+      const collectionId = stringify(record['collectionId']).trim();
+      const parentId = stringify(record['parentId']).trim();
+      if (collectionId && nodesByKey[collectionId]) candidate = collectionId;
+      else if (parentId && nodesByKey[parentId]) candidate = parentId;
+    } else {
+      const parentId = stringify(record['parentId']).trim();
+      if (parentId && nodesByKey[parentId]) candidate = parentId;
+    }
+    if (candidate) node.parentKey = candidate;
+  }
+  for (const node of orderedNodes) {
+    let guard = 0;
+    while (guard <= orderedNodes.length) {
+      const path: string[] = [];
+      const positions: Record<string, number> = {};
+      let currentKey = node.key;
+      let repeated: string | null = null;
+      while (true) {
+        if (positions[currentKey] != null) {
+          repeated = currentKey;
+          break;
+        }
+        positions[currentKey] = path.length;
+        path.push(currentKey);
+        const parent = nodesByKey[currentKey]?.parentKey ?? null;
+        if (parent == null) break;
+        currentKey = parent;
+      }
+      if (!repeated) break;
+      const start = positions[repeated];
+      const detachNode = nodesByKey[path[start]];
+      if (!detachNode) break;
+      detachNode.parentKey = null;
+      const displayName = detachNode.name || 'Untitled collection';
+      warnings.push(`Moved cyclic Requestly collection "${displayName}" to the root.`);
+      guard++;
+    }
+  }
+  let scriptCount = 0;
+  const unsupportedTypes: Record<string, number> = {};
+  let acceptedRequests = 0;
+  let truncatedRequests = false;
+  const orphanRequests: RequestModel[] = [];
+  const targetForRecord = (record: Record<string, any>): string | null => {
+    if (legacy) {
+      const collectionId = stringify(record['collectionId']).trim();
+      if (collectionId && nodesByKey[collectionId]) return collectionId;
+    }
+    const parentId = stringify(record['parentId']).trim();
+    return parentId && nodesByKey[parentId] ? parentId : null;
+  };
+  for (const record of activeRecords) {
+    const recordType = stringify(record['type']).trim().toLowerCase();
+    if (recordType === 'example' || recordType === 'example_api') continue;
+    if (recordType === 'collection') {
+      const data = asMap(record['data']);
+      if (hasScripts(data['scripts']) || hasScripts(record['scripts'])) scriptCount++;
+      const node = nodeByRecord.get(record);
+      if (node && node.parentKey) {
+        nodesByKey[node.parentKey]?.children.push(node.key);
+      }
+      continue;
+    }
+    if (recordType !== 'api') {
+      malformedRecords++;
+      continue;
+    }
+    const dataRaw = record['data'];
+    if (!dataRaw || typeof dataRaw !== 'object' || Array.isArray(dataRaw)) {
+      malformedRecords++;
+      continue;
+    }
+    const data = asMap(dataRaw);
+    if (hasScripts(data['scripts']) || hasScripts(record['scripts'])) scriptCount++;
+    const dataTypeRaw = stringify(data['type']).trim();
+    const dataType = dataTypeRaw.toLowerCase();
+    const isHttp = dataType === 'http' || (legacy && !dataType);
+    const isGraphql = dataType === 'graphql';
+    if (!isHttp && !isGraphql) {
+      if (!dataType) malformedRecords++;
+      else {
+        const label = unsupportedTypeLabel(dataType);
+        unsupportedTypes[label] = (unsupportedTypes[label] ?? 0) + 1;
+      }
+      continue;
+    }
+    if (acceptedRequests >= MAX_REQUESTS) {
+      truncatedRequests = true;
+      continue;
+    }
+    try {
+      const request = isGraphql
+        ? parseGraphqlApi(record, data, legacy, warnings)
+        : parseHttpApi(record, data, legacy, warnings);
+      acceptedRequests++;
+      const targetKey = targetForRecord(record);
+      if (targetKey) nodesByKey[targetKey].children.push(request);
+      else orphanRequests.push(request);
+    } catch {
+      malformedRecords++;
+    }
+  }
+  const buildItems = (nodeKey: string, visiting = new Set<string>()): ApiItemModel[] => {
+    const node = nodesByKey[nodeKey];
+    if (!node) return [];
+    const items: ApiItemModel[] = [];
+    for (const child of node.children) {
+      if (typeof child === 'string') {
+        const folder = nodesByKey[child];
+        if (!folder || visiting.has(child)) continue;
+        visiting.add(child);
+        items.push({
+          kind: 'folder',
+          id: folder.id || `fld_${child}`,
+          name: folder.name || 'Untitled folder',
+          items: buildItems(child, visiting),
+          raw: { type: 'folder' },
+        });
+        visiting.delete(child);
+      } else {
+        items.push(child);
+      }
+    }
+    return items;
+  };
+  const collections: CollectionModel[] = [];
+  for (const node of orderedNodes) {
+    if (node.parentKey != null) continue;
+    const data = asMap(node.record['data']);
+    collections.push(
+      makeImportedCollection(
+        node.name || 'Untitled collection',
+        buildItems(node.key),
+        {
+          ...(node.id ? { id: node.id } : {}),
+          auth: parseRequestlyAuth(data['auth'], warnings),
+          variables: collectionVariables(data['variables']),
+        },
+      ),
+    );
+  }
+  const fallback =
+    (options?.fallbackName ?? '').trim() || DEFAULT_REQUESTLY_COLLECTION_NAME;
+  if (orphanRequests.length) {
+    const count = orphanRequests.length;
+    warnings.push(
+      `${count} Requestly ${count === 1 ? 'request had' : 'requests had'} no collection parent and ${count === 1 ? 'was' : 'were'} placed in "${fallback}".`,
+    );
+    collections.push(
+      makeImportedCollection(fallback, orphanRequests, {
+        auth: makeAuth({ type: 'inherit' }),
+      }),
+    );
+  }
+  if (exampleCount) {
+    warnings.push(`${exampleCount} saved Requestly examples were skipped.`);
+  }
+  if (scriptCount) {
+    warnings.push(
+      `${scriptCount} Requestly request/collection scripts were not imported.`,
+    );
+  }
+  for (const [label, count] of Object.entries(unsupportedTypes)) {
+    warnings.push(
+      `${count} Requestly ${label} ${count === 1 ? 'request was' : 'requests were'} skipped: only HTTP and GraphQL requests are supported.`,
+    );
+  }
+  const environments = root['environments'];
+  if (Array.isArray(environments) && environments.length) {
+    warnings.push(
+      `${environments.length} Requestly environments were not imported; re-create them in Environments.`,
+    );
+  }
+  const packages = root['packages'];
+  if (Array.isArray(packages) && packages.length) {
+    warnings.push(`${packages.length} Requestly packages were not imported.`);
+  }
+  if (malformedRecords) {
+    warnings.push(
+      `Skipped ${malformedRecords} malformed Requestly ${malformedRecords === 1 ? 'record' : 'records'}.`,
+    );
+  }
+  if (truncatedRequests) {
+    warnings.push(
+      `Requestly export was truncated to the first ${MAX_REQUESTS} requests.`,
+    );
+  }
+  let requestCount = 0;
+  const countItems = (items: ApiItemModel[]) => {
+    for (const item of items) {
+      if (item.kind === 'folder') countItems(item.items);
+      else requestCount++;
+    }
+  };
+  for (const collection of collections) countItems(collection.items);
+  if (collections.length === 0 || requestCount === 0) {
+    throw new Error(
+      'The Requestly export contains no importable HTTP or GraphQL requests.',
+    );
+  }
+  return { collections, warnings, requestCount };
+}
