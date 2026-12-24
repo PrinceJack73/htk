@@ -1,0 +1,366 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@font-face {
+  font-family: "Inter";
+  src: url("./assets/fonts/Inter-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Inter";
+  src: url("./assets/fonts/Inter-Medium.ttf") format("truetype");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Inter";
+  src: url("./assets/fonts/Inter-SemiBold.ttf") format("truetype");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "InterDisplay";
+  src: url("./assets/fonts/InterDisplay-SemiBold.ttf") format("truetype");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "JetBrainsMono";
+  src: url("./assets/fonts/JetBrainsMono-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "JetBrainsMono";
+  src: url("./assets/fonts/JetBrainsMono-Medium.ttf") format("truetype");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+/*
+ * "Obsidian & Signal" tokens — source of truth: docs/design/tokens.json and
+ * docs/design/ui-direction.md. Dark is the default; [data-theme="light"] flips
+ * the palette instantly for the whole surface.
+ */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* App/design tokens */
+  --htk-canvas: #0a0b0d;
+  --htk-surface: #111317;
+  --htk-raised: #171a20;
+  --htk-overlay: #1c2027;
+  --htk-hairline: #24282f;
+  --htk-border-strong: #333941;
+  --htk-text-primary: #e8eaed;
+  --htk-text-secondary: #9ba3af;
+  --htk-text-tertiary: #6b7280;
+  --htk-signal: #c8f751;
+  --htk-signal-dim: #2a3312;
+  --htk-info: #6ea8fe;
+  --htk-warn: #f5b65c;
+  --htk-danger: #f26d6d;
+  --htk-method-get: #6ea8fe;
+  --htk-method-post: #c8f751;
+  --htk-method-put: #f5b65c;
+  --htk-method-delete: #f26d6d;
+  --htk-method-patch: #c4a5ff;
+  --htk-method-other: #9ba3af;
+
+  /* shadcn / beUI semantic variables mapped onto the same palette */
+  --background: var(--htk-canvas);
+  --foreground: var(--htk-text-primary);
+  --card: var(--htk-surface);
+  --card-foreground: var(--htk-text-primary);
+  --popover: var(--htk-overlay);
+  --popover-foreground: var(--htk-text-primary);
+  --primary: var(--htk-signal);
+  --primary-foreground: #0a0b0d;
+  --secondary: var(--htk-raised);
+  --secondary-foreground: var(--htk-text-primary);
+  --muted: var(--htk-raised);
+  --muted-foreground: var(--htk-text-secondary);
+  --accent: var(--htk-raised);
+  --accent-foreground: var(--htk-text-primary);
+  --destructive: var(--htk-danger);
+  --destructive-foreground: #0a0b0d;
+  --border: var(--htk-hairline);
+  --border-strong: var(--htk-border-strong);
+  --input: var(--htk-border-strong);
+  --ring: var(--htk-signal);
+  --success: var(--htk-signal);
+  --warning: var(--htk-warn);
+  --neon: var(--htk-signal);
+  --radius: 0.375rem;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --htk-canvas: #f7f8fa;
+  --htk-surface: #ffffff;
+  --htk-raised: #f2f4f7;
+  --htk-overlay: #ffffff;
+  --htk-hairline: #e4e7ec;
+  --htk-border-strong: #c9cfd8;
+  --htk-text-primary: #10131a;
+  --htk-text-secondary: #5a6270;
+  --htk-text-tertiary: #8a93a0;
+  --htk-signal: #4f7a00;
+  --htk-signal-dim: #edf6d8;
+  --htk-info: #2563eb;
+  --htk-warn: #b45309;
+  --htk-danger: #dc2626;
+  --htk-method-get: #2563eb;
+  --htk-method-post: #4f7a00;
+  --htk-method-put: #b45309;
+  --htk-method-delete: #dc2626;
+  --htk-method-patch: #7c3aed;
+  --htk-method-other: #5a6270;
+
+  --background: var(--htk-canvas);
+  --foreground: var(--htk-text-primary);
+  --card: var(--htk-surface);
+  --card-foreground: var(--htk-text-primary);
+  --popover: var(--htk-overlay);
+  --popover-foreground: var(--htk-text-primary);
+  --primary: var(--htk-signal);
+  --primary-foreground: #ffffff;
+  --secondary: var(--htk-raised);
+  --secondary-foreground: var(--htk-text-primary);
+  --muted: var(--htk-raised);
+  --muted-foreground: var(--htk-text-secondary);
+  --accent: var(--htk-raised);
+  --accent-foreground: var(--htk-text-primary);
+  --destructive: var(--htk-danger);
+  --destructive-foreground: #ffffff;
+  --border: var(--htk-hairline);
+  --border-strong: var(--htk-border-strong);
+  --input: var(--htk-border-strong);
+  --ring: var(--htk-signal);
+  --success: var(--htk-signal);
+  --warning: var(--htk-warn);
+  --neon: var(--htk-signal);
+}
+
+@theme inline {
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "InterDisplay", "Inter", ui-sans-serif, sans-serif;
+  --font-mono: "JetBrainsMono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-neon: var(--neon);
+
+  --color-htk-canvas: var(--htk-canvas);
+  --color-htk-surface: var(--htk-surface);
+  --color-htk-raised: var(--htk-raised);
+  --color-htk-overlay: var(--htk-overlay);
+  --color-htk-hairline: var(--htk-hairline);
+  --color-htk-border-strong: var(--htk-border-strong);
+  --color-htk-text-primary: var(--htk-text-primary);
+  --color-htk-text-secondary: var(--htk-text-secondary);
+  --color-htk-text-tertiary: var(--htk-text-tertiary);
+  --color-htk-signal: var(--htk-signal);
+  --color-htk-signal-dim: var(--htk-signal-dim);
+  --color-htk-info: var(--htk-info);
+  --color-htk-warn: var(--htk-warn);
+  --color-htk-danger: var(--htk-danger);
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --animate-marquee: marquee 30s linear infinite;
+  --animate-marquee-vertical: marquee-vertical 30s linear infinite;
+  --animate-shimmer: shimmer 2.5s linear infinite;
+  --color-glass-thin-bg: var(--glass-thin-bg);
+  --color-glass-strong-bg: var(--glass-strong-bg);
+  --color-glass-border: var(--glass-border);
+  --color-glass-bg: var(--glass-bg);
+  @keyframes marquee {
+  from {
+    transform: translateX(0);
+    }
+  to {
+    transform: translateX(calc(-100% - var(--gap, 1rem)));
+    }
+  }
+  @keyframes marquee-vertical {
+  from {
+    transform: translateY(0);
+    }
+  to {
+    transform: translateY(calc(-100% - var(--gap, 1rem)));
+    }
+  }
+  @keyframes shimmer {
+  from {
+    background-position: 200% 0;
+    }
+  to {
+    background-position: -200% 0;
+    }
+  }
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+    background: var(--htk-canvas);
+    color: var(--htk-text-primary);
+    font-family: "Inter", system-ui, sans-serif;
+    font-size: 13px;
+    line-height: 18px;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  button,
+  input,
+  textarea,
+  select {
+    font: inherit;
+    color: inherit;
+  }
+
+  ::selection {
+    background: var(--htk-signal-dim);
+    color: var(--htk-text-primary);
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--htk-border-strong) transparent;
+  }
+}
+
+@layer utilities {
+  .htk-label {
+    font-size: 11px;
+    line-height: 14px;
+    font-weight: 500;
+    letter-spacing: 0.4px;
+    text-transform: uppercase;
+    color: var(--htk-text-tertiary);
+  }
+
+  .htk-data {
+    font-family: "JetBrainsMono", ui-monospace, monospace;
+    font-size: 12.5px;
+    line-height: 16px;
+    font-weight: 400;
+    letter-spacing: 0;
+  }
+
+  .htk-numeric {
+    font-family: "JetBrainsMono", ui-monospace, monospace;
+    font-size: 12px;
+    line-height: 14px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .htk-focus-ring {
+    outline: 1px solid var(--htk-signal);
+    outline-offset: 2px;
+  }
+
+  .htk-hairline {
+    border-color: var(--htk-hairline);
+  }
+}
+
+/* Theme switch: linear on colours only, matching docs/design/ui-direction.md. */
+.theme-transition,
+.theme-transition *,
+.theme-transition *::before,
+.theme-transition *::after {
+  transition:
+    background-color 200ms linear,
+    border-color 200ms linear,
+    color 200ms linear;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+/* beUI registry theme additions mapped back onto the HTK vocabulary. */
+:root {
+  --border-strong: var(--htk-border-strong);
+  --neon: var(--htk-signal);
+  --success: var(--htk-signal);
+  --warning: var(--htk-warn);
+  --glass-bg: rgb(10 11 13 / 0.72);
+  --glass-border: var(--htk-hairline);
+  --glass-strong-bg: rgb(17 19 23 / 0.85);
+  --glass-thin-bg: rgb(10 11 13 / 0.5);
+}
+
+.dark {
+  --border-strong: var(--htk-border-strong);
+  --neon: var(--htk-signal);
+  --success: var(--htk-signal);
+  --warning: var(--htk-warn);
+  --glass-bg: rgb(10 11 13 / 0.72);
+  --glass-border: var(--htk-hairline);
+  --glass-strong-bg: rgb(17 19 23 / 0.85);
+  --glass-thin-bg: rgb(10 11 13 / 0.5);
+}
+
+@utility scrollbar-hide {
+  &::-webkit-scrollbar {
+    display: none;
+  }
+  scrollbar-width: none;
+}

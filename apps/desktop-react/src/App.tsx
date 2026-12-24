@@ -1,0 +1,684 @@
+import { useEffect, useMemo, useState } from 'react';
+import { useTheme } from 'next-themes';
+import {
+  CirclePause,
+  Globe,
+  Keyboard,
+  ListFilter,
+  Pause,
+  Play,
+  Plus,
+  Send,
+  Settings,
+  ShieldCheck,
+  Smartphone,
+  Square,
+  X,
+} from 'lucide-react';
+import type { AppInfo } from '@shared/contract';
+import {
+  CommandPalette,
+  type CommandItem,
+} from '@/components/motion/command-palette';
+import { ThemeToggle } from '@/components/motion/theme-toggle';
+import { Tooltip, TooltipProvider } from '@/components/motion/tooltip';
+import { Hairline } from '@/components/htk/Hairline';
+import { RailButton } from '@/components/htk/RailButton';
+import { StatusDot } from '@/components/htk/StatusDot';
+import { ApiPage } from '@/screens/ApiPage';
+import { CapturePage } from '@/screens/CapturePage';
+import { PausedPage } from '@/screens/PausedPage';
+import { RulesPage } from '@/screens/RulesPage';
+import {
+  DevicesPage,
+  SettingsPage,
+  SystemPage,
+} from '@/screens/SettingsPage';
+import { useApiWorkspace } from '@/lib/use-api';
+import { useCaptureWorkspace } from '@/lib/use-capture';
+import { useDaemon } from '@/lib/use-daemon';
+import { cn } from '@/lib/utils';
+
+type Section =
+  | 'capture'
+  | 'api'
+  | 'rules'
+  | 'paused'
+  | 'system'
+  | 'devices'
+  | 'settings';
+
+const SECTION_SHORTCUTS: Record<Section, string> = {
+  capture: '⌘1',
+  rules: '⌘2',
+  paused: '⌘3',
+  system: '⌘4',
+  devices: '⌘5',
+  settings: '⌘6',
+  api: '⌘8',
+};
+
+function HtkMark({ size = 18 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        d="M12 1.8 21 6.9v10.2L12 22.2 3 17.1V6.9L12 1.8Z"
+        fill="none"
+        stroke="var(--htk-signal)"
+        strokeWidth="1.6"
+      />
+      <path
+        d="M12 7.2 16.4 12 12 16.8 7.6 12 12 7.2Z"
+        fill="var(--htk-signal)"
+      />
+    </svg>
+  );
+}
+
+function IconButton({
+  label,
+  onClick,
+  disabled = false,
+  children,
+  danger = false,
+}: {
+  label: string;
+  onClick?: () => void;
+  disabled?: boolean;
+  children: React.ReactNode;
+  danger?: boolean;
+}) {
+  return (
+    <Tooltip content={label} delay={350}>
+      <button
+        type="button"
+        aria-label={label}
+        disabled={disabled}
+        onClick={onClick}
+        className={cn(
+          'flex h-7 w-7 items-center justify-center rounded-md border border-transparent text-[var(--htk-text-secondary)] outline-none transition-colors hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)] disabled:opacity-35',
+          danger && 'hover:border-[color-mix(in_srgb,var(--htk-danger)_40%,transparent)] hover:text-[var(--htk-danger)]',
+        )}
+      >
+        {children}
+      </button>
+    </Tooltip>
+  );
+}
+
+function ShortcutSheet({ onClose }: { onClose: () => void }) {
+  const rows: [string, string][] = [
+    ['⌘K / Ctrl+K', 'Open command palette'],
+    ['⌘1', 'Capture'],
+    ['⌘2', 'Rules'],
+    ['⌘3', 'Paused requests'],
+    ['⌘4', 'System setup'],
+    ['⌘5', 'Devices'],
+    ['⌘6', 'Settings'],
+    ['⌘8', 'API client'],
+    ['⌘F / Ctrl+F', 'Focus capture search'],
+    ['Enter', 'Send request from URL field'],
+    ['?', 'Toggle this shortcut sheet'],
+    ['Esc', 'Close overlays'],
+  ];
+  return (
+    <div
+      className="fixed inset-0 z-[90] flex items-center justify-center bg-black/50 p-4"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="w-full max-w-[460px] rounded-lg border border-[var(--htk-border-strong)] bg-[var(--htk-overlay)] p-4 shadow-2xl">
+        <div className="mb-3 flex items-center gap-2">
+          <Keyboard size={15} className="text-[var(--htk-signal)]" />
+          <span className="font-display text-[15px] font-semibold text-[var(--htk-text-primary)]">
+            Keyboard shortcuts
+          </span>
+          <button
+            type="button"
+            aria-label="Close shortcuts"
+            onClick={onClose}
+            className="ml-auto flex h-7 w-7 items-center justify-center rounded-md text-[var(--htk-text-tertiary)] hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]"
+          >
+            <X size={14} />
+          </button>
+        </div>
+        <div className="divide-y divide-[var(--htk-hairline)]">
+          {rows.map(([keys, label]) => (
+            <div
+              key={keys}
+              className="flex items-center justify-between gap-3 py-1.5"
+            >
+              <span className="text-[12px] text-[var(--htk-text-secondary)]">
+                {label}
+              </span>
+              <kbd className="rounded border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--htk-text-primary)]">
+                {keys}
+              </kbd>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default function App() {
+  const daemonHook = useDaemon();
+  const daemon = daemonHook.state;
+  const connected = daemon?.phase === 'connected';
+  const capture = useCaptureWorkspace(daemon);
+  const api = useApiWorkspace(connected);
+  const { setTheme } = useTheme();
+  const [section, setSection] = useState<Section>('capture');
+  const [pausedCount, setPausedCount] = useState(0);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+
+  useEffect(() => {
+    void window.htk.app.info().then(setAppInfo).catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (!connected) {
+      setPausedCount(0);
+      return;
+    }
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const items = await window.htk.paused.list();
+        if (!cancelled) setPausedCount(items.length);
+      } catch {
+        // Surfaces in the Paused page; keep the rail badge quiet here.
+      }
+    };
+    void tick();
+    const timer = window.setInterval(() => void tick(), 1600);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [connected]);
+
+  useEffect(() => {
+    const shortcutSections: Record<string, Section> = {
+      '1': 'capture',
+      '2': 'rules',
+      '3': 'paused',
+      '4': 'system',
+      '5': 'devices',
+      '6': 'settings',
+      '8': 'api',
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const typing =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (event.key === 'Escape') {
+        setShowShortcuts(false);
+        return;
+      }
+      if (typing) return;
+      if (event.key === '?') {
+        event.preventDefault();
+        setShowShortcuts((open) => !open);
+        return;
+      }
+      if (!(event.metaKey || event.ctrlKey)) return;
+      const destination = shortcutSections[event.key];
+      if (destination) {
+        event.preventDefault();
+        setSection(destination);
+        return;
+      }
+      if (event.key.toLowerCase() === 'f') {
+        event.preventDefault();
+        setSection('capture');
+        window.setTimeout(() => {
+          const input = document.getElementById('capture-search');
+          if (input instanceof HTMLInputElement) {
+            input.focus();
+            input.select();
+          }
+        }, 0);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const commandItems = useMemo<CommandItem[]>(
+    () => [
+      {
+        id: 'go-capture',
+        label: 'Go to Capture',
+        group: 'Navigate',
+        hint: '⌘1',
+        icon: Globe,
+        onSelect: () => setSection('capture'),
+      },
+      {
+        id: 'go-api',
+        label: 'Go to API client',
+        group: 'Navigate',
+        hint: '⌘8',
+        icon: Send,
+        onSelect: () => setSection('api'),
+      },
+      {
+        id: 'go-rules',
+        label: 'Go to Rules',
+        group: 'Navigate',
+        hint: '⌘2',
+        icon: ListFilter,
+        onSelect: () => setSection('rules'),
+      },
+      {
+        id: 'go-paused',
+        label: 'Go to Paused requests',
+        group: 'Navigate',
+        hint: '⌘3',
+        icon: CirclePause,
+        onSelect: () => setSection('paused'),
+      },
+      {
+        id: 'go-system',
+        label: 'Go to System setup',
+        group: 'Navigate',
+        hint: '⌘4',
+        icon: ShieldCheck,
+        onSelect: () => setSection('system'),
+      },
+      {
+        id: 'go-devices',
+        label: 'Go to Devices',
+        group: 'Navigate',
+        hint: '⌘5',
+        icon: Smartphone,
+        onSelect: () => setSection('devices'),
+      },
+      {
+        id: 'go-settings',
+        label: 'Go to Settings',
+        group: 'Navigate',
+        hint: '⌘6',
+        icon: Settings,
+        onSelect: () => setSection('settings'),
+      },
+      {
+        id: 'api-new-request',
+        label: 'New API request',
+        group: 'API',
+        keywords: ['http', 'collection'],
+        icon: Plus,
+        onSelect: () => {
+          setSection('api');
+          api.newRequest();
+        },
+      },
+      {
+        id: 'api-new-graphql-request',
+        label: 'New GraphQL request',
+        group: 'API',
+        keywords: ['graphql', 'query'],
+        icon: Plus,
+        onSelect: () => {
+          setSection('api');
+          api.newRequest(true);
+        },
+      },
+      {
+        id: 'api-save',
+        label: 'Save API collection',
+        group: 'API',
+        keywords: ['persist'],
+        onSelect: () => {
+          setSection('api');
+          void api.saveSelectedCollection();
+        },
+      },
+      {
+        id: 'api-send',
+        label: 'Send API request',
+        group: 'API',
+        keywords: ['run', 'execute'],
+        icon: Send,
+        onSelect: () => {
+          setSection('api');
+          void api.send();
+        },
+      },
+      {
+        id: 'session-new',
+        label: 'New capture session',
+        group: 'Session',
+        onSelect: () => void capture.newSession(),
+      },
+      {
+        id: 'session-stop',
+        label: 'Stop capture session',
+        group: 'Session',
+        onSelect: () => void capture.stopSession(),
+      },
+      {
+        id: 'session-pause',
+        label:
+          capture.activeSession?.state === 'paused'
+            ? 'Resume capture'
+            : 'Pause capture',
+        group: 'Session',
+        icon: capture.activeSession?.state === 'paused' ? Play : Pause,
+        onSelect: () => void capture.togglePause(),
+      },
+      {
+        id: 'daemon-restart',
+        label: 'Restart daemon',
+        group: 'Daemon',
+        onSelect: () => void daemonHook.restart(),
+      },
+      {
+        id: 'theme-dark',
+        label: 'Appearance: Dark',
+        group: 'Appearance',
+        onSelect: () => setTheme('dark'),
+      },
+      {
+        id: 'theme-light',
+        label: 'Appearance: Light',
+        group: 'Appearance',
+        onSelect: () => setTheme('light'),
+      },
+      {
+        id: 'theme-system',
+        label: 'Appearance: System',
+        group: 'Appearance',
+        onSelect: () => setTheme('system'),
+      },
+      {
+        id: 'shortcuts',
+        label: 'Keyboard shortcuts',
+        group: 'Help',
+        hint: '?',
+        icon: Keyboard,
+        onSelect: () => setShowShortcuts(true),
+      },
+    ],
+    [api, capture, daemonHook, setTheme],
+  );
+
+  const activeSession = capture.activeSession;
+  const sessionLive = activeSession && activeSession.endedAtUnixMs === 0;
+  const sessionPaused = activeSession?.state === 'paused';
+  const connectionLabel = !daemon
+    ? 'CONNECTING'
+    : daemon.phase === 'connected'
+      ? sessionLive
+        ? sessionPaused
+          ? 'PAUSED'
+          : 'LIVE'
+        : 'IDLE'
+      : daemon.phase.toUpperCase();
+  const connectionColor = !daemon
+    ? 'var(--htk-text-tertiary)'
+    : daemon.phase === 'connected'
+      ? sessionLive
+        ? sessionPaused
+          ? 'var(--htk-warn)'
+          : 'var(--htk-signal)'
+        : 'var(--htk-info)'
+      : 'var(--htk-danger)';
+
+  const page = (() => {
+    switch (section) {
+      case 'capture':
+        return <CapturePage workspace={capture} daemon={daemon} />;
+      case 'api':
+        return <ApiPage workspace={api} daemon={daemon} />;
+      case 'rules':
+        return <RulesPage daemon={daemon} />;
+      case 'paused':
+        return <PausedPage daemon={daemon} onCountChange={setPausedCount} />;
+      case 'system':
+        return (
+          <SystemPage
+            daemon={daemon}
+            workspace={capture}
+            onRestartDaemon={() => void daemonHook.restart()}
+          />
+        );
+      case 'devices':
+        return <DevicesPage />;
+      case 'settings':
+        return (
+          <SettingsPage
+            daemon={daemon}
+            onRestartDaemon={() => void daemonHook.restart()}
+          />
+        );
+    }
+  })();
+
+  return (
+    <TooltipProvider delay={350} closeDelay={80} skipDelay={250}>
+      <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--htk-canvas)] text-[var(--htk-text-primary)]">
+        <header className="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2.5">
+          <div className="flex items-center gap-2 pr-1">
+            <HtkMark />
+            <span className="font-display text-[14px] font-semibold tracking-[0.2px] text-[var(--htk-text-primary)]">
+              HTK
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <StatusDot
+              color={connectionColor}
+              pulse={connectionLabel === 'LIVE'}
+            />
+            <span
+              className="font-mono text-[10px] font-medium tracking-[0.4px]"
+              style={{ color: connectionColor }}
+            >
+              {connectionLabel}
+            </span>
+          </div>
+          <span className="mx-1 h-4 w-px bg-[var(--htk-hairline)]" />
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="min-w-0 max-w-[190px] truncate font-mono text-[11px] text-[var(--htk-text-secondary)]">
+              {activeSession
+                ? activeSession.name
+                : connected
+                  ? 'no session'
+                  : 'daemon starting…'}
+            </span>
+            {activeSession ? (
+              <span className="rounded border border-[var(--htk-hairline)] px-1 font-mono text-[9px] uppercase text-[var(--htk-text-tertiary)]">
+                {sessionLive ? activeSession.state : 'closed'}
+              </span>
+            ) : null}
+          </div>
+          <IconButton
+            label="Stop session"
+            danger
+            disabled={!connected || !sessionLive || capture.sessionBusy}
+            onClick={() => void capture.stopSession()}
+          >
+            <Square size={12} />
+          </IconButton>
+          <IconButton
+            label="New session"
+            disabled={!connected || capture.sessionBusy}
+            onClick={() => void capture.newSession()}
+          >
+            <Plus size={14} />
+          </IconButton>
+
+          <div className="ml-auto flex items-center gap-1.5">
+            {daemon?.error ? (
+              <span
+                className="max-w-[320px] truncate font-mono text-[10px] text-[var(--htk-danger)]"
+                title={daemon.error}
+              >
+                {daemon.error}
+              </span>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => setSection('system')}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--htk-hairline)] px-2 text-[11px] text-[var(--htk-text-secondary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]"
+            >
+              <ShieldCheck size={12} />
+              System
+            </button>
+            <button
+              type="button"
+              onClick={() => void capture.togglePause()}
+              disabled={!connected || !sessionLive || capture.sessionBusy}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--htk-hairline)] px-2 text-[11px] text-[var(--htk-text-secondary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)] disabled:opacity-40"
+            >
+              {sessionPaused ? <Play size={12} /> : <Pause size={12} />}
+              {sessionPaused ? 'Resume' : 'Pause'}
+            </button>
+            <span className="ml-1 font-mono text-[11px] text-[var(--htk-text-tertiary)]">
+              {capture.rows.length} requests
+            </span>
+            <Tooltip content="Command palette (⌘K)" delay={350}>
+              <button
+                type="button"
+                aria-label="Open command palette"
+                onClick={() =>
+                  window.dispatchEvent(
+                    new KeyboardEvent('keydown', {
+                      key: 'k',
+                      metaKey: true,
+                      bubbles: true,
+                    }),
+                  )
+                }
+                className="flex h-7 items-center gap-1 rounded-md border border-[var(--htk-hairline)] px-2 font-mono text-[10px] text-[var(--htk-text-tertiary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]"
+              >
+                ⌘K
+              </button>
+            </Tooltip>
+          </div>
+        </header>
+        <Hairline />
+        <div className="flex min-h-0 flex-1">
+          <nav className="flex w-12 shrink-0 flex-col items-center gap-1 border-r border-[var(--htk-hairline)] bg-[var(--htk-surface)] py-1.5">
+            <RailButton
+              icon={<Globe size={16} />}
+              label="Capture"
+              shortcut={SECTION_SHORTCUTS.capture}
+              active={section === 'capture'}
+              onClick={() => setSection('capture')}
+            />
+            <RailButton
+              icon={<Send size={16} />}
+              label="API client"
+              shortcut={SECTION_SHORTCUTS.api}
+              active={section === 'api'}
+              onClick={() => setSection('api')}
+            />
+            <RailButton
+              icon={<ListFilter size={16} />}
+              label="Rules"
+              shortcut={SECTION_SHORTCUTS.rules}
+              active={section === 'rules'}
+              onClick={() => setSection('rules')}
+            />
+            <RailButton
+              icon={<CirclePause size={16} />}
+              label="Paused"
+              shortcut={SECTION_SHORTCUTS.paused}
+              active={section === 'paused'}
+              badge={pausedCount}
+              onClick={() => setSection('paused')}
+            />
+            <RailButton
+              icon={<ShieldCheck size={16} />}
+              label="System setup"
+              shortcut={SECTION_SHORTCUTS.system}
+              active={section === 'system'}
+              onClick={() => setSection('system')}
+            />
+            <div className="flex-1" />
+            <Tooltip content="Toggle appearance" side="right" sideOffset={8} delay={350}>
+              <span className="inline-flex">
+                <ThemeToggle
+                  className="flex h-9 w-9 items-center justify-center rounded-md text-[var(--htk-text-secondary)] outline-none transition-colors hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]"
+                  iconClassName="h-4 w-4"
+                />
+              </span>
+            </Tooltip>
+            <RailButton
+              icon={<Smartphone size={16} />}
+              label="Devices"
+              shortcut={SECTION_SHORTCUTS.devices}
+              active={section === 'devices'}
+              onClick={() => setSection('devices')}
+            />
+            <RailButton
+              icon={<Settings size={16} />}
+              label="Settings"
+              shortcut={SECTION_SHORTCUTS.settings}
+              active={section === 'settings'}
+              onClick={() => setSection('settings')}
+            />
+          </nav>
+          <Hairline vertical />
+          <main className="min-h-0 min-w-0 flex-1 overflow-hidden">{page}</main>
+        </div>
+        <Hairline />
+        <footer className="flex h-6 shrink-0 items-center gap-3 bg-[var(--htk-surface)] px-2.5 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+          <span className="flex items-center gap-1.5">
+            <StatusDot
+              color={connected ? 'var(--htk-signal)' : 'var(--htk-danger)'}
+              size={5}
+            />
+            daemon {daemon ? `${daemon.host}:${daemon.port}` : '—'}
+          </span>
+          <span className="flex items-center gap-1.5">
+            <StatusDot
+              color={
+                sessionLive
+                  ? sessionPaused
+                    ? 'var(--htk-warn)'
+                    : 'var(--htk-signal)'
+                  : activeSession
+                    ? 'var(--htk-info)'
+                    : 'var(--htk-text-tertiary)'
+              }
+              size={5}
+            />
+            {activeSession
+              ? sessionLive
+                ? sessionPaused
+                  ? 'paused'
+                  : 'recording'
+                : 'historical'
+              : 'no session'}
+          </span>
+          {capture.error || daemonHook.error ? (
+            <span className="truncate text-[var(--htk-danger)]">
+              {capture.error ?? daemonHook.error}
+            </span>
+          ) : null}
+          <span className="ml-auto">
+            {appInfo ? `HTK ${appInfo.version} · React preview` : 'React preview'}
+          </span>
+        </footer>
+        <CommandPalette
+          items={commandItems}
+          recent="htk-react-command-recent"
+          placeholder="Run a command or go to…"
+        />
+        {showShortcuts ? (
+          <ShortcutSheet onClose={() => setShowShortcuts(false)} />
+        ) : null}
+      </div>
+    </TooltipProvider>
+  );
+}

@@ -64,6 +64,16 @@ Full bundle layout, signing/notarization variables and verification commands:
 DMG background are generated from the design tokens with
 `make brand-assets` (`apps/desktop/tool/generate_brand_assets.swift`).
 
+## React desktop migration
+
+The React + Electron migration UI lives in [`apps/desktop-react`](apps/desktop-react/README.md)
+on the `feat/react-desktop-ui` branch. The first vertical slice ports the app
+shell, live capture/inspection, API client request/response flow, rules JSON,
+paused requests and BeUI command palette/tabs/tooltips/theme toggle against the
+same Rust daemon. See [`docs/phase-4/react-desktop.md`](docs/phase-4/react-desktop.md)
+for decisions, current coverage and next slices. The Flutter app remains the
+shipping release while the migration progresses.
+
 ## Layout
 
 ```
@@ -71,8 +81,9 @@ core/                 Rust workspace
   crates/htk-core     proxy engine, CA, capture, storage (library)
   crates/htk-cli      headless CLI / daemon binary (spike: `htk proxy`)
   crates/htk-proto    protobuf contract (source of truth for every client)
-apps/desktop/         Flutter desktop UI (macOS + Windows runners)
+apps/desktop/         Flutter desktop UI (macOS + Windows runners; shipping)
 apps/desktop/windows/ Win32 runner, tray bridge (bundles htk.exe)
+apps/desktop-react/   React + Electron desktop UI migration (experimental)
 docs/                 ADRs, scope, design language, phase plans
 ```
 
