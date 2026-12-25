@@ -3,6 +3,9 @@ import {
   countSearchMatches,
   detectResponseTextFormat,
   filterTextLines,
+  formatCss,
+  formatJavascript,
+  formatMarkup,
   formatResponseText,
 } from './response-view';
 
@@ -27,6 +30,18 @@ describe('response view formats', () => {
     expect(yaml.warning).toBeNull();
     expect(yaml.text).toContain('a: 1');
     expect(yaml.text).toContain('b: true');
+  });
+
+  it('formats HTML/XML, CSS and JavaScript when selected', () => {
+    expect(formatMarkup('<root><item>one</item><br></root>')).toBe(
+      '<root>\n  <item>\n    one\n  </item>\n  <br>\n</root>',
+    );
+    expect(formatCss('body{color:red;margin:0}')).toBe(
+      'body {\n  color:red;\n  margin:0\n}',
+    );
+    expect(formatJavascript('function f(){return 1;}')).toContain('function f() {');
+    expect(formatJavascript('function f(){return 1;}')).toContain('return 1;');
+    expect(formatResponseText('<a><b>x</b></a>', 'xml').text).toContain('  <b>');
   });
 
   it('counts and filters search matches', () => {

@@ -171,6 +171,23 @@ export interface ApiCollectionDocument {
   updatedAtUnixMs: number;
 }
 
+export interface ApiSendTimings {
+  prepareMs: number;
+  socketMs: number;
+  dnsMs: number;
+  tcpMs: number;
+  tlsMs: number;
+  ttfbMs: number;
+  downloadMs: number;
+  processMs: number;
+}
+
+export interface ApiCertificateInfo {
+  cn: string;
+  issuerCn: string;
+  validUntil: string;
+}
+
 export interface ApiSendResponse {
   status: number;
   headers: Header[];
@@ -182,6 +199,8 @@ export interface ApiSendResponse {
   protocol: string;
   error: string;
   redirectSetCookies: Header[];
+  timings?: ApiSendTimings;
+  certificate?: ApiCertificateInfo;
 }
 
 export interface ApiHistoryEntry {

@@ -215,6 +215,48 @@ async fn h1_get_post_raw_json_and_base64_bodies() {
 }
 
 #[tokio::test]
+async fn reports_measured_phase_timings() {
+    let (addr, _seen) = start_h1_origin(|_| {
+        std::thread::sleep(Duration::from_millis(25));
+        response("200 OK", &[("Content-Type", "text/plain")], b"timed body")
+    });
+    let result = send(
+        &client(),
+        &format!(
+            r#"{{"method":"GET","url":"http://{addr}/timed","settings":{{"http_version":"h1"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(result.status, 200);
+    assert!(
+        result.timings.prepare_ms >= 0.0,
+        "prepare phase should be measured"
+    );
+    assert!(
+        result.timings.dns_ms >= 0.0 && result.timings.tcp_ms > 0.0,
+        "DNS/TCP phases should be real measurements"
+    );
+    assert!(
+        result.timings.ttfb_ms >= 20.0,
+        "TTFB should include the 25ms server delay, got {}",
+        result.timings.ttfb_ms
+    );
+    assert!(
+        result.timings.download_ms > 0.0,
+        "download phase should be measured"
+    );
+    let sum = result.timings.prepare_ms
+        + result.timings.socket_ms
+        + result.timings.dns_ms
+        + result.timings.tcp_ms
+        + result.timings.tls_ms
+        + result.timings.ttfb_ms
+        + result.timings.download_ms
+        + result.timings.process_ms;
+    assert!(sum >= 20.0, "phase total should cover the request duration");
+}
+
+#[tokio::test]
 async fn follows_redirects_and_rewrites_the_method() {
     let (addr, seen) = start_h1_origin(move |request| match request.path.as_str() {
         "/start" => response("302 Found", &[("Location", "/mid")], b""),
@@ -616,9 +658,47 @@ async fn sends_an_http2_request() {
     assert!(result.error.is_none(), "{:?}", result.error);
     assert_eq!(result.protocol, "h2");
     assert_eq!(result.body, b"hello h2");
+    assert!(
+        result.timings.tls_ms > 0.0,
+        "TLS handshake should be measured"
+    );
+    assert!(result.timings.ttfb_ms > 0.0, "TTFB should be measured");
+    assert!(
+        result
+            .timings
+            .certificate_cn
+            .as_deref()
+            .is_some_and(|value| !value.is_empty()),
+        "leaf certificate CN should be captured"
+    );
+    assert!(
+        result
+            .timings
+            .certificate_valid_until
+            .as_deref()
+            .is_some_and(|value| value.ends_with(" GMT")),
+        "certificate validity should be formatted"
+    );
+
+    // A second request reuses the pooled h2 connection: DNS/TCP/TLS are real
+    // zeros while certificate metadata remains available from the cache.
+    let reused = send(
+        &client,
+        &format!(
+            r#"{{"method":"GET","url":"https://127.0.0.1:{}/h2","settings":{{"http_version":"h2"}}}}"#,
+            addr.port()
+        ),
+    )
+    .await;
+    assert_eq!(reused.status, 200);
+    assert_eq!(reused.timings.dns_ms, 0.0);
+    assert_eq!(reused.timings.tcp_ms, 0.0);
+    assert_eq!(reused.timings.tls_ms, 0.0);
+    assert!(reused.timings.ttfb_ms > 0.0);
+    assert!(reused.timings.certificate_cn.is_some());
 
     let seen = seen.lock().expect("seen").clone();
-    assert_eq!(seen.len(), 1);
+    assert_eq!(seen.len(), 2);
     assert_eq!(seen[0].method, "POST");
     assert_eq!(seen[0].path, "/h2");
     assert_eq!(seen[0].body, b"payload");

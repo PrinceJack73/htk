@@ -14,9 +14,9 @@
 //! toggle is future work.)
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io::Read as _,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -33,7 +33,9 @@ use tokio::io::{AsyncRead, AsyncWriteExt};
 
 use crate::{
     api_cookie::CookieJar,
-    api_digest, ca, h2_upstream, h3_upstream,
+    api_digest,
+    api_timing::{elapsed_ms, ConnectTimings},
+    ca, h2_upstream, h3_upstream,
     proxy::{self, Negotiated},
     replay,
     upstream::{FramedReader, Upstream, UpstreamKey, UpstreamPool},
@@ -77,6 +79,8 @@ pub struct ApiClient {
     max_body_bytes: usize,
     /// Persistent per-context cookie jar; `None` disables cookie handling.
     cookie_jar: Option<Arc<CookieJar>>,
+    /// Last observed TLS certificate metadata per upstream pool key.
+    cert_cache: Arc<Mutex<HashMap<UpstreamKey, ConnectTimings>>>,
 }
 
 impl ApiClient {
@@ -87,6 +91,7 @@ impl ApiClient {
             max_response_bytes: MAX_RESPONSE_BYTES,
             max_body_bytes: MAX_MULTIPART_BODY_BYTES,
             cookie_jar: None,
+            cert_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -142,6 +147,7 @@ impl ApiClient {
         let mut digest_header: Option<String> = None;
         let mut digest_retried = false;
         let mut redirect_set_cookies: Vec<(String, String)> = Vec::new();
+        let mut timings = ApiTimings::default();
 
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -151,9 +157,11 @@ impl ApiClient {
                     redirects,
                     started,
                     redirect_set_cookies,
+                    timings,
                     anyhow!("request timed out after {} ms", spec.settings.timeout_ms),
                 );
             }
+            let prepare_started = Instant::now();
 
             // Headers are recomputed for every hop: the cookie jar is
             // re-evaluated for the (possibly redirected) origin, and a Digest
@@ -169,6 +177,7 @@ impl ApiClient {
                     }
                 }
             }
+            timings.prepare_ms += elapsed_ms(prepare_started);
 
             let sent = match tokio::time::timeout(
                 remaining,
@@ -178,13 +187,21 @@ impl ApiClient {
                     spec.settings.timeout(),
                     &spec.settings.http_version,
                     spec.settings.verify_tls,
+                    &mut timings,
                 ),
             )
             .await
             {
                 Ok(Ok(sent)) => sent,
                 Ok(Err(error)) => {
-                    return self.failure(hop.url, redirects, started, redirect_set_cookies, error);
+                    return self.failure(
+                        hop.url,
+                        redirects,
+                        started,
+                        redirect_set_cookies,
+                        timings,
+                        error,
+                    );
                 }
                 Err(_) => {
                     return self.failure(
@@ -192,6 +209,7 @@ impl ApiClient {
                         redirects,
                         started,
                         redirect_set_cookies,
+                        timings,
                         anyhow!("request timed out after {} ms", spec.settings.timeout_ms),
                     );
                 }
@@ -208,8 +226,14 @@ impl ApiClient {
             if sent.status == 401 {
                 if let RequestAuth::Digest { username, password } = &spec.auth {
                     if digest_retried {
-                        let mut response =
-                            self.success(sent, hop.url, redirects, started, redirect_set_cookies);
+                        let mut response = self.success(
+                            sent,
+                            hop.url,
+                            redirects,
+                            started,
+                            redirect_set_cookies,
+                            timings.clone(),
+                        );
                         response.error = Some(
                             "digest authentication failed: the origin returned 401 after the \
                              authenticated retry; check the username and password"
@@ -233,6 +257,7 @@ impl ApiClient {
                                 redirects,
                                 started,
                                 redirect_set_cookies,
+                                timings.clone(),
                             );
                             response.error = Some(format!("digest authentication failed: {error}"));
                             return response;
@@ -242,10 +267,24 @@ impl ApiClient {
             }
 
             let Some(location) = redirect_location_for(sent.status, &sent.headers) else {
-                return self.success(sent, hop.url, redirects, started, redirect_set_cookies);
+                return self.success(
+                    sent,
+                    hop.url,
+                    redirects,
+                    started,
+                    redirect_set_cookies,
+                    timings.clone(),
+                );
             };
             if !spec.settings.follow_redirects {
-                return self.success(sent, hop.url, redirects, started, redirect_set_cookies);
+                return self.success(
+                    sent,
+                    hop.url,
+                    redirects,
+                    started,
+                    redirect_set_cookies,
+                    timings.clone(),
+                );
             }
             if redirects as usize >= spec.settings.max_redirects {
                 let current = hop.url.clone();
@@ -254,6 +293,7 @@ impl ApiClient {
                     redirects,
                     started,
                     redirect_set_cookies,
+                    timings,
                     anyhow!(
                         "exceeded {} redirects (last {} -> {})",
                         spec.settings.max_redirects,
@@ -265,7 +305,14 @@ impl ApiClient {
             if hop.follow(sent.status, &location).is_none() {
                 // Unresolvable or non-HTTP target: surface the redirect as the
                 // final response, like replay.
-                return self.success(sent, hop.url, redirects, started, redirect_set_cookies);
+                return self.success(
+                    sent,
+                    hop.url,
+                    redirects,
+                    started,
+                    redirect_set_cookies,
+                    timings.clone(),
+                );
             }
             // The hop's Set-Cookie values are kept separately from the final
             // response headers so cookie-token detection sees redirect logins.
@@ -284,13 +331,16 @@ impl ApiClient {
         redirects: u32,
         started: Instant,
         redirect_set_cookies: Vec<(String, String)>,
+        mut timings: ApiTimings,
     ) -> ApiResponse {
+        let process_started = Instant::now();
         let error = sent.truncated.then(|| {
             format!(
                 "response body exceeded the {} byte limit and was truncated",
                 self.max_response_bytes
             )
         });
+        timings.process_ms += elapsed_ms(process_started);
         ApiResponse {
             status: sent.status,
             headers: sent.headers,
@@ -302,6 +352,7 @@ impl ApiClient {
             protocol: sent.protocol.to_string(),
             error,
             redirect_set_cookies,
+            timings,
         }
     }
 
@@ -311,8 +362,12 @@ impl ApiClient {
         redirects: u32,
         started: Instant,
         redirect_set_cookies: Vec<(String, String)>,
+        mut timings: ApiTimings,
         error: anyhow::Error,
     ) -> ApiResponse {
+        let process_started = Instant::now();
+        let message = format!("{error:#}");
+        timings.process_ms += elapsed_ms(process_started);
         ApiResponse {
             status: 0,
             headers: Vec::new(),
@@ -322,9 +377,42 @@ impl ApiClient {
             final_url,
             redirect_count: redirects,
             protocol: String::new(),
-            error: Some(format!("{error:#}")),
+            error: Some(message),
             redirect_set_cookies,
+            timings,
         }
+    }
+
+    fn cached_certificate(&self, key: &UpstreamKey) -> ConnectTimings {
+        let cache = self.cert_cache.lock().expect("cert cache mutex");
+        cache
+            .get(key)
+            .map(|entry| ConnectTimings {
+                certificate_cn: entry.certificate_cn.clone(),
+                certificate_issuer_cn: entry.certificate_issuer_cn.clone(),
+                certificate_valid_until: entry.certificate_valid_until.clone(),
+                ..Default::default()
+            })
+            .unwrap_or_default()
+    }
+
+    fn remember_certificate(&self, key: &UpstreamKey, timing: &ConnectTimings) {
+        if timing.certificate_cn.is_none()
+            && timing.certificate_issuer_cn.is_none()
+            && timing.certificate_valid_until.is_none()
+        {
+            return;
+        }
+        let mut cache = self.cert_cache.lock().expect("cert cache mutex");
+        cache.insert(
+            key.clone(),
+            ConnectTimings {
+                certificate_cn: timing.certificate_cn.clone(),
+                certificate_issuer_cn: timing.certificate_issuer_cn.clone(),
+                certificate_valid_until: timing.certificate_valid_until.clone(),
+                ..Default::default()
+            },
+        );
     }
 
     /// Drop the API cookie jar context for a collection/environment id.
@@ -935,6 +1023,7 @@ impl ApiClient {
         timeout: Duration,
         http_version: &str,
         verify_tls: bool,
+        timings: &mut ApiTimings,
     ) -> Result<SentResponse> {
         let target = split_target(&hop.url)?;
         if !target.tls && matches!(http_version, "h2" | "h3") {
@@ -950,6 +1039,7 @@ impl ApiClient {
                     timeout,
                     TimeoutTarget::H1,
                     verify_tls,
+                    timings,
                 )
                 .await
             }
@@ -961,12 +1051,13 @@ impl ApiClient {
                     timeout,
                     TimeoutTarget::H2,
                     verify_tls,
+                    timings,
                 )
                 .await
             }
             "h3" => {
                 let Some(response) = self
-                    .try_h3(hop, headers, &target, timeout, verify_tls)
+                    .try_h3(hop, headers, &target, timeout, verify_tls, timings)
                     .await?
                 else {
                     bail!(
@@ -979,12 +1070,14 @@ impl ApiClient {
             }
             _ => {
                 if target.tls {
+                    let h3_probe_started = Instant::now();
                     if let Some(response) = self
-                        .try_h3(hop, headers, &target, timeout, verify_tls)
+                        .try_h3(hop, headers, &target, timeout, verify_tls, timings)
                         .await?
                     {
                         return Ok(response);
                     }
+                    timings.socket_ms += elapsed_ms(h3_probe_started);
                 }
                 self.send_tcp(
                     hop,
@@ -993,6 +1086,7 @@ impl ApiClient {
                     timeout,
                     TimeoutTarget::Auto,
                     verify_tls,
+                    timings,
                 )
                 .await
             }
@@ -1008,6 +1102,7 @@ impl ApiClient {
         timeout: Duration,
         mode: TimeoutTarget,
         verify_tls: bool,
+        timings: &mut ApiTimings,
     ) -> Result<SentResponse> {
         let key = UpstreamKey {
             tls: target.tls,
@@ -1020,11 +1115,21 @@ impl ApiClient {
         } else {
             &[b"http/1.1"]
         };
+        let setup_started = Instant::now();
         let tls_config = Arc::new(self.tls_config(alpn, verify_tls)?);
+        timings.socket_ms += elapsed_ms(setup_started);
 
         if target.tls && allow_h2 {
-            if let Some(sender) = self.pool.h2(&key) {
-                match self.send_h2(&sender, hop, headers, target, timeout).await? {
+            let pool_started = Instant::now();
+            let pooled = self.pool.h2(&key);
+            timings.socket_ms += elapsed_ms(pool_started);
+            if let Some(sender) = pooled {
+                let cached = self.cached_certificate(&key);
+                timings.add_connect(&cached);
+                match self
+                    .send_h2(&sender, hop, headers, target, timeout, timings)
+                    .await?
+                {
                     Some(response) => return Ok(response),
                     // Nothing was sent; the pooled connection died while idle.
                     None => self.pool.evict_h2(&key),
@@ -1032,17 +1137,25 @@ impl ApiClient {
             }
         }
 
-        let negotiated = tokio::time::timeout(
+        let (negotiated, connect_timings) = tokio::time::timeout(
             timeout,
-            proxy::connect_negotiated(&target.host, target.port, target.tls, allow_h2, &tls_config),
+            proxy::connect_negotiated_timed(
+                &target.host,
+                target.port,
+                target.tls,
+                allow_h2,
+                &tls_config,
+            ),
         )
         .await
         .map_err(|_| anyhow!("upstream connect timed out"))??;
+        timings.add_connect(&connect_timings);
+        self.remember_certificate(&key, &connect_timings);
 
         match negotiated {
             Negotiated::H2(sender) => {
                 self.pool.put_h2(key, sender.clone());
-                self.send_h2(&sender, hop, headers, target, timeout)
+                self.send_h2(&sender, hop, headers, target, timeout, timings)
                     .await?
                     .ok_or_else(|| anyhow!("h2 connection unavailable"))
             }
@@ -1054,7 +1167,8 @@ impl ApiClient {
                         target.port
                     );
                 }
-                self.send_h1(upstream, hop, headers, target, timeout).await
+                self.send_h1(upstream, hop, headers, target, timeout, timings)
+                    .await
             }
         }
     }
@@ -1066,14 +1180,18 @@ impl ApiClient {
         headers: &[(String, String)],
         target: &Target,
         timeout: Duration,
+        timings: &mut ApiTimings,
     ) -> Result<Option<SentResponse>> {
+        let ttfb_started = Instant::now();
         let Some(pending) = self
             .send_h2_pending(sender, hop, headers, target, timeout)
             .await?
         else {
             return Ok(None);
         };
-        Ok(Some(self.read_h2_response(pending, timeout).await?))
+        timings.ttfb_ms += elapsed_ms(ttfb_started);
+        let response = self.read_h2_response(pending, timeout, timings).await?;
+        Ok(Some(response))
     }
 
     /// Send one h2 request and stop at the response headers, leaving the body
@@ -1109,8 +1227,10 @@ impl ApiClient {
         headers: &[(String, String)],
         target: &Target,
         timeout: Duration,
+        timings: &mut ApiTimings,
     ) -> Result<SentResponse> {
         let head = build_h1_head(hop, headers, target);
+        let ttfb_started = Instant::now();
         let mut stream = upstream;
         tokio::time::timeout(timeout, async {
             stream.write_all(head.as_bytes()).await?;
@@ -1126,7 +1246,13 @@ impl ApiClient {
         let mut reader = FramedReader::new(stream, Vec::new());
         tokio::time::timeout(
             timeout,
-            read_h1_response(&mut reader, &hop.method, self.max_response_bytes),
+            read_h1_response(
+                &mut reader,
+                &hop.method,
+                self.max_response_bytes,
+                timings,
+                ttfb_started,
+            ),
         )
         .await
         .map_err(|_| anyhow!("upstream response timed out"))?
@@ -1141,6 +1267,7 @@ impl ApiClient {
         target: &Target,
         timeout: Duration,
         verify_tls: bool,
+        timings: &mut ApiTimings,
     ) -> Result<Option<SentResponse>> {
         if !target.tls {
             return Ok(None);
@@ -1154,6 +1281,7 @@ impl ApiClient {
         let tls_config = self.tls_config(&[b"h3"], verify_tls)?;
 
         for candidate in targets {
+            let ttfb_started = Instant::now();
             let pending = self
                 .pool
                 .h3()
@@ -1176,7 +1304,9 @@ impl ApiClient {
                 .await;
             match pending {
                 Ok(Some(pending)) => {
-                    return Ok(Some(self.read_h3_response(pending, timeout).await?));
+                    timings.ttfb_ms += elapsed_ms(ttfb_started);
+                    let response = self.read_h3_response(pending, timeout, timings).await?;
+                    return Ok(Some(response));
                 }
                 Ok(None) => {
                     self.pool
@@ -1193,7 +1323,9 @@ impl ApiClient {
         &self,
         pending: h2_upstream::PendingResponse,
         timeout: Duration,
+        timings: &mut ApiTimings,
     ) -> Result<SentResponse> {
+        let download_started = Instant::now();
         let status = pending.status;
         let headers = pending.headers;
         let mut stream = pending.body;
@@ -1234,7 +1366,10 @@ impl ApiClient {
         } else {
             h2_upstream::read_trailers(&mut stream).await?
         };
+        timings.download_ms += elapsed_ms(download_started);
+        let process_started = Instant::now();
         let (body, decoded_truncated) = decode_body(body, &headers, self.max_response_bytes);
+        timings.process_ms += elapsed_ms(process_started);
         truncated |= decoded_truncated;
         Ok(SentResponse {
             status,
@@ -1250,7 +1385,9 @@ impl ApiClient {
         &self,
         pending: h3_upstream::PendingResponse,
         timeout: Duration,
+        timings: &mut ApiTimings,
     ) -> Result<SentResponse> {
+        let download_started = Instant::now();
         let status = pending.status;
         let headers = pending.headers;
         let mut stream = pending.body;
@@ -1287,7 +1424,10 @@ impl ApiClient {
         } else {
             h3_upstream::read_trailers(&mut stream).await?
         };
+        timings.download_ms += elapsed_ms(download_started);
+        let process_started = Instant::now();
         let (body, decoded_truncated) = decode_body(body, &headers, self.max_response_bytes);
+        timings.process_ms += elapsed_ms(process_started);
         truncated |= decoded_truncated;
         Ok(SentResponse {
             status,
@@ -1436,6 +1576,40 @@ impl RequestSettings {
     }
 }
 
+/// Measured phase timings and TLS certificate metadata for one API send.
+#[derive(Debug, Clone, Default)]
+pub struct ApiTimings {
+    pub prepare_ms: f64,
+    pub socket_ms: f64,
+    pub dns_ms: f64,
+    pub tcp_ms: f64,
+    pub tls_ms: f64,
+    pub ttfb_ms: f64,
+    pub download_ms: f64,
+    pub process_ms: f64,
+    pub certificate_cn: Option<String>,
+    pub certificate_issuer_cn: Option<String>,
+    pub certificate_valid_until: Option<String>,
+}
+
+impl ApiTimings {
+    fn add_connect(&mut self, timing: &ConnectTimings) {
+        self.dns_ms += timing.dns_ms;
+        self.tcp_ms += timing.tcp_ms;
+        self.tls_ms += timing.tls_ms;
+        self.socket_ms += timing.socket_ms;
+        if timing.certificate_cn.is_some() {
+            self.certificate_cn = timing.certificate_cn.clone();
+        }
+        if timing.certificate_issuer_cn.is_some() {
+            self.certificate_issuer_cn = timing.certificate_issuer_cn.clone();
+        }
+        if timing.certificate_valid_until.is_some() {
+            self.certificate_valid_until = timing.certificate_valid_until.clone();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ApiResponse {
     pub status: u16,
@@ -1451,6 +1625,7 @@ pub struct ApiResponse {
     /// Raw `Set-Cookie` headers from intermediate redirect responses, in the
     /// order they were followed. The final response's headers are in `headers`.
     pub redirect_set_cookies: Vec<(String, String)>,
+    pub timings: ApiTimings,
 }
 
 impl ApiResponse {
@@ -2444,6 +2619,8 @@ async fn read_h1_response<U: AsyncRead + Unpin>(
     reader: &mut FramedReader<U>,
     method: &str,
     cap: usize,
+    timings: &mut ApiTimings,
+    ttfb_started: Instant,
 ) -> Result<SentResponse> {
     let (status, headers) = loop {
         let mut lines = Vec::new();
@@ -2481,6 +2658,8 @@ async fn read_h1_response<U: AsyncRead + Unpin>(
         break (status, headers);
     };
 
+    timings.ttfb_ms += elapsed_ms(ttfb_started);
+    let download_started = Instant::now();
     let no_body = method.eq_ignore_ascii_case("HEAD")
         || (100..200).contains(&status)
         || status == 204
@@ -2584,7 +2763,10 @@ async fn read_h1_response<U: AsyncRead + Unpin>(
         }
     }
 
+    timings.download_ms += elapsed_ms(download_started);
+    let process_started = Instant::now();
     let (body, decoded_truncated) = decode_body(body, &headers, cap);
+    timings.process_ms += elapsed_ms(process_started);
     truncated |= decoded_truncated;
     Ok(SentResponse {
         status,

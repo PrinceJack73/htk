@@ -2466,12 +2466,14 @@ impl CaptureService for Daemon {
         }
         let parse_document = document.clone();
         let max_body_bytes = self.api_client.max_body_bytes();
+        let parse_started = std::time::Instant::now();
         let spec = tokio::task::spawn_blocking(move || {
             RequestSpec::parse_with_limits(&parse_document, max_body_bytes)
         })
         .await
         .map_err(|error| Status::internal(format!("request parse task failed: {error}")))?
         .map_err(|error| Status::invalid_argument(format!("invalid request spec: {error:#}")))?;
+        let parse_ms = parse_started.elapsed().as_secs_f64() * 1000.0;
 
         let started_at_unix_ms = chrono::Utc::now().timestamp_millis();
         let response = self.api_client.send(&spec).await;
@@ -2500,6 +2502,17 @@ impl CaptureService for Daemon {
             protocol: response.protocol,
             error: response.error.unwrap_or_default(),
             redirect_set_cookies: to_proto_headers(&response.redirect_set_cookies),
+            prepare_ms: response.timings.prepare_ms + parse_ms,
+            socket_ms: response.timings.socket_ms,
+            dns_ms: response.timings.dns_ms,
+            tcp_ms: response.timings.tcp_ms,
+            tls_ms: response.timings.tls_ms,
+            ttfb_ms: response.timings.ttfb_ms,
+            download_ms: response.timings.download_ms,
+            process_ms: response.timings.process_ms,
+            certificate_cn: response.timings.certificate_cn.unwrap_or_default(),
+            certificate_issuer_cn: response.timings.certificate_issuer_cn.unwrap_or_default(),
+            certificate_valid_until: response.timings.certificate_valid_until.unwrap_or_default(),
         }))
     }
 

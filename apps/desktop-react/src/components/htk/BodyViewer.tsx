@@ -1150,7 +1150,7 @@ export function BodyViewer({
               value={format}
               onChange={(value) => {
                 setFormat(value as 'auto' | ResponseTextFormat);
-                setMarkupPreview(false);
+                setMarkupPreview(value === 'markdown');
               }}
               options={formatOptions}
               className="h-6 w-[122px] shrink-0 px-1.5 font-mono text-[10px] text-[var(--htk-text-secondary)]"

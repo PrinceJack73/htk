@@ -5,6 +5,7 @@ import {
   apiResponseSizes,
   exchangeSizes,
   responseTimingPhases,
+  totalTimingMs,
 } from './response-insights';
 
 function row(): ExchangeRow {
@@ -107,5 +108,11 @@ describe('response insights', () => {
       downloadMs: 10,
     });
     expect(detailed.find((p) => p.id === 'ttfb')?.ms).toBe(40);
+    expect(totalTimingMs({ prepareMs: 1, ttfbMs: 2.5, downloadMs: 0.5 }, 99)).toBe(4);
+    expect(totalTimingMs({ tcpMs: 10, ttfbMs: 5 }, 99)).toBe(15);
+    expect(
+      responseTimingPhases(25, { tcpMs: 10, ttfbMs: 15 }).find((p) => p.id === 'connect')?.ms,
+    ).toBe(10);
+    expect(totalTimingMs(undefined, 45)).toBe(45);
   });
 });

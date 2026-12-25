@@ -8,6 +8,7 @@ pub mod api_cookie;
 pub mod api_digest;
 pub mod api_runner;
 pub mod api_store;
+pub(crate) mod api_timing;
 pub mod bench;
 pub mod ca;
 pub mod capture;

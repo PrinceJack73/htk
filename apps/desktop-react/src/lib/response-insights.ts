@@ -17,7 +17,9 @@ export interface ResponseTimingInput {
   prepareMs?: number;
   socketMs?: number;
   dnsMs?: number;
+  /** TCP connect duration. API responses use `tcpMs`; captures use `connectMs`. */
   connectMs?: number;
+  tcpMs?: number;
   tlsMs?: number;
   ttfbMs?: number;
   downloadMs?: number;
@@ -182,7 +184,7 @@ export function responseTimingPhases(
     prepare: positiveTiming(source.prepareMs),
     socket: positiveTiming(source.socketMs),
     dns: positiveTiming(source.dnsMs),
-    connect: positiveTiming(source.connectMs),
+    connect: positiveTiming(source.connectMs ?? source.tcpMs),
     tls: positiveTiming(source.tlsMs),
     ttfb: positiveTiming(source.ttfbMs),
     download: positiveTiming(source.downloadMs),
@@ -215,6 +217,23 @@ export function hasReportedTiming(timing?: ResponseTimingInput): boolean {
   return Object.values(timing).some(
     (value) => typeof value === 'number' && Number.isFinite(value) && value > 0,
   );
+}
+
+export function totalTimingMs(
+  timing: ResponseTimingInput | undefined,
+  fallbackMs: number,
+): number {
+  if (!timing) return positiveTiming(fallbackMs);
+  const sum =
+    positiveTiming(timing.prepareMs) +
+    positiveTiming(timing.socketMs) +
+    positiveTiming(timing.dnsMs) +
+    positiveTiming(timing.connectMs ?? timing.tcpMs) +
+    positiveTiming(timing.tlsMs) +
+    positiveTiming(timing.ttfbMs) +
+    positiveTiming(timing.downloadMs) +
+    positiveTiming(timing.processMs);
+  return sum > 0 ? sum : positiveTiming(fallbackMs);
 }
 
 export function exchangeTiming(row: ExchangeRow): ResponseTimingInput {

@@ -237,6 +237,15 @@ function normalizeCaptureEvent(raw: any): CaptureEvent {
 }
 
 function normalizeApiSendResponse(raw: any): ApiSendResponse {
+  const num = (camel: string, snake: string): number =>
+    Number(raw?.[camel] ?? raw?.[snake] ?? 0);
+  const certificateCn = String(raw?.certificateCn ?? raw?.certificate_cn ?? '');
+  const certificateIssuerCn = String(
+    raw?.certificateIssuerCn ?? raw?.certificate_issuer_cn ?? '',
+  );
+  const certificateValidUntil = String(
+    raw?.certificateValidUntil ?? raw?.certificate_valid_until ?? '',
+  );
   return {
     status: Number(raw?.status ?? 0),
     headers: normalizeHeaders(raw?.headers),
@@ -248,6 +257,21 @@ function normalizeApiSendResponse(raw: any): ApiSendResponse {
     protocol: String(raw?.protocol ?? ''),
     error: String(raw?.error ?? ''),
     redirectSetCookies: normalizeHeaders(raw?.redirectSetCookies),
+    timings: {
+      prepareMs: num('prepareMs', 'prepare_ms'),
+      socketMs: num('socketMs', 'socket_ms'),
+      dnsMs: num('dnsMs', 'dns_ms'),
+      tcpMs: num('tcpMs', 'tcp_ms'),
+      tlsMs: num('tlsMs', 'tls_ms'),
+      ttfbMs: num('ttfbMs', 'ttfb_ms'),
+      downloadMs: num('downloadMs', 'download_ms'),
+      processMs: num('processMs', 'process_ms'),
+    },
+    certificate: {
+      cn: certificateCn,
+      issuerCn: certificateIssuerCn,
+      validUntil: certificateValidUntil,
+    },
   };
 }
 

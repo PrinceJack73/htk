@@ -767,6 +767,20 @@ message ApiSendResponse {
   // Raw Set-Cookie headers from intermediate redirect responses, in hop
   // order. The final response's headers stay in `headers`. Additive.
   repeated Header redirect_set_cookies = 10;
+  // Measured client-side phases in milliseconds. Zero means the phase was not
+  // measured for this response (e.g. a reused connection skips DNS/TCP/TLS).
+  double prepare_ms = 11;
+  double socket_ms = 12;
+  double dns_ms = 13;
+  double tcp_ms = 14;
+  double tls_ms = 15;
+  double ttfb_ms = 16;
+  double download_ms = 17;
+  double process_ms = 18;
+  // Leaf TLS certificate metadata when the connection negotiated TLS.
+  string certificate_cn = 19;
+  string certificate_issuer_cn = 20;
+  string certificate_valid_until = 21;
 }
 
 // One event in a server-streamed API response. `kind` is one of `headers`,

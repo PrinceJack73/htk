@@ -26,7 +26,7 @@ import { cn } from '@/lib/utils';
 import { Button, IconButton, Notice, UnderlineTabs } from './ui';
 import { SessionPanel } from './SessionPanel';
 import { GraphqlResponseSummary } from './GraphqlResponseSummary';
-import { apiResponseSizes } from '@/lib/response-insights';
+import { apiResponseSizes, totalTimingMs } from '@/lib/response-insights';
 
 type ResponseTab = 'body' | 'headers' | 'trailers';
 
@@ -167,6 +167,8 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
             </span>
             <TimingHover
               totalMs={response.durationMs}
+              timing={response.timings}
+              certificate={response.certificate}
               className="font-mono text-[11px] text-[var(--htk-text-secondary)]"
             >
               {formatDuration(response.durationMs)}

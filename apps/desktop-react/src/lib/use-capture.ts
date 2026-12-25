@@ -258,11 +258,23 @@ export function useCaptureWorkspace(daemon: DaemonState | null): CaptureWorkspac
               responseBody: completed.responseBody ?? existing.responseBody,
               trailers: completed.trailers ?? existing.trailers,
               requestTrailers: completed.requestTrailers ?? existing.requestTrailers,
-              ...(completed.timing?.dnsMs ? { dnsMs: completed.timing.dnsMs } : {}),
-              ...(completed.timing?.connectMs ? { connectMs: completed.timing.connectMs } : {}),
-              ...(completed.timing?.tlsMs ? { tlsMs: completed.timing.tlsMs } : {}),
-              ...(completed.timing?.ttfbMs ? { ttfbMs: completed.timing.ttfbMs } : {}),
-              ...(completed.timing?.downloadMs ? { downloadMs: completed.timing.downloadMs } : {}),
+              ...(completed.timing &&
+              ((completed.timing.dnsMs ?? 0) > 0 ||
+                (completed.timing.connectMs ?? 0) > 0 ||
+                (completed.timing.tlsMs ?? 0) > 0 ||
+                (completed.timing.downloadMs ?? 0) > 0)
+                ? {
+                    ...(completed.timing.dnsMs ? { dnsMs: completed.timing.dnsMs } : {}),
+                    ...(completed.timing.connectMs
+                      ? { connectMs: completed.timing.connectMs }
+                      : {}),
+                    ...(completed.timing.tlsMs ? { tlsMs: completed.timing.tlsMs } : {}),
+                    ...(completed.timing.ttfbMs ? { ttfbMs: completed.timing.ttfbMs } : {}),
+                    ...(completed.timing.downloadMs
+                      ? { downloadMs: completed.timing.downloadMs }
+                      : {}),
+                  }
+                : {}),
             }),
           );
           scheduleFlush();

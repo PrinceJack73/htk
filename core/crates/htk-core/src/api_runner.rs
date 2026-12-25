@@ -4440,6 +4440,7 @@ mod tests {
             protocol: "h1".to_string(),
             error: None,
             redirect_set_cookies: Vec::new(),
+            timings: Default::default(),
         };
         let assertions = vec![
             Assertion {
@@ -4559,6 +4560,7 @@ mod tests {
             protocol: String::new(),
             error: None,
             redirect_set_cookies: Vec::new(),
+            timings: Default::default(),
         };
         let assertions: Vec<Assertion> = (0..(MAX_ASSERTIONS + 1))
             .map(|index| Assertion {

@@ -25,6 +25,7 @@ use tracing::{debug, info, warn};
 pub(crate) mod h2_server;
 
 use crate::{
+    api_timing::{certificate_der_info, elapsed_ms, ConnectTimings},
     ca::{client_config, Ca},
     capture::{CaptureBus, Exchange, SseCapture},
     h2_upstream, h3_upstream,
@@ -3428,24 +3429,47 @@ pub(crate) async fn connect_negotiated(
     allow_h2: bool,
     origin_tls: &Arc<rustls::ClientConfig>,
 ) -> Result<Negotiated> {
+    connect_negotiated_timed(host, port, tls, allow_h2, origin_tls)
+        .await
+        .map(|(negotiated, _)| negotiated)
+}
+
+/// Timed variant of [`connect_negotiated`] used by the API client so response
+/// timing tooltips reflect real DNS/TCP/TLS phases and certificate metadata.
+pub(crate) async fn connect_negotiated_timed(
+    host: &str,
+    port: u16,
+    tls: bool,
+    allow_h2: bool,
+    origin_tls: &Arc<rustls::ClientConfig>,
+) -> Result<(Negotiated, ConnectTimings)> {
     if !tls || !allow_h2 {
-        return Ok(Negotiated::H1(
-            connect_stream(host, port, tls, origin_tls).await?,
-        ));
+        let (upstream, timings) = connect_stream_timed(host, port, tls, origin_tls).await?;
+        return Ok((Negotiated::H1(upstream), timings));
     }
 
-    let tcp = connect_upstream(host, port).await?;
+    let (tcp, mut timings) = connect_upstream_timed(host, port).await?;
     let _ = tcp.set_nodelay(true);
     let connector = TlsConnector::from(Arc::clone(origin_tls));
     let name = ServerName::try_from(host.to_string())
         .map_err(|_| anyhow!("invalid TLS server name {host}"))?;
+    let tls_started = Instant::now();
     let stream = connector
         .connect(name, tcp)
         .await
         .with_context(|| format!("TLS connect to {host}"))?;
+    timings.tls_ms = elapsed_ms(tls_started);
+    if let Some(der) = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+    {
+        timings.add(&certificate_der_info(der.as_ref()));
+    }
 
     if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
-        return Ok(Negotiated::H1(Upstream::Tls(Box::new(stream))));
+        return Ok((Negotiated::H1(Upstream::Tls(Box::new(stream))), timings));
     }
 
     let mut builder = h2::client::Builder::new();
@@ -3455,27 +3479,27 @@ pub(crate) async fn connect_negotiated(
     // frame-by-frame flow control.
     builder.initial_window_size(1024 * 1024);
     builder.initial_connection_window_size(4 * 1024 * 1024);
+    let h2_started = Instant::now();
     let (sender, connection) = builder
         .handshake(stream)
         .await
         .context("h2 upstream handshake")?;
+    timings.socket_ms += elapsed_ms(h2_started);
     tokio::spawn(async move {
         if let Err(error) = connection.await {
             debug!(%error, "h2 upstream connection closed");
         }
     });
-    Ok(Negotiated::H2(sender))
+    Ok((Negotiated::H2(sender), timings))
 }
 
-/// HTTP/1.1-only connection, used for WebSocket upgrades and after an h2
-/// negotiation failure.
-async fn connect_stream(
+async fn connect_stream_timed(
     host: &str,
     port: u16,
     tls: bool,
     origin_tls: &Arc<rustls::ClientConfig>,
-) -> Result<Upstream> {
-    let tcp = connect_upstream(host, port).await?;
+) -> Result<(Upstream, ConnectTimings)> {
+    let (tcp, mut timings) = connect_upstream_timed(host, port).await?;
     let _ = tcp.set_nodelay(true);
     if tls {
         let mut config = (**origin_tls).clone();
@@ -3483,13 +3507,23 @@ async fn connect_stream(
         let connector = TlsConnector::from(Arc::new(config));
         let name = ServerName::try_from(host.to_string())
             .map_err(|_| anyhow!("invalid TLS server name {host}"))?;
+        let tls_started = Instant::now();
         let upstream = connector
             .connect(name, tcp)
             .await
             .with_context(|| format!("TLS connect to {host}"))?;
-        Ok(Upstream::Tls(Box::new(upstream)))
+        timings.tls_ms = elapsed_ms(tls_started);
+        if let Some(der) = upstream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|chain| chain.first())
+        {
+            timings.add(&certificate_der_info(der.as_ref()));
+        }
+        Ok((Upstream::Tls(Box::new(upstream)), timings))
     } else {
-        Ok(Upstream::Plain(tcp))
+        Ok((Upstream::Plain(tcp), timings))
     }
 }
 
@@ -3978,22 +4012,34 @@ pub(crate) fn host_authority(host: &str, port: u16, default_port: u16) -> String
 }
 
 /// Connect with per-address timeouts so a black-holed IPv6 route cannot stall
-/// the whole exchange.
-async fn connect_upstream(host: &str, port: u16) -> Result<TcpStream> {
+/// the whole exchange. Returns measured DNS and TCP durations.
+async fn connect_upstream_timed(host: &str, port: u16) -> Result<(TcpStream, ConnectTimings)> {
+    let dns_started = Instant::now();
     let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .with_context(|| format!("resolve {host}"))?
         .collect();
+    let dns_ms = elapsed_ms(dns_started);
     // Prefer IPv4: broken IPv6 routes are common and each failed attempt
     // costs a full connect timeout.
     addrs.sort_by_key(|addr| !addr.is_ipv4());
     if addrs.is_empty() {
         bail!("no addresses for {host}");
     }
+    let tcp_started = Instant::now();
     let mut last: Option<anyhow::Error> = None;
     for addr in addrs {
         match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
-            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Ok(stream)) => {
+                return Ok((
+                    stream,
+                    ConnectTimings {
+                        dns_ms,
+                        tcp_ms: elapsed_ms(tcp_started),
+                        ..Default::default()
+                    },
+                ))
+            }
             Ok(Err(err)) => last = Some(err.into()),
             Err(_) => last = Some(anyhow!("connect to {addr} timed out")),
         }
