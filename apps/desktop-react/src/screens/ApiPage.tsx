@@ -6,7 +6,7 @@ import type { ApiWorkspace } from '@/lib/use-api';
 import { ApiDetailsDialog } from '@/components/api/ApiDetailsDialog';
 import { ApiSidebar } from '@/components/api/ApiSidebar';
 import { EnvironmentPanel } from '@/components/api/EnvironmentPanel';
-import { GrpcComposer } from '@/components/api/GrpcComposer';
+import { GrpcRequestWorkspace } from '@/components/api/GrpcRequestWorkspace';
 import { ImportDialog } from '@/components/api/ImportDialog';
 import { RequestBuilderPane } from '@/components/api/RequestBuilder';
 import { ResponsePane } from '@/components/api/ResponsePane';
@@ -111,7 +111,6 @@ export function ApiPage({
   const [exportOpen, setExportOpen] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [snippetsOpen, setSnippetsOpen] = useState(false);
-  const [grpcKind, setGrpcKind] = useState<'stream' | 'bidi' | null>(null);
 
   useEffect(() => {
     if (!notice) return;
@@ -136,23 +135,30 @@ export function ApiPage({
         onOpenImport={() => setImportOpen(true)}
         onOpenTeamBundle={() => setTeamOpen(true)}
         onOpenExport={() => setExportOpen(true)}
-        onOpenGrpcStream={() => setGrpcKind('stream')}
-        onOpenGrpcBidi={() => setGrpcKind('bidi')}
       />
       <Hairline vertical />
-      <div className="flex min-h-0 min-w-0 flex-col" style={{ flex: '6 1 0%' }}>
-        <RequestBuilderPane
-          workspace={workspace}
-          onOpenDetails={() => setDetailsOpen(true)}
-          onOpenSnippets={() => setSnippetsOpen(true)}
-          onOpenGrpcStream={() => setGrpcKind('stream')}
-          onOpenGrpcBidi={() => setGrpcKind('bidi')}
-        />
-      </div>
-      <Hairline vertical />
-      <div className="flex min-h-0 min-w-0 flex-col" style={{ flex: '5 1 0%' }}>
-        <ResponsePane workspace={workspace} />
-      </div>
+      {workspace.selectedRequest?.body.mode === 'grpc' ? (
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <GrpcRequestWorkspace
+            key={workspace.selectedRequest.id}
+            workspace={workspace}
+          />
+        </div>
+      ) : (
+        <>
+          <div className="flex min-h-0 min-w-0 flex-col" style={{ flex: '6 1 0%' }}>
+            <RequestBuilderPane
+              workspace={workspace}
+              onOpenDetails={() => setDetailsOpen(true)}
+              onOpenSnippets={() => setSnippetsOpen(true)}
+            />
+          </div>
+          <Hairline vertical />
+          <div className="flex min-h-0 min-w-0 flex-col" style={{ flex: '5 1 0%' }}>
+            <ResponsePane workspace={workspace} />
+          </div>
+        </>
+      )}
 
       {envOpen ? (
         <EnvironmentPanel workspace={workspace} onClose={() => setEnvOpen(false)} />
@@ -176,13 +182,6 @@ export function ApiPage({
         <SnippetsDialog
           workspace={workspace}
           onClose={() => setSnippetsOpen(false)}
-        />
-      ) : null}
-      {grpcKind ? (
-        <GrpcComposer
-          kind={grpcKind}
-          initialUrl={workspace.selectedRequest?.url ?? ''}
-          onClose={() => setGrpcKind(null)}
         />
       ) : null}
 

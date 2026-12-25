@@ -29,7 +29,8 @@ export type KeyValue = {
   secret?: boolean;
 };
 
-export type BodyMode = 'none' | 'raw' | 'json' | 'base64' | 'multipart' | 'graphql';
+export type BodyMode = 'none' | 'raw' | 'json' | 'base64' | 'multipart' | 'graphql' | 'grpc';
+export type GrpcCallMode = 'unary' | 'serverStreaming' | 'clientStreaming' | 'bidi';
 
 export interface MultipartFieldModel {
   id: string;
@@ -50,6 +51,13 @@ export interface RequestBodyModel {
   graphqlVariables: string;
   persistedQueryId: string;
   operationName: string;
+  grpcMode: GrpcCallMode;
+  grpcSchemaName: string;
+  grpcSchemaText: string;
+  grpcMessageName: string;
+  grpcMetadata: string;
+  grpcCompression: string;
+  grpcTransport: string;
 }
 
 export interface RequestSettingsModel {
@@ -535,6 +543,9 @@ export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyMo
     case 'graphql':
       mode = 'graphql';
       break;
+    case 'grpc':
+      mode = 'grpc';
+      break;
     default:
       warnings?.push(`Unsupported body mode "${modeText}"; kept as raw.`);
       mode = null;
@@ -581,6 +592,13 @@ export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyMo
   const multipart = list(map(raw.multipart)['fields'])
     .map(parseMultipartField)
     .filter((field): field is MultipartFieldModel => field !== null);
+  const grpcModeRaw = str(raw.grpc_mode, 'unary');
+  const grpcMode: GrpcCallMode =
+    grpcModeRaw === 'serverStreaming' ||
+    grpcModeRaw === 'clientStreaming' ||
+    grpcModeRaw === 'bidi'
+      ? grpcModeRaw
+      : 'unary';
   return {
     mode: mode ?? 'raw',
     text,
@@ -589,6 +607,13 @@ export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyMo
     graphqlVariables,
     persistedQueryId,
     operationName,
+    grpcMode,
+    grpcSchemaName: str(raw.grpc_schema_name),
+    grpcSchemaText: str(raw.grpc_schema),
+    grpcMessageName: str(raw.grpc_message),
+    grpcMetadata: str(raw.grpc_metadata),
+    grpcCompression: str(raw.grpc_compression, 'identity') || 'identity',
+    grpcTransport: str(raw.grpc_transport, 'auto') || 'auto',
   };
 }
 
@@ -598,6 +623,28 @@ function bodyToRaw(body: RequestBodyModel, previous: unknown): JsonMap {
   delete prev['graphql_variables'];
   delete prev['persisted_query_id'];
   delete prev['operation_name'];
+  delete prev['grpc_mode'];
+  delete prev['grpc_schema_name'];
+  delete prev['grpc_schema'];
+  delete prev['grpc_message'];
+  delete prev['grpc_metadata'];
+  delete prev['grpc_compression'];
+  delete prev['grpc_transport'];
+  if (body.mode === 'grpc') {
+    return {
+      ...prev,
+      mode: 'grpc',
+      text: body.text,
+      base64: body.base64,
+      grpc_mode: body.grpcMode,
+      grpc_schema_name: body.grpcSchemaName,
+      grpc_schema: body.grpcSchemaText,
+      grpc_message: body.grpcMessageName,
+      grpc_metadata: body.grpcMetadata,
+      grpc_compression: body.grpcCompression,
+      grpc_transport: body.grpcTransport,
+    };
+  }
   if (body.mode === 'multipart') {
     return {
       ...prev,
@@ -1232,25 +1279,33 @@ export function moveItemInCollection(
 
 export function makeNewRequest(
   name = 'New request',
-  options?: { graphql?: boolean; method?: string; url?: string },
+  options?: { graphql?: boolean; grpc?: boolean; method?: string; url?: string },
 ): RequestModel {
   const graphql = options?.graphql ?? false;
+  const grpc = options?.grpc ?? false;
   return {
     kind: 'request',
     id: newId('req'),
     name,
-    method: options?.method ?? (graphql ? 'POST' : 'GET'),
+    method: options?.method ?? (graphql || grpc ? 'POST' : 'GET'),
     url: options?.url ?? '',
     headers: [],
     params: [],
     body: {
-      mode: graphql ? 'graphql' : 'none',
-      text: graphql ? 'query MyQuery {\n  \n}' : '',
+      mode: grpc ? 'grpc' : graphql ? 'graphql' : 'none',
+      text: grpc ? '{}' : graphql ? 'query MyQuery {\n  \n}' : '',
       base64: '',
       multipart: [],
       graphqlVariables: graphql ? '{}' : '',
       persistedQueryId: '',
       operationName: graphql ? 'MyQuery' : '',
+      grpcMode: 'unary',
+      grpcSchemaName: '',
+      grpcSchemaText: '',
+      grpcMessageName: '',
+      grpcMetadata: '',
+      grpcCompression: 'identity',
+      grpcTransport: 'auto',
     },
     settings: {
       timeoutMs: 30000,
@@ -1289,8 +1344,9 @@ export function addRequestToCollection(
   name = 'New request',
   graphql = false,
   parentFolderId?: string | null,
+  grpc = false,
 ): { collection: CollectionModel; request: RequestModel } {
-  const request = makeNewRequest(name, { graphql });
+  const request = makeNewRequest(name, { graphql, grpc });
   return {
     collection: addItemToCollection(collection, request, parentFolderId),
     request,

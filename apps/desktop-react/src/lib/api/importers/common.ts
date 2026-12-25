@@ -125,6 +125,13 @@ export function bodyNone(): RequestBodyModel {
     graphqlVariables: '',
     persistedQueryId: '',
     operationName: '',
+    grpcMode: 'unary',
+    grpcSchemaName: '',
+    grpcSchemaText: '',
+    grpcMessageName: '',
+    grpcMetadata: '',
+    grpcCompression: 'identity',
+    grpcTransport: 'auto',
   };
 }
 

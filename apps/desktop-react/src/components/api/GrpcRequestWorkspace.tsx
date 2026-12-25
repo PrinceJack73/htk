@@ -3,13 +3,14 @@ import {
   CheckCircle2,
   FileCode2,
   FolderOpen,
-  Play,
   RefreshCw,
   Send,
   Square,
   XCircle,
 } from 'lucide-react';
 import type { ApiStreamEnvelope, ApiStreamEventRow } from '@shared/contract';
+import type { ApiWorkspace } from '@/lib/use-api';
+import type { GrpcCallMode, RequestBodyModel } from '@/lib/api-model';
 import {
   GrpcFrameCodec,
   ProtoDecodeException,
@@ -28,38 +29,12 @@ import {
 import { base64ToBytes, bytesToBase64, bytesToUtf8 } from '@/lib/api/encoding';
 import { CodeEditor } from '@/components/htk/CodeEditor';
 import { cn } from '@/lib/utils';
-import { Button, IconButton, Input, Label, Modal, Notice, Segmented, Select } from './ui';
-
-const PROTO_STORAGE_KEY = 'htk.grpc.proto-schema.v1';
+import { Button, Input, Label, Modal, Notice, Segmented, Select } from './ui';
 
 interface StoredProto {
   sourceName: string;
   text: string;
   message: string;
-}
-
-function loadStoredProto(): StoredProto | null {
-  try {
-    const raw = window.localStorage.getItem(PROTO_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StoredProto>;
-    if (typeof parsed.text !== 'string' || !parsed.text.trim()) return null;
-    return {
-      sourceName: typeof parsed.sourceName === 'string' ? parsed.sourceName : 'schema.proto',
-      text: parsed.text,
-      message: typeof parsed.message === 'string' ? parsed.message : '',
-    };
-  } catch {
-    return null;
-  }
-}
-
-function saveStoredProto(value: StoredProto) {
-  try {
-    window.localStorage.setItem(PROTO_STORAGE_KEY, JSON.stringify(value));
-  } catch {
-    // Best effort.
-  }
 }
 
 type CompressionOption = GrpcCompression;
@@ -279,33 +254,38 @@ function ProtoSchemaModal({
   );
 }
 
-export function GrpcComposer({
-  kind,
-  initialUrl = '',
-  onClose,
-}: {
-  kind: 'stream' | 'bidi';
-  initialUrl?: string;
-  onClose: () => void;
-}) {
-  const [url, setUrl] = useState(initialUrl);
+export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace }) {
+  const request = workspace.selectedRequest;
+  const collection = workspace.selectedCollection;
+  const initialBody = request?.body;
+  const [url, setUrlState] = useState(request?.url ?? '');
   const [schema, setSchemaState] = useState<ProtoSchema | null>(null);
-  const [schemaSourceName, setSchemaSourceName] = useState('');
-  const [schemaText, setSchemaText] = useState('');
-  const [messageName, setMessageNameState] = useState('');
-  const [metadata, setMetadata] = useState('');
-  const [body, setBody] = useState('{}');
-  const [compression, setCompressionState] = useState<CompressionOption>('identity');
-  const [transport, setTransport] = useState<GrpcTransport>('auto');
-  const [bidiMode, setBidiMode] = useState<'unary' | 'clientStreaming' | 'serverStreaming' | 'bidi'>('bidi');
+  const [schemaSourceName, setSchemaSourceNameState] = useState(
+    initialBody?.grpcSchemaName ?? '',
+  );
+  const [schemaText, setSchemaTextState] = useState(initialBody?.grpcSchemaText ?? '');
+  const [messageName, setMessageNameState] = useState(initialBody?.grpcMessageName ?? '');
+  const [metadata, setMetadataState] = useState(initialBody?.grpcMetadata ?? '');
+  const [body, setBodyState] = useState(initialBody?.text ?? '{}');
+  const [compression, setCompressionState] = useState<CompressionOption>(
+    (initialBody?.grpcCompression as CompressionOption) || 'identity',
+  );
+  const [transport, setTransportState] = useState<GrpcTransport>(
+    (initialBody?.grpcTransport as GrpcTransport) || 'auto',
+  );
+  const [bidiMode, setBidiModeState] = useState<GrpcCallMode>(
+    (initialBody?.grpcMode as GrpcCallMode) || 'unary',
+  );
   const [error, setError] = useState<string | null>(null);
   const [schemaOpen, setSchemaOpen] = useState(false);
   const [call, setCallState] = useState<ComposerCall | null>(null);
   const [busy, setBusy] = useState(false);
 
   const schemaRef = useRef<ProtoSchema | null>(null);
-  const messageNameRef = useRef('');
-  const compressionRef = useRef<CompressionOption>('identity');
+  const messageNameRef = useRef(initialBody?.grpcMessageName ?? '');
+  const compressionRef = useRef<CompressionOption>(
+    (initialBody?.grpcCompression as CompressionOption) || 'identity',
+  );
   const callRef = useRef<ComposerCall | null>(null);
   const streamIdRef = useRef<string | null>(null);
   const codecRef = useRef(new GrpcFrameCodec());
@@ -313,6 +293,18 @@ export function GrpcComposer({
   const pendingEventsRef = useRef<Map<string, ApiStreamEventRow[]>>(new Map());
   const eventQueueRef = useRef<Promise<void>>(Promise.resolve());
 
+  const patchBody = (patch: Partial<RequestBodyModel>) => {
+    workspace.updateSelectedRequest((current) => ({
+      ...current,
+      body: { ...current.body, ...patch },
+    }));
+  };
+  const setUrl = (value: string) => {
+    setUrlState(value);
+    workspace.updateSelectedRequest((current) => ({ ...current, url: value }));
+  };
+  const setSchemaSourceName = (value: string) => setSchemaSourceNameState(value);
+  const setSchemaText = (value: string) => setSchemaTextState(value);
   const setSchema = (value: ProtoSchema | null) => {
     schemaRef.current = value;
     setSchemaState(value);
@@ -320,10 +312,28 @@ export function GrpcComposer({
   const setMessageName = (value: string) => {
     messageNameRef.current = value;
     setMessageNameState(value);
+    patchBody({ grpcMessageName: value });
+  };
+  const setMetadata = (value: string) => {
+    setMetadataState(value);
+    patchBody({ grpcMetadata: value });
+  };
+  const setBody = (value: string) => {
+    setBodyState(value);
+    patchBody({ text: value });
   };
   const setCompression = (value: CompressionOption) => {
     compressionRef.current = value;
     setCompressionState(value);
+    patchBody({ grpcCompression: value });
+  };
+  const setTransport = (value: GrpcTransport) => {
+    setTransportState(value);
+    patchBody({ grpcTransport: value });
+  };
+  const setBidiMode = (value: GrpcCallMode) => {
+    setBidiModeState(value);
+    patchBody({ grpcMode: value });
   };
   const setCall = (updater: ComposerCall | null | ((prev: ComposerCall | null) => ComposerCall | null)) => {
     const next =
@@ -335,23 +345,17 @@ export function GrpcComposer({
   };
 
   useEffect(() => {
-    const stored = loadStoredProto();
-    if (!stored) {
-      setBody('{}');
-      return;
-    }
+    if (!schemaText.trim()) return;
     try {
-      const parsed = parseProtoSchema(stored.text);
+      const parsed = parseProtoSchema(schemaText);
       setSchema(parsed);
-      setSchemaSourceName(stored.sourceName);
-      setSchemaText(stored.text);
-      const initialMessage = parsed.message(stored.message) ?? parsed.userMessages[0] ?? null;
-      if (initialMessage) {
-        setMessageName(initialMessage.fullName);
-        setBody(messageTemplate(parsed, initialMessage.fullName));
+      const initialMessage = parsed.message(messageName) ?? parsed.userMessages[0] ?? null;
+      if (initialMessage && !messageName) {
+        messageNameRef.current = initialMessage.fullName;
+        setMessageNameState(initialMessage.fullName);
       }
     } catch {
-      // Ignore corrupt stored schema.
+      // Ignore an unreadable stored schema until the user replaces it.
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -361,11 +365,19 @@ export function GrpcComposer({
     setSchemaSourceName(sourceName);
     setSchemaText(text);
     const target = parsed.message(message) ?? parsed.userMessages[0] ?? null;
+    let nextBody = body;
     if (target) {
-      setMessageName(target.fullName);
-      setBody(messageTemplate(parsed, target.fullName));
+      nextBody = messageTemplate(parsed, target.fullName);
+      messageNameRef.current = target.fullName;
+      setMessageNameState(target.fullName);
+      setBodyState(nextBody);
     }
-    saveStoredProto({ sourceName, text, message: target?.fullName ?? message });
+    patchBody({
+      grpcSchemaName: sourceName,
+      grpcSchemaText: text,
+      grpcMessageName: target?.fullName ?? message,
+      text: nextBody,
+    });
     setError(null);
   };
 
@@ -654,14 +666,6 @@ export function GrpcComposer({
       setError('The send side is already closed.');
       return;
     }
-    if (
-      (bidiMode === 'unary' || bidiMode === 'serverStreaming') &&
-      current &&
-      current.sent.length >= 1
-    ) {
-      setError(`${bidiMode} calls send exactly one message.`);
-      return;
-    }
     setError(null);
     setBusy(true);
     try {
@@ -688,7 +692,6 @@ export function GrpcComposer({
         await startEventStream(document, streamId);
       }
       await window.htk.api.sendBidiData(streamId, bytesToBase64(encoded.frame));
-      const shouldClose = bidiMode === 'unary' || bidiMode === 'serverStreaming';
       setCall((prev) => {
         if (!prev) return prev;
         return {
@@ -701,12 +704,8 @@ export function GrpcComposer({
               at: Date.now(),
             },
           ],
-          sendClosed: prev.sendClosed || shouldClose,
         };
       });
-      if (shouldClose && streamId) {
-        await window.htk.api.closeBidi(streamId);
-      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -753,6 +752,8 @@ export function GrpcComposer({
     setError(null);
   };
 
+  const isBidi = bidiMode === 'clientStreaming' || bidiMode === 'bidi';
+  const isStreamingMode = bidiMode === 'unary' || bidiMode === 'serverStreaming';
   const activeSchema = schema;
   const messageOptions = activeSchema
     ? activeSchema.userMessages.map((message) => ({
@@ -771,20 +772,39 @@ export function GrpcComposer({
           ? 'failed'
           : 'complete';
 
+  if (!request || !collection) return null;
+
+  const collectionDirty = workspace.selectedCollectionKey
+    ? workspace.dirty.has(workspace.selectedCollectionKey)
+    : false;
+
   return (
-    <Modal
-      title={kind === 'stream' ? 'gRPC stream' : 'gRPC bidi'}
-      subtitle={
-        kind === 'stream'
-          ? 'Server-streaming gRPC composer over the daemon stream API.'
-          : 'Client-streaming and bidirectional gRPC composer.'
-      }
-      icon={<Send size={16} />}
-      onClose={onClose}
-      width={1140}
-      height={800}
-    >
-      <div className="flex h-full min-h-0 gap-3 p-3">
+    <div className="flex h-full min-h-0 min-w-0 flex-col bg-[var(--htk-canvas)]">
+      <div className="flex shrink-0 items-center gap-2 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3 py-2">
+        <span className="inline-flex h-8 shrink-0 items-center rounded-md border border-[color-mix(in_srgb,var(--htk-info)_35%,transparent)] bg-[color-mix(in_srgb,var(--htk-info)_10%,transparent)] px-2 font-mono text-[10px] font-medium text-[var(--htk-info)]">
+          gRPC
+        </span>
+        <Input
+          value={url}
+          onChange={setUrl}
+          placeholder="https://api.example.com/pkg.Service/Method"
+          className="h-8 min-w-0 flex-1 font-mono text-[12px]"
+        />
+        <Button
+          size="sm"
+          onClick={() => void workspace.saveSelectedCollection()}
+          disabled={!collectionDirty}
+        >
+          Save
+        </Button>
+        {collectionDirty ? (
+          <span
+            className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--htk-warn)]"
+            title="Unsaved changes"
+          />
+        ) : null}
+      </div>
+      <div className="flex min-h-0 flex-1 gap-3 p-3">
         <div className="flex w-[420px] shrink-0 flex-col gap-2 overflow-auto pr-1">
           <div className="flex items-center gap-2">
             <Label>Schema</Label>
@@ -806,15 +826,6 @@ export function GrpcComposer({
               {activeSchema.userMessages.length} messages · schema-aware JSON
             </div>
           )}
-          <div>
-            <Label>URL</Label>
-            <Input
-              value={url}
-              onChange={setUrl}
-              placeholder="https://api.example.com/pkg.Service/Method"
-              className="mt-1 h-8"
-            />
-          </div>
           <div>
             <div className="flex items-center gap-2">
               <Label className="flex-1">Request message</Label>
@@ -890,23 +901,21 @@ export function GrpcComposer({
               </button>
             ))}
           </div>
-          {kind === 'bidi' ? (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Label>Mode</Label>
-              <Select
-                value={bidiMode}
-                disabled={!!call?.running}
-                onChange={(value) => setBidiMode(value as typeof bidiMode)}
-                options={[
-                  { value: 'unary', label: 'Unary' },
-                  { value: 'clientStreaming', label: 'Client streaming' },
-                  { value: 'serverStreaming', label: 'Server streaming' },
-                  { value: 'bidi', label: 'Bidirectional' },
-                ]}
-                className="h-6 text-[11px]"
-              />
-            </div>
-          ) : null}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Label>Mode</Label>
+            <Select
+              value={bidiMode}
+              disabled={!!call?.running}
+              onChange={(value) => setBidiMode(value as GrpcCallMode)}
+              options={[
+                { value: 'unary', label: 'Unary' },
+                { value: 'serverStreaming', label: 'Server streaming' },
+                { value: 'clientStreaming', label: 'Client streaming' },
+                { value: 'bidi', label: 'Bidirectional' },
+              ]}
+              className="h-6 text-[11px]"
+            />
+          </div>
           <div>
             <div className="flex items-center gap-2">
               <Label className="flex-1">Message JSON</Label>
@@ -925,14 +934,20 @@ export function GrpcComposer({
           </div>
           {error ? <Notice tone="danger">{error}</Notice> : null}
           <div className="flex flex-wrap items-center gap-2">
-            {kind === 'stream' ? (
+            {isStreamingMode ? (
               <Button
                 variant="signal"
                 disabled={busy || !!call?.running}
                 onClick={() => void sendStream()}
               >
                 <Send size={13} />
-                {busy ? 'Starting…' : call?.running ? 'Streaming…' : 'Send stream'}
+                {busy
+                  ? 'Starting…'
+                  : call?.running
+                    ? 'Streaming…'
+                    : bidiMode === 'unary'
+                      ? 'Send'
+                      : 'Send stream'}
               </Button>
             ) : (
               <Button
@@ -944,7 +959,7 @@ export function GrpcComposer({
                 {busy ? 'Sending…' : call ? 'Send message' : 'Open & send'}
               </Button>
             )}
-            {kind === 'bidi' && call?.running && !call?.sendClosed ? (
+            {isBidi && call?.running && !call?.sendClosed ? (
               <Button size="sm" variant="outline" onClick={() => void closeSend()}>
                 Close send
               </Button>
@@ -968,7 +983,7 @@ export function GrpcComposer({
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)]">
           {!call ? (
             <div className="flex flex-1 items-center justify-center p-6 text-center text-[12px] text-[var(--htk-text-tertiary)]">
-              {kind === 'stream'
+              {isStreamingMode
                 ? 'Send a request to watch response headers, messages and trailers.'
                 : 'Open the call and send a message to watch headers, messages and trailers.'}
             </div>
@@ -1059,7 +1074,7 @@ export function GrpcComposer({
                 </div>
               ) : null}
               <div className="min-h-0 flex-1 overflow-auto p-2">
-                {kind === 'bidi' && call.sent.length > 0 ? (
+                {isBidi && call.sent.length > 0 ? (
                   <div className="mb-2 space-y-1.5">
                     {call.sent.map((sent, index) => (
                       <div
@@ -1149,17 +1164,12 @@ export function GrpcComposer({
           initial={
             schemaText
               ? { sourceName: schemaSourceName, text: schemaText, message: messageName }
-              : loadStoredProto()
+              : null
           }
           onApply={applySchema}
           onClose={() => setSchemaOpen(false)}
         />
       ) : null}
-      <span className="hidden">
-        <IconButton label="noop">
-          <Play size={10} />
-        </IconButton>
-      </span>
-    </Modal>
+    </div>
   );
 }

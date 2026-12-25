@@ -90,8 +90,8 @@ The React/Electron app now covers the full Flutter desktop UI surface:
   and globals with secrets, collection sessions/cookies, HTTP/GraphQL/gRPC
   requests, full builder (params/headers/body/multipart/auth/OAuth2/tests/
   comments/settings/plugins), GraphQL operations/schema explorer/validation/
-  auto-introspection/Monaco completion, gRPC stream/bidi composers with `.proto`
-  parsing and wire encoding, response pane with GraphQL summary/headers/
+  auto-introspection/Monaco completion, saved gRPC requests with unary/server-
+  streaming/client-streaming/bidirectional modes and `.proto` parsing, response pane with GraphQL summary/headers/
   trailers/body editing/diff/snippets, assertions/extractions runner with
   data files and JSON/JUnit/SARIF reports, history paging/reopen/clear,
   Postman/OpenAPI/cURL/Bruno/Insomnia/Requestly/HAR/.http import/export,

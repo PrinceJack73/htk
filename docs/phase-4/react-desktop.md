@@ -31,7 +31,7 @@ release path.
   rows, replay/edit, full inspector tabs, WebSocket frames, SSE events,
   advanced body viewer, capture tools/dialogs.
 - **API client**: collections + environments/secrets, all request tabs, GraphQL
-  workspace/schema, gRPC composers, response tools, runner/tests/extractions,
+  workspace/schema, saved gRPC requests with all four call modes, response tools, runner/tests/extractions,
   history, imports/exports, team bundles, Monaco editors.
 - **Rules/Paused/Mocks**: structured rule editor, match tester, pause conditions,
   breakpoint edit-before-continue, mock library and mocks-from-capture.

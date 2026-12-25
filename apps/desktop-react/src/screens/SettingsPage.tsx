@@ -1214,7 +1214,7 @@ function MigrationStatus() {
     'Monaco editors and structured JSON body tools',
   ];
   const next = [
-    'GraphQL schema explorer/validation and gRPC stream/bidi workspaces',
+    'GraphQL schema explorer/validation and gRPC request call modes',
     'API environments, secrets, history reopen, imports and runner',
     'Structured rules editor, mocks, breakpoint edit-before-continue',
     'WebSocket/SSE frames and replay with overrides',

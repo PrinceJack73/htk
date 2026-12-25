@@ -179,6 +179,57 @@ describe('api model', () => {
     });
   });
 
+  it('creates gRPC requests that persist mode and schema fields in the collection', () => {
+    const collection = parseCollection(docFrom(sampleRaw()));
+    const added = addRequestToCollection(collection, 'gRPC request', false, null, true);
+    const request = added.request;
+    expect(request.method).toBe('POST');
+    expect(request.body.mode).toBe('grpc');
+    expect(request.body.grpcMode).toBe('unary');
+    expect(request.body.grpcCompression).toBe('identity');
+
+    const edited = updateRequest(added.collection, request.id, (current) => ({
+      ...current,
+      url: 'https://api.test/demo.Greeter/SayHello',
+      body: {
+        ...current.body,
+        text: '{"name":"Ada"}',
+        grpcMode: 'bidi',
+        grpcSchemaName: 'greeter.proto',
+        grpcSchemaText: 'syntax = "proto3"; message HelloRequest { string name = 1; }',
+        grpcMessageName: 'HelloRequest',
+        grpcMetadata: 'x-tenant: demo',
+        grpcCompression: 'gzip',
+        grpcTransport: 'h2',
+      },
+    }));
+    const doc = collectionToDocument(edited);
+    const rawDoc = JSON.parse(doc.document) as Record<string, any>;
+    const persistedRequest = rawDoc.items.find((item: any) => item.id === request.id);
+    expect(persistedRequest.body).toMatchObject({
+      mode: 'grpc',
+      grpc_mode: 'bidi',
+      grpc_schema_name: 'greeter.proto',
+      grpc_message: 'HelloRequest',
+      grpc_metadata: 'x-tenant: demo',
+      grpc_compression: 'gzip',
+      grpc_transport: 'h2',
+    });
+    const rebuilt = parseCollection(doc);
+    const stored = findRequest(rebuilt, request.id)!;
+    expect(stored.body).toMatchObject({
+      mode: 'grpc',
+      text: '{"name":"Ada"}',
+      grpcMode: 'bidi',
+      grpcSchemaName: 'greeter.proto',
+      grpcMessageName: 'HelloRequest',
+      grpcMetadata: 'x-tenant: demo',
+      grpcCompression: 'gzip',
+      grpcTransport: 'h2',
+    });
+    expect(stored.body.grpcSchemaText).toContain('message HelloRequest');
+  });
+
   it('round-trips extended request fields, oauth auth, multipart bodies and comments', () => {
     const raw: Record<string, any> = {
       version: 3,

@@ -46,14 +46,10 @@ function RequestBuilder({
   workspace,
   onOpenDetails,
   onOpenSnippets,
-  onOpenGrpcStream,
-  onOpenGrpcBidi,
 }: {
   workspace: ApiWorkspace;
   onOpenDetails: () => void;
   onOpenSnippets: () => void;
-  onOpenGrpcStream: () => void;
-  onOpenGrpcBidi: () => void;
 }) {
   const request = workspace.selectedRequest;
   const collection = workspace.selectedCollection;
@@ -94,8 +90,7 @@ function RequestBuilder({
             <Plus size={13} /> New request
           </Button>
           <Button onClick={() => workspace.newRequest(true)}>GraphQL request</Button>
-          <Button onClick={onOpenGrpcStream}>gRPC stream</Button>
-          <Button onClick={onOpenGrpcBidi}>gRPC bidi</Button>
+          <Button onClick={() => workspace.newGrpcRequest()}>gRPC request</Button>
         </div>
       </div>
     );
@@ -273,14 +268,6 @@ function RequestBuilder({
             className="border-b-0"
           />
         </div>
-        <div className="flex shrink-0 items-center gap-1 pr-2">
-          <Button size="xs" variant="quiet" onClick={onOpenGrpcStream} title="Open gRPC stream composer">
-            gRPC stream
-          </Button>
-          <Button size="xs" variant="quiet" onClick={onOpenGrpcBidi} title="Open gRPC bidi composer">
-            gRPC bidi
-          </Button>
-        </div>
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto">
@@ -405,8 +392,6 @@ export function RequestBuilderPane(props: {
   workspace: ApiWorkspace;
   onOpenDetails: () => void;
   onOpenSnippets: () => void;
-  onOpenGrpcStream: () => void;
-  onOpenGrpcBidi: () => void;
 }) {
   return <RequestBuilder {...props} />;
 }

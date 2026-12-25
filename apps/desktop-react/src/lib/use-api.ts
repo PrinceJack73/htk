@@ -1182,6 +1182,50 @@ export function useApiWorkspace(connected: boolean) {
     ],
   );
 
+  const newGrpcRequest = useCallback(
+    (folderId?: string | null) => {
+      let target = currentSelectedCollection();
+      let key: string;
+      if (!target) {
+        target = newCollectionModel('New collection');
+        key = collectionKey(target);
+        commitCollections((current) => [...current, target as CollectionModel]);
+      } else {
+        key = collectionKey(target);
+      }
+      const { collection: updated, request } = addRequestToCollection(
+        target,
+        'gRPC request',
+        false,
+        folderId ?? null,
+        true,
+      );
+      commitCollections((current) =>
+        current.map((item) => (collectionKey(item) === key ? updated : item)),
+      );
+      setSelectedCollectionKey(key);
+      setSelectedRequestId(request.id);
+      commitExpanded((current) => {
+        const next = new Set(current);
+        next.add(key);
+        if (folderId) next.add(folderId);
+        return next;
+      });
+      markDirty(key, request.id);
+      setResponse(null);
+      setSendError(null);
+      return request;
+    },
+    [
+      commitCollections,
+      commitExpanded,
+      currentSelectedCollection,
+      markDirty,
+      setSelectedCollectionKey,
+      setSelectedRequestId,
+    ],
+  );
+
   const addCapturedRequest = useCallback(
     (draft: { method: string; url: string; headers: Header[]; bodyBase64: string }) => {
       let target = currentSelectedCollection();
@@ -1526,6 +1570,11 @@ export function useApiWorkspace(connected: boolean) {
         reportWarnings?: boolean;
       },
     ) => {
+      if (request.body.mode === 'grpc') {
+        throw new Error(
+          'gRPC requests are sent from the gRPC request workspace, not the HTTP runner.',
+        );
+      }
       const environment = environmentsRef.current.find(
         (item) => item.id === activeEnvironmentIdRef.current,
       ) ?? null;
@@ -2982,6 +3031,7 @@ export function useApiWorkspace(connected: boolean) {
     updateSelectedCollection,
     newCollection,
     newRequest,
+    newGrpcRequest,
     addCapturedRequest,
     newFolder,
     saveSelectedCollection,
