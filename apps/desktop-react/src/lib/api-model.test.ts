@@ -12,6 +12,7 @@ import {
   moveItemInCollection,
   normalizeRawBodyType,
   parseAuth,
+  requestAutoHeaders,
   parseCollection,
   parseKeyValuesBulk,
   removeItemFromCollection,
@@ -109,6 +110,8 @@ describe('api model', () => {
     expect(spec.url).toBe('https://api.test/thing?q=a%20b');
     expect(spec.headers).toEqual([
       { name: 'X-Test', value: 'one' },
+      { name: 'Accept', value: '*/*' },
+      { name: 'Accept-Encoding', value: 'gzip, deflate, br, zstd' },
       { name: 'Authorization', value: 'Bearer collection-token' },
     ]);
     expect(spec.settings).toMatchObject({
@@ -182,6 +185,50 @@ describe('api model', () => {
       variables: { id: '7' },
       operationName: 'Other',
     });
+  });
+
+  it('lists auto-generated headers and respects disabled or overridden defaults', () => {
+    let collection = parseCollection(docFrom(sampleRaw()));
+    let request = findRequest(collection, 'req_1')!;
+    const initial = requestAutoHeaders(request, collection.auth);
+    expect(initial.map((h) => [h.name, h.enabled, h.overridden])).toEqual([
+      ['Accept', true, false],
+      ['Accept-Encoding', true, false],
+      ['Authorization', true, false],
+    ]);
+    expect(requestAutoHeaders(request, collection.auth, 'Bearer fresh').at(-1)).toEqual({
+      name: 'Authorization',
+      value: 'Bearer fresh',
+      enabled: true,
+      overridden: false,
+    });
+    collection = updateRequest(collection, 'req_1', (current) => ({
+      ...current,
+      disabledAutoHeaders: ['accept-encoding'],
+      headers: [
+        ...current.headers,
+        { id: 'h_accept', key: 'Accept', value: 'application/json', enabled: true },
+      ],
+    }));
+    request = findRequest(collection, 'req_1')!;
+    const updated = requestAutoHeaders(request, collection.auth);
+    expect(updated.find((h) => h.name === 'Accept')).toMatchObject({ overridden: true });
+    expect(updated.find((h) => h.name === 'Accept-Encoding')).toMatchObject({ enabled: false });
+    const spec = buildSendDocument(collection, request);
+    expect(spec.headers).not.toContainEqual({ name: 'Accept', value: '*/*' });
+    expect(spec.headers).not.toContainEqual({
+      name: 'Accept-Encoding',
+      value: 'gzip, deflate, br, zstd',
+    });
+    expect(spec.headers).toContainEqual({ name: 'Accept', value: 'application/json' });
+    const doc = collectionToDocument(collection);
+    expect(JSON.parse(doc.document).items[0].disabled_auto_headers).toEqual([
+      'accept-encoding',
+    ]);
+    const rebuilt = parseCollection(doc);
+    expect(findRequest(rebuilt, 'req_1')!.disabledAutoHeaders).toEqual([
+      'accept-encoding',
+    ]);
   });
 
   it('supports raw body types, content types and persistence', () => {

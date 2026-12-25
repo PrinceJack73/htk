@@ -14,6 +14,7 @@ import {
   RAW_BODY_TYPE_LABELS,
   normalizeRawBodyType,
   rawBodyLanguage,
+  requestAutoHeaders,
   type BodyMode,
   type RequestModel,
 } from '@/lib/api-model';
@@ -105,6 +106,9 @@ function RequestBuilder({
   const key = workspace.collectionKey(collection);
   const dirty = workspace.dirty.has(key);
   const requestDirty = workspace.dirtyRequests.has(request.id);
+  const autoHeaders = requestAutoHeaders(request, collection.auth).filter(
+    (header) => !header.overridden,
+  );
   const graphql = request.body.mode === 'graphql';
   const tab =
     graphql && workspace.builderTab === 'params' ? 'body' : workspace.builderTab;
@@ -121,7 +125,12 @@ function RequestBuilder({
             count: request.params.length || undefined,
           },
         ]),
-    { value: 'headers', label: 'Headers', count: request.headers.length || undefined },
+    {
+      value: 'headers',
+      label: 'Headers',
+      count:
+        request.headers.length + autoHeaders.length || undefined,
+    },
     { value: 'body', label: graphql ? 'Query' : 'Body' },
     ...(graphql ? [{ value: 'schema', label: 'Schema' }] : []),
     { value: 'auth', label: graphql ? 'Authorization' : 'Auth' },
@@ -293,11 +302,34 @@ function RequestBuilder({
           />
         ) : tab === 'headers' ? (
           <KeyValueEditor
+            key={`headers-${request.id}`}
             rows={request.headers}
             onChange={(headers) => update((current) => ({ ...current, headers }))}
             keyPlaceholder="Header-Name"
             valuePlaceholder="value"
             addLabel="Add header"
+            bulkEdit
+            autoAppendRow
+            autoRows={autoHeaders.map((header) => ({
+              id: `auto-${header.name.toLowerCase()}`,
+              key: header.name,
+              value: header.value,
+              enabled: header.enabled,
+              hint: 'Auto-generated request header',
+              onToggle: (enabled) =>
+                update((current) => {
+                  const name = header.name.toLowerCase();
+                  const next = new Set(
+                    current.disabledAutoHeaders.map((item) => item.toLowerCase()),
+                  );
+                  if (enabled) next.delete(name);
+                  else next.add(name);
+                  return {
+                    ...current,
+                    disabledAutoHeaders: Array.from(next).sort(),
+                  };
+                }),
+            }))}
           />
         ) : tab === 'auth' ? (
           <AuthTab workspace={workspace} />

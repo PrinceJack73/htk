@@ -34,6 +34,15 @@ const DATA_TYPE_WARNINGS: Record<Exclude<KeyValueDataType, 'String'>, string> = 
   Boolean: 'Invalid Boolean value. Enter true or false.',
 };
 
+export interface ManagedKeyValueRow {
+  id: string;
+  key: string;
+  value: string;
+  enabled: boolean;
+  hint?: string;
+  onToggle: (enabled: boolean) => void;
+}
+
 export function KeyValueEditor({
   rows,
   onChange,
@@ -43,6 +52,7 @@ export function KeyValueEditor({
   showTypes = false,
   bulkEdit = false,
   autoAppendRow = false,
+  autoRows = [],
 }: {
   rows: KeyValue[];
   onChange: (rows: KeyValue[]) => void;
@@ -52,6 +62,7 @@ export function KeyValueEditor({
   showTypes?: boolean;
   bulkEdit?: boolean;
   autoAppendRow?: boolean;
+  autoRows?: ManagedKeyValueRow[];
 }) {
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkText, setBulkText] = useState('');
@@ -152,12 +163,13 @@ export function KeyValueEditor({
   return (
     <div className="p-3">
       <div className="overflow-hidden rounded-md border border-[var(--htk-hairline)]">
-        {rows.length === 0 ? (
+        {rows.length === 0 && autoRows.length === 0 ? (
           <div className="px-3 py-5 text-center text-[12px] text-[var(--htk-text-tertiary)]">
             No rows yet.
           </div>
         ) : (
-          rows.map((row, index) => {
+          <>
+          {rows.map((row, index) => {
             const dataType = row.dataType ?? inferKeyValueDataType(row.value);
             const invalidType = showTypes && !keyValueDataTypeValid(row.value, dataType);
             const warningText =
@@ -247,7 +259,54 @@ export function KeyValueEditor({
                 </button>
               </div>
             );
-          })
+          })}
+          {autoRows.map((row) => (
+            <div
+              key={row.id}
+              title={row.hint}
+              className={cn(
+                'grid items-center border-b border-[var(--htk-hairline)] bg-[color-mix(in_srgb,var(--htk-canvas)_45%,transparent)] last:border-b-0',
+                showTypes
+                  ? 'grid-cols-[40px_minmax(110px,26%)_minmax(100px,1fr)_92px_28px]'
+                  : 'grid-cols-[40px_minmax(120px,32%)_1fr_28px]',
+              )}
+            >
+              <span className="flex h-8 items-center justify-center">
+                <Switch
+                  size="sm"
+                  checked={row.enabled}
+                  onCheckedChange={row.onToggle}
+                  ariaLabel={`Enable auto header ${row.key}`}
+                />
+              </span>
+              <span
+                className={cn(
+                  'flex h-8 min-w-0 items-center truncate border-l border-[var(--htk-hairline)] bg-transparent px-2 font-mono text-[12px] text-[var(--htk-info)]',
+                  !row.enabled && 'opacity-45',
+                )}
+              >
+                {row.key}
+              </span>
+              <span
+                className={cn(
+                  'flex h-8 min-w-0 items-center truncate border-l border-[var(--htk-hairline)] bg-transparent px-2 font-mono text-[12px] text-[var(--htk-text-secondary)]',
+                  !row.enabled && 'opacity-45',
+                )}
+                title={row.value}
+              >
+                {row.value}
+              </span>
+              <span className="flex h-8 items-center justify-center border-l border-[var(--htk-hairline)]">
+                <span
+                  className="rounded-[2px] border border-[color-mix(in_srgb,var(--htk-text-tertiary)_35%,transparent)] px-1 font-mono text-[8px] font-medium uppercase leading-[13px] text-[var(--htk-text-tertiary)]"
+                  title="Auto-generated header"
+                >
+                  AUTO
+                </span>
+              </span>
+            </div>
+          ))}
+          </>
         )}
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-2">

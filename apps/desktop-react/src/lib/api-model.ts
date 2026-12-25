@@ -142,6 +142,7 @@ export interface RequestModel {
   responsePluginIds: string[];
   documentation: Record<string, any> | null;
   graphqlSchemaUrl: string;
+  disabledAutoHeaders: string[];
   raw: Record<string, any>;
 }
 
@@ -1078,6 +1079,11 @@ function parseItem(rawValue: unknown, warnings?: string[]): ApiItemModel | null 
           ? { ...map(raw.documentation) }
           : null,
       graphqlSchemaUrl: str(raw.graphql_schema_url ?? raw.graphqlSchemaUrl).trim(),
+      disabledAutoHeaders: list(
+        raw.disabled_auto_headers ?? raw.disabledAutoHeaders,
+      )
+        .map((value) => str(value).trim().toLowerCase())
+        .filter(Boolean),
       raw,
     };
   } catch (error) {
@@ -1143,8 +1149,11 @@ export function parseCollection(
 }
 
 export function requestToRaw(request: RequestModel): JsonMap {
+  const raw = { ...request.raw };
+  delete raw['disabled_auto_headers'];
+  delete raw['disabledAutoHeaders'];
   return {
-    ...request.raw,
+    ...raw,
     type: 'request',
     id: request.id,
     name: request.name,
@@ -1175,6 +1184,13 @@ export function requestToRaw(request: RequestModel): JsonMap {
       : {}),
     ...(request.graphqlSchemaUrl.trim()
       ? { graphql_schema_url: request.graphqlSchemaUrl }
+      : {}),
+    ...(request.disabledAutoHeaders.length > 0
+      ? {
+          disabled_auto_headers: request.disabledAutoHeaders.map((name) =>
+            name.toLowerCase(),
+          ),
+        }
       : {}),
   };
 }
@@ -1503,6 +1519,7 @@ export function makeNewRequest(
     responsePluginIds: [],
     documentation: null,
     graphqlSchemaUrl: '',
+    disabledAutoHeaders: [],
     raw: { type: 'request' },
   };
 }
@@ -1659,6 +1676,61 @@ export function bodyImpliedContentType(body: RequestBodyModel): string | null {
   return null;
 }
 
+export interface AutoRequestHeader {
+  name: string;
+  value: string;
+  enabled: boolean;
+  overridden: boolean;
+}
+
+export const DEFAULT_ACCEPT_HEADER = '*/*';
+export const DEFAULT_ACCEPT_ENCODING_HEADER = 'gzip, deflate, br, zstd';
+
+export function requestAutoHeaders(
+  request: Pick<
+    RequestModel,
+    'headers' | 'body' | 'auth' | 'disabledAutoHeaders'
+  >,
+  collectionAuth?: ApiAuthModel | null,
+  oauthToken?: string | null,
+): AutoRequestHeader[] {
+  const explicit = new Set(
+    request.headers
+      .filter((header) => header.enabled && header.key.trim() !== '')
+      .map((header) => header.key.trim().toLowerCase()),
+  );
+  const disabled = new Set(
+    request.disabledAutoHeaders.map((name) => name.toLowerCase()),
+  );
+  const auth = effectiveAuth(request.auth, collectionAuth ?? null);
+  const candidates: { name: string; value: string }[] = [
+    { name: 'Accept', value: DEFAULT_ACCEPT_HEADER },
+    { name: 'Accept-Encoding', value: DEFAULT_ACCEPT_ENCODING_HEADER },
+  ];
+  const implied = bodyImpliedContentType(request.body);
+  if (implied) candidates.push({ name: 'Content-Type', value: implied });
+  const authorization = oauthToken ?? authAuthorizationValue(auth);
+  if (authorization) {
+    candidates.push({ name: 'Authorization', value: authorization });
+  }
+  if (auth.type === 'apikey' && auth.apiKeyName && auth.apiKeyInHeader) {
+    candidates.push({ name: auth.apiKeyName, value: auth.apiKeyValue });
+  }
+  const seen = new Set<string>();
+  return candidates.map((candidate) => {
+    const lower = candidate.name.toLowerCase();
+    const overridden = explicit.has(lower);
+    const enabled = !disabled.has(lower) && !seen.has(lower);
+    seen.add(lower);
+    return {
+      name: candidate.name,
+      value: candidate.value,
+      enabled,
+      overridden,
+    };
+  });
+}
+
 export function hasInvalidGraphqlVariables(body: RequestBodyModel): boolean {
   const trimmed = body.graphqlVariables.trim();
   if (!trimmed) return false;
@@ -1790,14 +1862,15 @@ export function buildSendDocumentWithContext(
     }
     headers.push({ name, value });
   };
-  const authorization =
-    context.oauthToken ?? authAuthorizationValue(auth);
-  if (authorization) ensureHeader('Authorization', authorization);
-  if (auth.type === 'apikey' && auth.apiKeyName && auth.apiKeyInHeader) {
-    ensureHeader(auth.apiKeyName, auth.apiKeyValue);
+  for (const header of requestAutoHeaders(
+    resolved,
+    resolvedCollectionAuth,
+    context.oauthToken,
+  )) {
+    if (header.enabled && !header.overridden) {
+      ensureHeader(header.name, header.value);
+    }
   }
-  const implied = bodyImpliedContentType(resolved.body);
-  if (implied) ensureHeader('Content-Type', implied);
 
   let url = mergeUrlParams(resolved.url, resolved.params);
   if (auth.type === 'apikey' && auth.apiKeyName && !auth.apiKeyInHeader) {
