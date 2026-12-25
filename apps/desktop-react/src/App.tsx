@@ -54,6 +54,11 @@ import {
   SettingsPage,
   SystemPage,
 } from '@/screens/SettingsPage';
+import {
+  AppearanceStore,
+  bridgeStorage,
+  saveDesktopSettings,
+} from '@/lib/stores';
 import { useApiWorkspace } from '@/lib/use-api';
 import { useCaptureWorkspace } from '@/lib/use-capture';
 import { useDaemon } from '@/lib/use-daemon';
@@ -191,7 +196,11 @@ export default function App() {
   const connected = daemon?.phase === 'connected';
   const capture = useCaptureWorkspace(daemon);
   const api = useApiWorkspace(connected);
-  const { setTheme } = useTheme();
+  const { theme, setTheme } = useTheme();
+  const setThemeRef = useRef(setTheme);
+  setThemeRef.current = setTheme;
+  const appearanceStore = useMemo(() => new AppearanceStore(bridgeStorage()), []);
+  const skipThemePersistRef = useRef(true);
   const [section, setSection] = useState<Section>('capture');
   const [pausedCount, setPausedCount] = useState(0);
   const [showShortcuts, setShowShortcuts] = useState(false);
@@ -222,11 +231,44 @@ export default function App() {
 
   useEffect(() => {
     void window.htk.app.info().then(setAppInfo).catch(() => undefined);
-    void window.htk.desktop
-      .getSettings()
-      .then((settings) => setTheme(settings.theme))
-      .catch(() => undefined);
-  }, [setTheme]);
+    let cancelled = false;
+    void (async () => {
+      let initialTheme: 'system' | 'dark' | 'light' = 'system';
+      try {
+        const stored = await appearanceStore.loadOrNull();
+        if (stored) initialTheme = stored;
+      } catch {
+        // Fall back to desktop settings below.
+      }
+      try {
+        const settings = await window.htk.desktop?.getSettings?.();
+        if (
+          initialTheme === 'system' &&
+          settings &&
+          settings.theme !== 'system'
+        ) {
+          initialTheme = settings.theme;
+        }
+      } catch {
+        // Desktop settings fall back to the stored appearance preference.
+      }
+      if (cancelled) return;
+      skipThemePersistRef.current = false;
+      setThemeRef.current(initialTheme);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [appearanceStore]);
+
+  useEffect(() => {
+    if (skipThemePersistRef.current) return;
+    if (theme !== 'system' && theme !== 'dark' && theme !== 'light') return;
+    void appearanceStore.save(theme).catch(() => undefined);
+    if (window.htk?.desktop) {
+      void saveDesktopSettings({ theme }).catch(() => undefined);
+    }
+  }, [appearanceStore, theme]);
 
   useEffect(() => {
     let cancelled = false;

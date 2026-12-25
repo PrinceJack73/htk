@@ -283,6 +283,8 @@ export function SettingsPage({
   const daemonStatus = daemon?.status;
   const [info, setInfo] = useState<AppInfo | null>(null);
   const { theme, setTheme } = useTheme();
+  const setThemeRef = useRef(setTheme);
+  setThemeRef.current = setTheme;
   const setThemeWithCircle = useThemeCircleTransition({ start: 'center' });
   const [mounted, setMounted] = useState(false);
   const [appearanceReady, setAppearanceReady] = useState(false);
@@ -371,14 +373,14 @@ export function SettingsPage({
           initialTheme = loadedDesktop.theme;
         }
         lastPersistedTheme.current = initialTheme;
-        setTheme(initialTheme);
+        setThemeRef.current(initialTheme);
         setAppearanceReady(true);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [appearanceStore, desktopAvailable, setTheme]);
+  }, [appearanceStore, desktopAvailable]);
 
   // Keep ui.json and desktop settings in sync when next-themes is changed
   // elsewhere (for example by the rail theme toggle).

@@ -273,11 +273,14 @@ function RequestBuilder({
       <div className="min-h-0 flex-1 overflow-auto">
         {tab === 'params' ? (
           <KeyValueEditor
+            key={`params-${request.id}`}
             rows={request.params}
             onChange={(params) => update((current) => ({ ...current, params }))}
             keyPlaceholder="query key"
             valuePlaceholder="value"
             addLabel="Add parameter"
+            showTypes
+            bulkEdit
           />
         ) : tab === 'headers' ? (
           <KeyValueEditor

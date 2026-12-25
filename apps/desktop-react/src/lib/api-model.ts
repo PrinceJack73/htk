@@ -21,12 +21,21 @@ import { bytesToBase64, utf8ToBytes } from './api/encoding';
 
 export type { ApiAssertionModel, ApiExtractionModel } from './api/assertions';
 
+export type KeyValueDataType = 'String' | 'Number' | 'Integer' | 'Boolean';
+export const KEY_VALUE_DATA_TYPES: KeyValueDataType[] = [
+  'String',
+  'Number',
+  'Integer',
+  'Boolean',
+];
+
 export type KeyValue = {
   id?: string;
   key: string;
   value: string;
   enabled: boolean;
   secret?: boolean;
+  dataType?: KeyValueDataType;
 };
 
 export type BodyMode = 'none' | 'raw' | 'json' | 'base64' | 'multipart' | 'graphql' | 'grpc';
@@ -212,6 +221,88 @@ export function apiPostmanFileName(name: string): string {
 // Key/value rows
 // ---------------------------------------------------------------------------
 
+export function normalizeKeyValueDataType(value: unknown): KeyValueDataType | undefined {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (normalized === 'string' || normalized === 'str' || normalized === 'text') {
+    return 'String';
+  }
+  if (normalized === 'number' || normalized === 'float' || normalized === 'double') {
+    return 'Number';
+  }
+  if (normalized === 'integer' || normalized === 'int') {
+    return 'Integer';
+  }
+  if (normalized === 'boolean' || normalized === 'bool') {
+    return 'Boolean';
+  }
+  return undefined;
+}
+
+export function inferKeyValueDataType(value: string): KeyValueDataType {
+  const trimmed = value.trim();
+  if (!trimmed) return 'String';
+  if (/^(true|false)$/i.test(trimmed)) return 'Boolean';
+  if (/^[+-]?\d+$/.test(trimmed)) return 'Integer';
+  if (/^[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
+    return 'Number';
+  }
+  return 'String';
+}
+
+export function keyValueDataTypeValid(value: string, dataType: KeyValueDataType): boolean {
+  if (dataType === 'String') return true;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes('{{')) return true;
+  if (dataType === 'Boolean') return /^(true|false)$/i.test(trimmed);
+  if (dataType === 'Integer') return /^[+-]?\d+$/.test(trimmed);
+  return /^[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?$/.test(trimmed);
+}
+
+export function serializeKeyValuesForBulk(rows: KeyValue[]): string {
+  return rows
+    .filter((row) => row.key !== '' || row.value !== '')
+    .map((row) => `${row.enabled ? '' : '// '}${row.key}:${row.value}`)
+    .join('\n');
+}
+
+export function parseKeyValuesBulk(text: string, previous: KeyValue[]): KeyValue[] {
+  const existingByKey = new Map<string, KeyValue[]>();
+  for (const row of previous) {
+    const queue = existingByKey.get(row.key) ?? [];
+    queue.push(row);
+    existingByKey.set(row.key, queue);
+  }
+  const rows: KeyValue[] = [];
+  const errors: string[] = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const disabled = trimmed.startsWith('//');
+    const body = disabled ? trimmed.slice(2).trim() : trimmed;
+    if (!body) return;
+    const colon = body.indexOf(':');
+    const key = (colon >= 0 ? body.slice(0, colon) : body).trim();
+    if (!key) {
+      errors.push(`Line ${index + 1} needs a parameter name.`);
+      return;
+    }
+    const value = colon >= 0 ? body.slice(colon + 1).trim() : '';
+    const existing = existingByKey.get(key)?.shift();
+    rows.push({
+      id: existing?.id ?? newId('kv'),
+      key,
+      value,
+      enabled: !disabled,
+      ...(existing?.secret ? { secret: true } : {}),
+      dataType: existing?.dataType ?? inferKeyValueDataType(value),
+    });
+  });
+  if (errors.length) throw new Error(errors.join(' '));
+  return rows;
+}
+
 export function parseKeyValues(value: unknown): KeyValue[] {
   return list(value)
     .map((entry) => map(entry))
@@ -220,12 +311,14 @@ export function parseKeyValues(value: unknown): KeyValue[] {
       const key = str(entry.key ?? entry.name);
       const val = str(entry.value ?? entry.val);
       const secret = bool(entry.secret, false) || str(entry.type).toLowerCase() === 'secret';
+      const dataType = normalizeKeyValueDataType(entry.data_type ?? entry.dataType);
       return {
         id: typeof entry.id === 'string' && entry.id ? entry.id : undefined,
         key,
         value: val,
         enabled: !bool(entry.disabled, false) && bool(entry.enabled, true),
         ...(secret ? { secret: true } : {}),
+        ...(dataType ? { dataType } : {}),
       };
     });
 }
@@ -237,6 +330,7 @@ export function keyValueToRaw(row: KeyValue): JsonMap {
     value: row.secret ? '' : row.value,
     enabled: row.enabled,
     ...(row.secret ? { secret: true } : {}),
+    ...(row.dataType ? { data_type: row.dataType } : {}),
   };
 }
 

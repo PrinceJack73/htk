@@ -30,7 +30,7 @@ release path.
 - **Capture**: sessions, paging/search/views/filters/annotations, virtualized
   rows, replay/edit, full inspector tabs, WebSocket frames, SSE events,
   advanced body viewer, capture tools/dialogs.
-- **API client**: collections + environments/secrets, all request tabs, GraphQL
+- **API client**: collections + environments/secrets, all request tabs (typed params + bulk edit), GraphQL
   workspace/schema, saved gRPC requests with all four call modes, response tools, runner/tests/extractions,
   history, imports/exports, team bundles, Monaco editors.
 - **Rules/Paused/Mocks**: structured rule editor, match tester, pause conditions,

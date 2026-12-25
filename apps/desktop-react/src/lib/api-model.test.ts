@@ -7,12 +7,16 @@ import {
   buildSendDocumentWithContext,
   collectionToDocument,
   findRequest,
+  inferKeyValueDataType,
+  keyValueDataTypeValid,
   moveItemInCollection,
   parseAuth,
   parseCollection,
+  parseKeyValuesBulk,
   removeItemFromCollection,
   requestFromHistoryDocument,
   resolveRequestStrings,
+  serializeKeyValuesForBulk,
   splitUrlQuery,
   updateRequest,
   validateRequestForSend,
@@ -177,6 +181,56 @@ describe('api model', () => {
       variables: { id: '7' },
       operationName: 'Other',
     });
+  });
+
+  it('infers, validates and bulk-edits parameter types', () => {
+    expect(inferKeyValueDataType('42')).toBe('Integer');
+    expect(inferKeyValueDataType('-3.5')).toBe('Number');
+    expect(inferKeyValueDataType('true')).toBe('Boolean');
+    expect(inferKeyValueDataType('hello')).toBe('String');
+    expect(inferKeyValueDataType('')).toBe('String');
+    expect(keyValueDataTypeValid('42', 'Integer')).toBe(true);
+    expect(keyValueDataTypeValid('4.2', 'Integer')).toBe(false);
+    expect(keyValueDataTypeValid('4.2', 'Number')).toBe(true);
+    expect(keyValueDataTypeValid('yes', 'Boolean')).toBe(false);
+    expect(keyValueDataTypeValid('{{flag}}', 'Boolean')).toBe(true);
+
+    const previous: RequestModel['params'] = [
+      { id: 'p1', key: 'page', value: '1', enabled: true, dataType: 'Integer' },
+      { id: 'p2', key: 'filter', value: 'active', enabled: false },
+    ];
+    expect(serializeKeyValuesForBulk(previous)).toBe(
+      'page:1\n// filter:active',
+    );
+    const parsed = parseKeyValuesBulk(
+      'page:2\nlimit:50\nurl:https://example.test/a:b\n// filter:active\nflag:true',
+      previous,
+    );
+    expect(parsed.map((p) => [p.key, p.value, p.enabled, p.dataType])).toEqual([
+      ['page', '2', true, 'Integer'],
+      ['limit', '50', true, 'Integer'],
+      ['url', 'https://example.test/a:b', true, 'String'],
+      ['filter', 'active', false, 'String'],
+      ['flag', 'true', true, 'Boolean'],
+    ]);
+    expect(parsed[0].id).toBe('p1');
+    expect(parsed[3].id).toBe('p2');
+    expect(() => parseKeyValuesBulk(':broken', [])).toThrow(/parameter name/);
+  });
+
+  it('persists parameter data types in collection JSON', () => {
+    let collection = parseCollection(docFrom(sampleRaw()));
+    collection = updateRequest(collection, 'req_1', (current) => ({
+      ...current,
+      params: current.params.map((param, index) => ({
+        ...param,
+        ...(index === 0 ? { dataType: 'Number' as const } : {}),
+      })),
+    }));
+    const saved = JSON.parse(collectionToDocument(collection).document);
+    expect(saved.items[0].params[0].data_type).toBe('Number');
+    const rebuilt = parseCollection(docFrom(saved));
+    expect(findRequest(rebuilt, 'req_1')!.params[0].dataType).toBe('Number');
   });
 
   it('creates gRPC requests that persist mode and schema fields in the collection', () => {

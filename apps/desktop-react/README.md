@@ -88,7 +88,7 @@ The React/Electron app now covers the full Flutter desktop UI surface:
   contract, explainer, share report, proto schema.
 - **API client**: collections/folders CRUD/rename/delete/search, environments
   and globals with secrets, collection sessions/cookies, HTTP/GraphQL/gRPC
-  requests, full builder (params/headers/body/multipart/auth/OAuth2/tests/
+  requests, full builder (typed params with bulk edit/headers/body/multipart/auth/OAuth2/tests/
   comments/settings/plugins), GraphQL operations/schema explorer/validation/
   auto-introspection/Monaco completion, saved gRPC requests with unary/server-
   streaming/client-streaming/bidirectional modes and `.proto` parsing, response pane with GraphQL summary/headers/

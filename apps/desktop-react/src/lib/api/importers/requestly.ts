@@ -1,5 +1,6 @@
 /** Requestly API Client export import (v1.1.0 + legacy v1.0.0). */
 import {
+  normalizeKeyValueDataType,
   type ApiAuthModel,
   type ApiItemModel,
   type CollectionModel,
@@ -97,11 +98,15 @@ function mappedPairs(raw: unknown, headers: boolean): KeyValue[] {
       if (lower === 'host' || lower === 'content-length') continue;
     }
     const id = stringify(row['id']).trim();
+    const dataType = normalizeKeyValueDataType(
+      row['dataType'] ?? row['data_type'] ?? row['valueType'] ?? row['value_type'],
+    );
     result.push({
       ...(id ? { id } : {}),
       key,
       value: stringify(row['value']),
       enabled: enabledRow(row),
+      ...(dataType ? { dataType } : {}),
     });
   }
   return result;
