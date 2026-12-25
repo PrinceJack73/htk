@@ -10,6 +10,10 @@ import {
 import type { ApiWorkspace } from '@/lib/use-api';
 import {
   API_METHODS,
+  RAW_BODY_TYPES,
+  RAW_BODY_TYPE_LABELS,
+  normalizeRawBodyType,
+  rawBodyLanguage,
   type BodyMode,
   type RequestModel,
 } from '@/lib/api-model';
@@ -23,6 +27,7 @@ import {
 import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import { CodeEditor } from '@/components/htk/CodeEditor';
 import { InputContextMenu } from '@/components/htk/InputContextMenu';
+import { SelectMenu } from '@/components/htk/SelectMenu';
 import { KeyValueEditor } from '@/components/htk/KeyValueEditor';
 import { methodTone } from '@/lib/format';
 import { cn } from '@/lib/utils';
@@ -344,6 +349,32 @@ function RequestBuilder({
                   ))}
                 </TabsList>
               </Tabs>
+              {request.body.mode === 'raw' ? (
+                <div className="ml-auto flex shrink-0 items-center gap-1.5 pr-1">
+                  <span className="text-[10px] font-medium uppercase tracking-[0.4px] text-[var(--htk-text-tertiary)]">
+                    Type
+                  </span>
+                  <SelectMenu
+                    ariaLabel="Raw body type"
+                    value={request.body.rawType}
+                    onChange={(value) =>
+                      update((current) => ({
+                        ...current,
+                        body: {
+                          ...current.body,
+                          rawType: normalizeRawBodyType(value),
+                        },
+                      }))
+                    }
+                    options={RAW_BODY_TYPES.map((type) => ({
+                      value: type,
+                      label: RAW_BODY_TYPE_LABELS[type],
+                    }))}
+                    className="h-7 w-[112px] font-mono text-[11px]"
+                    itemClassName="font-mono text-[11px]"
+                  />
+                </div>
+              ) : null}
             </div>
             {request.body.mode === 'none' ? (
               <div className="flex flex-1 flex-col items-center justify-center gap-1 p-8 text-center">
@@ -374,7 +405,13 @@ function RequestBuilder({
                       ? request.body.base64
                       : request.body.text
                   }
-                  language={request.body.mode === 'json' ? 'json' : 'plaintext'}
+                  language={
+                    request.body.mode === 'json'
+                      ? 'json'
+                      : request.body.mode === 'raw'
+                        ? rawBodyLanguage(request.body.rawType)
+                        : 'plaintext'
+                  }
                   onChange={(value) =>
                     update((current) => ({
                       ...current,

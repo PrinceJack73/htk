@@ -7,6 +7,7 @@ import {
   type CollectionModel,
   type KeyValue,
   type MultipartFieldModel,
+  type RawBodyType,
   type RequestBodyModel,
   type RequestModel,
   type RequestSettingsModel,
@@ -119,6 +120,7 @@ export function emptyMultipartField(init?: Partial<MultipartFieldModel>): Multip
 export function bodyNone(): RequestBodyModel {
   return {
     mode: 'none',
+    rawType: 'text',
     text: '',
     base64: '',
     multipart: [],
@@ -139,8 +141,8 @@ export function bodyJson(text: string): RequestBodyModel {
   return { ...bodyNone(), mode: 'json', text };
 }
 
-export function bodyRaw(text: string): RequestBodyModel {
-  return { ...bodyNone(), mode: 'raw', text };
+export function bodyRaw(text: string, rawType: RawBodyType = 'text'): RequestBodyModel {
+  return { ...bodyNone(), mode: 'raw', rawType, text };
 }
 
 export function bodyBase64(base64: string): RequestBodyModel {

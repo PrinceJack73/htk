@@ -39,6 +39,22 @@ export type KeyValue = {
 };
 
 export type BodyMode = 'none' | 'raw' | 'json' | 'base64' | 'multipart' | 'graphql' | 'grpc';
+export type RawBodyType = 'text' | 'html' | 'json' | 'xml' | 'javascript';
+export const RAW_BODY_TYPES: RawBodyType[] = ['text', 'html', 'json', 'xml', 'javascript'];
+export const RAW_BODY_CONTENT_TYPES: Record<RawBodyType, string> = {
+  text: 'text/plain',
+  html: 'text/html',
+  json: 'application/json',
+  xml: 'application/xml',
+  javascript: 'application/javascript',
+};
+export const RAW_BODY_TYPE_LABELS: Record<RawBodyType, string> = {
+  text: 'Text',
+  html: 'HTML',
+  json: 'JSON',
+  xml: 'XML',
+  javascript: 'JavaScript',
+};
 export type GrpcCallMode = 'unary' | 'serverStreaming' | 'clientStreaming' | 'bidi';
 
 export interface MultipartFieldModel {
@@ -54,6 +70,7 @@ export interface MultipartFieldModel {
 
 export interface RequestBodyModel {
   mode: BodyMode;
+  rawType: RawBodyType;
   text: string;
   base64: string;
   multipart: MultipartFieldModel[];
@@ -612,6 +629,52 @@ function multipartFieldToWire(field: MultipartFieldModel): JsonMap {
   };
 }
 
+export function normalizeRawBodyType(value: unknown): RawBodyType {
+  const normalized = str(value).trim().toLowerCase();
+  switch (normalized) {
+    case 'html':
+    case 'text/html':
+      return 'html';
+    case 'json':
+    case 'application/json':
+      return 'json';
+    case 'xml':
+    case 'application/xml':
+    case 'text/xml':
+    case 'html/xml':
+      return 'xml';
+    case 'javascript':
+    case 'js':
+    case 'application/javascript':
+    case 'text/javascript':
+    case 'application/x-javascript':
+      return 'javascript';
+    case 'text':
+    case 'txt':
+    case 'plain':
+    case 'plaintext':
+    case 'text/plain':
+    default:
+      return 'text';
+  }
+}
+
+export function rawBodyLanguage(rawType: RawBodyType): string {
+  switch (rawType) {
+    case 'html':
+      return 'html';
+    case 'json':
+      return 'json';
+    case 'xml':
+      return 'xml';
+    case 'javascript':
+      return 'javascript';
+    case 'text':
+    default:
+      return 'plaintext';
+  }
+}
+
 export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyModel {
   const raw = map(rawValue);
   const modeText = str(raw.mode).toLowerCase();
@@ -693,8 +756,18 @@ export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyMo
     grpcModeRaw === 'bidi'
       ? grpcModeRaw
       : 'unary';
+  const rawTypeSource =
+    raw.raw_type ??
+    raw.rawType ??
+    raw.language ??
+    raw.raw_content_type ??
+    raw.rawContentType ??
+    raw.content_type ??
+    raw.contentType;
+  const rawType: RawBodyType = normalizeRawBodyType(rawTypeSource);
   return {
     mode: mode ?? 'raw',
+    rawType,
     text,
     base64: str(raw.base64),
     multipart,
@@ -717,6 +790,7 @@ function bodyToRaw(body: RequestBodyModel, previous: unknown): JsonMap {
   delete prev['graphql_variables'];
   delete prev['persisted_query_id'];
   delete prev['operation_name'];
+  delete prev['raw_type'];
   delete prev['grpc_mode'];
   delete prev['grpc_schema_name'];
   delete prev['grpc_schema'];
@@ -763,6 +837,15 @@ function bodyToRaw(body: RequestBodyModel, previous: unknown): JsonMap {
       ...(body.operationName.trim()
         ? { operation_name: body.operationName }
         : {}),
+    };
+  }
+  if (body.mode === 'raw') {
+    return {
+      ...prev,
+      mode: 'raw',
+      text: body.text,
+      base64: body.base64,
+      raw_type: body.rawType,
     };
   }
   return { ...prev, mode: body.mode, text: body.text, base64: body.base64 };
@@ -1387,6 +1470,7 @@ export function makeNewRequest(
     params: [],
     body: {
       mode: grpc ? 'grpc' : graphql ? 'graphql' : 'none',
+      rawType: 'text',
       text: grpc ? '{}' : graphql ? 'query MyQuery {\n  \n}' : '',
       base64: '',
       multipart: [],
@@ -1571,6 +1655,7 @@ function bodyWireJson(body: RequestBodyModel): JsonMap {
 export function bodyImpliedContentType(body: RequestBodyModel): string | null {
   if (body.mode === 'json' || body.mode === 'graphql') return 'application/json';
   if (body.mode === 'base64') return 'application/octet-stream';
+  if (body.mode === 'raw') return RAW_BODY_CONTENT_TYPES[body.rawType] ?? 'text/plain';
   return null;
 }
 

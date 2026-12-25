@@ -1,6 +1,7 @@
 /** Requestly API Client export import (v1.1.0 + legacy v1.0.0). */
 import {
   normalizeKeyValueDataType,
+  normalizeRawBodyType,
   type ApiAuthModel,
   type ApiItemModel,
   type CollectionModel,
@@ -314,7 +315,12 @@ function parseCurrentBody(
   if (type === 'raw') {
     const rawContentType = stringify(body['rawContentType']).trim();
     if (rawContentType) ensureHeader(headers, 'Content-Type', rawContentType);
-    return bodyRaw(raw);
+    const rawOptions = asMap(body['options']);
+    const rawSettings = asMap(rawOptions['raw']);
+    const rawType = normalizeRawBodyType(
+      rawSettings['language'] ?? body['rawType'] ?? body['language'] ?? rawContentType,
+    );
+    return bodyRaw(raw, rawType);
   }
   if (type === 'binary') {
     const binary = stringify(body['binary']) || raw;

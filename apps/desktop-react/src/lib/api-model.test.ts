@@ -10,6 +10,7 @@ import {
   inferKeyValueDataType,
   keyValueDataTypeValid,
   moveItemInCollection,
+  normalizeRawBodyType,
   parseAuth,
   parseCollection,
   parseKeyValuesBulk,
@@ -181,6 +182,31 @@ describe('api model', () => {
       variables: { id: '7' },
       operationName: 'Other',
     });
+  });
+
+  it('supports raw body types, content types and persistence', () => {
+    expect(normalizeRawBodyType('application/javascript')).toBe('javascript');
+    expect(normalizeRawBodyType('text/html')).toBe('html');
+    expect(normalizeRawBodyType('unknown')).toBe('text');
+    let collection = parseCollection(docFrom(sampleRaw()));
+    collection = updateRequest(collection, 'req_1', (current) => ({
+      ...current,
+      body: {
+        ...current.body,
+        mode: 'raw',
+        rawType: 'xml',
+        text: '<root />',
+      },
+    }));
+    const doc = collectionToDocument(collection);
+    const saved = JSON.parse(doc.document);
+    expect(saved.items[0].body.raw_type).toBe('xml');
+    const rebuilt = parseCollection(doc);
+    const request = findRequest(rebuilt, 'req_1')!;
+    expect(request.body.rawType).toBe('xml');
+    const spec = buildSendDocument(rebuilt, request);
+    expect(spec.headers).toContainEqual({ name: 'Content-Type', value: 'application/xml' });
+    expect(spec.body).toMatchObject({ mode: 'raw', text: '<root />' });
   });
 
   it('infers, validates and bulk-edits parameter types', () => {
