@@ -281,6 +281,7 @@ function RequestBuilder({
             addLabel="Add parameter"
             showTypes
             bulkEdit
+            autoAppendRow
           />
         ) : tab === 'headers' ? (
           <KeyValueEditor

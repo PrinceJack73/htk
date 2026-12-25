@@ -42,6 +42,7 @@ export function KeyValueEditor({
   addLabel = 'Add row',
   showTypes = false,
   bulkEdit = false,
+  autoAppendRow = false,
 }: {
   rows: KeyValue[];
   onChange: (rows: KeyValue[]) => void;
@@ -50,6 +51,7 @@ export function KeyValueEditor({
   addLabel?: string;
   showTypes?: boolean;
   bulkEdit?: boolean;
+  autoAppendRow?: boolean;
 }) {
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkText, setBulkText] = useState('');
@@ -60,6 +62,19 @@ export function KeyValueEditor({
   };
   const remove = (index: number) => {
     onChange(rows.filter((_, i) => i !== index));
+  };
+  const updateValue = (index: number, value: string) => {
+    const next = rows.map((row, i) => (i === index ? { ...row, value } : row));
+    if (autoAppendRow && index === rows.length - 1 && value !== '') {
+      next.push({
+        id: newId('kv'),
+        key: '',
+        value: '',
+        enabled: true,
+        ...(showTypes ? { dataType: 'String' as const } : {}),
+      });
+    }
+    onChange(next);
   };
   const addRow = (dataType?: KeyValueDataType) => {
     onChange([
@@ -180,7 +195,7 @@ export function KeyValueEditor({
                 <div className="flex h-8 min-w-0 items-center border-l border-[var(--htk-hairline)] focus-within:bg-[var(--htk-raised)]">
                   <input
                     value={row.value}
-                    onChange={(event) => update(index, { value: event.target.value })}
+                    onChange={(event) => updateValue(index, event.target.value)}
                     placeholder={valuePlaceholder}
                     spellCheck={false}
                     aria-invalid={invalidType || undefined}
