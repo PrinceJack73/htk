@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ArrowDownToLine, ChevronDown, ChevronRight, Copy } from 'lucide-react';
+import {
+  ArrowDownToLine,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  ListFilter,
+  Search,
+  WrapText,
+  X,
+} from 'lucide-react';
 import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
+import { SelectMenu } from '@/components/htk/SelectMenu';
+import { MarkdownPreview } from '@/components/htk/MarkdownPreview';
 import {
   BODY_HEX_RENDER_LIMIT,
   BODY_JSON_TREE_LIMIT,
@@ -45,6 +56,15 @@ import {
   type ProtoSchema,
 } from '@/lib/capture-proto';
 import { cn } from '@/lib/utils';
+import {
+  RESPONSE_TEXT_FORMATS,
+  RESPONSE_TEXT_FORMAT_LABELS,
+  countSearchMatches,
+  detectResponseTextFormat,
+  filterTextLines,
+  formatResponseText,
+  type ResponseTextFormat,
+} from '@/lib/response-view';
 
 export interface BodyViewerProps {
   base64: string | null;
@@ -66,7 +86,42 @@ export interface BodyViewerProps {
   protoMessage?: string;
 }
 
-type ViewMode = 'pretty' | 'raw' | 'hex';
+type ViewMode = 'pretty' | 'raw' | 'base64' | 'hex';
+
+function HighlightedText({
+  text,
+  query,
+  filter,
+}: {
+  text: string;
+  query: string;
+  filter: boolean;
+}) {
+  const needle = query.trim();
+  const display = filter && needle ? filterTextLines(text, needle) : text;
+  if (!needle) return <>{display}</>;
+  const lower = display.toLowerCase();
+  const lowerNeedle = needle.toLowerCase();
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  let index = 0;
+  while (cursor <= display.length) {
+    const found = lower.indexOf(lowerNeedle, cursor);
+    if (found < 0) break;
+    if (found > cursor) parts.push(display.slice(cursor, found));
+    parts.push(
+      <mark
+        key={index++}
+        className="rounded-[2px] bg-[color-mix(in_srgb,var(--htk-signal)_38%,transparent)] px-0 text-[var(--htk-text-primary)]"
+      >
+        {display.slice(found, found + needle.length)}
+      </mark>,
+    );
+    cursor = found + Math.max(1, needle.length);
+  }
+  if (cursor < display.length) parts.push(display.slice(cursor));
+  return <>{parts}</>;
+}
 
 function kindLabel(kind: BodyKind): string {
   switch (kind) {
@@ -663,11 +718,17 @@ export function BodyViewer({
   protoMessage = '',
 }: BodyViewerProps) {
   const [mode, setMode] = useState<ViewMode>('pretty');
+  const [format, setFormat] = useState<'auto' | ResponseTextFormat>('auto');
+  const [wrap, setWrap] = useState(true);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [filterLines, setFilterLines] = useState(false);
   const [markupPreview, setMarkupPreview] = useState(false);
   const [copied, setCopied] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [grpcState, setGrpcState] = useState<GrpcBody | null>(null);
   const copiedTimer = useRef<number | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const decoded = useMemo(() => {
     if (!base64) return null;
@@ -687,6 +748,10 @@ export function BodyViewer({
 
   useEffect(() => {
     setMarkupPreview(false);
+    setFormat('auto');
+    setSearchOpen(false);
+    setQuery('');
+    setFilterLines(false);
     setSaveError(null);
     setCopied(false);
   }, [base64, contentType, contentEncoding]);
@@ -732,6 +797,38 @@ export function BodyViewer({
     [decoded, kind],
   );
 
+  const detectedFormat = useMemo<ResponseTextFormat>(
+    () =>
+      decoded
+        ? detectResponseTextFormat(contentType, decoded.kind, decoded.text)
+        : 'text',
+    [decoded, contentType],
+  );
+  const effectiveFormat: ResponseTextFormat =
+    format === 'auto' ? detectedFormat : format;
+  const textLikeKind =
+    kind === 'json' || kind === 'html' || kind === 'xml' || kind === 'text';
+  const formatted = useMemo(
+    () =>
+      decoded && textLikeKind
+        ? formatResponseText(decoded.text, effectiveFormat)
+        : { text: decoded?.text ?? '', warning: null as string | null },
+    [decoded, textLikeKind, effectiveFormat],
+  );
+  const searchableText =
+    mode === 'raw'
+      ? decoded?.text ?? ''
+      : mode === 'base64'
+        ? base64 ?? ''
+        : mode === 'hex'
+          ? decoded?.hex ?? ''
+          : textLikeKind
+            ? formatted.text
+            : decoded?.text ?? '';
+  const matchCount = countSearchMatches(searchableText, query);
+  const queryActive = query.trim().length > 0;
+  const wrapClass = wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre';
+
   const copyBody = useCallback(async () => {
     if (!base64) return;
     const bytes = decodeBase64(base64);
@@ -739,8 +836,13 @@ export function BodyViewer({
     let copyText = '';
     if (mode === 'hex') {
       copyText = hexDump(bytes, bytes.length);
+    } else if (mode === 'base64') {
+      copyText = base64;
     } else if (mode === 'raw') {
       copyText = bytesToText(bytes);
+    } else if (textLikeKind) {
+      const textNow = bytesToText(bytes);
+      copyText = formatResponseText(textNow, effectiveFormat).text;
     } else {
       switch (kindNow) {
         case 'json': {
@@ -770,7 +872,7 @@ export function BodyViewer({
     } catch {
       // Clipboard failures are rare; leave the button unlabelled as copied.
     }
-  }, [base64, contentType, mode]);
+  }, [base64, contentType, mode, textLikeKind, effectiveFormat]);
 
   const saveBody = useCallback(async () => {
     if (!base64 || !onSave) return;
@@ -808,7 +910,20 @@ export function BodyViewer({
   }
 
   const jsonLimited = kind === 'json' && decoded.bytes.length > BODY_JSON_TREE_LIMIT;
-  const jsonInvalid = kind === 'json' && !jsonLimited && jsonParsed && !jsonParsed.valid;
+
+  const renderTextBlock = (text: string, leading?: ReactNode) => (
+    <div className="flex h-full min-h-0 flex-col">
+      {leading ? <div className="shrink-0 p-3 pb-0">{leading}</div> : null}
+      <pre
+        className={cn(
+          'htk-data m-0 min-h-0 flex-1 overflow-auto p-3 leading-[1.5] text-[var(--htk-text-primary)]',
+          wrapClass,
+        )}
+      >
+        <HighlightedText text={text} query={query} filter={filterLines} />
+      </pre>
+    </div>
+  );
 
   const renderPretty = () => {
     if (decoded.bytes.length === 0) {
@@ -818,73 +933,68 @@ export function BodyViewer({
         </div>
       );
     }
+    if (textLikeKind) {
+      if (
+        (effectiveFormat === 'html' || effectiveFormat === 'xml') &&
+        markupPreview &&
+        !queryActive
+      ) {
+        return (
+          <iframe
+            title="Body preview"
+            sandbox=""
+            srcDoc={decoded.text}
+            className="h-full w-full border-0 bg-white"
+          />
+        );
+      }
+      if (
+        effectiveFormat === 'markdown' &&
+        markupPreview &&
+        !queryActive
+      ) {
+        return <MarkdownPreview text={decoded.text} wrap={wrap} />;
+      }
+      if (
+        effectiveFormat === 'json' &&
+        jsonTree &&
+        kind === 'json' &&
+        jsonParsed?.valid &&
+        !queryActive &&
+        !jsonLimited
+      ) {
+        return <JsonTree value={jsonParsed.value} />;
+      }
+      const notices: ReactNode[] = [];
+      if (decoded.clippedRaw) {
+        notices.push(
+          <Note key="clipped" tone="warn">
+            Showing the first {describeBytes(BODY_RAW_RENDER_LIMIT)} of{' '}
+            {describeBytes(decoded.bytes.length)}. Copy and Save use the full body.
+          </Note>,
+        );
+      }
+      if (jsonLimited && effectiveFormat === 'json' && jsonTree && !queryActive) {
+        notices.push(
+          <Note key="json-limit" tone="warn">
+            JSON tree limited to {describeBytes(BODY_JSON_TREE_LIMIT)} of{' '}
+            {describeBytes(decoded.bytes.length)}. Showing plain text; Copy and Save use the full body.
+          </Note>,
+        );
+      }
+      if (formatted.warning) {
+        notices.push(
+          <Note key="format-warning" tone="warn">
+            {formatted.warning}
+          </Note>,
+        );
+      }
+      return renderTextBlock(
+        formatted.text,
+        notices.length > 0 ? <>{notices}</> : undefined,
+      );
+    }
     switch (kind) {
-      case 'json': {
-        if (jsonTree && jsonParsed?.valid) {
-          return <JsonTree value={jsonParsed.value} />;
-        }
-        if (jsonLimited) {
-          return (
-            <div className="h-full overflow-auto p-3">
-              <Note tone="warn">
-                JSON tree limited to {describeBytes(BODY_JSON_TREE_LIMIT)} of {describeBytes(decoded.bytes.length)}.
-                Showing plain text; Copy and Save use the full body.
-              </Note>
-              <pre className="htk-data m-0 whitespace-pre-wrap break-words text-[var(--htk-text-primary)]">
-                {decoded.text}
-              </pre>
-            </div>
-          );
-        }
-        if (jsonInvalid) {
-          return (
-            <div className="h-full overflow-auto p-3">
-              <Note tone="warn">Not valid JSON. Showing the raw text instead.</Note>
-              <pre className="htk-data m-0 whitespace-pre-wrap break-words text-[var(--htk-text-primary)]">
-                {decoded.text}
-              </pre>
-            </div>
-          );
-        }
-        const pretty = prettyJsonText(decoded.text) ?? decoded.text;
-        return (
-          <pre className="htk-data m-0 h-full overflow-auto whitespace-pre-wrap break-words p-3 text-[var(--htk-text-primary)]">
-            {pretty}
-          </pre>
-        );
-      }
-      case 'html':
-      case 'xml': {
-        if (markupPreview) {
-          return (
-            <iframe
-              title="Body preview"
-              sandbox=""
-              srcDoc={decoded.text}
-              className="h-full w-full border-0 bg-white"
-            />
-          );
-        }
-        return (
-          <pre className="htk-data m-0 h-full overflow-auto whitespace-pre-wrap break-words p-3 text-[var(--htk-text-primary)]">
-            {decoded.text}
-          </pre>
-        );
-      }
-      case 'text':
-        return (
-          <div className="h-full overflow-auto p-3">
-            {decoded.clippedRaw ? (
-              <Note tone="warn">
-                Showing the first {describeBytes(BODY_RAW_RENDER_LIMIT)} of {describeBytes(decoded.bytes.length)}.
-                Copy and Save use the full body.
-              </Note>
-            ) : null}
-            <pre className="htk-data m-0 whitespace-pre-wrap break-words leading-[1.5] text-[var(--htk-text-primary)]">
-              {decoded.text}
-            </pre>
-          </div>
-        );
       case 'image':
         return <ImagePreview bytes={decoded.bytes} base64={base64} contentType={contentType} />;
       case 'form':
@@ -915,7 +1025,12 @@ export function BodyViewer({
                   </span>
                 </div>
                 <div className="rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-2">
-                  <pre className="htk-data m-0 whitespace-pre-wrap break-words text-[var(--htk-text-primary)]">
+                  <pre
+                    className={cn(
+                      'htk-data m-0 text-[var(--htk-text-primary)]',
+                      wrapClass,
+                    )}
+                  >
                     {transcript || `(empty ${protoShortName(protoSchema, protoMessage)})`}
                   </pre>
                 </div>
@@ -936,12 +1051,10 @@ export function BodyViewer({
         if (isProbablyText(decoded.bytes)) {
           const text = bytesToText(decoded.bytes);
           const parsed = tryDecodeJson(text);
-          if (parsed.valid && jsonTree) return <JsonTree value={parsed.value} />;
-          return (
-            <pre className="htk-data m-0 h-full overflow-auto whitespace-pre-wrap break-words p-3 text-[var(--htk-text-primary)]">
-              {text}
-            </pre>
-          );
+          if (parsed.valid && jsonTree && !queryActive) {
+            return <JsonTree value={parsed.value} />;
+          }
+          return renderTextBlock(text);
         }
         return (
           <div className="h-full overflow-auto p-3">
@@ -957,53 +1070,99 @@ export function BodyViewer({
             <HexPreview bytes={decoded.bytes} limit={256} />
           </div>
         );
+      default:
+        return renderTextBlock(decoded.text);
     }
   };
 
-  const renderRaw = () => (
-    <div className="h-full overflow-auto p-3">
-      {decoded.clippedRaw ? (
+  const renderRaw = () =>
+    renderTextBlock(
+      decoded.text,
+      decoded.clippedRaw ? (
         <Note tone="warn">
-          Showing the first {describeBytes(BODY_RAW_RENDER_LIMIT)} of {describeBytes(decoded.bytes.length)}.
-          Copy and Save use the full body.
+          Showing the first {describeBytes(BODY_RAW_RENDER_LIMIT)} of{' '}
+          {describeBytes(decoded.bytes.length)}. Copy and Save use the full body.
         </Note>
-      ) : null}
-      <pre className="htk-data m-0 whitespace-pre-wrap break-words leading-[1.45] text-[var(--htk-text-primary)]">
-        {decoded.text}
-      </pre>
-    </div>
-  );
+      ) : undefined,
+    );
 
-  const renderHex = () => (
-    <div className="h-full overflow-auto p-3">
-      {decoded.bytes.length > BODY_HEX_RENDER_LIMIT ? (
+  const renderBase64 = () => renderTextBlock(base64 ?? '');
+
+  const renderHex = () =>
+    renderTextBlock(
+      decoded.hex,
+      decoded.bytes.length > BODY_HEX_RENDER_LIMIT ? (
         <Note tone="warn">
-          Hex view limited to {describeBytes(BODY_HEX_RENDER_LIMIT)} of {describeBytes(decoded.bytes.length)}.
-          Copy and Save use the full body.
+          Hex view limited to {describeBytes(BODY_HEX_RENDER_LIMIT)} of{' '}
+          {describeBytes(decoded.bytes.length)}. Copy and Save use the full body.
         </Note>
-      ) : null}
-      <pre className="htk-data m-0 whitespace-pre-wrap break-words leading-[1.45] text-[var(--htk-text-primary)]">
-        {decoded.hex}
-      </pre>
-    </div>
-  );
+      ) : undefined,
+    );
+
+  const formatOptions = [
+    {
+      value: 'auto',
+      label: `Auto (${RESPONSE_TEXT_FORMAT_LABELS[detectedFormat]})`,
+    },
+    ...RESPONSE_TEXT_FORMATS.map((item) => ({
+      value: item,
+      label: RESPONSE_TEXT_FORMAT_LABELS[item],
+    })),
+  ];
+  const previewable =
+    effectiveFormat === 'html' ||
+    effectiveFormat === 'xml' ||
+    effectiveFormat === 'markdown';
+  const kindDisplay = textLikeKind
+    ? RESPONSE_TEXT_FORMAT_LABELS[effectiveFormat].toLowerCase()
+    : kindLabel(kind);
+  const kindDisplayColor =
+    textLikeKind && effectiveFormat !== 'text'
+      ? effectiveFormat === 'json'
+        ? 'var(--htk-signal)'
+        : effectiveFormat === 'javascript' ||
+            effectiveFormat === 'markdown' ||
+            effectiveFormat === 'yaml'
+          ? 'var(--htk-warn)'
+          : 'var(--htk-info)'
+      : kindColor(kind);
+  const modes: { value: ViewMode; label: string }[] = [
+    { value: 'pretty', label: 'Pretty' },
+    { value: 'raw', label: 'Raw' },
+    { value: 'base64', label: 'Base64' },
+    { value: 'hex', label: 'Hex' },
+  ];
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--htk-canvas)]">
       <div className="shrink-0 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3 py-2">
         <div className="flex items-center gap-2">
-          <Tag label={kindLabel(kind)} color={kindColor(kind)} />
+          <Tag label={kindDisplay} color={kindDisplayColor} />
           <span
             className="htk-data min-w-0 flex-1 truncate text-[var(--htk-text-secondary)]"
             title={contentType || 'no content type'}
           >
             {contentType.trim() || 'no content type'}
           </span>
+          {mode === 'pretty' && textLikeKind ? (
+            <SelectMenu
+              ariaLabel="Response format"
+              value={format}
+              onChange={(value) => {
+                setFormat(value as 'auto' | ResponseTextFormat);
+                setMarkupPreview(false);
+              }}
+              options={formatOptions}
+              className="h-6 w-[122px] shrink-0 px-1.5 font-mono text-[10px] text-[var(--htk-text-secondary)]"
+              itemClassName="text-[11px]"
+              menuClassName="min-w-[138px]"
+            />
+          ) : null}
           <span className="htk-numeric shrink-0 text-[var(--htk-text-tertiary)]">
             {describeBytes(decoded.bytes.length)}
           </span>
         </div>
-        <div className="mt-2 flex min-w-0 items-center gap-1">
+        <div className="mt-2 flex min-w-0 items-center gap-1 overflow-x-auto scrollbar-hide">
           <Tabs
             value={mode}
             onValueChange={(value) => setMode(value as ViewMode)}
@@ -1014,18 +1173,18 @@ export function BodyViewer({
               className="border-b border-[var(--htk-hairline)] bg-transparent px-0"
               wrapperClassName="shrink-0"
             >
-              {(['pretty', 'raw', 'hex'] as ViewMode[]).map((item) => (
+              {modes.map((item) => (
                 <TabsTrigger
-                  key={item}
-                  value={item}
-                  className="h-7 min-h-0 px-1.5 pb-0 pt-0 font-mono text-[10px] font-medium capitalize"
+                  key={item.value}
+                  value={item.value}
+                  className="h-7 min-h-0 px-1.5 pb-0 pt-0 font-mono text-[10px] font-medium"
                 >
-                  {item}
+                  {item.label}
                 </TabsTrigger>
               ))}
             </TabsList>
           </Tabs>
-          {mode === 'pretty' && (kind === 'html' || kind === 'xml') ? (
+          {mode === 'pretty' && previewable && !queryActive ? (
             <Tabs
               value={markupPreview ? 'preview' : 'source'}
               onValueChange={(value) => setMarkupPreview(value === 'preview')}
@@ -1051,10 +1210,48 @@ export function BodyViewer({
               </TabsList>
             </Tabs>
           ) : null}
-          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          <div className="ml-auto flex shrink-0 items-center gap-0.5">
             {copied ? (
               <span className="font-mono text-[10px] text-[var(--htk-signal)]">Copied</span>
             ) : null}
+            <button
+              type="button"
+              aria-label="Search response"
+              aria-pressed={searchOpen}
+              title="Search response"
+              onClick={() => {
+                if (!searchOpen) {
+                  setSearchOpen(true);
+                  window.setTimeout(() => searchInputRef.current?.focus(), 0);
+                } else {
+                  setSearchOpen(false);
+                  setQuery('');
+                  setFilterLines(false);
+                }
+              }}
+              className={cn(
+                'inline-flex h-6 items-center justify-center rounded px-1.5 text-[var(--htk-text-secondary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]',
+                searchOpen && 'bg-[var(--htk-raised)] text-[var(--htk-text-primary)]',
+              )}
+            >
+              <Search size={11} />
+            </button>
+            <button
+              type="button"
+              aria-label={wrap ? 'Unwrap lines' : 'Wrap lines'}
+              aria-pressed={wrap}
+              title={wrap ? 'Unwrap lines' : 'Wrap lines'}
+              onClick={() => setWrap((value) => !value)}
+              className={cn(
+                'inline-flex h-6 items-center gap-1 rounded px-1.5 text-[10px] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]',
+                wrap
+                  ? 'bg-[var(--htk-signal-dim)] text-[var(--htk-signal)]'
+                  : 'text-[var(--htk-text-secondary)]',
+              )}
+            >
+              <WrapText size={11} />
+              Wrap
+            </button>
             <button
               type="button"
               onClick={() => void copyBody()}
@@ -1076,12 +1273,65 @@ export function BodyViewer({
             {headerActions}
           </div>
         </div>
+        {searchOpen ? (
+          <div className="mt-2 flex items-center gap-1.5 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-2 py-1">
+            <Search size={11} className="shrink-0 text-[var(--htk-text-tertiary)]" />
+            <input
+              ref={searchInputRef}
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="Search response"
+              spellCheck={false}
+              aria-label="Search response"
+              className="h-5 min-w-0 flex-1 bg-transparent font-mono text-[11px] text-[var(--htk-text-primary)] outline-none placeholder:text-[var(--htk-text-tertiary)]"
+            />
+            {queryActive ? (
+              <span className="shrink-0 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+                {matchCount} {matchCount === 1 ? 'match' : 'matches'}
+              </span>
+            ) : null}
+            <button
+              type="button"
+              aria-pressed={filterLines}
+              disabled={!queryActive}
+              title="Show only matching lines"
+              onClick={() => setFilterLines((value) => !value)}
+              className={cn(
+                'inline-flex h-5 shrink-0 items-center gap-1 rounded px-1 font-mono text-[10px] outline-none disabled:opacity-40',
+                filterLines && queryActive
+                  ? 'bg-[var(--htk-signal-dim)] text-[var(--htk-signal)]'
+                  : 'text-[var(--htk-text-secondary)] hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]',
+              )}
+            >
+              <ListFilter size={10} />
+              Filter
+            </button>
+            <button
+              type="button"
+              aria-label="Close search"
+              onClick={() => {
+                setSearchOpen(false);
+                setQuery('');
+                setFilterLines(false);
+              }}
+              className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--htk-text-tertiary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]"
+            >
+              <X size={11} />
+            </button>
+          </div>
+        ) : null}
         {saveError ? (
           <div className="mt-1 truncate font-mono text-[10px] text-[var(--htk-danger)]">{saveError}</div>
         ) : null}
       </div>
       <div className="min-h-0 flex-1">
-        {mode === 'pretty' ? renderPretty() : mode === 'raw' ? renderRaw() : renderHex()}
+        {mode === 'pretty'
+          ? renderPretty()
+          : mode === 'raw'
+            ? renderRaw()
+            : mode === 'base64'
+              ? renderBase64()
+              : renderHex()}
       </div>
     </div>
   );

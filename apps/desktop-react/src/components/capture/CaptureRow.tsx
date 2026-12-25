@@ -3,6 +3,8 @@ import { MoreHorizontal } from 'lucide-react';
 import type { ExchangeRow } from '@shared/contract';
 import { MethodPill } from '@/components/htk/MethodPill';
 import { formatBytes, formatTime, splitUrl, statusTone } from '@/lib/format';
+import { SizeHover, TimingHover } from '@/components/htk/ResponseMeta';
+import { exchangeSizes, exchangeTiming } from '@/lib/response-insights';
 import { headerValueOf } from '@/lib/capture-request';
 import { cn } from '@/lib/utils';
 
@@ -35,6 +37,8 @@ export const CaptureRow = forwardRef<HTMLDivElement, CaptureRowProps>(function C
   const hint = protocolHint(row);
   const durationTone =
     row.durationMs > 400 ? 'var(--htk-warn)' : 'var(--htk-text-secondary)';
+  const sizes = exchangeSizes(row);
+  const timing = exchangeTiming(row);
 
   return (
     <div
@@ -107,15 +111,21 @@ export const CaptureRow = forwardRef<HTMLDivElement, CaptureRowProps>(function C
           </span>
         ) : null}
       </span>
-      <span className="htk-numeric w-[58px] shrink-0 truncate text-right text-[11px] text-[var(--htk-text-secondary)]">
-        {row.responseBodyBytes ? formatBytes(row.responseBodyBytes) : '—'}
-      </span>
-      <span
-        className="htk-numeric w-[66px] shrink-0 truncate text-right text-[11px]"
-        style={{ color: durationTone }}
+      <SizeHover
+        sizes={sizes}
+        className="htk-numeric w-[58px] shrink-0 justify-end truncate text-right text-[11px] text-[var(--htk-text-secondary)]"
       >
-        {row.durationMs ? `${Math.round(row.durationMs)} ms` : '—'}
-      </span>
+        {row.status ? formatBytes(sizes.responseTotal) : '—'}
+      </SizeHover>
+      <TimingHover
+        totalMs={row.durationMs}
+        timing={timing}
+        className="htk-numeric w-[66px] shrink-0 justify-end truncate text-right text-[11px]"
+      >
+        <span style={{ color: durationTone }}>
+          {row.durationMs ? `${Math.round(row.durationMs)} ms` : '—'}
+        </span>
+      </TimingHover>
       <button
         type="button"
         aria-label="Row actions"

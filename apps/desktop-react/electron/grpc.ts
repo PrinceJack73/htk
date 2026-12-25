@@ -141,6 +141,11 @@ function normalizeExchange(raw: any): ExchangeRow {
     trailers: normalizeHeaders(raw?.trailers),
     requestTrailers: normalizeHeaders(raw?.requestTrailers),
     parentExchangeId: String(raw?.parentExchangeId ?? ''),
+    ...(Number(raw?.dnsMs ?? 0) > 0 ? { dnsMs: Number(raw.dnsMs) } : {}),
+    ...(Number(raw?.connectMs ?? 0) > 0 ? { connectMs: Number(raw.connectMs) } : {}),
+    ...(Number(raw?.tlsMs ?? 0) > 0 ? { tlsMs: Number(raw.tlsMs) } : {}),
+    ...(Number(raw?.ttfbMs ?? 0) > 0 ? { ttfbMs: Number(raw.ttfbMs) } : {}),
+    ...(Number(raw?.downloadMs ?? 0) > 0 ? { downloadMs: Number(raw.downloadMs) } : {}),
   };
 }
 
@@ -202,6 +207,15 @@ function normalizeCaptureEvent(raw: any): CaptureEvent {
       responseBody: normalizeBlobRef(raw.completed.responseBody),
       trailers: normalizeHeaders(raw.completed.trailers),
       requestTrailers: normalizeHeaders(raw.completed.requestTrailers),
+      timing: raw.completed.timing
+        ? {
+            dnsMs: Number(raw.completed.timing.dnsMs ?? raw.completed.timing.dns_ms ?? 0),
+            connectMs: Number(raw.completed.timing.connectMs ?? raw.completed.timing.connect_ms ?? 0),
+            tlsMs: Number(raw.completed.timing.tlsMs ?? raw.completed.timing.tls_ms ?? 0),
+            ttfbMs: Number(raw.completed.timing.ttfbMs ?? raw.completed.timing.ttfb_ms ?? 0),
+            downloadMs: Number(raw.completed.timing.downloadMs ?? raw.completed.timing.download_ms ?? 0),
+          }
+        : undefined,
     };
   }
   if (raw?.failed) {

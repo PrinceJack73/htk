@@ -43,6 +43,8 @@ import { bytesToText } from '@/lib/body-content';
 import { decodeBase64, formatBytes, formatDuration, formatTime, splitUrl, statusTone } from '@/lib/format';
 import type { CaptureWorkspace } from '@/lib/use-capture';
 import { BodyTab } from './BodyTab';
+import { SizeHover, TimingHover } from '@/components/htk/ResponseMeta';
+import { exchangeSizes, exchangeTiming } from '@/lib/response-insights';
 import { CodeSnippetDialog } from './CodeSnippetDialog';
 import { CookieJarDialog } from './CookieJarDialog';
 import { ExplainDialog } from './ExplainDialog';
@@ -444,8 +446,12 @@ export function CaptureInspector({
           </span>
         </div>
         <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-[var(--htk-text-secondary)]">
-          <span>{formatDuration(row.durationMs)}</span>
-          <span>{formatBytes(row.responseBodyBytes)}</span>
+          <TimingHover totalMs={row.durationMs} timing={exchangeTiming(row)}>
+            {formatDuration(row.durationMs)}
+          </TimingHover>
+          <SizeHover sizes={exchangeSizes(row)}>
+            {formatBytes(exchangeSizes(row).responseTotal)}
+          </SizeHover>
           {row.httpVersion ? (
             <span className="rounded border border-[var(--htk-hairline)] px-1 text-[10px] uppercase text-[var(--htk-text-secondary)]">
               {row.httpVersion}

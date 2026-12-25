@@ -11,6 +11,7 @@ import type { ApiWorkspace } from '@/lib/use-api';
 import { bodyImpliedContentType } from '@/lib/api-model';
 import { base64ToBytes, bytesToBase64, bytesToUtf8 } from '@/lib/api/encoding';
 import { BodyViewer } from '@/components/htk/BodyViewer';
+import { SizeHover, TimingHover } from '@/components/htk/ResponseMeta';
 import { ResponseDiffDialog } from '@/components/dialogs/ResponseDiffDialog';
 import { CodeEditor } from '@/components/htk/CodeEditor';
 import {
@@ -25,6 +26,7 @@ import { cn } from '@/lib/utils';
 import { Button, IconButton, Notice, UnderlineTabs } from './ui';
 import { SessionPanel } from './SessionPanel';
 import { GraphqlResponseSummary } from './GraphqlResponseSummary';
+import { apiResponseSizes } from '@/lib/response-insights';
 
 type ResponseTab = 'body' | 'headers' | 'trailers';
 
@@ -51,9 +53,9 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
   const lastResponsesRef = useRef<Map<string, import('@shared/contract').ApiSendResponse>>(new Map());
   const response = workspace.response;
   const request = workspace.selectedRequest;
-  const size = useMemo(
-    () => (response ? decodeBase64(response.bodyBase64).length : 0),
-    [response],
+  const responseSizes = useMemo(
+    () => (response && request ? apiResponseSizes(request, response) : null),
+    [request, response],
   );
   const contentType = response ? headerValue(response.headers, 'content-type') : '';
   const isBinary = useMemo(
@@ -163,12 +165,20 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
             >
               {response.status || 'error'}
             </span>
-            <span className="font-mono text-[11px] text-[var(--htk-text-secondary)]">
+            <TimingHover
+              totalMs={response.durationMs}
+              className="font-mono text-[11px] text-[var(--htk-text-secondary)]"
+            >
               {formatDuration(response.durationMs)}
-            </span>
-            <span className="font-mono text-[11px] text-[var(--htk-text-secondary)]">
-              {formatBytes(size)}
-            </span>
+            </TimingHover>
+            {responseSizes ? (
+              <SizeHover
+                sizes={responseSizes}
+                className="font-mono text-[11px] text-[var(--htk-text-secondary)]"
+              >
+                {formatBytes(responseSizes.responseTotal)}
+              </SizeHover>
+            ) : null}
             {response.protocol ? (
               <span className="rounded border border-[var(--htk-hairline)] px-1 font-mono text-[10px] uppercase text-[var(--htk-info)]">
                 {response.protocol}

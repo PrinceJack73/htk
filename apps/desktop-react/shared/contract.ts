@@ -36,6 +36,12 @@ export interface ExchangeRow {
   trailers: Header[];
   requestTrailers: Header[];
   parentExchangeId: string;
+  /** Optional phase timings reported by the capture pipeline. */
+  dnsMs?: number;
+  connectMs?: number;
+  tlsMs?: number;
+  ttfbMs?: number;
+  downloadMs?: number;
 }
 
 export interface SessionsResponse {
@@ -104,6 +110,13 @@ export type CaptureEvent = {
     responseBody?: BlobRef | null;
     trailers?: Header[];
     requestTrailers?: Header[];
+    timing?: {
+      dnsMs?: number;
+      connectMs?: number;
+      tlsMs?: number;
+      ttfbMs?: number;
+      downloadMs?: number;
+    };
   };
   failed?: {
     exchangeId: string;
