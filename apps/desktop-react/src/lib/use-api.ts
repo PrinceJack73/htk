@@ -82,6 +82,7 @@ import {
   type ApiSessionModel,
 } from './api/session';
 import { OAuth2TokenProvider, type OAuth2Token } from './api/oauth';
+import { applyAuthSigning, COMPUTED_AUTH_TYPES } from './api/auth-signing';
 import { base64ToBytes, bytesToUtf8, utf8ToBase64, utf8ToBytes } from './api/encoding';
 import {
   PluginStore,
@@ -1610,6 +1611,8 @@ export function useApiWorkspace(connected: boolean) {
             oauthScope: built.auth.oauthScope,
             oauthGrant: built.auth.oauthGrant,
             oauthRefreshToken: built.auth.oauthRefreshToken,
+            oauthHeaderPrefix: built.auth.oauthHeaderPrefix,
+            oauthTokenType: built.auth.oauthTokenType,
           });
           rememberSecrets([token.accessToken, token.headerValue]);
           persistOAuthMetadata(collectionKey(collection), request.id, requestOwnsAuth, token);
@@ -1675,6 +1678,27 @@ export function useApiWorkspace(connected: boolean) {
             }
           }
         }
+      }
+
+      if (COMPUTED_AUTH_TYPES.has(built.auth.type)) {
+        let awsCredentials:
+          | { accessKeyId: string; secretAccessKey: string; sessionToken?: string }
+          | null = null;
+        if (
+          built.auth.type === 'awsSignature' &&
+          !(built.auth.awsAccessKey && built.auth.awsSecretKey) &&
+          typeof window.htk.aws?.credentials === 'function'
+        ) {
+          try {
+            awsCredentials = await window.htk.aws.credentials(built.auth.awsProfile);
+          } catch {
+            awsCredentials = null;
+          }
+        }
+        document = await applyAuthSigning(document, built.auth, {
+          disabledAutoHeaders: request.disabledAutoHeaders,
+          awsCredentials,
+        });
       }
 
       if (request.settings.attachLocalCookieJar) {

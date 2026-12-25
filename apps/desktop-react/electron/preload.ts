@@ -152,6 +152,10 @@ const bridge: HtkBridge = {
     request: (params: HttpRequestParams) =>
       ipcRenderer.invoke('http:request', params),
   },
+  aws: {
+    credentials: (profile: string) =>
+      ipcRenderer.invoke('aws:credentials', profile),
+  },
   desktop: {
     getSettings: () => ipcRenderer.invoke('desktop:getSettings'),
     setSettings: (patch: Partial<DesktopSettings>) =>

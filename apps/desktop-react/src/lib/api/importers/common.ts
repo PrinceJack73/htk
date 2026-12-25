@@ -1,4 +1,5 @@
 import {
+  emptyAuth,
   newId,
   makeNewRequest,
   newCollectionModel,
@@ -171,24 +172,7 @@ export function bodyGraphql(
 export function makeAuth(
   partial?: Partial<ApiAuthModel>,
 ): ApiAuthModel {
-  return {
-    type: 'none',
-    username: '',
-    password: '',
-    token: '',
-    apiKeyName: '',
-    apiKeyValue: '',
-    apiKeyInHeader: true,
-    oauthTokenUrl: '',
-    oauthClientId: '',
-    oauthClientSecret: '',
-    oauthScope: '',
-    oauthGrant: 'clientCredentials',
-    oauthRefreshToken: '',
-    oauthLastRefreshAt: null,
-    oauthAccessTokenExpiresAt: null,
-    ...partial,
-  };
+  return { ...emptyAuth('none'), ...partial };
 }
 
 export function makeImportedRequest(init: {

@@ -452,6 +452,12 @@ export interface SendWsFramesParams {
 }
 
 /** The object exposed as `window.htk` by `electron/preload.ts`. */
+export interface AwsCredentials {
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken?: string;
+}
+
 export interface HtkBridge {
   app: {
     info(): Promise<AppInfo>;
@@ -544,6 +550,9 @@ export interface HtkBridge {
   };
   http: {
     request(params: HttpRequestParams): Promise<HttpResponseData>;
+  };
+  aws: {
+    credentials(profile: string): Promise<AwsCredentials | null>;
   };
   desktop: {
     getSettings(): Promise<DesktopSettings>;

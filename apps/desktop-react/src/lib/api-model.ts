@@ -96,7 +96,18 @@ export interface RequestSettingsModel {
   attachLocalCookieJar: boolean;
 }
 
-export type ApiOAuth2Grant = 'clientCredentials' | 'password' | 'refreshToken';
+export type ApiOAuth2Grant =
+  | 'clientCredentials'
+  | 'password'
+  | 'refreshToken'
+  | 'authorizationCode'
+  | 'authorizationCodePkce'
+  | 'implicit'
+  | 'manual';
+
+export type ApiOAuth1AddTo = 'header' | 'body';
+export type ApiJwtAddTo = 'header' | 'query';
+export type ApiAwsAttachment = 'header' | 'presigned';
 
 export interface ApiAuthModel {
   type: string;
@@ -114,6 +125,81 @@ export interface ApiAuthModel {
   oauthRefreshToken: string;
   oauthLastRefreshAt: string | null;
   oauthAccessTokenExpiresAt: string | null;
+  // OAuth 2.0 extended
+  oauthAuthorizationUrl: string;
+  oauthCallbackUrl: string;
+  oauthHeaderPrefix: string;
+  oauthTokenType: 'accessToken' | 'idToken';
+  oauthCodeChallengeMethod: 'S256' | 'plain';
+  oauthState: string;
+  // Digest
+  digestAlgorithm: string;
+  digestQop: string;
+  digestDisableRetry: boolean;
+  // NTLM
+  ntlmDomain: string;
+  ntlmWorkstation: string;
+  // OAuth 1.0
+  oauth1ConsumerKey: string;
+  oauth1ConsumerSecret: string;
+  oauth1Token: string;
+  oauth1TokenSecret: string;
+  oauth1SignatureMethod: string;
+  oauth1Realm: string;
+  oauth1PrivateKey: string;
+  oauth1AddTo: ApiOAuth1AddTo;
+  oauth1IncludeBodyHash: boolean;
+  oauth1AddEmptyParams: boolean;
+  oauth1EncodeHeader: boolean;
+  // Hawk
+  hawkAuthId: string;
+  hawkAuthKey: string;
+  hawkAlgorithm: string;
+  hawkUser: string;
+  hawkNonce: string;
+  hawkTimestamp: string;
+  hawkExt: string;
+  hawkApp: string;
+  hawkDlg: string;
+  hawkIncludePayloadHash: boolean;
+  // AWS Signature v4
+  awsAccessKey: string;
+  awsSecretKey: string;
+  awsSessionToken: string;
+  awsRegion: string;
+  awsService: string;
+  awsProfile: string;
+  awsAttachment: ApiAwsAttachment;
+  awsExpiry: string;
+  // Akamai EdgeGrid
+  edgeGridAccessToken: string;
+  edgeGridClientToken: string;
+  edgeGridClientSecret: string;
+  edgeGridHeaderPrefix: string;
+  edgeGridNonce: string;
+  edgeGridTimestamp: string;
+  // Atlassian ASAP
+  asapIssuer: string;
+  asapAudience: string;
+  asapKeyId: string;
+  asapSubject: string;
+  asapAdditionalClaims: string;
+  asapPrivateKey: string;
+  asapAlgorithm: string;
+  asapExpiry: string;
+  // JWT Bearer
+  jwtAlgorithm: string;
+  jwtSecret: string;
+  jwtSecretBase64: boolean;
+  jwtPayload: string;
+  jwtHeaders: string;
+  jwtAddTo: ApiJwtAddTo;
+  jwtHeaderName: string;
+  jwtPrefix: string;
+  jwtQueryParam: string;
+  // Custom / raw header
+  customHeaderName: string;
+  customHeaderValue: string;
 }
 
 export interface ApiCommentModel {
@@ -356,18 +442,26 @@ export function keyValueToRaw(row: KeyValue): JsonMap {
 // Auth
 // ---------------------------------------------------------------------------
 
-const AUTH_TYPES = [
+export const AUTH_TYPE_VALUES = [
   'inherit',
-  'session',
   'none',
+  'session',
   'basic',
   'bearer',
+  'jwtBearer',
   'apikey',
   'oauth2',
   'digest',
-];
+  'ntlm',
+  'oauth1',
+  'hawk',
+  'awsSignature',
+  'akamaiEdgeGrid',
+  'asap',
+  'custom',
+] as const;
 
-function emptyAuth(type = 'none'): ApiAuthModel {
+export function emptyAuth(type = 'none'): ApiAuthModel {
   return {
     type,
     username: '',
@@ -384,110 +478,622 @@ function emptyAuth(type = 'none'): ApiAuthModel {
     oauthRefreshToken: '',
     oauthLastRefreshAt: null,
     oauthAccessTokenExpiresAt: null,
+    oauthAuthorizationUrl: '',
+    oauthCallbackUrl: '',
+    oauthHeaderPrefix: 'Bearer',
+    oauthTokenType: 'accessToken',
+    oauthCodeChallengeMethod: 'S256',
+    oauthState: '',
+    digestAlgorithm: 'MD5',
+    digestQop: 'auth',
+    digestDisableRetry: false,
+    ntlmDomain: '',
+    ntlmWorkstation: '',
+    oauth1ConsumerKey: '',
+    oauth1ConsumerSecret: '',
+    oauth1Token: '',
+    oauth1TokenSecret: '',
+    oauth1SignatureMethod: 'HMAC-SHA256',
+    oauth1Realm: '',
+    oauth1PrivateKey: '',
+    oauth1AddTo: 'header',
+    oauth1IncludeBodyHash: false,
+    oauth1AddEmptyParams: false,
+    oauth1EncodeHeader: false,
+    hawkAuthId: '',
+    hawkAuthKey: '',
+    hawkAlgorithm: 'sha256',
+    hawkUser: '',
+    hawkNonce: '',
+    hawkTimestamp: '',
+    hawkExt: '',
+    hawkApp: '',
+    hawkDlg: '',
+    hawkIncludePayloadHash: false,
+    awsAccessKey: '',
+    awsSecretKey: '',
+    awsSessionToken: '',
+    awsRegion: 'us-east-1',
+    awsService: 'execute-api',
+    awsProfile: '',
+    awsAttachment: 'header',
+    awsExpiry: '3600',
+    edgeGridAccessToken: '',
+    edgeGridClientToken: '',
+    edgeGridClientSecret: '',
+    edgeGridHeaderPrefix: 'EG1-HMAC-SHA256',
+    edgeGridNonce: '',
+    edgeGridTimestamp: '',
+    asapIssuer: '',
+    asapAudience: '',
+    asapKeyId: '',
+    asapSubject: '',
+    asapAdditionalClaims: '',
+    asapPrivateKey: '',
+    asapAlgorithm: 'RS256',
+    asapExpiry: '3600',
+    jwtAlgorithm: 'HS256',
+    jwtSecret: '',
+    jwtSecretBase64: false,
+    jwtPayload: '{\n  "sub": ""\n}',
+    jwtHeaders: '{}',
+    jwtAddTo: 'header',
+    jwtHeaderName: 'Authorization',
+    jwtPrefix: 'Bearer',
+    jwtQueryParam: 'token',
+    customHeaderName: 'Authorization',
+    customHeaderValue: '',
   };
+}
+
+function normalizeAuthKind(raw: string): string | null {
+  const normalized = raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
+  switch (normalized) {
+    case '':
+    case 'none':
+    case 'noauth':
+      return 'none';
+    case 'inherit':
+    case 'inherited':
+      return 'inherit';
+    case 'session':
+      return 'session';
+    case 'basic':
+    case 'basicauth':
+      return 'basic';
+    case 'bearer':
+    case 'bearertoken':
+      return 'bearer';
+    case 'jwt':
+    case 'jwtbearer':
+    case 'jwtb':
+      return 'jwtBearer';
+    case 'apikey':
+    case 'apikeyheader':
+      return 'apikey';
+    case 'oauth2':
+    case 'oauth20':
+      return 'oauth2';
+    case 'digest':
+    case 'digestauth':
+      return 'digest';
+    case 'ntlm':
+    case 'ntlmauth':
+      return 'ntlm';
+    case 'oauth1':
+    case 'oauth10':
+      return 'oauth1';
+    case 'hawk':
+    case 'hawkauth':
+      return 'hawk';
+    case 'aws':
+    case 'aws4':
+    case 'awsv4':
+    case 'aws-sigv4':
+    case 'awssignature':
+    case 'awssignaturev4':
+    case 'awssigv4':
+      return 'awsSignature';
+    case 'akamai':
+    case 'akamaiedgegrid':
+    case 'edgegrid':
+      return 'akamaiEdgeGrid';
+    case 'asap':
+    case 'atlassianasap':
+      return 'asap';
+    case 'custom':
+    case 'customheader':
+    case 'raw':
+    case 'rawauth':
+    case 'header':
+      return 'custom';
+    default:
+      return null;
+  }
 }
 
 export function parseAuth(rawValue: unknown, warnings?: string[]): ApiAuthModel {
   const raw = map(rawValue);
-  const rawType = str(raw.type).toLowerCase().replace(/_/g, '');
-  let parsed: string | null;
-  switch (rawType) {
-    case '':
-    case 'none':
-    case 'noauth':
-      parsed = 'none';
-      break;
-    case 'inherit':
-    case 'inherited':
-      parsed = 'inherit';
-      break;
-    case 'session':
-      parsed = 'session';
-      break;
-    case 'basic':
-      parsed = 'basic';
-      break;
-    case 'bearer':
-      parsed = 'bearer';
-      break;
-    case 'apikey':
-      parsed = 'apikey';
-      break;
-    case 'oauth2':
-    case 'oauth':
-      parsed = 'oauth2';
-      break;
-    case 'digest':
-      parsed = 'digest';
-      break;
-    default:
-      parsed = null;
-  }
+  const rawType = str(raw.type).trim();
+  const folded = rawType.toLowerCase().replace(/[\s_-]+/g, '');
+  const parsed = normalizeAuthKind(rawType);
   if (parsed == null) {
     warnings?.push(`Unsupported auth type "${rawType}"; kept as none.`);
   }
-  const arrayType = rawType || 'none';
+  const arrayType =
+    folded ||
+    rawType.toLowerCase().replace(/[\s-]+/g, '_') ||
+    'none';
+  const arrayFields = list(raw[arrayType])
+    .map((entry) => map(entry))
+    .filter((entry) => Object.keys(entry).length > 0);
   const field = (name: string): string => {
     const direct = nullableString(raw[name]);
     if (direct != null) return direct;
-    for (const entry of list(raw[arrayType])) {
-      const item = map(entry);
+    for (const item of arrayFields) {
       if (str(item.key) === name) return str(item.value);
     }
     return '';
   };
-  const oauthField = (name: string, internalKey: string, aliases: string[] = []): string => {
-    const direct = field(name);
-    if (direct) return direct;
-    for (const alias of aliases) {
-      const value = field(alias);
-      if (value) return value;
-    }
-    return str(raw[internalKey]);
+  const config =
+    raw.config && typeof raw.config === 'object' && !Array.isArray(raw.config)
+      ? map(raw.config)
+      : {};
+  const signing =
+    raw.signing && typeof raw.signing === 'object' && !Array.isArray(raw.signing)
+      ? map(raw.signing)
+      : {};
+  const attachment =
+    raw.attachment && typeof raw.attachment === 'object' && !Array.isArray(raw.attachment)
+      ? map(raw.attachment)
+      : {};
+  const configStr = (name: string): string => {
+    const value = config[name];
+    if (typeof value === 'string') return value;
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+    return '';
   };
-  const keyLocationRaw = field('in').toLowerCase() || str(raw.api_key_in, 'header');
-  const postmanTokenUrl =
-    field('accessTokenUrl') || field('authUrl');
-  const grantRaw = (
-    field('grant_type') || str(raw.oauth_grant)
-  )
+  const pick = (...names: string[]): string => {
+    for (const name of names) {
+      const value = field(name);
+      if (value !== '') return value;
+    }
+    return '';
+  };
+  const pickBool = (fallback: boolean, ...names: string[]): boolean => {
+    for (const name of names) {
+      const direct = raw[name];
+      if (typeof direct === 'boolean' || typeof direct === 'number') {
+        return bool(direct, fallback);
+      }
+      const value = field(name);
+      if (value !== '') return bool(value, fallback);
+    }
+    return fallback;
+  };
+  const oauthField = (name: string, internalKey: string, aliases: string[] = []): string => {
+    const value = pick(name, ...aliases);
+    return value || str(raw[internalKey]);
+  };
+  const oauthConfigField = (
+    name: string,
+    internalKey: string,
+    aliases: string[] = [],
+    configNames: string[] = [],
+  ): string => {
+    const value = pick(name, ...aliases);
+    if (value !== '') return value;
+    if (internalKey && str(raw[internalKey]) !== '') return str(raw[internalKey]);
+    for (const configName of configNames) {
+      const found = configStr(configName);
+      if (found !== '') return found;
+    }
+    return '';
+  };
+  const keyLocationRaw = (pick('in', 'api_key_in', 'placement', 'addTo') || 'header')
+    .trim()
     .toLowerCase()
-    .replace(/_/g, '');
+    .replace(/[\s-]+/g, '_');
+  const postmanTokenUrl = pick('accessTokenUrl', 'authUrl', 'oauth_token_url');
+  const grantRaw = (pick('grant_type', 'grantType', 'oauth_grant') || configStr('grantType'))
+    .toLowerCase()
+    .replace(/[\s_-]+/g, '');
+  const oauthGrant: ApiOAuth2Grant =
+    grantRaw === 'password' || grantRaw === 'passwordcredentials'
+      ? 'password'
+      : grantRaw === 'refreshtoken'
+        ? 'refreshToken'
+        : grantRaw === 'authorizationcodepkce' ||
+            grantRaw === 'authorizationcodewithpkce' ||
+            grantRaw === 'pkce'
+          ? 'authorizationCodePkce'
+          : grantRaw === 'implicit'
+            ? 'implicit'
+            : grantRaw === 'authorizationcode' || grantRaw === 'code'
+              ? 'authorizationCode'
+              : grantRaw === 'manual' || grantRaw === 'manualtoken'
+                ? 'manual'
+                : 'clientCredentials';
   const oauthTime = (key: string): string | null => {
     const value = raw[key];
     if (value == null) return null;
     const time = Date.parse(String(value));
     return Number.isFinite(time) ? new Date(time).toISOString() : null;
   };
+  const signatureMethodRaw = (
+    pick(
+      'signatureMethod',
+      'signature_method',
+      'oauth1_signature_method',
+    ) || str(signing['signatureMethod'])
+  ).toUpperCase();
+  const oauth1SignatureMethod = [
+    'HMAC-SHA1',
+    'HMAC-SHA256',
+    'HMAC-SHA512',
+    'PLAINTEXT',
+    'RSA-SHA1',
+    'RSA-SHA256',
+    'RSA-SHA512',
+  ].includes(signatureMethodRaw)
+    ? signatureMethodRaw
+    : 'HMAC-SHA256';
+  const jwtAlgorithmRaw = pick('algorithm', 'jwt_algorithm').toUpperCase();
+  const jwtAlgorithms = [
+    'HS256',
+    'HS384',
+    'HS512',
+    'RS256',
+    'RS384',
+    'RS512',
+    'ES256',
+    'ES384',
+    'ES512',
+    'PS256',
+    'PS384',
+    'PS512',
+  ];
+  const jwtAlgorithm = jwtAlgorithms.includes(jwtAlgorithmRaw)
+    ? jwtAlgorithmRaw
+    : 'HS256';
+  const hawkAlgorithmRaw = pick('algorithm', 'hawk_algorithm').toLowerCase();
+  const hawkAlgorithm =
+    hawkAlgorithmRaw === 'sha1' || hawkAlgorithmRaw === 'sha-1' ? 'sha1' : 'sha256';
+  const oauthTokenTypeRaw = (
+    pick('tokenType', 'token_type', 'oauth_token_type', 'tokenSelection') ||
+    configStr('tokenSelection')
+  ).toLowerCase();
+  const oauthCallbackUrl =
+    pick(
+      'callbackUrl',
+      'redirectUri',
+      'redirect_uri',
+      'oauth_callback_url',
+    ) || configStr('callbackUrl');
+  const oauthAuthorizationUrl =
+    pick(
+      'authUrl',
+      'authorizationUrl',
+      'authorization_url',
+      'oauth_authorization_url',
+    ) || configStr('authUrl');
+  const oauthTokenUrl =
+    pick(
+      'accessTokenUrl',
+      'tokenUrl',
+      'token_url',
+      'oauth_token_url',
+    ) ||
+    configStr('tokenUrl') ||
+    postmanTokenUrl;
+  const digestAlgorithmRaw = pick('algorithm', 'digest_algorithm')
+    .trim()
+    .toUpperCase()
+    .replace(/_/g, '-');
+  const digestAlgorithms = [
+    'MD5',
+    'MD5-SESS',
+    'SHA-256',
+    'SHA-256-SESS',
+    'SHA-512-256',
+    'SHA-512-256-SESS',
+  ];
+  const digestAlgorithm = digestAlgorithms.includes(digestAlgorithmRaw)
+    ? digestAlgorithmRaw.replace(/-SESS$/, '-sess').replace(/^MD5-SESS$/, 'MD5-sess')
+    : 'MD5';
+  const digestQop =
+    pick('qop', 'digest_qop').trim().toLowerCase() === 'auth-int' ? 'auth-int' : 'auth';
+  const asapAlgorithmRaw = pick('algorithm', 'asap_algorithm', 'alg').toUpperCase();
+  const asapAlgorithms = [
+    'RS256',
+    'RS384',
+    'RS512',
+    'ES256',
+    'ES384',
+    'ES512',
+    'PS256',
+    'PS384',
+    'PS512',
+  ];
+  const asapAlgorithm = asapAlgorithms.includes(asapAlgorithmRaw)
+    ? asapAlgorithmRaw
+    : 'RS256';
+  const prefixValue = (fallback: string, ...names: string[]): string => {
+    for (const name of names) {
+      if (Object.prototype.hasOwnProperty.call(raw, name)) {
+        const direct = raw[name];
+        if (direct == null) return '';
+        return String(direct);
+      }
+      for (const item of arrayFields) {
+        if (str(item.key) === name) return str(item.value);
+      }
+    }
+    return fallback;
+  };
+  const oauth1AddToRaw = pick(
+    'addTo',
+    'add_to',
+    'oauth1_add_to',
+    'parameterTransmission',
+    'parameter_transmission',
+  ).toLowerCase();
+  const oauth1AddParamsToHeader = (() => {
+    const direct = raw['addParamsToHeader'];
+    if (typeof direct === 'boolean' || typeof direct === 'number') {
+      return bool(direct, true);
+    }
+    const value = field('addParamsToHeader');
+    return value === '' ? null : bool(value, true);
+  })();
+  const jwtAttachmentPrefixPresent = Object.prototype.hasOwnProperty.call(
+    attachment,
+    'prefix',
+  );
+  const jwtPrefixValue = jwtAttachmentPrefixPresent
+    ? attachment['prefix'] == null
+      ? ''
+      : String(attachment['prefix'])
+    : prefixValue('Bearer', 'prefix', 'headerPrefix', 'header_prefix', 'jwt_prefix');
+  const jwtPlacementRaw = (
+    str(attachment['placement']) ||
+    pick('addTokenTo', 'add_to', 'jwt_add_to', 'jwt_in', 'placement')
+  ).toLowerCase();
+  const jwtAddTo =
+    jwtPlacementRaw === 'query' ||
+    jwtPlacementRaw === 'queryparams' ||
+    jwtPlacementRaw === 'query_param' ||
+    jwtPlacementRaw === 'queryparam'
+      ? 'query'
+      : 'header';
+  const jwtHeaderName =
+    str(attachment['headerName']) ||
+    pick('headerName', 'header_name', 'jwt_header_name') ||
+    'Authorization';
+  const jwtQueryParam =
+    str(attachment['paramName']) ||
+    pick('queryParam', 'query_param', 'jwt_query_param', 'queryParamKey') ||
+    'token';
+  const awsAttachmentRaw = (
+    pick(
+      'attachment',
+      'aws_attachment',
+      'aws_attachment_mode',
+      'addAuthDataTo',
+    ) ||
+    (typeof raw['attachment'] === 'string' ? String(raw['attachment']) : '')
+  ).toLowerCase();
   return {
     type: parsed ?? 'none',
-    username: field('username'),
-    password: field('password'),
-    token: field('token') || field('accessToken'),
-    apiKeyName: field('key'),
-    apiKeyValue: field('value'),
-    apiKeyInHeader: keyLocationRaw.toLowerCase() !== 'query',
-    oauthTokenUrl: postmanTokenUrl || str(raw.oauth_token_url),
-    oauthClientId: oauthField('clientId', 'oauth_client_id'),
-    oauthClientSecret: oauthField('clientSecret', 'oauth_client_secret'),
-    oauthScope: oauthField('scope', 'oauth_scope'),
-    oauthGrant:
-      grantRaw === 'password'
-        ? 'password'
-        : grantRaw === 'refreshtoken'
-          ? 'refreshToken'
-          : 'clientCredentials',
-    oauthRefreshToken: oauthField('refreshToken', 'oauth_refresh_token', [
-      'refresh_token',
-    ]),
+    username: pick('username') || configStr('username'),
+    password: pick('password') || configStr('password'),
+    token: pick('token', 'accessToken', 'access_token') || configStr('token'),
+    apiKeyName: pick('key', 'apiKeyName', 'api_key_name'),
+    apiKeyValue: pick('value', 'apiKeyValue', 'api_key_value'),
+    apiKeyInHeader:
+      keyLocationRaw !== 'query' &&
+      keyLocationRaw !== 'queryparam' &&
+      keyLocationRaw !== 'query_param' &&
+      keyLocationRaw !== 'queryparams',
+    oauthTokenUrl,
+    oauthClientId: oauthConfigField(
+      'clientId',
+      'oauth_client_id',
+      ['client_id', 'oauthClientId'],
+      ['clientId'],
+    ),
+    oauthClientSecret: oauthConfigField(
+      'clientSecret',
+      'oauth_client_secret',
+      ['client_secret', 'oauthClientSecret'],
+      ['clientSecret'],
+    ),
+    oauthScope: oauthConfigField('scope', 'oauth_scope', ['oauthScope'], ['scope']),
+    oauthGrant,
+    oauthRefreshToken: oauthConfigField(
+      'refreshToken',
+      'oauth_refresh_token',
+      ['refresh_token', 'oauthRefreshToken'],
+      ['refreshToken'],
+    ),
     oauthLastRefreshAt: oauthTime('oauth_last_refresh_at'),
     oauthAccessTokenExpiresAt: oauthTime('oauth_access_token_expires_at'),
+    oauthAuthorizationUrl,
+    oauthCallbackUrl,
+    oauthHeaderPrefix: prefixValue(
+      'Bearer',
+      'headerPrefix',
+      'header_prefix',
+      'oauth_header_prefix',
+      'tokenHeaderPrefix',
+    ),
+    oauthTokenType:
+      oauthTokenTypeRaw === 'idtoken' ||
+      oauthTokenTypeRaw === 'id_token' ||
+      oauthTokenTypeRaw === 'id'
+        ? 'idToken'
+        : 'accessToken',
+    oauthCodeChallengeMethod:
+      (
+        pick(
+          'codeChallengeMethod',
+          'code_challenge_method',
+          'oauth_code_challenge_method',
+          'challengeMethod',
+        ) || configStr('challengeMethod')
+      ).toLowerCase() === 'plain'
+        ? 'plain'
+        : 'S256',
+    oauthState: pick('state', 'oauth_state') || configStr('state'),
+    digestAlgorithm,
+    digestQop,
+    digestDisableRetry: pickBool(false, 'disableRetry', 'disable_retry', 'digest_disable_retry'),
+    ntlmDomain: pick('domain', 'ntlm_domain'),
+    ntlmWorkstation: pick('workstation', 'ntlm_workstation'),
+    oauth1ConsumerKey: pick(
+      'consumerKey',
+      'consumer_key',
+      'oauth1_consumer_key',
+    ),
+    oauth1ConsumerSecret: pick(
+      'consumerSecret',
+      'consumer_secret',
+      'oauth1_consumer_secret',
+    ),
+    oauth1Token: pick('oauth1_token', 'accessToken', 'token'),
+    oauth1TokenSecret:
+      pick('oauth1_token_secret', 'tokenSecret', 'token_secret') ||
+      (parsed === 'oauth1' ? pick('token') : ''),
+    oauth1SignatureMethod,
+    oauth1Realm: pick('realm', 'oauth1_realm'),
+    oauth1PrivateKey:
+      pick('privateKey', 'private_key', 'oauth1_private_key') ||
+      str(signing['privateKey']),
+    oauth1AddTo:
+      oauth1AddToRaw === 'body' || oauth1AddParamsToHeader === false ? 'body' : 'header',
+    oauth1IncludeBodyHash: pickBool(
+      false,
+      'includeBodyHash',
+      'include_body_hash',
+      'oauth1_include_body_hash',
+    ),
+    oauth1AddEmptyParams: pickBool(
+      false,
+      'addEmptyParams',
+      'add_empty_params',
+      'addEmptyParametersToSignature',
+      'addEmptyParamsToSign',
+      'oauth1_add_empty_params',
+    ),
+    oauth1EncodeHeader: pickBool(
+      false,
+      'encodeHeader',
+      'encode_header',
+      'encodeOAuthParametersInHeader',
+      'encodeOAuthParamsInHeader',
+      'oauth1_encode_header',
+    ),
+    hawkAuthId: pick('authId', 'auth_id', 'hawk_auth_id'),
+    hawkAuthKey: pick('authKey', 'auth_key', 'hawk_auth_key'),
+    hawkAlgorithm,
+    hawkUser: pick('user', 'hawk_user'),
+    hawkNonce: pick('nonce', 'hawk_nonce'),
+    hawkTimestamp: pick('timestamp', 'hawk_timestamp'),
+    hawkExt: pick('ext', 'hawk_ext'),
+    hawkApp: pick('app', 'hawk_app'),
+    hawkDlg: pick('dlg', 'hawk_dlg'),
+    hawkIncludePayloadHash: pickBool(
+      false,
+      'includePayloadHash',
+      'include_payload_hash',
+      'hawk_include_payload_hash',
+    ),
+    awsAccessKey: pick('accessKey', 'accessKeyId', 'access_key', 'aws_access_key'),
+    awsSecretKey: pick('secretKey', 'secretAccessKey', 'secret_key', 'aws_secret_key'),
+    awsSessionToken: pick('sessionToken', 'session_token', 'aws_session_token'),
+    awsRegion: pick('region', 'aws_region') || 'us-east-1',
+    awsService: pick('service', 'aws_service') || 'execute-api',
+    awsProfile: pick('profile', 'profileName', 'profile_name', 'aws_profile'),
+    awsAttachment:
+      awsAttachmentRaw === 'presigned' ||
+      awsAttachmentRaw === 'presignedurl' ||
+      awsAttachmentRaw === 'presigned_url' ||
+      awsAttachmentRaw === 'queryparams' ||
+      awsAttachmentRaw === 'query'
+        ? 'presigned'
+        : 'header',
+    awsExpiry: pick('expiry', 'expirySeconds', 'expiry_seconds', 'aws_expiry') || '3600',
+    edgeGridAccessToken: pick(
+      'accessToken',
+      'access_token',
+      'edgegrid_access_token',
+      'edge_grid_access_token',
+    ),
+    edgeGridClientToken: pick(
+      'clientToken',
+      'client_token',
+      'edgegrid_client_token',
+      'edge_grid_client_token',
+    ),
+    edgeGridClientSecret: pick(
+      'clientSecret',
+      'client_secret',
+      'edgegrid_client_secret',
+      'edge_grid_client_secret',
+    ),
+    edgeGridHeaderPrefix:
+      pick('headerPrefix', 'header_prefix', 'edgegrid_header_prefix') ||
+      'EG1-HMAC-SHA256',
+    edgeGridNonce: pick('nonce', 'edgegrid_nonce'),
+    edgeGridTimestamp: pick('timestamp', 'edgegrid_timestamp'),
+    asapIssuer: pick('issuer', 'iss', 'asap_issuer'),
+    asapAudience: pick('audience', 'aud', 'asap_audience'),
+    asapKeyId: pick('keyId', 'key_id', 'kid', 'asap_key_id'),
+    asapSubject: pick('subject', 'sub', 'asap_subject'),
+    asapAdditionalClaims: pick(
+      'additionalClaims',
+      'additional_claims',
+      'asap_additional_claims',
+    ),
+    asapPrivateKey: pick('privateKey', 'private_key', 'asap_private_key'),
+    asapAlgorithm,
+    asapExpiry:
+      pick('expiry', 'expirySeconds', 'exp', 'asap_expiry') || '3600',
+    jwtAlgorithm,
+    jwtSecret: pick(
+      'secret',
+      'secretKey',
+      'secret_key',
+      'signingKey',
+      'jwt_secret',
+    ),
+    jwtSecretBase64: pickBool(
+      false,
+      'secretBase64',
+      'secretBase64Encoded',
+      'isSecretBase64Encoded',
+      'secret_base64',
+      'jwt_secret_base64',
+    ),
+    jwtPayload: pick('payload', 'claims', 'jwt_payload') || '{\n  "sub": ""\n}',
+    jwtHeaders: pick('headers', 'jwtHeader', 'jwt_headers') || '{}',
+    jwtAddTo,
+    jwtHeaderName,
+    jwtPrefix: jwtPrefixValue,
+    jwtQueryParam,
+    customHeaderName:
+      pick('headerName', 'header_name', 'custom_header_name', 'name') ||
+      (parsed === 'custom' ? pick('key') : '') ||
+      'Authorization',
+    customHeaderValue:
+      pick('headerValue', 'header_value', 'custom_header_value') ||
+      (parsed === 'custom' ? pick('value') : ''),
   };
 }
 
 export function authToRaw(auth: ApiAuthModel): JsonMap {
   return {
-    type: auth.type === 'apikey' ? 'apikey' : auth.type,
+    type: auth.type,
     username: auth.username,
     password: auth.password,
     token: auth.token,
@@ -500,6 +1106,71 @@ export function authToRaw(auth: ApiAuthModel): JsonMap {
     oauth_scope: auth.oauthScope,
     oauth_grant: auth.oauthGrant,
     oauth_refresh_token: auth.oauthRefreshToken,
+    oauth_authorization_url: auth.oauthAuthorizationUrl,
+    oauth_callback_url: auth.oauthCallbackUrl,
+    oauth_header_prefix: auth.oauthHeaderPrefix,
+    oauth_token_type: auth.oauthTokenType,
+    oauth_code_challenge_method: auth.oauthCodeChallengeMethod,
+    oauth_state: auth.oauthState,
+    digest_algorithm: auth.digestAlgorithm,
+    digest_qop: auth.digestQop,
+    digest_disable_retry: auth.digestDisableRetry,
+    ntlm_domain: auth.ntlmDomain,
+    ntlm_workstation: auth.ntlmWorkstation,
+    oauth1_consumer_key: auth.oauth1ConsumerKey,
+    oauth1_consumer_secret: auth.oauth1ConsumerSecret,
+    oauth1_token: auth.oauth1Token,
+    oauth1_token_secret: auth.oauth1TokenSecret,
+    oauth1_signature_method: auth.oauth1SignatureMethod,
+    oauth1_realm: auth.oauth1Realm,
+    oauth1_private_key: auth.oauth1PrivateKey,
+    oauth1_add_to: auth.oauth1AddTo,
+    oauth1_include_body_hash: auth.oauth1IncludeBodyHash,
+    oauth1_add_empty_params: auth.oauth1AddEmptyParams,
+    oauth1_encode_header: auth.oauth1EncodeHeader,
+    hawk_auth_id: auth.hawkAuthId,
+    hawk_auth_key: auth.hawkAuthKey,
+    hawk_algorithm: auth.hawkAlgorithm,
+    hawk_user: auth.hawkUser,
+    hawk_nonce: auth.hawkNonce,
+    hawk_timestamp: auth.hawkTimestamp,
+    hawk_ext: auth.hawkExt,
+    hawk_app: auth.hawkApp,
+    hawk_dlg: auth.hawkDlg,
+    hawk_include_payload_hash: auth.hawkIncludePayloadHash,
+    aws_access_key: auth.awsAccessKey,
+    aws_secret_key: auth.awsSecretKey,
+    aws_session_token: auth.awsSessionToken,
+    aws_region: auth.awsRegion,
+    aws_service: auth.awsService,
+    aws_profile: auth.awsProfile,
+    aws_attachment: auth.awsAttachment,
+    aws_expiry: auth.awsExpiry,
+    edgegrid_access_token: auth.edgeGridAccessToken,
+    edgegrid_client_token: auth.edgeGridClientToken,
+    edgegrid_client_secret: auth.edgeGridClientSecret,
+    edgegrid_header_prefix: auth.edgeGridHeaderPrefix,
+    edgegrid_nonce: auth.edgeGridNonce,
+    edgegrid_timestamp: auth.edgeGridTimestamp,
+    asap_issuer: auth.asapIssuer,
+    asap_audience: auth.asapAudience,
+    asap_key_id: auth.asapKeyId,
+    asap_subject: auth.asapSubject,
+    asap_additional_claims: auth.asapAdditionalClaims,
+    asap_private_key: auth.asapPrivateKey,
+    asap_algorithm: auth.asapAlgorithm,
+    asap_expiry: auth.asapExpiry,
+    jwt_algorithm: auth.jwtAlgorithm,
+    jwt_secret: auth.jwtSecret,
+    jwt_secret_base64: auth.jwtSecretBase64,
+    jwt_payload: auth.jwtPayload,
+    jwt_headers: auth.jwtHeaders,
+    jwt_add_to: auth.jwtAddTo,
+    jwt_header_name: auth.jwtHeaderName,
+    jwt_prefix: auth.jwtPrefix,
+    jwt_query_param: auth.jwtQueryParam,
+    custom_header_name: auth.customHeaderName,
+    custom_header_value: auth.customHeaderValue,
     ...(auth.oauthLastRefreshAt
       ? { oauth_last_refresh_at: auth.oauthLastRefreshAt }
       : {}),
@@ -529,17 +1200,51 @@ export function authIsConfigured(auth: ApiAuthModel): boolean {
       return true;
     case 'basic':
     case 'digest':
+    case 'ntlm':
       return !!auth.username || !!auth.password;
     case 'bearer':
       return !!auth.token;
+    case 'jwtBearer':
+      return !!auth.jwtSecret && !!auth.jwtPayload.trim();
     case 'apikey':
       return !!auth.apiKeyName;
     case 'oauth2':
+      if (auth.oauthGrant === 'manual') return !!auth.token;
+      if (
+        auth.oauthGrant === 'authorizationCode' ||
+        auth.oauthGrant === 'authorizationCodePkce' ||
+        auth.oauthGrant === 'implicit'
+      ) {
+        return !!auth.oauthAuthorizationUrl && !!auth.oauthClientId && !!auth.token;
+      }
       return (
         !!auth.oauthTokenUrl &&
         (!!auth.oauthClientId ||
           (auth.oauthGrant === 'refreshToken' && !!auth.oauthRefreshToken))
       );
+    case 'oauth1':
+      return !!auth.oauth1ConsumerKey && !!auth.oauth1SignatureMethod;
+    case 'hawk':
+      return !!auth.hawkAuthId && !!auth.hawkAuthKey;
+    case 'awsSignature':
+      return (
+        (!!auth.awsAccessKey && !!auth.awsSecretKey) || !!auth.awsProfile
+      );
+    case 'akamaiEdgeGrid':
+      return (
+        !!auth.edgeGridAccessToken &&
+        !!auth.edgeGridClientToken &&
+        !!auth.edgeGridClientSecret
+      );
+    case 'asap':
+      return (
+        !!auth.asapIssuer &&
+        !!auth.asapAudience &&
+        !!auth.asapKeyId &&
+        !!auth.asapPrivateKey
+      );
+    case 'custom':
+      return !!auth.customHeaderName && !!auth.customHeaderValue;
     default:
       return false;
   }
@@ -550,7 +1255,10 @@ export function authAuthorizationValue(auth: ApiAuthModel): string | null {
     case 'oauth2':
     case 'bearer': {
       const token = normalizeApiBearerToken(auth.token);
-      return token ? `Bearer ${token}` : null;
+      if (!token) return null;
+      const prefix =
+        auth.type === 'oauth2' ? auth.oauthHeaderPrefix.trim() : 'Bearer';
+      return prefix ? `${prefix} ${token}` : token;
     }
     case 'basic': {
       const encoded = bytesToBase64(utf8ToBytes(`${auth.username}:${auth.password}`));
@@ -577,6 +1285,54 @@ export function resolveAuthStrings(
     oauthClientSecret: resolve(auth.oauthClientSecret),
     oauthScope: resolve(auth.oauthScope),
     oauthRefreshToken: resolve(auth.oauthRefreshToken),
+    oauthAuthorizationUrl: resolve(auth.oauthAuthorizationUrl),
+    oauthCallbackUrl: resolve(auth.oauthCallbackUrl),
+    oauthHeaderPrefix: resolve(auth.oauthHeaderPrefix),
+    oauthState: resolve(auth.oauthState),
+    ntlmDomain: resolve(auth.ntlmDomain),
+    ntlmWorkstation: resolve(auth.ntlmWorkstation),
+    oauth1ConsumerKey: resolve(auth.oauth1ConsumerKey),
+    oauth1ConsumerSecret: resolve(auth.oauth1ConsumerSecret),
+    oauth1Token: resolve(auth.oauth1Token),
+    oauth1TokenSecret: resolve(auth.oauth1TokenSecret),
+    oauth1Realm: resolve(auth.oauth1Realm),
+    oauth1PrivateKey: resolve(auth.oauth1PrivateKey),
+    hawkAuthId: resolve(auth.hawkAuthId),
+    hawkAuthKey: resolve(auth.hawkAuthKey),
+    hawkUser: resolve(auth.hawkUser),
+    hawkNonce: resolve(auth.hawkNonce),
+    hawkTimestamp: resolve(auth.hawkTimestamp),
+    hawkExt: resolve(auth.hawkExt),
+    hawkApp: resolve(auth.hawkApp),
+    hawkDlg: resolve(auth.hawkDlg),
+    awsAccessKey: resolve(auth.awsAccessKey),
+    awsSecretKey: resolve(auth.awsSecretKey),
+    awsSessionToken: resolve(auth.awsSessionToken),
+    awsRegion: resolve(auth.awsRegion),
+    awsService: resolve(auth.awsService),
+    awsProfile: resolve(auth.awsProfile),
+    awsExpiry: resolve(auth.awsExpiry),
+    edgeGridAccessToken: resolve(auth.edgeGridAccessToken),
+    edgeGridClientToken: resolve(auth.edgeGridClientToken),
+    edgeGridClientSecret: resolve(auth.edgeGridClientSecret),
+    edgeGridHeaderPrefix: resolve(auth.edgeGridHeaderPrefix),
+    edgeGridNonce: resolve(auth.edgeGridNonce),
+    edgeGridTimestamp: resolve(auth.edgeGridTimestamp),
+    asapIssuer: resolve(auth.asapIssuer),
+    asapAudience: resolve(auth.asapAudience),
+    asapKeyId: resolve(auth.asapKeyId),
+    asapSubject: resolve(auth.asapSubject),
+    asapAdditionalClaims: resolve(auth.asapAdditionalClaims),
+    asapPrivateKey: resolve(auth.asapPrivateKey),
+    asapExpiry: resolve(auth.asapExpiry),
+    jwtSecret: resolve(auth.jwtSecret),
+    jwtPayload: resolve(auth.jwtPayload),
+    jwtHeaders: resolve(auth.jwtHeaders),
+    jwtHeaderName: resolve(auth.jwtHeaderName),
+    jwtPrefix: resolve(auth.jwtPrefix),
+    jwtQueryParam: resolve(auth.jwtQueryParam),
+    customHeaderName: resolve(auth.customHeaderName),
+    customHeaderValue: resolve(auth.customHeaderValue),
   };
 }
 
@@ -985,6 +1741,28 @@ function encodeQueryComponent(value: string): string {
   return encodeURIComponent(value)
     .replace(/%7B%7B/g, '{{')
     .replace(/%7D%7D/g, '}}');
+}
+
+function setUrlQueryParameter(rawUrl: string, name: string, value: string): string {
+  const hashIndex = rawUrl.indexOf('#');
+  const fragment = hashIndex >= 0 ? rawUrl.slice(hashIndex) : '';
+  const withoutHash = hashIndex >= 0 ? rawUrl.slice(0, hashIndex) : rawUrl;
+  const queryIndex = withoutHash.indexOf('?');
+  const base = queryIndex >= 0 ? withoutHash.slice(0, queryIndex) : withoutHash;
+  const query = queryIndex >= 0 ? withoutHash.slice(queryIndex + 1) : '';
+  const kept = (query ? query.split('&') : []).filter((part) => {
+    if (!part) return false;
+    const rawKey = part.split('=')[0] ?? '';
+    let key = rawKey;
+    try {
+      key = decodeURIComponent(rawKey.replace(/\+/g, ' '));
+    } catch {
+      key = rawKey;
+    }
+    return key !== name;
+  });
+  kept.push(`${encodeQueryComponent(name)}=${encodeQueryComponent(value)}`);
+  return `${base}?${kept.join('&')}${fragment}`;
 }
 
 export function mergeUrlParams(url: string, params: KeyValue[]): string {
@@ -1681,6 +2459,8 @@ export interface AutoRequestHeader {
   value: string;
   enabled: boolean;
   overridden: boolean;
+  /** Computed and attached at send time (signed auth); not sent literally. */
+  pending?: boolean;
 }
 
 export const DEFAULT_ACCEPT_HEADER = '*/*';
@@ -1703,7 +2483,7 @@ export function requestAutoHeaders(
     request.disabledAutoHeaders.map((name) => name.toLowerCase()),
   );
   const auth = effectiveAuth(request.auth, collectionAuth ?? null);
-  const candidates: { name: string; value: string }[] = [
+  const candidates: { name: string; value: string; pending?: boolean }[] = [
     { name: 'Accept', value: DEFAULT_ACCEPT_HEADER },
     { name: 'Accept-Encoding', value: DEFAULT_ACCEPT_ENCODING_HEADER },
   ];
@@ -1716,6 +2496,64 @@ export function requestAutoHeaders(
   if (auth.type === 'apikey' && auth.apiKeyName && auth.apiKeyInHeader) {
     candidates.push({ name: auth.apiKeyName, value: auth.apiKeyValue });
   }
+  const pending = (name: string, value: string) => {
+    if (name.trim()) candidates.push({ name: name.trim(), value, pending: true });
+  };
+  switch (auth.type) {
+    case 'jwtBearer':
+      if (auth.jwtAddTo === 'query') {
+        pending(
+          `?${auth.jwtQueryParam || 'token'}`,
+          `Signed JWT query parameter (${auth.jwtAlgorithm}) — generated at send time`,
+        );
+      } else {
+        pending(
+          auth.jwtHeaderName || 'Authorization',
+          `Signed JWT (${auth.jwtAlgorithm}) — generated at send time`,
+        );
+      }
+      break;
+    case 'oauth1':
+      if (auth.oauth1AddTo === 'body') {
+        pending('Content-Type', 'application/x-www-form-urlencoded (OAuth 1.0 body params)');
+      } else {
+        pending('Authorization', `OAuth 1.0 ${auth.oauth1SignatureMethod} — signed at send time`);
+      }
+      break;
+    case 'hawk':
+      pending('Authorization', `Hawk (${auth.hawkAlgorithm}) — signed at send time`);
+      break;
+    case 'awsSignature':
+      if (auth.awsAttachment === 'presigned') {
+        pending('?X-Amz-Signature', 'AWS SigV4 presigned URL — signed at send time');
+      } else {
+        pending(
+          'Authorization',
+          `AWS SigV4 ${auth.awsService}/${auth.awsRegion} — signed at send time`,
+        );
+      }
+      break;
+    case 'akamaiEdgeGrid':
+      pending('Authorization', `${auth.edgeGridHeaderPrefix} — signed at send time`);
+      break;
+    case 'asap':
+      pending('Authorization', `ASAP ${auth.asapAlgorithm} Bearer JWT — signed at send time`);
+      break;
+    case 'custom':
+      pending(auth.customHeaderName || 'Authorization', auth.customHeaderValue);
+      break;
+    case 'digest':
+      pending(
+        'Authorization',
+        `Digest ${auth.digestAlgorithm}/${auth.digestQop} — challenge handshake`,
+      );
+      break;
+    case 'ntlm':
+      pending('Authorization', 'NTLMv2 — challenge handshake');
+      break;
+    default:
+      break;
+  }
   const seen = new Set<string>();
   return candidates.map((candidate) => {
     const lower = candidate.name.toLowerCase();
@@ -1727,6 +2565,7 @@ export function requestAutoHeaders(
       value: candidate.value,
       enabled,
       overridden,
+      ...(candidate.pending ? { pending: true } : {}),
     };
   });
 }
@@ -1867,15 +2706,14 @@ export function buildSendDocumentWithContext(
     resolvedCollectionAuth,
     context.oauthToken,
   )) {
-    if (header.enabled && !header.overridden) {
+    if (header.enabled && !header.overridden && !header.pending) {
       ensureHeader(header.name, header.value);
     }
   }
 
   let url = mergeUrlParams(resolved.url, resolved.params);
   if (auth.type === 'apikey' && auth.apiKeyName && !auth.apiKeyInHeader) {
-    const separator = url.includes('?') ? '&' : '?';
-    url += `${separator}${encodeQueryComponent(auth.apiKeyName)}=${encodeQueryComponent(auth.apiKeyValue)}`;
+    url = setUrlQueryParameter(url, auth.apiKeyName, auth.apiKeyValue);
   }
   const document: JsonMap = {
     method:
@@ -1887,12 +2725,31 @@ export function buildSendDocumentWithContext(
     body: bodyWireJson(resolved.body),
     settings: settingsToRaw(resolved.settings),
   };
-  if (auth.type === 'digest') {
-    document.auth = {
-      type: 'digest',
-      username: auth.username,
-      password: auth.password,
-    };
+  if (auth.type === 'digest' || auth.type === 'ntlm') {
+    const authAuto = requestAutoHeaders(
+      resolved,
+      resolvedCollectionAuth,
+      context.oauthToken,
+    ).find((header) => header.name.toLowerCase() === 'authorization');
+    if (!authAuto || (authAuto.enabled && !authAuto.overridden)) {
+      document.auth =
+        auth.type === 'digest'
+          ? {
+              type: 'digest',
+              username: auth.username,
+              password: auth.password,
+              algorithm: auth.digestAlgorithm,
+              qop: auth.digestQop,
+              disable_retry: auth.digestDisableRetry,
+            }
+          : {
+              type: 'ntlm',
+              username: auth.username,
+              password: auth.password,
+              domain: auth.ntlmDomain,
+              workstation: auth.ntlmWorkstation,
+            };
+    }
   }
   const contextId = collection.docId || str(collection.raw.id);
   if (contextId) document.context_id = contextId;

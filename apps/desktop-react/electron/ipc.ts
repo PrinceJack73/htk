@@ -23,6 +23,7 @@ import {
 } from './dialogs';
 import type { HtkGrpcClient } from './grpc';
 import { httpRequest } from './http';
+import { awsCredentials } from './aws';
 import { dataDirectory, describeError } from './paths';
 import { openExternalUrl } from './safe-url';
 import {
@@ -284,6 +285,9 @@ export function registerIpc(ctx: IpcContext): void {
   ipcMain.handle('ca:getCertificate', () => grpcClient.getCaCertificate());
   ipcMain.handle('http:request', (_event, params: HttpRequestParams) =>
     httpRequest(params),
+  );
+  ipcMain.handle('aws:credentials', (_event, profile: string) =>
+    awsCredentials(profile),
   );
 
   ipcMain.handle('desktop:getSettings', () => desktop.getSettings());

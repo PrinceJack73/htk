@@ -6,6 +6,7 @@
 pub mod api_client;
 pub mod api_cookie;
 pub mod api_digest;
+pub mod api_ntlm;
 pub mod api_runner;
 pub mod api_store;
 pub(crate) mod api_timing;

@@ -4,7 +4,7 @@
  * Token requests go through window.htk.http.request (form-urlencoded) and the
  * short-lived access token is cached in memory only.
  */
-import { base64ToUtf8, utf8ToBase64 } from './encoding';
+import { base64ToUtf8, bytesToBase64Url, bytesToHex, randomBytes, utf8ToBase64, utf8ToBytes } from './encoding';
 import { normalizeApiBearerToken } from './session';
 
 export class OAuth2Exception extends Error {
@@ -14,7 +14,9 @@ export class OAuth2Exception extends Error {
   }
 }
 
-export type ApiOAuth2Grant = 'clientCredentials' | 'password' | 'refreshToken';
+import type { ApiOAuth2Grant } from '../api-model';
+
+export type { ApiOAuth2Grant };
 
 export interface OAuthAuthFields {
   type: string;
@@ -27,6 +29,12 @@ export interface OAuthAuthFields {
   oauthScope: string;
   oauthGrant: ApiOAuth2Grant;
   oauthRefreshToken: string;
+  oauthHeaderPrefix?: string;
+  oauthTokenType?: 'accessToken' | 'idToken';
+  oauthAuthorizationUrl?: string;
+  oauthCallbackUrl?: string;
+  oauthState?: string;
+  oauthCodeChallengeMethod?: 'S256' | 'plain';
 }
 
 export interface OAuth2Token {
@@ -75,6 +83,8 @@ export class OAuth2TokenProvider {
       auth.oauthClientSecret,
       auth.oauthScope,
       auth.oauthGrant,
+      auth.oauthHeaderPrefix ?? '',
+      auth.oauthTokenType ?? 'accessToken',
       refreshToken ?? auth.oauthRefreshToken,
       auth.username,
       auth.password,
@@ -96,6 +106,37 @@ export class OAuth2TokenProvider {
     auth: OAuthAuthFields,
     options?: { forceRefresh?: boolean },
   ): Promise<OAuth2Token> {
+    const configuredPrefix =
+      typeof auth.oauthHeaderPrefix === 'string'
+        ? auth.oauthHeaderPrefix.trim()
+        : 'Bearer';
+    const manualToken = normalizeApiBearerToken(auth.token);
+    if (
+      auth.oauthGrant === 'manual' ||
+      auth.oauthGrant === 'authorizationCode' ||
+      auth.oauthGrant === 'authorizationCodePkce' ||
+      auth.oauthGrant === 'implicit'
+    ) {
+      if (!manualToken) {
+        throw new OAuth2Exception(
+          auth.oauthGrant === 'manual'
+            ? 'OAuth 2.0 manual token is empty.'
+            : 'OAuth 2.0 interactive authorization needs an access token. Paste one in the Access token field.',
+        );
+      }
+      const now = this.clock();
+      return {
+        accessToken: manualToken,
+        headerValue: configuredPrefix
+          ? `${configuredPrefix} ${manualToken}`
+          : manualToken,
+        issuedAt: now,
+        refreshToken: auth.oauthRefreshToken || null,
+        tokenType: configuredPrefix,
+        scope: auth.oauthScope,
+        expiresAt: null,
+      };
+    }
     if (!auth.oauthTokenUrl.trim()) {
       throw new OAuth2Exception('OAuth 2.0 token URL is empty.');
     }
@@ -166,23 +207,31 @@ export class OAuth2TokenProvider {
       throw new OAuth2Exception('Token endpoint returned a non-object JSON body.');
     }
     const map = decoded as Record<string, unknown>;
-    const rawAccess = map['access_token'];
+    const wantsIdToken = auth.oauthTokenType === 'idToken';
+    const rawAccess = wantsIdToken
+      ? map['id_token'] ?? map['access_token']
+      : map['access_token'];
     if (typeof rawAccess !== 'string' || !rawAccess) {
       const err = map['error'];
       throw new OAuth2Exception(
         typeof err === 'string' && err
           ? `Token endpoint error: ${err}`
-          : 'Token endpoint response has no access_token.',
+          : wantsIdToken
+            ? 'Token endpoint response has no id_token.'
+            : 'Token endpoint response has no access_token.',
       );
     }
     const tokenType = map['token_type'];
-    const prefix =
-      typeof tokenType === 'string' && tokenType ? tokenType.trim() : 'Bearer';
+    const prefix = auth.oauthHeaderPrefix !== undefined
+      ? configuredPrefix
+      : typeof tokenType === 'string' && tokenType
+        ? tokenType.trim()
+        : 'Bearer';
     const accessToken = normalizeApiBearerToken(rawAccess);
     if (!accessToken) {
       throw new OAuth2Exception('Token endpoint returned an empty access_token.');
     }
-    const headerValue = `${prefix} ${accessToken}`;
+    const headerValue = prefix ? `${prefix} ${accessToken}` : accessToken;
     const rotated = map['refresh_token'];
     const refreshToken =
       typeof rotated === 'string' && rotated ? rotated : null;
@@ -227,4 +276,99 @@ export class OAuth2TokenProvider {
       expiresAt,
     };
   }
+}
+
+
+export interface OAuth2AuthorizationRequest {
+  url: string;
+  state: string;
+  redirectUri: string;
+  codeVerifier?: string;
+  codeChallenge?: string;
+  grant: ApiOAuth2Grant;
+}
+
+/**
+ * Build the provider authorization URL for the browser-based OAuth 2.0
+ * grants. The token endpoint exchange still requires the resulting code /
+ * token; the desktop auth panel lets the user paste it back as the token.
+ */
+export async function buildOAuth2AuthorizationRequest(
+  auth: Pick<
+    OAuthAuthFields,
+    | 'oauthGrant'
+    | 'oauthAuthorizationUrl'
+    | 'oauthClientId'
+    | 'oauthScope'
+    | 'oauthCallbackUrl'
+    | 'oauthState'
+    | 'oauthCodeChallengeMethod'
+  >,
+  options?: {
+    state?: string;
+    codeVerifier?: string;
+    random?: (length: number) => Uint8Array;
+  },
+): Promise<OAuth2AuthorizationRequest> {
+  if (
+    auth.oauthGrant !== 'authorizationCode' &&
+    auth.oauthGrant !== 'authorizationCodePkce' &&
+    auth.oauthGrant !== 'implicit'
+  ) {
+    throw new OAuth2Exception(
+      'This OAuth 2.0 grant does not use a browser authorization URL.',
+    );
+  }
+  const rawUrl = (auth.oauthAuthorizationUrl ?? '').trim();
+  if (!rawUrl) throw new OAuth2Exception('OAuth 2.0 authorization URL is empty.');
+  if (!auth.oauthClientId.trim()) {
+    throw new OAuth2Exception('OAuth 2.0 client ID is empty.');
+  }
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new OAuth2Exception('OAuth 2.0 authorization URL is not valid.');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new OAuth2Exception('OAuth 2.0 authorization URL must be HTTP(S).');
+  }
+  const generate = options?.random ?? randomBytes;
+  const state =
+    (auth.oauthState ?? '').trim() ||
+    options?.state ||
+    bytesToHex(generate(16));
+  const redirectUri = (auth.oauthCallbackUrl ?? '').trim();
+  const params = new URLSearchParams();
+  params.set('response_type', auth.oauthGrant === 'implicit' ? 'token' : 'code');
+  params.set('client_id', auth.oauthClientId.trim());
+  if (redirectUri) params.set('redirect_uri', redirectUri);
+  if (auth.oauthScope.trim()) params.set('scope', auth.oauthScope.trim());
+  params.set('state', state);
+  let codeVerifier: string | undefined;
+  let codeChallenge: string | undefined;
+  if (auth.oauthGrant === 'authorizationCodePkce') {
+    codeVerifier = options?.codeVerifier || bytesToBase64Url(generate(32));
+    const method = auth.oauthCodeChallengeMethod === 'plain' ? 'plain' : 'S256';
+    if (method === 'plain') {
+      codeChallenge = codeVerifier;
+    } else {
+      const digest = await crypto.subtle.digest(
+        'SHA-256',
+        utf8ToBytes(codeVerifier) as Uint8Array<ArrayBuffer>,
+      );
+      codeChallenge = bytesToBase64Url(new Uint8Array(digest));
+    }
+    params.set('code_challenge', codeChallenge);
+    params.set('code_challenge_method', method);
+  }
+  for (const [key, value] of params.entries()) url.searchParams.set(key, value);
+  return {
+    url: url.toString(),
+    state,
+    redirectUri,
+    codeVerifier,
+    codeChallenge,
+    grant: auth.oauthGrant,
+  };
 }

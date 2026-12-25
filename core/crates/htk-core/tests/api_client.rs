@@ -1807,7 +1807,7 @@ async fn digest_auth_failures_are_clear_and_do_not_leak_secrets() {
             "401 Unauthorized",
             &[(
                 "WWW-Authenticate",
-                r#"Digest realm="t", nonce="n", algorithm=SHA-512-256"#,
+                r#"Digest realm="t", nonce="n", algorithm=SHA-384"#,
             )],
             b"",
         )
@@ -1859,7 +1859,10 @@ fn parses_phase_two_spec_fields_and_redacts_credentials() {
         parsed.auth,
         htk_core::RequestAuth::Digest {
             username: "u".to_string(),
-            password: "top-secret".to_string()
+            password: "top-secret".to_string(),
+            algorithm: "MD5".to_string(),
+            qop: "auth".to_string(),
+            disable_retry: false,
         }
     );
     let debug = format!("{:?}", parsed);

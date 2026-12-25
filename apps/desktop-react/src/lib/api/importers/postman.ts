@@ -672,6 +672,7 @@ function exportAuth(auth: ApiAuthModel) {
     type,
     [type]: items.map(([key, value]) => ({ key, value, type: 'string' })),
   });
+  const boolText = (value: boolean) => (value ? 'true' : 'false');
   switch (auth.type) {
     case 'basic':
       return pairs('basic', [
@@ -686,34 +687,131 @@ function exportAuth(auth: ApiAuthModel) {
         ['value', auth.apiKeyValue],
         ['in', auth.apiKeyInHeader ? 'header' : 'query'],
       ]);
-    case 'oauth2':
-      return pairs('oauth2', [
+    case 'oauth2': {
+      const grantName =
+        auth.oauthGrant === 'password'
+          ? 'password_credentials'
+          : auth.oauthGrant === 'refreshToken'
+            ? 'refresh_token'
+            : auth.oauthGrant === 'authorizationCode'
+              ? 'authorization_code'
+              : auth.oauthGrant === 'authorizationCodePkce'
+                ? 'authorization_code_pkce'
+                : auth.oauthGrant === 'implicit'
+                  ? 'implicit'
+                  : auth.oauthGrant === 'manual'
+                    ? 'manual'
+                    : 'client_credentials';
+      const items: [string, string][] = [
         ['accessTokenUrl', auth.oauthTokenUrl],
+        ['authUrl', auth.oauthAuthorizationUrl],
+        ['callbackUrl', auth.oauthCallbackUrl],
         ['clientId', auth.oauthClientId],
         ['clientSecret', auth.oauthClientSecret],
         ['scope', auth.oauthScope],
-        [
-          'grant_type',
-          auth.oauthGrant === 'password'
-            ? 'password'
-            : auth.oauthGrant === 'refreshToken'
-              ? 'refresh_token'
-              : 'client_credentials',
-        ],
-        ...(auth.oauthGrant === 'password'
-          ? ([
-              ['username', auth.username],
-              ['password', auth.password],
-            ] as [string, string][])
-          : []),
-        ...(auth.oauthGrant === 'refreshToken'
-          ? ([['refreshToken', auth.oauthRefreshToken]] as [string, string][])
-          : []),
-      ]);
+        ['grant_type', grantName],
+        ['state', auth.oauthState],
+        ['codeChallengeMethod', auth.oauthCodeChallengeMethod],
+        ['tokenType', auth.oauthTokenType === 'idToken' ? 'id_token' : 'access_token'],
+        ['headerPrefix', auth.oauthHeaderPrefix],
+      ];
+      if (auth.oauthGrant === 'password') {
+        items.push(['username', auth.username], ['password', auth.password]);
+      }
+      if (auth.oauthRefreshToken) items.push(['refreshToken', auth.oauthRefreshToken]);
+      if (auth.token) items.push(['token', auth.token]);
+      return pairs('oauth2', items);
+    }
     case 'digest':
       return pairs('digest', [
         ['username', auth.username],
         ['password', auth.password],
+        ['algorithm', auth.digestAlgorithm],
+        ['qop', auth.digestQop],
+        ['disableRetry', boolText(auth.digestDisableRetry)],
+      ]);
+    case 'ntlm':
+      return pairs('ntlm', [
+        ['username', auth.username],
+        ['password', auth.password],
+        ['domain', auth.ntlmDomain],
+        ['workstation', auth.ntlmWorkstation],
+      ]);
+    case 'jwtBearer':
+      return pairs('jwt', [
+        ['algorithm', auth.jwtAlgorithm],
+        ['secret', auth.jwtSecret],
+        ['secretBase64', boolText(auth.jwtSecretBase64)],
+        ['payload', auth.jwtPayload],
+        ['headers', auth.jwtHeaders],
+        ['addTokenTo', auth.jwtAddTo === 'query' ? 'queryParams' : 'header'],
+        ['headerName', auth.jwtHeaderName],
+        ['headerPrefix', auth.jwtPrefix],
+        ['queryParamKey', auth.jwtQueryParam],
+      ]);
+    case 'oauth1':
+      return pairs('oauth1', [
+        ['consumerKey', auth.oauth1ConsumerKey],
+        ['consumerSecret', auth.oauth1ConsumerSecret],
+        ['accessToken', auth.oauth1Token],
+        ['tokenSecret', auth.oauth1TokenSecret],
+        ['signatureMethod', auth.oauth1SignatureMethod],
+        ['realm', auth.oauth1Realm],
+        ['privateKey', auth.oauth1PrivateKey],
+        ['addParamsToHeader', boolText(auth.oauth1AddTo === 'header')],
+        ['includeBodyHash', boolText(auth.oauth1IncludeBodyHash)],
+        ['addEmptyParamsToSign', boolText(auth.oauth1AddEmptyParams)],
+        ['encodeOAuthParamsInHeader', boolText(auth.oauth1EncodeHeader)],
+      ]);
+    case 'hawk':
+      return pairs('hawk', [
+        ['authId', auth.hawkAuthId],
+        ['authKey', auth.hawkAuthKey],
+        ['algorithm', auth.hawkAlgorithm],
+        ['user', auth.hawkUser],
+        ['nonce', auth.hawkNonce],
+        ['timestamp', auth.hawkTimestamp],
+        ['ext', auth.hawkExt],
+        ['app', auth.hawkApp],
+        ['dlg', auth.hawkDlg],
+        ['includePayloadHash', boolText(auth.hawkIncludePayloadHash)],
+      ]);
+    case 'awsSignature':
+      return pairs('awsv4', [
+        ['accessKey', auth.awsAccessKey],
+        ['secretKey', auth.awsSecretKey],
+        ['sessionToken', auth.awsSessionToken],
+        ['region', auth.awsRegion],
+        ['service', auth.awsService],
+        ['profileName', auth.awsProfile],
+        ['addAuthDataTo', auth.awsAttachment === 'presigned' ? 'queryParams' : 'header'],
+        ['expirySeconds', auth.awsExpiry],
+      ]);
+    case 'akamaiEdgeGrid':
+      return pairs('edgegrid', [
+        ['accessToken', auth.edgeGridAccessToken],
+        ['clientToken', auth.edgeGridClientToken],
+        ['clientSecret', auth.edgeGridClientSecret],
+        ['headerPrefix', auth.edgeGridHeaderPrefix],
+        ['nonce', auth.edgeGridNonce],
+        ['timestamp', auth.edgeGridTimestamp],
+      ]);
+    case 'asap':
+      return pairs('asap', [
+        ['algorithm', auth.asapAlgorithm],
+        ['issuer', auth.asapIssuer],
+        ['audience', auth.asapAudience],
+        ['keyId', auth.asapKeyId],
+        ['subject', auth.asapSubject],
+        ['additionalClaims', auth.asapAdditionalClaims],
+        ['privateKey', auth.asapPrivateKey],
+        ['expiry', auth.asapExpiry],
+      ]);
+    case 'custom':
+      return pairs('apikey', [
+        ['key', auth.customHeaderName],
+        ['value', auth.customHeaderValue],
+        ['in', 'header'],
       ]);
     default:
       return { type: 'noauth' };

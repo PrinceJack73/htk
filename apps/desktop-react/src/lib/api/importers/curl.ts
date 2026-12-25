@@ -341,6 +341,7 @@ function parseCommand(command: CurlCommand, warnings: string[]): ParsedCurlComma
   let userAgent: string | null = null;
   let referer: string | null = null;
   let auth = makeAuth({ type: 'none' });
+  let authScheme: 'basic' | 'digest' | 'ntlm' = 'basic';
   let endOfOptions = false;
 
   const addUnknown = (display: string) =>
@@ -458,16 +459,30 @@ function parseCommand(command: CurlCommand, warnings: string[]): ParsedCurlComma
   };
   const handleUser = (value: string) => {
     const colon = value.indexOf(':');
+    const username = colon < 0 ? value : value.slice(0, colon);
+    const password = colon < 0 ? '' : value.slice(colon + 1);
     if (colon < 0) {
       warnings.push(`cURL -u "${value}" has no password; using an empty password.`);
-      auth = makeAuth({ type: 'basic', username: value, password: '' });
-      return;
     }
     auth = makeAuth({
-      type: 'basic',
-      username: value.slice(0, colon),
-      password: value.slice(colon + 1),
+      type: authScheme,
+      username,
+      password,
     });
+  };
+  const switchAuthScheme = (scheme: 'basic' | 'digest' | 'ntlm') => {
+    authScheme = scheme;
+    if (
+      auth.type === 'basic' ||
+      auth.type === 'digest' ||
+      auth.type === 'ntlm' ||
+      auth.type === 'none'
+    ) {
+      auth = makeAuth({
+        ...auth,
+        type: scheme,
+      });
+    }
   };
   const handleCookie = (value: string) => {
     const trimmed = value.trim();
@@ -622,6 +637,16 @@ function parseCommand(command: CurlCommand, warnings: string[]): ParsedCurlComma
           if (value != null) auth = makeAuth({ type: 'bearer', token: value.trim() });
           break;
         }
+        case '--basic':
+          switchAuthScheme('basic');
+          break;
+        case '--digest':
+          switchAuthScheme('digest');
+          break;
+        case '--ntlm':
+        case '--ntlm-wb':
+          switchAuthScheme('ntlm');
+          break;
         case '--url': {
           const value = takeValue(name);
           if (value != null) urls.push(value);

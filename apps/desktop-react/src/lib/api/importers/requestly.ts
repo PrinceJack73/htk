@@ -2,6 +2,7 @@
 import {
   normalizeKeyValueDataType,
   normalizeRawBodyType,
+  parseAuth,
   type ApiAuthModel,
   type ApiItemModel,
   type CollectionModel,
@@ -562,99 +563,64 @@ function parseRequestlyAuth(raw: unknown, warnings: string[]): ApiAuthModel {
   const rawType = stringify(map['type']).trim();
   const type = rawType.toLowerCase();
   if (!type) return makeAuth({ type: 'inherit' });
-  switch (type) {
-    case 'inherit':
-      return makeAuth({ type: 'inherit' });
-    case 'none':
-    case 'no_auth':
-    case 'noauth':
-      return makeAuth({ type: 'none' });
-    case 'basic_auth':
-    case 'basic':
-      return makeAuth({
-        type: 'basic',
-        username: stringify(map['username']),
-        password: stringify(map['password']),
-      });
-    case 'bearer_token':
-    case 'bearer': {
-      const prefix = map['headerPrefix'];
-      if (prefix == null) {
+  if (type === 'bearer_token' || type === 'bearer') {
+    const prefix = map['headerPrefix'];
+    if (prefix == null) {
+      warnings.push(
+        'Requestly bearer auth headerPrefix was missing; imported using the standard "Bearer" prefix.',
+      );
+    } else {
+      const prefixText = stringify(prefix).trim();
+      if (prefixText && prefixText !== 'Bearer') {
         warnings.push(
-          'Requestly bearer auth headerPrefix was missing; imported using the standard "Bearer" prefix.',
+          `Requestly bearer auth headerPrefix "${prefixText}" was not imported; using "Bearer".`,
         );
-      } else {
-        const prefixText = stringify(prefix).trim();
-        if (prefixText && prefixText !== 'Bearer') {
-          warnings.push(
-            `Requestly bearer auth headerPrefix "${prefixText}" was not imported; using "Bearer".`,
-          );
-        }
       }
-      return makeAuth({
-        type: 'bearer',
-        token: stringify(map['token'] ?? map['bearer']),
-      });
     }
-    case 'api_key':
-    case 'apikey': {
-      const placement = stringify(map['placement']).trim().toLowerCase();
-      return makeAuth({
-        type: 'apikey',
-        apiKeyName: stringify(map['key'] ?? map['name'] ?? map['headerName']),
-        apiKeyValue: stringify(map['value']),
-        apiKeyInHeader: placement !== 'query_param' && placement !== 'query',
-      });
-    }
-    case 'digest_auth':
-    case 'digest':
-      return makeAuth({
-        type: 'digest',
-        username: stringify(map['username']),
-        password: stringify(map['password']),
-      });
-    case 'oauth_2':
-    case 'oauth2':
-    case 'oauth': {
-      const config = map['config'] && typeof map['config'] === 'object' ? asMap(map['config']) : map;
-      const field = (name: string) => stringify(config[name] ?? map[name]);
-      const grantRaw = stringify(config['grantType'] ?? map['grantType']).trim();
-      const grant = grantRaw.toLowerCase();
-      if (grant === 'client_credentials') {
-        return makeAuth({
-          type: 'oauth2',
-          oauthTokenUrl: field('tokenUrl'),
-          oauthClientId: field('clientId'),
-          oauthClientSecret: field('clientSecret'),
-          oauthScope: field('scope'),
-          oauthGrant: 'clientCredentials',
-          oauthRefreshToken: field('refreshToken'),
-        });
-      }
-      if (grant === 'password') {
-        return makeAuth({
-          type: 'oauth2',
-          username: field('username'),
-          password: field('password'),
-          oauthTokenUrl: field('tokenUrl'),
-          oauthClientId: field('clientId'),
-          oauthClientSecret: field('clientSecret'),
-          oauthScope: field('scope'),
-          oauthGrant: 'password',
-          oauthRefreshToken: field('refreshToken'),
-        });
-      }
-      warnings.push(
-        `OAuth 2.0 grant "${grantRaw || 'unknown'}" was not imported; reconfigure auth.`,
-      );
-      return makeAuth({ type: 'inherit' });
-    }
-    default:
-      warnings.push(
-        `Unsupported Requestly auth type "${rawType}" was imported as inherited auth.`,
-      );
-      return makeAuth({ type: 'inherit' });
+    return makeAuth({
+      type: 'bearer',
+      token: stringify(map['token'] ?? map['bearer']),
+    });
   }
+  const known = new Set([
+    'inherit',
+    'no_auth',
+    'none',
+    'noauth',
+    'basic_auth',
+    'basic',
+    'api_key',
+    'apikey',
+    'oauth_2',
+    'oauth2',
+    'oauth',
+    'oauth_1',
+    'oauth1',
+    'jwt_bearer',
+    'jwt',
+    'digest_auth',
+    'digest',
+    'hawk',
+    'aws_sig_v4',
+    'awsv4',
+    'aws4',
+    'aws_signature_v4',
+    'ntlm',
+    'akamai',
+    'edgegrid',
+    'akamai_edgegrid',
+    'asap',
+    'custom',
+  ]);
+  if (!known.has(type)) {
+    warnings.push(
+      `Unsupported Requestly auth type "${rawType}" was imported as inherited auth.`,
+    );
+    return makeAuth({ type: 'inherit' });
+  }
+  const auth = parseAuth(map, warnings);
+  if (auth.type === 'none' && type === 'no_auth') return auth;
+  return auth;
 }
 
 function httpMethod(raw: unknown, fallback: string): string {

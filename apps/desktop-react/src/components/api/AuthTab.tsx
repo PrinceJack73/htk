@@ -1,20 +1,30 @@
+import { useState } from 'react';
 import type { ApiWorkspace } from '@/lib/use-api';
 import {
   authIsConfigured,
   type ApiAuthModel,
 } from '@/lib/api-model';
+import { buildOAuth2AuthorizationRequest } from '@/lib/api/oauth';
 import { cn } from '@/lib/utils';
-import { Input, Label, Select, Toggle } from './ui';
+import { Button, Input, Label, Notice, Select, TextArea, Toggle } from './ui';
 
 const AUTH_OPTIONS = [
   { value: 'inherit', label: 'Inherit from collection' },
-  { value: 'session', label: 'Collection session' },
   { value: 'none', label: 'None' },
+  { value: 'session', label: 'Collection session' },
   { value: 'basic', label: 'Basic' },
-  { value: 'bearer', label: 'Bearer' },
+  { value: 'bearer', label: 'Bearer token' },
+  { value: 'jwtBearer', label: 'JWT Bearer' },
   { value: 'apikey', label: 'API key' },
   { value: 'oauth2', label: 'OAuth 2.0' },
+  { value: 'oauth1', label: 'OAuth 1.0' },
   { value: 'digest', label: 'Digest' },
+  { value: 'ntlm', label: 'NTLM' },
+  { value: 'hawk', label: 'Hawk' },
+  { value: 'awsSignature', label: 'AWS Signature v4' },
+  { value: 'akamaiEdgeGrid', label: 'Akamai EdgeGrid' },
+  { value: 'asap', label: 'ASAP (Atlassian)' },
+  { value: 'custom', label: 'Custom header' },
 ];
 
 function Field({
@@ -23,12 +33,14 @@ function Field({
   onChange,
   placeholder,
   password,
+  hint,
 }: {
   label: string;
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
   password?: boolean;
+  hint?: string;
 }) {
   return (
     <label className="block">
@@ -39,9 +51,307 @@ function Field({
         placeholder={placeholder}
         type={password ? 'password' : 'text'}
       />
+      {hint ? (
+        <span className="mt-1 block text-[10px] leading-[1.35] text-[var(--htk-text-tertiary)]">
+          {hint}
+        </span>
+      ) : null}
     </label>
   );
 }
+
+function JsonField({
+  label,
+  value,
+  onChange,
+  rows = 5,
+  placeholder,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  rows?: number;
+  placeholder?: string;
+}) {
+  return (
+    <label className="block">
+      <Label className="mb-1 block">{label}</Label>
+      <TextArea value={value} onChange={onChange} rows={rows} placeholder={placeholder} />
+    </label>
+  );
+}
+
+function SelectField({
+  label,
+  value,
+  onChange,
+  options,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  options: { value: string; label: string }[];
+}) {
+  return (
+    <label className="block">
+      <Label className="mb-1 block">{label}</Label>
+      <Select value={value} onChange={onChange} options={options} className="h-7 w-full" />
+    </label>
+  );
+}
+
+function Hint({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="text-[11px] leading-[1.45] text-[var(--htk-text-tertiary)]">
+      {children}
+    </div>
+  );
+}
+
+const OAUTH2_GRANTS: { value: ApiAuthModel['oauthGrant']; label: string }[] = [
+  { value: 'clientCredentials', label: 'Client credentials' },
+  { value: 'authorizationCode', label: 'Authorization code' },
+  { value: 'authorizationCodePkce', label: 'Authorization code (PKCE)' },
+  { value: 'implicit', label: 'Implicit' },
+  { value: 'password', label: 'Password credentials' },
+  { value: 'refreshToken', label: 'Refresh token' },
+  { value: 'manual', label: 'Manual token' },
+];
+
+const JWT_ALGORITHMS = [
+  'HS256',
+  'HS384',
+  'HS512',
+  'RS256',
+  'RS384',
+  'RS512',
+  'ES256',
+  'ES384',
+  'ES512',
+  'PS256',
+  'PS384',
+  'PS512',
+].map((value) => ({ value, label: value }));
+
+const OAuth2Fields = ({
+  auth,
+  update,
+}: {
+  auth: ApiAuthModel;
+  update: (patch: Partial<ApiAuthModel>) => void;
+}) => {
+  const [authorizationUrl, setAuthorizationUrl] = useState('');
+  const [urlError, setUrlError] = useState<string | null>(null);
+  const interactive =
+    auth.oauthGrant === 'authorizationCode' ||
+    auth.oauthGrant === 'authorizationCodePkce' ||
+    auth.oauthGrant === 'implicit';
+  const needsTokenUrl = auth.oauthGrant !== 'implicit' && auth.oauthGrant !== 'manual';
+
+  const generateAuthorizationUrl = async () => {
+    setUrlError(null);
+    try {
+      const request = await buildOAuth2AuthorizationRequest(auth);
+      setAuthorizationUrl(request.url);
+    } catch (error) {
+      setAuthorizationUrl('');
+      setUrlError(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  return (
+    <div className="max-w-[720px] space-y-3">
+      <div className="grid grid-cols-2 gap-3">
+        <SelectField
+          label="Grant type"
+          value={auth.oauthGrant}
+          onChange={(value) => update({ oauthGrant: value as ApiAuthModel['oauthGrant'] })}
+          options={OAUTH2_GRANTS}
+        />
+        <SelectField
+          label="Token selection"
+          value={auth.oauthTokenType}
+          onChange={(value) =>
+            update({ oauthTokenType: value === 'idToken' ? 'idToken' : 'accessToken' })
+          }
+          options={[
+            { value: 'accessToken', label: 'Access token' },
+            { value: 'idToken', label: 'ID token' },
+          ]}
+        />
+        {interactive ? (
+          <>
+            <Field
+              label="Auth URL"
+              value={auth.oauthAuthorizationUrl}
+              onChange={(oauthAuthorizationUrl) => update({ oauthAuthorizationUrl })}
+              placeholder="https://provider.example.com/oauth/authorize"
+            />
+            <Field
+              label="Callback URL"
+              value={auth.oauthCallbackUrl}
+              onChange={(oauthCallbackUrl) => update({ oauthCallbackUrl })}
+              placeholder="https://app.example.com/callback"
+            />
+          </>
+        ) : null}
+        {needsTokenUrl ? (
+          <Field
+            label="Token URL"
+            value={auth.oauthTokenUrl}
+            onChange={(oauthTokenUrl) => update({ oauthTokenUrl })}
+            placeholder="https://auth.example.com/oauth/token"
+          />
+        ) : null}
+        <Field
+          label="Client ID"
+          value={auth.oauthClientId}
+          onChange={(oauthClientId) => update({ oauthClientId })}
+        />
+        <Field
+          label="Client secret"
+          value={auth.oauthClientSecret}
+          onChange={(oauthClientSecret) => update({ oauthClientSecret })}
+          password
+          hint={auth.oauthGrant === 'authorizationCodePkce' ? 'Optional for public PKCE clients.' : undefined}
+        />
+        <Field
+          label="Scope"
+          value={auth.oauthScope}
+          onChange={(oauthScope) => update({ oauthScope })}
+          placeholder="read write"
+        />
+        {interactive ? (
+          <>
+            <Field
+              label="State"
+              value={auth.oauthState}
+              onChange={(oauthState) => update({ oauthState })}
+              placeholder="Optional CSRF state"
+            />
+            {auth.oauthGrant === 'authorizationCodePkce' ? (
+              <SelectField
+                label="PKCE challenge method"
+                value={auth.oauthCodeChallengeMethod}
+                onChange={(value) =>
+                  update({ oauthCodeChallengeMethod: value === 'plain' ? 'plain' : 'S256' })
+                }
+                options={[
+                  { value: 'S256', label: 'SHA-256 (S256)' },
+                  { value: 'plain', label: 'Plain' },
+                ]}
+              />
+            ) : null}
+          </>
+        ) : null}
+        {auth.oauthGrant === 'password' ? (
+          <>
+            <Field
+              label="Username"
+              value={auth.username}
+              onChange={(username) => update({ username })}
+            />
+            <Field
+              label="Password"
+              value={auth.password}
+              onChange={(password) => update({ password })}
+              password
+            />
+          </>
+        ) : null}
+        {auth.oauthGrant === 'refreshToken' ? (
+          <div className="col-span-2">
+            <Field
+              label="Refresh token"
+              value={auth.oauthRefreshToken}
+              onChange={(oauthRefreshToken) => update({ oauthRefreshToken })}
+              password
+            />
+          </div>
+        ) : null}
+        <Field
+          label="Header prefix"
+          value={auth.oauthHeaderPrefix}
+          onChange={(oauthHeaderPrefix) => update({ oauthHeaderPrefix })}
+          placeholder="Bearer (clear for no prefix)"
+        />
+        {auth.oauthGrant === 'manual' || interactive ? (
+          <div className="col-span-2">
+            <Field
+              label="Access token"
+              value={auth.token}
+              onChange={(token) => update({ token })}
+              password
+              placeholder="Paste an access token obtained from the provider"
+              hint={
+                interactive
+                  ? 'Use the authorization URL below to obtain a token, then paste it here. It is attached to requests with the header prefix above.'
+                  : undefined
+              }
+            />
+          </div>
+        ) : null}
+      </div>
+
+      {interactive ? (
+        <div className="space-y-2 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" onClick={() => void generateAuthorizationUrl()}>
+              Generate authorization URL
+            </Button>
+            {authorizationUrl ? (
+              <>
+                <Button
+                  size="sm"
+                  onClick={() =>
+                    void window.htk.app.openExternal(authorizationUrl).catch(() => undefined)
+                  }
+                >
+                  Open in browser
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={() => void navigator.clipboard.writeText(authorizationUrl).catch(() => undefined)}
+                >
+                  Copy URL
+                </Button>
+              </>
+            ) : null}
+          </div>
+          {urlError ? <Notice tone="danger">{urlError}</Notice> : null}
+          {authorizationUrl ? (
+            <TextArea
+              value={authorizationUrl}
+              onChange={setAuthorizationUrl}
+              rows={3}
+              className="text-[10px]"
+            />
+          ) : null}
+          <Hint>
+            Authorization-code/PKCE/implicit browser flows need the provider redirect handled on a
+            registered callback URL. The generated URL starts the consent flow; after the provider
+            redirects, paste the returned access token into the field above to send requests.
+          </Hint>
+        </div>
+      ) : null}
+
+      <div className="space-y-1 font-mono text-[11px] text-[var(--htk-text-tertiary)]">
+        {auth.oauthLastRefreshAt ? (
+          <div>Last refreshed: {new Date(auth.oauthLastRefreshAt).toLocaleString()}</div>
+        ) : null}
+        {auth.oauthAccessTokenExpiresAt ? (
+          <div>
+            Access token expires: {new Date(auth.oauthAccessTokenExpiresAt).toLocaleString()}
+          </div>
+        ) : null}
+        <div>
+          The access token is exchanged when sending and kept in memory only; refresh-token
+          rotation is written back to this auth document.
+        </div>
+      </div>
+    </div>
+  );
+};
 
 function AuthFields({
   auth,
@@ -51,10 +361,11 @@ function AuthFields({
   onChange: (patch: Partial<ApiAuthModel>) => void;
 }) {
   const update = (patch: Partial<ApiAuthModel>) => onChange(patch);
+
   if (auth.type === 'inherit' || auth.type === 'none') return null;
   if (auth.type === 'session') {
     return (
-      <div className="text-[12px] leading-[1.45] text-[var(--htk-text-secondary)]">
+      <div className="max-w-[640px] text-[12px] leading-[1.45] text-[var(--htk-text-secondary)]">
         Uses the active collection session token for requests to its allowed origins. The session
         panel below the request lets you apply a token detected from a response or clear the
         active session.
@@ -78,29 +389,6 @@ function AuthFields({
       </div>
     );
   }
-  if (auth.type === 'digest') {
-    return (
-      <div className="max-w-[560px] space-y-3">
-        <div className="grid grid-cols-2 gap-3">
-          <Field
-            label="Username"
-            value={auth.username}
-            onChange={(username) => update({ username })}
-          />
-          <Field
-            label="Password"
-            value={auth.password}
-            onChange={(password) => update({ password })}
-            password
-          />
-        </div>
-        <div className="text-[11px] text-[var(--htk-text-tertiary)]">
-          Digest credentials are passed to the request engine, which completes the challenge
-          handshake.
-        </div>
-      </div>
-    );
-  }
   if (auth.type === 'bearer') {
     return (
       <div className="max-w-[560px] space-y-2">
@@ -110,9 +398,9 @@ function AuthFields({
           onChange={(token) => update({ token })}
           placeholder="Bearer token (a leading Bearer prefix is stripped)"
         />
-        <div className="text-[11px] text-[var(--htk-text-tertiary)]">
+        <Hint>
           Sent as <span className="font-mono">Authorization: Bearer …</span>.
-        </div>
+        </Hint>
       </div>
     );
   }
@@ -130,6 +418,7 @@ function AuthFields({
             label="Value"
             value={auth.apiKeyValue}
             onChange={(apiKeyValue) => update({ apiKeyValue })}
+            password
           />
         </div>
         <div className="flex items-center gap-4">
@@ -145,92 +434,558 @@ function AuthFields({
       </div>
     );
   }
-  // oauth2
-  return (
-    <div className="max-w-[620px] space-y-3">
-      <div className="grid grid-cols-2 gap-3">
-        <Field
-          label="Token URL"
-          value={auth.oauthTokenUrl}
-          onChange={(oauthTokenUrl) => update({ oauthTokenUrl })}
-          placeholder="https://auth.example.com/oauth/token"
-        />
-        <div>
-          <Label className="mb-1 block">Grant</Label>
-          <Select
-            value={auth.oauthGrant}
-            onChange={(value) =>
-              update({ oauthGrant: value as ApiAuthModel['oauthGrant'] })
-            }
+  if (auth.type === 'jwtBearer') {
+    const secretIsHmac = auth.jwtAlgorithm.startsWith('HS');
+    return (
+      <div className="max-w-[720px] space-y-3">
+        <div className="grid grid-cols-2 gap-3">
+          <SelectField
+            label="Algorithm"
+            value={auth.jwtAlgorithm}
+            onChange={(jwtAlgorithm) => update({ jwtAlgorithm })}
+            options={JWT_ALGORITHMS}
+          />
+          <SelectField
+            label="Add JWT to"
+            value={auth.jwtAddTo}
+            onChange={(value) => update({ jwtAddTo: value === 'query' ? 'query' : 'header' })}
             options={[
-              { value: 'clientCredentials', label: 'Client credentials' },
-              { value: 'password', label: 'Password' },
-              { value: 'refreshToken', label: 'Refresh token' },
+              { value: 'header', label: 'Header' },
+              { value: 'query', label: 'Query param' },
             ]}
-            className="h-7 w-full"
+          />
+          {auth.jwtAddTo === 'header' ? (
+            <>
+              <Field
+                label="Header name"
+                value={auth.jwtHeaderName}
+                onChange={(jwtHeaderName) => update({ jwtHeaderName })}
+                placeholder="Authorization"
+              />
+              <Field
+                label="Prefix"
+                value={auth.jwtPrefix}
+                onChange={(jwtPrefix) => update({ jwtPrefix })}
+                placeholder="Bearer (clear for bare token)"
+              />
+            </>
+          ) : (
+            <Field
+              label="Query parameter"
+              value={auth.jwtQueryParam}
+              onChange={(jwtQueryParam) => update({ jwtQueryParam })}
+              placeholder="token"
+            />
+          )}
+          <div className="col-span-2">
+            {secretIsHmac ? (
+              <>
+                <Field
+                  label="Secret"
+                  value={auth.jwtSecret}
+                  onChange={(jwtSecret) => update({ jwtSecret })}
+                  password
+                  placeholder="Shared secret"
+                />
+                <div className="mt-2">
+                  <Toggle
+                    checked={auth.jwtSecretBase64}
+                    onChange={(jwtSecretBase64) => update({ jwtSecretBase64 })}
+                    label="Secret is base64-encoded"
+                  />
+                </div>
+              </>
+            ) : (
+              <JsonField
+                label="Private key (PKCS#8 PEM or JWK)"
+                value={auth.jwtSecret}
+                onChange={(jwtSecret) => update({ jwtSecret })}
+                rows={4}
+                placeholder={'-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----'}
+              />
+            )}
+          </div>
+        </div>
+        <JsonField
+          label="Payload (JSON)"
+          value={auth.jwtPayload}
+          onChange={(jwtPayload) => update({ jwtPayload })}
+          rows={6}
+          placeholder='{\n  "sub": "user-123",\n  "exp": "{{expiresIn:15m}}"\n}'
+        />
+        <JsonField
+          label="JWT headers (JSON)"
+          value={auth.jwtHeaders}
+          onChange={(jwtHeaders) => update({ jwtHeaders })}
+          rows={3}
+          placeholder='{"kid": "key-1"}'
+        />
+        <Hint>
+          Top-level <span className="font-mono">iat</span> is filled in when missing;
+          <span className="font-mono"> {'{{expiresIn:<n><s|m|h|d>}}'} </span> is replaced relative to
+          the send time. A new token is signed for every send.
+        </Hint>
+      </div>
+    );
+  }
+  if (auth.type === 'oauth2') {
+    return <OAuth2Fields auth={auth} update={update} />;
+  }
+  if (auth.type === 'digest') {
+    return (
+      <div className="max-w-[640px] space-y-3">
+        <div className="grid grid-cols-2 gap-3">
+          <Field
+            label="Username"
+            value={auth.username}
+            onChange={(username) => update({ username })}
+          />
+          <Field
+            label="Password"
+            value={auth.password}
+            onChange={(password) => update({ password })}
+            password
+          />
+          <SelectField
+            label="Algorithm"
+            value={auth.digestAlgorithm}
+            onChange={(digestAlgorithm) => update({ digestAlgorithm })}
+            options={[
+              { value: 'MD5', label: 'MD5' },
+              { value: 'MD5-sess', label: 'MD5-sess' },
+              { value: 'SHA-256', label: 'SHA-256' },
+              { value: 'SHA-256-sess', label: 'SHA-256-sess' },
+              { value: 'SHA-512-256', label: 'SHA-512-256' },
+              { value: 'SHA-512-256-sess', label: 'SHA-512-256-sess' },
+            ]}
+          />
+          <SelectField
+            label="QOP"
+            value={auth.digestQop}
+            onChange={(digestQop) => update({ digestQop: digestQop === 'auth-int' ? 'auth-int' : 'auth' })}
+            options={[
+              { value: 'auth', label: 'auth' },
+              { value: 'auth-int', label: 'auth-int (signs the body)' },
+            ]}
           />
         </div>
-        <Field
-          label="Client ID"
-          value={auth.oauthClientId}
-          onChange={(oauthClientId) => update({ oauthClientId })}
+        <Toggle
+          checked={auth.digestDisableRetry}
+          onChange={(digestDisableRetry) => update({ digestDisableRetry })}
+          label="Disable retry (return the first 401 so you can inspect the challenge)"
         />
-        <Field
-          label="Client secret"
-          value={auth.oauthClientSecret}
-          onChange={(oauthClientSecret) => update({ oauthClientSecret })}
-          password
-        />
-        <Field
-          label="Scope"
-          value={auth.oauthScope}
-          onChange={(oauthScope) => update({ oauthScope })}
-          placeholder="read write"
-        />
-        {auth.oauthGrant === 'password' ? (
-          <>
-            <div />
-            <Field
-              label="Username"
-              value={auth.username}
-              onChange={(username) => update({ username })}
-            />
-            <Field
-              label="Password"
-              value={auth.password}
-              onChange={(password) => update({ password })}
-              password
-            />
-          </>
-        ) : null}
-        {auth.oauthGrant === 'refreshToken' ? (
-          <>
-            <div className="col-span-2">
-              <Field
-                label="Refresh token"
-                value={auth.oauthRefreshToken}
-                onChange={(oauthRefreshToken) => update({ oauthRefreshToken })}
-                password
-              />
-            </div>
-          </>
-        ) : null}
+        <Hint>
+          The request engine answers the server&apos;s <span className="font-mono">401</span>{' '}
+          challenge and replays the request. The challenge&apos;s algorithm and QOP win when the
+          server advertises them.
+        </Hint>
       </div>
-      <div className="space-y-1 font-mono text-[11px] text-[var(--htk-text-tertiary)]">
-        {auth.oauthLastRefreshAt ? (
-          <div>Last refreshed: {new Date(auth.oauthLastRefreshAt).toLocaleString()}</div>
-        ) : null}
-        {auth.oauthAccessTokenExpiresAt ? (
-          <div>
-            Access token expires:{' '}
-            {new Date(auth.oauthAccessTokenExpiresAt).toLocaleString()}
-          </div>
-        ) : null}
-        <div>
-          The access token is exchanged when sending and kept in memory only; refresh-token
-          rotation is written back to this auth document.
+    );
+  }
+  if (auth.type === 'ntlm') {
+    return (
+      <div className="max-w-[640px] space-y-3">
+        <div className="grid grid-cols-2 gap-3">
+          <Field
+            label="Username"
+            value={auth.username}
+            onChange={(username) => update({ username })}
+            placeholder="jdoe or DOMAIN\jdoe"
+          />
+          <Field
+            label="Password"
+            value={auth.password}
+            onChange={(password) => update({ password })}
+            password
+          />
+          <Field
+            label="Domain"
+            value={auth.ntlmDomain}
+            onChange={(ntlmDomain) => update({ ntlmDomain })}
+            placeholder="CORP"
+          />
+          <Field
+            label="Workstation"
+            value={auth.ntlmWorkstation}
+            onChange={(ntlmWorkstation) => update({ ntlmWorkstation })}
+            placeholder="Optional client name"
+          />
         </div>
+        <Hint>
+          Completes the NTLMv2 three-message handshake over a single HTTP/1.1 connection. If the
+          username is written as <span className="font-mono">DOMAIN\user</span>, leave the domain
+          blank.
+        </Hint>
       </div>
+    );
+  }
+  if (auth.type === 'oauth1') {
+    const rsa = auth.oauth1SignatureMethod.startsWith('RSA-');
+    return (
+      <div className="max-w-[720px] space-y-3">
+        <div className="grid grid-cols-2 gap-3">
+          <Field
+            label="Consumer key"
+            value={auth.oauth1ConsumerKey}
+            onChange={(oauth1ConsumerKey) => update({ oauth1ConsumerKey })}
+          />
+          <Field
+            label="Consumer secret"
+            value={auth.oauth1ConsumerSecret}
+            onChange={(oauth1ConsumerSecret) => update({ oauth1ConsumerSecret })}
+            password
+          />
+          <Field
+            label="Access token"
+            value={auth.oauth1Token}
+            onChange={(oauth1Token) => update({ oauth1Token })}
+          />
+          <Field
+            label="Token secret"
+            value={auth.oauth1TokenSecret}
+            onChange={(oauth1TokenSecret) => update({ oauth1TokenSecret })}
+            password
+          />
+          <SelectField
+            label="Signature method"
+            value={auth.oauth1SignatureMethod}
+            onChange={(oauth1SignatureMethod) => update({ oauth1SignatureMethod })}
+            options={[
+              'HMAC-SHA1',
+              'HMAC-SHA256',
+              'HMAC-SHA512',
+              'PLAINTEXT',
+              'RSA-SHA1',
+              'RSA-SHA256',
+              'RSA-SHA512',
+            ].map((value) => ({ value, label: value }))}
+          />
+          <SelectField
+            label="Add params to"
+            value={auth.oauth1AddTo}
+            onChange={(value) => update({ oauth1AddTo: value === 'body' ? 'body' : 'header' })}
+            options={[
+              { value: 'header', label: 'Authorization header' },
+              { value: 'body', label: 'Request body (form-urlencoded)' },
+            ]}
+          />
+          <Field
+            label="Realm"
+            value={auth.oauth1Realm}
+            onChange={(oauth1Realm) => update({ oauth1Realm })}
+            placeholder="Optional"
+          />
+        </div>
+        {rsa ? (
+          <JsonField
+            label="RSA private key (PKCS#8 or PKCS#1 PEM)"
+            value={auth.oauth1PrivateKey}
+            onChange={(oauth1PrivateKey) => update({ oauth1PrivateKey })}
+            rows={4}
+            placeholder={'-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----'}
+          />
+        ) : null}
+        <div className="flex flex-wrap gap-x-5 gap-y-2">
+          <Toggle
+            checked={auth.oauth1IncludeBodyHash}
+            onChange={(oauth1IncludeBodyHash) => update({ oauth1IncludeBodyHash })}
+            label="Include body hash"
+          />
+          <Toggle
+            checked={auth.oauth1AddEmptyParams}
+            onChange={(oauth1AddEmptyParams) => update({ oauth1AddEmptyParams })}
+            label="Sign empty parameters"
+          />
+          <Toggle
+            checked={auth.oauth1EncodeHeader}
+            onChange={(oauth1EncodeHeader) => update({ oauth1EncodeHeader })}
+            label="Double-encode header parameters"
+          />
+        </div>
+        <Hint>
+          Nonce, timestamp, version and signature are generated for every send. Use body placement
+          only with form-urlencoded POST/PUT/PATCH bodies.
+        </Hint>
+      </div>
+    );
+  }
+  if (auth.type === 'hawk') {
+    return (
+      <div className="max-w-[720px] space-y-3">
+        <div className="grid grid-cols-2 gap-3">
+          <Field
+            label="Hawk auth ID"
+            value={auth.hawkAuthId}
+            onChange={(hawkAuthId) => update({ hawkAuthId })}
+          />
+          <Field
+            label="Hawk auth key"
+            value={auth.hawkAuthKey}
+            onChange={(hawkAuthKey) => update({ hawkAuthKey })}
+            password
+          />
+          <SelectField
+            label="Algorithm"
+            value={auth.hawkAlgorithm}
+            onChange={(hawkAlgorithm) => update({ hawkAlgorithm })}
+            options={[
+              { value: 'sha256', label: 'SHA-256' },
+              { value: 'sha1', label: 'SHA-1' },
+            ]}
+          />
+          <Field
+            label="User label"
+            value={auth.hawkUser}
+            onChange={(hawkUser) => update({ hawkUser })}
+            placeholder="Local reference only"
+          />
+          <Field
+            label="Nonce"
+            value={auth.hawkNonce}
+            onChange={(hawkNonce) => update({ hawkNonce })}
+            placeholder="Generated per request"
+          />
+          <Field
+            label="Timestamp"
+            value={auth.hawkTimestamp}
+            onChange={(hawkTimestamp) => update({ hawkTimestamp })}
+            placeholder="Unix seconds; generated per request"
+          />
+          <Field
+            label="ext"
+            value={auth.hawkExt}
+            onChange={(hawkExt) => update({ hawkExt })}
+            placeholder="Optional application data"
+          />
+          <Field
+            label="app"
+            value={auth.hawkApp}
+            onChange={(hawkApp) => update({ hawkApp })}
+            placeholder="Optional Oz application ID"
+          />
+          <Field
+            label="dlg"
+            value={auth.hawkDlg}
+            onChange={(hawkDlg) => update({ hawkDlg })}
+            placeholder="Delegated-by app (requires app)"
+          />
+        </div>
+        <Toggle
+          checked={auth.hawkIncludePayloadHash}
+          onChange={(hawkIncludePayloadHash) => update({ hawkIncludePayloadHash })}
+          label="Include payload hash"
+        />
+        <Hint>
+          Generates <span className="font-mono">Authorization: Hawk …</span> with a fresh nonce and
+          MAC over method, path, host, port, ext and optionally the body.
+        </Hint>
+      </div>
+    );
+  }
+  if (auth.type === 'awsSignature') {
+    return (
+      <div className="max-w-[720px] space-y-3">
+        <div className="grid grid-cols-2 gap-3">
+          <Field
+            label="Access key ID"
+            value={auth.awsAccessKey}
+            onChange={(awsAccessKey) => update({ awsAccessKey })}
+            placeholder="AKIA… or leave blank for profile/env"
+          />
+          <Field
+            label="Secret access key"
+            value={auth.awsSecretKey}
+            onChange={(awsSecretKey) => update({ awsSecretKey })}
+            password
+          />
+          <Field
+            label="Session token"
+            value={auth.awsSessionToken}
+            onChange={(awsSessionToken) => update({ awsSessionToken })}
+            password
+            placeholder="Optional (STS / temporary credentials)"
+          />
+          <Field
+            label="Profile name"
+            value={auth.awsProfile}
+            onChange={(awsProfile) => update({ awsProfile })}
+            placeholder="~/.aws/credentials profile"
+          />
+          <Field
+            label="Region"
+            value={auth.awsRegion}
+            onChange={(awsRegion) => update({ awsRegion })}
+            placeholder="us-east-1"
+          />
+          <Field
+            label="Service"
+            value={auth.awsService}
+            onChange={(awsService) => update({ awsService })}
+            placeholder="execute-api"
+          />
+          <SelectField
+            label="Attachment"
+            value={auth.awsAttachment}
+            onChange={(value) =>
+              update({ awsAttachment: value === 'presigned' ? 'presigned' : 'header' })
+            }
+            options={[
+              { value: 'header', label: 'Live request (Authorization header)' },
+              { value: 'presigned', label: 'Presigned URL (query string)' },
+            ]}
+          />
+          {auth.awsAttachment === 'presigned' ? (
+            <Field
+              label="Expiry (seconds)"
+              value={auth.awsExpiry}
+              onChange={(awsExpiry) => update({ awsExpiry })}
+              placeholder="3600"
+            />
+          ) : null}
+        </div>
+        <Hint>
+          Signs with AWS Signature Version 4. Form fields take precedence; environment variables
+          and the named credentials profile can supply credentials when the fields are empty.
+          Presigned mode signs the URL and attaches the query parameters instead of an
+          Authorization header.
+        </Hint>
+      </div>
+    );
+  }
+  if (auth.type === 'akamaiEdgeGrid') {
+    return (
+      <div className="max-w-[720px] space-y-3">
+        <div className="grid grid-cols-2 gap-3">
+          <Field
+            label="Client token"
+            value={auth.edgeGridClientToken}
+            onChange={(edgeGridClientToken) => update({ edgeGridClientToken })}
+          />
+          <Field
+            label="Access token"
+            value={auth.edgeGridAccessToken}
+            onChange={(edgeGridAccessToken) => update({ edgeGridAccessToken })}
+          />
+          <Field
+            label="Client secret"
+            value={auth.edgeGridClientSecret}
+            onChange={(edgeGridClientSecret) => update({ edgeGridClientSecret })}
+            password
+          />
+          <Field
+            label="Header prefix"
+            value={auth.edgeGridHeaderPrefix}
+            onChange={(edgeGridHeaderPrefix) => update({ edgeGridHeaderPrefix })}
+            placeholder="EG1-HMAC-SHA256"
+          />
+          <Field
+            label="Timestamp"
+            value={auth.edgeGridTimestamp}
+            onChange={(edgeGridTimestamp) => update({ edgeGridTimestamp })}
+            placeholder="Generated when blank"
+          />
+          <Field
+            label="Nonce"
+            value={auth.edgeGridNonce}
+            onChange={(edgeGridNonce) => update({ edgeGridNonce })}
+            placeholder="Generated when blank"
+          />
+        </div>
+        <Hint>
+          Generates the <span className="font-mono">EG1-HMAC-SHA256</span> Authorization header
+          from the content hash and canonical request.
+        </Hint>
+      </div>
+    );
+  }
+  if (auth.type === 'asap') {
+    return (
+      <div className="max-w-[720px] space-y-3">
+        <div className="grid grid-cols-2 gap-3">
+          <SelectField
+            label="Algorithm"
+            value={auth.asapAlgorithm}
+            onChange={(asapAlgorithm) => update({ asapAlgorithm })}
+            options={['RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'ES512'].map(
+              (value) => ({ value, label: value }),
+            )}
+          />
+          <Field
+            label="Expiry (seconds)"
+            value={auth.asapExpiry}
+            onChange={(asapExpiry) => update({ asapExpiry })}
+            placeholder="3600"
+          />
+          <Field
+            label="Issuer"
+            value={auth.asapIssuer}
+            onChange={(asapIssuer) => update({ asapIssuer })}
+          />
+          <Field
+            label="Audience"
+            value={auth.asapAudience}
+            onChange={(asapAudience) => update({ asapAudience })}
+            placeholder="Resource server identifier"
+          />
+          <Field
+            label="Key ID"
+            value={auth.asapKeyId}
+            onChange={(asapKeyId) => update({ asapKeyId })}
+          />
+          <Field
+            label="Subject"
+            value={auth.asapSubject}
+            onChange={(asapSubject) => update({ asapSubject })}
+            placeholder="Optional (defaults to issuer)"
+          />
+        </div>
+        <JsonField
+          label="Private key (PKCS#8 PEM, JWK or base64 DER)"
+          value={auth.asapPrivateKey}
+          onChange={(asapPrivateKey) => update({ asapPrivateKey })}
+          rows={4}
+          placeholder={'-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----'}
+        />
+        <JsonField
+          label="Additional claims (JSON)"
+          value={auth.asapAdditionalClaims}
+          onChange={(asapAdditionalClaims) => update({ asapAdditionalClaims })}
+          rows={3}
+          placeholder='{"custom": "claim"}'
+        />
+        <Hint>
+          Signs a short-lived ASAP JWT with <span className="font-mono">iss</span>,{' '}
+          <span className="font-mono">aud</span>, <span className="font-mono">iat</span>,{' '}
+          <span className="font-mono">exp</span> and <span className="font-mono">jti</span> claims
+          and sends it as <span className="font-mono">Authorization: Bearer …</span>.
+        </Hint>
+      </div>
+    );
+  }
+  // custom
+  return (
+    <div className="max-w-[640px] space-y-3">
+      <div className="grid grid-cols-2 gap-3">
+        <Field
+          label="Header name"
+          value={auth.customHeaderName}
+          onChange={(customHeaderName) => update({ customHeaderName })}
+          placeholder="Authorization"
+        />
+        <Field
+          label="Header value"
+          value={auth.customHeaderValue}
+          onChange={(customHeaderValue) => update({ customHeaderValue })}
+          placeholder="Token abc123"
+        />
+      </div>
+      <Hint>
+        Sends a raw header exactly as configured (variables such as{' '}
+        <span className="font-mono">{'{{token}}'}</span> are resolved first). Useful for vendor
+        schemes like <span className="font-mono">Token</span>,{' '}
+        <span className="font-mono">ApiKey</span>, <span className="font-mono">AWS4-HMAC</span> or
+        WSSE headers.
+      </Hint>
     </div>
   );
 }
@@ -264,7 +1019,7 @@ export function AuthTab({ workspace }: { workspace: ApiWorkspace }) {
             value={auth.type}
             onChange={(value) => updateRequestAuth({ type: value })}
             options={AUTH_OPTIONS}
-            className="h-8 min-w-[200px]"
+            className="h-8 min-w-[220px]"
           />
         </label>
         <div className="pt-4">
@@ -282,7 +1037,7 @@ export function AuthTab({ workspace }: { workspace: ApiWorkspace }) {
       </div>
 
       {auth.type === 'inherit' ? (
-        <div className="max-w-[640px] space-y-3 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-3">
+        <div className="max-w-[760px] space-y-3 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-3">
           <div className="text-[12px] text-[var(--htk-text-secondary)]">
             This request inherits the collection-level auth
             {collection.auth.type === 'inherit'
@@ -296,7 +1051,7 @@ export function AuthTab({ workspace }: { workspace: ApiWorkspace }) {
                 value={collection.auth.type}
                 onChange={(value) => updateCollectionAuth({ type: value })}
                 options={AUTH_OPTIONS}
-                className="h-8 min-w-[200px]"
+                className="h-8 min-w-[220px]"
               />
             </label>
           </div>
@@ -307,7 +1062,8 @@ export function AuthTab({ workspace }: { workspace: ApiWorkspace }) {
       )}
       <div className="text-[11px] text-[var(--htk-text-tertiary)]">
         Secrets stay local; variable references like {'{{token}}'} are resolved from the request,
-        environment, collection and globals scopes when sending.
+        environment, collection and globals scopes when sending. Signed schemes generate fresh
+        tokens/signatures on every send.
       </div>
     </div>
   );

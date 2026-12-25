@@ -33,7 +33,7 @@ use tokio::io::{AsyncRead, AsyncWriteExt};
 
 use crate::{
     api_cookie::CookieJar,
-    api_digest,
+    api_digest, api_ntlm,
     api_timing::{elapsed_ms, ConnectTimings},
     ca, h2_upstream, h3_upstream,
     proxy::{self, Negotiated},
@@ -179,39 +179,92 @@ impl ApiClient {
             }
             timings.prepare_ms += elapsed_ms(prepare_started);
 
-            let sent = match tokio::time::timeout(
-                remaining,
-                self.send_once(
-                    &hop,
-                    &headers,
-                    spec.settings.timeout(),
-                    &spec.settings.http_version,
-                    spec.settings.verify_tls,
-                    &mut timings,
-                ),
-            )
-            .await
+            let sent = if let RequestAuth::Ntlm {
+                username,
+                password,
+                domain,
+                workstation,
+            } = &spec.auth
             {
-                Ok(Ok(sent)) => sent,
-                Ok(Err(error)) => {
-                    return self.failure(
-                        hop.url,
-                        redirects,
-                        started,
-                        redirect_set_cookies,
-                        timings,
-                        error,
-                    );
+                let credentials = api_ntlm::NtlmCredentials {
+                    username: username.clone(),
+                    password: password.clone(),
+                    domain: domain.clone(),
+                    workstation: workstation.clone(),
+                };
+                match tokio::time::timeout(
+                    remaining,
+                    self.send_ntlm_hop(
+                        &hop,
+                        &headers,
+                        &credentials,
+                        spec.settings.timeout(),
+                        spec.settings.verify_tls,
+                        &mut timings,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(sent)) => sent,
+                    Ok(Err(error)) => {
+                        return self.failure(
+                            hop.url,
+                            redirects,
+                            started,
+                            redirect_set_cookies,
+                            timings,
+                            anyhow!("NTLM authentication failed: {error}"),
+                        );
+                    }
+                    Err(_) => {
+                        return self.failure(
+                            hop.url,
+                            redirects,
+                            started,
+                            redirect_set_cookies,
+                            timings,
+                            anyhow!(
+                                "NTLM request timed out after {} ms",
+                                spec.settings.timeout_ms
+                            ),
+                        );
+                    }
                 }
-                Err(_) => {
-                    return self.failure(
-                        hop.url,
-                        redirects,
-                        started,
-                        redirect_set_cookies,
-                        timings,
-                        anyhow!("request timed out after {} ms", spec.settings.timeout_ms),
-                    );
+            } else {
+                match tokio::time::timeout(
+                    remaining,
+                    self.send_once(
+                        &hop,
+                        &headers,
+                        spec.settings.timeout(),
+                        &spec.settings.http_version,
+                        spec.settings.verify_tls,
+                        &mut timings,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(sent)) => sent,
+                    Ok(Err(error)) => {
+                        return self.failure(
+                            hop.url,
+                            redirects,
+                            started,
+                            redirect_set_cookies,
+                            timings,
+                            error,
+                        );
+                    }
+                    Err(_) => {
+                        return self.failure(
+                            hop.url,
+                            redirects,
+                            started,
+                            redirect_set_cookies,
+                            timings,
+                            anyhow!("request timed out after {} ms", spec.settings.timeout_ms),
+                        );
+                    }
                 }
             };
 
@@ -224,33 +277,16 @@ impl ApiClient {
             }
 
             if sent.status == 401 {
-                if let RequestAuth::Digest { username, password } = &spec.auth {
-                    if digest_retried {
-                        let mut response = self.success(
-                            sent,
-                            hop.url,
-                            redirects,
-                            started,
-                            redirect_set_cookies,
-                            timings.clone(),
-                        );
-                        response.error = Some(
-                            "digest authentication failed: the origin returned 401 after the \
-                             authenticated retry; check the username and password"
-                                .to_string(),
-                        );
-                        return response;
-                    }
-                    match digest_retry_header(&hop, &sent.headers, username, password) {
-                        Ok(Some(authorization)) => {
-                            digest_header = Some(authorization);
-                            digest_retried = true;
-                            continue;
-                        }
-                        // No Digest challenge: leave the 401 as the final
-                        // response without retrying.
-                        Ok(None) => {}
-                        Err(error) => {
+                if let RequestAuth::Digest {
+                    username,
+                    password,
+                    algorithm,
+                    qop,
+                    disable_retry,
+                } = &spec.auth
+                {
+                    if !*disable_retry {
+                        if digest_retried {
                             let mut response = self.success(
                                 sent,
                                 hop.url,
@@ -259,8 +295,37 @@ impl ApiClient {
                                 redirect_set_cookies,
                                 timings.clone(),
                             );
-                            response.error = Some(format!("digest authentication failed: {error}"));
+                            response.error = Some(
+                                "digest authentication failed: the origin returned 401 after the \
+                                 authenticated retry; check the username and password"
+                                    .to_string(),
+                            );
                             return response;
+                        }
+                        match digest_retry_header(
+                            &hop, &sent.headers, username, password, algorithm, qop,
+                        ) {
+                            Ok(Some(authorization)) => {
+                                digest_header = Some(authorization);
+                                digest_retried = true;
+                                continue;
+                            }
+                            // No Digest challenge: leave the 401 as the final
+                            // response without retrying.
+                            Ok(None) => {}
+                            Err(error) => {
+                                let mut response = self.success(
+                                    sent,
+                                    hop.url,
+                                    redirects,
+                                    started,
+                                    redirect_set_cookies,
+                                    timings.clone(),
+                                );
+                                response.error =
+                                    Some(format!("digest authentication failed: {error}"));
+                                return response;
+                            }
                         }
                     }
                 }
@@ -1173,6 +1238,103 @@ impl ApiClient {
         }
     }
 
+    /// Complete an NTLMv2 handshake over one fresh HTTP/1.1 connection.
+    ///
+    /// NTLM is connection-oriented, so the probe, Type 1 negotiate and Type 3
+    /// authenticate exchange all run on the same socket with `keep-alive`.
+    /// The request body is only sent on the authenticated Type 3 exchange so
+    /// unauthenticated attempts cannot trigger side effects.
+    async fn send_ntlm_hop(
+        &self,
+        hop: &Hop,
+        headers: &[(String, String)],
+        credentials: &api_ntlm::NtlmCredentials,
+        timeout: Duration,
+        verify_tls: bool,
+        timings: &mut ApiTimings,
+    ) -> Result<SentResponse> {
+        let target = split_target(&hop.url)?;
+        let tls_config = Arc::new(self.tls_config(&[b"http/1.1"], verify_tls)?);
+        let (negotiated, connect_timings) =
+            proxy::connect_negotiated_timed(&target.host, target.port, target.tls, false, &tls_config)
+                .await?;
+        timings.add_connect(&connect_timings);
+        let key = UpstreamKey {
+            tls: target.tls,
+            host: target.host.clone(),
+            port: target.port,
+        };
+        self.remember_certificate(&key, &connect_timings);
+        let Negotiated::H1(mut upstream) = negotiated else {
+            bail!("NTLM authentication requires HTTP/1.1");
+        };
+        let base_headers: Vec<(String, String)> = headers
+            .iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("authorization"))
+            .cloned()
+            .collect();
+
+        // Probe without credentials, without a body.
+        let first = ntlm_exchange(
+            &mut upstream,
+            hop,
+            &base_headers,
+            None,
+            &[],
+            timeout,
+            self.max_response_bytes,
+            timings,
+        )
+        .await?;
+        if first.status != 401 {
+            return Ok(first);
+        }
+        let Some(challenge) = ntlm_challenge(&first.headers)? else {
+            // A non-NTLM 401 (e.g. Basic-only) is surfaced as-is.
+            return Ok(first);
+        };
+        let type2_bytes = if let Some(token) = challenge {
+            // Some origins send the Type 2 challenge in the first 401.
+            token
+        } else {
+            let type1 =
+                base64::engine::general_purpose::STANDARD.encode(api_ntlm::negotiate_message());
+            let second = ntlm_exchange(
+                &mut upstream,
+                hop,
+                &base_headers,
+                Some(&type1),
+                &[],
+                timeout,
+                self.max_response_bytes,
+                timings,
+            )
+            .await?;
+            if second.status != 401 {
+                return Ok(second);
+            }
+            let Some(challenge) = ntlm_challenge(&second.headers)? else {
+                return Ok(second);
+            };
+            challenge.ok_or_else(|| anyhow!("NTLM Type 2 challenge token is missing"))?
+        };
+        let type2 = api_ntlm::parse_type2(&type2_bytes).map_err(|message| anyhow!("{message}"))?;
+        let type3 = api_ntlm::authenticate_message(&type2, credentials)
+            .map_err(|message| anyhow!("{message}"))?;
+        let type3 = base64::engine::general_purpose::STANDARD.encode(type3);
+        ntlm_exchange(
+            &mut upstream,
+            hop,
+            &base_headers,
+            Some(&type3),
+            &hop.body,
+            timeout,
+            self.max_response_bytes,
+            timings,
+        )
+        .await
+    }
+
     async fn send_h2(
         &self,
         sender: &h2::client::SendRequest<Bytes>,
@@ -1521,19 +1683,53 @@ impl std::fmt::Debug for RedactedHeaders<'_> {
 pub enum RequestAuth {
     #[default]
     None,
-    /// RFC 7616 Digest; retried once on a matching 401.
-    Digest { username: String, password: String },
+    /// RFC 7616 Digest; retried on a matching 401.
+    Digest {
+        username: String,
+        password: String,
+        algorithm: String,
+        qop: String,
+        disable_retry: bool,
+    },
+    /// NTLMv2 challenge-response handshake over HTTP/1.1.
+    Ntlm {
+        username: String,
+        password: String,
+        domain: String,
+        workstation: String,
+    },
 }
 
-// Never render the password, even through `{:?}` of a whole RequestSpec.
+// Never render passwords, even through `{:?}` of a whole RequestSpec.
 impl std::fmt::Debug for RequestAuth {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::None => formatter.write_str("None"),
-            Self::Digest { username, .. } => formatter
+            Self::Digest {
+                username,
+                algorithm,
+                qop,
+                disable_retry,
+                ..
+            } => formatter
                 .debug_struct("Digest")
                 .field("username", username)
                 .field("password", &"[redacted]")
+                .field("algorithm", algorithm)
+                .field("qop", qop)
+                .field("disable_retry", disable_retry)
+                .finish(),
+            Self::Ntlm {
+                username,
+                domain,
+                workstation,
+                ..
+            } => formatter
+                .debug_struct("Ntlm")
+                .field("username", username)
+                .field("password", &"[redacted]")
+                .field("domain", domain)
+                .field("workstation", workstation)
                 .finish(),
         }
     }
@@ -1870,6 +2066,9 @@ fn streaming_preconditions(
     if matches!(spec.auth, RequestAuth::Digest { .. }) {
         bail!("digest authentication is not supported for {what}");
     }
+    if matches!(spec.auth, RequestAuth::Ntlm { .. }) {
+        bail!("NTLM authentication is not supported for {what}");
+    }
     Ok(mode)
 }
 
@@ -1948,6 +2147,12 @@ struct RawAuth {
     username: String,
     password: String,
     token: String,
+    algorithm: String,
+    qop: String,
+    #[serde(alias = "disableRetry")]
+    disable_retry: bool,
+    domain: String,
+    workstation: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2065,13 +2270,41 @@ impl RequestSpec {
                         if auth.username.trim().is_empty() {
                             bail!("digest auth requires a username");
                         }
+                        let algorithm_raw = if auth.algorithm.trim().is_empty() {
+                            "MD5"
+                        } else {
+                            auth.algorithm.trim()
+                        };
+                        let qop_raw = if auth.qop.trim().is_empty() {
+                            "auth"
+                        } else {
+                            auth.qop.trim()
+                        };
+                        let algorithm = api_digest::DigestAlgorithm::parse(algorithm_raw)
+                            .map_err(anyhow::Error::msg)?;
+                        let qop = api_digest::DigestQop::parse(qop_raw)
+                            .map_err(anyhow::Error::msg)?;
                         RequestAuth::Digest {
                             username: auth.username,
                             password: auth.password,
+                            algorithm: algorithm.as_str().to_string(),
+                            qop: qop.as_str().to_string(),
+                            disable_retry: auth.disable_retry,
+                        }
+                    }
+                    "ntlm" => {
+                        if auth.username.trim().is_empty() {
+                            bail!("ntlm auth requires a username");
+                        }
+                        RequestAuth::Ntlm {
+                            username: auth.username,
+                            password: auth.password,
+                            domain: auth.domain,
+                            workstation: auth.workstation,
                         }
                     }
                     other => bail!(
-                        "unsupported auth type {other:?} (expected none, basic, bearer, api-key or digest)"
+                        "unsupported auth type {other:?} (expected none, basic, bearer, api-key, digest or ntlm)"
                     ),
                 }
             }
@@ -2145,6 +2378,107 @@ fn set_cookie_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Send one HTTP/1.1 request for the NTLM handshake on an existing upstream.
+async fn ntlm_exchange(
+    upstream: &mut Upstream,
+    hop: &Hop,
+    headers: &[(String, String)],
+    authorization: Option<&str>,
+    body: &[u8],
+    timeout: Duration,
+    cap: usize,
+    timings: &mut ApiTimings,
+) -> Result<SentResponse> {
+    let target = split_target(&hop.url)?;
+    let default_port = if target.tls { 443 } else { 80 };
+    let host = if target.host.contains(':') && !target.host.starts_with('[') {
+        format!("[{}]", target.host)
+    } else {
+        target.host.clone()
+    };
+    let mut head = format!("{} {} HTTP/1.1\r\n", hop.method, target.path);
+    if target.port == default_port {
+        head.push_str(&format!("Host: {host}\r\n"));
+    } else {
+        head.push_str(&format!("Host: {host}:{}\r\n", target.port));
+    }
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("authorization") {
+            continue;
+        }
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    if let Some(token) = authorization {
+        head.push_str("Authorization: NTLM ");
+        head.push_str(token);
+        head.push_str("\r\n");
+    }
+    let body_method = matches!(
+        hop.method.to_ascii_uppercase().as_str(),
+        "POST" | "PUT" | "PATCH"
+    );
+    if !body.is_empty() || body_method {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    head.push_str("Connection: keep-alive\r\n\r\n");
+    tokio::time::timeout(timeout, async {
+        upstream.write_all(head.as_bytes()).await?;
+        if !body.is_empty() {
+            upstream.write_all(body).await?;
+        }
+        upstream.flush().await
+    })
+    .await
+    .map_err(|_| anyhow!("upstream write timed out"))?
+    .context("write upstream NTLM request")?;
+
+    let ttfb_started = Instant::now();
+    let mut reader = FramedReader::new(&mut *upstream, Vec::new());
+    tokio::time::timeout(
+        timeout,
+        read_h1_response(&mut reader, &hop.method, cap, timings, ttfb_started),
+    )
+    .await
+    .map_err(|_| anyhow!("upstream response timed out"))?
+}
+
+/// Find an `NTLM` challenge in `WWW-Authenticate` response headers.
+///
+/// `Ok(Some(None))` means a bare `NTLM` challenge (send Type 1);
+/// `Ok(Some(Some(bytes)))` is a Type 2 challenge token.
+fn ntlm_challenge(headers: &[(String, String)]) -> Result<Option<Option<Vec<u8>>>> {
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("www-authenticate") {
+            continue;
+        }
+        for part in value.split(',') {
+            let trimmed = part.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if !lower.starts_with("ntlm") {
+                continue;
+            }
+            let rest = &trimmed[4..];
+            if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let token = rest.trim();
+            if token.is_empty() {
+                return Ok(Some(None));
+            }
+            let token = token.split_whitespace().next().unwrap_or_default();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(token)
+                .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(token))
+                .map_err(|_| anyhow!("NTLM challenge token is not valid base64"))?;
+            return Ok(Some(Some(decoded)));
+        }
+    }
+    Ok(None)
+}
+
 fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
     headers.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
     headers.push((name.to_string(), value));
@@ -2184,19 +2518,26 @@ fn digest_retry_header(
     response_headers: &[(String, String)],
     username: &str,
     password: &str,
+    algorithm: &str,
+    qop: &str,
 ) -> Result<Option<String>> {
-    let Some(challenge) =
-        api_digest::find_challenge(response_headers).map_err(|message| anyhow!("{message}"))?
+    let defaults = api_digest::DigestDefaults {
+        algorithm: api_digest::DigestAlgorithm::parse(algorithm).map_err(anyhow::Error::msg)?,
+        qop: api_digest::DigestQop::parse(qop).map_err(anyhow::Error::msg)?,
+    };
+    let Some(challenge) = api_digest::find_challenge_with_defaults(response_headers, defaults)
+        .map_err(|message| anyhow!("{message}"))?
     else {
         return Ok(None);
     };
     let target = split_target(&hop.url)?;
-    Ok(Some(api_digest::authorization(
+    Ok(Some(api_digest::authorization_for_body(
         &challenge,
         username,
         password,
         &hop.method,
         &target.path,
+        &hop.body,
         &api_digest::new_cnonce(),
     )))
 }
