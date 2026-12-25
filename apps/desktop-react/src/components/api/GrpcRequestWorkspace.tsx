@@ -28,6 +28,7 @@ import {
 } from '@/lib/api/grpc';
 import { base64ToBytes, bytesToBase64, bytesToUtf8 } from '@/lib/api/encoding';
 import { CodeEditor } from '@/components/htk/CodeEditor';
+import { InputContextMenu } from '@/components/htk/InputContextMenu';
 import { cn } from '@/lib/utils';
 import { Button, Input, Label, Modal, Notice, Segmented, Select } from './ui';
 
@@ -784,12 +785,14 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
         <span className="inline-flex h-8 shrink-0 items-center rounded-md border border-[color-mix(in_srgb,var(--htk-info)_35%,transparent)] bg-[color-mix(in_srgb,var(--htk-info)_10%,transparent)] px-2 font-mono text-[10px] font-medium text-[var(--htk-info)]">
           gRPC
         </span>
-        <Input
-          value={url}
-          onChange={setUrl}
-          placeholder="https://api.example.com/pkg.Service/Method"
-          className="h-8 min-w-0 flex-1 font-mono text-[12px]"
-        />
+        <InputContextMenu>
+          <Input
+            value={url}
+            onChange={setUrl}
+            placeholder="https://api.example.com/pkg.Service/Method"
+            className="h-8 min-w-0 flex-1 font-mono text-[12px]"
+          />
+        </InputContextMenu>
         <Button
           size="sm"
           onClick={() => void workspace.saveSelectedCollection()}

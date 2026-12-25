@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from 'react';
+import { forwardRef, useEffect, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { Switch } from '@/components/motion/switch';
 import { SelectMenu } from '@/components/htk/SelectMenu';
@@ -175,31 +175,40 @@ export function Notice({
   );
 }
 
-export function Input({
-  value,
-  onChange,
-  placeholder,
-  mono = true,
-  type = 'text',
-  disabled,
-  className,
-  onKeyDown,
-  inputMode,
-  list,
-}: {
-  value: string;
-  onChange: (value: string) => void;
-  placeholder?: string;
-  mono?: boolean;
-  type?: string;
-  disabled?: boolean;
-  className?: string;
-  onKeyDown?: (event: React.KeyboardEvent<HTMLInputElement>) => void;
-  inputMode?: React.HTMLAttributes<HTMLInputElement>['inputMode'];
-  list?: string;
-}) {
+export const Input = forwardRef<
+  HTMLInputElement,
+  {
+    value: string;
+    onChange: (value: string) => void;
+    placeholder?: string;
+    mono?: boolean;
+    type?: string;
+    disabled?: boolean;
+    className?: string;
+    onKeyDown?: (event: React.KeyboardEvent<HTMLInputElement>) => void;
+    onContextMenu?: (event: ReactMouseEvent<HTMLInputElement>) => void;
+    inputMode?: React.HTMLAttributes<HTMLInputElement>['inputMode'];
+    list?: string;
+  }
+>(function Input(
+  {
+    value,
+    onChange,
+    placeholder,
+    mono = true,
+    type = 'text',
+    disabled,
+    className,
+    onKeyDown,
+    onContextMenu,
+    inputMode,
+    list,
+  },
+  ref,
+) {
   return (
     <input
+      ref={ref}
       type={type}
       value={value}
       disabled={disabled}
@@ -207,6 +216,7 @@ export function Input({
       inputMode={inputMode}
       onChange={(event) => onChange(event.target.value)}
       onKeyDown={onKeyDown}
+      onContextMenu={onContextMenu}
       placeholder={placeholder}
       spellCheck={false}
       className={cn(
@@ -216,7 +226,7 @@ export function Input({
       )}
     />
   );
-}
+});
 
 export function TextArea({
   value,

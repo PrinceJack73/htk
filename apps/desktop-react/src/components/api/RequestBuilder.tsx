@@ -22,6 +22,7 @@ import {
 } from '@/components/motion/dropdown-menu';
 import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import { CodeEditor } from '@/components/htk/CodeEditor';
+import { InputContextMenu } from '@/components/htk/InputContextMenu';
 import { KeyValueEditor } from '@/components/htk/KeyValueEditor';
 import { methodTone } from '@/lib/format';
 import { cn } from '@/lib/utils';
@@ -179,22 +180,24 @@ function RequestBuilder({
             </DropdownMenuContent>
           </DropdownMenu>
         )}
-        <input
-          value={request.url}
-          onChange={(event) =>
-            update((current) => ({ ...current, url: event.target.value }))
-          }
-          onKeyDown={(event) => {
-            if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey) {
-              event.preventDefault();
-              void workspace.send();
+        <InputContextMenu>
+          <input
+            value={request.url}
+            onChange={(event) =>
+              update((current) => ({ ...current, url: event.target.value }))
             }
-          }}
-          placeholder={graphql ? 'https://api.example.com/graphql' : 'https://api.example.com/v1/…'}
-          spellCheck={false}
-          className="h-8 min-w-0 flex-1 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-2 font-mono text-[12px] text-[var(--htk-text-primary)] outline-none placeholder:text-[var(--htk-text-tertiary)] focus:border-[var(--htk-border-strong)]"
-          aria-label="Request URL"
-        />
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey) {
+                event.preventDefault();
+                void workspace.send();
+              }
+            }}
+            placeholder={graphql ? 'https://api.example.com/graphql' : 'https://api.example.com/v1/…'}
+            spellCheck={false}
+            className="h-8 min-w-0 flex-1 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-2 font-mono text-[12px] text-[var(--htk-text-primary)] outline-none placeholder:text-[var(--htk-text-tertiary)] focus:border-[var(--htk-border-strong)]"
+            aria-label="Request URL"
+          />
+        </InputContextMenu>
         {request.documentation ? (
           <button
             type="button"
