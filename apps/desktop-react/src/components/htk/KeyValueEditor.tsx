@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ChevronDown, Pencil, Plus, Trash2 } from 'lucide-react';
+import { ChevronDown, Pencil, Plus, Trash2, TriangleAlert } from 'lucide-react';
 import {
   KEY_VALUE_DATA_TYPES,
   inferKeyValueDataType,
@@ -19,12 +19,19 @@ import {
   DropdownMenuTrigger,
 } from '@/components/motion/dropdown-menu';
 import { Switch } from '@/components/motion/switch';
+import { Tooltip } from '@/components/motion/tooltip';
 
 const DATA_TYPE_HINTS: Record<KeyValueDataType, string> = {
   String: 'Text',
   Number: 'Decimal',
   Integer: 'Whole number',
   Boolean: 'true / false',
+};
+
+const DATA_TYPE_WARNINGS: Record<Exclude<KeyValueDataType, 'String'>, string> = {
+  Number: 'Invalid Number value. Enter a valid number, for example 12.5.',
+  Integer: 'Invalid Integer value. Enter a whole number, for example 42.',
+  Boolean: 'Invalid Boolean value. Enter true or false.',
 };
 
 export function KeyValueEditor({
@@ -138,6 +145,10 @@ export function KeyValueEditor({
           rows.map((row, index) => {
             const dataType = row.dataType ?? inferKeyValueDataType(row.value);
             const invalidType = showTypes && !keyValueDataTypeValid(row.value, dataType);
+            const warningText =
+              invalidType && dataType !== 'String'
+                ? DATA_TYPE_WARNINGS[dataType]
+                : null;
             return (
               <div
                 key={row.id ?? index}
@@ -166,21 +177,34 @@ export function KeyValueEditor({
                     !row.enabled && 'opacity-45',
                   )}
                 />
-                <input
-                  value={row.value}
-                  onChange={(event) => update(index, { value: event.target.value })}
-                  placeholder={valuePlaceholder}
-                  spellCheck={false}
-                  aria-invalid={invalidType || undefined}
-                  title={invalidType ? `Value is not a valid ${dataType}.` : undefined}
-                  className={cn(
-                    'h-8 min-w-0 border-l border-[var(--htk-hairline)] bg-transparent px-2 font-mono text-[12px] outline-none placeholder:text-[var(--htk-text-tertiary)] focus:bg-[var(--htk-raised)]',
-                    invalidType
-                      ? 'text-[var(--htk-danger)]'
-                      : 'text-[var(--htk-text-primary)]',
-                    !row.enabled && 'opacity-45',
-                  )}
-                />
+                <div className="flex h-8 min-w-0 items-center border-l border-[var(--htk-hairline)] focus-within:bg-[var(--htk-raised)]">
+                  <input
+                    value={row.value}
+                    onChange={(event) => update(index, { value: event.target.value })}
+                    placeholder={valuePlaceholder}
+                    spellCheck={false}
+                    aria-invalid={invalidType || undefined}
+                    className={cn(
+                      'h-8 min-w-0 flex-1 bg-transparent px-2 font-mono text-[12px] outline-none placeholder:text-[var(--htk-text-tertiary)]',
+                      invalidType
+                        ? 'text-[var(--htk-danger)]'
+                        : 'text-[var(--htk-text-primary)]',
+                      !row.enabled && 'opacity-45',
+                    )}
+                  />
+                  {warningText ? (
+                    <Tooltip content={warningText} delay={120}>
+                      <span
+                        tabIndex={0}
+                        role="img"
+                        aria-label={warningText}
+                        className="mr-1.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[var(--htk-danger)] outline-none focus-visible:ring-1 focus-visible:ring-[var(--htk-danger)]"
+                      >
+                        <TriangleAlert size={13} aria-hidden="true" />
+                      </span>
+                    </Tooltip>
+                  ) : null}
+                </div>
                 {showTypes ? (
                   <div className="flex h-8 min-w-0 items-center border-l border-[var(--htk-hairline)]">
                     <SelectMenu
