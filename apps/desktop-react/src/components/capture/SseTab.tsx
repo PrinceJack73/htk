@@ -4,6 +4,7 @@ import { RefreshCw, X } from 'lucide-react';
 import type { SseEventRow } from '@shared/contract';
 import { BodyViewer } from '@/components/htk/BodyViewer';
 import { formatTime } from '@/lib/format';
+import { SelectMenu } from '@/components/htk/SelectMenu';
 import {
   filterSseEvents,
   mergeSseEvents,
@@ -296,18 +297,17 @@ export function SseTab({
             </button>
           ) : null}
         </div>
-        <select
+        <SelectMenu
+          ariaLabel="Event type filter"
           value={eventName}
-          onChange={(event) => setEventName(event.target.value)}
+          onChange={setEventName}
+          options={[
+            { value: '', label: 'All event types' },
+            ...eventNames.map((name) => ({ value: name, label: name })),
+          ]}
           className={cn(inputClass, 'h-6 w-[150px]')}
-        >
-          <option value="">All event types</option>
-          {eventNames.map((name) => (
-            <option key={name} value={name}>
-              {name}
-            </option>
-          ))}
-        </select>
+          itemClassName="font-mono text-[11px]"
+        />
         {filtersActive ? (
           <ActionButton
             kind="quiet"

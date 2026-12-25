@@ -17,6 +17,7 @@ import {
   SectionLabel,
   inputClass,
 } from './ui';
+import { SelectMenu } from '@/components/htk/SelectMenu';
 
 export function ProtoSchemaDialog({
   initialSource = '',
@@ -172,17 +173,14 @@ export function ProtoSchemaDialog({
               <div className="mb-1 text-[10px] font-medium uppercase tracking-[0.4px] text-[var(--htk-text-tertiary)]">
                 Root message
               </div>
-              <select
+              <SelectMenu
+                ariaLabel="Root message"
                 value={message}
-                onChange={(event) => setMessage(event.target.value)}
+                onChange={setMessage}
+                options={names.map((name) => ({ value: name, label: name }))}
                 className={inputClass}
-              >
-                {names.map((name) => (
-                  <option key={name} value={name}>
-                    {name}
-                  </option>
-                ))}
-              </select>
+                itemClassName="font-mono text-[11px]"
+              />
             </div>
           ) : null}
         </div>

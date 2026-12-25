@@ -16,6 +16,7 @@ import type {
   RemoteStatusRow,
 } from '@shared/contract';
 import { StatusDot } from '@/components/htk/StatusDot';
+import { SelectMenu } from '@/components/htk/SelectMenu';
 import { describeError } from '@/lib/stores';
 import { cn } from '@/lib/utils';
 
@@ -613,17 +614,19 @@ export function DevicesPage({ connected: connectedProp, daemon, now }: DevicesPa
                     <span className="mb-1 block text-[10px] font-medium uppercase tracking-[0.4px] text-[var(--htk-text-tertiary)]">
                       Kind
                     </span>
-                    <select
+                    <SelectMenu
                       value={pairKind}
-                      onChange={(event) => setPairKind(event.target.value)}
+                      onChange={setPairKind}
                       disabled={!editable}
-                      className="h-7 w-full rounded-md border border-[var(--htk-border-strong)] bg-[var(--htk-canvas)] px-2 text-[12px] text-[var(--htk-text-primary)] outline-none focus:border-[var(--htk-signal)] disabled:opacity-50"
-                    >
-                      <option value="ios">iOS</option>
-                      <option value="android">Android</option>
-                      <option value="desktop">Desktop</option>
-                      <option value="other">Other</option>
-                    </select>
+                      ariaLabel="Pairing device kind"
+                      options={[
+                        { value: 'ios', label: 'iOS' },
+                        { value: 'android', label: 'Android' },
+                        { value: 'desktop', label: 'Desktop' },
+                        { value: 'other', label: 'Other' },
+                      ]}
+                      className="h-7 w-full border-[var(--htk-border-strong)] px-2 focus:border-[var(--htk-signal)]"
+                    />
                   </label>
                 </div>
                 <div className="mt-3 flex items-center gap-2">

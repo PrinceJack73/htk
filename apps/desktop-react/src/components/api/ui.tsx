@@ -1,6 +1,7 @@
 import { useEffect, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { Switch } from '@/components/motion/switch';
+import { SelectMenu } from '@/components/htk/SelectMenu';
 import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import { cn } from '@/lib/utils';
 
@@ -268,21 +269,13 @@ export function Select({
   disabled?: boolean;
 }) {
   return (
-    <select
+    <SelectMenu
       value={value}
+      onChange={onChange}
+      options={options}
+      className={className}
       disabled={disabled}
-      onChange={(event) => onChange(event.target.value)}
-      className={cn(
-        'h-7 min-w-0 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-1.5 text-[12px] text-[var(--htk-text-primary)] outline-none focus:border-[var(--htk-border-strong)] disabled:opacity-50',
-        className,
-      )}
-    >
-      {options.map((option) => (
-        <option key={option.value} value={option.value}>
-          {option.label}
-        </option>
-      ))}
-    </select>
+    />
   );
 }
 

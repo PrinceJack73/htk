@@ -17,6 +17,7 @@ import {
 import type { AppInfo, DaemonState, ExchangeRow } from '@shared/contract';
 import { Hairline } from '@/components/htk/Hairline';
 import { StatusDot } from '@/components/htk/StatusDot';
+import { SelectMenu } from '@/components/htk/SelectMenu';
 import {
   ContextMenu,
   ContextMenuContent,
@@ -659,49 +660,45 @@ export function CapturePage({
 
         {/* Row 2: method/status/host/tag filters */}
         <div className="flex h-8 shrink-0 items-center gap-1.5 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2">
-          <div className="relative flex h-6 shrink-0 items-center rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)]">
-            <select
-              aria-label="Method filter"
-              value={filter.method}
-              onChange={(event) =>
-                setFilter((current) => ({
-                  ...current,
-                  method: event.target.value as CaptureFilterState['method'],
-                }))
-              }
-              className="h-6 appearance-none bg-transparent pl-2 pr-5 font-mono text-[10px] text-[var(--htk-text-secondary)] outline-none"
-            >
-              {METHOD_FILTERS.map((method) => (
-                <option key={method} value={method}>
-                  {methodFilterLabel(method)}
-                </option>
-              ))}
-            </select>
-            <ChevronDown size={10} className="pointer-events-none absolute right-1.5 text-[var(--htk-text-tertiary)]" />
-          </div>
-          <div className="relative flex h-6 shrink-0 items-center rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)]">
-            <select
-              aria-label="Status filter"
-              value={filter.status}
-              onChange={(event) =>
-                setFilter((current) => ({
-                  ...current,
-                  status: event.target.value as CaptureFilterState['status'],
-                }))
-              }
-              className="h-6 appearance-none bg-transparent pl-2 pr-5 font-mono text-[10px] text-[var(--htk-text-secondary)] outline-none"
-            >
-              {STATUS_FILTERS.map((status) => (
-                <option key={status} value={status}>
-                  {status === 'any' ? 'All status' : statusFilterLabel(status)}
-                </option>
-              ))}
-            </select>
-            <span
-              className="pointer-events-none absolute right-1.5 h-1.5 w-1.5 rounded-full"
-              style={{ backgroundColor: statusTone(statusFilterSample(filter.status)) }}
-            />
-          </div>
+          <SelectMenu
+            ariaLabel="Method filter"
+            value={filter.method}
+            onChange={(value) =>
+              setFilter((current) => ({
+                ...current,
+                method: value as CaptureFilterState['method'],
+              }))
+            }
+            options={METHOD_FILTERS.map((method) => ({
+              value: method,
+              label: methodFilterLabel(method),
+            }))}
+            className="h-6 shrink-0 pl-2 pr-1.5 font-mono text-[10px] text-[var(--htk-text-secondary)]"
+            itemClassName="font-mono text-[10px]"
+          />
+          <SelectMenu
+            ariaLabel="Status filter"
+            value={filter.status}
+            onChange={(value) =>
+              setFilter((current) => ({
+                ...current,
+                status: value as CaptureFilterState['status'],
+              }))
+            }
+            options={STATUS_FILTERS.map((status) => ({
+              value: status,
+              label: status === 'any' ? 'All status' : statusFilterLabel(status),
+            }))}
+            className="h-6 shrink-0 pl-2 pr-1.5 font-mono text-[10px] text-[var(--htk-text-secondary)]"
+            itemClassName="font-mono text-[10px]"
+            trailing={
+              <span
+                aria-hidden="true"
+                className="col-start-2 row-start-1 h-1.5 w-1.5 shrink-0 rounded-full"
+                style={{ backgroundColor: statusTone(statusFilterSample(filter.status)) }}
+              />
+            }
+          />
           <input
             value={filter.host}
             onChange={(event) =>

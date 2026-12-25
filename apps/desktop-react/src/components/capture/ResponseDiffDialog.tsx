@@ -4,6 +4,7 @@ import type { ExchangeRow } from '@shared/contract';
 import { buildResponseDiff, findPreviousComparable } from '@/lib/capture-analysis';
 import { formatClock, splitUrl } from '@/lib/format';
 import { ActionButton, CaptureDialog, InlineError, inputClass } from './ui';
+import { SelectMenu } from '@/components/htk/SelectMenu';
 
 function rowLabel(row: ExchangeRow): string {
   const parts = splitUrl(row.url);
@@ -106,19 +107,19 @@ export function ResponseDiffDialog({
       <div className="flex h-[min(600px,64vh)] min-h-0 flex-col gap-2 p-4">
         <div className="flex items-center gap-2">
           <span className="shrink-0 font-mono text-[10px] text-[var(--htk-text-tertiary)]">Baseline</span>
-          <select
+          <SelectMenu
+            ariaLabel="Baseline response"
             value={targetId ?? ''}
-            onChange={(event) => setTargetId(event.target.value || null)}
+            onChange={(value) => setTargetId(value || null)}
             disabled={candidates.length === 0}
+            options={
+              candidates.length === 0
+                ? [{ value: '', label: 'No other exchanges loaded' }]
+                : candidates.map((row) => ({ value: row.id, label: rowLabel(row) }))
+            }
             className={inputClass}
-          >
-            {candidates.length === 0 ? <option value="">No other exchanges loaded</option> : null}
-            {candidates.map((row) => (
-              <option key={row.id} value={row.id}>
-                {rowLabel(row)}
-              </option>
-            ))}
-          </select>
+            itemClassName="font-mono text-[11px]"
+          />
           <ActionButton kind="outline" onClick={() => void copy()} disabled={!diff}>
             {copied ? <Check size={11} /> : <Copy size={11} />}
             {copied ? 'Copied' : 'Copy diff'}
