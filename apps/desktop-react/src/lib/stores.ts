@@ -10,6 +10,7 @@
  *   proto_schemas.json { schemas: [...] }
  *   plugins.json       handled in plugins.ts
  */
+import { isAccentColor, type AccentColor } from './accent';
 import type {
   DesktopSettings,
   DesktopTheme,
@@ -182,29 +183,45 @@ export function parseThemePreference(raw: unknown): ThemePreference {
 export class AppearanceStore {
   constructor(private readonly storage: StorageLike = bridgeStorage()) {}
 
-  /** Returns null when `ui.json` is missing or malformed. */
-  async loadOrNull(): Promise<ThemePreference | null> {
+  private async readDocument(): Promise<Record<string, unknown>> {
     try {
       const text = await this.storage.read('ui.json');
-      if (!text) return null;
+      if (!text) return {};
       const decoded = JSON.parse(text) as unknown;
       if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
-        return null;
+        return {};
       }
-      const raw = (decoded as Record<string, unknown>).theme;
-      if (typeof raw !== 'string') return null;
-      return parseThemePreference(raw);
+      return decoded as Record<string, unknown>;
     } catch {
-      return null;
+      return {};
     }
+  }
+
+  /** Returns null when `ui.json` is missing or malformed. */
+  async loadOrNull(): Promise<ThemePreference | null> {
+    const doc = await this.readDocument();
+    const raw = doc.theme;
+    if (typeof raw !== 'string') return null;
+    return parseThemePreference(raw);
   }
 
   async load(): Promise<ThemePreference> {
     return (await this.loadOrNull()) ?? 'system';
   }
 
+  async loadAccent(): Promise<AccentColor | null> {
+    const doc = await this.readDocument();
+    return isAccentColor(doc.accent) ? doc.accent : null;
+  }
+
   async save(theme: ThemePreference): Promise<void> {
-    await writeJsonFile(this.storage, 'ui.json', { theme });
+    const doc = await this.readDocument();
+    await writeJsonFile(this.storage, 'ui.json', { ...doc, theme });
+  }
+
+  async saveAccent(accent: AccentColor): Promise<void> {
+    const doc = await this.readDocument();
+    await writeJsonFile(this.storage, 'ui.json', { ...doc, accent });
   }
 }
 

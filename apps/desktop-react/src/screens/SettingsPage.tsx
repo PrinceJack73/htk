@@ -12,6 +12,7 @@ import {
 import type { AppInfo, DaemonState, DesktopSettings } from '@shared/contract';
 import { Toggle } from '@/components/dialogs/DialogShell';
 import { useThemeCircleTransition } from '@/components/motion/theme-toggle';
+import { Tooltip } from '@/components/motion/tooltip';
 import {
   AiAssistSettingsStore,
   AppearanceStore,
@@ -39,6 +40,13 @@ import {
 import { PluginsSection } from '@/screens/PluginsSection';
 import { DevicesPage } from '@/screens/DevicesPage';
 import { SystemPage } from '@/screens/SystemPage';
+import {
+  ACCENT_COLORS,
+  accentColorOption,
+  applyAccentColor,
+  storeAccentColor,
+  type AccentColor,
+} from '@/lib/accent';
 import { cn } from '@/lib/utils';
 
 export { DevicesPage, SystemPage };
@@ -282,11 +290,12 @@ export function SettingsPage({
   const online = daemon?.phase === 'connected';
   const daemonStatus = daemon?.status;
   const [info, setInfo] = useState<AppInfo | null>(null);
-  const { theme, setTheme } = useTheme();
+  const { theme, resolvedTheme, setTheme } = useTheme();
   const setThemeRef = useRef(setTheme);
   setThemeRef.current = setTheme;
   const setThemeWithCircle = useThemeCircleTransition({ start: 'center' });
   const [mounted, setMounted] = useState(false);
+  const [accent, setAccent] = useState<AccentColor>('signal');
   const [appearanceReady, setAppearanceReady] = useState(false);
   const [appearanceNotice, setAppearanceNotice] = useState<string | null>(null);
   const lastPersistedTheme = useRef<'system' | 'dark' | 'light'>('system');
@@ -360,6 +369,14 @@ export function SettingsPage({
           setAppearanceNotice(`Theme preference could not be loaded: ${describeError(err)}`);
         }
       }
+      let initialAccent: AccentColor = 'signal';
+      try {
+        const storedAccent = await appearanceStore.loadAccent();
+        if (cancelled) return;
+        if (storedAccent) initialAccent = storedAccent;
+      } catch {
+        // Fall back to the default primary color.
+      }
       let loadedDesktop: DesktopSettings = { ...defaultDesktopSettings };
       try {
         loadedDesktop = await loadDesktopSettings();
@@ -373,6 +390,9 @@ export function SettingsPage({
           initialTheme = loadedDesktop.theme;
         }
         lastPersistedTheme.current = initialTheme;
+        setAccent(initialAccent);
+        applyAccentColor(initialAccent);
+        storeAccentColor(initialAccent);
         setThemeRef.current(initialTheme);
         setAppearanceReady(true);
       }
@@ -419,6 +439,20 @@ export function SettingsPage({
       } catch {
         // Theme still applies via next-themes.
       }
+    }
+  };
+
+  const chooseAccent = async (next: AccentColor) => {
+    setAccent(next);
+    applyAccentColor(next);
+    storeAccentColor(next);
+    setAppearanceNotice(null);
+    try {
+      await appearanceStore.saveAccent(next);
+    } catch (err) {
+      setAppearanceNotice(
+        `Primary color applies now but could not be saved: ${describeError(err)}`,
+      );
     }
   };
 
@@ -771,6 +805,57 @@ export function SettingsPage({
                     </button>
                   );
                 })}
+              </div>
+              <div className="mt-4 border-t border-[var(--htk-hairline)] pt-3">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <div>
+                    <div className="text-[10px] font-medium uppercase tracking-[0.4px] text-[var(--htk-text-tertiary)]">
+                      Primary color
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[var(--htk-text-tertiary)]">
+                      Used for primary actions, active states, links and highlights.
+                    </div>
+                  </div>
+                  <span className="rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-2 py-1 font-mono text-[10px] text-[var(--htk-text-secondary)]">
+                    {accentColorOption(accent).label}
+                  </span>
+                </div>
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  {ACCENT_COLORS.map((option) => {
+                    const palette =
+                      resolvedTheme === 'light' ? option.light : option.dark;
+                    const active = mounted && accent === option.id;
+                    return (
+                      <Tooltip key={option.id} content={option.label} delay={150}>
+                        <button
+                          type="button"
+                          aria-label={`Primary color: ${option.label}`}
+                          aria-pressed={active}
+                          onClick={() => void chooseAccent(option.id)}
+                          className={cn(
+                            'flex h-8 w-8 items-center justify-center rounded-full border transition-all outline-none',
+                            active
+                              ? 'scale-105 border-[var(--htk-text-primary)] bg-[var(--htk-raised)]'
+                              : 'border-[var(--htk-hairline)] hover:scale-105 hover:border-[var(--htk-border-strong)] hover:bg-[var(--htk-raised)]',
+                          )}
+                        >
+                          <span
+                            className="flex h-5 w-5 items-center justify-center rounded-full"
+                            style={{ backgroundColor: palette.swatch }}
+                          >
+                            {active ? (
+                              <Check
+                                size={12}
+                                strokeWidth={3}
+                                style={{ color: palette.check }}
+                              />
+                            ) : null}
+                          </span>
+                        </button>
+                      </Tooltip>
+                    );
+                  })}
+                </div>
               </div>
               {appearanceNotice ? (
                 <div className="mt-2 text-[11px] leading-5 text-[var(--htk-warn)]">

@@ -59,6 +59,7 @@ import {
   bridgeStorage,
   saveDesktopSettings,
 } from '@/lib/stores';
+import { applyAccentColor, storeAccentColor } from '@/lib/accent';
 import { useApiWorkspace } from '@/lib/use-api';
 import { useCaptureWorkspace } from '@/lib/use-capture';
 import { useDaemon } from '@/lib/use-daemon';
@@ -239,6 +240,15 @@ export default function App() {
         if (stored) initialTheme = stored;
       } catch {
         // Fall back to desktop settings below.
+      }
+      try {
+        const storedAccent = await appearanceStore.loadAccent();
+        if (storedAccent) {
+          applyAccentColor(storedAccent);
+          storeAccentColor(storedAccent);
+        }
+      } catch {
+        // Keep the locally remembered accent color.
       }
       try {
         const settings = await window.htk.desktop?.getSettings?.();

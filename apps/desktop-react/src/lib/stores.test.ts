@@ -42,6 +42,25 @@ describe('appearance and desktop stores', () => {
     expect(parseThemePreference('DARK')).toBe('dark');
     expect(parseThemePreference('bogus')).toBe('system');
   });
+
+  it('persists the primary accent color alongside the theme', async () => {
+    const storage = new MemoryStorage();
+    const store = new AppearanceStore(storage);
+    await store.save('dark');
+    await store.saveAccent('violet');
+    expect(JSON.parse((await storage.read('ui.json'))!)).toEqual({
+      theme: 'dark',
+      accent: 'violet',
+    });
+    expect(await store.load()).toBe('dark');
+    expect(await store.loadAccent()).toBe('violet');
+    await store.save('light');
+    expect(JSON.parse((await storage.read('ui.json'))!)).toEqual({
+      theme: 'light',
+      accent: 'violet',
+    });
+    expect(await store.loadAccent()).toBe('violet');
+  });
 });
 
 describe('daemon settings', () => {
