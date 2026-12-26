@@ -43,6 +43,7 @@ import {
   type ApiVariableModel as ApiEnvironmentVariableModel,
 } from '../environments';
 import { applyImportedCollectionScriptTrust } from '../scripts';
+import { classifyRequiredModule } from '../script-require';
 
 export const DEFAULT_REQUESTLY_COLLECTION_NAME = 'Imported Requestly collections';
 const MAX_RECORDS = 5000;
@@ -1283,9 +1284,16 @@ interface RequestlyPackageRecord {
 }
 
 function normalizeRequestlyPackageId(raw: string): string {
-  let name = raw.trim();
-  if (name.startsWith('./')) name = name.slice(2);
-  return name.replace(/\.(?:c|m)?js$/i, '');
+  const segments: string[] = [];
+  for (const segment of raw.trim().replace(/\\/g, '/').split('/')) {
+    if (!segment || segment === '.') continue;
+    if (segment === '..') {
+      segments.pop();
+      continue;
+    }
+    segments.push(segment);
+  }
+  return segments.join('/').replace(/\.(?:c|m)?js$/i, '');
 }
 
 function validRequestlyPackageName(name: string): boolean {
@@ -1515,22 +1523,43 @@ function buildRequestlyPackageRuntime(
     })
     .filter(Boolean)
     .join(',\n');
+  const names = keys
+    .map((key) => {
+      const pkg = packageMap.get(key);
+      if (!pkg) return '';
+      return `    ${JSON.stringify(key)}: ${JSON.stringify(pkg.name.replace(/\.(?:c|m)?js$/i, ''))}`;
+    })
+    .filter(Boolean)
+    .join(',\n');
   return [
     REQUESTLY_PACKAGE_PRELUDE_MARKER,
     '// Inlined from Requestly custom packages so require() works inside HTK API scripts.',
+    'const __htkHostRequire = typeof require === "function" ? require : null;',
     'const __htkRequestlyRequire = (() => {',
     '  const __modules = {',
     modules,
     '  };',
+    '  const __names = {',
+    names,
+    '  };',
     '  const __cache = {};',
-    '  const __normalize = (id) => String(id || "").trim().replace(/^\\.\\//, "").replace(/\\.(?:c|m)?js$/i, "");',
+    '  const __normalize = (id) => {',
+    '    const parts = [];',
+    '    for (const segment of String(id || "").trim().replace(/\\\\/g, "/").split("/")) {',
+    '      if (!segment || segment === ".") continue;',
+    '      if (segment === "..") { parts.pop(); continue; }',
+    '      parts.push(segment);',
+    '    }',
+    '    return parts.join("/").replace(/\\.(?:c|m)?js$/i, "");',
+    '  };',
     '  const __load = (id) => {',
     '    const key = __normalize(id);',
     '    if (!Object.prototype.hasOwnProperty.call(__modules, key)) {',
+    '      if (__htkHostRequire) return __htkHostRequire(id);',
     '      throw new Error("Cannot find package \'" + id + "\'");',
     '    }',
     '    if (Object.prototype.hasOwnProperty.call(__cache, key)) return __cache[key].exports;',
-    '    const module = { id: key, exports: {} };',
+    '    const module = { id: __names[key] || key, exports: {} };',
     '    __cache[key] = module;',
     '    try {',
     '      __modules[key].call(module.exports, module, module.exports, __load);',
@@ -1542,7 +1571,23 @@ function buildRequestlyPackageRuntime(
     '  };',
     '  return __load;',
     '})();',
+    'try { require = __htkRequestlyRequire; } catch (__htkRequireBindError) {}',
   ].join('\n');
+}
+
+function requestlyExternalRequireWarning(
+  subject: string,
+  rawId: string,
+  verb = 'calls require',
+): string | null {
+  const info = classifyRequiredModule(rawId);
+  if (info.kind === 'builtin' || info.kind === 'package') return null;
+  const subjectAction =
+    verb === 'requires' ? `${subject} requires "${rawId}"` : `${subject} calls require("${rawId}")`;
+  if (info.kind === 'blocked') {
+    return `${subjectAction}, which is blocked in HTK API scripts (${info.reason}).`;
+  }
+  return `${subjectAction}, which is not available in HTK API scripts (${info.reason}${info.hint ? `; ${info.hint}` : ''}).`;
 }
 
 function applyRequestlyPackagesToScript(
@@ -1553,7 +1598,7 @@ function applyRequestlyPackagesToScript(
   warningKeys: Set<string>,
   usedPackages: Set<string>,
 ): string {
-  if (!source.trim() || packageMap.size === 0) return source;
+  if (!source.trim()) return source;
   const scriptUsed = new Set<string>();
   const unresolved = new Set<string>();
   REQUESTLY_PACKAGE_REQUIRE_CALL.lastIndex = 0;
@@ -1573,8 +1618,8 @@ function applyRequestlyPackagesToScript(
     },
   );
   for (const rawId of unresolved) {
-    const message = `Requestly script (${label}) calls require("${rawId}"), which is not available in HTK API scripts.`;
-    if (!warningKeys.has(message)) {
+    const message = requestlyExternalRequireWarning(`Requestly script (${label})`, rawId);
+    if (message && !warningKeys.has(message)) {
       warningKeys.add(message);
       warnings.push(message);
     }
@@ -1595,8 +1640,12 @@ function applyRequestlyPackagesToScript(
       if (packageMap.has(depKey)) {
         if (!seen.has(depKey)) queue.push(depKey);
       } else {
-        const message = `Requestly custom package "${pkg.name}" requires "${rawDep}", which is not available in HTK API scripts.`;
-        if (!warningKeys.has(message)) {
+        const message = requestlyExternalRequireWarning(
+          `Requestly custom package "${pkg.name}"`,
+          rawDep,
+          'requires',
+        );
+        if (message && !warningKeys.has(message)) {
           warningKeys.add(message);
           warnings.push(message);
         }

@@ -153,10 +153,19 @@ deferred items.
   Postman `pm`/`postman` and Requestly `rq` compatible facades (variables,
   request/response mutation, tests/expectations, `sendRequest`, dynamic
   variables, console capture), a 15 s timeout, `nextRequest` and skip support.
-  Scripts run in the renderer with `require()` unavailable and are not a
-  security boundary for untrusted code. Imported Requestly custom packages are
-  inlined into scripts that require them; other `require()` calls are reported
-  and remain unavailable.
+  Scripts run in a dedicated Web Worker sandbox (a hard-terminated Node
+  worker_threads fallback in tests) with network APIs relayed through the
+  renderer and are not a security boundary for untrusted code. Imported
+  Requestly custom packages are inlined into scripts that require them
+  (CommonJS `module.exports`/`exports`, relative paths, cycles and caching are
+  supported). `require()` also provides safe pure-JS shims for common Node
+  built-ins (`crypto`, `buffer`, `url`, `querystring`, `path`, `util`,
+  `assert`, `events`, `atob`, `btoa`) and compatibility packages (`lodash`,
+  `lodash.get`/`set`/`has`/`unset`/`merge`, `crypto-js`, `uuid`, `moment`,
+  `dayjs`, `axios` via `sendRequest`, `qs`, `query-string`). Filesystem,
+  process, network and other dangerous Node modules are blocked with explicit
+  errors, and unsupported npm packages are reported accurately at import and
+  runtime.
 - **Rules / Paused / Mocks**: structured rules editor + raw JSON mode +
   import/export + match tester + pause conditions, breakpoints with
   edit-before-continue and auto-resume when conditions do not match, mock
@@ -175,11 +184,18 @@ deferred items.
 - **gRPC server reflection** is not implemented yet. Capture protobuf decoding
   uses pasted/opened `.proto` files, and the API client's saved gRPC requests
   use `.proto` schemas; live reflection target lookup remains deferred.
-- **API scripts** run in the renderer with a timeout but no worker sandbox;
-  treat scripts from third-party collections as code you chose to run. Plugin
-  hooks run in a short-lived Blob Worker with network APIs disabled and a 5 s
-  timeout where available (tests/browser fallback is best-effort, not a hard
-  security boundary).
+- **API scripts** run in a dedicated Web Worker with a hard timeout and
+  disabled ambient network APIs; scripts from third-party collections are
+  still code you chose to run. `require()` only exposes local Requestly
+  packages and bounded compatibility shims: arbitrary npm packages are never
+  installed or executed, `crypto` omits symmetric ciphers/asymmetric signing
+  APIs, `crypto-js` covers MD5/SHA1/SHA256/SHA512/HMAC and common encoders,
+  `lodash` covers common collection/object/string helpers (no chaining or
+  `template`), and `moment`/`dayjs` cover core parsing/formatting/add/diff
+  operations. Bare Requestly globals (`_`, `CryptoJS`, `xml2Json`) are not
+  injected; load libraries with `require()`. Plugin hooks run in a short-lived
+  Blob Worker with network APIs disabled and a 5 s timeout where available
+  (tests/browser fallback is best-effort, not a hard security boundary).
 - OpenAPI YAML in the capture contract dialog uses a compact YAML subset
   parser; API import/export uses the full `yaml` package.
 - Installers are unsigned by default: no paid code signing, notarization or

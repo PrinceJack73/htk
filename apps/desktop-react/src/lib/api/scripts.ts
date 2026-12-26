@@ -21,6 +21,7 @@ import {
 } from '../api-model';
 import type { ApiTestResult } from './assertions';
 import { base64ToBytes, bytesToBase64, bytesToUtf8, utf8ToBytes } from './encoding';
+import { createScriptRequire } from './script-require';
 
 export type ApiScriptPhase = 'pre-request' | 'post-response';
 export type ApiScriptLogLevel = 'log' | 'info' | 'warn' | 'error' | 'debug';
@@ -156,20 +157,31 @@ export const SCRIPT_PARAM_NAMES = [
   'setImmediate',
   'clearImmediate',
   'fetch',
+  'require',
 ] as const;
 const MAX_SCRIPT_LOGS = 250;
 const MAX_LOG_CHARS = 4_000;
 const MAX_VISUALIZER_TEMPLATE_CHARS = 100_000;
 const MAX_VISUALIZER_DATA_CHARS = 250_000;
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (...args: string[]) => (...values: unknown[]) => Promise<unknown>;
+const IN_PROCESS_SHADOWED_GLOBALS = [
+  'process',
+  'module',
+  'exports',
+  '__dirname',
+  '__filename',
+  'global',
+  'globalThis',
+];
 
 async function evaluateScriptInProcess(
   source: string,
   paramNames: string[],
   args: unknown[],
 ): Promise<void> {
-  const fn = new AsyncFunction(...paramNames, source);
-  await fn(...args);
+  const shadowed = IN_PROCESS_SHADOWED_GLOBALS.filter((name) => !paramNames.includes(name));
+  const fn = new AsyncFunction(...paramNames, ...shadowed, `"use strict";\n${source}`);
+  await fn(...args, ...shadowed.map(() => undefined));
 }
 
 function normalizeVisualizerData(value: unknown): unknown {
@@ -2811,6 +2823,11 @@ export async function runApiScripts(
       };
     };
 
+    const scriptRequire = createScriptRequire({
+      sendRequest: async (request) =>
+        input.sendRequest(normalizeSendRequest(request, requestState.url.toString())),
+    });
+
     const location = Object.assign([...(input.info.location ?? [])], { current: input.request.name });
     const info = {
       requestId: input.info.requestId,
@@ -2906,7 +2923,7 @@ export async function runApiScripts(
       execution,
       postman: legacyPostman,
       visualizer: visualizerApi,
-      require: () => { throw new Error('require() is not available in API scripts.'); },
+      require: scriptRequire,
     };
     const rq: Record<string, unknown> = {
       environment,
@@ -2923,6 +2940,7 @@ export async function runApiScripts(
       execution,
       postman: legacyPostman,
       visualizer: visualizerApi,
+      require: scriptRequire,
       $guid: () => dynamicVariable('$guid', []),
       $randomUUID: () => dynamicVariable('$randomUUID', []),
       $timestamp: () => dynamicVariable('$timestamp', []),
@@ -2949,6 +2967,7 @@ export async function runApiScripts(
           await evaluate(script.source, [...SCRIPT_PARAM_NAMES], [
             rq, pm, scriptConsole, legacyPostman, legacyTests,
             wrappedSetTimeout, wrappedClear, wrappedSetInterval, wrappedClear, wrappedSetTimeout, wrappedClear, fetchShim,
+            scriptRequire,
           ]);
           const drainStart = Date.now();
           while (counters.activeTimers.size > 0 || counters.pendingRequests > 0) {
@@ -3006,6 +3025,7 @@ function normalizeSendRequest(input: unknown, baseUrl: string): ScriptSendReques
   let method = 'GET';
   const headers: Record<string, string> = {};
   let bodyBase64: string | undefined;
+  let timeoutMs: number | undefined;
   if (typeof input === 'string') {
     url = input;
   } else if (input && typeof input === 'object') {
@@ -3022,6 +3042,12 @@ function normalizeSendRequest(input: unknown, baseUrl: string): ScriptSendReques
       }
     } else if (headerInput && typeof headerInput === 'object') {
       for (const [key, value] of Object.entries(headerInput as Record<string, unknown>)) headers[key] = String(value);
+    }
+    if (typeof map['bodyBase64'] === 'string') {
+      bodyBase64 = map['bodyBase64'];
+    }
+    if (typeof map['timeoutMs'] === 'number' && Number.isFinite(map['timeoutMs'])) {
+      timeoutMs = Math.max(1, Math.trunc(map['timeoutMs']));
     }
     const body = map['body'];
     if (body && typeof body === 'object') {
@@ -3060,7 +3086,7 @@ function normalizeSendRequest(input: unknown, baseUrl: string): ScriptSendReques
     method,
     headers,
     ...(bodyBase64 !== undefined ? { bodyBase64 } : {}),
-    timeoutMs: 30_000,
+    timeoutMs: timeoutMs ?? 30_000,
   };
 }
 

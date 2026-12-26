@@ -14,6 +14,8 @@ import {
   type ScriptEvaluator,
   type ScriptHttpResponseData,
 } from './scripts';
+import { buildScriptModuleSource } from './script-worker-source';
+import { ScriptBuffer } from './script-buffer';
 
 type RpcMethod = 'sendRequest' | 'runRequest';
 
@@ -62,6 +64,7 @@ lockGlobal('postMessage', denyApi('postMessage'));
 lockGlobal('close', denyApi('close'));
 lockGlobal('importScripts', denyApi('importScripts'));
 lockGlobal('fetch', denyApi('fetch'));
+lockGlobal('Buffer', ScriptBuffer);
 lockGlobal('XMLHttpRequest', undefined);
 lockGlobal('WebSocket', undefined);
 lockGlobal('EventSource', undefined);
@@ -110,12 +113,7 @@ const evaluateInWorker: ScriptEvaluator = async (source, paramNames, args) => {
   ) {
     throw new Error('The script sandbox is not available in this worker.');
   }
-  const wrapped =
-    `export default async function(${paramNames.join(', ')}) {\n` +
-    `"use strict";\n` +
-    `${source}\n` +
-    `//# sourceURL=htk-api-script.js\n` +
-    `}\n`;
+  const wrapped = buildScriptModuleSource(source, paramNames);
   const url = URL.createObjectURL(new Blob([wrapped], { type: 'text/javascript' }));
   try {
     const module = (await import(/* @vite-ignore */ url)) as {
