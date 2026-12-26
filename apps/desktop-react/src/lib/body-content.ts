@@ -26,6 +26,7 @@ export const BODY_MAX_PARTS = 50;
 export const BODY_MAX_GRPC_MESSAGES = 50;
 export const BODY_MAX_JSON_CHILDREN = 200;
 export const BODY_MAX_JSON_DEPTH = 64;
+export const BODY_JSON_TREE_DEFAULT_NODE_LIMIT = 1000;
 export const BODY_MAX_SCALAR_CHARS = 400;
 export const BODY_MAX_PROTOBUF_DEPTH = 8;
 export const BODY_MAX_PROTOBUF_FIELDS = 512;
@@ -1142,6 +1143,57 @@ export function flattenJsonTree(
   };
   visit(value, 'root', 'root', 0, null);
   return rows;
+}
+
+export interface JsonTreeExpansion {
+  ids: Set<string>;
+  total: number;
+  truncated: boolean;
+}
+
+/**
+ * Collect expandable JSON node ids in tree traversal order.
+ * Pass maxNodes to cap the initial default expansion for very large bodies;
+ * total still reports all expandable nodes so callers can show how many exist.
+ */
+export function collectJsonTreeExpansion(
+  value: unknown,
+  options: { maxNodes?: number; maxChildren?: number; maxDepth?: number } = {},
+): JsonTreeExpansion {
+  const maxChildren = options.maxChildren ?? BODY_MAX_JSON_CHILDREN;
+  const maxDepth = options.maxDepth ?? BODY_MAX_JSON_DEPTH;
+  const maxNodes = options.maxNodes ?? Number.POSITIVE_INFINITY;
+  const ids = new Set<string>();
+  let total = 0;
+  const visit = (node: unknown, id: string, depth: number) => {
+    const isMap = node !== null && typeof node === 'object' && !Array.isArray(node);
+    const isList = Array.isArray(node);
+    const length = isMap
+      ? Object.keys(node as Record<string, unknown>).length
+      : isList
+        ? (node as unknown[]).length
+        : 0;
+    if (!(isMap || isList) || length === 0 || depth >= maxDepth) return;
+    total += 1;
+    if (ids.size < maxNodes) ids.add(id);
+    const shown = Math.min(length, maxChildren);
+    if (isMap) {
+      let index = 0;
+      for (const [key, child] of Object.entries(node as Record<string, unknown>)) {
+        if (index >= shown) break;
+        visit(child, `${id}|k${key.length}:${key}`, depth + 1);
+        index += 1;
+      }
+    } else if (isList) {
+      const list = node as unknown[];
+      for (let index = 0; index < shown; index += 1) {
+        const key = String(index);
+        visit(list[index], `${id}|i${key.length}:${key}`, depth + 1);
+      }
+    }
+  };
+  visit(value, 'root', 0);
+  return { ids, total, truncated: total > ids.size };
 }
 
 export function jsonTypeName(value: unknown): string {
