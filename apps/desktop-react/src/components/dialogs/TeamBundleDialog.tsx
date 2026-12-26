@@ -175,7 +175,7 @@ export function TeamBundleDialog({
       setShareToken(token);
       setShareConfigError(null);
     } catch (err) {
-      setShareSettings({ enabled: false, relayUrl: '' });
+      setShareSettings({ enabled: false, relayUrl: '', sharedNotesEnabled: false, workspaceKey: '' });
       setShareToken(null);
       setShareConfigError(`Could not load relay settings: ${describeError(err)}`);
     }

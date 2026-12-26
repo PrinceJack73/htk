@@ -282,8 +282,10 @@ system proxy just to inspect one request.
   and redact secrets before any remote call.
 - **Plugin/JS hooks:** registry, exchange runner, transforms, views, exporters
   and a process-level sandbox when Node/sandbox-exec are available.
-- **Team sharing:** comments, encrypted bundles and self-hosted relay links
-  (shipped); revocable per-user links and replicated cloud storage (deferred).
+- **Team sharing:** comments, encrypted bundles, self-hosted relay links and
+  optional shared capture annotations/team notes with offline queue and
+  conflict notices (shipped); revocable per-user links, per-user ACLs and
+  replicated cloud storage (deferred).
 
 ## Suggested sequence
 

@@ -115,7 +115,7 @@ export function ShareReportDialog({
       setShareSettings(settings);
       setShareToken(token);
     } catch {
-      setShareSettings({ enabled: false, relayUrl: '' });
+      setShareSettings({ enabled: false, relayUrl: '', sharedNotesEnabled: false, workspaceKey: '' });
       setShareToken(null);
     }
   }, []);

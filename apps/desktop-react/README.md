@@ -206,7 +206,9 @@ deferred items.
   response tree/diff/snippets,
   assertions/extractions runner with CSV/JSON data files and JUnit/SARIF
   reports, history paging/reopen/clear, Postman/OpenAPI/cURL/Bruno/Insomnia/
-  Requestly/HAR/.http import/export, encrypted team bundles.
+  Requestly/HAR/.http import/export, encrypted team bundles, local and
+  optional shared team comments (add/edit/delete with author/time, offline
+  queue and conflict notices).
 - **Authorization**: `Inherit`, `None`, collection session, Basic, Bearer, JWT
   Bearer (HS/RSA/ECDSA/PSS signing), API key, OAuth 2.0 (client credentials,
   authorization code, PKCE, implicit, password, refresh token, manual token),
@@ -237,12 +239,26 @@ deferred items.
   library overlay and rule application, mock from selected capture.
 - **System / Devices / Settings / Plugins**: native macOS/Windows system proxy
   and CA trust toggles, daemon lifecycle/status, remote access + pairing QR/
-  link + device revocation, daemon settings, team relay/AI assist settings,
-  plugin store/editor/worker runner with request/response transforms and
-  run/view/export dialogs, HAR import workspace.
+  link + device revocation, daemon settings, team relay/AI assist settings
+  (relay URL, workspace key, local display name, shared-notes sync status,
+  manual sync, conflict notices), plugin store/editor/worker runner with
+  request/response transforms and run/view/export dialogs, HAR import
+  workspace.
 - **Shared tools**: cookie jar, JWT decoder, code snippets, response diff,
   OpenAPI contract validation, exchange explainer, proto schema parser,
   redacted share reports and encrypted team bundles.
+- **Shared annotations / team notes**: opt-in Settings → Team sharing toggle
+  syncs capture notes/tags (`shared_notes.json`, keyed by
+  `capture:<METHOD> <host><path>` with no query/fragment/credentials) and API
+  team comments (keyed by saved collection + request ids) through the
+  self-hosted `htk share-server` workspace endpoints
+  (`GET /v1/workspaces/{workspace}/notes` and
+  `POST /v1/workspaces/{workspace}/notes/sync`). The client persists a local
+  identity (`~/.htk/team_identity.json`), queues offline edits, resolves
+  concurrent edits last-write-wins with conflict notices, and shows authors,
+  timestamps, tombstones and sync state in the Overview Notes & tags card and
+  the API Comments tab. The existing local annotation and collection-comment
+  flows remain the default when shared notes are off.
 
 ## Known limitations
 
@@ -285,6 +301,21 @@ deferred items.
   (no `electron-updater`); updates are manual installs for now. macOS universal
   packaging and Linux artifact validation remain deferred; build per-arch
   packages for now.
+- **Shared annotations / team notes**: shared note and comment text plus
+  author id/display name are sent as plain JSON to the configured relay (use
+  an HTTPS relay; bearer token is optional but recommended), unlike encrypted
+  team bundles which stay ciphertext end-to-end. Capture fingerprinting shares
+  only method + host + path — query strings, fragments, bodies, headers and
+  auth tokens are not uploaded — so two exchanges with the same method/host/
+  path share one annotation. Existing local annotations are published when
+  edited while shared notes are enabled; they are not bulk-migrated on toggle.
+  Conflicts use last-write-wins with a dismissible notice (no manual merge/
+  reapply-local flow yet). Only one workspace's local cache is kept at a time
+  (switching keys resets the local cache and re-pulls the new workspace), and
+  team comments are stored in `shared_notes.json` separately from collection
+  comments exported in bundles. Offline edits retry while the app is open and
+  on manual sync; there is no background daemon sync or per-user auth/ACL
+  beyond the shared workspace key + bearer token.
 
 ## beUI components
 

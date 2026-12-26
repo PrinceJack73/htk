@@ -364,6 +364,8 @@ export function teamBundleFileName(time: Date): string {
 export interface TeamShareSettings {
   enabled: boolean;
   relayUrl: string;
+  sharedNotesEnabled: boolean;
+  workspaceKey: string;
 }
 
 export function normalizeTeamRelayUrl(raw: string): string {
@@ -395,7 +397,12 @@ export async function loadTeamShareSettings(): Promise<{
   settings: TeamShareSettings;
   token: string | null;
 }> {
-  let settings: TeamShareSettings = { enabled: false, relayUrl: '' };
+  let settings: TeamShareSettings = {
+    enabled: false,
+    relayUrl: '',
+    sharedNotesEnabled: false,
+    workspaceKey: '',
+  };
   try {
     const raw = await window.htk.storage.read(TEAM_SHARE_SETTINGS_FILE);
     if (raw) {
@@ -406,6 +413,11 @@ export async function loadTeamShareSettings(): Promise<{
           relayUrl: normalizeTeamRelayUrl(
             typeof decoded['relay_url'] === 'string' ? decoded['relay_url'] : '',
           ),
+          sharedNotesEnabled: decoded['shared_notes_enabled'] === true,
+          workspaceKey:
+            typeof decoded['workspace_key'] === 'string'
+              ? decoded['workspace_key'].trim()
+              : '',
         };
       }
     }

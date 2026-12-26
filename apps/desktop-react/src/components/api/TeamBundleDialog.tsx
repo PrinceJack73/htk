@@ -40,7 +40,9 @@ export function TeamBundleDialog({
   const [shareSettings, setShareSettings] = useState<{
     enabled: boolean;
     relayUrl: string;
-  }>({ enabled: false, relayUrl: '' });
+    sharedNotesEnabled: boolean;
+    workspaceKey: string;
+  }>({ enabled: false, relayUrl: '', sharedNotesEnabled: false, workspaceKey: '' });
   const [shareLoading, setShareLoading] = useState(true);
 
   const [importSource, setImportSource] = useState('');

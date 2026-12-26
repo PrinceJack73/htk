@@ -403,21 +403,28 @@ enum Command {
         name: Option<String>,
     },
 
-    /// Serve encrypted team bundles for teammates (self-hosted relay).
+    /// Serve encrypted team bundles and shared team notes (self-hosted relay).
     ///
-    /// Payloads are client-side encrypted; this server only stores opaque
-    /// envelopes. Terminate TLS at a reverse proxy in front of it.
+    /// Bundle payloads are client-side encrypted; shared capture annotations
+    /// and API team comments are stored per workspace namespace. Terminate TLS
+    /// at a reverse proxy in front of it.
     #[command(after_help = "HTTP API:
   POST   /v1/bundles        upload an envelope (bearer token when configured)
   GET    /s/{id}            download by capability link
   GET    /v1/bundles/{id}   download by id
   DELETE /v1/bundles/{id}   delete (bearer token when configured)
+  GET    /v1/workspaces/{workspace}/notes
+                            pull shared notes for a workspace (bearer token when configured)
+  POST   /v1/workspaces/{workspace}/notes/sync
+                            push/pull/merge shared notes with per-item revisions
   GET    /healthz           health check
 
 The listener speaks plain HTTP. Run it behind a TLS-terminating reverse
-proxy; the bundle payload itself is already encrypted by the client, so the
-server never sees collection contents or the passphrase.
-Set HTK_SHARE_TOKEN instead of --token to keep the token out of shell history.")]
+proxy; bundle payloads are already encrypted by the client, so the server
+never sees collection contents or the passphrase. Shared notes are sent in
+plaintext only when the user enables shared notes, so protect the relay with
+TLS and prefer a bearer token (HTK_SHARE_TOKEN instead of --token to keep it
+out of shell history). Workspace notes persist on disk until removed.")]
     ShareServer {
         /// Address to listen on.
         #[arg(long, default_value = "0.0.0.0:8787")]
