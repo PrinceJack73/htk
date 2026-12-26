@@ -91,6 +91,15 @@ pub async fn run(config: ProxyConfig) -> Result<()> {
 /// How long an idle client connection may wait for its next request.
 const IDLE_KEEPALIVE: Duration = Duration::from_secs(60);
 
+/// Opt-in request header used by the desktop WebSocket client to ask the proxy
+/// to report the captured exchange id on a successful upgrade. It is removed
+/// before rule matching, capture and forwarding, so it never becomes part of
+/// the captured or upstream request.
+const RETURN_EXCHANGE_ID_HEADER: &str = "x-htk-return-exchange-id";
+
+/// Response header carrying the captured exchange id for an opted-in upgrade.
+const EXCHANGE_ID_HEADER: &str = "x-htk-exchange-id";
+
 mod incoming {
     use super::*;
 
@@ -217,6 +226,7 @@ where
     } = request;
 
     let mut headers = parse_headers(&head);
+    let return_exchange_id = take_header(&mut headers, RETURN_EXCHANGE_ID_HEADER);
     let started_at = chrono::Local::now()
         .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
         .to_string();
@@ -561,6 +571,7 @@ where
                     &actions,
                     &meta,
                     config,
+                    return_exchange_id,
                 )
                 .await;
             }
@@ -823,7 +834,15 @@ where
 
     if is_upgrade && status == 101 {
         client.write_all(response_head.as_bytes()).await?;
-        client.write_all(b"\r\n\r\n").await?;
+        if return_exchange_id {
+            client
+                .write_all(
+                    format!("\r\n{EXCHANGE_ID_HEADER}: {}\r\n\r\n", meta.id).as_bytes(),
+                )
+                .await?;
+        } else {
+            client.write_all(b"\r\n\r\n").await?;
+        }
         if !response_leftover.is_empty() {
             client.write_all(&response_leftover).await?;
         }
@@ -1257,6 +1276,7 @@ pub(crate) fn set_or_replace_header(headers: &mut Vec<(String, String)>, name: &
 /// `101`; `close_after` (the default) follows them with a normal 1000 close and
 /// half-closes the client, otherwise the connection stays open and client
 /// frames are read and discarded until the peer closes.
+#[allow(clippy::too_many_arguments)]
 async fn respond_websocket_mock_h1<S>(
     client: &mut S,
     mock: MockWebSocket,
@@ -1265,6 +1285,7 @@ async fn respond_websocket_mock_h1<S>(
     actions: &RuleActions,
     meta: &ExchangeMeta,
     config: &ProxyConfig,
+    return_exchange_id: bool,
 ) -> Result<bool>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1322,6 +1343,12 @@ where
         head.push_str(name);
         head.push_str(": ");
         head.push_str(value);
+        head.push_str("\r\n");
+    }
+    if return_exchange_id {
+        head.push_str(EXCHANGE_ID_HEADER);
+        head.push_str(": ");
+        head.push_str(&meta.id);
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
@@ -4093,6 +4120,14 @@ fn parse_headers(head: &str) -> Vec<(String, String)> {
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
         .collect()
+}
+
+/// Remove an internal-only request header before matching/capture/forwarding.
+/// Returns whether it was present.
+fn take_header(headers: &mut Vec<(String, String)>, name: &str) -> bool {
+    let before = headers.len();
+    headers.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+    headers.len() != before
 }
 
 /// Read until the end of headers, returning the head (without the trailing

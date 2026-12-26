@@ -87,6 +87,9 @@ export interface CapturePageProps {
   openSessionsSignal?: number;
   /** Keeps the shell informed about the selected exchange. */
   onSelectionChange?: (row: ExchangeRow | null) => void;
+  /** Selects an exchange opened from another view (e.g. the API WebSocket workspace). */
+  focusExchangeId?: string | null;
+  onFocusExchangeConsumed?: () => void;
 }
 
 function describeError(error: unknown): string {
@@ -102,6 +105,8 @@ export function CapturePage({
   onSendToApi,
   openSessionsSignal,
   onSelectionChange,
+  focusExchangeId,
+  onFocusExchangeConsumed,
 }: CapturePageProps) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<CaptureFilterState>({
@@ -132,6 +137,7 @@ export function CapturePage({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const filterRef = useRef(filter);
   filterRef.current = filter;
+  const focusRefreshRef = useRef<Set<string>>(new Set());
 
   const blobCache = useBlobCache();
   const activeSessionId = workspace.activeSession?.id ?? null;
@@ -228,6 +234,29 @@ export function CapturePage({
     });
   }, [annotations, activeSessionId]);
 
+  useEffect(() => {
+    if (!focusExchangeId) return;
+    if (workspace.rows.some((row) => row.id === focusExchangeId)) {
+      setQuery('');
+      setFilter({ ...EMPTY_CAPTURE_FILTER, tags: [] });
+      void workspace.clearSearch();
+      setSelectedId(focusExchangeId);
+      setPendingRevealId(focusExchangeId);
+      onFocusExchangeConsumed?.();
+      return;
+    }
+    if (!focusRefreshRef.current.has(focusExchangeId)) {
+      focusRefreshRef.current.add(focusExchangeId);
+      void workspace.refresh();
+    }
+  }, [
+    focusExchangeId,
+    workspace.rows,
+    workspace.refresh,
+    workspace.clearSearch,
+    onFocusExchangeConsumed,
+  ]);
+
   // -------------------------------------------------------------------------
   // Filtering
   // -------------------------------------------------------------------------
@@ -321,10 +350,16 @@ export function CapturePage({
     : { note: '', tags: [] };
 
   useEffect(() => {
+    if (
+      focusExchangeId &&
+      workspace.rows.some((row) => row.id === focusExchangeId)
+    ) {
+      return;
+    }
     if (selectedId && workspace.rows.some((row) => row.id === selectedId)) return;
     const next = filtered[0]?.id ?? workspace.rows[0]?.id ?? null;
     setSelectedId(next);
-  }, [selectedId, workspace.rows, filtered]);
+  }, [focusExchangeId, selectedId, workspace.rows, filtered]);
 
   // -------------------------------------------------------------------------
   // Virtualization + keyboard navigation + jump reveal

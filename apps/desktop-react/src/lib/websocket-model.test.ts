@@ -17,6 +17,7 @@ import {
   validateWebSocketUrl,
   webSocketEventPreview,
   webSocketMessageSummary,
+  webSocketRouteLabel,
 } from './api/websocket';
 import {
   encodePostmanCollection,
@@ -197,6 +198,22 @@ describe('WebSocket helpers', () => {
     );
     expect(bad.params).toBeNull();
     expect(bad.error).toMatch(/invalid websocket subprotocol/i);
+  });
+
+  it('labels daemon-proxy and direct WebSocket routes', () => {
+    expect(
+      webSocketRouteLabel({
+        route: 'proxy',
+        proxyHost: '127.0.0.1',
+        proxyPort: 8081,
+      }),
+    ).toBe('daemon proxy 127.0.0.1:8081');
+    expect(
+      webSocketRouteLabel({
+        route: 'direct',
+        fallbackReason: 'Daemon is stopped; connected directly without capture.',
+      }),
+    ).toBe('direct');
   });
 
   it('formats transcript events and saved message summaries', () => {

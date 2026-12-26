@@ -1,5 +1,6 @@
 import type {
   WebSocketConnectParams,
+  WebSocketConnectResult,
   WebSocketEventRow,
 } from '@shared/contract';
 import {
@@ -105,6 +106,21 @@ export function webSocketMessageSummary(message: WebSocketMessageModel): string 
   const compact = text.replace(/\s+/g, ' ').trim();
   if (!compact) return message.kind === 'binary' ? '(empty binary)' : '(empty text)';
   return compact.length > 80 ? `${compact.slice(0, 80)}…` : compact;
+}
+
+export function webSocketRouteLabel(
+  result: Pick<
+    WebSocketConnectResult,
+    'route' | 'proxyHost' | 'proxyPort' | 'fallbackReason'
+  >,
+): string {
+  if (result.route === 'proxy') {
+    const host = result.proxyHost || '127.0.0.1';
+    return result.proxyPort
+      ? `daemon proxy ${host}:${result.proxyPort}`
+      : `daemon proxy ${host}`;
+  }
+  return 'direct';
 }
 
 export function webSocketEventDirectionLabel(

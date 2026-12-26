@@ -4,6 +4,7 @@ import {
   ArrowUp,
   Check,
   Copy,
+  ExternalLink,
   Play,
   Plus,
   RefreshCw,
@@ -14,6 +15,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import type {
+  DaemonState,
   Header,
   WebSocketConnectResult,
   WebSocketEventRow,
@@ -29,6 +31,7 @@ import {
   makeWebSocketMessage,
   webSocketEventKindLabel,
   webSocketMessageSummary,
+  webSocketRouteLabel,
 } from '@/lib/api/websocket';
 import { decodeBase64Payload } from '@/lib/capture-streams';
 import { formatBytes, formatTime } from '@/lib/format';
@@ -235,7 +238,15 @@ function emptyComposerDraft(request: {
   };
 }
 
-export function WebSocketWorkspace({ workspace }: { workspace: ApiWorkspace }) {
+export function WebSocketWorkspace({
+  workspace,
+  daemon,
+  onOpenExchange,
+}: {
+  workspace: ApiWorkspace;
+  daemon?: DaemonState | null;
+  onOpenExchange?: (exchangeId: string) => void;
+}) {
   const request = workspace.selectedRequest;
   const collection = workspace.selectedCollection;
 
@@ -376,6 +387,11 @@ export function WebSocketWorkspace({ workspace }: { workspace: ApiWorkspace }) {
   const connected = status === 'connected';
   const composerPayload = composerKind === 'text' ? composerText : composerBase64;
   const savedMessages = request.body.websocketMessages;
+  const daemonProxy =
+    daemon?.phase === 'connected' && daemon.status?.proxyPort
+      ? `${daemon.status.proxyHost || '127.0.0.1'}:${daemon.status.proxyPort}`
+      : null;
+  const lastExchangeId = handshake?.exchangeId ?? null;
 
   const setComposerText = (value: string) => {
     setComposerTextState(value);
@@ -433,10 +449,14 @@ export function WebSocketWorkspace({ workspace }: { workspace: ApiWorkspace }) {
       setSubprotocol(result.subprotocol);
       setHandshake(result);
       setStatus('connected');
+      const routeText =
+        result.route === 'proxy'
+          ? ` · via ${webSocketRouteLabel(result)}`
+          : ` · direct connection${result.fallbackReason ? ` (${result.fallbackReason})` : ''}`;
       appendEntry({
         kind: 'system',
         timestampMs: Date.now(),
-        text: `Connected (HTTP ${result.status})${result.subprotocol ? ` · subprotocol ${result.subprotocol}` : ''}`,
+        text: `Connected (HTTP ${result.status})${result.subprotocol ? ` · subprotocol ${result.subprotocol}` : ''}${routeText}`,
       });
       const pending = pendingEventsRef.current.filter(
         (event) => event.connectionId === result.connectionId,
@@ -710,6 +730,20 @@ export function WebSocketWorkspace({ workspace }: { workspace: ApiWorkspace }) {
             id {connectionId.slice(0, 8)}
           </span>
         ) : null}
+        {handshake ? (
+          <span
+            className="font-mono text-[10px] text-[var(--htk-text-tertiary)]"
+            title={
+              handshake.route === 'proxy'
+                ? `Routed through ${webSocketRouteLabel(handshake)}`
+                : handshake.fallbackReason ?? 'Direct connection without daemon capture'
+            }
+          >
+            {handshake.route === 'proxy'
+              ? `proxy ${handshake.proxyHost}:${handshake.proxyPort}`
+              : 'direct'}
+          </span>
+        ) : null}
         {resolvedUrl && resolvedUrl !== request.url ? (
           <span className="min-w-0 truncate font-mono text-[10px] text-[var(--htk-text-tertiary)]">
             → {resolvedUrl}
@@ -731,6 +765,11 @@ export function WebSocketWorkspace({ workspace }: { workspace: ApiWorkspace }) {
               <div key={index}>{warning}</div>
             ))}
           </Notice>
+        </div>
+      ) : null}
+      {handshake?.route === 'direct' && handshake.fallbackReason ? (
+        <div className="shrink-0 px-3 pt-2">
+          <Notice tone="warn">{handshake.fallbackReason}</Notice>
         </div>
       ) : null}
 
@@ -972,6 +1011,43 @@ export function WebSocketWorkspace({ workspace }: { workspace: ApiWorkspace }) {
       ) : (
         <div className="min-h-0 flex-1 overflow-auto">
           <div className="mx-auto max-w-[720px] space-y-5 p-4">
+            <div className="rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-3">
+              <div className="flex items-center gap-2">
+                <Label>Routing</Label>
+                {daemonProxy ? (
+                  <span className="font-mono text-[10px] text-[var(--htk-signal)]">
+                    daemon proxy {daemonProxy}
+                  </span>
+                ) : (
+                  <span className="font-mono text-[10px] text-[var(--htk-warn)]">
+                    direct fallback
+                  </span>
+                )}
+              </div>
+              <div className="mt-1.5 text-[11px] leading-4 text-[var(--htk-text-secondary)]">
+                {daemonProxy
+                  ? `WebSocket upgrades connect through the daemon proxy at ${daemonProxy}, so they are captured in sessions and matched by proxy rules and WebSocket mocks. wss:// connections trust the daemon CA while TLS verification is enabled.`
+                  : 'The daemon is not connected. Connections fall back to a direct socket and are not captured or matched by proxy rules and mocks.'}
+              </div>
+              {handshake ? (
+                <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-[var(--htk-text-secondary)]">
+                  <span>
+                    Last route: {webSocketRouteLabel(handshake)}
+                    {lastExchangeId ? ` · exchange ${lastExchangeId}` : ''}
+                  </span>
+                  {lastExchangeId && onOpenExchange ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => onOpenExchange(lastExchangeId)}
+                      title="Open this WebSocket exchange in the Session view"
+                    >
+                      <ExternalLink size={11} /> View in session
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
             <div>
               <Label>Subprotocols</Label>
               <div className="mt-1.5">
@@ -1033,7 +1109,8 @@ export function WebSocketWorkspace({ workspace }: { workspace: ApiWorkspace }) {
             <div className="rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-3">
               <Label>What is supported</Label>
               <ul className="mt-1.5 space-y-1 text-[11px] leading-4 text-[var(--htk-text-secondary)]">
-                <li>• Connect and disconnect directly from this workspace (ws:// and wss://).</li>
+                <li>• Connect and disconnect from this workspace (ws:// and wss://) through the daemon proxy when available, with a labelled direct fallback when it is not.</li>
+                <li>• Captured handshake exchanges and WebSocket frames appear in the Session view and respect proxy rules and mocks.</li>
                 <li>• Custom handshake headers and Sec-WebSocket-Protocol negotiation.</li>
                 <li>• Send UTF-8 text or base64-encoded binary messages.</li>
                 <li>• Receive text/binary messages plus ping, pong and close control frames.</li>
@@ -1043,13 +1120,30 @@ export function WebSocketWorkspace({ workspace }: { workspace: ApiWorkspace }) {
 
             {handshake ? (
               <div className="rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-3">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Label>Last handshake</Label>
                   <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
                     HTTP {handshake.status}
                     {handshake.subprotocol ? ` · ${handshake.subprotocol}` : ''}
+                    {` · ${webSocketRouteLabel(handshake)}`}
                   </span>
+                  {lastExchangeId && onOpenExchange ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      className="ml-auto"
+                      onClick={() => onOpenExchange(lastExchangeId)}
+                      title="Open this WebSocket exchange in the Session view"
+                    >
+                      <ExternalLink size={11} /> View in session
+                    </Button>
+                  ) : null}
                 </div>
+                {lastExchangeId ? (
+                  <div className="mt-1 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+                    exchange {lastExchangeId}
+                  </div>
+                ) : null}
                 <div className="mt-2 overflow-hidden rounded border border-[var(--htk-hairline)]">
                   {handshake.responseHeaders.length === 0 ? (
                     <div className="px-2 py-1.5 text-[11px] text-[var(--htk-text-tertiary)]">

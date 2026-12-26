@@ -28,7 +28,7 @@ import {
 import type { HtkGrpcClient } from './grpc';
 import { httpRequest } from './http';
 import { runOAuthLoopbackFlow } from './oauth-loopback';
-import { WebSocketManager } from './websocket';
+import { WebSocketManager, type WebSocketConnectOptions } from './websocket';
 import { awsCredentials } from './aws';
 import { dataDirectory, describeError } from './paths';
 import { openExternalUrl } from './safe-url';
@@ -53,6 +53,46 @@ export interface IpcContext {
   desktop: DesktopShell;
   windows: WindowController;
   buildDaemonState(): Promise<DaemonState>;
+}
+
+function proxyConnectHost(host: string): string {
+  const trimmed = String(host ?? '')
+    .trim()
+    .replace(/^\[|\]$/g, '');
+  if (!trimmed || trimmed === '0.0.0.0' || trimmed === '::') return '127.0.0.1';
+  return trimmed;
+}
+
+async function resolveWebSocketRoute(
+  ctx: IpcContext,
+): Promise<WebSocketConnectOptions> {
+  try {
+    const daemon = await ctx.buildDaemonState();
+    const host = proxyConnectHost(daemon.status?.proxyHost ?? '');
+    const port = daemon.status?.proxyPort ?? 0;
+    if (daemon.phase === 'connected' && host && port > 0) {
+      return {
+        proxy: {
+          host,
+          port,
+          caPath: daemon.status?.caPath,
+        },
+      };
+    }
+    if (daemon.phase !== 'connected') {
+      return {
+        directReason: `Daemon is ${daemon.phase}; connected directly without capture.`,
+      };
+    }
+    const detail = daemon.error ? ` (${daemon.error})` : '';
+    return {
+      directReason: `Daemon proxy address is unavailable${detail}; connected directly without capture.`,
+    };
+  } catch (error) {
+    return {
+      directReason: `Daemon status unavailable (${describeError(error)}); connected directly without capture.`,
+    };
+  }
 }
 
 export function registerIpc(ctx: IpcContext): void {
@@ -303,9 +343,10 @@ export function registerIpc(ctx: IpcContext): void {
   );
   ipcMain.handle(
     'ws:connect',
-    (event, params: WebSocketConnectParams) => {
+    async (event, params: WebSocketConnectParams) => {
       trackWsSender(event.sender);
-      return websocketManager.connect(event.sender, params);
+      const options = await resolveWebSocketRoute(ctx);
+      return websocketManager.connect(event.sender, params, options);
     },
   );
   ipcMain.handle('ws:send', (_event, params: WebSocketSendParams) =>
