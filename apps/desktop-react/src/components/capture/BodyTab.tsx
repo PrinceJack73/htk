@@ -69,8 +69,12 @@ export function BodyTab({
   const contentType = side === 'response' ? responseContentType : requestContentType;
   const contentEncoding = side === 'response' ? responseEncoding : requestEncoding;
 
-  const decodedBytes = useMemo(() => (base64 ? decodeBase64(base64) : null), [base64]);
-  const editBinary = decodedBytes ? !isProbablyText(decodedBytes) : false;
+  // Only decode for the binary-edit guard while actually editing; view mode
+  // lets BodyViewer own the single decoded copy.
+  const editBinary = useMemo(() => {
+    if (mode !== 'edit' || side !== 'response' || !base64) return false;
+    return !isProbablyText(decodeBase64(base64));
+  }, [mode, side, base64]);
 
   useEffect(() => {
     if (mode !== 'edit' || side !== 'response') return;

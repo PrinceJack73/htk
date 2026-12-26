@@ -79,9 +79,29 @@ export function headerValue(headers: Header[], name: string): string {
 
 export function decodeBase64(base64: string): Uint8Array {
   if (!base64) return new Uint8Array();
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  // atob() on a 100 MB+ body creates a second full-size binary string. Decode
+  // clean base64 in chunk-aligned slices instead so huge bodies stay within a
+  // reasonable peak memory budget; whitespace-containing input keeps the
+  // forgiving full atob() path.
+  if (/[\t\n\f\r ]/.test(base64)) {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+  const expected = Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
+  const bytes = new Uint8Array(expected);
+  const chunkChars = 65_536;
+  let written = 0;
+  for (let start = 0; start < base64.length; start += chunkChars) {
+    const binary = atob(base64.slice(start, Math.min(base64.length, start + chunkChars)));
+    for (let i = 0; i < binary.length && written < bytes.length; i += 1) {
+      bytes[written] = binary.charCodeAt(i);
+      written += 1;
+    }
+  }
+  if (written !== expected) return bytes.subarray(0, written);
   return bytes;
 }
 

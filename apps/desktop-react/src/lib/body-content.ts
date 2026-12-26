@@ -19,14 +19,26 @@ export type BodyKind =
   | 'protobuf'
   | 'binary';
 
-export const BODY_HEX_RENDER_LIMIT = 256 * 1024;
-export const BODY_JSON_TREE_LIMIT = 256 * 1024;
-/** Only truly pathological raw bodies are clipped; 1 MB+ bodies render interactively. */
-export const BODY_RAW_RENDER_LIMIT = 128 * 1024 * 1024;
+/**
+ * @deprecated Hex views render full bodies lazily via virtualized rows; there
+ * is no 256 KiB display truncation anymore.
+ */
+export const BODY_HEX_RENDER_LIMIT = Number.POSITIVE_INFINITY;
+/**
+ * @deprecated The JSON tree parses and renders large bodies lazily; there is
+ * no 256 KiB tree limit anymore.
+ */
+export const BODY_JSON_TREE_LIMIT = Number.POSITIVE_INFINITY;
+/**
+ * Memory-exhaustion guard for raw text decoding. 128 MB bodies are well below
+ * this and render interactively through the lazy line source.
+ */
+export const BODY_RAW_RENDER_LIMIT = 1024 * 1024 * 1024;
 export const BODY_MAX_PARTS = 50;
 export const BODY_MAX_GRPC_MESSAGES = 50;
 export const BODY_MAX_JSON_CHILDREN = 200;
-export const BODY_MAX_JSON_DEPTH = 512;
+/** JSON trees expand to any depth; traversal is iterative. */
+export const BODY_MAX_JSON_DEPTH = Number.POSITIVE_INFINITY;
 /**
  * JSON trees expand all nodes by default. Kept for compatibility with callers
  * that referenced the old 1,000-node default cap.
@@ -127,20 +139,28 @@ export function prettyJsonText(text: string): string | null {
 /** Conservative heuristic for whether bytes should be shown as text. */
 export function isProbablyText(bytes: Uint8Array): boolean {
   if (bytes.length === 0) return true;
-  let text: string;
-  try {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch {
-    return false;
-  }
+  // Decode in bounded chunks so large text bodies never allocate a second
+  // full-size string just to sniff their content.
+  const decoder = new TextDecoder('utf-8', { fatal: true });
   let controls = 0;
   let length = 0;
-  for (const char of text) {
-    length += 1;
-    const code = char.codePointAt(0) ?? 0;
-    if (code === 0x00) return false;
-    if (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) controls += 1;
-    else if (code === 0x7f) controls += 1;
+  const chunkSize = 256 * 1024;
+  try {
+    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+      const end = Math.min(bytes.length, offset + chunkSize);
+      const text = decoder.decode(bytes.subarray(offset, end), {
+        stream: end < bytes.length,
+      });
+      for (const char of text) {
+        length += 1;
+        const code = char.codePointAt(0) ?? 0;
+        if (code === 0x00) return false;
+        if (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) controls += 1;
+        else if (code === 0x7f) controls += 1;
+      }
+    }
+  } catch {
+    return false;
   }
   return controls === 0 || controls * 100 <= length * 2;
 }
@@ -148,6 +168,28 @@ export function isProbablyText(bytes: Uint8Array): boolean {
 function sniffBodyKind(bytes: Uint8Array): BodyKind {
   if (bytes.length === 0) return 'text';
   if (!isProbablyText(bytes)) return 'binary';
+  // Cheap byte-prefix check before decoding the whole body: only bodies that
+  // can possibly be a JSON object/array pay for a full text decode here.
+  let start = 0;
+  if (
+    bytes.length >= 3 &&
+    bytes[0] === 0xef &&
+    bytes[1] === 0xbb &&
+    bytes[2] === 0xbf
+  ) {
+    start = 3;
+  }
+  while (
+    start < bytes.length &&
+    (bytes[start] === 0x20 ||
+      bytes[start] === 0x09 ||
+      bytes[start] === 0x0a ||
+      bytes[start] === 0x0d)
+  ) {
+    start += 1;
+  }
+  const first = bytes[start];
+  if (first !== 0x7b && first !== 0x5b) return 'text';
   const text = bytesToText(bytes);
   const candidate = jsonSource(text);
   if (candidate.startsWith('{') || candidate.startsWith('[')) {
@@ -202,6 +244,154 @@ export function hexDump(bytes: Uint8Array, maxBytes = 256 * 1024): string {
     lines.push(`… truncated: showing ${shown} of ${bytes.length} bytes`);
   }
   return lines.join('\n');
+}
+
+export const HEX_ROW_BYTES = 16;
+
+/** Number of 16-byte rows required to display a byte array. */
+export function hexRowCount(byteLength: number): number {
+  if (!Number.isFinite(byteLength) || byteLength <= 0) return 0;
+  return Math.ceil(Math.floor(byteLength) / HEX_ROW_BYTES);
+}
+
+/**
+ * Format a single classic hex-dump row on demand. Virtualized hex views call
+ * this only for visible rows so arbitrarily large bodies stay interactive.
+ */
+export function formatHexRow(bytes: Uint8Array, rowIndex: number): string {
+  if (!Number.isInteger(rowIndex) || rowIndex < 0) return '';
+  const offset = rowIndex * HEX_ROW_BYTES;
+  if (offset >= bytes.length) return '';
+  const end = Math.min(offset + HEX_ROW_BYTES, bytes.length);
+  const slots: string[] = [];
+  let ascii = '';
+  for (let slot = 0; slot < HEX_ROW_BYTES; slot += 1) {
+    const index = offset + slot;
+    if (index < end) {
+      const byte = bytes[index];
+      slots.push(byte.toString(16).padStart(2, '0'));
+      ascii += byte >= 0x20 && byte <= 0x7e ? String.fromCharCode(byte) : '.';
+    } else {
+      slots.push('  ');
+    }
+  }
+  return `${offset.toString(16).padStart(8, '0')}  ${slots.join(' ')}  |${ascii}|`;
+}
+
+/**
+ * Count search matches across virtual hex rows without building the full dump
+ * string. Only rows that can contain the query are scanned; used when search
+ * is active in the hex view.
+ */
+export function countHexSearchMatches(bytes: Uint8Array, query: string): number {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return 0;
+  let count = 0;
+  const rows = hexRowCount(bytes.length);
+  for (let row = 0; row < rows; row += 1) {
+    const text = formatHexRow(bytes, row).toLowerCase();
+    let index = 0;
+    while (index <= text.length) {
+      const found = text.indexOf(needle, index);
+      if (found < 0) break;
+      count += 1;
+      index = found + Math.max(1, needle.length);
+    }
+  }
+  return count;
+}
+
+export const BASE64_ROW_CHARS = 76;
+
+/** Number of fixed-width rows for the virtualized base64 view. */
+export function base64RowCount(length: number, rowChars = BASE64_ROW_CHARS): number {
+  if (!Number.isFinite(length) || length <= 0) return 0;
+  const width = Math.max(1, Math.floor(rowChars));
+  return Math.ceil(Math.floor(length) / width);
+}
+
+/** Extract a single base64 display window without materializing the whole grid. */
+export function base64RowText(
+  base64: string,
+  rowIndex: number,
+  rowChars = BASE64_ROW_CHARS,
+): string {
+  if (!Number.isInteger(rowIndex) || rowIndex < 0) return '';
+  const width = Math.max(1, Math.floor(rowChars));
+  const start = rowIndex * width;
+  if (start >= base64.length) return '';
+  return base64.slice(start, start + width);
+}
+
+/**
+ * Browsers clamp element heights around ~33M CSS pixels, which hex/base64
+ * views of 100 MB+ bodies would otherwise exceed. Scale the scroll offset for
+ * very long fixed-height row lists so every row remains reachable.
+ */
+export const MAX_VIRTUAL_SCROLL_HEIGHT = 16_000_000;
+
+export interface VirtualRowWindow {
+  totalHeight: number;
+  startIndex: number;
+  endIndex: number;
+  offsetY: number;
+}
+
+export function computeVirtualRowWindow(params: {
+  rowCount: number;
+  rowHeight: number;
+  scrollTop: number;
+  viewportHeight: number;
+  overscan?: number;
+  maxScrollHeight?: number;
+}): VirtualRowWindow {
+  const rowCount = Number.isFinite(params.rowCount)
+    ? Math.max(0, Math.floor(params.rowCount))
+    : 0;
+  if (rowCount === 0) {
+    return { totalHeight: 0, startIndex: 0, endIndex: 0, offsetY: 0 };
+  }
+  const rowHeight = Math.max(1, params.rowHeight);
+  const viewportHeight = Math.max(0, Number.isFinite(params.viewportHeight) ? params.viewportHeight : 0);
+  const scrollTop = Math.max(0, Number.isFinite(params.scrollTop) ? params.scrollTop : 0);
+  const overscan = Math.max(
+    0,
+    Math.floor(Number.isFinite(params.overscan) ? (params.overscan ?? 4) : 4),
+  );
+  const naturalHeight = rowCount * rowHeight;
+  const cap = Math.max(
+    rowHeight,
+    params.maxScrollHeight ?? MAX_VIRTUAL_SCROLL_HEIGHT,
+  );
+  const totalHeight = Math.min(naturalHeight, cap);
+  const scaled = naturalHeight > totalHeight;
+  const visibleRows = Math.max(1, Math.ceil(viewportHeight / rowHeight));
+  let firstIndex: number;
+  if (!scaled) {
+    firstIndex = Math.min(
+      rowCount - 1,
+      Math.max(0, Math.floor(scrollTop / rowHeight)),
+    );
+  } else {
+    const maxScrollTop = Math.max(0, totalHeight - viewportHeight);
+    const ratio = maxScrollTop > 0 ? Math.min(1, scrollTop / maxScrollTop) : 0;
+    const maxFirst = Math.max(0, rowCount - visibleRows);
+    firstIndex = Math.round(ratio * maxFirst);
+  }
+  const startIndex = Math.max(0, firstIndex - overscan);
+  const endIndex = Math.min(rowCount, firstIndex + visibleRows + overscan);
+  let offsetY: number;
+  if (!scaled) {
+    offsetY = startIndex * rowHeight;
+  } else {
+    const windowHeight = (endIndex - startIndex) * rowHeight;
+    const maxOffset = Math.max(0, totalHeight - windowHeight);
+    offsetY = Math.min(
+      maxOffset,
+      Math.max(0, scrollTop - (firstIndex - startIndex) * rowHeight),
+    );
+  }
+  return { totalHeight, startIndex, endIndex, offsetY };
 }
 
 // ---------------------------------------------------------------------------
@@ -1092,30 +1282,87 @@ export type JsonTreeRow =
   | { kind: 'more'; depth: number; hidden: number }
   | { kind: 'close'; depth: number; text: string };
 
+export interface JsonTreeOptions {
+  maxChildren?: number;
+  maxDepth?: number;
+}
+
+function jsonCollectionShape(node: unknown): {
+  isMap: boolean;
+  isList: boolean;
+  length: number;
+  entries?: [string, unknown][];
+} {
+  const isMap = node !== null && typeof node === 'object' && !Array.isArray(node);
+  const isList = Array.isArray(node);
+  if (isMap) {
+    const entries = Object.entries(node as Record<string, unknown>);
+    return { isMap, isList, length: entries.length, entries };
+  }
+  if (isList) return { isMap, isList, length: (node as unknown[]).length };
+  return { isMap, isList, length: 0 };
+}
+
+function clampChildCount(length: number, maxChildren: number): number {
+  if (!Number.isFinite(length) || length <= 0) return 0;
+  const cap = Number.isFinite(maxChildren) ? Math.floor(maxChildren) : length;
+  return Math.max(0, Math.min(length, cap));
+}
+
+/**
+ * Iteratively flatten a JSON tree for callers that need the full row list.
+ * Traversal uses an explicit stack so arbitrarily deep JSON expands without
+ * recursion limits; cyclic object graphs stop expanding at the repeated node.
+ */
 export function flattenJsonTree(
   value: unknown,
   expanded: Set<string>,
-  options: { maxChildren?: number; maxDepth?: number } = {},
+  options: JsonTreeOptions = {},
 ): JsonTreeRow[] {
   const maxChildren = options.maxChildren ?? Number.POSITIVE_INFINITY;
   const maxDepth = options.maxDepth ?? BODY_MAX_JSON_DEPTH;
   const rows: JsonTreeRow[] = [];
-  const visit = (
-    node: unknown,
-    id: string,
-    path: string,
-    depth: number,
-    label: string | null,
-  ) => {
-    const isMap = node !== null && typeof node === 'object' && !Array.isArray(node);
-    const isList = Array.isArray(node);
-    const length = isMap
-      ? Object.keys(node as Record<string, unknown>).length
-      : isList
-        ? (node as unknown[]).length
-        : 0;
+  type FlattenTask =
+    | {
+        task: 'visit';
+        node: unknown;
+        id: string;
+        path: string;
+        depth: number;
+        label: string | null;
+      }
+    | { task: 'exit'; node: object }
+    | { task: 'more'; depth: number; hidden: number }
+    | { task: 'close'; depth: number; text: string };
+  const stack: FlattenTask[] = [
+    { task: 'visit', node: value, id: 'root', path: 'root', depth: 0, label: null },
+  ];
+  const active = new WeakSet<object>();
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (current.task === 'exit') {
+      active.delete(current.node);
+      continue;
+    }
+    if (current.task === 'more') {
+      rows.push({ kind: 'more', depth: current.depth, hidden: current.hidden });
+      continue;
+    }
+    if (current.task === 'close') {
+      rows.push({ kind: 'close', depth: current.depth, text: current.text });
+      continue;
+    }
+    const { node, id, path, depth, label } = current;
+    const shape = jsonCollectionShape(node);
+    const isCollection = shape.isMap || shape.isList;
     const isExpanded = expanded.has(id);
-    const canExpand = (isMap || isList) && length > 0 && depth < maxDepth;
+    const cyclic =
+      isCollection &&
+      node !== null &&
+      typeof node === 'object' &&
+      active.has(node as object);
+    const canExpand =
+      isCollection && shape.length > 0 && depth < maxDepth && !cyclic;
     rows.push({
       kind: 'node',
       depth,
@@ -1123,30 +1370,47 @@ export function flattenJsonTree(
       path,
       value: node,
       label,
-      length,
+      length: shape.length,
       canExpand,
       expanded: isExpanded,
     });
-    if (!canExpand || !isExpanded) return;
-    const shown = Math.min(length, maxChildren);
-    let index = 0;
-    if (isMap) {
-      for (const [key, child] of Object.entries(node as Record<string, unknown>)) {
-        if (index >= shown) break;
-        visit(child, `${id}|k${key.length}:${key}`, `${path}/${key}`, depth + 1, key);
-        index += 1;
+    if (!canExpand || !isExpanded || node === null || typeof node !== 'object') continue;
+    const shown = clampChildCount(shape.length, maxChildren);
+    const objectNode = node as object;
+    active.add(objectNode);
+    stack.push({ task: 'close', depth: depth + 1, text: shape.isMap ? '}' : ']' });
+    if (shape.length > shown) {
+      stack.push({ task: 'more', depth: depth + 1, hidden: shape.length - shown });
+    }
+    stack.push({ task: 'exit', node: objectNode });
+    if (shape.isMap) {
+      const entries = shape.entries ?? Object.entries(node as Record<string, unknown>);
+      for (let index = shown - 1; index >= 0; index -= 1) {
+        const [key, child] = entries[index];
+        stack.push({
+          task: 'visit',
+          node: child,
+          id: `${id}|k${key.length}:${key}`,
+          path: `${path}/${key}`,
+          depth: depth + 1,
+          label: key,
+        });
       }
-    } else if (isList) {
+    } else {
       const list = node as unknown[];
-      for (let i = 0; i < list.length && i < shown; i += 1) {
-        const key = String(i);
-        visit(list[i], `${id}|i${key.length}:${key}`, `${path}/${key}`, depth + 1, key);
+      for (let index = shown - 1; index >= 0; index -= 1) {
+        const key = String(index);
+        stack.push({
+          task: 'visit',
+          node: list[index],
+          id: `${id}|i${key.length}:${key}`,
+          path: `${path}/${key}`,
+          depth: depth + 1,
+          label: key,
+        });
       }
     }
-    if (length > shown) rows.push({ kind: 'more', depth: depth + 1, hidden: length - shown });
-    rows.push({ kind: 'close', depth: depth + 1, text: isMap ? '}' : ']' });
-  };
-  visit(value, 'root', 'root', 0, null);
+  }
   return rows;
 }
 
@@ -1157,7 +1421,7 @@ export interface JsonTreeExpansion {
 }
 
 /**
- * Collect expandable JSON node ids in tree traversal order.
+ * Collect expandable JSON node ids in tree traversal order (iteratively).
  * Pass maxNodes to cap the initial default expansion for very large bodies;
  * total still reports all expandable nodes so callers can show how many exist.
  */
@@ -1170,35 +1434,393 @@ export function collectJsonTreeExpansion(
   const maxNodes = options.maxNodes ?? Number.POSITIVE_INFINITY;
   const ids = new Set<string>();
   let total = 0;
-  const visit = (node: unknown, id: string, depth: number) => {
-    const isMap = node !== null && typeof node === 'object' && !Array.isArray(node);
-    const isList = Array.isArray(node);
-    const length = isMap
-      ? Object.keys(node as Record<string, unknown>).length
-      : isList
-        ? (node as unknown[]).length
-        : 0;
-    if (!(isMap || isList) || length === 0 || depth >= maxDepth) return;
+  type CollectTask =
+    | { task: 'visit'; node: unknown; id: string; depth: number }
+    | { task: 'exit'; node: object };
+  const stack: CollectTask[] = [{ task: 'visit', node: value, id: 'root', depth: 0 }];
+  const active = new WeakSet<object>();
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (current.task === 'exit') {
+      active.delete(current.node);
+      continue;
+    }
+    const { node, id, depth } = current;
+    const shape = jsonCollectionShape(node);
+    if (
+      !(shape.isMap || shape.isList) ||
+      shape.length === 0 ||
+      depth >= maxDepth ||
+      (node !== null &&
+        typeof node === 'object' &&
+        active.has(node as object))
+    ) {
+      continue;
+    }
     total += 1;
     if (ids.size < maxNodes) ids.add(id);
-    const shown = Math.min(length, maxChildren);
-    if (isMap) {
-      let index = 0;
-      for (const [key, child] of Object.entries(node as Record<string, unknown>)) {
-        if (index >= shown) break;
-        visit(child, `${id}|k${key.length}:${key}`, depth + 1);
-        index += 1;
+    if (node === null || typeof node !== 'object') continue;
+    const shown = clampChildCount(shape.length, maxChildren);
+    const objectNode = node as object;
+    active.add(objectNode);
+    stack.push({ task: 'exit', node: objectNode });
+    if (shape.isMap) {
+      const entries = shape.entries ?? Object.entries(node as Record<string, unknown>);
+      for (let index = shown - 1; index >= 0; index -= 1) {
+        const [key, child] = entries[index];
+        stack.push({
+          task: 'visit',
+          node: child,
+          id: `${id}|k${key.length}:${key}`,
+          depth: depth + 1,
+        });
       }
-    } else if (isList) {
+    } else {
       const list = node as unknown[];
-      for (let index = 0; index < shown; index += 1) {
+      for (let index = shown - 1; index >= 0; index -= 1) {
         const key = String(index);
-        visit(list[index], `${id}|i${key.length}:${key}`, depth + 1);
+        stack.push({
+          task: 'visit',
+          node: list[index],
+          id: `${id}|i${key.length}:${key}`,
+          depth: depth + 1,
+        });
       }
     }
-  };
-  visit(value, 'root', 0);
+  }
   return { ids, total, truncated: total > ids.size };
+}
+
+export interface JsonTreeModel extends JsonTreeOptions {
+  /** Total visible virtual rows for the current expansion state. */
+  readonly rowCount: number;
+  /** Visible tree-node rows (excludes close/more marker rows). */
+  readonly visibleNodeCount: number;
+  isExpanded(id: string): boolean;
+  toggle(id: string): boolean;
+  expandAll(): void;
+  collapseAll(): void;
+  setExpanded(ids: Iterable<string>): void;
+  rowAt(index: number): JsonTreeRow | undefined;
+  /** Materialize only the requested virtual row window. */
+  rows(start: number, end?: number): JsonTreeRow[];
+}
+
+interface JsonModelNode {
+  id: string;
+  path: string;
+  label: string | null;
+  depth: number;
+  value: unknown;
+  parentId: string | null;
+  isMap: boolean;
+  isList: boolean;
+  length: number;
+  keys?: string[];
+  canExpand: boolean;
+  visibleRows: number | undefined;
+  visibleNodes: number | undefined;
+}
+
+/**
+ * Lazy virtualized JSON tree model.
+ *
+ * Structural node records are cached once and only the child edges and rows
+ * needed to render the current viewport window are materialized. Expanding or
+ * collapsing a node invalidates just that node and its ancestors, so toggles
+ * in 20k+ node trees do not allocate/rebuild the full flat row list.
+ */
+export function createJsonTreeModel(
+  value: unknown,
+  expanded: Iterable<string> = [],
+  options: JsonTreeOptions = {},
+): JsonTreeModel {
+  const maxChildren = options.maxChildren ?? Number.POSITIVE_INFINITY;
+  const maxDepth = options.maxDepth ?? BODY_MAX_JSON_DEPTH;
+  const nodes = new Map<string, JsonModelNode>();
+  let expandedIds = new Set<string>(expanded);
+
+  const createNode = (
+    nodeValue: unknown,
+    id: string,
+    path: string,
+    label: string | null,
+    depth: number,
+    parentId: string | null,
+  ): JsonModelNode => {
+    const isMap =
+      nodeValue !== null && typeof nodeValue === 'object' && !Array.isArray(nodeValue);
+    const isList = Array.isArray(nodeValue);
+    let keys: string[] | undefined;
+    let length = 0;
+    if (isMap) {
+      keys = Object.keys(nodeValue as Record<string, unknown>);
+      length = keys.length;
+    } else if (isList) {
+      length = (nodeValue as unknown[]).length;
+    }
+    let cyclic = false;
+    if ((isMap || isList) && nodeValue !== null && typeof nodeValue === 'object') {
+      let ancestorId = parentId;
+      while (ancestorId !== null) {
+        const ancestor = nodes.get(ancestorId);
+        if (!ancestor) break;
+        if (ancestor.value === nodeValue) {
+          cyclic = true;
+          break;
+        }
+        ancestorId = ancestor.parentId;
+      }
+    }
+    const node: JsonModelNode = {
+      id,
+      path,
+      label,
+      depth,
+      value: nodeValue,
+      parentId,
+      isMap,
+      isList,
+      length,
+      keys,
+      canExpand: (isMap || isList) && length > 0 && depth < maxDepth && !cyclic,
+      visibleRows: undefined,
+      visibleNodes: undefined,
+    };
+    nodes.set(id, node);
+    return node;
+  };
+
+  const root = createNode(value, 'root', 'root', null, 0, null);
+
+  const shownChildren = (node: JsonModelNode): number => {
+    if (!node.canExpand) return 0;
+    return clampChildCount(node.length, maxChildren);
+  };
+
+  const childAt = (node: JsonModelNode, index: number): JsonModelNode => {
+    if (node.isMap) {
+      const keys = node.keys ?? Object.keys(node.value as Record<string, unknown>);
+      node.keys = keys;
+      const key = keys[index];
+      const id = `${node.id}|k${key.length}:${key}`;
+      const existing = nodes.get(id);
+      if (existing) return existing;
+      return createNode(
+        (node.value as Record<string, unknown>)[key],
+        id,
+        `${node.path}/${key}`,
+        key,
+        node.depth + 1,
+        node.id,
+      );
+    }
+    const key = String(index);
+    const id = `${node.id}|i${key.length}:${key}`;
+    const existing = nodes.get(id);
+    if (existing) return existing;
+    return createNode(
+      (node.value as unknown[])[index],
+      id,
+      `${node.path}/${key}`,
+      key,
+      node.depth + 1,
+      node.id,
+    );
+  };
+
+  const ensureStats = (start: JsonModelNode): void => {
+    if (start.visibleRows !== undefined && start.visibleNodes !== undefined) return;
+    interface StatsFrame {
+      node: JsonModelNode;
+      entered: boolean;
+      shown: number;
+      nextChild: number;
+      sumRows: number;
+      sumNodes: number;
+    }
+    const stack: StatsFrame[] = [
+      { node: start, entered: false, shown: 0, nextChild: 0, sumRows: 0, sumNodes: 0 },
+    ];
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1];
+      const node = frame.node;
+      if (!frame.entered) {
+        if (node.visibleRows !== undefined && node.visibleNodes !== undefined) {
+          stack.pop();
+          continue;
+        }
+        if (!node.canExpand || !expandedIds.has(node.id)) {
+          node.visibleRows = 1;
+          node.visibleNodes = 1;
+          stack.pop();
+          continue;
+        }
+        frame.entered = true;
+        frame.shown = shownChildren(node);
+      }
+      if (frame.nextChild < frame.shown) {
+        const child = childAt(node, frame.nextChild);
+        if (child.visibleRows === undefined || child.visibleNodes === undefined) {
+          stack.push({
+            node: child,
+            entered: false,
+            shown: 0,
+            nextChild: 0,
+            sumRows: 0,
+            sumNodes: 0,
+          });
+          continue;
+        }
+        frame.sumRows += child.visibleRows;
+        frame.sumNodes += child.visibleNodes;
+        frame.nextChild += 1;
+        continue;
+      }
+      const moreRows = node.length > frame.shown ? 1 : 0;
+      node.visibleRows = 1 + frame.sumRows + moreRows + 1;
+      node.visibleNodes = 1 + frame.sumNodes;
+      stack.pop();
+    }
+  };
+
+  const invalidateAncestors = (id: string): void => {
+    let current = nodes.get(id);
+    while (current) {
+      current.visibleRows = undefined;
+      current.visibleNodes = undefined;
+      current = current.parentId === null ? undefined : nodes.get(current.parentId);
+    }
+  };
+
+  const resetAllStats = (): void => {
+    for (const node of nodes.values()) {
+      node.visibleRows = undefined;
+      node.visibleNodes = undefined;
+    }
+  };
+
+  const rowForNode = (node: JsonModelNode): JsonTreeRow => ({
+    kind: 'node',
+    depth: node.depth,
+    id: node.id,
+    path: node.path,
+    value: node.value,
+    label: node.label,
+    length: node.length,
+    canExpand: node.canExpand,
+    expanded: expandedIds.has(node.id),
+  });
+
+  const rowAt = (index: number): JsonTreeRow | undefined => {
+    ensureStats(root);
+    const total = root.visibleRows ?? 1;
+    if (!Number.isInteger(index) || index < 0 || index >= total) return undefined;
+    let node = root;
+    let local = index;
+    while (true) {
+      if (local === 0) return rowForNode(node);
+      local -= 1;
+      if (!node.canExpand || !expandedIds.has(node.id)) return undefined;
+      const shown = shownChildren(node);
+      let descended = false;
+      for (let childIndex = 0; childIndex < shown; childIndex += 1) {
+        const child = childAt(node, childIndex);
+        ensureStats(child);
+        const childRows = child.visibleRows ?? 1;
+        if (local < childRows) {
+          node = child;
+          descended = true;
+          break;
+        }
+        local -= childRows;
+      }
+      if (descended) continue;
+      if (node.length > shown) {
+        if (local === 0) {
+          return { kind: 'more', depth: node.depth + 1, hidden: node.length - shown };
+        }
+        local -= 1;
+      }
+      if (local === 0) {
+        return {
+          kind: 'close',
+          depth: node.depth + 1,
+          text: node.isMap ? '}' : ']',
+        };
+      }
+      return undefined;
+    }
+  };
+
+  return {
+    maxChildren,
+    maxDepth,
+    get rowCount() {
+      ensureStats(root);
+      return root.visibleRows ?? 1;
+    },
+    get visibleNodeCount() {
+      ensureStats(root);
+      return root.visibleNodes ?? 1;
+    },
+    isExpanded(id: string) {
+      return expandedIds.has(id);
+    },
+    toggle(id: string) {
+      const nowExpanded = !expandedIds.has(id);
+      if (nowExpanded) expandedIds.add(id);
+      else expandedIds.delete(id);
+      invalidateAncestors(id);
+      return nowExpanded;
+    },
+    expandAll() {
+      const all = collectJsonTreeExpansion(value, { maxChildren, maxDepth });
+      expandedIds = new Set(all.ids);
+      resetAllStats();
+    },
+    collapseAll() {
+      expandedIds = new Set();
+      resetAllStats();
+    },
+    setExpanded(ids: Iterable<string>) {
+      const next = new Set(ids);
+      for (const id of next) {
+        if (!expandedIds.has(id)) invalidateAncestors(id);
+      }
+      for (const id of expandedIds) {
+        if (!next.has(id)) invalidateAncestors(id);
+      }
+      expandedIds = next;
+    },
+    rowAt,
+    rows(start: number, end?: number) {
+      ensureStats(root);
+      const total = root.visibleRows ?? 1;
+      const from = Math.max(0, Math.floor(Number.isFinite(start) ? start : 0));
+      const to = Math.max(
+        from,
+        Math.min(total, Math.floor(end === undefined || !Number.isFinite(end) ? total : end)),
+      );
+      const out: JsonTreeRow[] = [];
+      for (let index = from; index < to; index += 1) {
+        const row = rowAt(index);
+        if (row) out.push(row);
+      }
+      return out;
+    },
+  };
+}
+
+/** Convenience helper that materializes only a visible window of tree rows. */
+export function flattenJsonTreeWindow(
+  value: unknown,
+  expanded: Iterable<string>,
+  start: number,
+  end?: number,
+  options: JsonTreeOptions = {},
+): JsonTreeRow[] {
+  return createJsonTreeModel(value, expanded, options).rows(start, end);
 }
 
 export function jsonTypeName(value: unknown): string {

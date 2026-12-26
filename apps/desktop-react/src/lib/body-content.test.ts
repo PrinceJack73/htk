@@ -1,12 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BODY_HEX_RENDER_LIMIT,
   BODY_JSON_TREE_DEFAULT_NODE_LIMIT,
+  BODY_JSON_TREE_LIMIT,
+  BODY_RAW_RENDER_LIMIT,
+  base64RowCount,
+  base64RowText,
   collectJsonTreeExpansion,
+  computeVirtualRowWindow,
+  countHexSearchMatches,
+  createJsonTreeModel,
   decodeGrpcBody,
   decodeProtobuf,
   detectBodyKind,
   flattenJsonTree,
+  flattenJsonTreeWindow,
+  formatHexRow,
   hexDump,
+  hexRowCount,
   imageDimensions,
   imageExtension,
   isProbablyText,
@@ -134,12 +145,178 @@ describe('JSON helpers', () => {
     expect(deepExpansion.ids.size).toBe(101);
     expect(deepExpansion.truncated).toBe(false);
   });
+
+  it('parses and lazily windows JSON bodies larger than 256 KiB', () => {
+    expect(BODY_JSON_TREE_LIMIT).toBeGreaterThan(256 * 1024);
+    const payload = {
+      items: Array.from({ length: 6_000 }, (_, index) => ({
+        id: index,
+        label: `item-${index}`,
+        active: index % 2 === 0,
+      })),
+    };
+    const text = JSON.stringify(payload);
+    expect(text.length).toBeGreaterThan(256 * 1024);
+    const parsed = tryDecodeJson(text);
+    expect(parsed.valid).toBe(true);
+    const expansion = collectJsonTreeExpansion(parsed.value);
+    expect(expansion.total).toBeGreaterThan(6_000);
+    expect(expansion.truncated).toBe(false);
+
+    const full = flattenJsonTree(parsed.value, expansion.ids);
+    const model = createJsonTreeModel(parsed.value, expansion.ids);
+    expect(model.rowCount).toBe(full.length);
+    expect(model.visibleNodeCount).toBe(
+      full.reduce((count, row) => count + (row.kind === 'node' ? 1 : 0), 0),
+    );
+    const window = model.rows(15_000, 15_030);
+    expect(window).toHaveLength(30);
+    expect(window).toEqual(full.slice(15_000, 15_030));
+    expect(flattenJsonTreeWindow(parsed.value, expansion.ids, 0, 5)).toEqual(
+      full.slice(0, 5),
+    );
+
+    // Toggling a node updates only the model's incremental visible counts.
+    const target = full.find(
+      (row) => row.kind === 'node' && row.path === 'root/items/100',
+    );
+    expect(target).toBeTruthy();
+    if (target && target.kind === 'node') {
+      const before = model.rowCount;
+      expect(model.toggle(target.id)).toBe(false);
+      expect(model.rowCount).toBeLessThan(before);
+      expect(model.rowAt(model.rowCount - 1)?.kind).toBe('close');
+      expect(model.toggle(target.id)).toBe(true);
+      expect(model.rowCount).toBe(before);
+    }
+    model.collapseAll();
+    expect(model.rowCount).toBe(1);
+    expect(model.visibleNodeCount).toBe(1);
+    model.expandAll();
+    expect(model.rowCount).toBe(full.length);
+  });
+
+  it('expands JSON deeper than the old 512-level cutoff iteratively', () => {
+    const depth = 800;
+    let deep: unknown = { leaf: true };
+    for (let level = 0; level < depth; level += 1) {
+      deep = { next: deep };
+    }
+    const expansion = collectJsonTreeExpansion(deep);
+    expect(expansion.total).toBe(depth + 1);
+    expect(expansion.ids.size).toBe(depth + 1);
+    expect(expansion.truncated).toBe(false);
+    const rows = flattenJsonTree(deep, expansion.ids);
+    expect(Math.max(...rows.map((row) => row.depth))).toBe(depth + 1);
+    expect(
+      rows.some(
+        (row) => row.kind === 'node' && row.depth === depth && row.canExpand,
+      ),
+    ).toBe(true);
+
+    const model = createJsonTreeModel(deep, expansion.ids);
+    expect(model.rowCount).toBe(rows.length);
+    expect(model.rowAt(rows.length - 1)?.kind).toBe('close');
+    expect(model.rows(500, 510)).toEqual(rows.slice(500, 510));
+
+    // Deep JSON parsed through tryDecodeJson also flows through iterative helpers.
+    const nestedText = `${'['.repeat(600)}0${']'.repeat(600)}`;
+    const parsed = tryDecodeJson(nestedText);
+    expect(parsed.valid).toBe(true);
+    const parsedExpansion = collectJsonTreeExpansion(parsed.value);
+    expect(parsedExpansion.total).toBeGreaterThan(512);
+    const parsedModel = createJsonTreeModel(parsed.value, parsedExpansion.ids);
+    expect(parsedModel.rowCount).toBeGreaterThan(512);
+  });
+
+  it('stops expanding cyclic object graphs instead of recursing forever', () => {
+    const cyclic: Record<string, unknown> = { a: 1 };
+    cyclic.self = cyclic;
+    const expanded = new Set(['root', 'root|k4:self']);
+    const rows = flattenJsonTree(cyclic, expanded);
+    const selfNode = rows.find(
+      (row) => row.kind === 'node' && row.path === 'root/self',
+    );
+    expect(selfNode).toBeTruthy();
+    if (selfNode && selfNode.kind === 'node') {
+      expect(selfNode.canExpand).toBe(false);
+    }
+    const model = createJsonTreeModel(cyclic, expanded);
+    expect(model.rowCount).toBe(rows.length);
+    expect(model.rowAt(model.rowCount - 2)?.kind).toBe('node');
+  });
+});
+
+describe('virtual hex and base64 rows', () => {
+  it('formats hex rows lazily and matches the full dump', () => {
+    const bytes = Uint8Array.from({ length: 35 }, (_, index) => index);
+    expect(BODY_HEX_RENDER_LIMIT).toBeGreaterThan(256 * 1024);
+    expect(hexRowCount(0)).toBe(0);
+    expect(hexRowCount(1)).toBe(1);
+    expect(hexRowCount(bytes.length)).toBe(3);
+    const dump = hexDump(bytes, 32).split('\n');
+    expect(formatHexRow(bytes, 0)).toBe(dump[0]);
+    expect(formatHexRow(bytes, 1)).toBe(dump[1]);
+    expect(formatHexRow(bytes, 2)).toContain('00000020');
+    expect(formatHexRow(bytes, 3)).toBe('');
+    expect(countHexSearchMatches(bytes, '0a 0b')).toBe(1);
+  });
+
+  it('slices base64 display windows without materializing all rows', () => {
+    const base64 = 'A'.repeat(200);
+    expect(base64RowCount(0)).toBe(0);
+    expect(base64RowCount(base64.length, 76)).toBe(3);
+    expect(base64RowText(base64, 0, 76)).toHaveLength(76);
+    expect(base64RowText(base64, 2, 76)).toHaveLength(48);
+    expect(base64RowText(base64, 3, 76)).toBe('');
+  });
+
+  it('virtualizes fixed row windows and scales huge scroll heights', () => {
+    const small = computeVirtualRowWindow({
+      rowCount: 1_000,
+      rowHeight: 20,
+      scrollTop: 400,
+      viewportHeight: 200,
+      overscan: 2,
+    });
+    expect(small.totalHeight).toBe(20_000);
+    expect(small.startIndex).toBe(18);
+    expect(small.endIndex).toBe(32);
+    expect(small.offsetY).toBe(360);
+
+    // Eight million hex rows exceed browser element-height limits; the
+    // scaled layout still reaches the final row while keeping the spacer safe.
+    const hugeCount = 8_000_000;
+    const top = computeVirtualRowWindow({
+      rowCount: hugeCount,
+      rowHeight: 20,
+      scrollTop: 0,
+      viewportHeight: 600,
+      overscan: 4,
+    });
+    expect(top.totalHeight).toBeLessThanOrEqual(16_000_000);
+    expect(top.startIndex).toBe(0);
+    const bottom = computeVirtualRowWindow({
+      rowCount: hugeCount,
+      rowHeight: 20,
+      scrollTop: top.totalHeight - 600,
+      viewportHeight: 600,
+      overscan: 4,
+    });
+    expect(bottom.endIndex).toBe(hugeCount);
+    expect(bottom.startIndex).toBeLessThan(hugeCount);
+    expect(bottom.offsetY).toBeGreaterThanOrEqual(0);
+  });
 });
 
 describe('text and form bodies', () => {
   it('detects text vs binary', () => {
     expect(isProbablyText(utf8ToBytes('hello\nworld'))).toBe(true);
     expect(isProbablyText(new Uint8Array([0xff, 0xfe, 0x00]))).toBe(false);
+    // Chunked UTF-8 sniffing handles multi-byte characters across chunk edges.
+    expect(isProbablyText(utf8ToBytes('é'.repeat(200_000)))).toBe(true);
+    expect(isProbablyText(new Uint8Array([0x61, 0x00, 0x62]))).toBe(false);
+    expect(BODY_RAW_RENDER_LIMIT).toBeGreaterThan(128 * 1024 * 1024);
   });
 
   it('parses urlencoded forms', () => {
