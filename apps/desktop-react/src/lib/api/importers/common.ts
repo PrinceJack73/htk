@@ -135,6 +135,9 @@ export function bodyNone(): RequestBodyModel {
     graphqlVariables: '',
     persistedQueryId: '',
     operationName: '',
+    graphqlIncremental: false,
+    graphqlSubscriptionTransport: 'auto',
+    graphqlSseMethod: 'auto',
     grpcMode: 'unary',
     grpcSchemaName: '',
     grpcSchemaText: '',
@@ -338,7 +341,13 @@ export function bodyMultipart(fields: MultipartFieldModel[]): RequestBodyModel {
 export function bodyGraphql(
   query: string,
   variables = '',
-  options?: { operationName?: string; persistedQueryId?: string },
+  options?: {
+    operationName?: string;
+    persistedQueryId?: string;
+    graphqlIncremental?: boolean;
+    graphqlSubscriptionTransport?: RequestBodyModel['graphqlSubscriptionTransport'];
+    graphqlSseMethod?: RequestBodyModel['graphqlSseMethod'];
+  },
 ): RequestBodyModel {
   return {
     ...bodyNone(),
@@ -347,6 +356,10 @@ export function bodyGraphql(
     graphqlVariables: variables,
     operationName: options?.operationName ?? '',
     persistedQueryId: options?.persistedQueryId ?? '',
+    graphqlIncremental: options?.graphqlIncremental ?? false,
+    graphqlSubscriptionTransport:
+      options?.graphqlSubscriptionTransport ?? 'auto',
+    graphqlSseMethod: options?.graphqlSseMethod ?? 'auto',
   };
 }
 

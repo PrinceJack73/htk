@@ -25,6 +25,8 @@ import type {
   SocketIoConnectParams,
   SocketIoEmitParams,
   StreamEventsParams,
+  StreamHttpEventRow,
+  StreamHttpStartParams,
   TrayStatus,
   MqttEventRow,
   SocketIoEventRow,
@@ -170,6 +172,14 @@ const bridge: HtkBridge = {
     request: (params: HttpRequestParams) =>
       ipcRenderer.invoke('http:request', params),
     cancel: (requestId: string) => ipcRenderer.invoke('http:cancel', requestId),
+  },
+  httpStream: {
+    start: (params: StreamHttpStartParams) =>
+      ipcRenderer.invoke('http-stream:start', params),
+    cancel: (streamId: string) =>
+      ipcRenderer.invoke('http-stream:cancel', streamId),
+    onEvent: (callback: (event: StreamHttpEventRow) => void) =>
+      subscription('http-stream:event', callback),
   },
   oauth: {
     authorizeLoopback: (params: OAuthLoopbackParams) =>

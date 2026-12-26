@@ -49,6 +49,7 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
     () => (response && request ? apiResponseSizes(request, response) : null),
     [request, response],
   );
+  const incremental = workspace.graphqlIncremental;
   const contentType = response ? headerValue(response.headers, 'content-type') : '';
   const isBinary = useMemo(
     () => (response ? looksBinary(decodeBase64(response.bodyBase64)) : false),
@@ -216,7 +217,7 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
         </div>
       ) : null}
 
-      {workspace.sending ? (
+      {workspace.sending && !(response && incremental) ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-2 text-[12px] text-[var(--htk-text-secondary)]">
           <div>{workspace.cancelling ? 'Cancelling…' : 'Sending…'}</div>
           <Button
@@ -229,7 +230,7 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
             Cancel request
           </Button>
         </div>
-      ) : workspace.sendCancelled ? (
+      ) : workspace.sendCancelled && !(response && incremental) ? (
         <div className="flex-1 overflow-auto p-3">
           <Notice tone="warn">
             Request cancelled. Any active script and nested requests were stopped.
@@ -253,6 +254,74 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
           {response.error ? (
             <div className="shrink-0 border-b border-[color-mix(in_srgb,var(--htk-danger)_35%,transparent)] bg-[color-mix(in_srgb,var(--htk-danger)_8%,transparent)] px-3 py-1.5 font-mono text-[11px] text-[var(--htk-danger)]">
               {response.error}
+            </div>
+          ) : null}
+          {request?.body.mode === 'graphql' && incremental ? (
+            <div className="flex shrink-0 items-center gap-2 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3 py-1.5">
+              {incremental.active ? (
+                <span className="h-3 w-3 shrink-0 animate-spin rounded-full border border-[var(--htk-hairline)] border-t-[var(--htk-signal)]" />
+              ) : (
+                <span
+                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                  style={{
+                    backgroundColor: incremental.cancelled
+                      ? 'var(--htk-warn)'
+                      : 'var(--htk-signal)',
+                  }}
+                />
+              )}
+              <span className="shrink-0 text-[11px] font-medium text-[var(--htk-text-primary)]">
+                {incremental.active
+                  ? incremental.hasNext
+                    ? 'Streaming incremental GraphQL response'
+                    : 'Finishing incremental GraphQL response'
+                  : incremental.cancelled
+                    ? 'Incremental stream cancelled'
+                    : response.error
+                      ? 'Incremental GraphQL response failed'
+                      : 'Incremental GraphQL response complete'}
+              </span>
+              <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-[var(--htk-text-secondary)]">
+                {incremental.transport === 'multipart'
+                  ? 'multipart/mixed'
+                  : incremental.transport === 'sse'
+                    ? 'text/event-stream'
+                    : 'JSON'}{' '}
+                · {incremental.patchCount} patch
+                {incremental.patchCount === 1 ? '' : 'es'}
+                {incremental.hasNext ? ' · hasNext' : ''}
+                {incremental.labels.length > 0
+                  ? ` · labels: ${incremental.labels.join(', ')}`
+                  : ''}
+                {incremental.errorCount > 0
+                  ? ` · ${incremental.errorCount} error${incremental.errorCount === 1 ? '' : 's'}`
+                  : ''}
+                {incremental.malformedCount > 0
+                  ? ` · ${incremental.malformedCount} malformed frame${incremental.malformedCount === 1 ? '' : 's'}`
+                  : ''}
+                {incremental.route
+                  ? ` · ${incremental.route === 'proxy' ? 'daemon proxy' : 'direct'}`
+                  : ''}
+              </span>
+              {incremental.lastWarning ? (
+                <span
+                  className="max-w-[220px] shrink-0 truncate font-mono text-[10px] text-[var(--htk-warn)]"
+                  title={incremental.lastWarning}
+                >
+                  {incremental.lastWarning}
+                </span>
+              ) : null}
+              {incremental.active ? (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={workspace.cancelling}
+                  onClick={workspace.cancelSend}
+                  title="Cancel the incremental response stream"
+                >
+                  {workspace.cancelling ? 'Cancelling…' : 'Cancel'}
+                </Button>
+              ) : null}
             </div>
           ) : null}
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)]">

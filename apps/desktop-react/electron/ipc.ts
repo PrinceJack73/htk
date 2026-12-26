@@ -21,6 +21,7 @@ import type {
   SocketIoConnectParams,
   SocketIoEmitParams,
   StreamEventsParams,
+  StreamHttpStartParams,
   TrayStatus,
   WebSocketConnectParams,
   WebSocketSendParams,
@@ -36,6 +37,7 @@ import {
 import type { HtkGrpcClient } from './grpc';
 import { reflectGrpcServer } from './grpc-reflection';
 import { cancelHttpRequest, httpRequest } from './http';
+import { HttpStreamManager } from './http-stream';
 import {
   OAuthDeepLinkDispatcher,
   runOAuthCustomSchemeFlow,
@@ -134,6 +136,15 @@ export function registerIpc(ctx: IpcContext): void {
     if (trackedSocketIoSenders.has(sender)) return;
     trackedSocketIoSenders.add(sender);
     sender.once('destroyed', () => socketIoManager.closeSender(sender));
+  };
+  const httpStreamManager = new HttpStreamManager<WebContents>((sender, event) => {
+    if (!sender.isDestroyed()) sender.send('http-stream:event', event);
+  });
+  const trackedHttpStreamSenders = new WeakSet<WebContents>();
+  const trackHttpStreamSender = (sender: WebContents) => {
+    if (trackedHttpStreamSenders.has(sender)) return;
+    trackedHttpStreamSenders.add(sender);
+    sender.once('destroyed', () => httpStreamManager.closeSender(sender));
   };
   const mqttManager = new MqttManager<WebContents>((sender, event) => {
     if (!sender.isDestroyed()) sender.send('mqtt:event', event);
@@ -388,6 +399,17 @@ export function registerIpc(ctx: IpcContext): void {
   );
   ipcMain.handle('http:cancel', (_event, requestId: string) => {
     cancelHttpRequest(requestId);
+  });
+  ipcMain.handle(
+    'http-stream:start',
+    async (event, params: StreamHttpStartParams) => {
+      trackHttpStreamSender(event.sender);
+      const options = await resolveProxyRoute(ctx);
+      return httpStreamManager.start(event.sender, params, options);
+    },
+  );
+  ipcMain.handle('http-stream:cancel', (_event, streamId: string) => {
+    httpStreamManager.cancel(streamId);
   });
   ipcMain.handle(
     'ws:connect',
