@@ -13,6 +13,7 @@ import {
   type KeyValue,
   type MultipartFieldModel,
   type RequestModel,
+  type ApiScriptsModel,
 } from '../../api-model';
 import {
   buildHeaderContainsAssertion,
@@ -310,10 +311,12 @@ function parseItems(
       }
       const name = asString(map['name'], 'Untitled').trim();
       if (Array.isArray(map['item'])) {
+        const folderEvents = parsePostmanEvents(map['event'], warnings, name || 'Untitled folder');
         items.push({
           kind: 'folder',
           id: makeNewIdSafe('fld'),
           name: name || 'Untitled folder',
+          scripts: folderEvents.scripts,
           items: parseItems(map['item'], collectionAuth, warnings),
           raw: { type: 'folder' },
         });
@@ -326,7 +329,9 @@ function parseItems(
         warnings,
       );
       if (request) {
-        request.tests.push(...parsePostmanTests(name, map['event'], warnings));
+        const events = parsePostmanEvents(map['event'], warnings, name || 'request');
+        request.tests.push(...events.assertions);
+        request.scripts = events.scripts;
         request.comments.push(...parseComments(map, warnings));
         items.push(request);
       }
@@ -371,12 +376,15 @@ export function importPostmanCollection(
     root['auth'] == null
       ? makeAuth({ type: 'session' })
       : parseAuth(root['auth'], warnings);
+  const collectionName = asString(info['name']).trim() || fallbackName;
+  const collectionEvents = parsePostmanEvents(root['event'], warnings, collectionName);
   const collection = makeImportedCollection(
-    asString(info['name']).trim() || fallbackName,
+    collectionName,
     parseItems(root['item'], collectionAuth, warnings),
     {
       variables: parseKeyValues(root['variable']),
       auth: collectionAuth,
+      scripts: collectionEvents.scripts,
     },
   );
   return { collection, warnings };
@@ -610,13 +618,52 @@ function mapTestLine(line: string): ApiAssertionModel | null {
   return null;
 }
 
-export function parsePostmanTests(
-  name: string,
-  rawEvents: unknown,
+function postmanEventSource(
+  rawScript: unknown,
   warnings: string[],
-): ApiAssertionModel[] {
+  label: string,
+): string {
+  const script = asMap(rawScript);
+  const src = asString(script['src']).trim();
+  if (src) {
+    warnings.push(
+      `Skipped Postman script on "${label}" that loads external source "${src}"; paste the code in the Scripts tab.`,
+    );
+    return '';
+  }
+  const rawExec = script['exec'];
+  const exec = typeof rawExec === 'string' ? [rawExec] : asList(rawExec);
+  return exec.map((source) => asString(source)).join('\n');
+}
+
+function inspectPostmanTestSource(source: string): {
+  assertions: ApiAssertionModel[];
+  unsupported: number;
+} {
   const assertions: ApiAssertionModel[] = [];
   let unsupported = 0;
+  for (const rawLine of source.split('\n')) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('//')) continue;
+    try {
+      const mapped = mapTestLine(line);
+      if (mapped) assertions.push(mapped);
+      else if (!SCRIPT_WRAPPER.test(line)) unsupported++;
+    } catch {
+      unsupported++;
+    }
+  }
+  return { assertions, unsupported };
+}
+
+export function parsePostmanEvents(
+  rawEvents: unknown,
+  warnings: string[],
+  label: string,
+): { scripts: ApiScriptsModel; assertions: ApiAssertionModel[] } {
+  const preParts: string[] = [];
+  const postParts: string[] = [];
+  const assertions: ApiAssertionModel[] = [];
   const events = Array.isArray(rawEvents)
     ? rawEvents
     : rawEvents && typeof rawEvents === 'object'
@@ -624,34 +671,41 @@ export function parsePostmanTests(
       : [];
   for (const event of events) {
     const map = asMap(event);
-    if (asString(map['listen']).trim().toLowerCase() !== 'test') continue;
-    const script = asMap(map['script']);
-    if (asString(script['src']).trim()) {
-      unsupported++;
+    const listen = asString(map['listen']).trim().toLowerCase();
+    if (listen === 'prerequest' || listen === 'pre-request' || listen === 'pre_request') {
+      const source = postmanEventSource(map['script'], warnings, label);
+      if (source.trim()) preParts.push(source);
       continue;
     }
-    const rawExec = script['exec'];
-    const exec = typeof rawExec === 'string' ? [rawExec] : asList(rawExec);
-    for (const source of exec) {
-      for (const rawLine of asString(source).split('\n')) {
-        const line = rawLine.trim();
-        if (!line || line.startsWith('//')) continue;
-        try {
-          const mapped = mapTestLine(line);
-          if (mapped) assertions.push(mapped);
-          else if (!SCRIPT_WRAPPER.test(line)) unsupported++;
-        } catch {
-          unsupported++;
-        }
-      }
+    if (listen !== 'test' && listen !== 'post-response' && listen !== 'postresponse') {
+      continue;
+    }
+    const source = postmanEventSource(map['script'], warnings, label);
+    if (!source.trim()) continue;
+    const inspected = inspectPostmanTestSource(source);
+    if (inspected.unsupported > 0) {
+      // Complex Postman test scripts become real post-response scripts so
+      // pm.test / pm.expect and variable updates keep working at send time.
+      postParts.push(source);
+    } else {
+      assertions.push(...inspected.assertions);
     }
   }
-  if (unsupported > 0) {
-    warnings.push(
-      `Postman tests on "${name}": ${unsupported} statement(s) are not supported and were skipped. Only status, response-time, header, JSON-path and body-contains checks are imported; recreate the rest with the Tests tab.`,
-    );
-  }
-  return assertions;
+  return {
+    scripts: {
+      preRequest: preParts.join('\n\n'),
+      postResponse: postParts.join('\n\n'),
+    },
+    assertions,
+  };
+}
+
+export function parsePostmanTests(
+  name: string,
+  rawEvents: unknown,
+  warnings: string[],
+): ApiAssertionModel[] {
+  return parsePostmanEvents(rawEvents, warnings, name).assertions;
 }
 
 // ---------------------------------------------------------------------------
@@ -987,13 +1041,43 @@ function exportRequest(request: RequestModel) {
   return result;
 }
 
+function exportScriptEvents(scripts: ApiScriptsModel): Record<string, unknown>[] {
+  const events: Record<string, unknown>[] = [];
+  if (scripts.preRequest.trim()) {
+    events.push({
+      listen: 'prerequest',
+      script: {
+        type: 'text/javascript',
+        exec: scripts.preRequest.split(/\r?\n/),
+      },
+    });
+  }
+  if (scripts.postResponse.trim()) {
+    events.push({
+      listen: 'test',
+      script: {
+        type: 'text/javascript',
+        exec: scripts.postResponse.split(/\r?\n/),
+      },
+    });
+  }
+  return events;
+}
+
 function exportItem(item: ApiItemModel): Record<string, unknown> {
   if (item.kind === 'folder') {
-    return { name: item.name, item: item.items.map(exportItem) };
+    const events = exportScriptEvents(item.scripts);
+    return {
+      name: item.name,
+      item: item.items.map(exportItem),
+      ...(events.length ? { event: events } : {}),
+    };
   }
+  const events = exportScriptEvents(item.scripts);
   return {
     name: item.name,
     request: exportRequest(item),
+    ...(events.length ? { event: events } : {}),
     ...(item.comments.length
       ? {
           description: commentsDescription(item.comments),
@@ -1050,6 +1134,10 @@ export function exportPostmanCollection(
     collection.auth.type !== 'session'
       ? { auth: exportAuth(collection.auth) }
       : {}),
+    ...(() => {
+      const events = exportScriptEvents(collection.scripts);
+      return events.length ? { event: events } : {};
+    })(),
     item: collection.items.map(exportItem),
   };
 }

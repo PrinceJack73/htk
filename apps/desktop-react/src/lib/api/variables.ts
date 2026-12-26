@@ -216,6 +216,7 @@ export class ApiVariableScope {
 
 export interface VariableScopeBuildInputs extends VariableScopeInputs {
   runVariables?: Record<string, string>;
+  runtimeVariables?: Record<string, string>;
   resolvedSecrets?: Record<string, string>;
   secretNames?: Set<string>;
 }
@@ -256,6 +257,11 @@ export function apiBuildVariableScope(
     scope.values[key] = value;
   }
   addVariables(inputs.request.variables);
+  for (const [rawKey, value] of Object.entries(inputs.runtimeVariables ?? {})) {
+    const key = rawKey.trim();
+    if (!key) continue;
+    scope.values[key] = value;
+  }
   return scope;
 }
 

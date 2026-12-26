@@ -403,6 +403,7 @@ function buildTree(
       if (id) visiting.add(id);
       items.push({
         kind: 'folder',
+        scripts: { preRequest: '', postResponse: '' },
         id: id || `fld_${node.index}`,
         name: name || 'Untitled folder',
         items: buildTree(id, children, warnings, visiting),

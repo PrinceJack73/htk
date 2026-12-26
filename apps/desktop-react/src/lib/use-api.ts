@@ -31,6 +31,7 @@ import {
   type ApiItemModel,
   type ApiAssertionModel,
   type ApiExtractionModel,
+  type ApiScriptsModel,
   type CollectionModel,
   type RequestModel,
 } from './api-model';
@@ -71,6 +72,7 @@ import {
   saveGlobals as saveGlobalsStore,
   type ApiEnvironmentModel,
   type ApiGlobalsModel,
+  type ApiVariableModel,
 } from './api/environments';
 import {
   clearCollectionSession as clearCollectionSessionStore,
@@ -83,6 +85,21 @@ import {
 } from './api/session';
 import { OAuth2TokenProvider, type OAuth2Token } from './api/oauth';
 import { applyAuthSigning, COMPUTED_AUTH_TYPES } from './api/auth-signing';
+import {
+  applyScriptRuntimeOps,
+  applyScriptVariableOps,
+  collectScriptSources,
+  requestAncestorFolders,
+  runApiScripts,
+  scriptRequestFromDocument,
+  scriptRuntimeStringMap,
+  type ApiScriptLogEntry,
+  type ApiScriptRunResult,
+  type ApiScriptSource,
+  type ApiScriptVariableOp,
+  type ScriptHttpResponseData,
+  type ScriptSendRequest,
+} from './api/scripts';
 import { base64ToBytes, bytesToUtf8, utf8ToBase64, utf8ToBytes } from './api/encoding';
 import {
   PluginStore,
@@ -245,6 +262,7 @@ export type BuilderTab =
   | 'body'
   | 'schema'
   | 'auth'
+  | 'scripts'
   | 'tests'
   | 'comments'
   | 'settings';
@@ -255,10 +273,49 @@ const TAB_ORDER: BuilderTab[] = [
   'body',
   'schema',
   'auth',
+  'scripts',
   'tests',
   'comments',
   'settings',
 ];
+
+type ScriptVariableRow = {
+  key: string;
+  value: string;
+  enabled: boolean;
+  secret?: boolean;
+};
+
+function scriptVariableRecord(
+  rows: ScriptVariableRow[],
+  resolvedSecrets?: Record<string, string>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const row of rows) {
+    if (!row.enabled || !row.key.trim()) continue;
+    const key = row.key.trim();
+    out[key] = row.secret ? resolvedSecrets?.[key] ?? row.value : row.value;
+  }
+  return out;
+}
+
+function applyOpsToScriptRows<T extends ScriptVariableRow>(
+  rows: T[],
+  ops: ApiScriptVariableOp[],
+): T[] {
+  return applyScriptVariableOps(rows, ops);
+}
+
+function scriptLocationNames(
+  collection: CollectionModel,
+  request: RequestModel,
+): string[] {
+  return [
+    collection.name,
+    ...requestAncestorFolders(collection, request.id).map((folder) => folder.name),
+    request.name,
+  ];
+}
 
 export function useApiWorkspace(connected: boolean) {
   const [collectionsState, setCollectionsState] = useState<CollectionModel[]>([]);
@@ -376,6 +433,9 @@ export function useApiWorkspace(connected: boolean) {
   const [extractionResults, setExtractionResults] = useState<ApiExtractionResult[]>([]);
   const [variableWarnings, setVariableWarnings] = useState<string[]>([]);
   const [sessionWarnings, setSessionWarnings] = useState<string[]>([]);
+  const [scriptLogs, setScriptLogs] = useState<ApiScriptLogEntry[]>([]);
+  const [scriptError, setScriptError] = useState<string | null>(null);
+  const runtimeVariablesRef = useRef<Record<string, unknown>>({});
 
   const connectedRef = useRef(connected);
   connectedRef.current = connected;
@@ -1115,6 +1175,27 @@ export function useApiWorkspace(connected: boolean) {
     [commitCollections, markDirty],
   );
 
+  const updateFolderScripts = useCallback(
+    (folderId: string, updater: (scripts: ApiScriptsModel) => ApiScriptsModel) => {
+      const collection = currentSelectedCollection();
+      if (!collection) return;
+      const key = collectionKey(collection);
+      commitCollections((current) =>
+        current.map((item) =>
+          collectionKey(item) === key
+            ? updateItemMeta(item, folderId, (node) =>
+                node.kind === 'folder'
+                  ? { ...node, scripts: updater(node.scripts) }
+                  : node,
+              )
+            : item,
+        ),
+      );
+      markDirty(key);
+    },
+    [commitCollections, currentSelectedCollection, markDirty],
+  );
+
   const newCollection = useCallback(
     () => {
       const collection = newCollectionModel('New collection');
@@ -1562,36 +1643,321 @@ export function useApiWorkspace(connected: boolean) {
     [commitCollections],
   );
 
-  const buildDocumentForRequest = useCallback(
+  const executeScriptHttpRequest = useCallback(
+    async (request: ScriptSendRequest): Promise<ScriptHttpResponseData> => {
+      const started = Date.now();
+      const response = await window.htk.http.request({
+        url: request.url,
+        method: request.method,
+        headers: request.headers,
+        bodyBase64: request.bodyBase64 ?? '',
+        timeoutMs: request.timeoutMs ?? 30_000,
+      });
+      if (response.error) throw new Error(response.error);
+      return {
+        status: response.status,
+        headers: response.headers,
+        bodyBase64: response.bodyBase64,
+        durationMs: Math.max(0, Date.now() - started),
+      };
+    },
+    [],
+  );
+
+  const applyScriptVariableEffects = useCallback(
     async (
+      collection: CollectionModel,
+      result: ApiScriptRunResult,
+      options?: { secrets?: Record<string, string>; persist?: boolean },
+    ): Promise<{
+      collection: CollectionModel;
+      environment: ApiEnvironmentModel | null;
+      globals: ApiGlobalsModel;
+      secrets: Record<string, string>;
+    }> => {
+      const secrets = options?.secrets ?? {};
+      let nextCollection = collection;
+      if (result.variables.collection.length) {
+        const nextVars = applyOpsToScriptRows(collection.variables, result.variables.collection);
+        nextCollection = { ...collection, variables: nextVars };
+        const key = collectionKey(collection);
+        commitCollections((current) =>
+          current.map((item) =>
+            collectionKey(item) === key ? { ...item, variables: nextVars } : item,
+          ),
+        );
+        markDirty(key);
+      }
+
+      let globals = globalsRef.current;
+      if (result.variables.globals.length) {
+        const nextVars = applyOpsToScriptRows(globals.variables, result.variables.globals);
+        for (const op of result.variables.globals) {
+          if (!op.key) continue;
+          const variable = nextVars.find((item) => item.key.trim() === op.key);
+          if (variable?.secret) {
+            if (op.kind === 'set') secrets[op.key] = String(op.value ?? '');
+            else delete secrets[op.key];
+          }
+        }
+        globals = { variables: nextVars };
+        setGlobals(globals);
+        if (options?.persist !== false) {
+          try {
+            const saved = await saveGlobalsStore(globals);
+            if (saved.ok) setGlobals(saved.saved);
+            else {
+              setEnvironmentsError(
+                saved.warnings[saved.warnings.length - 1] ?? 'Could not save globals.',
+              );
+            }
+            if (saved.warnings.length) setEnvironmentWarnings(saved.warnings);
+          } catch (err) {
+            setEnvironmentsError(describe(err));
+          }
+        }
+      }
+
+      let environment =
+        environmentsRef.current.find(
+          (item) => item.id === activeEnvironmentIdRef.current,
+        ) ?? null;
+      if (result.variables.environment.length && environment) {
+        const nextVars = applyOpsToScriptRows(environment.variables, result.variables.environment);
+        for (const op of result.variables.environment) {
+          if (!op.key) continue;
+          const variable = nextVars.find((item) => item.key.trim() === op.key);
+          if (variable?.secret) {
+            if (op.kind === 'set') secrets[op.key] = String(op.value ?? '');
+            else delete secrets[op.key];
+          }
+        }
+        environment = { ...environment, variables: nextVars };
+        const updated = environment;
+        setEnvironments((current) =>
+          current.map((item) => (item.id === updated.id ? updated : item)),
+        );
+        if (options?.persist !== false) {
+          try {
+            const saved = await saveEnvironmentStore(updated);
+            if (!saved.ok) {
+              setEnvironmentsError(
+                saved.warnings[saved.warnings.length - 1] ?? 'Could not save the environment.',
+              );
+            }
+            if (saved.warnings.length) setEnvironmentWarnings(saved.warnings);
+          } catch (err) {
+            setEnvironmentsError(describe(err));
+          }
+        }
+      }
+
+      if (result.variables.runtime.length) {
+        runtimeVariablesRef.current = applyScriptRuntimeOps(
+          runtimeVariablesRef.current,
+          result.variables.runtime,
+        );
+      }
+
+      return { collection: nextCollection, environment, globals, secrets };
+    },
+    [commitCollections, markDirty, setEnvironments, setGlobals],
+  );
+
+  const runScriptPhase = useCallback(
+    async (
+      phase: 'pre-request' | 'post-response',
       collection: CollectionModel,
       request: RequestModel,
       options?: {
+        response?: ApiSendResponse | null;
+        requestDocument?: Record<string, unknown>;
         runVariables?: Record<string, string>;
-        reportWarnings?: boolean;
+        iteration?: number;
+        iterationCount?: number;
+        secrets?: Record<string, string>;
+        persist?: boolean;
       },
-    ) => {
-      if (request.body.mode === 'grpc') {
-        throw new Error(
-          'gRPC requests are sent from the gRPC request workspace, not the HTTP runner.',
-        );
-      }
-      const environment = environmentsRef.current.find(
-        (item) => item.id === activeEnvironmentIdRef.current,
-      ) ?? null;
+    ): Promise<{
+      ran: boolean;
+      collection: CollectionModel;
+      request: RequestModel;
+      environment: ApiEnvironmentModel | null;
+      globals: ApiGlobalsModel;
+      secrets: Record<string, string>;
+      logs: ApiScriptLogEntry[];
+      tests: ApiTestResult[];
+      error: string | null;
+      skipped: boolean;
+      nextRequest: { set: boolean; value: string | null };
+    }> => {
+      const sources: ApiScriptSource[] = collectScriptSources(collection, request, phase);
+      const environment =
+        environmentsRef.current.find(
+          (item) => item.id === activeEnvironmentIdRef.current,
+        ) ?? null;
       const globals = globalsRef.current;
-      const secrets = await readSecretsForScope({
+      const read = await readSecretsForScope({
         requestId: request.id,
         globals,
         environment,
         requestVariables: request.variables,
       });
+      const secrets = { ...read.values, ...(options?.secrets ?? {}) };
+      if (sources.length === 0) {
+        return {
+          ran: false,
+          collection,
+          request,
+          environment,
+          globals,
+          secrets,
+          logs: [],
+          tests: [],
+          error: null,
+          skipped: false,
+          nextRequest: { set: false, value: null },
+        };
+      }
+      const scriptRequest =
+        phase === 'post-response' && options?.requestDocument
+          ? scriptRequestFromDocument(options.requestDocument, request)
+          : request;
+      const result = await runApiScripts({
+        phase,
+        scripts: sources,
+        request: scriptRequest,
+        response: options?.response ?? null,
+        variables: {
+          environment: environment
+            ? {
+                id: environment.id,
+                name: environment.name,
+                values: scriptVariableRecord(environment.variables, secrets),
+              }
+            : null,
+          collection: scriptVariableRecord(collection.variables, secrets),
+          globals: scriptVariableRecord(globals.variables, secrets),
+          request: scriptVariableRecord(request.variables, secrets),
+          runtime: runtimeVariablesRef.current,
+          iteration: options?.runVariables ?? {},
+        },
+        info: {
+          requestId: request.id,
+          requestName: request.name,
+          iteration: options?.iteration ?? 1,
+          iterationCount: options?.iterationCount ?? 1,
+          location: scriptLocationNames(collection, request),
+        },
+        sendRequest: executeScriptHttpRequest,
+        timeoutMs: 15_000,
+      });
+      const applied = await applyScriptVariableEffects(collection, result, {
+        secrets,
+        persist: options?.persist !== false,
+      });
+      if (options?.runVariables && result.variables.iteration.length) {
+        const nextIteration = applyScriptRuntimeOps(
+          options.runVariables,
+          result.variables.iteration,
+        );
+        for (const key of Object.keys(options.runVariables)) {
+          delete options.runVariables[key];
+        }
+        Object.assign(options.runVariables, scriptRuntimeStringMap(nextIteration));
+      }
+      return {
+        ran: true,
+        collection: applied.collection,
+        request: phase === 'pre-request' ? result.request : request,
+        environment: applied.environment,
+        globals: applied.globals,
+        secrets: applied.secrets,
+        logs: result.logs,
+        tests: result.tests,
+        error: result.error,
+        skipped: result.skipped,
+        nextRequest: result.nextRequest,
+      };
+    },
+    [applyScriptVariableEffects, executeScriptHttpRequest],
+  );
+
+  const buildDocumentForRequest = useCallback(
+    async (
+      collectionInput: CollectionModel,
+      requestInput: RequestModel,
+      options?: {
+        runVariables?: Record<string, string>;
+        reportWarnings?: boolean;
+        iteration?: number;
+        iterationCount?: number;
+      },
+    ) => {
+      if (requestInput.body.mode === 'grpc') {
+        throw new Error(
+          'gRPC requests are sent from the gRPC request workspace, not the HTTP runner.',
+        );
+      }
+      const report = options?.reportWarnings ?? true;
+      let collection = collectionInput;
+      let request = requestInput;
+      let scriptLogs: ApiScriptLogEntry[] = [];
+      let scriptTests: ApiTestResult[] = [];
+      let scriptError: string | null = null;
+      let nextRequest = { set: false, value: null as string | null };
+
+      const pre = await runScriptPhase('pre-request', collection, request, {
+        runVariables: options?.runVariables,
+        iteration: options?.iteration,
+        iterationCount: options?.iterationCount,
+        persist: true,
+      });
+      if (pre.ran) {
+        scriptLogs = pre.logs;
+        scriptTests = pre.tests;
+        nextRequest = pre.nextRequest;
+        collection = pre.collection;
+        request = pre.request;
+        if (pre.error) {
+          scriptError = `Pre-request script failed: ${pre.error}`;
+          if (report) {
+            setScriptLogs(pre.logs);
+            setScriptError(scriptError);
+          }
+          throw new Error(scriptError);
+        }
+        if (pre.skipped) {
+          if (report) {
+            setScriptLogs(pre.logs);
+            setScriptError(null);
+          }
+          return {
+            skipped: true,
+            document: {} as Record<string, unknown>,
+            warnings: [] as string[],
+            sessionWarnings: [] as string[],
+            scope: null,
+            scriptLogs,
+            scriptTests,
+            scriptError,
+            nextRequest,
+            collection,
+            request,
+          };
+        }
+      }
+
+      const environment = pre.environment;
+      const globals = pre.globals;
+      const secrets = pre.secrets;
       const context = {
         environment: environmentKeyValues(environment),
         globals: globalsKeyValues(globals),
         runVariables: options?.runVariables ?? {},
-        resolvedSecrets: secrets.values,
-        secretNames: secrets.names,
+        runtimeVariables: scriptRuntimeStringMap(runtimeVariablesRef.current),
+        resolvedSecrets: secrets,
+        secretNames: new Set(Object.keys(secrets)),
       };
       let built = buildSendDocumentWithContext(collection, request, context);
       const requestOwnsAuth = request.auth.type === 'oauth2';
@@ -1708,15 +2074,28 @@ export function useApiWorkspace(connected: boolean) {
       if (hasInvalidGraphqlVariables(request.body)) {
         warnings.push('GraphQL variables are not valid JSON; {} was sent.');
       }
-      rememberSecrets(secrets.values ? Object.values(secrets.values) : []);
-      const report = options?.reportWarnings ?? true;
+      rememberSecrets(Object.values(secrets));
       if (report) {
         setVariableWarnings(warnings);
         setSessionWarnings(sessionMessages.map((message) => redactSecret(message)));
+        setScriptLogs(scriptLogs);
+        setScriptError(scriptError);
       }
-      return { document, warnings, sessionWarnings: sessionMessages, scope: built.scope };
+      return {
+        skipped: false,
+        document,
+        warnings,
+        sessionWarnings: sessionMessages,
+        scope: built.scope,
+        scriptLogs,
+        scriptTests,
+        scriptError,
+        nextRequest,
+        collection,
+        request,
+      };
     },
-    [persistOAuthMetadata, redactSecret, rememberSecrets],
+    [persistOAuthMetadata, redactSecret, rememberSecrets, runScriptPhase],
   );
 
   const send = useCallback(async () => {
@@ -1741,9 +2120,16 @@ export function useApiWorkspace(connected: boolean) {
     setExtractionResults([]);
     setVariableWarnings([]);
     setSessionWarnings([]);
+    setScriptLogs([]);
+    setScriptError(null);
     setNotice(null);
     try {
       const built = await buildDocumentForRequest(collection, request);
+      if (built.skipped) {
+        if (built.scriptTests.length) setTestResults(built.scriptTests);
+        setNotice('Request skipped by a pre-request script.');
+        return;
+      }
       let document = built.document;
       let plugins: Awaited<ReturnType<PluginStore['load']>> = [];
       try {
@@ -1790,19 +2176,38 @@ export function useApiWorkspace(connected: boolean) {
           bodyBase64: transformed.bodyBase64,
         };
       }
+      const postScripts = await runScriptPhase(
+        'post-response',
+        built.collection,
+        built.request,
+        {
+          response: result,
+          requestDocument: document,
+          persist: true,
+        },
+      );
+      const postLogs = postScripts.ran ? postScripts.logs : [];
+      const postTests = postScripts.ran ? postScripts.tests : [];
+      const postError =
+        postScripts.ran && postScripts.error
+          ? `Post-response script failed: ${postScripts.error}`
+          : null;
+      if (postScripts.ran) {
+        setScriptLogs([...built.scriptLogs, ...postLogs]);
+        setScriptError(postError);
+      }
       setResponse(result);
       const contentType = headerValueFrom(result.headers, 'content-type');
       const bodyBytes = base64ToBytes(result.bodyBase64);
       const headers = result.headers.map((header) => ({ key: header.name, value: header.value }));
-      setTestResults(
-        evaluateApiAssertions(request.tests, {
-          status: result.status,
-          durationMs: result.durationMs,
-          headers,
-          body: bodyBytes,
-          contentType,
-        }),
-      );
+      const assertionResults = evaluateApiAssertions(request.tests, {
+        status: result.status,
+        durationMs: result.durationMs,
+        headers,
+        body: bodyBytes,
+        contentType,
+      });
+      setTestResults([...assertionResults, ...built.scriptTests, ...postTests]);
       setExtractionResults(
         evaluateApiExtractions(request.extract, {
           status: result.status,
@@ -1825,6 +2230,7 @@ export function useApiWorkspace(connected: boolean) {
     loadHistory,
     redactSecret,
     refreshCollectionSession,
+    runScriptPhase,
   ]);
 
   // -------------------------------------------------------------------------
@@ -2395,10 +2801,21 @@ export function useApiWorkspace(connected: boolean) {
           row.error = validation;
           return;
         }
+        const iterationCount = runRef.current?.iterations ?? 1;
         const built = await buildDocumentForRequest(collection, request, {
           runVariables,
           reportWarnings: false,
+          iteration: row.iteration,
+          iterationCount,
         });
+        if (built.skipped) {
+          row.skipped = true;
+          return;
+        }
+        if (built.nextRequest.set) {
+          row.nextRequestSet = true;
+          row.nextRequest = built.nextRequest.value;
+        }
         const response = await window.htk.api.sendRequest(JSON.stringify(built.document));
         row.status = response.status;
         row.durationMs =
@@ -2410,13 +2827,40 @@ export function useApiWorkspace(connected: boolean) {
           value: header.value,
         }));
         const bodyBytes = base64ToBytes(response.bodyBase64);
-        row.assertions = evaluateApiAssertions(request.tests, {
+        const postScripts = await runScriptPhase(
+          'post-response',
+          built.collection,
+          built.request,
+          {
+            response,
+            requestDocument: built.document,
+            runVariables,
+            iteration: row.iteration,
+            iterationCount,
+            persist: true,
+          },
+        );
+        const assertionResults = evaluateApiAssertions(request.tests, {
           status: response.status,
           durationMs: row.durationMs,
           headers,
           body: bodyBytes,
           contentType,
         });
+        row.assertions = [
+          ...assertionResults,
+          ...built.scriptTests,
+          ...(postScripts.ran ? postScripts.tests : []),
+        ];
+        row.totalAssertions = row.assertions.length;
+        if (postScripts.ran && postScripts.error) {
+          const message = `Post-response script failed: ${postScripts.error}`;
+          row.error = row.error ? `${row.error}; ${message}` : message;
+        }
+        if (postScripts.ran && postScripts.nextRequest.set) {
+          row.nextRequestSet = true;
+          row.nextRequest = postScripts.nextRequest.value;
+        }
         row.extractions = evaluateApiExtractions(request.extract, {
           status: response.status,
           headers,
@@ -2446,7 +2890,7 @@ export function useApiWorkspace(connected: boolean) {
         bumpRun();
       }
     },
-    [buildDocumentForRequest, bumpRun, redactSecret],
+    [buildDocumentForRequest, bumpRun, redactSecret, runScriptPhase],
   );
 
   const startRun = useCallback(async () => {
@@ -2518,11 +2962,20 @@ export function useApiWorkspace(connected: boolean) {
           break;
         }
         const runVariables: Record<string, string> = { ...iterationRows[iteration] };
-        for (const entry of requests) {
+        let requestIndex = 0;
+        let steps = 0;
+        let repeatCount = 0;
+        while (requestIndex < requests.length) {
           if (stopRunRef.current) {
             next.stopped = true;
             break outer;
           }
+          if (steps++ > 1000 + requests.length * 20) {
+            setRunError('Script runner step limit reached; check execution.setNextRequest().');
+            next.stopped = true;
+            break outer;
+          }
+          const entry = requests[requestIndex];
           const row = makeRunRow({
             iteration: iteration + 1,
             requestId: entry.request.id,
@@ -2539,6 +2992,32 @@ export function useApiWorkspace(connected: boolean) {
           if (runStopOnFailure && row.failed) {
             next.stopped = true;
             break outer;
+          }
+          if (row.nextRequestSet) {
+            if (row.nextRequest === null) {
+              next.stopped = true;
+              break outer;
+            }
+            const target = requests.findIndex((item) => item.request.name === row.nextRequest);
+            if (target < 0) {
+              setRunError(`Script set the next request to unknown request "${row.nextRequest}".`);
+              next.stopped = true;
+              break outer;
+            }
+            if (target === requestIndex) {
+              repeatCount++;
+              if (repeatCount > 50) {
+                setRunError('Script repeated the same request too many times.');
+                next.stopped = true;
+                break outer;
+              }
+            } else {
+              repeatCount = 0;
+            }
+            requestIndex = target;
+          } else {
+            repeatCount = 0;
+            requestIndex++;
           }
         }
       }
@@ -2619,6 +3098,9 @@ export function useApiWorkspace(connected: boolean) {
       const built = await buildDocumentForRequest(collection, probe, {
         reportWarnings: false,
       });
+      if (built.skipped) {
+        throw new Error('GraphQL introspection was skipped by a pre-request script.');
+      }
       const result = await window.htk.api.sendRequest(JSON.stringify(built.document));
       if (result.error) throw new Error(result.error);
       if (result.status < 200 || result.status >= 300) {
@@ -3047,6 +3529,13 @@ export function useApiWorkspace(connected: boolean) {
     extractionResults,
     variableWarnings,
     sessionWarnings,
+    scriptLogs,
+    scriptError,
+    clearScriptLogs: () => {
+      setScriptLogs([]);
+      setScriptError(null);
+    },
+    updateFolderScripts,
     selectCollection,
     selectRequest,
     toggleExpanded,

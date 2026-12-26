@@ -251,6 +251,7 @@ function AssertionRow({
           ) : null}
         </div>
       ) : null}
+
     </div>
   );
 }
@@ -399,6 +400,9 @@ export function TestsView({
   const extractFailed =
     extractionResults?.filter((result) => result.failed).length ?? 0;
   const hasExtractResults = !!extractionResults && extractionResults.length > 0;
+  const scriptResults = (results ?? []).filter((result) =>
+    result.assertionId.startsWith('script:'),
+  );
 
   const addAssertion = () => {
     const assertion = buildStatusAssertion(200);
@@ -520,6 +524,51 @@ export function TestsView({
               />
             ))
           )}
+        </div>
+      ) : null}
+      {scriptResults.length > 0 ? (
+        <div className="space-y-2 border-t border-[var(--htk-hairline)] pt-4">
+          <div className="flex items-center gap-2">
+            <Label>Script tests</Label>
+            <SummaryChip
+              passed={scriptResults.filter((result) => result.passed).length}
+              failed={scriptResults.filter((result) => result.failed).length}
+              hasResults
+            />
+          </div>
+          <div className="space-y-1.5">
+            {scriptResults.map((result) => (
+              <div
+                key={result.assertionId}
+                className="rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2.5 py-2"
+              >
+                <div className="flex items-center gap-2">
+                  <span
+                    className="min-w-0 flex-1 truncate text-[12px] text-[var(--htk-text-primary)]"
+                    title={result.name}
+                  >
+                    {result.name}
+                  </span>
+                  <span
+                    className="shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9px] font-medium"
+                    style={{
+                      color: result.passed ? 'var(--htk-signal)' : 'var(--htk-danger)',
+                      borderColor: result.passed
+                        ? 'color-mix(in srgb, var(--htk-signal) 35%, transparent)'
+                        : 'color-mix(in srgb, var(--htk-danger) 35%, transparent)',
+                    }}
+                  >
+                    {result.passed ? 'PASS' : 'FAIL'}
+                  </span>
+                </div>
+                {!result.passed ? (
+                  <div className="mt-1 whitespace-pre-wrap break-words font-mono text-[11px] text-[var(--htk-danger)]">
+                    {result.description || result.name}
+                  </div>
+                ) : null}
+              </div>
+            ))}
+          </div>
         </div>
       ) : null}
     </div>

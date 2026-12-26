@@ -4,6 +4,7 @@ import {
   makeNewRequest,
   newCollectionModel,
   type ApiAuthModel,
+  type ApiScriptsModel,
   type ApiItemModel,
   type CollectionModel,
   type KeyValue,
@@ -88,6 +89,7 @@ export function makeImportedCollection(
   options?: {
     variables?: KeyValue[];
     auth?: ApiAuthModel;
+    scripts?: ApiScriptsModel;
     id?: string;
   },
 ): CollectionModel {
@@ -98,6 +100,7 @@ export function makeImportedCollection(
     items,
     variables: options?.variables ?? [],
     ...(options?.auth ? { auth: options.auth } : {}),
+    ...(options?.scripts ? { scripts: options.scripts } : {}),
     raw: {
       version: 3,
       id: options?.id ?? base.raw.id ?? newId('col'),
@@ -186,6 +189,7 @@ export function makeImportedRequest(init: {
   settings?: Partial<RequestSettingsModel>;
   auth?: ApiAuthModel;
   variables?: KeyValue[];
+  scripts?: ApiScriptsModel;
   graphqlSchemaUrl?: string;
 }): RequestModel {
   const base = makeNewRequest(init.name, {
@@ -201,6 +205,7 @@ export function makeImportedRequest(init: {
     settings: { ...base.settings, ...(init.settings ?? {}) },
     auth: init.auth ?? makeAuth({ type: 'inherit' }),
     variables: init.variables ?? [],
+    ...(init.scripts ? { scripts: init.scripts } : {}),
     ...(init.graphqlSchemaUrl
       ? { graphqlSchemaUrl: init.graphqlSchemaUrl }
       : {}),

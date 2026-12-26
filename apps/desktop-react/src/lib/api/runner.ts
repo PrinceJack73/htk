@@ -229,6 +229,9 @@ export interface ApiRunRow {
   totalAssertions: number;
   totalExtractions: number;
   done: boolean;
+  skipped: boolean;
+  nextRequestSet: boolean;
+  nextRequest: string | null;
   status: number;
   durationMs: number;
   error: string;
@@ -264,6 +267,9 @@ export function makeRunRow(init: {
     totalAssertions: init.totalAssertions ?? 0,
     totalExtractions: init.totalExtractions ?? 0,
     done: false,
+    skipped: false,
+    nextRequestSet: false,
+    nextRequest: null,
     status: 0,
     durationMs: 0,
     error: '',
@@ -283,13 +289,14 @@ export function makeRunRow(init: {
     get failed() {
       return (
         this.done &&
+        !this.skipped &&
         (this.error !== '' ||
           this.assertionFailed ||
           this.missingVariables.length > 0)
       );
     },
     get passed() {
-      return this.done && !this.failed;
+      return this.done && !this.failed && !this.skipped;
     },
     get assertionSummary() {
       return `${this.passedAssertions} passed / ${this.failedAssertions} failed`;
@@ -398,6 +405,7 @@ export class ApiCollectionRun {
         status: row.status,
         duration_ms: row.durationMs,
         passed: row.passed,
+        skipped: row.skipped,
         ...(row.error ? { error: redact(row.error) } : {}),
         assertions: row.assertions.map((result) => ({
           name: redact(result.name),

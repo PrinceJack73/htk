@@ -202,6 +202,99 @@ export interface ApiAuthModel {
   customHeaderValue: string;
 }
 
+export interface ApiScriptsModel {
+  preRequest: string;
+  postResponse: string;
+}
+
+export function emptyScripts(): ApiScriptsModel {
+  return { preRequest: '', postResponse: '' };
+}
+
+function scriptText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    return value.map((entry) => (typeof entry === 'string' ? entry : '')).join('\n');
+  }
+  if (value == null) return '';
+  return String(value);
+}
+
+export function parseScripts(rawValue: unknown): ApiScriptsModel {
+  const raw = map(rawValue);
+  const pre =
+    raw['preRequest'] ??
+    raw['pre_request'] ??
+    raw['prerequest'] ??
+    raw['preRequestScript'] ??
+    raw['pre_request_script'];
+  const post =
+    raw['postResponse'] ??
+    raw['post_response'] ??
+    raw['postResponseScript'] ??
+    raw['post_response_script'] ??
+    raw['post-response'] ??
+    raw['test'];
+  return {
+    preRequest: scriptText(pre),
+    postResponse: scriptText(post),
+  };
+}
+
+/** Read canonical `scripts` first, falling back to legacy top-level keys. */
+export function parseScriptsFromRaw(rawValue: unknown): ApiScriptsModel {
+  const raw = map(rawValue);
+  const nestedRaw = raw['scripts'];
+  const nested = parseScripts(nestedRaw);
+  const top = parseScripts(raw);
+  const nestedMap = map(nestedRaw);
+  const hasNestedPre =
+    nestedMap['preRequest'] != null ||
+    nestedMap['pre_request'] != null ||
+    nestedMap['prerequest'] != null ||
+    nestedMap['preRequestScript'] != null ||
+    nestedMap['pre_request_script'] != null;
+  const hasNestedPost =
+    nestedMap['postResponse'] != null ||
+    nestedMap['post_response'] != null ||
+    nestedMap['post-response'] != null ||
+    nestedMap['postResponseScript'] != null ||
+    nestedMap['post_response_script'] != null ||
+    nestedMap['test'] != null;
+  return {
+    preRequest: hasNestedPre ? nested.preRequest : top.preRequest,
+    postResponse: hasNestedPost ? nested.postResponse : top.postResponse,
+  };
+}
+
+export function scriptsToRaw(scripts: ApiScriptsModel): JsonMap {
+  return {
+    preRequest: scripts.preRequest,
+    postResponse: scripts.postResponse,
+  };
+}
+
+export function hasApiScripts(scripts: ApiScriptsModel): boolean {
+  return scripts.preRequest.trim() !== '' || scripts.postResponse.trim() !== '';
+}
+
+function stripLegacyScriptFields(raw: JsonMap): JsonMap {
+  const next = { ...raw };
+  for (const key of [
+    'preRequestScript',
+    'postResponseScript',
+    'pre_request_script',
+    'post_response_script',
+    'preRequest',
+    'postResponse',
+    'pre_request',
+    'post_response',
+  ]) {
+    delete next[key];
+  }
+  return next;
+}
+
 export interface ApiCommentModel {
   id: string;
   author: string;
@@ -223,6 +316,7 @@ export interface RequestModel {
   variables: KeyValue[];
   tests: ApiAssertionModel[];
   extract: ApiExtractionModel[];
+  scripts: ApiScriptsModel;
   comments: ApiCommentModel[];
   requestPluginIds: string[];
   responsePluginIds: string[];
@@ -237,6 +331,7 @@ export interface FolderModel {
   id: string;
   name: string;
   items: ApiItemModel[];
+  scripts: ApiScriptsModel;
   raw: Record<string, any>;
 }
 
@@ -249,6 +344,7 @@ export interface CollectionModel {
   items: ApiItemModel[];
   variables: KeyValue[];
   auth: ApiAuthModel;
+  scripts: ApiScriptsModel;
   raw: Record<string, any>;
 }
 
@@ -1814,6 +1910,7 @@ function parseItem(rawValue: unknown, warnings?: string[]): ApiItemModel | null 
       items: list(raw.items)
         .map((item) => parseItem(item, warnings))
         .filter((item): item is ApiItemModel => item !== null),
+      scripts: parseScriptsFromRaw(raw),
       raw,
     };
   }
@@ -1849,6 +1946,7 @@ function parseItem(rawValue: unknown, warnings?: string[]): ApiItemModel | null 
       variables: parseKeyValues(raw.variables),
       tests,
       extract,
+      scripts: parseScriptsFromRaw(raw),
       comments: parseComments(raw.comments, warnings),
       requestPluginIds: parsePluginIds(plugins.request ?? raw.request_plugins),
       responsePluginIds: parsePluginIds(plugins.response ?? raw.response_plugins),
@@ -1922,12 +2020,13 @@ export function parseCollection(
     items,
     variables: parseKeyValues(raw.variables),
     auth,
+    scripts: parseScriptsFromRaw(raw),
     raw: rawWithId,
   };
 }
 
 export function requestToRaw(request: RequestModel): JsonMap {
-  const raw = { ...request.raw };
+  const raw = stripLegacyScriptFields(request.raw);
   delete raw['disabled_auto_headers'];
   delete raw['disabledAutoHeaders'];
   return {
@@ -1952,6 +2051,7 @@ export function requestToRaw(request: RequestModel): JsonMap {
     ),
     tests: request.tests.map(serializeAssertion),
     extract: request.extract.map(serializeExtraction),
+    scripts: scriptsToRaw(request.scripts),
     comments: request.comments.map(commentToRaw),
     plugins: {
       request: request.requestPluginIds,
@@ -1975,11 +2075,12 @@ export function requestToRaw(request: RequestModel): JsonMap {
 
 function folderToRaw(folder: FolderModel): JsonMap {
   return {
-    ...folder.raw,
+    ...stripLegacyScriptFields(folder.raw),
     type: 'folder',
     id: folder.id,
     name: folder.name,
     items: folder.items.map(serializeItem),
+    scripts: scriptsToRaw(folder.scripts),
   };
 }
 
@@ -1989,7 +2090,7 @@ function serializeItem(item: ApiItemModel): JsonMap {
 
 export function collectionToRaw(collection: CollectionModel): JsonMap {
   return {
-    ...collection.raw,
+    ...stripLegacyScriptFields(collection.raw),
     version: int(collection.raw.version, API_COLLECTION_VERSION),
     id: collection.raw.id || collection.docId,
     name: collection.name,
@@ -1998,6 +2099,7 @@ export function collectionToRaw(collection: CollectionModel): JsonMap {
       ...map(collection.raw.auth),
       ...authToRaw(collection.auth),
     },
+    scripts: scriptsToRaw(collection.scripts),
     items: collection.items.map(serializeItem),
   };
 }
@@ -2292,6 +2394,7 @@ export function makeNewRequest(
     variables: [],
     tests: [],
     extract: [],
+    scripts: emptyScripts(),
     comments: [],
     requestPluginIds: [],
     responsePluginIds: [],
@@ -2308,6 +2411,7 @@ export function makeNewFolder(name = 'New folder'): FolderModel {
     id: newId('fld'),
     name,
     items: [],
+    scripts: emptyScripts(),
     raw: { type: 'folder' },
   };
 }
@@ -2347,6 +2451,7 @@ export function newCollectionModel(name = 'New collection'): CollectionModel {
     items: [],
     variables: [],
     auth: emptyAuth('session'),
+    scripts: emptyScripts(),
     raw: { version: API_COLLECTION_VERSION, id },
   };
 }
@@ -2385,6 +2490,7 @@ export interface SendBuildContext {
   environment?: { id?: string; name: string; variables: KeyValue[] } | null;
   globals?: { variables: KeyValue[] } | null;
   runVariables?: Record<string, string>;
+  runtimeVariables?: Record<string, string>;
   resolvedSecrets?: Record<string, string>;
   secretNames?: Set<string>;
   oauthToken?: string | null;
@@ -2681,6 +2787,7 @@ export function buildSendDocumentWithContext(
     environment: context.environment,
     globals: context.globals,
     runVariables: context.runVariables,
+    runtimeVariables: context.runtimeVariables,
     resolvedSecrets: context.resolvedSecrets,
     secretNames: context.secretNames,
   });

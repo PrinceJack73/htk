@@ -272,9 +272,11 @@ export function RunnerView({
           run.rows.map((row, index) => {
             const color = !row.done
               ? 'var(--htk-text-tertiary)'
-              : row.failed
-                ? 'var(--htk-danger)'
-                : 'var(--htk-signal)';
+              : row.skipped
+                ? 'var(--htk-warn)'
+                : row.failed
+                  ? 'var(--htk-danger)'
+                  : 'var(--htk-signal)';
             return (
               <div
                 key={`${row.iteration}-${row.requestId}-${index}`}
@@ -335,7 +337,7 @@ export function RunnerView({
                         backgroundColor: `color-mix(in srgb, ${color} 10%, transparent)`,
                       }}
                     >
-                      {row.failed ? 'FAIL' : 'PASS'}
+                      {row.skipped ? 'SKIP' : row.failed ? 'FAIL' : 'PASS'}
                     </span>
                   ) : null}
                 </div>

@@ -72,7 +72,7 @@ function ExportDialog({
           </div>
         </div>
         <div className="text-[12px] leading-[1.45] text-[var(--htk-text-secondary)]">
-          Postman export keeps requests, folders, headers, params, bodies, auth, comments and
+          Postman export keeps requests, folders, headers, params, bodies, auth, scripts, comments and
           collection variables. Declarative tests and Extract rules are omitted and reported as
           warnings.
         </div>

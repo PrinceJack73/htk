@@ -1162,6 +1162,7 @@ export function importOpenApi(
     if (folder && folder.items.length) {
       collection.items.push({
         kind: 'folder',
+        scripts: { preRequest: '', postResponse: '' },
         id: folder.id,
         name: folder.name,
         items: folder.items,

@@ -38,6 +38,7 @@ import { GraphqlSchemaTab } from './GraphqlSchemaTab';
 import { GraphqlWorkspace } from './GraphqlWorkspace';
 import { MultipartEditor } from './MultipartEditor';
 import { SettingsTab } from './SettingsTab';
+import { ScriptsTab } from './ScriptsTab';
 import { TestsView } from './TestsView';
 import { Button, Label, Notice, UnderlineTabs } from './ui';
 
@@ -134,6 +135,13 @@ function RequestBuilder({
     { value: 'body', label: graphql ? 'Query' : 'Body' },
     ...(graphql ? [{ value: 'schema', label: 'Schema' }] : []),
     { value: 'auth', label: graphql ? 'Authorization' : 'Auth' },
+    {
+      value: 'scripts',
+      label: 'Scripts',
+      count:
+        (request.scripts.preRequest.trim() ? 1 : 0) +
+          (request.scripts.postResponse.trim() ? 1 : 0) || undefined,
+    },
     { value: 'tests', label: 'Tests' },
     { value: 'comments', label: 'Comments', count: request.comments.length || undefined },
     { value: 'settings', label: 'Settings' },
@@ -333,6 +341,8 @@ function RequestBuilder({
           />
         ) : tab === 'auth' ? (
           <AuthTab workspace={workspace} />
+        ) : tab === 'scripts' ? (
+          <ScriptsTab workspace={workspace} />
         ) : tab === 'tests' ? (
           <TestsView
             assertions={request.tests}

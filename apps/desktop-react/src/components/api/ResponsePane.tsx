@@ -236,6 +236,11 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
           <Notice tone="info">{pluginSelection}</Notice>
         </div>
       ) : null}
+      {workspace.scriptError && response ? (
+        <div className="shrink-0 px-3 py-1.5">
+          <Notice tone="danger">{workspace.scriptError}</Notice>
+        </div>
+      ) : null}
       {saveStatus ? (
         <div className="shrink-0 px-3 py-1.5">
           <Notice tone="signal" onDismiss={() => setSaveStatus(null)}>

@@ -10,6 +10,7 @@ import {
   type MultipartFieldModel,
   type RequestBodyModel,
   type RequestModel,
+  type ApiScriptsModel,
 } from '../../api-model';
 import {
   asBool,
@@ -648,6 +649,31 @@ function requestName(recordName: string, url: string): string {
   return trimmedUrl;
 }
 
+function readRequestlyScripts(
+  data: Record<string, any>,
+  record: Record<string, any>,
+): ApiScriptsModel {
+  const sources = [
+    asMap(data['scripts']),
+    asMap(record['scripts']),
+    data,
+    record,
+  ];
+  const pick = (...keys: string[]): string => {
+    for (const source of sources) {
+      for (const key of keys) {
+        const value = source[key];
+        if (typeof value === 'string' && value.trim() !== '') return value;
+      }
+    }
+    return '';
+  };
+  return {
+    preRequest: pick('preRequest', 'preRequestScript', 'pre_request_script', 'pre_request'),
+    postResponse: pick('postResponse', 'postResponseScript', 'post_response_script', 'post_response'),
+  };
+}
+
 function parseHttpApi(
   record: Record<string, any>,
   data: Record<string, any>,
@@ -670,6 +696,7 @@ function parseHttpApi(
     ? parseLegacyBody(request, headers, warnings)
     : parseCurrentBody(request, headers, warnings);
   const auth = parseRequestlyAuth(data['auth'] ?? request['auth'], warnings);
+  const scripts = readRequestlyScripts(data, record);
   const id = stringify(record['id']).trim();
   return makeImportedRequest({
     id: id || undefined,
@@ -680,6 +707,7 @@ function parseHttpApi(
     params,
     body,
     auth,
+    scripts,
   });
 }
 
@@ -724,6 +752,7 @@ function parseGraphqlApi(
       'A Requestly GraphQL schema file was not attached; re-attach it in the GraphQL tab.',
     );
   }
+  const scripts = readRequestlyScripts(data, record);
   const id = stringify(record['id']).trim();
   return makeImportedRequest({
     id: id || undefined,
@@ -734,6 +763,7 @@ function parseGraphqlApi(
     params,
     body,
     auth,
+    scripts,
     graphqlSchemaUrl: schemaUrl,
   });
 }
@@ -968,7 +998,6 @@ export function importRequestly(
       guard++;
     }
   }
-  let scriptCount = 0;
   const unsupportedTypes: Record<string, number> = {};
   let acceptedRequests = 0;
   let truncatedRequests = false;
@@ -985,8 +1014,6 @@ export function importRequestly(
     const recordType = stringify(record['type']).trim().toLowerCase();
     if (recordType === 'example' || recordType === 'example_api') continue;
     if (recordType === 'collection') {
-      const data = asMap(record['data']);
-      if (hasScripts(data['scripts']) || hasScripts(record['scripts'])) scriptCount++;
       const node = nodeByRecord.get(record);
       if (node && node.parentKey) {
         nodesByKey[node.parentKey]?.children.push(node.key);
@@ -1003,7 +1030,6 @@ export function importRequestly(
       continue;
     }
     const data = asMap(dataRaw);
-    if (hasScripts(data['scripts']) || hasScripts(record['scripts'])) scriptCount++;
     const dataTypeRaw = stringify(data['type']).trim();
     const dataType = dataTypeRaw.toLowerCase();
     const isHttp = dataType === 'http' || (legacy && !dataType);
@@ -1045,6 +1071,7 @@ export function importRequestly(
           kind: 'folder',
           id: folder.id || `fld_${child}`,
           name: folder.name || 'Untitled folder',
+          scripts: readRequestlyScripts(asMap(folder.record['data']), folder.record),
           items: buildItems(child, visiting),
           raw: { type: 'folder' },
         });
@@ -1067,6 +1094,7 @@ export function importRequestly(
           ...(node.id ? { id: node.id } : {}),
           auth: parseRequestlyAuth(data['auth'], warnings),
           variables: collectionVariables(data['variables']),
+          scripts: readRequestlyScripts(data, node.record),
         },
       ),
     );
@@ -1086,11 +1114,6 @@ export function importRequestly(
   }
   if (exampleCount) {
     warnings.push(`${exampleCount} saved Requestly examples were skipped.`);
-  }
-  if (scriptCount) {
-    warnings.push(
-      `${scriptCount} Requestly request/collection scripts were not imported.`,
-    );
   }
   for (const [label, count] of Object.entries(unsupportedTypes)) {
     warnings.push(
