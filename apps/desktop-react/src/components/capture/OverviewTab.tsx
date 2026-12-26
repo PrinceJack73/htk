@@ -4,9 +4,24 @@ import type { ExchangeRow, SessionRow } from '@shared/contract';
 import {
   annotationKey,
   EMPTY_ANNOTATION,
+  isAnnotationEmpty,
   parseAnnotationTags,
   type ExchangeAnnotation,
 } from '@/lib/capture-filter';
+import {
+  captureAnnotationId,
+  captureRecordForTarget,
+  conflictsForTarget,
+  exchangeFingerprint,
+  isRecordPending,
+  type SharedConflict,
+  type SharedNoteRecord,
+} from '@/lib/shared-notes';
+import {
+  sharedSyncStatusLabel,
+  useSharedNotes,
+  type SharedNotesController,
+} from '@/lib/use-shared-notes';
 import {
   cookieFlags,
   isCookieExpired,
@@ -94,14 +109,23 @@ function CookieLine({ cookie, dim = false }: { cookie: SessionCookie; dim?: bool
 }
 
 function NotesSection({
-  rowId,
+  target,
   annotation,
   onSave,
+  shared,
+  sharedRecord,
+  conflicts,
+  pending,
 }: {
-  rowId: string;
+  target: string;
   annotation: ExchangeAnnotation;
   onSave: (note: string, tags: string[]) => Promise<void>;
+  shared: SharedNotesController;
+  sharedRecord: SharedNoteRecord | null;
+  conflicts: SharedConflict[];
+  pending: boolean;
 }) {
+  const snapshot = shared.snapshot;
   const [note, setNote] = useState(annotation.note);
   const [tagsText, setTagsText] = useState(annotation.tags.join(', '));
   const [saving, setSaving] = useState(false);
@@ -120,7 +144,7 @@ function NotesSection({
     setIsError(false);
     try {
       await onSave(note, parseAnnotationTags(tagsText));
-      setStatus('Saved');
+      setStatus(snapshot.enabled ? 'Saved (local + shared)' : 'Saved');
     } catch (err) {
       setStatus(`Could not save: ${err instanceof Error ? err.message : String(err)}`);
       setIsError(true);
@@ -133,14 +157,21 @@ function NotesSection({
     <Card
       title="Notes & tags"
       trailing={
-        status ? (
-          <span
-            className="font-mono text-[10px]"
-            style={{ color: isError ? 'var(--htk-danger)' : 'var(--htk-signal)' }}
-          >
-            {status}
-          </span>
-        ) : null
+        <div className="flex items-center gap-2">
+          {snapshot.enabled ? (
+            <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+              {sharedSyncStatusLabel(snapshot)}
+            </span>
+          ) : null}
+          {status ? (
+            <span
+              className="font-mono text-[10px]"
+              style={{ color: isError ? 'var(--htk-danger)' : 'var(--htk-signal)' }}
+            >
+              {status}
+            </span>
+          ) : null}
+        </div>
       }
     >
       <textarea
@@ -168,11 +199,95 @@ function NotesSection({
           ))}
         </div>
       ) : null}
-      <div className="mt-2">
+      <div className="mt-2 flex flex-wrap items-center gap-2">
         <ActionButton kind="outline" disabled={saving} onClick={() => void save()}>
           {saving ? 'Saving…' : 'Save notes'}
         </ActionButton>
+        {snapshot.enabled ? (
+          <ActionButton
+            kind="quiet"
+            disabled={snapshot.syncing}
+            onClick={() => void shared.syncNow()}
+          >
+            {snapshot.syncing ? 'Syncing…' : 'Sync now'}
+          </ActionButton>
+        ) : null}
+        {snapshot.enabled && pending ? (
+          <span className="font-mono text-[10px] text-[var(--htk-warn)]">
+            Pending sync
+          </span>
+        ) : null}
       </div>
+      {snapshot.enabled && snapshot.lastSyncError ? (
+        <div className="mt-1.5 flex items-start gap-2 font-mono text-[10px] text-[var(--htk-danger)]">
+          <span className="min-w-0 flex-1 break-words">{snapshot.lastSyncError}</span>
+          <button
+            type="button"
+            className="shrink-0 underline outline-none"
+            onClick={() => void shared.dismissSyncError()}
+          >
+            Dismiss
+          </button>
+        </div>
+      ) : null}
+      {snapshot.enabled && sharedRecord ? (
+        <div className="mt-2 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-2">
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+            <span className="font-medium uppercase tracking-[0.4px] text-[var(--htk-info)]">
+              Team note
+            </span>
+            <span className="text-[var(--htk-text-secondary)]">
+              {sharedRecord.authorName}
+            </span>
+            <span>· {new Date(sharedRecord.updatedAtUnixMs).toLocaleString()}</span>
+            {sharedRecord.authorId === snapshot.identity.id ? <span>· you</span> : null}
+          </div>
+          <div className="mt-1 whitespace-pre-wrap break-words text-[12px] leading-4 text-[var(--htk-text-secondary)]">
+            {sharedRecord.note || '(no note text)'}
+          </div>
+          {sharedRecord.tags.length > 0 ? (
+            <div className="mt-1 flex flex-wrap gap-1">
+              {sharedRecord.tags.map((tag) => (
+                <span
+                  key={tag}
+                  className="rounded-sm border border-[color-mix(in_srgb,var(--htk-signal)_30%,transparent)] bg-[var(--htk-signal-dim)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--htk-signal)]"
+                >
+                  #{tag}
+                </span>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      {snapshot.enabled
+        ? conflicts.map((conflict) => (
+            <div
+              key={conflict.id}
+              className="mt-2 flex items-start gap-2 rounded-md border border-[color-mix(in_srgb,var(--htk-warn)_40%,transparent)] bg-[color-mix(in_srgb,var(--htk-warn)_10%,transparent)] px-2 py-1.5 text-[11px] leading-4 text-[var(--htk-warn)]"
+            >
+              <span className="min-w-0 flex-1">
+                {conflict.message}
+                {conflict.local && conflict.resolution === 'server-wins' ? (
+                  <span className="mt-0.5 block text-[10px] text-[var(--htk-text-tertiary)]">
+                    Your version: {conflict.local.note || '(empty)'}
+                  </span>
+                ) : null}
+              </span>
+              <button
+                type="button"
+                className="shrink-0 underline outline-none"
+                onClick={() => void shared.dismissConflict(conflict.id)}
+              >
+                Dismiss
+              </button>
+            </div>
+          ))
+        : null}
+      {snapshot.enabled ? (
+        <div className="mt-2 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+          Shared key: {target}
+        </div>
+      ) : null}
     </Card>
   );
 }
@@ -198,6 +313,23 @@ export function OverviewTab({
   onSelectExchange: (id: string) => void;
   responseBodyText: string;
 }) {
+  const shared = useSharedNotes();
+  const snapshot = shared.snapshot;
+  const sharedTarget = exchangeFingerprint(row);
+  const sharedRecord = snapshot.enabled
+    ? captureRecordForTarget(snapshot.state, sharedTarget)
+    : null;
+  const sharedConflicts = snapshot.enabled
+    ? conflictsForTarget(snapshot.state, sharedTarget)
+    : [];
+  const sharedPending = snapshot.enabled
+    ? isRecordPending(snapshot.state, captureAnnotationId(sharedTarget))
+    : false;
+  const localAnnotation = annotation ?? EMPTY_ANNOTATION;
+  const editorAnnotation: ExchangeAnnotation =
+    isAnnotationEmpty(localAnnotation) && sharedRecord
+      ? { note: sharedRecord.note, tags: sharedRecord.tags }
+      : localAnnotation;
   const segments = timelineSegments(row);
   const findings = diagnoseExchange(row, responseBodyText);
   const token = jwtFromHeaders(row.requestHeaders);
@@ -449,15 +581,18 @@ export function OverviewTab({
 
       <NotesSection
         key={`notes-${row.id}`}
-        rowId={row.id}
-        annotation={annotation ?? EMPTY_ANNOTATION}
+        target={sharedTarget}
+        annotation={editorAnnotation ?? EMPTY_ANNOTATION}
         onSave={onSaveAnnotation}
+        shared={shared}
+        sharedRecord={sharedRecord}
+        conflicts={sharedConflicts}
+        pending={sharedPending}
       />
-      {session ? (
-        <div className="px-1 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
-          Annotation key: {annotationKey(session.id, row.id)}
-        </div>
-      ) : null}
+      <div className="px-1 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+        {session ? <>Local annotation key: {annotationKey(session.id, row.id)} · </> : null}
+        Shared fingerprint: {sharedTarget}
+      </div>
     </div>
   );
 }

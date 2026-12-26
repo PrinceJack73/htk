@@ -446,19 +446,39 @@ export async function saveDaemonSettings(
 export const teamShareTokenAccount = 'team.share.token';
 
 export interface TeamShareSettings {
+  /** Enable encrypted bundle uploads to the relay. */
   enabled: boolean;
   relayUrl: string;
+  /** Opt-in: share capture annotations and API team comments across users. */
+  sharedNotesEnabled: boolean;
+  /** Namespaced workspace collection on the relay (same key + token = same notes). */
+  workspaceKey: string;
 }
 
 export const defaultTeamShareSettings: TeamShareSettings = {
   enabled: false,
   relayUrl: '',
+  sharedNotesEnabled: false,
+  workspaceKey: '',
 };
 
 export function normalizeTeamRelayUrl(raw: string): string {
   let value = raw.trim();
   while (value.endsWith('/')) value = value.slice(0, -1);
   return value;
+}
+
+export function normalizeWorkspaceKey(raw: string): string {
+  return raw.trim();
+}
+
+export function workspaceKeyProblem(raw: string): string | null {
+  const value = normalizeWorkspaceKey(raw);
+  if (!value) return 'Workspace key is required for shared notes.';
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(value)) {
+    return 'Workspace key must be 1-64 characters using letters, digits, - or _.';
+  }
+  return null;
 }
 
 export function teamRelayUrlProblem(raw: string): string | null {
@@ -486,17 +506,32 @@ export function parseTeamShareSettings(raw: unknown): TeamShareSettings {
   }
   const map = raw as Record<string, unknown>;
   const relay = typeof map.relay_url === 'string' ? map.relay_url.trim() : '';
+  const workspace =
+    typeof map.workspace_key === 'string' ? normalizeWorkspaceKey(map.workspace_key) : '';
   return {
     enabled: map.enabled === true,
     relayUrl: normalizeTeamRelayUrl(relay),
+    sharedNotesEnabled: map.shared_notes_enabled === true,
+    workspaceKey: workspace,
   };
 }
 
 export function validateTeamShareSettings(settings: TeamShareSettings): string | null {
   if (!settings.relayUrl.trim()) {
-    return settings.enabled ? 'Relay URL is required when team sharing is enabled.' : null;
+    if (settings.enabled) {
+      return 'Relay URL is required when team sharing is enabled.';
+    }
+    if (settings.sharedNotesEnabled) {
+      return 'Relay URL is required when shared notes are enabled.';
+    }
+    return null;
   }
-  return teamRelayUrlProblem(settings.relayUrl);
+  const relayProblem = teamRelayUrlProblem(settings.relayUrl);
+  if (relayProblem) return relayProblem;
+  if (settings.sharedNotesEnabled) {
+    return workspaceKeyProblem(settings.workspaceKey);
+  }
+  return null;
 }
 
 export class TeamShareSettingsStore {
@@ -519,10 +554,14 @@ export class TeamShareSettingsStore {
     const normalized: TeamShareSettings = {
       enabled: settings.enabled,
       relayUrl: normalizeTeamRelayUrl(settings.relayUrl),
+      sharedNotesEnabled: settings.sharedNotesEnabled,
+      workspaceKey: normalizeWorkspaceKey(settings.workspaceKey),
     };
     await writeJsonFile(this.storage, 'team_share.json', {
       enabled: normalized.enabled,
       relay_url: normalized.relayUrl,
+      shared_notes_enabled: normalized.sharedNotesEnabled,
+      workspace_key: normalized.workspaceKey,
     });
   }
 

@@ -72,6 +72,12 @@ import {
   withJarCookieHeader,
 } from '@/lib/capture-request';
 import { parseProtoSchema, type ProtoSchema } from '@/lib/capture-proto';
+import {
+  captureAnnotationForTarget,
+  exchangeFingerprint,
+  sharedTagsByFingerprint,
+} from '@/lib/shared-notes';
+import { useSharedNotes } from '@/lib/use-shared-notes';
 import type { CaptureWorkspace } from '@/lib/use-capture';
 import { formatBytes, splitUrl, statusTone } from '@/lib/format';
 import { cn } from '@/lib/utils';
@@ -140,6 +146,13 @@ export function CapturePage({
   const focusRefreshRef = useRef<Set<string>>(new Set());
 
   const blobCache = useBlobCache();
+  const sharedNotes = useSharedNotes();
+  const sharedNotesState = sharedNotes.snapshot.state;
+  const sharedNotesEnabled = sharedNotes.snapshot.enabled;
+  const sharedTags = useMemo(
+    () => sharedTagsByFingerprint(sharedNotesState),
+    [sharedNotesState],
+  );
   const activeSessionId = workspace.activeSession?.id ?? null;
   const online = daemon?.phase === 'connected';
 
@@ -267,21 +280,22 @@ export function CapturePage({
   const tagsByExchange = useMemo(() => tagsByExchangeId(annotations), [annotations]);
   const tagsOfRow = useCallback(
     (row: ExchangeRow): string[] => {
+      const shared = sharedTags.get(exchangeFingerprint(row));
       if (activeSessionId) {
         const exact = annotations[annotationKey(activeSessionId, row.id)];
         if (exact) return exact.tags;
-        if (!workspace.searching) return [];
+        if (!workspace.searching) return shared ?? [];
       }
-      return tagsByExchange.get(row.id) ?? [];
+      return tagsByExchange.get(row.id) ?? shared ?? [];
     },
-    [annotations, activeSessionId, workspace.searching, tagsByExchange],
+    [annotations, activeSessionId, workspace.searching, tagsByExchange, sharedTags],
   );
   const computedTagCounts = useMemo(() => {
-    if (tagCounts.length > 0) return tagCounts;
-    // While search results span sessions, still show tags attached to visible rows.
-    const lists = workspace.rows.map(tagsOfRow);
     const map = new Map<string, { tag: string; count: number }>();
-    for (const tags of lists) {
+    for (const item of tagCounts) {
+      map.set(item.key, { tag: item.tag, count: item.count });
+    }
+    const addList = (tags: Iterable<string>) => {
       const seen = new Set<string>();
       for (const raw of tags) {
         const tag = raw.trim();
@@ -293,11 +307,33 @@ export function CapturePage({
         if (existing) existing.count += 1;
         else map.set(key, { tag, count: 1 });
       }
+    };
+    // Shared-only tags on loaded rows, plus fallback tags for cross-session
+    // search results that are not covered by tagCountsForSession.
+    for (const row of workspace.rows) {
+      const exact = activeSessionId
+        ? annotations[annotationKey(activeSessionId, row.id)]
+        : undefined;
+      if (exact) continue;
+      const shared = sharedTags.get(exchangeFingerprint(row));
+      if (shared && shared.length > 0) {
+        addList(shared);
+        continue;
+      }
+      const fallback = tagsByExchange.get(row.id);
+      if (fallback && fallback.length > 0) addList(fallback);
     }
     return Array.from(map.entries())
       .map(([key, value]) => ({ key, tag: value.tag, count: value.count }))
       .sort((a, b) => a.key.localeCompare(b.key));
-  }, [tagCounts, workspace.rows, tagsOfRow]);
+  }, [
+    tagCounts,
+    workspace.rows,
+    annotations,
+    activeSessionId,
+    sharedTags,
+    tagsByExchange,
+  ]);
 
   const filtered = useMemo(
     () =>
@@ -342,12 +378,21 @@ export function CapturePage({
     };
   }, [workspace]);
 
-  const selectedAnnotation: ExchangeAnnotation = selectedRow
-    ? annotations[annotationKey(activeSessionId ?? '', selectedRow.id)] ?? {
-        note: '',
-        tags: [],
-      }
-    : { note: '', tags: [] };
+  const selectedLocalAnnotation = selectedRow
+    ? annotations[annotationKey(activeSessionId ?? '', selectedRow.id)]
+    : undefined;
+  const selectedSharedAnnotation =
+    selectedRow && sharedNotesEnabled
+      ? captureAnnotationForTarget(
+          sharedNotesState,
+          exchangeFingerprint(selectedRow),
+        )
+      : null;
+  const selectedAnnotation: ExchangeAnnotation = selectedLocalAnnotation ??
+    selectedSharedAnnotation ?? {
+      note: '',
+      tags: [],
+    };
 
   useEffect(() => {
     if (
@@ -444,8 +489,18 @@ export function CapturePage({
       await window.htk.storage.write('annotations.json', serializeAnnotationsDocument(next));
       annotationsRef.current = next;
       setAnnotations(next);
+      if (sharedNotesEnabled) {
+        const row = workspace.rows.find((item) => item.id === rowId) ?? selectedRow;
+        if (row) {
+          await sharedNotes.saveCaptureAnnotation(
+            exchangeFingerprint(row),
+            annotation.note,
+            annotation.tags,
+          );
+        }
+      }
     },
-    [activeSessionId],
+    [activeSessionId, sharedNotesEnabled, sharedNotes, workspace.rows, selectedRow],
   );
 
   const applyProtoSchema = useCallback(async (source: string, message: string) => {

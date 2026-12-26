@@ -29,14 +29,19 @@ release path.
   desktop settings, tray/menu-bar actions.
 - **Capture**: sessions, paging/search/views/filters/annotations, virtualized
   rows, replay/edit, full inspector tabs, WebSocket frames, SSE events,
-  advanced body viewer, capture tools/dialogs.
+  advanced body viewer, capture tools/dialogs. Overview Notes & tags keeps
+  local annotations and adds optional shared/team notes with author/time,
+  conflict notices and sync status.
 - **API client**: collections + environments/secrets, all request tabs (typed params + bulk edit), GraphQL
   workspace/schema, saved gRPC requests with all four call modes, response tools, runner/tests/extractions,
-  history, imports/exports, team bundles, Monaco editors.
+  history, imports/exports, team bundles, Monaco editors. Comments supports
+  local comments plus optional shared team comments (add/edit/delete,
+  author/time, sync status, offline queue).
 - **Rules/Paused/Mocks**: structured rule editor, match tester, pause conditions,
   breakpoint edit-before-continue, mock library and mocks-from-capture.
 - **System/Devices/Settings/Plugins**: native proxy/CA controls, pairing QR,
-  daemon/local settings, plugin runner/transforms and tool dialogs.
+  daemon/local settings, team relay/workspace/identity/shared-notes sync
+  controls, plugin runner/transforms and tool dialogs.
 
 ## Remaining work
 
@@ -44,6 +49,9 @@ release path.
 - Electron Builder packaging scripts bundling `htk`/`htk.exe` for macOS and
   Windows with signing/notarization/verifier parity.
 - Final visual/accessibility QA and cutover from `apps/desktop`.
+- Shared-notes polish: manual conflict reapply/merge UI, multi-workspace local
+  caches per device, background sync scheduling, and per-user auth/ACLs on the
+  self-hosted relay (workspace key + bearer token are shared today).
 
 ## Verification
 
@@ -59,5 +67,6 @@ Electron was smoke-tested against the Rust daemon in development and production
 builds: daemon spawn/status, live capture and advanced body rendering, API
 send, GraphQL + Monaco workspace, Rules structured editor, Paused/System/
 Devices/Settings/HAR pages, command palette, mocks overlay, Send-to-API and
-theme switching. `npm run typecheck`, `npm test` (160 tests) and `npm run
-build` are green.
+theme switching. `npm run typecheck`, `npm test` and `npm run build` are
+green; targeted `cargo test -p htk-cli share_server` covers the relay's shared
+notes endpoints alongside encrypted bundle uploads.

@@ -33,10 +33,15 @@ import {
   validateAiAssistSettings,
   validateDaemonSettings,
   validateTeamShareSettings,
+  workspaceKeyProblem,
   type AiAssistSettings,
   type DaemonAppSettings,
   type TeamShareSettings,
 } from '@/lib/stores';
+import {
+  sharedSyncStatusLabel,
+  useSharedNotes,
+} from '@/lib/use-shared-notes';
 import { PluginsSection } from '@/screens/PluginsSection';
 import { RequestlyPackagesSection } from '@/components/api/RequestlyPackagesSection';
 import { DevicesPage } from '@/screens/DevicesPage';
@@ -328,12 +333,28 @@ export function SettingsPage({
 
   const [teamEnabled, setTeamEnabled] = useState(defaultTeamShareSettings.enabled);
   const [teamRelayUrl, setTeamRelayUrl] = useState(defaultTeamShareSettings.relayUrl);
+  const [teamSharedNotesEnabled, setTeamSharedNotesEnabled] = useState(
+    defaultTeamShareSettings.sharedNotesEnabled,
+  );
+  const [teamWorkspaceKey, setTeamWorkspaceKey] = useState(
+    defaultTeamShareSettings.workspaceKey,
+  );
+  const [teamDisplayName, setTeamDisplayName] = useState('');
   const [teamToken, setTeamToken] = useState('');
   const [teamTokenStored, setTeamTokenStored] = useState(false);
   const [teamLoading, setTeamLoading] = useState(false);
   const [teamSaving, setTeamSaving] = useState(false);
   const [teamError, setTeamError] = useState<string | null>(null);
   const [teamStatus, setTeamStatus] = useState<string | null>(null);
+  const sharedNotes = useSharedNotes();
+  const sharedNotesSnapshot = sharedNotes.snapshot;
+  const identityLoadedRef = useRef(false);
+
+  useEffect(() => {
+    if (!sharedNotesSnapshot.ready || identityLoadedRef.current) return;
+    identityLoadedRef.current = true;
+    setTeamDisplayName(sharedNotesSnapshot.identity.name);
+  }, [sharedNotesSnapshot.ready, sharedNotesSnapshot.identity.name]);
 
   const [aiEnabled, setAiEnabled] = useState(defaultAiAssistSettings.enabled);
   const [aiBaseUrl, setAiBaseUrl] = useState(defaultAiAssistSettings.baseUrl);
@@ -564,6 +585,8 @@ export function SettingsPage({
       const token = await teamStore.readToken();
       setTeamEnabled(settings.enabled);
       setTeamRelayUrl(settings.relayUrl);
+      setTeamSharedNotesEnabled(settings.sharedNotesEnabled);
+      setTeamWorkspaceKey(settings.workspaceKey);
       setTeamTokenStored(Boolean(token && token.trim()));
       setTeamToken('');
       setTeamStatus(null);
@@ -603,6 +626,8 @@ export function SettingsPage({
     const settings: TeamShareSettings = {
       enabled: teamEnabled,
       relayUrl: normalizeTeamRelayUrl(teamRelayUrl),
+      sharedNotesEnabled: teamSharedNotesEnabled,
+      workspaceKey: teamWorkspaceKey.trim(),
     };
     const problem = validateTeamShareSettings(settings);
     if (problem) {
@@ -621,7 +646,11 @@ export function SettingsPage({
         stored = await teamStore.writeToken(token);
         if (!stored) throw new Error('The secret store did not accept the team sharing token.');
       }
+      await sharedNotes.setIdentityName(teamDisplayName);
+      await sharedNotes.reloadConfig();
       setTeamRelayUrl(settings.relayUrl);
+      setTeamSharedNotesEnabled(settings.sharedNotesEnabled);
+      setTeamWorkspaceKey(settings.workspaceKey);
       setTeamTokenStored(stored);
       setTeamToken('');
       setTeamStatus('Team sharing settings saved.');
@@ -635,6 +664,7 @@ export function SettingsPage({
   const clearTeamToken = async () => {
     try {
       await teamStore.clearToken();
+      await sharedNotes.reloadConfig();
       setTeamTokenStored(false);
       setTeamToken('');
       setTeamStatus('Team sharing token removed.');
@@ -941,7 +971,7 @@ export function SettingsPage({
 
           <SectionCard
             title="Team sharing (optional)"
-            description={`Upload an encrypted team bundle to your own relay and copy a share link. Passphrases never leave this machine and are never part of the link. The relay URL is saved in ~/.htk/team_share.json; the optional bearer token is stored in the secret store. Sharing is off by default.`}
+            description={`Upload encrypted team bundles and optionally share capture annotations and API team comments through your own relay. Bundle passphrases never leave this machine; shared notes are sent to the relay as plain JSON (use an HTTPS relay) only when shared notes are enabled. Relay URL, workspace key and your local display name live in ~/.htk/team_share.json and ~/.htk/team_identity.json; the optional bearer token is stored in the secret store. Sharing is off by default.`}
             right={
               teamLoading ? (
                 <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
@@ -953,10 +983,21 @@ export function SettingsPage({
             <div className="p-3 pt-2">
               <ToggleRow
                 label="Enable relay sharing"
-                hint="Off by default; uploads only on explicit action"
+                hint="Off by default; encrypted bundle uploads only on explicit action"
                 checked={teamEnabled}
                 onChange={(value) => {
                   setTeamEnabled(value);
+                  setTeamError(null);
+                  setTeamStatus(null);
+                }}
+                disabled={teamLoading || teamSaving}
+              />
+              <ToggleRow
+                label="Enable shared annotations & team notes"
+                hint="Opt-in; shares note/tag text, comment text and author name/id only — no capture URLs, headers, bodies or tokens"
+                checked={teamSharedNotesEnabled}
+                onChange={(value) => {
+                  setTeamSharedNotesEnabled(value);
                   setTeamError(null);
                   setTeamStatus(null);
                 }}
@@ -971,6 +1012,29 @@ export function SettingsPage({
                   setTeamError(null);
                 }}
                 placeholder="https://relay.example.com"
+                disabled={teamLoading || teamSaving}
+              />
+              <Field
+                label="Workspace key"
+                hint="Namespace collection on the relay; use the same key and token on every device"
+                value={teamWorkspaceKey}
+                onChange={(value) => {
+                  setTeamWorkspaceKey(value);
+                  setTeamError(null);
+                }}
+                placeholder="team-default"
+                disabled={teamLoading || teamSaving}
+              />
+              <Field
+                label="Your display name"
+                hint="Stored locally in ~/.htk/team_identity.json (not a secret); shown as author on shared notes"
+                value={teamDisplayName}
+                onChange={(value) => {
+                  setTeamDisplayName(value);
+                  setTeamError(null);
+                }}
+                placeholder="You"
+                mono={false}
                 disabled={teamLoading || teamSaving}
               />
               <Field
@@ -1006,7 +1070,9 @@ export function SettingsPage({
                 <span className="ml-auto font-mono text-[10px] text-[var(--htk-text-tertiary)]">
                   {teamRelayUrl.trim() && teamRelayUrlProblem(teamRelayUrl.trim())
                     ? teamRelayUrlProblem(teamRelayUrl.trim())
-                    : ''}
+                    : teamSharedNotesEnabled && workspaceKeyProblem(teamWorkspaceKey)
+                      ? workspaceKeyProblem(teamWorkspaceKey)
+                      : ''}
                 </span>
               </div>
               {teamStatus ? (
@@ -1019,6 +1085,77 @@ export function SettingsPage({
                   {teamError}
                 </div>
               ) : null}
+              <div className="mt-3 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-medium uppercase tracking-[0.4px] text-[var(--htk-text-tertiary)]">
+                    Shared notes sync
+                  </span>
+                  <span className="font-mono text-[11px] text-[var(--htk-text-secondary)]">
+                    {sharedSyncStatusLabel(sharedNotesSnapshot)}
+                  </span>
+                  {sharedNotesSnapshot.workspaceKey ? (
+                    <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+                      workspace {sharedNotesSnapshot.workspaceKey}
+                    </span>
+                  ) : null}
+                  <div className="ml-auto">
+                    <ActionButton
+                      variant="quiet"
+                      onClick={() => void sharedNotes.syncNow()}
+                      disabled={!sharedNotesSnapshot.enabled || sharedNotesSnapshot.syncing}
+                    >
+                      <RefreshCw size={12} />
+                      {sharedNotesSnapshot.syncing ? 'Syncing…' : 'Sync now'}
+                    </ActionButton>
+                  </div>
+                </div>
+                <div className="mt-1 font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+                  {sharedNotesSnapshot.lastSyncAtUnixMs
+                    ? `Last sync ${new Date(sharedNotesSnapshot.lastSyncAtUnixMs).toLocaleString()}`
+                    : 'Not synced yet'}
+                  {` · ${sharedNotesSnapshot.pendingCount} pending · ${sharedNotesSnapshot.conflictCount} conflict${sharedNotesSnapshot.conflictCount === 1 ? '' : 's'}`}
+                </div>
+                {sharedNotesSnapshot.lastSyncError ? (
+                  <div className="mt-1.5 flex items-start gap-2 font-mono text-[11px] text-[var(--htk-danger)]">
+                    <span className="min-w-0 flex-1 break-words">
+                      {sharedNotesSnapshot.lastSyncError}
+                    </span>
+                    <ActionButton
+                      variant="quiet"
+                      onClick={() => void sharedNotes.dismissSyncError()}
+                    >
+                      Dismiss
+                    </ActionButton>
+                  </div>
+                ) : null}
+                {Object.values(sharedNotesSnapshot.state.conflicts).length > 0 ? (
+                  <div className="mt-2 space-y-1.5">
+                    {Object.values(sharedNotesSnapshot.state.conflicts).map((conflict) => (
+                      <div
+                        key={conflict.id}
+                        className="flex items-start gap-2 rounded border border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2 py-1.5"
+                      >
+                        <span className="min-w-0 flex-1 text-[11px] leading-4 text-[var(--htk-text-secondary)]">
+                          {conflict.message}
+                        </span>
+                        <ActionButton
+                          variant="quiet"
+                          onClick={() => void sharedNotes.dismissConflict(conflict.id)}
+                        >
+                          Dismiss
+                        </ActionButton>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+                <div className="mt-1.5 text-[10px] leading-4 text-[var(--htk-text-tertiary)]">
+                  Capture notes sync by method + host + path (query strings are
+                  never shared); API comments sync by saved collection and
+                  request ids. Saved notes/comments persist locally in
+                  ~/.htk/shared_notes.json and queue offline edits until the
+                  relay is reachable or Sync now is pressed.
+                </div>
+              </div>
             </div>
           </SectionCard>
 
@@ -1263,6 +1400,8 @@ export function SettingsPage({
             <Row label="Cookies" value="~/.htk/cookies.json" />
             <Row label="Appearance" value="~/.htk/ui.json" />
             <Row label="Team sharing" value="~/.htk/team_share.json" />
+            <Row label="Shared notes cache" value="~/.htk/shared_notes.json" />
+            <Row label="Local identity" value="~/.htk/team_identity.json" />
             <Row label="AI assist" value="~/.htk/ai_assist.json" />
             <Row label="Proto schemas" value="~/.htk/proto_schemas.json" />
             <Row
@@ -1306,6 +1445,7 @@ function MigrationStatus() {
     'Plugins: store, editor, hooks, sandboxed runner and run/view/export dialogs',
     'Share report, cookie jar, JWT, code snippets, response diff, explainer, OpenAPI, proto and HAR dialogs',
     'Encrypted team bundle export/import with WebCrypto PBKDF2 + AES-GCM and relay upload',
+    'Shared capture annotations and API team comments with offline queue/conflict notices via self-hosted relay',
     'Monaco editors and structured JSON body tools',
   ];
   const next = [

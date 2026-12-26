@@ -120,14 +120,23 @@ describe('team sharing and AI assist settings stores', () => {
     const storage = new MemoryStorage();
     const secrets = new MemorySecrets();
     const store = new TeamShareSettingsStore(storage, secrets);
-    await store.save({ enabled: true, relayUrl: 'https://relay.example.com/' });
+    await store.save({
+      enabled: true,
+      relayUrl: 'https://relay.example.com/',
+      sharedNotesEnabled: false,
+      workspaceKey: '',
+    });
     expect(JSON.parse((await storage.read('team_share.json'))!)).toEqual({
       enabled: true,
       relay_url: 'https://relay.example.com',
+      shared_notes_enabled: false,
+      workspace_key: '',
     });
     expect(await store.load()).toEqual({
       enabled: true,
       relayUrl: 'https://relay.example.com',
+      sharedNotesEnabled: false,
+      workspaceKey: '',
     });
     expect(await store.writeToken('secret-token')).toBe(true);
     expect(await store.readToken()).toBe('secret-token');
@@ -145,10 +154,46 @@ describe('team sharing and AI assist settings stores', () => {
       'credentials',
     );
     expect(teamRelayUrlProblem('https://relay.example.com?a=1')).toContain('query');
-    expect(validateTeamShareSettings({ enabled: true, relayUrl: '' })).toContain(
-      'Relay URL is required',
-    );
-    expect(validateTeamShareSettings({ enabled: false, relayUrl: '' })).toBeNull();
+    expect(
+      validateTeamShareSettings({
+        enabled: true,
+        relayUrl: '',
+        sharedNotesEnabled: false,
+        workspaceKey: '',
+      }),
+    ).toContain('Relay URL is required');
+    expect(
+      validateTeamShareSettings({
+        enabled: false,
+        relayUrl: '',
+        sharedNotesEnabled: false,
+        workspaceKey: '',
+      }),
+    ).toBeNull();
+    expect(
+      validateTeamShareSettings({
+        enabled: false,
+        relayUrl: 'https://relay.example.com',
+        sharedNotesEnabled: true,
+        workspaceKey: '',
+      }),
+    ).toContain('Workspace key');
+    expect(
+      validateTeamShareSettings({
+        enabled: false,
+        relayUrl: 'https://relay.example.com',
+        sharedNotesEnabled: true,
+        workspaceKey: 'team-a_1',
+      }),
+    ).toBeNull();
+    expect(
+      validateTeamShareSettings({
+        enabled: false,
+        relayUrl: 'https://relay.example.com',
+        sharedNotesEnabled: true,
+        workspaceKey: 'bad/key',
+      }),
+    ).toContain('Workspace key');
   });
 
   it('persists AI settings and validates enabled config', async () => {
