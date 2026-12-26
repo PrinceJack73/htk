@@ -8,6 +8,7 @@ import {
   oauth2TokenMetadata,
   OAuth2Exception,
   OAuth2TokenProvider,
+  parseOAuth2ManualCallback,
   parseStoredOAuth2Token,
   runOAuth2InteractiveFlow,
   serializeOAuth2Token,
@@ -200,6 +201,121 @@ describe('OAuth 2.0 token provider', () => {
     await expect(
       provider.obtainToken(baseFields({ oauthGrant: 'refreshToken', oauthRefreshToken: '' })),
     ).rejects.toThrow(/refresh token is empty/i);
+  });
+
+  it('sends custom token request parameters and headers on every token grant', async () => {
+    requestMock.mockResolvedValue(
+      jsonResponse({
+        access_token: 'custom-token',
+        token_type: 'Bearer',
+        expires_in: 3600,
+      }),
+    );
+    const extras = {
+      oauthCustomTokenParams: [
+        { key: 'audience', value: 'https://api.example.test', enabled: true },
+        { key: 'disabled_param', value: 'off', enabled: false },
+        { key: '   ', value: 'ignored', enabled: true },
+      ],
+      oauthCustomTokenHeaders: [
+        { key: 'X-Tenant', value: 'demo', enabled: true },
+        { key: 'X-Disabled', value: 'no', enabled: false },
+      ],
+    };
+    const provider = new OAuth2TokenProvider({
+      clock: () => new Date('2026-01-01T00:00:00Z'),
+    });
+
+    await provider.obtainToken(baseFields(extras));
+    expect(formOf(0)).toEqual({
+      grant_type: 'client_credentials',
+      client_id: 'client-id',
+      client_secret: 'client-secret',
+      scope: 'read write',
+      audience: 'https://api.example.test',
+    });
+    expect(formOf(0)).not.toHaveProperty('disabled_param');
+    expect(requestMock.mock.calls[0][0].headers).toEqual({
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'application/json',
+      'X-Tenant': 'demo',
+    });
+
+    await provider.obtainToken(
+      baseFields({
+        ...extras,
+        oauthGrant: 'password',
+        username: 'ada',
+        password: 'secret',
+      }),
+    );
+    expect(formOf(1)).toMatchObject({
+      grant_type: 'password',
+      username: 'ada',
+      password: 'secret',
+      audience: 'https://api.example.test',
+    });
+
+    await provider.obtainToken(
+      baseFields({
+        ...extras,
+        oauthGrant: 'refreshToken',
+        oauthRefreshToken: 'refresh-1',
+      }),
+    );
+    expect(formOf(2)).toMatchObject({
+      grant_type: 'refresh_token',
+      refresh_token: 'refresh-1',
+      audience: 'https://api.example.test',
+    });
+
+    await provider.exchangeAuthorizationCode(
+      baseFields({
+        ...extras,
+        oauthGrant: 'authorizationCodePkce',
+        oauthClientSecret: '',
+        token: '',
+      }),
+      'code-1',
+      { codeVerifier: 'verifier-1', redirectUri: 'https://app.test/cb' },
+    );
+    expect(formOf(3)).toEqual({
+      grant_type: 'authorization_code',
+      code: 'code-1',
+      client_id: 'client-id',
+      redirect_uri: 'https://app.test/cb',
+      code_verifier: 'verifier-1',
+      audience: 'https://api.example.test',
+    });
+    expect(requestMock.mock.calls[3][0].headers['X-Tenant']).toBe('demo');
+    expect(requestMock.mock.calls[3][0].headers).not.toHaveProperty('X-Disabled');
+
+    await provider.refreshInteractiveToken(
+      baseFields({
+        ...extras,
+        oauthGrant: 'authorizationCodePkce',
+        oauthClientSecret: '',
+        oauthRefreshToken: 'refresh-interactive',
+        token: '',
+      }),
+    );
+    expect(formOf(4)).toMatchObject({
+      grant_type: 'refresh_token',
+      refresh_token: 'refresh-interactive',
+      client_id: 'client-id',
+      audience: 'https://api.example.test',
+    });
+    expect(requestMock.mock.calls[4][0].headers['X-Tenant']).toBe('demo');
+
+    await expect(
+      provider.obtainToken(
+        baseFields({
+          oauthCustomTokenHeaders: [
+            { key: 'X-Bad', value: 'line1\r\nline2', enabled: true },
+          ],
+        }),
+      ),
+    ).rejects.toThrow(/invalid newline/i);
   });
 });
 
@@ -664,6 +780,235 @@ describe('OAuth 2.0 interactive token exchange and persistence helpers', () => {
     await expect(
       runOAuth2InteractiveFlow(baseFields({ oauthGrant: 'clientCredentials' }), { provider }),
     ).rejects.toThrow(/does not use interactive/i);
+  });
+
+  it('honors exact configured loopback and custom-scheme callback URLs', async () => {
+    const authorizeLoopback = vi.fn();
+    (window.htk as any).oauth = { authorizeLoopback };
+    const provider = new OAuth2TokenProvider({
+      clock: () => new Date('2026-05-01T00:00:00Z'),
+    });
+
+    const loopbackAuth = baseFields({
+      oauthGrant: 'authorizationCodePkce',
+      oauthAuthorizationUrl: 'https://provider.test/authorize',
+      oauthCallbackUrl: 'http://localhost:8123/oauth/callback',
+      oauthClientSecret: '',
+      oauthState: 'state-loopback',
+      token: '',
+    });
+    requestMock.mockResolvedValueOnce(
+      jsonResponse({ access_token: 'loopback-token', token_type: 'Bearer' }),
+    );
+    authorizeLoopback.mockResolvedValueOnce({
+      state: 'state-loopback',
+      code: 'loopback-code',
+      redirectUri: 'http://localhost:8123/oauth/callback',
+    });
+    const loopbackResult = await runOAuth2InteractiveFlow(loopbackAuth, {
+      provider,
+      flowId: 'flow-loopback',
+    });
+    const loopbackParams = authorizeLoopback.mock.calls[0][0];
+    expect(loopbackParams.redirectUri).toBe('http://localhost:8123/oauth/callback');
+    expect(
+      new URL(loopbackParams.authorizationUrl).searchParams.get('redirect_uri'),
+    ).toBe('http://localhost:8123/oauth/callback');
+    expect(formOf(0)).toMatchObject({
+      grant_type: 'authorization_code',
+      code: 'loopback-code',
+      redirect_uri: 'http://localhost:8123/oauth/callback',
+    });
+    expect(loopbackResult.redirectUri).toBe('http://localhost:8123/oauth/callback');
+
+    requestMock.mockReset();
+    requestMock.mockResolvedValueOnce(
+      jsonResponse({ access_token: 'scheme-token', token_type: 'Bearer' }),
+    );
+    const schemeAuth = baseFields({
+      oauthGrant: 'authorizationCode',
+      oauthAuthorizationUrl: 'https://provider.test/authorize',
+      oauthCallbackUrl: 'myapp://callback',
+      oauthState: 'state-scheme',
+      token: '',
+    });
+    authorizeLoopback.mockResolvedValueOnce({
+      state: 'state-scheme',
+      code: 'scheme-code',
+      redirectUri: 'myapp://callback',
+    });
+    const schemeResult = await runOAuth2InteractiveFlow(schemeAuth, {
+      provider,
+      flowId: 'flow-scheme',
+    });
+    const schemeParams = authorizeLoopback.mock.calls[1][0];
+    expect(schemeParams.redirectUri).toBe('myapp://callback');
+    expect(
+      new URL(schemeParams.authorizationUrl).searchParams.get('redirect_uri'),
+    ).toBe('myapp://callback');
+    expect(formOf(0)).toMatchObject({
+      grant_type: 'authorization_code',
+      code: 'scheme-code',
+      redirect_uri: 'myapp://callback',
+    });
+    expect(schemeResult.redirectUri).toBe('myapp://callback');
+  });
+
+  it('supports manual callback completion and validates state for non-loopback redirects', async () => {
+    const authorizeLoopback = vi.fn();
+    (window.htk as any).oauth = { authorizeLoopback };
+    requestMock.mockReset();
+    const provider = new OAuth2TokenProvider({
+      clock: () => new Date('2026-05-01T00:00:00Z'),
+    });
+    const auth = baseFields({
+      oauthGrant: 'authorizationCodePkce',
+      oauthAuthorizationUrl: 'https://provider.test/authorize',
+      oauthCallbackUrl: 'https://app.test/callback',
+      oauthClientSecret: '',
+      oauthState: 'state-manual',
+      token: '',
+    });
+    const openExternal = vi.fn().mockResolvedValue(undefined);
+    const manualCallback = vi.fn().mockResolvedValue(
+      'https://app.test/callback?code=manual-code&state=state-manual',
+    );
+    requestMock.mockResolvedValueOnce(
+      jsonResponse({ access_token: 'manual-token', token_type: 'Bearer' }),
+    );
+    const result = await runOAuth2InteractiveFlow(auth, {
+      provider,
+      flowId: 'flow-manual',
+      manualCallback,
+      openExternal,
+    });
+    expect(authorizeLoopback).not.toHaveBeenCalled();
+    expect(manualCallback).toHaveBeenCalledTimes(1);
+    const context = manualCallback.mock.calls[0][0];
+    expect(context.flowId).toBe('flow-manual');
+    expect(context.responseType).toBe('code');
+    expect(context.authorization.redirectUri).toBe('https://app.test/callback');
+    expect(
+      new URL(context.authorization.url).searchParams.get('redirect_uri'),
+    ).toBe('https://app.test/callback');
+    expect(openExternal).toHaveBeenCalledWith(context.authorization.url);
+    expect(formOf(0)).toMatchObject({
+      grant_type: 'authorization_code',
+      code: 'manual-code',
+      redirect_uri: 'https://app.test/callback',
+      code_verifier: result.authorization.codeVerifier,
+    });
+    expect(result.token.accessToken).toBe('manual-token');
+    expect(result.redirectUri).toBe('https://app.test/callback');
+
+    requestMock.mockReset();
+    requestMock.mockResolvedValueOnce(
+      jsonResponse({ access_token: 'bare-code-token', token_type: 'Bearer' }),
+    );
+    manualCallback.mockResolvedValueOnce('bare-manual-code');
+    const bareResult = await runOAuth2InteractiveFlow(auth, {
+      provider,
+      manualCallback,
+      openExternal,
+    });
+    expect(bareResult.token.accessToken).toBe('bare-code-token');
+    expect(formOf(0)).toMatchObject({
+      code: 'bare-manual-code',
+      redirect_uri: 'https://app.test/callback',
+    });
+    expect(requestMock).toHaveBeenCalledTimes(1);
+
+    requestMock.mockReset();
+    manualCallback.mockResolvedValueOnce(
+      'https://app.test/callback?code=bad&state=wrong',
+    );
+    await expect(
+      runOAuth2InteractiveFlow(auth, { provider, manualCallback, openExternal }),
+    ).rejects.toThrow(/state mismatch/i);
+    expect(requestMock).not.toHaveBeenCalled();
+
+    manualCallback.mockResolvedValueOnce(
+      'https://app.test/callback?error=access_denied&error_description=User%20denied&state=state-manual',
+    );
+    await expect(
+      runOAuth2InteractiveFlow(auth, { provider, manualCallback, openExternal }),
+    ).rejects.toThrow(/Authorization failed: access_denied \(User denied\)/);
+    expect(requestMock).not.toHaveBeenCalled();
+
+    manualCallback.mockResolvedValueOnce(null);
+    await expect(
+      runOAuth2InteractiveFlow(auth, { provider, manualCallback, openExternal }),
+    ).rejects.toThrow(/cancelled/i);
+
+    await expect(runOAuth2InteractiveFlow(auth, { provider })).rejects.toThrow(
+      /manual completion/i,
+    );
+
+    await expect(
+      runOAuth2InteractiveFlow(auth, {
+        provider,
+        timeoutMs: 40,
+        manualCallback: () => new Promise<string>(() => undefined),
+      }),
+    ).rejects.toThrow(/timed out/i);
+
+    const implicitAuth = baseFields({
+      oauthGrant: 'implicit',
+      oauthAuthorizationUrl: 'https://provider.test/authorize',
+      oauthCallbackUrl: 'https://app.test/callback',
+      oauthState: 'state-implicit',
+      token: '',
+    });
+    const implicit = await runOAuth2InteractiveFlow(implicitAuth, {
+      provider,
+      manualCallback: async () =>
+        '#access_token=manual-implicit&token_type=Bearer&expires_in=600&state=state-implicit',
+    });
+    expect(implicit.token.accessToken).toBe('manual-implicit');
+    expect(implicit.redirectUri).toBe('https://app.test/callback');
+    expect(requestMock).not.toHaveBeenCalled();
+  });
+
+  it('parses manual callback query and fragment forms and rejects bare codes', () => {
+    const options = {
+      expectedState: 'state-1',
+      responseType: 'code' as const,
+      redirectUri: 'https://app.test/cb',
+    };
+    expect(
+      parseOAuth2ManualCallback('?code=abc&state=state-1', options),
+    ).toEqual({
+      code: 'abc',
+      state: 'state-1',
+      redirectUri: 'https://app.test/cb',
+    });
+    expect(
+      parseOAuth2ManualCallback('code=abc&state=state-1', options),
+    ).toEqual({
+      code: 'abc',
+      state: 'state-1',
+      redirectUri: 'https://app.test/cb',
+    });
+    expect(parseOAuth2ManualCallback('bare-code', options)).toEqual({
+      code: 'bare-code',
+      state: 'state-1',
+      redirectUri: 'https://app.test/cb',
+    });
+    expect(() => parseOAuth2ManualCallback('?code=abc', options)).toThrow(
+      /missing the state/i,
+    );
+    expect(() =>
+      parseOAuth2ManualCallback(
+        'https://app.test/cb?code=abc&state=wrong',
+        options,
+      ),
+    ).toThrow(/state mismatch/i);
+    expect(
+      parseOAuth2ManualCallback('#access_token=tok&state=state-1&expires_in=60', {
+        ...options,
+        responseType: 'token',
+      }),
+    ).toMatchObject({ accessToken: 'tok', expiresIn: 60, state: 'state-1' });
   });
 
   it('validates state and formats token expiry status', () => {

@@ -27,7 +27,12 @@ import {
 } from './dialogs';
 import type { HtkGrpcClient } from './grpc';
 import { httpRequest } from './http';
-import { runOAuthLoopbackFlow } from './oauth-loopback';
+import {
+  OAuthDeepLinkDispatcher,
+  runOAuthCustomSchemeFlow,
+  runOAuthLoopbackFlow,
+} from './oauth-loopback';
+import { analyzeOAuthCallbackUrl } from '../shared/oauth-callback';
 import { WebSocketManager } from './websocket';
 import { awsCredentials } from './aws';
 import { dataDirectory, describeError } from './paths';
@@ -53,10 +58,11 @@ export interface IpcContext {
   desktop: DesktopShell;
   windows: WindowController;
   buildDaemonState(): Promise<DaemonState>;
+  oauthDeepLinks: OAuthDeepLinkDispatcher;
 }
 
 export function registerIpc(ctx: IpcContext): void {
-  const { supervisor, grpcClient, desktop, windows } = ctx;
+  const { supervisor, grpcClient, desktop, windows, oauthDeepLinks } = ctx;
   const websocketManager = new WebSocketManager<WebContents>((sender, event) => {
     if (!sender.isDestroyed()) sender.send('ws:event', event);
   });
@@ -335,6 +341,20 @@ export function registerIpc(ctx: IpcContext): void {
       const state = typeof params?.state === 'string' ? params.state : '';
       if (!authorizationUrl) throw new Error('OAuth authorization URL is required.');
       if (!state.trim()) throw new Error('OAuth state is required.');
+      const redirectUri =
+        typeof params?.redirectUri === 'string' ? params.redirectUri.trim() : '';
+      if (redirectUri.length > 2048) {
+        throw new Error('OAuth callback URL is too long.');
+      }
+      const callback = analyzeOAuthCallbackUrl(redirectUri);
+      if (callback.kind === 'invalid') {
+        throw new Error(callback.reason ?? 'OAuth callback URL is invalid.');
+      }
+      if (callback.kind === 'manual') {
+        throw new Error(
+          'This callback URL must be completed with the manual callback flow in the app.',
+        );
+      }
       const responseType = params?.responseType === 'token' ? 'token' : 'code';
       const requestedTimeout = Number(params?.timeoutMs);
       const timeoutMs =
@@ -342,11 +362,33 @@ export function registerIpc(ctx: IpcContext): void {
           ? Math.min(Math.max(Math.round(requestedTimeout), 1000), 10 * 60_000)
           : 5 * 60_000;
 
+      if (callback.kind === 'custom-scheme') {
+        return await runOAuthCustomSchemeFlow({
+          dispatcher: oauthDeepLinks,
+          flowId,
+          authorizationUrl,
+          expectedState: state,
+          redirectUri: callback.redirectUri,
+          responseType,
+          timeoutMs,
+          openExternal: openExternalUrl,
+          onSession: (session) => {
+            oauthFlows.set(flowId, { cancel: session.cancel });
+          },
+          onSessionClosed: () => {
+            oauthFlows.delete(flowId);
+          },
+        });
+      }
+
       return await runOAuthLoopbackFlow({
         authorizationUrl,
         expectedState: state,
         responseType,
         timeoutMs,
+        ...(callback.kind === 'loopback'
+          ? { redirectUri: callback.redirectUri }
+          : {}),
         openExternal: openExternalUrl,
         onSession: (session) => {
           oauthFlows.set(flowId, { cancel: session.cancel });
@@ -359,8 +401,13 @@ export function registerIpc(ctx: IpcContext): void {
   );
   ipcMain.handle('oauth:cancelLoopback', (_event, flowId: string) => {
     if (typeof flowId !== 'string') return;
-    const flow = oauthFlows.get(flowId.trim());
-    if (flow) flow.cancel('Authorization cancelled.');
+    const id = flowId.trim();
+    const flow = oauthFlows.get(id);
+    if (flow) {
+      flow.cancel('Authorization cancelled.');
+      return;
+    }
+    oauthDeepLinks.cancel(id, 'Authorization cancelled.');
   });
 
   ipcMain.handle('desktop:getSettings', () => desktop.getSettings());

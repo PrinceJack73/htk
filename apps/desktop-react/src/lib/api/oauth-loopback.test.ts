@@ -1,7 +1,11 @@
+import net from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { analyzeOAuthCallbackUrl } from '../../../shared/oauth-callback';
 import {
   beginOAuthLoopback,
+  OAuthDeepLinkDispatcher,
   OAuthLoopbackError,
+  runOAuthCustomSchemeFlow,
   runOAuthLoopbackFlow,
 } from '../../../electron/oauth-loopback';
 
@@ -31,6 +35,23 @@ async function begin(
   // Mark the result as observed; tests still await/assert its rejection.
   void session.result.catch(() => undefined);
   return session;
+}
+
+async function freePort(host = '127.0.0.1'): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, host, () => {
+      const address = server.address();
+      if (!address || typeof address === 'string') {
+        server.close();
+        reject(new Error('Could not allocate a test port.'));
+        return;
+      }
+      const port = address.port;
+      server.close(() => resolve(port));
+    });
+  });
 }
 
 describe('Electron OAuth loopback callback server', () => {
@@ -195,6 +216,110 @@ describe('Electron OAuth loopback callback server', () => {
     await expect(begin({ expectedState: '' })).rejects.toBeInstanceOf(OAuthLoopbackError);
   });
 
+  it('binds and uses the exact configured loopback callback URL and port', async () => {
+    const port = await freePort();
+    const redirectUri = `http://127.0.0.1:${port}/oauth/cb`;
+    const session = await begin({ redirectUri });
+    expect(session.redirectUri).toBe(redirectUri);
+    expect(new URL(session.redirectUri).port).toBe(String(port));
+    expect(new URL(session.authorizationUrl).searchParams.get('redirect_uri')).toBe(
+      redirectUri,
+    );
+    const response = await fetch(`${redirectUri}?code=exact-code&state=state-1`);
+    expect(response.status).toBe(200);
+    await expect(session.result).resolves.toEqual({
+      code: 'exact-code',
+      state: 'state-1',
+      redirectUri,
+    });
+    await expect(fetch(redirectUri)).rejects.toThrow();
+  });
+
+  it('supports localhost callback URLs with a user-specified port and path', async () => {
+    const port = await freePort();
+    const redirectUri = `http://localhost:${port}/custom/callback`;
+    const session = await begin({ redirectUri });
+    expect(session.redirectUri).toBe(redirectUri);
+    expect(new URL(session.authorizationUrl).searchParams.get('redirect_uri')).toBe(
+      redirectUri,
+    );
+    const response = await fetch(`${redirectUri}?code=localhost-code&state=state-1`);
+    expect(response.status).toBe(200);
+    await expect(session.result).resolves.toMatchObject({
+      code: 'localhost-code',
+      redirectUri,
+    });
+  });
+
+  it('reports a clear error when the configured loopback port is unavailable', async () => {
+    const blocker = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      blocker.once('error', reject);
+      blocker.listen(0, '127.0.0.1', () => resolve());
+    });
+    const address = blocker.address();
+    if (!address || typeof address === 'string') {
+      blocker.close();
+      throw new Error('Could not allocate a blocking test port.');
+    }
+    const redirectUri = `http://127.0.0.1:${address.port}/callback`;
+    try {
+      const error = await begin({ redirectUri }).then(
+        () => null,
+        (reason: unknown) => reason,
+      );
+      expect(error).toBeInstanceOf(OAuthLoopbackError);
+      expect(error).toMatchObject({
+        code: 'redirect_uri_unavailable',
+        name: 'OAuthLoopbackError',
+      });
+      expect((error as Error).message).toContain(redirectUri);
+      expect((error as Error).message).toMatch(/port/i);
+    } finally {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    }
+  });
+
+  it('classifies loopback, custom-scheme and manual callbacks', () => {
+    expect(analyzeOAuthCallbackUrl('')).toMatchObject({ kind: 'default-loopback' });
+    expect(analyzeOAuthCallbackUrl('http://localhost:8080/cb')).toMatchObject({
+      kind: 'loopback',
+      hostname: 'localhost',
+      port: 8080,
+      path: '/cb',
+    });
+    expect(analyzeOAuthCallbackUrl('http://[::1]:9000/cb')).toMatchObject({
+      kind: 'loopback',
+      hostname: '[::1]',
+      port: 9000,
+      path: '/cb',
+    });
+    expect(analyzeOAuthCallbackUrl('myapp://callback')).toMatchObject({
+      kind: 'custom-scheme',
+      scheme: 'myapp',
+      redirectUri: 'myapp://callback',
+    });
+    expect(analyzeOAuthCallbackUrl('https://app.test/callback')).toMatchObject({
+      kind: 'manual',
+    });
+    expect(analyzeOAuthCallbackUrl('https://localhost:8443/callback')).toMatchObject({
+      kind: 'manual',
+    });
+    expect(analyzeOAuthCallbackUrl('not a url')).toMatchObject({ kind: 'invalid' });
+    expect(analyzeOAuthCallbackUrl('http://localhost:8080/cb?x=1')).toMatchObject({
+      kind: 'invalid',
+    });
+  });
+
+  it('rejects unsupported callback URLs passed directly to the loopback server', async () => {
+    await expect(
+      begin({ redirectUri: 'https://app.test/callback' }),
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+    await expect(
+      begin({ redirectUri: 'myapp://callback' }),
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+  });
+
   it('runs the main-process orchestration with openExternal and cleanup', async () => {
     const openExternal = vi.fn();
     const onSession = vi.fn();
@@ -272,5 +397,206 @@ describe('Electron OAuth loopback callback server', () => {
     (cancelFn as unknown as () => void)();
     await expect(pending).rejects.toThrow(/cancelled/i);
     expect(cancelFn).toBeNull();
+  });
+});
+
+describe('Electron OAuth custom-scheme deep-link flow', () => {
+  it('registers the protocol and resolves matching deep links in the dispatcher', async () => {
+    const registerProtocol = vi.fn();
+    const unregisterProtocol = vi.fn();
+    const dispatcher = new OAuthDeepLinkDispatcher({
+      registerProtocol,
+      unregisterProtocol,
+    });
+    const session = await dispatcher.begin('flow-custom', {
+      authorizationUrl: 'https://provider.test/authorize?client_id=cid',
+      expectedState: 'state-custom',
+      redirectUri: 'myapp://callback',
+      responseType: 'code',
+      timeoutMs: 5000,
+    });
+    expect(registerProtocol).toHaveBeenCalledWith('myapp');
+    expect(session.redirectUri).toBe('myapp://callback');
+    const authorizationUrl = new URL(session.authorizationUrl);
+    expect(authorizationUrl.searchParams.get('redirect_uri')).toBe('myapp://callback');
+    expect(authorizationUrl.searchParams.get('state')).toBe('state-custom');
+
+    expect(dispatcher.handleUrl('myapp://other?code=x&state=state-custom')).toBe(false);
+    expect(dispatcher.handleUrl('not a url')).toBe(false);
+    expect(
+      dispatcher.handleUrl('myapp://callback?code=deep-code&state=state-custom'),
+    ).toBe(true);
+    await expect(session.result).resolves.toEqual({
+      code: 'deep-code',
+      state: 'state-custom',
+      redirectUri: 'myapp://callback',
+    });
+    await Promise.resolve();
+    expect(unregisterProtocol).toHaveBeenCalledWith('myapp');
+  });
+
+  it('validates state, provider errors, implicit fragments, timeouts and cancellation', async () => {
+    const unregisterProtocol = vi.fn();
+    const dispatcher = new OAuthDeepLinkDispatcher({ unregisterProtocol });
+
+    const wrongState = await dispatcher.begin('flow-state', {
+      authorizationUrl: 'https://provider.test/authorize',
+      expectedState: 'expected-state',
+      redirectUri: 'myapp://callback',
+      timeoutMs: 5000,
+    });
+    void wrongState.result.catch(() => undefined);
+    expect(dispatcher.handleUrl('myapp://callback?code=1&state=wrong')).toBe(true);
+    await expect(wrongState.result).rejects.toMatchObject({ code: 'state_mismatch' });
+
+    const providerError = await dispatcher.begin('flow-provider', {
+      authorizationUrl: 'https://provider.test/authorize',
+      expectedState: 'expected-state',
+      redirectUri: 'myapp://callback',
+      timeoutMs: 5000,
+    });
+    void providerError.result.catch(() => undefined);
+    expect(
+      dispatcher.handleUrl(
+        'myapp://callback?error=access_denied&error_description=User%20denied&state=expected-state',
+      ),
+    ).toBe(true);
+    await expect(providerError.result).rejects.toThrow(
+      /Authorization failed: access_denied \(User denied\)/,
+    );
+
+    const implicit = await dispatcher.begin('flow-implicit', {
+      authorizationUrl: 'https://provider.test/authorize',
+      expectedState: 'state-implicit',
+      redirectUri: 'myapp://callback',
+      responseType: 'token',
+      timeoutMs: 5000,
+    });
+    expect(
+      dispatcher.handleUrl(
+        'myapp://callback#access_token=implicit-token&token_type=Bearer&expires_in=300&scope=openid&state=state-implicit',
+      ),
+    ).toBe(true);
+    await expect(implicit.result).resolves.toMatchObject({
+      accessToken: 'implicit-token',
+      tokenType: 'Bearer',
+      expiresIn: 300,
+      scope: 'openid',
+      state: 'state-implicit',
+      redirectUri: 'myapp://callback',
+    });
+
+    const timeout = await dispatcher.begin('flow-timeout', {
+      authorizationUrl: 'https://provider.test/authorize',
+      expectedState: 'expected-state',
+      redirectUri: 'myapp://timeout',
+      timeoutMs: 40,
+    });
+    void timeout.result.catch(() => undefined);
+    await expect(timeout.result).rejects.toMatchObject({ code: 'timeout' });
+    await expect(timeout.result).rejects.toThrow(/timed out/i);
+
+    const cancelled = await dispatcher.begin('flow-cancel', {
+      authorizationUrl: 'https://provider.test/authorize',
+      expectedState: 'expected-state',
+      redirectUri: 'myapp://cancel',
+      timeoutMs: 5000,
+    });
+    void cancelled.result.catch(() => undefined);
+    expect(dispatcher.cancel('flow-cancel', 'User cancelled.')).toBe(true);
+    await expect(cancelled.result).rejects.toMatchObject({
+      code: 'cancelled',
+      message: 'User cancelled.',
+    });
+    await Promise.resolve();
+    expect(unregisterProtocol).toHaveBeenCalledWith('myapp');
+  });
+
+  it('reports protocol registration failures and duplicate flow ids clearly', async () => {
+    const dispatcher = new OAuthDeepLinkDispatcher({
+      registerProtocol: () => false,
+    });
+    await expect(
+      dispatcher.begin('flow-fail', {
+        authorizationUrl: 'https://provider.test/authorize',
+        expectedState: 'state-1',
+        redirectUri: 'myapp://callback',
+        timeoutMs: 5000,
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+    await expect(
+      dispatcher.begin('flow-fail', {
+        authorizationUrl: 'https://provider.test/authorize',
+        expectedState: 'state-1',
+        redirectUri: 'myapp://callback',
+        timeoutMs: 5000,
+      }),
+    ).rejects.toThrow(/Could not register custom OAuth callback scheme "myapp"/i);
+
+    const working = new OAuthDeepLinkDispatcher();
+    const session = await working.begin('flow-1', {
+      authorizationUrl: 'https://provider.test/authorize',
+      expectedState: 'state-1',
+      redirectUri: 'myapp://callback',
+      timeoutMs: 5000,
+    });
+    void session.result.catch(() => undefined);
+    await expect(
+      working.begin('flow-1', {
+        authorizationUrl: 'https://provider.test/authorize',
+        expectedState: 'state-1',
+        redirectUri: 'myapp://callback',
+        timeoutMs: 5000,
+      }),
+    ).rejects.toThrow(/already running/i);
+    working.cancel('flow-1');
+    await expect(session.result).rejects.toMatchObject({ code: 'cancelled' });
+  });
+
+  it('runs custom-scheme orchestration and cleans up when the browser cannot open', async () => {
+    const dispatcher = new OAuthDeepLinkDispatcher();
+    const closed = vi.fn();
+    let openedUrl = '';
+    const result = await runOAuthCustomSchemeFlow({
+      dispatcher,
+      flowId: 'flow-run',
+      authorizationUrl: 'https://provider.test/authorize',
+      expectedState: 'state-run',
+      redirectUri: 'myapp://run/callback',
+      timeoutMs: 5000,
+      openExternal: async (url: string) => {
+        openedUrl = url;
+        const parsed = new URL(url);
+        const redirectUri = parsed.searchParams.get('redirect_uri')!;
+        const state = parsed.searchParams.get('state')!;
+        expect(redirectUri).toBe('myapp://run/callback');
+        expect(dispatcher.handleUrl(`${redirectUri}?code=run-code&state=${state}`)).toBe(true);
+      },
+      onSessionClosed: closed,
+    });
+    expect(result).toEqual({
+      code: 'run-code',
+      state: 'state-run',
+      redirectUri: 'myapp://run/callback',
+    });
+    expect(openedUrl).toContain('redirect_uri=myapp%3A%2F%2Frun%2Fcallback');
+    expect(closed).toHaveBeenCalledTimes(1);
+
+    const closedOnFailure = vi.fn();
+    await expect(
+      runOAuthCustomSchemeFlow({
+        dispatcher,
+        flowId: 'flow-run-fail',
+        authorizationUrl: 'https://provider.test/authorize',
+        expectedState: 'state-run',
+        redirectUri: 'myapp://run/callback',
+        timeoutMs: 5000,
+        openExternal: async () => {
+          throw new Error('no browser available');
+        },
+        onSessionClosed: closedOnFailure,
+      }),
+    ).rejects.toThrow(/Could not open the system browser.*no browser available/);
+    expect(closedOnFailure).toHaveBeenCalledTimes(1);
   });
 });

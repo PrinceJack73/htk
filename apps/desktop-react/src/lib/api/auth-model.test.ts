@@ -45,6 +45,13 @@ function fullAuth(partial: Partial<ApiAuthModel> = {}): ApiAuthModel {
     oauthTokenType: 'idToken',
     oauthCodeChallengeMethod: 'plain',
     oauthState: 'state',
+    oauthCustomTokenParams: [
+      { id: 'p1', key: 'audience', value: 'https://api.test', enabled: true },
+      { id: 'p2', key: 'disabled_param', value: 'off', enabled: false },
+    ],
+    oauthCustomTokenHeaders: [
+      { id: 'h1', key: 'X-Tenant', value: 'demo', enabled: true },
+    ],
     digestAlgorithm: 'SHA-256-sess',
     digestQop: 'auth-int',
     digestDisableRetry: true,
@@ -582,6 +589,8 @@ describe('auth model', () => {
           'oauthTokenType',
           'oauthCodeChallengeMethod',
           'oauthState',
+          'oauthCustomTokenParams',
+          'oauthCustomTokenHeaders',
           'token',
         ],
         digest: ['username', 'password', 'digestAlgorithm', 'digestQop', 'digestDisableRetry'],

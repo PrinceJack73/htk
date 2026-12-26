@@ -1032,6 +1032,19 @@ function commentsDescription(comments: ApiCommentModel[]): string {
   return out.join('\n');
 }
 
+function exportOAuthRows(rows: KeyValue[]): string {
+  return JSON.stringify(
+    rows.map((row) => ({
+      ...(row.id ? { id: row.id } : {}),
+      key: row.key,
+      value: row.value,
+      enabled: row.enabled,
+      ...(row.secret ? { secret: true } : {}),
+      ...(row.dataType ? { data_type: row.dataType } : {}),
+    })),
+  );
+}
+
 function exportAuth(auth: ApiAuthModel) {
   const pairs = (type: string, items: [string, string][]) => ({
     type,
@@ -1085,6 +1098,12 @@ function exportAuth(auth: ApiAuthModel) {
       }
       if (auth.oauthRefreshToken) items.push(['refreshToken', auth.oauthRefreshToken]);
       if (auth.token) items.push(['token', auth.token]);
+      if (auth.oauthCustomTokenParams.length > 0) {
+        items.push(['customTokenParams', exportOAuthRows(auth.oauthCustomTokenParams)]);
+      }
+      if (auth.oauthCustomTokenHeaders.length > 0) {
+        items.push(['customTokenHeaders', exportOAuthRows(auth.oauthCustomTokenHeaders)]);
+      }
       return pairs('oauth2', items);
     }
     case 'digest':

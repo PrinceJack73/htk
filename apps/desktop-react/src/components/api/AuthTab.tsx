@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ApiWorkspace } from '@/lib/use-api';
+import { analyzeOAuthCallbackUrl } from '@shared/oauth-callback';
+import { KeyValueEditor } from '@/components/htk/KeyValueEditor';
 import {
   authIsConfigured,
   type ApiAuthModel,
@@ -9,6 +11,8 @@ import {
   createOAuthFlowId,
   formatOAuthError,
   oauth2TokenExpiryStatus,
+  parseOAuth2ManualCallback,
+  type OAuth2AuthorizationRequest,
 } from '@/lib/api/oauth';
 import { cn } from '@/lib/utils';
 import { Button, Input, Label, Notice, Select, TextArea, Toggle } from './ui';
@@ -166,6 +170,15 @@ const OAuth2Fields = ({
   });
   const [now, setNow] = useState(() => new Date());
   const activeFlowRef = useRef<string | null>(null);
+  const manualResolverRef = useRef<{
+    resolve: (input: string) => void;
+    reject: (error: Error) => void;
+  } | null>(null);
+  const [manualCallback, setManualCallback] = useState<{
+    authorization: OAuth2AuthorizationRequest;
+    input: string;
+    error: string | null;
+  } | null>(null);
   const cancelOAuth2 = workspace.cancelOAuth2;
 
   const interactive =
@@ -173,6 +186,18 @@ const OAuth2Fields = ({
     auth.oauthGrant === 'authorizationCodePkce' ||
     auth.oauthGrant === 'implicit';
   const needsTokenUrl = auth.oauthGrant !== 'implicit' && auth.oauthGrant !== 'manual';
+  const callbackAnalysis = useMemo(
+    () => analyzeOAuthCallbackUrl(auth.oauthCallbackUrl),
+    [auth.oauthCallbackUrl],
+  );
+  const customTokenParams = auth.oauthCustomTokenParams ?? [];
+  const customTokenHeaders = auth.oauthCustomTokenHeaders ?? [];
+  const enabledTokenParamNames = customTokenParams
+    .filter((row) => row.enabled && row.key.trim())
+    .map((row) => row.key.trim());
+  const enabledTokenHeaderNames = customTokenHeaders
+    .filter((row) => row.enabled && row.key.trim())
+    .map((row) => row.key.trim());
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 15_000);
@@ -184,6 +209,9 @@ const OAuth2Fields = ({
       const flowId = activeFlowRef.current;
       activeFlowRef.current = null;
       if (flowId) void cancelOAuth2(flowId);
+      const pendingManual = manualResolverRef.current;
+      manualResolverRef.current = null;
+      pendingManual?.reject(new Error('Authorization cancelled.'));
     },
     [cancelOAuth2],
   );
@@ -208,14 +236,47 @@ const OAuth2Fields = ({
   const authorize = async () => {
     const flowId = createOAuthFlowId();
     activeFlowRef.current = flowId;
+    const waitingMessage =
+      callbackAnalysis.kind === 'loopback'
+        ? `Opening the system browser and waiting for the OAuth callback on ${callbackAnalysis.redirectUri}…`
+        : callbackAnalysis.kind === 'custom-scheme'
+          ? `Opening the system browser and waiting for the ${callbackAnalysis.scheme}:// callback…`
+          : callbackAnalysis.kind === 'manual'
+            ? 'Opening the system browser and waiting for the redirected URL to be pasted…'
+            : 'Opening the system browser and waiting for the OAuth callback on localhost…';
     setAuthorizeState({
       status: 'authorizing',
-      message: 'Opening the system browser and waiting for the OAuth callback on localhost…',
+      message: waitingMessage,
       flowId,
     });
     try {
-      const token = await workspace.authorizeOAuth2(owner, auth, { flowId });
+      const token = await workspace.authorizeOAuth2(owner, auth, {
+        flowId,
+        manualCallback: async ({ authorization }) => {
+          setManualCallback({ authorization, input: '', error: null });
+          setAuthorizeState((current) => ({
+            ...current,
+            status: 'authorizing',
+            message:
+              'Paste the redirected callback URL (including the state parameter) below to finish authorization.',
+            flowId,
+          }));
+          return await new Promise<string>((resolve, reject) => {
+            manualResolverRef.current = {
+              resolve: (value) => {
+                manualResolverRef.current = null;
+                resolve(value);
+              },
+              reject: (error) => {
+                manualResolverRef.current = null;
+                reject(error);
+              },
+            };
+          });
+        },
+      });
       if (activeFlowRef.current === flowId) activeFlowRef.current = null;
+      setManualCallback(null);
       setAuthorizeState({
         status: 'success',
         message: token.expiresAt
@@ -226,6 +287,8 @@ const OAuth2Fields = ({
       setNow(new Date());
     } catch (error) {
       if (activeFlowRef.current === flowId) activeFlowRef.current = null;
+      manualResolverRef.current = null;
+      setManualCallback(null);
       const message = formatOAuthError(error);
       const cancelled =
         /cancel/i.test(message) ||
@@ -239,6 +302,19 @@ const OAuth2Fields = ({
   };
 
   const cancelAuthorize = () => {
+    const pendingManual = manualResolverRef.current;
+    if (pendingManual) {
+      manualResolverRef.current = null;
+      setManualCallback(null);
+      setAuthorizeState((current) => ({
+        ...current,
+        message: 'Cancelling authorization…',
+      }));
+      const flowId = activeFlowRef.current ?? authorizeState.flowId;
+      if (flowId) void cancelOAuth2(flowId);
+      pendingManual.reject(new Error('Authorization cancelled.'));
+      return;
+    }
     const flowId = activeFlowRef.current ?? authorizeState.flowId;
     if (!flowId) return;
     setAuthorizeState((current) => ({
@@ -246,6 +322,34 @@ const OAuth2Fields = ({
       message: 'Cancelling authorization…',
     }));
     void cancelOAuth2(flowId);
+  };
+
+  const submitManualCallback = () => {
+    const current = manualCallback;
+    const pending = manualResolverRef.current;
+    if (!current || !pending) return;
+    try {
+      parseOAuth2ManualCallback(current.input, {
+        expectedState: current.authorization.state,
+        responseType:
+          current.authorization.grant === 'implicit' ? 'token' : 'code',
+        redirectUri: current.authorization.redirectUri,
+      });
+    } catch (error) {
+      setManualCallback((existing) =>
+        existing ? { ...existing, error: formatOAuthError(error) } : existing,
+      );
+      return;
+    }
+    const input = current.input;
+    manualResolverRef.current = null;
+    setManualCallback(null);
+    setAuthorizeState((state) =>
+      state.status === 'authorizing'
+        ? { ...state, message: 'Completing authorization and requesting tokens…' }
+        : state,
+    );
+    pending.resolve(input);
   };
 
   const refreshAccessToken = async () => {
@@ -322,6 +426,22 @@ const OAuth2Fields = ({
       : authorizeState.status === 'success' || derivedExpired
         ? 'Authorize again'
         : 'Authorize';
+  const callbackHint =
+    callbackAnalysis.kind === 'default-loopback'
+      ? 'Optional. Leave blank to bind a temporary random localhost loopback port.'
+      : callbackAnalysis.kind === 'loopback'
+        ? `Binds this exact host, port and path. The port must be free.`
+        : callbackAnalysis.kind === 'custom-scheme'
+          ? `Registers ${callbackAnalysis.scheme}:// and waits for the OS deep-link callback.`
+          : callbackAnalysis.kind === 'manual'
+            ? 'Not receivable by a local server. Authorize keeps this exact redirect_uri and asks you to paste the redirected URL.'
+            : callbackAnalysis.kind === 'invalid'
+              ? callbackAnalysis.reason
+              : '';
+  const resolvedCallbackDisplay =
+    callbackAnalysis.kind === 'default-loopback'
+      ? 'http://127.0.0.1:<random port>/callback'
+      : callbackAnalysis.redirectUri;
 
   return (
     <div className="max-w-[720px] space-y-3">
@@ -355,7 +475,8 @@ const OAuth2Fields = ({
               label="Callback URL"
               value={auth.oauthCallbackUrl}
               onChange={(oauthCallbackUrl) => update({ oauthCallbackUrl })}
-              placeholder="Optional custom callback (Authorize uses localhost)"
+              placeholder="http://localhost:8080/callback, myapp://callback, or https://app.example/callback"
+              hint={callbackHint}
             />
           </>
         ) : null}
@@ -458,6 +579,90 @@ const OAuth2Fields = ({
       </div>
 
       {interactive ? (
+        <div className="space-y-1 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="font-medium uppercase tracking-[0.3px] text-[var(--htk-text-tertiary)]">
+              Resolved redirect URI
+            </span>
+            <span
+              className={cn(
+                'break-all font-mono',
+                callbackAnalysis.kind === 'invalid'
+                  ? 'text-[var(--htk-danger)]'
+                  : 'text-[var(--htk-text-primary)]',
+              )}
+            >
+              {resolvedCallbackDisplay || '(none)'}
+            </span>
+          </div>
+          {callbackAnalysis.kind === 'invalid' ? (
+            <Notice tone="danger">{callbackAnalysis.reason}</Notice>
+          ) : null}
+        </div>
+      ) : null}
+
+      {interactive && manualCallback ? (
+        <div className="space-y-2 rounded-md border border-[var(--htk-border-strong)] bg-[var(--htk-surface)] p-3">
+          <div className="text-[12px] font-medium text-[var(--htk-text-primary)]">
+            Manual callback
+          </div>
+          <Hint>
+            Complete consent in the browser. The provider redirects to{' '}
+            <span className="font-mono">{manualCallback.authorization.redirectUri}</span>. Paste
+            the full redirected URL (including the state parameter) below, or just the
+            authorization code, to finish authorization.
+          </Hint>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              onClick={() =>
+                void window.htk.app
+                  .openExternal(manualCallback.authorization.url)
+                  .catch(() => undefined)
+              }
+            >
+              Open in browser
+            </Button>
+            <Button
+              size="sm"
+              onClick={() =>
+                void navigator.clipboard
+                  .writeText(manualCallback.authorization.url)
+                  .catch(() => undefined)
+              }
+            >
+              Copy authorization URL
+            </Button>
+          </div>
+          <TextArea
+            value={manualCallback.input}
+            onChange={(input) =>
+              setManualCallback((current) =>
+                current ? { ...current, input, error: null } : current,
+              )
+            }
+            rows={3}
+            placeholder={`${manualCallback.authorization.redirectUri}?code=...&state=...`}
+            className="text-[11px]"
+          />
+          {manualCallback.error ? <Notice tone="danger">{manualCallback.error}</Notice> : null}
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="signal"
+              onClick={submitManualCallback}
+              disabled={!manualCallback.input.trim()}
+            >
+              Complete authorization
+            </Button>
+            <Button size="sm" variant="danger" onClick={cancelAuthorize}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {interactive ? (
         <div className="space-y-2 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-3">
           <div className="flex flex-wrap items-center gap-2">
             <Button
@@ -500,11 +705,63 @@ const OAuth2Fields = ({
             </div>
           ) : null}
           <Hint>
-            Authorize opens your system browser and starts a temporary localhost callback server
-            for this flow, validates the returned state, and exchanges the authorization code
-            (including PKCE when selected). The access token is cached in memory and stored via
-            the encrypted secret store; only refresh/expiry metadata is written to the collection.
+            Authorize honors the exact Callback URL above: loopback URLs bind that exact host, port
+            and path; custom URI schemes wait for an OS deep-link callback; https/non-loopback URLs
+            use the manual paste callback flow. It validates the returned state, and exchanges the
+            authorization code (including PKCE when selected). The access token is cached in memory
+            and stored via the encrypted secret store; only refresh/expiry metadata is written to
+            the collection.
           </Hint>
+        </div>
+      ) : null}
+
+      {needsTokenUrl ? (
+        <div className="space-y-3 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-3">
+          <div>
+            <div className="text-[12px] font-medium text-[var(--htk-text-primary)]">
+              Custom token request parameters
+            </div>
+            <Hint>
+              Extra <span className="font-mono">application/x-www-form-urlencoded</span> fields
+              merged into every token request (authorization code/PKCE exchange, client
+              credentials, password and refresh). Custom values override built-in fields with the
+              same name.
+            </Hint>
+          </div>
+          <KeyValueEditor
+            rows={customTokenParams}
+            onChange={(rows) => update({ oauthCustomTokenParams: rows })}
+            keyPlaceholder="parameter"
+            valuePlaceholder="value"
+            addLabel="Add token parameter"
+          />
+          <div>
+            <div className="text-[12px] font-medium text-[var(--htk-text-primary)]">
+              Custom token request headers
+            </div>
+            <Hint>
+              Extra HTTP headers sent with token endpoint requests (for example a tenant or
+              resource header).
+            </Hint>
+          </div>
+          <KeyValueEditor
+            rows={customTokenHeaders}
+            onChange={(rows) => update({ oauthCustomTokenHeaders: rows })}
+            keyPlaceholder="Header-Name"
+            valuePlaceholder="value"
+            addLabel="Add token header"
+          />
+          {enabledTokenParamNames.length > 0 || enabledTokenHeaderNames.length > 0 ? (
+            <div className="text-[11px] text-[var(--htk-text-secondary)]">
+              Sent on token requests:{' '}
+              <span className="font-mono">
+                {[
+                  ...enabledTokenParamNames,
+                  ...enabledTokenHeaderNames.map((name) => `${name} (header)`),
+                ].join(', ')}
+              </span>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -543,8 +800,9 @@ const OAuth2Fields = ({
             />
           ) : null}
           <Hint>
-            Manual fallback: generate a URL for a custom registered callback URL, complete consent
-            in the browser, then paste the returned token into the access token field above.
+            Manual fallback: generate a URL using the exact configured callback URL, complete
+            consent in the browser, then either use the manual callback flow above or paste the
+            returned token into the access token field.
           </Hint>
         </div>
       ) : null}

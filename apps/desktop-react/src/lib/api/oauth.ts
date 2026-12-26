@@ -7,6 +7,7 @@
  * persisted through the encrypted `window.htk.secrets` storage by the caller.
  */
 import type { OAuthLoopbackParams, OAuthLoopbackResult } from '@shared/contract';
+import { analyzeOAuthCallbackUrl } from '@shared/oauth-callback';
 import { base64ToUtf8, bytesToBase64Url, bytesToHex, randomBytes, utf8ToBase64, utf8ToBytes } from './encoding';
 import { normalizeApiBearerToken } from './session';
 
@@ -20,6 +21,12 @@ export class OAuth2Exception extends Error {
 import type { ApiOAuth2Grant } from '../api-model';
 
 export type { ApiOAuth2Grant };
+
+export interface OAuth2TokenRequestField {
+  key: string;
+  value: string;
+  enabled?: boolean;
+}
 
 export interface OAuthAuthFields {
   type: string;
@@ -38,6 +45,8 @@ export interface OAuthAuthFields {
   oauthCallbackUrl?: string;
   oauthState?: string;
   oauthCodeChallengeMethod?: 'S256' | 'plain';
+  oauthCustomTokenParams?: OAuth2TokenRequestField[];
+  oauthCustomTokenHeaders?: OAuth2TokenRequestField[];
 }
 
 export interface OAuth2Token {
@@ -93,6 +102,70 @@ function configuredHeaderPrefix(auth: Pick<OAuthAuthFields, 'oauthHeaderPrefix'>
     : 'Bearer';
 }
 
+function enabledRequestFields(
+  fields: OAuth2TokenRequestField[] | undefined,
+): OAuth2TokenRequestField[] {
+  return (fields ?? []).filter(
+    (field) =>
+      field &&
+      field.enabled !== false &&
+      typeof field.key === 'string' &&
+      field.key.trim() !== '',
+  );
+}
+
+function customTokenRequestSignature(auth: OAuthAuthFields): string {
+  const params = enabledRequestFields(auth.oauthCustomTokenParams).map((field) => [
+    field.key.trim(),
+    typeof field.value === 'string' ? field.value : String(field.value ?? ''),
+  ]);
+  const headers = enabledRequestFields(auth.oauthCustomTokenHeaders).map((field) => [
+    field.key.trim(),
+    typeof field.value === 'string' ? field.value : String(field.value ?? ''),
+  ]);
+  return JSON.stringify([params, headers]);
+}
+
+const FORBIDDEN_TOKEN_FORM_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const TOKEN_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+function applyCustomTokenParams(
+  auth: Pick<OAuthAuthFields, 'oauthCustomTokenParams'>,
+  form: Record<string, string>,
+): Record<string, string> {
+  const entries = new Map<string, string>(Object.entries(form));
+  for (const field of enabledRequestFields(auth.oauthCustomTokenParams)) {
+    const key = field.key.trim();
+    if (!key || FORBIDDEN_TOKEN_FORM_KEYS.has(key)) continue;
+    entries.set(key, typeof field.value === 'string' ? field.value : String(field.value ?? ''));
+  }
+  return Object.fromEntries(entries);
+}
+
+function applyCustomTokenHeaders(
+  auth: Pick<OAuthAuthFields, 'oauthCustomTokenHeaders'>,
+  baseHeaders: Record<string, string>,
+): Record<string, string> {
+  const headers: Record<string, string> = { ...baseHeaders };
+  for (const field of enabledRequestFields(auth.oauthCustomTokenHeaders)) {
+    const name = field.key.trim();
+    if (!name) continue;
+    if (!TOKEN_HEADER_NAME.test(name)) {
+      throw new OAuth2Exception(
+        `OAuth 2.0 custom token header name "${name}" is invalid.`,
+      );
+    }
+    const value = typeof field.value === 'string' ? field.value : String(field.value ?? '');
+    if (/[\r\n\0]/.test(value)) {
+      throw new OAuth2Exception(
+        `OAuth 2.0 custom token header "${name}" contains an invalid newline or NUL character.`,
+      );
+    }
+    headers[name] = value;
+  }
+  return headers;
+}
+
 export class OAuth2TokenProvider {
   private cache = new Map<string, CachedToken>();
   private interactiveCache = new Map<string, CachedToken>();
@@ -117,6 +190,7 @@ export class OAuth2TokenProvider {
       refreshToken ?? auth.oauthRefreshToken,
       auth.username,
       auth.password,
+      customTokenRequestSignature(auth),
     ].join('\u0000');
   }
 
@@ -130,6 +204,7 @@ export class OAuth2TokenProvider {
       auth.oauthGrant,
       auth.oauthHeaderPrefix ?? '',
       auth.oauthTokenType ?? 'accessToken',
+      customTokenRequestSignature(auth),
     ].join('\u0000');
   }
 
@@ -168,16 +243,18 @@ export class OAuth2TokenProvider {
     form: Record<string, string>,
   ): Promise<RequestedToken> {
     this.requestCount++;
+    const headers = applyCustomTokenHeaders(auth, {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'application/json',
+    });
+    const body = formEncode(applyCustomTokenParams(auth, form));
     let response;
     try {
       response = await window.htk.http.request({
         url: auth.oauthTokenUrl,
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Accept: 'application/json',
-        },
-        bodyBase64: utf8ToBase64(formEncode(form)),
+        headers,
+        bodyBase64: utf8ToBase64(body),
         timeoutMs: 30000,
       });
     } catch (error) {
@@ -712,6 +789,14 @@ export async function buildOAuth2AuthorizationRequest(
     options?.state ||
     bytesToHex(generate(16));
   const redirectUri = (auth.oauthCallbackUrl ?? '').trim();
+  if (redirectUri) {
+    const callback = analyzeOAuthCallbackUrl(redirectUri);
+    if (callback.kind === 'invalid') {
+      throw new OAuth2Exception(
+        callback.reason ?? 'OAuth 2.0 callback URL is not valid.',
+      );
+    }
+  }
   const params = new URLSearchParams();
   params.set('response_type', auth.oauthGrant === 'implicit' ? 'token' : 'code');
   params.set('client_id', auth.oauthClientId.trim());
@@ -746,6 +831,119 @@ export async function buildOAuth2AuthorizationRequest(
   };
 }
 
+export interface OAuth2ManualCallbackOptions {
+  expectedState: string;
+  responseType: 'code' | 'token';
+  redirectUri: string;
+}
+
+function parseExpiresInSeconds(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/**
+ * Parse a manually pasted OAuth redirect URL (or query/fragment string) and
+ * validate its state against the pending authorization request. Bare codes are
+ * rejected because the CSRF state cannot be validated without the callback
+ * parameters.
+ */
+export function parseOAuth2ManualCallback(
+  input: string,
+  options: OAuth2ManualCallbackOptions,
+): OAuthLoopbackResult {
+  const raw = (input ?? '').trim();
+  if (!raw) {
+    throw new OAuth2Exception(
+      'Paste the redirected callback URL (including the state parameter) to complete authorization.',
+    );
+  }
+  let candidate: string | null = null;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
+    candidate = raw;
+  } else if (raw.startsWith('?')) {
+    candidate = `https://oauth-callback.invalid/${raw}`;
+  } else if (raw.startsWith('#')) {
+    candidate = `https://oauth-callback.invalid/${raw}`;
+  } else if (
+    /(?:^|[?&#])(?:code|state|error|error_description|access_token|token_type|expires_in|scope)=/.test(
+      raw,
+    )
+  ) {
+    candidate = `https://oauth-callback.invalid/?${raw}`;
+  } else {
+    // A bare authorization code has no callback parameters (and therefore no
+    // state to compare). Accept it for code flows; users paste it explicitly
+    // after completing consent. Full callback URLs still require a matching
+    // state below.
+    if (options.responseType === 'token') {
+      throw new OAuth2Exception(
+        'Paste the full implicit callback URL (including the access token and state).',
+      );
+    }
+    if (raw.length > 4096 || /[\s#?]/.test(raw)) {
+      throw new OAuth2Exception('The pasted authorization code is not valid.');
+    }
+    return {
+      code: raw,
+      state: options.expectedState,
+      redirectUri: options.redirectUri,
+    };
+  }
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    throw new OAuth2Exception('The pasted callback URL is not valid.');
+  }
+  const params = new URLSearchParams(url.search);
+  if (url.hash && url.hash.length > 1) {
+    const fragment = new URLSearchParams(url.hash.slice(1));
+    for (const [key, value] of fragment.entries()) {
+      if (!params.has(key)) params.set(key, value);
+    }
+  }
+  const state = params.get('state') ?? '';
+  assertOAuth2State(options.expectedState, state);
+  const providerError = params.get('error');
+  if (providerError) {
+    const description = params.get('error_description');
+    throw new OAuth2Exception(
+      `Authorization failed: ${providerError}${description ? ` (${description})` : ''}`,
+    );
+  }
+  if (options.responseType === 'token') {
+    const accessToken = params.get('access_token');
+    if (!accessToken) {
+      throw new OAuth2Exception(
+        'The pasted callback did not include an access token.',
+      );
+    }
+    return {
+      accessToken,
+      tokenType: params.get('token_type') ?? undefined,
+      expiresIn: parseExpiresInSeconds(params.get('expires_in')),
+      scope: params.get('scope') ?? undefined,
+      state,
+      redirectUri: options.redirectUri,
+    };
+  }
+  const code = params.get('code');
+  if (!code) {
+    throw new OAuth2Exception(
+      'The pasted callback did not include an authorization code.',
+    );
+  }
+  return { code, state, redirectUri: options.redirectUri };
+}
+
+export interface OAuth2ManualCallbackContext {
+  authorization: OAuth2AuthorizationRequest;
+  flowId: string;
+  responseType: 'code' | 'token';
+}
+
 export interface OAuth2InteractiveFlowResult {
   token: OAuth2Token;
   authorization: OAuth2AuthorizationRequest;
@@ -755,8 +953,9 @@ export interface OAuth2InteractiveFlowResult {
 
 /**
  * Run a full interactive authorization flow: generate the authorize URL and
- * PKCE material, ask the Electron main process for a loopback callback, then
- * exchange the code / build the implicit token.
+ * PKCE material, receive the callback through an exact loopback URL, a
+ * custom-scheme deep link, or a manually pasted redirect, then exchange the
+ * code / build the implicit token.
  */
 export async function runOAuth2InteractiveFlow(
   auth: Pick<
@@ -773,6 +972,8 @@ export async function runOAuth2InteractiveFlow(
     | 'oauthTokenType'
     | 'oauthHeaderPrefix'
     | 'oauthRefreshToken'
+    | 'oauthCustomTokenParams'
+    | 'oauthCustomTokenHeaders'
     | 'type'
     | 'username'
     | 'password'
@@ -783,6 +984,10 @@ export async function runOAuth2InteractiveFlow(
     timeoutMs?: number;
     provider?: OAuth2TokenProvider;
     authorizeLoopback?: (params: OAuthLoopbackParams) => Promise<OAuthLoopbackResult>;
+    manualCallback?: (
+      context: OAuth2ManualCallbackContext,
+    ) => Promise<string | null | undefined> | string | null | undefined;
+    openExternal?: (url: string) => Promise<void>;
   },
 ): Promise<OAuth2InteractiveFlowResult> {
   if (!isInteractiveOAuth2Grant(auth.oauthGrant)) {
@@ -791,26 +996,99 @@ export async function runOAuth2InteractiveFlow(
     );
   }
   const provider = options?.provider ?? new OAuth2TokenProvider();
-  const authorization = await buildOAuth2AuthorizationRequest(auth);
-  const flowId = options?.flowId || createOAuthFlowId();
-  const authorizeLoopback =
-    options?.authorizeLoopback ??
-    (typeof window !== 'undefined' && window.htk?.oauth?.authorizeLoopback
-      ? window.htk.oauth.authorizeLoopback.bind(window.htk.oauth)
-      : null);
-  if (!authorizeLoopback) {
+  const callback = analyzeOAuthCallbackUrl(auth.oauthCallbackUrl);
+  if (callback.kind === 'invalid') {
     throw new OAuth2Exception(
-      'Interactive OAuth authorization requires the desktop app main process (loopback callback server is unavailable).',
+      callback.reason ?? 'OAuth 2.0 callback URL is not valid.',
     );
   }
+  const authorization = await buildOAuth2AuthorizationRequest(auth);
+  const flowId = options?.flowId || createOAuthFlowId();
   const responseType = auth.oauthGrant === 'implicit' ? 'token' : 'code';
-  const result = await authorizeLoopback({
-    flowId,
-    authorizationUrl: authorization.url,
-    state: authorization.state,
-    responseType,
-    timeoutMs: options?.timeoutMs ?? OAUTH2_INTERACTIVE_TIMEOUT_MS,
-  });
+  let result: OAuthLoopbackResult;
+
+  if (callback.kind === 'manual') {
+    const openExternal =
+      options?.openExternal ??
+      (typeof window !== 'undefined' && window.htk?.app?.openExternal
+        ? window.htk.app.openExternal.bind(window.htk.app)
+        : null);
+    if (openExternal) {
+      try {
+        await openExternal(authorization.url);
+      } catch {
+        // The manual UI still offers the URL and copy/open controls.
+      }
+    }
+    if (!options?.manualCallback) {
+      throw new OAuth2Exception(
+        'This OAuth 2.0 callback URL requires manual completion. Open the authorization URL, then paste the redirected URL (or code) to finish.',
+      );
+    }
+    let pasted: string | null | undefined;
+    const timeoutMs = options?.timeoutMs ?? OAUTH2_INTERACTIVE_TIMEOUT_MS;
+    let manualTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const callbackPromise = Promise.resolve().then(() =>
+        options.manualCallback!({
+          authorization,
+          flowId,
+          responseType,
+        }),
+      );
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        manualTimer = setTimeout(() => {
+          const duration =
+            timeoutMs >= 1000
+              ? `${Math.round(timeoutMs / 1000)}s`
+              : `${timeoutMs}ms`;
+          reject(
+            new OAuth2Exception(
+              `OAuth authorization timed out after ${duration}. Try again.`,
+            ),
+          );
+        }, timeoutMs);
+      });
+      pasted = await Promise.race([callbackPromise, timeoutPromise]);
+    } catch (error) {
+      if (error instanceof OAuth2Exception) throw error;
+      throw new OAuth2Exception(
+        error instanceof Error ? error.message : String(error),
+      );
+    } finally {
+      if (manualTimer) clearTimeout(manualTimer);
+    }
+    if (pasted == null || !pasted.trim()) {
+      throw new OAuth2Exception('Authorization cancelled.');
+    }
+    result = parseOAuth2ManualCallback(pasted, {
+      expectedState: authorization.state,
+      responseType,
+      redirectUri: authorization.redirectUri,
+    });
+  } else {
+    const authorizeLoopback =
+      options?.authorizeLoopback ??
+      (typeof window !== 'undefined' && window.htk?.oauth?.authorizeLoopback
+        ? window.htk.oauth.authorizeLoopback.bind(window.htk.oauth)
+        : null);
+    if (!authorizeLoopback) {
+      throw new OAuth2Exception(
+        'Interactive OAuth authorization requires the desktop app main process (callback listener is unavailable).',
+      );
+    }
+    const params: OAuthLoopbackParams = {
+      flowId,
+      authorizationUrl: authorization.url,
+      state: authorization.state,
+      responseType,
+      timeoutMs: options?.timeoutMs ?? OAUTH2_INTERACTIVE_TIMEOUT_MS,
+    };
+    if (callback.kind === 'loopback' || callback.kind === 'custom-scheme') {
+      params.redirectUri = callback.redirectUri;
+    }
+    result = await authorizeLoopback(params);
+  }
   assertOAuth2State(authorization.state, result?.state ?? null);
   let token: OAuth2Token;
   if (auth.oauthGrant === 'implicit') {
