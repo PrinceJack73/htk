@@ -115,8 +115,10 @@ const bridge: HtkBridge = {
       ipcRenderer.invoke('api:saveCollection', document),
     deleteCollection: (id: string) =>
       ipcRenderer.invoke('api:deleteCollection', id),
-    sendRequest: (document: string) =>
-      ipcRenderer.invoke('api:sendRequest', document),
+    sendRequest: (document: string, requestId?: string) =>
+      ipcRenderer.invoke('api:sendRequest', document, requestId),
+    cancelRequest: (requestId: string) =>
+      ipcRenderer.invoke('api:cancelRequest', requestId),
     streamApiRequest: (document: string) =>
       ipcRenderer.invoke('api:streamApiRequest', document),
     bidiApiRequest: (document: string) =>
@@ -163,6 +165,7 @@ const bridge: HtkBridge = {
   http: {
     request: (params: HttpRequestParams) =>
       ipcRenderer.invoke('http:request', params),
+    cancel: (requestId: string) => ipcRenderer.invoke('http:cancel', requestId),
   },
   oauth: {
     authorizeLoopback: (params: OAuthLoopbackParams) =>

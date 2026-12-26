@@ -21,6 +21,15 @@ import {
 } from '../api-model';
 import type { ApiTestResult } from './assertions';
 import { base64ToBytes, bytesToBase64, bytesToUtf8, utf8ToBytes } from './encoding';
+import {
+  SCRIPT_CANCELLED_MESSAGE,
+  awaitAbortable,
+  throwIfAborted,
+} from './cancellation';
+import {
+  renderVisualizerTemplate,
+  type VisualizerHelper,
+} from './visualizer-template';
 
 export type ApiScriptPhase = 'pre-request' | 'post-response';
 export type ApiScriptLogLevel = 'log' | 'info' | 'warn' | 'error' | 'debug';
@@ -31,6 +40,11 @@ export interface ApiScriptLogEntry {
   scope: 'collection' | 'folder' | 'request';
   scopeName: string;
   message: string;
+  /** Request that produced this entry (including nested runRequest calls). */
+  requestId?: string;
+  requestName?: string;
+  /** 0 for the active request, 1+ for nested runRequest calls. */
+  depth?: number;
 }
 
 export interface ApiScriptVariableOp {
@@ -61,6 +75,25 @@ export interface ScriptHttpResponseData {
   durationMs: number;
   finalUrl?: string;
   error?: string;
+  /** Script console/test/visualizer output from nested runRequest calls. */
+  nested?: ScriptNestedScriptResult;
+}
+
+export interface ApiScriptNestedRunSummary {
+  requestId: string;
+  requestName: string;
+  depth: number;
+  visualizer: ApiScriptVisualizerState | null;
+}
+
+export interface ScriptNestedScriptResult {
+  requestId: string;
+  requestName: string;
+  depth: number;
+  logs: ApiScriptLogEntry[];
+  tests: ApiTestResult[];
+  visualizer: ApiScriptVisualizerState | null;
+  nestedRuns?: ApiScriptNestedRunSummary[];
 }
 
 export interface ApiScriptVariablesInput {
@@ -78,6 +111,16 @@ export interface ApiScriptVisualizerState {
   phase: ApiScriptPhase;
   scope: 'collection' | 'folder' | 'request';
   scopeName: string;
+  /** Names of custom helpers supplied via options.helpers / registerHelper(). */
+  helperNames?: string[];
+  /** Partials supplied via options.partials / registerPartial(). */
+  partials?: Record<string, string>;
+  /**
+   * Rendered once inside the script sandbox so custom helper functions can be
+   * used without shipping executable source into the renderer.
+   */
+  renderedHtml?: string;
+  renderError?: string | null;
 }
 
 export type ScriptEvaluator = (
@@ -107,6 +150,10 @@ export interface ApiScriptRunInput {
   sendRequest: (request: ScriptSendRequest) => Promise<ScriptHttpResponseData>;
   runRequest?: (id: string, variables?: Record<string, unknown>) => Promise<ScriptHttpResponseData>;
   timeoutMs?: number;
+  /** Nesting depth for runRequest chains (0 for the active request). */
+  depth?: number;
+  /** Cancellation signal for the whole script run. */
+  signal?: AbortSignal;
   /** Optional sandbox-specific script compiler. The default uses AsyncFunction (Node fallback). */
   evaluate?: ScriptEvaluator;
 }
@@ -127,6 +174,8 @@ export interface ApiScriptRunResult {
   nextRequest: { set: boolean; value: string | null };
   /** Last template/data passed to rq.visualizer.set() or pm.visualizer.set(). */
   visualizer: ApiScriptVisualizerState | null;
+  /** Summaries of nested runRequest calls (including nested visualizers). */
+  nestedRuns?: ApiScriptNestedRunSummary[];
 }
 
 export class ScriptAssertionError extends Error {
@@ -141,6 +190,7 @@ export class ScriptAssertionError extends Error {
 }
 
 class ScriptSkipSignal extends Error {}
+class ScriptCancelledSignal extends Error {}
 
 export const API_SCRIPT_DEFAULT_TIMEOUT_MS = 15_000;
 export const SCRIPT_PARAM_NAMES = [
@@ -158,6 +208,8 @@ export const SCRIPT_PARAM_NAMES = [
   'fetch',
 ] as const;
 const MAX_SCRIPT_LOGS = 250;
+const MAX_SCRIPT_TESTS = 250;
+const MAX_NESTED_RUN_SUMMARIES = 50;
 const MAX_LOG_CHARS = 4_000;
 const MAX_VISUALIZER_TEMPLATE_CHARS = 100_000;
 const MAX_VISUALIZER_DATA_CHARS = 250_000;
@@ -2573,11 +2625,19 @@ export async function runApiScripts(
   hooks?: ApiScriptRunHooks,
 ): Promise<ApiScriptRunResult> {
   const logs: ApiScriptLogEntry[] = [];
-  const tests: ApiTestResult[] = [];
+  const testEntries: { order: number; result: ApiTestResult }[] = [];
+  let nextTestOrder = 0;
   const nextRequest = { set: false, value: null as string | null };
   let skipped = false;
   let error: string | null = null;
   let visualizer: ApiScriptVisualizerState | null = null;
+  const nestedRuns: ApiScriptNestedRunSummary[] = [];
+  const signal = input.signal;
+  const runMeta = {
+    requestId: input.info.requestId,
+    requestName: input.info.requestName,
+    depth: input.depth ?? 0,
+  };
   const pushLogEntry = (entry: ApiScriptLogEntry) => {
     if (logs.length >= MAX_SCRIPT_LOGS) return;
     logs.push(entry);
@@ -2585,6 +2645,45 @@ export async function runApiScripts(
       hooks?.onLog?.(entry);
     } catch {
       // Progress callbacks must not break script execution.
+    }
+  };
+  const mergeNestedScriptResult = (nested: ScriptNestedScriptResult | undefined) => {
+    if (!nested) return;
+    for (const rawEntry of nested.logs ?? []) {
+      const entry: ApiScriptLogEntry = {
+        ...rawEntry,
+        requestId: rawEntry.requestId ?? nested.requestId,
+        requestName: rawEntry.requestName ?? nested.requestName,
+        depth: rawEntry.depth ?? nested.depth,
+      };
+      pushLogEntry(entry);
+    }
+    for (const rawTest of nested.tests ?? []) {
+      if (testEntries.length >= MAX_SCRIPT_TESTS) break;
+      const testResult: ApiTestResult = {
+        ...rawTest,
+        requestId: rawTest.requestId ?? nested.requestId,
+        requestName: rawTest.requestName ?? nested.requestName,
+        depth: rawTest.depth ?? nested.depth,
+      };
+      testEntries.push({ order: nextTestOrder++, result: testResult });
+      try {
+        hooks?.onTest?.(testResult);
+      } catch {
+        // Ignore progress callback failures.
+      }
+    }
+    for (const run of nested.nestedRuns ?? []) {
+      if (nestedRuns.length >= MAX_NESTED_RUN_SUMMARIES) break;
+      nestedRuns.push(run);
+    }
+    if (nestedRuns.length < MAX_NESTED_RUN_SUMMARIES) {
+      nestedRuns.push({
+        requestId: nested.requestId,
+        requestName: nested.requestName,
+        depth: nested.depth,
+        visualizer: nested.visualizer ?? null,
+      });
     }
   };
 
@@ -2610,6 +2709,7 @@ export async function runApiScripts(
       phase: input.phase,
       scope: input.scripts[0]?.scope ?? 'request',
       scopeName: input.scripts[0]?.name ?? input.request.name,
+      ...runMeta,
       message,
     });
   });
@@ -2617,12 +2717,24 @@ export async function runApiScripts(
   for (let scriptIndex = 0; scriptIndex < input.scripts.length; scriptIndex++) {
     if (error || skipped) break;
     const script = input.scripts[scriptIndex];
+    if (signal?.aborted) {
+      error = SCRIPT_CANCELLED_MESSAGE;
+      pushLogEntry({
+        level: 'error',
+        phase: input.phase,
+        scope: script.scope,
+        scopeName: script.name,
+        ...runMeta,
+        message: error,
+      });
+      break;
+    }
     let testCounter = 0;
-    const collectedTests: { index: number; result: ApiTestResult }[] = [];
-    const addTestResult = (index: number, name: string, passed: boolean, err?: unknown) => {
+    const addTestResult = (index: number, name: string, passed: boolean, err: unknown, order: number) => {
+      if (testEntries.length >= MAX_SCRIPT_TESTS) return;
       const id = `script:${input.phase}:${scriptIndex}:${index}`;
       const result: ApiTestResult = passed
-        ? { assertionId: id, name, passed: true, expected: '', actual: '', description: name, failed: false }
+        ? { assertionId: id, name, passed: true, expected: '', actual: '', description: name, failed: false, ...runMeta }
         : {
             assertionId: id,
             name,
@@ -2631,8 +2743,9 @@ export async function runApiScripts(
             actual: err instanceof ScriptAssertionError ? err.actual : '',
             description: err instanceof Error ? err.message : String(err),
             failed: true,
+            ...runMeta,
           };
-      collectedTests.push({ index, result });
+      testEntries.push({ order, result });
       try {
         hooks?.onTest?.(result);
       } catch {
@@ -2641,9 +2754,10 @@ export async function runApiScripts(
     };
     const scriptTest = ((name: unknown, fn?: unknown) => {
       const index = testCounter++;
+      const order = nextTestOrder++;
       const label = String(name ?? `Test ${index + 1}`);
       if (typeof fn !== 'function') {
-        addTestResult(index, label, true);
+        addTestResult(index, label, true, undefined, order);
         return;
       }
       if (fn.length > 0) {
@@ -2651,7 +2765,7 @@ export async function runApiScripts(
         const done = (err?: unknown) => {
           if (settled) return;
           settled = true;
-          addTestResult(index, label, err == null, err);
+          addTestResult(index, label, err == null, err, order);
         };
         try {
           const returned = (fn as (done: (err?: unknown) => void) => unknown)(done);
@@ -2671,12 +2785,12 @@ export async function runApiScripts(
         if (returned && typeof (returned as Promise<unknown>).then === 'function') {
           counters.pendingRequests++;
           (returned as Promise<unknown>).then(
-            () => addTestResult(index, label, true),
-            (err) => addTestResult(index, label, false, err),
+            () => addTestResult(index, label, true, undefined, order),
+            (err) => addTestResult(index, label, false, err, order),
           ).finally(() => { counters.pendingRequests--; });
-        } else addTestResult(index, label, true);
+        } else addTestResult(index, label, true, undefined, order);
       } catch (err) {
-        addTestResult(index, label, false, err);
+        addTestResult(index, label, false, err, order);
       }
     }) as ((name: unknown, fn?: unknown) => void) & { index: () => number };
     scriptTest.index = () => testCounter;
@@ -2688,6 +2802,7 @@ export async function runApiScripts(
         phase: input.phase,
         scope: script.scope,
         scopeName: script.name,
+        ...runMeta,
         message: message.length > MAX_LOG_CHARS ? `${message.slice(0, MAX_LOG_CHARS)}…` : message,
       });
     };
@@ -2707,8 +2822,15 @@ export async function runApiScripts(
       counters.pendingRequests++;
       const promise = (async () => {
         try {
+          throwIfAborted(signal, SCRIPT_CANCELLED_MESSAGE);
           const normalized = normalizeSendRequest(requestInput, requestState.url.toString());
-          const response = await input.sendRequest(normalized);
+          const response = await awaitAbortable(
+            Promise.resolve().then(() => input.sendRequest(normalized)),
+            signal,
+            undefined,
+            SCRIPT_CANCELLED_MESSAGE,
+          );
+          throwIfAborted(signal, SCRIPT_CANCELLED_MESSAGE);
           const facade = makeResponseFacade(response);
           if (typeof callback === 'function') {
             try {
@@ -2833,7 +2955,22 @@ export async function runApiScripts(
       },
       runRequest: async (id: unknown, opts?: Record<string, unknown>) => {
         if (!input.runRequest) throw new Error('runRequest() is not available here.');
-        const response = await input.runRequest(String(id ?? ''), opts && typeof opts['variables'] === 'object' ? opts['variables'] as Record<string, unknown> : undefined);
+        throwIfAborted(signal, SCRIPT_CANCELLED_MESSAGE);
+        const response = await awaitAbortable(
+          Promise.resolve().then(() =>
+            input.runRequest!(
+              String(id ?? ''),
+              opts && typeof opts['variables'] === 'object'
+                ? (opts['variables'] as Record<string, unknown>)
+                : undefined,
+            ),
+          ),
+          signal,
+          undefined,
+          SCRIPT_CANCELLED_MESSAGE,
+        );
+        throwIfAborted(signal, SCRIPT_CANCELLED_MESSAGE);
+        mergeNestedScriptResult(response.nested);
         return makeResponseFacade(response);
       },
     };
@@ -2850,7 +2987,8 @@ export async function runApiScripts(
       set(_t, prop, value) {
         if (typeof prop === 'string') {
           const index = testCounter++;
-          addTestResult(index, prop, Boolean(value), new Error('Legacy test failed.'));
+          const order = nextTestOrder++;
+          addTestResult(index, prop, Boolean(value), new Error('Legacy test failed.'), order);
         }
         return true;
       },
@@ -2867,20 +3005,56 @@ export async function runApiScripts(
           error: input.response.error,
         })
       : undefined;
+    const visualizerHelpers: Record<string, VisualizerHelper> = {};
+    const visualizerPartials: Record<string, string> = {};
+    const registerVisualizerHelper = (name: unknown, helper: unknown) => {
+      const key = String(name ?? '').trim();
+      if (!key) throw new Error('visualizer.registerHelper() requires a helper name.');
+      if (typeof helper !== 'function') {
+        throw new Error(`Visualizer helper "${key}" must be a function.`);
+      }
+      visualizerHelpers[key] = helper as VisualizerHelper;
+    };
+    const registerVisualizerPartial = (name: unknown, template: unknown) => {
+      const key = String(name ?? '').trim();
+      if (!key) throw new Error('visualizer.registerPartial() requires a partial name.');
+      visualizerPartials[key] = String(template ?? '');
+    };
     const visualizerApi = {
-      set: (template: unknown, data?: unknown) => {
+      set: (template: unknown, data?: unknown, options?: unknown) => {
         const text = String(template ?? '');
         if (text.length > MAX_VISUALIZER_TEMPLATE_CHARS) {
           throw new Error(
             `Visualizer template is too large (${text.length} characters; limit ${MAX_VISUALIZER_TEMPLATE_CHARS}).`,
           );
         }
+        const normalizedData = normalizeVisualizerData(data);
+        const helpers: Record<string, VisualizerHelper> = { ...visualizerHelpers };
+        const partials: Record<string, string> = { ...visualizerPartials };
+        if (options && typeof options === 'object') {
+          const opts = options as Record<string, unknown>;
+          if (opts['helpers'] && typeof opts['helpers'] === 'object') {
+            for (const [name, helper] of Object.entries(opts['helpers'] as Record<string, unknown>)) {
+              if (typeof helper === 'function') helpers[name] = helper as VisualizerHelper;
+            }
+          }
+          if (opts['partials'] && typeof opts['partials'] === 'object') {
+            for (const [name, partial] of Object.entries(opts['partials'] as Record<string, unknown>)) {
+              partials[name] = String(partial ?? '');
+            }
+          }
+        }
+        const rendered = renderVisualizerTemplate(text, normalizedData, { helpers, partials });
         visualizer = {
           template: text,
-          data: normalizeVisualizerData(data),
+          data: normalizedData,
           phase: input.phase,
           scope: script.scope,
           scopeName: script.name,
+          helperNames: Object.keys(helpers),
+          partials,
+          renderedHtml: rendered.html,
+          renderError: rendered.error,
         };
       },
       get: () =>
@@ -2890,6 +3064,10 @@ export async function runApiScripts(
       clear: () => {
         visualizer = null;
       },
+      registerHelper: registerVisualizerHelper,
+      registerPartial: registerVisualizerPartial,
+      helpers: visualizerHelpers,
+      partials: visualizerPartials,
     };
     const pm: Record<string, unknown> = {
       environment,
@@ -2940,9 +3118,21 @@ export async function runApiScripts(
     const evaluate = input.evaluate ?? evaluateScriptInProcess;
     const timeoutMs = input.timeoutMs ?? API_SCRIPT_DEFAULT_TIMEOUT_MS;
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    let abortHandler: (() => void) | null = null;
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
       timeoutHandle = nativeSetTimeout(() => reject(new Error(`Script timed out after ${timeoutMs} ms.`)), timeoutMs);
     });
+    const abortSignal = signal;
+    const abortPromise = abortSignal
+      ? new Promise<never>((_resolve, reject) => {
+          if (abortSignal.aborted) {
+            reject(new ScriptCancelledSignal());
+            return;
+          }
+          abortHandler = () => reject(new ScriptCancelledSignal());
+          abortSignal.addEventListener('abort', abortHandler, { once: true });
+        })
+      : new Promise<never>(() => {});
     try {
       await Promise.race([
         (async () => {
@@ -2952,36 +3142,45 @@ export async function runApiScripts(
           ]);
           const drainStart = Date.now();
           while (counters.activeTimers.size > 0 || counters.pendingRequests > 0) {
+            if (signal?.aborted) throw new ScriptCancelledSignal();
             if (counters.uncaught) throw counters.uncaught;
             if (Date.now() - drainStart > timeoutMs) {
               throw new Error(`Script timed out after ${timeoutMs} ms.`);
             }
             await new Promise<void>((resolve) => nativeSetTimeout(resolve, 10));
           }
+          if (signal?.aborted) throw new ScriptCancelledSignal();
           if (counters.uncaught) throw counters.uncaught;
         })(),
         timeoutPromise,
+        abortPromise,
       ]);
     } catch (err) {
       if (err instanceof ScriptSkipSignal) {
-        collectResults();
         break;
       }
-      error = err instanceof Error ? err.message : String(err);
-      pushLog('error', error);
+      if (err instanceof ScriptCancelledSignal || signal?.aborted) {
+        error = SCRIPT_CANCELLED_MESSAGE;
+        pushLog('error', error);
+      } else {
+        error = err instanceof Error ? err.message : String(err);
+        pushLog('error', error);
+      }
     } finally {
       if (timeoutHandle) nativeClearTimeout(timeoutHandle);
+      if (abortHandler) signal?.removeEventListener('abort', abortHandler);
       for (const handle of counters.activeTimers) {
         nativeClearTimeout(handle as ReturnType<typeof setTimeout>);
         nativeClearInterval(handle as ReturnType<typeof setInterval>);
       }
       counters.activeTimers.clear();
     }
-    function collectResults(): void {
-      collectedTests.sort((a, b) => a.index - b.index).forEach((entry) => tests.push(entry.result));
-    }
-    collectResults();
   }
+
+  const tests = testEntries
+    .slice()
+    .sort((a, b) => a.order - b.order)
+    .map((entry) => entry.result);
 
   return {
     logs,
@@ -2998,6 +3197,7 @@ export async function runApiScripts(
     },
     nextRequest,
     visualizer,
+    ...(nestedRuns.length > 0 ? { nestedRuns } : {}),
   };
 }
 

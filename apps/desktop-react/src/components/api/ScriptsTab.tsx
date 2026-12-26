@@ -11,7 +11,10 @@ import {
 } from 'lucide-react';
 import type { ApiWorkspace } from '@/lib/use-api';
 import type { ApiScriptsModel } from '@/lib/api-model';
-import { requestAncestorFolders } from '@/lib/api/scripts';
+import {
+  requestAncestorFolders,
+  type ApiScriptVisualizerState,
+} from '@/lib/api/scripts';
 import {
   buildVisualizerDocument,
   renderVisualizerTemplate,
@@ -193,11 +196,39 @@ export function ScriptsTab({ workspace }: { workspace: ApiWorkspace }) {
   const [visualizerTab, setVisualizerTab] = useState<'rendered' | 'html' | 'data'>('rendered');
   const [htmlView, setHtmlView] = useState<'rendered' | 'raw'>('rendered');
   const [copiedVisualizer, setCopiedVisualizer] = useState<string | null>(null);
+  const [selectedVisualizerKey, setSelectedVisualizerKey] = useState<string>('main');
   const folders = useMemo(
     () => (collection && request ? requestAncestorFolders(collection, request.id) : []),
     [collection, request],
   );
-  const visualizer = workspace.scriptVisualizer;
+  const visualizerOptions = useMemo(() => {
+    const options: {
+      key: string;
+      label: string;
+      visualizer: ApiScriptVisualizerState;
+    }[] = [];
+    if (workspace.scriptVisualizer) {
+      options.push({
+        key: 'main',
+        label: `${workspace.scriptVisualizer.scopeName} (this request)`,
+        visualizer: workspace.scriptVisualizer,
+      });
+    }
+    (workspace.scriptNestedRuns ?? []).forEach((run, index) => {
+      if (!run.visualizer) return;
+      options.push({
+        key: `nested:${run.depth}:${run.requestId}:${index}`,
+        label: `${run.requestName} (#${run.requestId}) · depth ${run.depth}`,
+        visualizer: run.visualizer,
+      });
+    });
+    return options;
+  }, [workspace.scriptVisualizer, workspace.scriptNestedRuns]);
+  const activeVisualizerOption =
+    visualizerOptions.find((option) => option.key === selectedVisualizerKey) ??
+    visualizerOptions[0] ??
+    null;
+  const visualizer = activeVisualizerOption?.visualizer ?? null;
   const visualizerDataText = useMemo(() => {
     if (!visualizer) return '';
     if (typeof visualizer.data === 'string') return visualizer.data;
@@ -207,13 +238,15 @@ export function ScriptsTab({ workspace }: { workspace: ApiWorkspace }) {
       return String(visualizer.data);
     }
   }, [visualizer]);
-  const renderedVisualizer = useMemo(
-    () =>
-      visualizer
-        ? renderVisualizerTemplate(visualizer.template, visualizer.data)
-        : { html: '', error: null },
-    [visualizer],
-  );
+  const renderedVisualizer = useMemo(() => {
+    if (!visualizer) return { html: '', error: null };
+    if (visualizer.renderedHtml !== undefined) {
+      return { html: visualizer.renderedHtml, error: visualizer.renderError ?? null };
+    }
+    return renderVisualizerTemplate(visualizer.template, visualizer.data, {
+      ...(visualizer.partials ? { partials: visualizer.partials } : {}),
+    });
+  }, [visualizer]);
   const visualizerDocument = useMemo(
     () => buildVisualizerDocument(renderedVisualizer.html),
     [renderedVisualizer.html],
@@ -411,6 +444,9 @@ export function ScriptsTab({ workspace }: { workspace: ApiWorkspace }) {
             <Label>Visualizer</Label>
             <span className="truncate text-[10px] text-[var(--htk-text-tertiary)]">
               {visualizer.phase === 'pre-request' ? 'pre' : 'post'} · {visualizer.scopeName}
+              {visualizer.helperNames && visualizer.helperNames.length > 0
+                ? ` · helpers: ${visualizer.helperNames.join(', ')}`
+                : ''}
             </span>
             <div className="flex-1" />
             <UnderlineTabs
@@ -439,6 +475,22 @@ export function ScriptsTab({ workspace }: { workspace: ApiWorkspace }) {
               {copiedVisualizer === visualizerTab ? 'Copied' : 'Copy'}
             </Button>
           </div>
+          {visualizerOptions.length > 1 ? (
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="text-[10px] text-[var(--htk-text-tertiary)]">Source:</span>
+              {visualizerOptions.map((option) => (
+                <Button
+                  key={option.key}
+                  size="xs"
+                  variant={activeVisualizerOption?.key === option.key ? 'outline' : 'quiet'}
+                  onClick={() => setSelectedVisualizerKey(option.key)}
+                  title={`Show visualizer from ${option.label}`}
+                >
+                  {option.label}
+                </Button>
+              ))}
+            </div>
+          ) : null}
           {visualizerTab === 'rendered' ? (
             renderedVisualizer.error ? (
               <Notice tone="danger">
@@ -508,13 +560,16 @@ export function ScriptsTab({ workspace }: { workspace: ApiWorkspace }) {
               <Eye size={10} /> Rendered from{' '}
               <span className="font-mono">rq.visualizer.set()</span> /{' '}
               <span className="font-mono">pm.visualizer.set()</span> in a sandboxed iframe
-              (scripts, forms and network disabled). Supports{' '}
-              <span className="font-mono">{'{{value}}'}</span> (escaped),{' '}
-              <span className="font-mono">{'{{{html}}}'}</span> (raw),{' '}
-              <span className="font-mono">#if</span>,{' '}
-              <span className="font-mono">#unless</span>,{' '}
-              <span className="font-mono">#each</span> and{' '}
-              <span className="font-mono">#with</span>.
+              (scripts, forms and network disabled). Handlebars-compatible syntax:
+              escaped/raw values, paths, <span className="font-mono">#if</span>/
+              <span className="font-mono">#unless</span>/
+              <span className="font-mono">#each</span>/
+              <span className="font-mono">#with</span>,{' '}
+              <span className="font-mono">else if</span>, subexpressions, hash arguments,
+              block params, comparison/logical helpers (
+              <span className="font-mono">eq ne gt gte lt lte and or not lookup log</span>),
+              custom <span className="font-mono">helpers</span> and partials
+              (including <span className="font-mono">{'{{#*inline}}'}</span>).
             </span>
           </div>
         </div>
@@ -541,13 +596,28 @@ export function ScriptsTab({ workspace }: { workspace: ApiWorkspace }) {
           <Button
             size="xs"
             variant="quiet"
-            disabled={workspace.scriptLogs.length === 0 && !workspace.scriptError}
+            disabled={
+              workspace.scriptLogs.length === 0 &&
+              !workspace.scriptError &&
+              workspace.scriptNestedRuns.length === 0
+            }
             onClick={workspace.clearScriptLogs}
             title="Clear script console"
           >
             <Eraser size={11} /> Clear
           </Button>
         </div>
+        {workspace.scriptNestedRuns.length > 0 ? (
+          <div className="text-[10px] leading-[1.45] text-[var(--htk-text-tertiary)]">
+            Nested script runs merged:{' '}
+            {workspace.scriptNestedRuns
+              .map(
+                (run) =>
+                  `${run.requestName} (#${run.requestId}) · depth ${run.depth}`,
+              )
+              .join(' · ')}
+          </div>
+        ) : null}
         {workspace.scriptError ? <Notice tone="danger">{workspace.scriptError}</Notice> : null}
         {workspace.scriptLogs.length === 0 ? (
           <div className="rounded-md border border-dashed border-[var(--htk-hairline)] px-3 py-3 text-center text-[11px] text-[var(--htk-text-tertiary)]">
@@ -568,7 +638,11 @@ export function ScriptsTab({ workspace }: { workspace: ApiWorkspace }) {
                 )}
               >
                 <span className="shrink-0 text-[var(--htk-text-tertiary)]">
-                  [{entry.phase === 'pre-request' ? 'pre' : 'post'} · {entry.scopeName}]
+                  [{entry.phase === 'pre-request' ? 'pre' : 'post'} · {entry.scopeName}
+                  {entry.depth && entry.depth > 0
+                    ? ` · ${entry.requestName ?? 'nested'} #${entry.requestId ?? ''} · depth ${entry.depth}`
+                    : ''}
+                  ]
                 </span>
                 <span className="min-w-0">{entry.message}</span>
               </div>

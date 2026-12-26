@@ -9,8 +9,27 @@ import { describeError } from './paths';
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 5 * 60_000;
 
+const pendingHttpRequests = new Map<
+  string,
+  { controller: AbortController; markCancelled: () => void }
+>();
+
 function errorResponse(message: string): HttpResponseData {
   return { status: 0, headers: [], bodyBase64: '', error: message };
+}
+
+/** Abort an in-flight `httpRequest` started with a matching `requestId`. */
+export function cancelHttpRequest(requestId: string): void {
+  const key = String(requestId ?? '');
+  const entry = pendingHttpRequests.get(key);
+  if (!entry) return;
+  pendingHttpRequests.delete(key);
+  try {
+    entry.markCancelled();
+    entry.controller.abort();
+  } catch {
+    // Ignore abort failures.
+  }
 }
 
 /** Perform one HTTP request from the main process via Electron's network stack. */
@@ -44,6 +63,12 @@ export async function httpRequest(
   }
 
   const controller = new AbortController();
+  const requestId = typeof params?.requestId === 'string' ? params.requestId : '';
+  let cancelled = false;
+  const markCancelled = () => {
+    cancelled = true;
+  };
+  if (requestId) pendingHttpRequests.set(requestId, { controller, markCancelled });
   let timer: NodeJS.Timeout | null = null;
   try {
     const init: Record<string, unknown> = {
@@ -97,6 +122,9 @@ export async function httpRequest(
       });
     return await Promise.race([requestPromise, timeoutPromise]);
   } catch (error) {
+    if (cancelled) {
+      return errorResponse('Request cancelled.');
+    }
     if (
       controller.signal.aborted ||
       (error instanceof Error && error.name === 'AbortError') ||
@@ -108,5 +136,8 @@ export async function httpRequest(
     return errorResponse(describeError(error));
   } finally {
     if (timer) clearTimeout(timer);
+    if (requestId && pendingHttpRequests.get(requestId)?.controller === controller) {
+      pendingHttpRequests.delete(requestId);
+    }
   }
 }

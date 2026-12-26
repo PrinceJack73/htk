@@ -433,6 +433,8 @@ export interface HttpRequestParams {
   headers?: Record<string, string>;
   bodyBase64?: string;
   timeoutMs?: number;
+  /** Caller-generated id used with `http.cancel()` to abort this request. */
+  requestId?: string;
 }
 
 export interface HttpResponseData {
@@ -758,7 +760,8 @@ export interface HtkBridge {
     listCollections(): Promise<ApiCollectionDocument[]>;
     saveCollection(document: ApiCollectionDocument): Promise<ApiCollectionDocument>;
     deleteCollection(id: string): Promise<void>;
-    sendRequest(document: string): Promise<ApiSendResponse>;
+    sendRequest(document: string, requestId?: string): Promise<ApiSendResponse>;
+    cancelRequest?(requestId: string): Promise<void>;
     streamApiRequest(document: string): Promise<{ streamId: string; error?: string }>;
     bidiApiRequest(document: string): Promise<{ streamId: string; error?: string }>;
     sendBidiData(streamId: string, base64: string): Promise<void>;
@@ -793,6 +796,7 @@ export interface HtkBridge {
   };
   http: {
     request(params: HttpRequestParams): Promise<HttpResponseData>;
+    cancel?(requestId: string): Promise<void>;
   };
   oauth: {
     /**

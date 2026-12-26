@@ -549,6 +549,12 @@ export function TestsView({
                   >
                     {result.name}
                   </span>
+                  {result.depth && result.depth > 0 ? (
+                    <span className="shrink-0 rounded border border-[var(--htk-hairline)] px-1.5 py-0.5 font-mono text-[9px] text-[var(--htk-text-tertiary)]">
+                      {result.requestName ?? 'nested'} #{result.requestId ?? ''} · depth{' '}
+                      {result.depth}
+                    </span>
+                  ) : null}
                   <span
                     className="shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9px] font-medium"
                     style={{
