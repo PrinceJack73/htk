@@ -662,6 +662,292 @@ describe('API scripts runtime', () => {
     expect(sanitized.visualizer?.data).toEqual({});
   });
 
+  it('renders visualizer templates with options helpers, partials and inline partials', async () => {
+    const result = await runApiScripts(
+      input({
+        phase: 'post-response',
+        response: baseResponse(),
+        scripts: [
+          {
+            scope: 'request',
+            name: 'Visual helpers',
+            source: `
+              rq.visualizer.set(
+                '{{#each items as |item i|}}{{i}}:{{upper item.name}}{{#if (gt item.n 1)}}!{{/if}};{{/each}} {{> foot}} {{#*inline "badge"}}[{{label}}]{{/inline}}{{> badge}}',
+                { items: [{ name: 'a', n: 1 }, { name: 'b', n: 2 }], label: 'OK' },
+                {
+                  helpers: { upper: (value) => String(value).toUpperCase() },
+                  partials: { foot: '[{{#if (and true (not missing))}}ok{{/if}}]' },
+                },
+              );
+            `,
+          },
+        ],
+      }),
+    );
+    expect(result.error).toBeNull();
+    expect(result.visualizer).toMatchObject({
+      helperNames: ['upper'],
+      partials: { foot: '[{{#if (and true (not missing))}}ok{{/if}}]' },
+      renderedHtml: '0:A;1:B!; [ok] [OK]',
+      renderError: null,
+    });
+  });
+
+  it('renders visualizer templates with registered helpers and partials', async () => {
+    const result = await runApiScripts(
+      input({
+        phase: 'post-response',
+        response: baseResponse(),
+        scripts: [
+          {
+            scope: 'request',
+            name: 'Visual registered',
+            source: `
+              pm.visualizer.registerHelper('wrap', (value) => '<' + value + '>');
+              pm.visualizer.registerPartial('inlineBadge', '{{#with label}}{{wrap this}}{{/with}}');
+              rq.visualizer.set('{{> inlineBadge}} {{> (lookup . "partialName")}}', { label: 'x', partialName: 'extra' }, {
+                partials: { extra: '{{#*inline "local"}}L{{/inline}}{{> local}}' },
+              });
+            `,
+          },
+        ],
+      }),
+    );
+    expect(result.error).toBeNull();
+    expect(result.visualizer).toMatchObject({
+      template: '{{> inlineBadge}} {{> (lookup . "partialName")}}',
+      helperNames: ['wrap'],
+      partials: {
+        inlineBadge: '{{#with label}}{{wrap this}}{{/with}}',
+        extra: '{{#*inline "local"}}L{{/inline}}{{> local}}',
+      },
+      renderedHtml: '&lt;x&gt; L',
+      renderError: null,
+    });
+  });
+
+  it('renders built-in visualizer helpers and exposes registered helpers in rendered output', async () => {
+    const result = await runApiScripts(
+      input({
+        phase: 'post-response',
+        response: baseResponse(),
+        scripts: [
+          {
+            scope: 'request',
+            name: 'Visual builtins',
+            source: `
+              rq.visualizer.set(
+                '{{#if (and ok (not missing))}}Y{{else}}N{{/if}}/{{#unless (eq n 0)}}NZ{{/unless}}/{{#with (lookup user "profile")}}{{name}}{{/with}}/{{#*inline "row"}}[{{@index}}:{{this}}]{{/inline}}{{#each list}}{{> row}}{{/each}}',
+                { ok: true, n: 2, user: { profile: { name: 'Ada' } }, list: ['a', 'b'] },
+              );
+            `,
+          },
+        ],
+      }),
+    );
+    expect(result.error).toBeNull();
+    expect(result.visualizer?.renderError).toBeNull();
+    expect(result.visualizer?.renderedHtml).toBe('Y/NZ/Ada/[0:a][1:b]');
+  });
+
+  it('merges nested runRequest logs, tests and visualizer summaries in order', async () => {
+    const nestedVisualizer = {
+      template: '<p>{{name}}</p>',
+      data: { name: 'B' },
+      phase: 'post-response' as const,
+      scope: 'request' as const,
+      scopeName: 'B',
+      renderedHtml: '<p>B</p>',
+      renderError: null,
+    };
+    const runRequest = vi.fn(async () => ({
+      status: 200,
+      headers: [],
+      bodyBase64: utf8ToBase64('ok'),
+      durationMs: 3,
+      nested: {
+        requestId: 'req_b',
+        requestName: 'B',
+        depth: 1,
+        logs: [
+          {
+            level: 'log' as const,
+            phase: 'pre-request' as const,
+            scope: 'request' as const,
+            scopeName: 'B',
+            requestId: 'req_b',
+            requestName: 'B',
+            depth: 1,
+            message: 'nested pre',
+          },
+          {
+            level: 'warn' as const,
+            phase: 'post-response' as const,
+            scope: 'request' as const,
+            scopeName: 'B',
+            requestId: 'req_b',
+            requestName: 'B',
+            depth: 1,
+            message: 'nested post',
+          },
+        ],
+        tests: [
+          {
+            assertionId: 'script:post-response:0:0',
+            name: 'nested test',
+            passed: true,
+            expected: '',
+            actual: '',
+            description: 'nested test',
+            failed: false,
+            requestId: 'req_b',
+            requestName: 'B',
+            depth: 1,
+          },
+        ],
+        visualizer: nestedVisualizer,
+        nestedRuns: [
+          { requestId: 'req_c', requestName: 'C', depth: 2, visualizer: null },
+        ],
+      },
+    }));
+    const result = await runApiScripts(
+      input({
+        runRequest,
+        scripts: [
+          {
+            scope: 'request',
+            name: 'Outer',
+            source: `
+              console.log('before');
+              rq.test('outer before', () => {
+                rq.expect(1).to.equal(1);
+              });
+              const res = await rq.execution.runRequest('req_b');
+              console.log('after', res.code);
+              rq.test('outer after', () => {
+                rq.expect(2).to.equal(2);
+              });
+            `,
+          },
+        ],
+      }),
+    );
+    expect(result.error).toBeNull();
+    expect(result.logs.map((entry) => entry.message)).toEqual([
+      'before',
+      'nested pre',
+      'nested post',
+      'after 200',
+    ]);
+    expect(result.logs.map((entry) => entry.depth)).toEqual([0, 1, 1, 0]);
+    expect(result.logs.map((entry) => entry.requestName)).toEqual([
+      'Run',
+      'B',
+      'B',
+      'Run',
+    ]);
+    expect(result.tests.map((test) => [test.name, test.depth, test.requestName])).toEqual([
+      ['outer before', 0, 'Run'],
+      ['nested test', 1, 'B'],
+      ['outer after', 0, 'Run'],
+    ]);
+    expect(result.nestedRuns).toEqual([
+      { requestId: 'req_c', requestName: 'C', depth: 2, visualizer: null },
+      { requestId: 'req_b', requestName: 'B', depth: 1, visualizer: nestedVisualizer },
+    ]);
+  });
+
+  it('caps merged nested log and test entries', async () => {
+    const nestedLogs = Array.from({ length: 300 }, (_, index) => ({
+      level: 'log' as const,
+      phase: 'pre-request' as const,
+      scope: 'request' as const,
+      scopeName: 'B',
+      requestId: 'req_b',
+      requestName: 'B',
+      depth: 1,
+      message: `nested ${index}`,
+    }));
+    const nestedTests = Array.from({ length: 300 }, (_, index) => ({
+      assertionId: `nested:${index}`,
+      name: `test ${index}`,
+      passed: true,
+      expected: '',
+      actual: '',
+      description: '',
+      failed: false,
+      requestId: 'req_b',
+      requestName: 'B',
+      depth: 1,
+    }));
+    const result = await runApiScripts(
+      input({
+        runRequest: vi.fn(async () => ({
+          status: 200,
+          headers: [],
+          bodyBase64: '',
+          durationMs: 1,
+          nested: {
+            requestId: 'req_b',
+            requestName: 'B',
+            depth: 1,
+            logs: nestedLogs,
+            tests: nestedTests,
+            visualizer: null,
+          },
+        })),
+        scripts: [
+          {
+            scope: 'request',
+            name: 'Outer',
+            source: `
+              console.log('outer start');
+              await rq.execution.runRequest('req_b');
+              console.log('outer end');
+            `,
+          },
+        ],
+      }),
+    );
+    expect(result.error).toBeNull();
+    expect(result.logs.length).toBeLessThanOrEqual(250);
+    expect(result.logs[0].message).toBe('outer start');
+    expect(result.tests.length).toBeLessThanOrEqual(250);
+  });
+
+  it('cancels an in-process script and clears timers when the signal aborts', async () => {
+    const controller = new AbortController();
+    const started = Date.now();
+    const promise = runApiScripts(
+      input({
+        signal: controller.signal,
+        timeoutMs: 5_000,
+        scripts: [
+          {
+            scope: 'request',
+            name: 'Cancel me',
+            source: `
+              console.log('started');
+              const result = await rq.sendRequest('https://api.test/slow');
+              console.log('unreachable', result.code);
+            `,
+          },
+        ],
+        sendRequest: vi.fn((): Promise<never> => new Promise(() => undefined)),
+      }),
+    );
+    setTimeout(() => controller.abort(), 30);
+    const result = await promise;
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(result.error).toBe('Script was cancelled.');
+    expect(result.logs.map((entry) => entry.message)).toEqual([
+      'started',
+      'Script was cancelled.',
+    ]);
+  });
+
   it('guards imported collection scripts until trusted and limits runRequest chains', () => {
     const collection = parseCollection({
       id: 'col_trust',

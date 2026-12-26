@@ -251,15 +251,28 @@ function RequestBuilder({
           <Save size={13} />
           Save
         </button>
-        <button
-          type="button"
-          onClick={() => void workspace.send()}
-          disabled={workspace.sending}
-          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-[var(--htk-signal)] px-3 text-[12px] font-medium text-[#0a0b0d] outline-none hover:brightness-95 disabled:opacity-50"
-        >
-          <Send size={13} />
-          {workspace.sending ? 'Sending…' : 'Send'}
-        </button>
+        {workspace.sending ? (
+          <button
+            type="button"
+            onClick={workspace.cancelSend}
+            disabled={workspace.cancelling}
+            title="Cancel the active request and any script sub-requests"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-[color-mix(in_srgb,var(--htk-danger)_45%,transparent)] bg-[color-mix(in_srgb,var(--htk-danger)_12%,transparent)] px-3 text-[12px] font-medium text-[var(--htk-danger)] outline-none hover:brightness-95 disabled:opacity-50"
+          >
+            <Send size={13} />
+            {workspace.cancelling ? 'Cancelling…' : 'Cancel'}
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => void workspace.send()}
+            disabled={false}
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-[var(--htk-signal)] px-3 text-[12px] font-medium text-[#0a0b0d] outline-none hover:brightness-95 disabled:opacity-50"
+          >
+            <Send size={13} />
+            Send
+          </button>
+        )}
         {dirty || requestDirty ? (
           <span
             className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--htk-warn)]"

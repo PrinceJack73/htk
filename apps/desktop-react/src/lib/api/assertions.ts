@@ -223,6 +223,11 @@ export interface ApiTestResult {
   actual: string;
   description: string;
   failed: boolean;
+  /** Populated for script tests, including tests from nested runRequest calls. */
+  requestId?: string;
+  requestName?: string;
+  /** 0 for the active request, 1+ for nested runRequest calls. */
+  depth?: number;
 }
 
 export interface ApiExtractionResult {

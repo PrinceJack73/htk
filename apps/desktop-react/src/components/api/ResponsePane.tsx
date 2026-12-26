@@ -186,7 +186,7 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
               ) : null}
               <IconButton
                 label="Send request again"
-                disabled={workspace.sending || !workspace.selectedRequest}
+                disabled={!workspace.selectedRequest}
                 onClick={() => void workspace.send()}
               >
                 <RefreshCw size={13} />
@@ -217,8 +217,23 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
       ) : null}
 
       {workspace.sending ? (
-        <div className="flex flex-1 items-center justify-center text-[12px] text-[var(--htk-text-secondary)]">
-          Sending…
+        <div className="flex flex-1 flex-col items-center justify-center gap-2 text-[12px] text-[var(--htk-text-secondary)]">
+          <div>{workspace.cancelling ? 'Cancelling…' : 'Sending…'}</div>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={workspace.cancelling}
+            onClick={workspace.cancelSend}
+            title="Cancel the active request and any script sub-requests"
+          >
+            Cancel request
+          </Button>
+        </div>
+      ) : workspace.sendCancelled ? (
+        <div className="flex-1 overflow-auto p-3">
+          <Notice tone="warn">
+            Request cancelled. Any active script and nested requests were stopped.
+          </Notice>
         </div>
       ) : workspace.sendError ? (
         <div className="flex-1 overflow-auto p-3">

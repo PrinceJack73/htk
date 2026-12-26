@@ -10,6 +10,7 @@
  * interrupt a synchronous infinite loop.
  */
 import type { ApiTestResult } from './assertions';
+import { SCRIPT_CANCELLED_MESSAGE } from './cancellation';
 import {
   API_SCRIPT_DEFAULT_TIMEOUT_MS,
   runApiScripts,
@@ -82,6 +83,9 @@ function errorResult(
     phase: input.phase,
     scope: input.scripts[0]?.scope ?? 'request',
     scopeName: input.scripts[0]?.name ?? input.request.name,
+    requestId: input.info.requestId,
+    requestName: input.info.requestName,
+    depth: input.depth ?? 0,
     message: error,
   };
   const nextLogs =
@@ -111,8 +115,18 @@ async function runInProcess(
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<ApiScriptRunResult> {
-  if (signal?.aborted) return errorResult(input, 'Script was cancelled.');
-  const runPromise = runApiScripts({ ...input, timeoutMs });
+  if (signal?.aborted) return errorResult(input, SCRIPT_CANCELLED_MESSAGE);
+  const streamedLogs: ApiScriptLogEntry[] = [];
+  const streamedTests: ApiTestResult[] = [];
+  const runPromise = runApiScripts(
+    { ...input, timeoutMs, ...(signal ? { signal } : {}) },
+    {
+      onLog: (entry) => {
+        if (streamedLogs.length < MAX_STREAMED_LOGS) streamedLogs.push(entry);
+      },
+      onTest: (result) => streamedTests.push(result),
+    },
+  );
   if (!signal) return runPromise;
   return new Promise<ApiScriptRunResult>((resolve, reject) => {
     let settled = false;
@@ -120,7 +134,9 @@ async function runInProcess(
       if (settled) return;
       settled = true;
       signal.removeEventListener('abort', onAbort);
-      resolve(errorResult(input, 'Script was cancelled.'));
+      resolve(
+        errorResult(input, SCRIPT_CANCELLED_MESSAGE, [...streamedLogs], [...streamedTests]),
+      );
     };
     signal.addEventListener('abort', onAbort, { once: true });
     runPromise.then(
@@ -196,12 +212,18 @@ function runInScriptWorker(
       finish(errorResult(input, message, [...streamedLogs], [...streamedTests]));
 
     if (options.signal?.aborted) {
-      resolve(errorResult(input, 'Script was cancelled.'));
+      resolve(errorResult(input, SCRIPT_CANCELLED_MESSAGE));
       return;
     }
 
     const runId = `script_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-    const { sendRequest: _sendRequest, runRequest: _runRequest, evaluate: _evaluate, ...rest } = input;
+    const {
+      sendRequest: _sendRequest,
+      runRequest: _runRequest,
+      evaluate: _evaluate,
+      signal: _signal,
+      ...rest
+    } = input;
     const serializable = {
       ...rest,
       hasRunRequest: typeof input.runRequest === 'function',
@@ -294,13 +316,13 @@ function runInScriptWorker(
       }
       if (options.signal?.aborted) {
         nextTransport.terminate();
-        resolve(errorResult(input, 'Script was cancelled.'));
+        resolve(errorResult(input, SCRIPT_CANCELLED_MESSAGE));
         return;
       }
       transport = nextTransport;
       transport.onMessage(handleMessage);
       transport.onError((message) => fail(message));
-      onAbort = () => fail('Script was cancelled.');
+      onAbort = () => fail(SCRIPT_CANCELLED_MESSAGE);
       options.signal?.addEventListener('abort', onAbort, { once: true });
       const hardTimeoutMs = Math.max(
         1,

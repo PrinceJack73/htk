@@ -35,7 +35,7 @@ import {
 } from './dialogs';
 import type { HtkGrpcClient } from './grpc';
 import { reflectGrpcServer } from './grpc-reflection';
-import { httpRequest } from './http';
+import { cancelHttpRequest, httpRequest } from './http';
 import {
   OAuthDeepLinkDispatcher,
   runOAuthCustomSchemeFlow,
@@ -307,13 +307,16 @@ export function registerIpc(ctx: IpcContext): void {
   ipcMain.handle('api:deleteCollection', (_event, id: string) =>
     grpcClient.deleteApiCollection(id),
   );
-  ipcMain.handle('api:sendRequest', (_event, document: string) =>
-    grpcClient.sendApiRequest(document),
+  ipcMain.handle('api:sendRequest', (_event, document: string, requestId?: string) =>
+    grpcClient.sendApiRequest(document, requestId),
   );
   ipcMain.handle(
     'api:reflectGrpcSchema',
     (_event, params: GrpcReflectionParams) => reflectGrpcServer(params),
   );
+  ipcMain.handle('api:cancelRequest', (_event, requestId: string) => {
+    grpcClient.cancelApiRequest(requestId);
+  });
   ipcMain.handle('api:streamApiRequest', (_event, document: string) =>
     grpcClient.streamApiRequest(document),
   );
@@ -380,6 +383,9 @@ export function registerIpc(ctx: IpcContext): void {
   ipcMain.handle('http:request', (_event, params: HttpRequestParams) =>
     httpRequest(params),
   );
+  ipcMain.handle('http:cancel', (_event, requestId: string) => {
+    cancelHttpRequest(requestId);
+  });
   ipcMain.handle(
     'ws:connect',
     async (event, params: WebSocketConnectParams) => {

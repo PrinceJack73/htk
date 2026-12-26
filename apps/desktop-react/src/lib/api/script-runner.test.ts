@@ -532,6 +532,189 @@ describe('saved-request runRequest orchestration', () => {
     });
   });
 
+  it('merges nested pre/post logs, tests, visualizer and deeper run summaries', async () => {
+    const collection = collectionWithSavedRequests();
+    const chain = initialScriptRunRequestChain('req_a');
+    const target = collection.items.find(
+      (item): item is RequestModel => item.kind === 'request' && item.id === 'req_b',
+    )!;
+    const visualizer = {
+      template: '<p>{{ok}}</p>',
+      data: { ok: true },
+      phase: 'post-response' as const,
+      scope: 'request' as const,
+      scopeName: 'B',
+    };
+    const build = vi.fn(async () => ({
+      skipped: false,
+      document: { url: 'https://api.test/b' },
+      collection,
+      request: target,
+      scriptLogs: [
+        {
+          level: 'log' as const,
+          phase: 'pre-request' as const,
+          scope: 'request' as const,
+          scopeName: 'B',
+          requestId: 'req_b',
+          requestName: 'B',
+          depth: 1,
+          message: 'pre b',
+        },
+      ],
+      scriptTests: [
+        {
+          assertionId: 'pre-test',
+          name: 'pre test',
+          passed: true,
+          expected: '',
+          actual: '',
+          description: 'pre test',
+          failed: false,
+          requestId: 'req_b',
+          requestName: 'B',
+          depth: 1,
+        },
+      ],
+      scriptVisualizer: null,
+      scriptNestedRuns: [
+        { requestId: 'req_c', requestName: 'C', depth: 2, visualizer: null },
+      ],
+    }));
+    const runPost = vi.fn(async () => ({
+      logs: [
+        {
+          level: 'warn' as const,
+          phase: 'post-response' as const,
+          scope: 'request' as const,
+          scopeName: 'B',
+          requestId: 'req_b',
+          requestName: 'B',
+          depth: 1,
+          message: 'post b',
+        },
+      ],
+      tests: [
+        {
+          assertionId: 'post-test',
+          name: 'post test',
+          passed: false,
+          expected: '1',
+          actual: '2',
+          description: 'nope',
+          failed: true,
+          requestId: 'req_b',
+          requestName: 'B',
+          depth: 1,
+        },
+      ],
+      visualizer,
+      nestedRuns: [
+        { requestId: 'req_d', requestName: 'D', depth: 2, visualizer: null },
+      ],
+    }));
+    const result = await executeScriptSavedRequest(collection, 'req_b', undefined, chain, {
+      build,
+      send: vi.fn(async () => sendResponse()),
+      runPost,
+    });
+    expect(result.nested).toEqual({
+      requestId: 'req_b',
+      requestName: 'B',
+      depth: 1,
+      logs: [
+        expect.objectContaining({ message: 'pre b', depth: 1, requestId: 'req_b' }),
+        expect.objectContaining({ message: 'post b', depth: 1, requestId: 'req_b' }),
+      ],
+      tests: [
+        expect.objectContaining({ name: 'pre test', depth: 1 }),
+        expect.objectContaining({ name: 'post test', depth: 1 }),
+      ],
+      visualizer,
+      nestedRuns: [
+        { requestId: 'req_c', requestName: 'C', depth: 2, visualizer: null },
+        { requestId: 'req_d', requestName: 'D', depth: 2, visualizer: null },
+      ],
+    });
+  });
+
+  it('cancels the nested runRequest chain during build, send and post and skips follow-up work', async () => {
+    const collection = collectionWithSavedRequests();
+    const chain = initialScriptRunRequestChain('req_a');
+    const target = collection.items.find(
+      (item): item is RequestModel => item.kind === 'request' && item.id === 'req_b',
+    )!;
+    const baseBuild = async () => ({
+      skipped: false,
+      document: { url: 'https://api.test/b' },
+      collection,
+      request: target,
+    });
+
+    const alreadyAborted = new AbortController();
+    alreadyAborted.abort();
+    const buildBefore = vi.fn(baseBuild);
+    await expect(
+      executeScriptSavedRequest(collection, 'req_b', undefined, chain, {
+        build: buildBefore,
+        send: vi.fn(async () => sendResponse()),
+        runPost: vi.fn(async () => undefined),
+        signal: alreadyAborted.signal,
+      }),
+    ).rejects.toThrow(/cancelled/i);
+    expect(buildBefore).not.toHaveBeenCalled();
+
+    const buildController = new AbortController();
+    let releaseBuild: ((value: Awaited<ReturnType<typeof baseBuild>>) => void) | null = null;
+    const pendingBuild = executeScriptSavedRequest(collection, 'req_b', undefined, chain, {
+      build: () =>
+        new Promise((resolve) => {
+          releaseBuild = resolve;
+        }),
+      send: vi.fn(async () => sendResponse()),
+      runPost: vi.fn(async () => undefined),
+      signal: buildController.signal,
+    });
+    await vi.waitFor(() => expect(releaseBuild).not.toBeNull());
+    buildController.abort();
+    releaseBuild!(await baseBuild());
+    await expect(pendingBuild).rejects.toThrow(/cancelled/i);
+
+    const sendController = new AbortController();
+    const postAfterCancel = vi.fn(async () => undefined);
+    let releaseSend: ((response: ApiSendResponse) => void) | null = null;
+    const pendingSend = executeScriptSavedRequest(collection, 'req_b', undefined, chain, {
+      build: vi.fn(baseBuild),
+      send: () =>
+        new Promise<ApiSendResponse>((resolve) => {
+          releaseSend = resolve;
+        }),
+      runPost: postAfterCancel,
+      signal: sendController.signal,
+    });
+    await vi.waitFor(() => expect(releaseSend).not.toBeNull());
+    sendController.abort();
+    releaseSend!(sendResponse());
+    await expect(pendingSend).rejects.toThrow(/cancelled/i);
+    expect(postAfterCancel).not.toHaveBeenCalled();
+
+    const postController = new AbortController();
+    let releasePost: ((value: unknown) => void) | null = null;
+    const pendingPost = executeScriptSavedRequest(collection, 'req_b', undefined, chain, {
+      build: vi.fn(baseBuild),
+      send: vi.fn(async () => sendResponse()),
+      runPost: () =>
+        new Promise((resolve) => {
+          releasePost = resolve;
+        }),
+      signal: postController.signal,
+    });
+    await vi.waitFor(() => expect(releasePost).not.toBeNull());
+    postController.abort();
+    releasePost!({ logs: [], tests: [], visualizer: null });
+    await expect(pendingPost).rejects.toThrow(/cancelled/i);
+  });
+
   it('guardrails missing, recursive, deep, invalid, skipped and failed saved requests', async () => {
     const collection = collectionWithSavedRequests();
     const chain = initialScriptRunRequestChain('req_a');

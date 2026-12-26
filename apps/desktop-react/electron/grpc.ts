@@ -464,6 +464,7 @@ export class HtkGrpcClient {
   private streamCancel: (() => void) | null = null;
   private apiStreams = new Map<string, ApiStreamEntry>();
   private apiStreamCounter = 0;
+  private pendingUnaryRequests = new Map<string, () => void>();
   private apiStreamListener: ApiStreamCallback | null = null;
 
   setApiStreamListener(listener: ApiStreamCallback | null): void {
@@ -524,6 +525,7 @@ export class HtkGrpcClient {
     request: Record<string, unknown>,
     normalize: (raw: any) => T,
     clientKind: 'capture' | 'pairing' = 'capture',
+    cancelKey?: string,
   ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       let client: ProtoClient;
@@ -541,12 +543,34 @@ export class HtkGrpcClient {
         reject(new Error(`Unknown daemon RPC ${method}`));
         return;
       }
+      let call: { cancel?: () => void } | null = null;
+      let settled = false;
+      const clearCancel = () => {
+        if (cancelKey && this.pendingUnaryRequests.get(cancelKey) === cancelCall) {
+          this.pendingUnaryRequests.delete(cancelKey);
+        }
+      };
+      const cancelCall = () => {
+        if (settled) return;
+        settled = true;
+        if (cancelKey) this.pendingUnaryRequests.delete(cancelKey);
+        try {
+          call?.cancel?.();
+        } catch {
+          // Ignore cancellation failures.
+        }
+        reject(new Error('Request cancelled.'));
+      };
+      if (cancelKey) this.pendingUnaryRequests.set(cancelKey, cancelCall);
       try {
-        fn.call(
+        call = fn.call(
           client,
           request,
           metadata,
           (error: grpc.ServiceError | null, response: any) => {
+            if (settled) return;
+            settled = true;
+            clearCancel();
             if (error) {
               reject(
                 new Error(error.details || error.message || String(error.code)),
@@ -561,13 +585,30 @@ export class HtkGrpcClient {
           },
         );
       } catch (error) {
-        reject(new Error(describeError(error)));
+        if (!settled) {
+          settled = true;
+          clearCancel();
+          reject(new Error(describeError(error)));
+        }
       }
     });
   }
 
+  cancelApiRequest(requestId: string): void {
+    const cancel = this.pendingUnaryRequests.get(String(requestId ?? ''));
+    if (cancel) cancel();
+  }
+
   close(): void {
     this.cancelCapture();
+    for (const cancel of Array.from(this.pendingUnaryRequests.values())) {
+      try {
+        cancel();
+      } catch {
+        // ignore
+      }
+    }
+    this.pendingUnaryRequests.clear();
     for (const entry of Array.from(this.apiStreams.values())) {
       entry.closed = true;
       try {
@@ -927,8 +968,14 @@ export class HtkGrpcClient {
     await this.unary('deleteApiCollection', { id }, () => undefined);
   }
 
-  sendApiRequest(document: string): Promise<ApiSendResponse> {
-    return this.unary('sendApiRequest', { document }, normalizeApiSendResponse);
+  sendApiRequest(document: string, requestId?: string): Promise<ApiSendResponse> {
+    return this.unary(
+      'sendApiRequest',
+      { document },
+      normalizeApiSendResponse,
+      'capture',
+      requestId,
+    );
   }
 
   private nextStreamId(): string {

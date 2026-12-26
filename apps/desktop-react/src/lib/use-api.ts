@@ -111,6 +111,7 @@ import {
   scriptRuntimeStringMap,
   withCollectionScriptsTrust,
   type ApiScriptLogEntry,
+  type ApiScriptNestedRunSummary,
   type ApiScriptRunResult,
   type ApiScriptSource,
   type ApiScriptVariableOp,
@@ -121,6 +122,14 @@ import {
 } from './api/scripts';
 import { runApiScriptsIsolated } from './api/script-runner';
 import { executeScriptSavedRequest } from './api/script-run-request';
+import {
+  CancellationController,
+  RequestCancelledError,
+  awaitAbortable,
+  isCancellationError,
+  newCancellationId,
+  throwIfAborted,
+} from './api/cancellation';
 import { base64ToBytes, bytesToUtf8, utf8ToBase64, utf8ToBytes } from './api/encoding';
 import {
   PluginStore,
@@ -460,6 +469,16 @@ export function useApiWorkspace(connected: boolean) {
   const [response, setResponse] = useState<ApiSendResponse | null>(null);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [sendCancelled, setSendCancelled] = useState(false);
+  const sendCancellationRef = useRef<CancellationController | null>(null);
+  if (!sendCancellationRef.current) sendCancellationRef.current = new CancellationController();
+  useEffect(
+    () => () => {
+      sendCancellationRef.current?.abort();
+    },
+    [],
+  );
   const [sendError, setSendError] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<ApiTestResult[]>([]);
   const [extractionResults, setExtractionResults] = useState<ApiExtractionResult[]>([]);
@@ -468,6 +487,7 @@ export function useApiWorkspace(connected: boolean) {
   const [scriptLogs, setScriptLogs] = useState<ApiScriptLogEntry[]>([]);
   const [scriptError, setScriptError] = useState<string | null>(null);
   const [scriptVisualizer, setScriptVisualizer] = useState<ApiScriptVisualizerState | null>(null);
+  const [scriptNestedRuns, setScriptNestedRuns] = useState<ApiScriptNestedRunSummary[]>([]);
   const runtimeVariablesRef = useRef<Record<string, unknown>>({});
   const runScriptRequestRef = useRef<
     (
@@ -475,6 +495,7 @@ export function useApiWorkspace(connected: boolean) {
       requestId: string,
       variables: Record<string, unknown> | undefined,
       chain: ScriptRunRequestChain,
+      signal?: AbortSignal,
     ) => Promise<ScriptHttpResponseData>
   >(async () => {
     throw new Error('Saved request execution is not ready.');
@@ -2031,23 +2052,87 @@ export function useApiWorkspace(connected: boolean) {
     }
   }, []);
 
-  const executeScriptHttpRequest = useCallback(
-    async (request: ScriptSendRequest): Promise<ScriptHttpResponseData> => {
-      const started = Date.now();
-      const response = await window.htk.http.request({
-        url: request.url,
-        method: request.method,
-        headers: request.headers,
-        bodyBase64: request.bodyBase64 ?? '',
-        timeoutMs: request.timeoutMs ?? 30_000,
-      });
-      if (response.error) throw new Error(response.error);
-      return {
-        status: response.status,
-        headers: response.headers,
-        bodyBase64: response.bodyBase64,
-        durationMs: Math.max(0, Date.now() - started),
+  const sendCancellableDocument = useCallback(
+    async (
+      document: Record<string, unknown>,
+      signal?: AbortSignal,
+    ): Promise<ApiSendResponse> => {
+      throwIfAborted(signal);
+      const requestId = newCancellationId('api');
+      const notifyCancel = () => {
+        try {
+          if (typeof window.htk?.api?.cancelRequest === 'function') {
+            void window.htk.api.cancelRequest(requestId).catch(() => undefined);
+          }
+        } catch {
+          // Best-effort cancellation; the renderer still ignores the result.
+        }
       };
+      try {
+        const response = await awaitAbortable(
+          window.htk.api.sendRequest(JSON.stringify(document), requestId),
+          signal,
+          notifyCancel,
+        );
+        throwIfAborted(signal);
+        return response;
+      } catch (error) {
+        if (signal?.aborted) throw new RequestCancelledError();
+        throw error;
+      }
+    },
+    [],
+  );
+
+  const executeScriptHttpRequest = useCallback(
+    async (
+      request: ScriptSendRequest,
+      signal?: AbortSignal,
+    ): Promise<ScriptHttpResponseData> => {
+      throwIfAborted(signal);
+      const started = Date.now();
+      const requestId = newCancellationId('http');
+      const notifyCancel = () => {
+        try {
+          if (typeof window.htk?.http?.cancel === 'function') {
+            void window.htk.http.cancel(requestId).catch(() => undefined);
+          }
+        } catch {
+          // Best-effort cancellation.
+        }
+      };
+      try {
+        const response = await awaitAbortable(
+          window.htk.http.request({
+            url: request.url,
+            method: request.method,
+            headers: request.headers,
+            bodyBase64: request.bodyBase64 ?? '',
+            timeoutMs: request.timeoutMs ?? 30_000,
+            requestId,
+          }),
+          signal,
+          notifyCancel,
+        );
+        throwIfAborted(signal);
+        if (response.error) {
+          if (/^request cancell?ed\.?$/i.test(response.error)) {
+            throw new RequestCancelledError();
+          }
+          throw new Error(response.error);
+        }
+        return {
+          status: response.status,
+          headers: response.headers,
+          bodyBase64: response.bodyBase64,
+          durationMs: Math.max(0, Date.now() - started),
+        };
+      } catch (error) {
+        if (signal?.aborted || isCancellationError(error)) {
+          throw new RequestCancelledError();
+        }
+        throw error;
+      }
     },
     [],
   );
@@ -2166,6 +2251,7 @@ export function useApiWorkspace(connected: boolean) {
         secrets?: Record<string, string>;
         persist?: boolean;
         scriptRunRequestChain?: ScriptRunRequestChain;
+        signal?: AbortSignal;
       },
     ): Promise<{
       ran: boolean;
@@ -2180,7 +2266,10 @@ export function useApiWorkspace(connected: boolean) {
       skipped: boolean;
       nextRequest: { set: boolean; value: string | null };
       visualizer: ApiScriptVisualizerState | null;
+      nestedRuns: ApiScriptNestedRunSummary[];
     }> => {
+      const signal = options?.signal;
+      throwIfAborted(signal);
       const sources: ApiScriptSource[] = collectScriptSources(collection, request, phase);
       const environment =
         environmentsRef.current.find(
@@ -2193,6 +2282,7 @@ export function useApiWorkspace(connected: boolean) {
         environment,
         requestVariables: request.variables,
       });
+      throwIfAborted(signal);
       const secrets = { ...read.values, ...(options?.secrets ?? {}) };
       if (sources.length === 0) {
         return {
@@ -2208,6 +2298,7 @@ export function useApiWorkspace(connected: boolean) {
           skipped: false,
           nextRequest: { set: false, value: null },
           visualizer: null,
+          nestedRuns: [],
         };
       }
       if (collectionScriptsUntrusted(collection)) {
@@ -2225,6 +2316,9 @@ export function useApiWorkspace(connected: boolean) {
               phase,
               scope: first.scope,
               scopeName: first.name,
+              requestId: request.id,
+              requestName: request.name,
+              depth: options?.scriptRunRequestChain?.depth ?? 0,
               message: collectionScriptGuardMessage(collection),
             },
           ],
@@ -2233,6 +2327,7 @@ export function useApiWorkspace(connected: boolean) {
           skipped: false,
           nextRequest: { set: false, value: null },
           visualizer: null,
+          nestedRuns: [],
         };
       }
       const scriptRequest =
@@ -2245,6 +2340,8 @@ export function useApiWorkspace(connected: boolean) {
         scripts: sources,
         request: scriptRequest,
         response: options?.response ?? null,
+        depth: runChain.depth,
+        ...(signal ? { signal } : {}),
         variables: {
           environment: environment
             ? {
@@ -2266,15 +2363,17 @@ export function useApiWorkspace(connected: boolean) {
           iterationCount: options?.iterationCount ?? 1,
           location: scriptLocationNames(collection, request),
         },
-        sendRequest: executeScriptHttpRequest,
+        sendRequest: (requestSend) => executeScriptHttpRequest(requestSend, signal),
         runRequest: (id, variables) =>
-          runScriptRequestRef.current(collection, id, variables, runChain),
+          runScriptRequestRef.current(collection, id, variables, runChain, signal),
         timeoutMs: 15_000,
-      });
+      }, signal ? { signal } : {});
+      throwIfAborted(signal);
       const applied = await applyScriptVariableEffects(collection, result, {
         secrets,
         persist: options?.persist !== false,
       });
+      throwIfAborted(signal);
       if (options?.runVariables && result.variables.iteration.length) {
         const nextIteration = applyScriptRuntimeOps(
           options.runVariables,
@@ -2298,6 +2397,7 @@ export function useApiWorkspace(connected: boolean) {
         skipped: result.skipped,
         nextRequest: result.nextRequest,
         visualizer: result.visualizer,
+        nestedRuns: result.nestedRuns ?? [],
       };
     },
     [applyScriptVariableEffects, executeScriptHttpRequest],
@@ -2313,8 +2413,11 @@ export function useApiWorkspace(connected: boolean) {
         iteration?: number;
         iterationCount?: number;
         scriptRunRequestChain?: ScriptRunRequestChain;
+        signal?: AbortSignal;
       },
     ) => {
+      const signal = options?.signal;
+      throwIfAborted(signal);
       if (requestInput.body.mode === 'grpc') {
         throw new Error(
           'gRPC requests are sent from the gRPC request workspace, not the HTTP runner.',
@@ -2342,6 +2445,7 @@ export function useApiWorkspace(connected: boolean) {
       let scriptTests: ApiTestResult[] = [];
       let scriptError: string | null = null;
       let scriptVisualizer: ApiScriptVisualizerState | null = null;
+      let scriptNestedRuns: ApiScriptNestedRunSummary[] = [];
       let nextRequest = { set: false, value: null as string | null };
 
       const pre = await runScriptPhase('pre-request', collection, request, {
@@ -2350,11 +2454,14 @@ export function useApiWorkspace(connected: boolean) {
         iterationCount: options?.iterationCount,
         persist: true,
         scriptRunRequestChain: options?.scriptRunRequestChain,
+        signal,
       });
+      throwIfAborted(signal);
       if (pre.ran) {
         scriptLogs = pre.logs;
         scriptTests = pre.tests;
         scriptVisualizer = pre.visualizer;
+        scriptNestedRuns = pre.nestedRuns;
         nextRequest = pre.nextRequest;
         collection = pre.collection;
         request = pre.request;
@@ -2362,6 +2469,7 @@ export function useApiWorkspace(connected: boolean) {
           scriptError = `Pre-request script failed: ${pre.error}`;
           if (report) {
             setScriptLogs(pre.logs);
+            setScriptNestedRuns(pre.nestedRuns);
             setScriptError(scriptError);
           }
           throw new Error(scriptError);
@@ -2369,6 +2477,7 @@ export function useApiWorkspace(connected: boolean) {
         if (pre.skipped) {
           if (report) {
             setScriptLogs(pre.logs);
+            setScriptNestedRuns(pre.nestedRuns);
             setScriptError(null);
             setScriptVisualizer(scriptVisualizer);
           }
@@ -2382,6 +2491,7 @@ export function useApiWorkspace(connected: boolean) {
             scriptTests,
             scriptError,
             scriptVisualizer,
+            scriptNestedRuns,
             nextRequest,
             collection,
             request,
@@ -2532,6 +2642,7 @@ export function useApiWorkspace(connected: boolean) {
       if (request.settings.attachLocalCookieJar) {
         document = await attachLocalCookieJar(document);
       }
+      throwIfAborted(signal);
       const warnings = [...built.scope.warnings];
       if (hasInvalidGraphqlVariables(request.body)) {
         warnings.push('GraphQL variables are not valid JSON; {} was sent.');
@@ -2541,6 +2652,7 @@ export function useApiWorkspace(connected: boolean) {
         setVariableWarnings(warnings);
         setSessionWarnings(sessionMessages.map((message) => redactSecret(message)));
         setScriptLogs(scriptLogs);
+        setScriptNestedRuns(scriptNestedRuns);
         setScriptError(scriptError);
         setScriptVisualizer(scriptVisualizer);
       }
@@ -2554,6 +2666,7 @@ export function useApiWorkspace(connected: boolean) {
         scriptTests,
         scriptError,
         scriptVisualizer,
+        scriptNestedRuns,
         nextRequest,
         collection,
         request,
@@ -2574,8 +2687,10 @@ export function useApiWorkspace(connected: boolean) {
       requestId: string,
       variables: Record<string, unknown> | undefined,
       chain: ScriptRunRequestChain,
+      signal?: AbortSignal,
     ): Promise<ScriptHttpResponseData> =>
       executeScriptSavedRequest(collection, requestId, variables, chain, {
+        signal,
         build: (sourceCollection, target, nextChain, runVariables) =>
           buildDocumentForRequest(sourceCollection, target, {
             runVariables,
@@ -2583,8 +2698,9 @@ export function useApiWorkspace(connected: boolean) {
             iteration: 1,
             iterationCount: 1,
             scriptRunRequestChain: nextChain,
+            signal,
           }),
-        send: (document) => window.htk.api.sendRequest(JSON.stringify(document)),
+        send: (document) => sendCancellableDocument(document, signal),
         runPost: ({ collection: postCollection, request: postRequest, response, document, runVariables, chain: postChain }) =>
           runScriptPhase('post-response', postCollection, postRequest, {
             response,
@@ -2594,9 +2710,10 @@ export function useApiWorkspace(connected: boolean) {
             iterationCount: 1,
             persist: true,
             scriptRunRequestChain: postChain,
+            signal,
           }),
       }),
-    [buildDocumentForRequest, runScriptPhase],
+    [buildDocumentForRequest, runScriptPhase, sendCancellableDocument],
   );
   runScriptRequestRef.current = runScriptRequest;
 
@@ -2614,8 +2731,13 @@ export function useApiWorkspace(connected: boolean) {
       setSendError(validationError);
       return;
     }
+    const cancellation = sendCancellationRef.current!;
+    const controller = cancellation.begin();
+    const signal = controller.signal;
     sendingRef.current = true;
     setSending(true);
+    setCancelling(false);
+    setSendCancelled(false);
     setSendError(null);
     setResponse(null);
     setTestResults([]);
@@ -2623,11 +2745,13 @@ export function useApiWorkspace(connected: boolean) {
     setVariableWarnings([]);
     setSessionWarnings([]);
     setScriptLogs([]);
+    setScriptNestedRuns([]);
     setScriptError(null);
     setScriptVisualizer(null);
     setNotice(null);
     try {
-      const built = await buildDocumentForRequest(collection, request);
+      const built = await buildDocumentForRequest(collection, request, { signal });
+      throwIfAborted(signal);
       if (built.skipped) {
         if (built.scriptTests.length) setTestResults(built.scriptTests);
         setNotice('Request skipped by a pre-request script.');
@@ -2640,6 +2764,7 @@ export function useApiWorkspace(connected: boolean) {
       } catch {
         plugins = [];
       }
+      throwIfAborted(signal);
       const requestPlugins = plugins.filter(
         (plugin) =>
           plugin.enabled &&
@@ -2649,7 +2774,8 @@ export function useApiWorkspace(connected: boolean) {
       if (requestPlugins.length > 0) {
         document = await transformRequestWithPlugins(document, requestPlugins);
       }
-      let result = await window.htk.api.sendRequest(JSON.stringify(document));
+      throwIfAborted(signal);
+      let result = await sendCancellableDocument(document, signal);
       const responsePlugins = plugins.filter(
         (plugin) =>
           plugin.enabled &&
@@ -2679,6 +2805,7 @@ export function useApiWorkspace(connected: boolean) {
           bodyBase64: transformed.bodyBase64,
         };
       }
+      throwIfAborted(signal);
       const postScripts = await runScriptPhase(
         'post-response',
         built.collection,
@@ -2687,21 +2814,33 @@ export function useApiWorkspace(connected: boolean) {
           response: result,
           requestDocument: document,
           persist: true,
+          signal,
         },
       );
       const postLogs = postScripts.ran ? postScripts.logs : [];
       const postTests = postScripts.ran ? postScripts.tests : [];
+      const postNestedRuns = postScripts.ran ? postScripts.nestedRuns : [];
+      if (signal.aborted || postScripts.error === 'Script was cancelled.') {
+        if (postScripts.ran) {
+          setScriptLogs([...built.scriptLogs, ...postLogs]);
+          setScriptNestedRuns([...built.scriptNestedRuns, ...postNestedRuns]);
+        }
+        throw new RequestCancelledError();
+      }
       const postError =
         postScripts.ran && postScripts.error
           ? `Post-response script failed: ${postScripts.error}`
           : null;
       if (postScripts.ran) {
         setScriptLogs([...built.scriptLogs, ...postLogs]);
+        setScriptNestedRuns([...built.scriptNestedRuns, ...postNestedRuns]);
         setScriptError(postError);
         setScriptVisualizer(postScripts.visualizer ?? built.scriptVisualizer);
       } else {
+        setScriptNestedRuns(built.scriptNestedRuns);
         setScriptVisualizer(built.scriptVisualizer);
       }
+      throwIfAborted(signal);
       setResponse(result);
       const contentType = headerValueFrom(result.headers, 'content-type');
       const bodyBytes = base64ToBytes(result.bodyBase64);
@@ -2725,10 +2864,18 @@ export function useApiWorkspace(connected: boolean) {
       void refreshCollectionSession();
       void loadHistory();
     } catch (err) {
-      setSendError(redactSecret(describe(err)));
+      if (signal.aborted || isCancellationError(err)) {
+        setSendCancelled(true);
+        setSendError(null);
+        setNotice('Request cancelled.');
+      } else {
+        setSendError(redactSecret(describe(err)));
+      }
     } finally {
+      cancellation.end(controller);
       sendingRef.current = false;
       setSending(false);
+      setCancelling(false);
     }
   }, [
     buildDocumentForRequest,
@@ -2737,7 +2884,15 @@ export function useApiWorkspace(connected: boolean) {
     redactSecret,
     refreshCollectionSession,
     runScriptPhase,
+    sendCancellableDocument,
   ]);
+
+  const cancelSend = useCallback(() => {
+    const cancellation = sendCancellationRef.current;
+    if (!cancellation?.activeSignal) return;
+    setCancelling(true);
+    cancellation.cancel();
+  }, []);
 
   // -------------------------------------------------------------------------
   // History
@@ -4225,6 +4380,9 @@ export function useApiWorkspace(connected: boolean) {
     builderTab,
     response,
     sending,
+    cancelling,
+    sendCancelled,
+    cancelSend,
     sendError,
     testResults,
     extractionResults,
@@ -4233,6 +4391,7 @@ export function useApiWorkspace(connected: boolean) {
     scriptLogs,
     scriptError,
     scriptVisualizer,
+    scriptNestedRuns,
     selectedCollectionHasScripts: selectedCollection ? collectionHasScripts(selectedCollection) : false,
     selectedCollectionScriptsUntrusted: Boolean(
       selectedCollection &&
@@ -4244,6 +4403,7 @@ export function useApiWorkspace(connected: boolean) {
       setScriptLogs([]);
       setScriptError(null);
       setScriptVisualizer(null);
+      setScriptNestedRuns([]);
     },
     updateFolderScripts,
     selectCollection,
