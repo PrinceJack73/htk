@@ -2,8 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowDownToLine,
-  Check,
-  Copy,
   MessageSquarePlus,
   Play,
   RefreshCw,
@@ -44,6 +42,7 @@ import {
 import type { BlobCache } from './useBlobCache';
 import { cn } from '@/lib/utils';
 import { Switch } from '@/components/motion/switch';
+import { CopyButton } from '@/components/motion/copy-button';
 
 const DISPLAY_CAP = 64 * 1024;
 
@@ -66,10 +65,8 @@ function FrameDetail({
   onEditAndSend?: () => void;
 }) {
   const [mode, setMode] = useState<'text' | 'json' | 'hex'>('text');
-  const [copied, setCopied] = useState(false);
   const [savedPath, setSavedPath] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const copiedTimer = useRef<number | null>(null);
 
   const isMessageStart = frame.reassembled && frame.messageFirstSequence === frame.sequence;
   const isContinuation = frame.reassembled && !isMessageStart;
@@ -79,20 +76,12 @@ function FrameDetail({
 
   useEffect(() => {
     setMode('text');
-    setCopied(false);
     setSavedPath(null);
     setSaveError(null);
     if (frame.payloadBlobId) blobCache.loadBlob(frame.payloadBlobId);
     // Reset when the selected frame changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [frame.sequence, frame.payloadBlobId]);
-
-  useEffect(
-    () => () => {
-      if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
-    },
-    [],
-  );
 
   const previewBytes = useMemo(() => {
     try {
@@ -125,17 +114,6 @@ function FrameDetail({
     }
     if (mode === 'json') return pretty ?? text;
     return text;
-  };
-
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(currentCopyText());
-      setCopied(true);
-      if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
-      copiedTimer.current = window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // ignore clipboard failure
-    }
   };
 
   const save = async () => {
@@ -285,10 +263,7 @@ function FrameDetail({
           </span>
         ) : null}
         <div className="ml-auto flex items-center gap-1.5">
-          {copied ? <span className="font-mono text-[10px] text-[var(--htk-signal)]">Copied</span> : null}
-          <ActionButton kind="quiet" onClick={() => void copy()}>
-            {copied ? <Check size={11} /> : <Copy size={11} />} Copy
-          </ActionButton>
+          <CopyButton value={currentCopyText} label="Copy" showLabel />
           <ActionButton kind="quiet" onClick={() => void save()}>
             <ArrowDownToLine size={11} /> Save
           </ActionButton>

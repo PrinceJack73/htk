@@ -1,16 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Check,
-  Copy,
-  Download,
-  GitCompare,
-  Pencil,
-  RefreshCw,
-} from 'lucide-react';
+import { Download, GitCompare, Pencil, RefreshCw } from 'lucide-react';
 import type { ApiWorkspace } from '@/lib/use-api';
 import { bodyImpliedContentType } from '@/lib/api-model';
 import { base64ToBytes, bytesToBase64, bytesToUtf8 } from '@/lib/api/encoding';
 import { BodyViewer } from '@/components/htk/BodyViewer';
+import { CopyButton } from '@/components/motion/copy-button';
 import { SizeHover, TimingHover } from '@/components/htk/ResponseMeta';
 import { ResponseDiffDialog } from '@/components/dialogs/ResponseDiffDialog';
 import { CodeEditor } from '@/components/htk/CodeEditor';
@@ -43,8 +37,6 @@ function extensionFor(contentType: string): string {
 
 export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
   const [tab, setTab] = useState<ResponseTab>('body');
-  const [copiedUrl, setCopiedUrl] = useState(false);
-  const [copiedBody, setCopiedBody] = useState(false);
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [editedText, setEditedText] = useState('');
@@ -70,7 +62,6 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
   useEffect(() => {
     setEditing(false);
     setSaveStatus(null);
-    setCopiedBody(false);
     const requestId = workspace.selectedRequestId;
     if (!response || !requestId) {
       setDiffPrevious(null);
@@ -88,30 +79,6 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
       // Keep current tab; nothing to force.
     }
   }, [response]);
-
-  const copyUrl = async () => {
-    if (!response) return;
-    try {
-      await navigator.clipboard.writeText(response.finalUrl || '');
-      setCopiedUrl(true);
-      window.setTimeout(() => setCopiedUrl(false), 1500);
-    } catch {
-      // Ignore clipboard failures.
-    }
-  };
-
-  const copyBody = async () => {
-    if (!response) return;
-    try {
-      await navigator.clipboard.writeText(
-        isBinary ? response.bodyBase64 : bodyText,
-      );
-      setCopiedBody(true);
-      window.setTimeout(() => setCopiedBody(false), 1500);
-    } catch {
-      // Ignore clipboard failures.
-    }
-  };
 
   const saveBody = async () => {
     if (!response) return;
@@ -192,19 +159,19 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
               </span>
             ) : null}
             <div className="ml-auto flex items-center gap-0.5">
-              <IconButton
-                label={copiedUrl ? 'Copied URL' : 'Copy final URL'}
-                onClick={() => void copyUrl()}
-              >
-                {copiedUrl ? <Check size={13} /> : <Copy size={13} />}
-              </IconButton>
-              <IconButton
-                label={copiedBody ? 'Copied body' : 'Copy body'}
+              <CopyButton
+                key={`url-${response.finalUrl}-${response.durationMs}`}
+                value={response.finalUrl || ''}
+                label="Copy final URL"
+                showLabel={false}
+              />
+              <CopyButton
+                key={`body-${response.finalUrl}-${response.durationMs}`}
+                value={() => (isBinary ? response.bodyBase64 : bodyText)}
+                label="Copy body"
+                showLabel={false}
                 disabled={!response.bodyBase64}
-                onClick={() => void copyBody()}
-              >
-                {copiedBody ? <Check size={13} /> : <Copy size={13} />}
-              </IconButton>
+              />
               <IconButton
                 label="Save response body"
                 disabled={!response.bodyBase64}

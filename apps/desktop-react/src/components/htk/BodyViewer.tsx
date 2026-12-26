@@ -3,7 +3,6 @@ import {
   ArrowDownToLine,
   ChevronDown,
   ChevronRight,
-  Copy,
   ListFilter,
   Search,
   WrapText,
@@ -11,6 +10,7 @@ import {
 } from 'lucide-react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
+import { CopyButton } from '@/components/motion/copy-button';
 import { SelectMenu } from '@/components/htk/SelectMenu';
 import { MarkdownPreview } from '@/components/htk/MarkdownPreview';
 import {
@@ -1000,10 +1000,8 @@ export function BodyViewer({
   const [query, setQuery] = useState('');
   const [filterLines, setFilterLines] = useState(false);
   const [markupPreview, setMarkupPreview] = useState(false);
-  const [copied, setCopied] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [grpcState, setGrpcState] = useState<GrpcBody | null>(null);
-  const copiedTimer = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const decoded = useMemo(() => {
@@ -1029,7 +1027,6 @@ export function BodyViewer({
     setQuery('');
     setFilterLines(false);
     setSaveError(null);
-    setCopied(false);
   }, [base64, contentType, contentEncoding]);
 
   // Decode + inflate gRPC bodies asynchronously (gzip/deflate support).
@@ -1055,13 +1052,6 @@ export function BodyViewer({
       cancelled = true;
     };
   }, [decoded, contentType, contentEncoding]);
-
-  useEffect(
-    () => () => {
-      if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
-    },
-    [],
-  );
 
   const kind = decoded?.kind ?? 'text';
 
@@ -1107,8 +1097,8 @@ export function BodyViewer({
   const queryActive = query.trim().length > 0;
   const wrapClass = wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre';
 
-  const copyBody = useCallback(async () => {
-    if (!base64) return;
+  const bodyCopyText = useCallback(() => {
+    if (!base64) return '';
     const bytes = decodeBase64(base64);
     const kindNow = detectBodyKind(contentType, bytes);
     let copyText = '';
@@ -1142,14 +1132,7 @@ export function BodyViewer({
           break;
       }
     }
-    try {
-      await navigator.clipboard.writeText(copyText);
-      setCopied(true);
-      if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
-      copiedTimer.current = window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // Clipboard failures are rare; leave the button unlabelled as copied.
-    }
+    return copyText;
   }, [base64, contentType, mode, textLikeKind, effectiveFormat]);
 
   const saveBody = useCallback(async () => {
@@ -1491,9 +1474,6 @@ export function BodyViewer({
             </Tabs>
           ) : null}
           <div className="ml-auto flex shrink-0 items-center gap-0.5">
-            {copied ? (
-              <span className="font-mono text-[10px] text-[var(--htk-signal)]">Copied</span>
-            ) : null}
             <button
               type="button"
               aria-label="Search response"
@@ -1532,14 +1512,7 @@ export function BodyViewer({
               <WrapText size={11} />
               Wrap
             </button>
-            <button
-              type="button"
-              onClick={() => void copyBody()}
-              className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-[var(--htk-text-secondary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]"
-            >
-              <Copy size={11} />
-              Copy
-            </button>
+            <CopyButton value={bodyCopyText} label="Copy" showLabel />
             {onSave ? (
               <button
                 type="button"

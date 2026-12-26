@@ -21,6 +21,7 @@ import type {
   SessionRow,
 } from '@shared/contract';
 import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
+import { CopyButton } from '@/components/motion/copy-button';
 import { MethodPill } from '@/components/htk/MethodPill';
 import { StatusDot } from '@/components/htk/StatusDot';
 import {
@@ -245,18 +246,9 @@ export function CaptureInspector({
     [row, replayBusy],
   );
 
-  const copyText = useCallback(
-    async (text: string, message: string) => {
-      try {
-        await navigator.clipboard.writeText(text);
-        setActionError(null);
-        flash(message);
-      } catch (err) {
-        setActionError(`Could not copy: ${describeError(err)}`);
-      }
-    },
-    [flash],
-  );
+  const reportCopyError = useCallback((err: unknown) => {
+    setActionError(`Could not copy: ${describeError(err)}`);
+  }, []);
 
   const responseBodyText = useMemo(() => {
     if (!row?.responseBody?.blobId || dialog?.kind !== 'explain') return '';
@@ -432,12 +424,13 @@ export function CaptureInspector({
           >
             {row.url || '(pending URL)'}
           </h2>
-          <IconAction
+          <CopyButton
+            key={`url-${row.id}`}
+            value={row.url}
             label="Copy URL"
-            onClick={() => void copyText(row.url, 'Copied URL')}
-          >
-            <Copy size={13} />
-          </IconAction>
+            showLabel={false}
+            onError={reportCopyError}
+          />
           <span
             className="shrink-0 font-mono text-[12px] font-semibold"
             style={{ color: statusColor }}
@@ -482,21 +475,19 @@ export function CaptureInspector({
         <ActionButton kind="quiet" onClick={() => setTab('body')}>
           <Pencil size={11} /> Edit body
         </ActionButton>
-        <ActionButton
-          kind="quiet"
-          onClick={() =>
-            void copyText(
-              buildCurlCommand({
-                method: row.method,
-                url: row.url,
-                headers: headersToRecord(row.requestHeaders),
-              }),
-              'Copied cURL',
-            )
+        <CopyButton
+          key={`curl-${row.id}`}
+          value={() =>
+            buildCurlCommand({
+              method: row.method,
+              url: row.url,
+              headers: headersToRecord(row.requestHeaders),
+            })
           }
-        >
-          <Copy size={11} /> Copy as cURL
-        </ActionButton>
+          label="Copy as cURL"
+          showLabel
+          onError={reportCopyError}
+        />
         <ActionButton kind="quiet" disabled={actionBusy === 'code'} onClick={() => void openCode()}>
           <Copy size={11} /> Copy as…
         </ActionButton>

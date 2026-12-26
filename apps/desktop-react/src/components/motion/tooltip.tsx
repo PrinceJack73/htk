@@ -332,13 +332,26 @@ function TooltipRoot({
       const target = to.getBoundingClientRect();
       const origin = from.getBoundingClientRect();
       const corridor = graceArea(exit, target);
+      // A pointer that leaves and then stops moving never fires another
+      // pointermove to clear the corridor, which would strand the label open
+      // until the next gesture. Cap the grace period so it always closes.
+      const closeTimer = setTimeout(() => {
+        stopGrace();
+        requestClose();
+      }, 260);
       const onMove = (event: PointerEvent) => {
         const point = { x: event.clientX, y: event.clientY };
         if (inBox(point, target) || inBox(point, origin)) return;
-        if (!inPolygon(point, corridor)) requestClose();
+        if (!inPolygon(point, corridor)) {
+          stopGrace();
+          requestClose();
+        }
       };
       document.addEventListener("pointermove", onMove);
-      grace.current = () => document.removeEventListener("pointermove", onMove);
+      grace.current = () => {
+        clearTimeout(closeTimer);
+        document.removeEventListener("pointermove", onMove);
+      };
     },
     [stopGrace, requestClose],
   );
