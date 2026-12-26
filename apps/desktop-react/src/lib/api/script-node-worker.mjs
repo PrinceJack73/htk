@@ -15,23 +15,47 @@ import { transformSync } from 'rolldown/experimental';
 
 const TS_EXTENSION = /\.[A-Za-z0-9]+$/;
 
+function resolveSourceFile(specifier, parentURL) {
+  if (!parentURL) return null;
+  const candidates = TS_EXTENSION.test(specifier)
+    ? [specifier]
+    : [specifier, `${specifier}.ts`, `${specifier}.tsx`, `${specifier}/index.ts`];
+  for (const candidate of candidates) {
+    try {
+      const url = new URL(candidate, parentURL);
+      if (fs.existsSync(fileURLToPath(url))) {
+        return { url: url.href, shortCircuit: true };
+      }
+    } catch {
+      // Try the next candidate.
+    }
+  }
+  return null;
+}
+
+const APP_ROOT_URL = new URL('../../../', import.meta.url);
+const ALIAS_ROOTS = [
+  ['@/', new URL('./src/', APP_ROOT_URL)],
+  ['@shared/', new URL('./shared/', APP_ROOT_URL)],
+];
+
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    for (const [prefix, root] of ALIAS_ROOTS) {
+      if (specifier.startsWith(prefix)) {
+        const resolved = resolveSourceFile(
+          specifier.slice(prefix.length),
+          root.href,
+        );
+        if (resolved) return resolved;
+      }
+    }
     if (
       (specifier.startsWith('./') || specifier.startsWith('../')) &&
       !TS_EXTENSION.test(specifier)
     ) {
-      for (const extension of ['.ts', '.tsx', '/index.ts']) {
-        try {
-          if (!context.parentURL) continue;
-          const candidate = new URL(`${specifier}${extension}`, context.parentURL);
-          if (fs.existsSync(fileURLToPath(candidate))) {
-            return { url: candidate.href, shortCircuit: true };
-          }
-        } catch {
-          // Try the next extension.
-        }
-      }
+      const resolved = resolveSourceFile(specifier, context.parentURL);
+      if (resolved) return resolved;
     }
     return nextResolve(specifier, context);
   },
