@@ -810,6 +810,8 @@ export function MqttWorkspace({
       const message = describeError(err);
       setStatus('disconnected');
       setError(message);
+      pendingEventsRef.current = [];
+      setAuthPrompt(null);
       if (mountedRef.current) {
         appendEntry({ kind: 'error', timestampMs: Date.now(), error: message });
       }
@@ -1705,7 +1707,7 @@ export function MqttWorkspace({
               </div>
               <div className="mt-1.5 text-[11px] leading-4 text-[var(--htk-text-secondary)]">
                 {daemonProxy
-                  ? `MQTT connections route through the daemon proxy at ${daemonProxy}. ws:// and wss:// upgrades are captured (handshake + binary frames appear in the Session view and respect proxy rules/mocks). mqtt:// and mqtts:// use the daemon CONNECT byte relay so traffic is proxied, but the current daemon does not create an HTTP capture exchange for raw MQTT packets. wss:// trusts the daemon CA while TLS verification is enabled; raw mqtts:// stays end-to-end TLS with the broker.`
+                  ? `MQTT connections route through the daemon proxy at ${daemonProxy}. ws:// and wss:// upgrades are captured (handshake + binary frames appear in the Session view and respect proxy rules/mocks). Raw mqtt:// connections are relayed through the daemon CONNECT tunnel and captured as MQTT exchanges with bounded CONNECT/CONNACK/PUBLISH/etc. packets. mqtts:// stays end-to-end TLS between the client and broker: it is captured as an opaque tunnel exchange with host, timing and directional byte counts only. wss:// trusts the daemon CA while TLS verification is enabled.`
                   : 'The daemon is not connected. Connections fall back to a direct socket and are not captured or matched by proxy rules and mocks.'}
               </div>
               {handshake ? (
@@ -1714,7 +1716,7 @@ export function MqttWorkspace({
                     Last route: {mqttRouteLabel(handshake)}
                     {lastExchangeId ? ` · exchange ${lastExchangeId}` : ''}
                     {handshake.route === 'proxy' && !lastExchangeId
-                      ? ' · raw MQTT relay (no capture exchange)'
+                      ? ' · MQTT tunnel (exchange id unavailable)'
                       : ''}
                   </span>
                   {lastExchangeId && onOpenExchange ? (
@@ -1722,7 +1724,7 @@ export function MqttWorkspace({
                       size="xs"
                       variant="outline"
                       onClick={() => onOpenExchange(lastExchangeId)}
-                      title="Open this MQTT WebSocket exchange in the Session view"
+                      title="Open this MQTT exchange in the Session view"
                     >
                       <ExternalLink size={11} /> View in session
                     </Button>
@@ -2329,7 +2331,9 @@ export function MqttWorkspace({
               <Label>What is supported</Label>
               <ul className="mt-1.5 space-y-1 text-[11px] leading-4 text-[var(--htk-text-secondary)]">
                 <li>• mqtt:// and mqtts:// over TCP/TLS, plus ws:// and wss:// with the mqtt subprotocol, routed through the daemon proxy with a labelled direct fallback.</li>
-                <li>• MQTT 3.1.1 and MQTT 5.0 CONNECT/CONNACK, properties, user properties, reason codes and AUTH packet decoding.</li>
+                <li>• MQTT 3.1.1 and MQTT 5.0 CONNECT/CONNACK, properties, user properties, reason codes and AUTH packets.</li>
+                <li>• MQTT 5 enhanced authentication: Authentication Method/Data in CONNECT, interactive AUTH challenge responses, re-authentication and callback hooks.</li>
+                <li>• Raw mqtt:// packets and mqtts:// opaque TLS tunnel byte counts captured in the Session view through the daemon proxy.</li>
                 <li>• Will messages (topic, text/base64/hex payload, QoS, retain and MQTT 5 will properties).</li>
                 <li>• SUBSCRIBE/SUBACK and UNSUBSCRIBE/UNSUBACK for multiple topic filters and QoS 0/1/2.</li>
                 <li>• PUBLISH with QoS 0/1/2 flows (PUBACK, PUBREC/PUBREL/PUBCOMP), retain, text/base64/hex payloads and file import.</li>
@@ -2365,6 +2369,9 @@ export function MqttWorkspace({
                   <div>willConfigured: {String(handshake.willConfigured === true)}</div>
                   <div>route: {handshake.route}</div>
                   <div>captured: {String(handshake.captured === true)}</div>
+                  {handshake.authenticationMethod ? (
+                    <div>authMethod: {handshake.authenticationMethod}</div>
+                  ) : null}
                   <div className="col-span-2 break-all">url: {handshake.url}</div>
                   {handshake.exchangeId ? (
                     <div className="col-span-2 break-all">

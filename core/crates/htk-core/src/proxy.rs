@@ -29,6 +29,7 @@ use crate::{
     ca::{client_config, Ca},
     capture::{CaptureBus, Exchange, SseCapture},
     h2_upstream, h3_upstream,
+    mqtt::MqttObserver,
     rules::{MockWebSocket, Rule, RuleActions},
     sse::{is_event_stream, SseLimits},
     store::BlobRef,
@@ -106,51 +107,284 @@ const EXCHANGE_ID_HEADER: &str = "x-htk-exchange-id";
 const TUNNEL_PROTOCOL_HEADER: &str = "x-htk-tunnel-protocol";
 
 /// True when a CONNECT request asks for the MQTT raw byte relay.
+#[cfg(test)]
 fn is_raw_mqtt_tunnel(head: &str) -> bool {
-    let headers = parse_headers(head);
-    header(&headers, TUNNEL_PROTOCOL_HEADER)
-        .is_some_and(|value| value.eq_ignore_ascii_case("mqtt") || value.eq_ignore_ascii_case("mqtts"))
+    raw_mqtt_tunnel_kind(head).is_some()
 }
 
-/// Relay a raw TCP tunnel for MQTT (mqtt:// / mqtts://). TLS for mqtts://
-/// remains end-to-end between the client and the broker. No HTTP exchange or
-/// MQTT packet capture is recorded for this path yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawMqttTunnelKind {
+    Plain,
+    Tls,
+}
+
+impl RawMqttTunnelKind {
+    fn protocol(self) -> &'static str {
+        match self {
+            Self::Plain => "mqtt",
+            Self::Tls => "mqtts",
+        }
+    }
+
+    fn capture_label(self) -> &'static str {
+        match self {
+            Self::Plain => "packets",
+            Self::Tls => "opaque-tls",
+        }
+    }
+}
+
+fn raw_mqtt_tunnel_kind(head: &str) -> Option<RawMqttTunnelKind> {
+    let headers = parse_headers(head);
+    let value = header(&headers, TUNNEL_PROTOCOL_HEADER)?;
+    if value.eq_ignore_ascii_case("mqtt") {
+        Some(RawMqttTunnelKind::Plain)
+    } else if value.eq_ignore_ascii_case("mqtts") {
+        Some(RawMqttTunnelKind::Tls)
+    } else {
+        None
+    }
+}
+
+fn raw_mqtt_url(host: &str, port: u16, kind: RawMqttTunnelKind) -> String {
+    let scheme = kind.protocol();
+    let default_port = match kind {
+        RawMqttTunnelKind::Plain => 1883,
+        RawMqttTunnelKind::Tls => 8883,
+    };
+    let authority = host_authority(host, port, default_port);
+    format!("{scheme}://{authority}/")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raw_mqtt_exchange(
+    id: &str,
+    started_at: &str,
+    started: Instant,
+    url: &str,
+    kind: RawMqttTunnelKind,
+    peer: SocketAddr,
+    sent: u64,
+    received: u64,
+) -> Exchange {
+    let capture = kind.capture_label();
+    let transport = match kind {
+        RawMqttTunnelKind::Plain => "tcp",
+        RawMqttTunnelKind::Tls => "tls",
+    };
+    Exchange {
+        id: id.to_string(),
+        started_at: started_at.to_string(),
+        duration_ms: started.elapsed().as_millis() as u64,
+        tls: kind == RawMqttTunnelKind::Tls,
+        method: "MQTT".to_string(),
+        url: url.to_string(),
+        status: 101,
+        protocol: kind.protocol().to_string(),
+        request_headers: vec![
+            ("x-htk-mqtt-transport".to_string(), transport.to_string()),
+            ("x-htk-mqtt-capture".to_string(), capture.to_string()),
+        ],
+        response_headers: vec![
+            ("x-htk-mqtt-capture".to_string(), capture.to_string()),
+            (
+                "x-htk-mqtt-bytes-client-to-server".to_string(),
+                sent.to_string(),
+            ),
+            (
+                "x-htk-mqtt-bytes-server-to-client".to_string(),
+                received.to_string(),
+            ),
+        ],
+        request_trailers: Vec::new(),
+        trailers: Vec::new(),
+        request_body_bytes: sent as usize,
+        response_body_bytes: received as usize,
+        client: peer.to_string(),
+        parent_exchange_id: None,
+        session_id: None,
+        request_body: None,
+        response_body: None,
+    }
+}
+
+async fn pump_mqtt_direction<R, W>(
+    mut read: R,
+    mut write: W,
+    exchange_id: &str,
+    config: &ProxyConfig,
+    mut parser: crate::mqtt::MqttParser,
+    initial_parse: Vec<u8>,
+    initial_count: u64,
+) -> Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let policy = FrameFlushPolicy::default();
+    let mut pending: Vec<CapturedFrame> = Vec::new();
+    let mut total = initial_count;
+    let mut buffer = vec![0u8; 16 * 1024];
+    let mut last_flush = tokio::time::Instant::now();
+    let flush = |frames: &mut Vec<CapturedFrame>| {
+        if !frames.is_empty() {
+            config.capture.record_frames(exchange_id, frames);
+            frames.clear();
+        }
+    };
+    if !initial_parse.is_empty() {
+        parser.push(&initial_parse, &mut pending);
+        flush(&mut pending);
+    }
+    loop {
+        let deadline = last_flush + policy.interval();
+        match tokio::time::timeout_at(deadline, read.read(&mut buffer)).await {
+            Err(_) => {
+                flush(&mut pending);
+                last_flush = tokio::time::Instant::now();
+            }
+            Ok(Ok(0)) | Ok(Err(_)) => break,
+            Ok(Ok(n)) => {
+                write.write_all(&buffer[..n]).await?;
+                total += n as u64;
+                parser.push(&buffer[..n], &mut pending);
+                if policy.should_flush(pending.len(), last_flush.elapsed()) {
+                    flush(&mut pending);
+                    last_flush = tokio::time::Instant::now();
+                }
+            }
+        }
+    }
+    parser.flush(&mut pending);
+    flush(&mut pending);
+    let _ = write.shutdown().await;
+    Ok(total)
+}
+
+/// Relay a raw TCP tunnel for MQTT (mqtt:// / mqtts://). Plaintext `mqtt://`
+/// tunnels are parsed into bounded MQTT packet frames; `mqtts://` TLS remains
+/// end-to-end between the client and the broker, so only an opaque exchange
+/// with directional byte counts is recorded. The exchange id is returned via
+/// `X-Htk-Exchange-Id` only when the client opts in with
+/// `X-Htk-Return-Exchange-Id`.
+#[allow(clippy::too_many_arguments)]
 async fn handle_raw_tunnel(
     mut client: TcpStream,
     target: &str,
-    timeout: Duration,
+    config: &ProxyConfig,
+    peer: SocketAddr,
     leftover: &[u8],
+    kind: RawMqttTunnelKind,
+    return_exchange_id: bool,
 ) -> Result<()> {
-    let (host, port) = split_host_port(target, 1883);
-    let upstream = match tokio::time::timeout(timeout, TcpStream::connect((host.as_str(), port))).await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            let _ = client
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                .await;
-            let _ = client.flush().await;
-            return Err(error).context("raw tunnel upstream connect failed");
-        }
-        Err(_) => {
-            let _ = client
-                .write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n")
-                .await;
-            let _ = client.flush().await;
-            bail!("raw tunnel upstream connect timed out");
-        }
-    };
+    let timeout = config.timeout;
+    let (host, port) = split_host_port(
+        target,
+        match kind {
+            RawMqttTunnelKind::Plain => 1883,
+            RawMqttTunnelKind::Tls => 8883,
+        },
+    );
+    let upstream =
+        match tokio::time::timeout(timeout, TcpStream::connect((host.as_str(), port))).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                let _ = client
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                let _ = client.flush().await;
+                return Err(error).context("raw tunnel upstream connect failed");
+            }
+            Err(_) => {
+                let _ = client
+                    .write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                let _ = client.flush().await;
+                bail!("raw tunnel upstream connect timed out");
+            }
+        };
     let mut upstream = upstream;
     let _ = upstream.set_nodelay(true);
-    client
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .await?;
+    let exchange_id = format!(
+        "ex_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let started_at = chrono::Local::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
+        .to_string();
+    let started = Instant::now();
+    let url = raw_mqtt_url(&host, port, kind);
+    let head = if return_exchange_id {
+        format!(
+            "HTTP/1.1 200 Connection Established\r\n{EXCHANGE_ID_HEADER}: {exchange_id}\r\n\r\n"
+        )
+    } else {
+        "HTTP/1.1 200 Connection Established\r\n\r\n".to_string()
+    };
+    client.write_all(head.as_bytes()).await?;
     client.flush().await?;
+
+    let initial_exchange =
+        raw_mqtt_exchange(&exchange_id, &started_at, started, &url, kind, peer, 0, 0);
+    config.capture.record(&initial_exchange);
+
     if !leftover.is_empty() {
         upstream.write_all(leftover).await?;
     }
-    tokio::io::copy_bidirectional(&mut client, &mut upstream)
-        .await
-        .context("raw tunnel relay")?;
+
+    let (sent, received) = match kind {
+        RawMqttTunnelKind::Plain => {
+            let observer = MqttObserver::with_limits(config.capture.frame_limits());
+            let (client_read, client_write) = tokio::io::split(client);
+            let (upstream_read, upstream_write) = tokio::io::split(upstream);
+            let to_upstream = pump_mqtt_direction(
+                client_read,
+                upstream_write,
+                &exchange_id,
+                config,
+                observer.parser(true),
+                leftover.to_vec(),
+                leftover.len() as u64,
+            );
+            let to_client = pump_mqtt_direction(
+                upstream_read,
+                client_write,
+                &exchange_id,
+                config,
+                observer.parser(false),
+                Vec::new(),
+                0,
+            );
+            let (sent, received) = tokio::join!(to_upstream, to_client);
+            (sent?, received?)
+        }
+        RawMqttTunnelKind::Tls => {
+            let (pumped_client, pumped_received) =
+                tokio::io::copy_bidirectional(&mut client, &mut upstream)
+                    .await
+                    .context("raw tunnel relay")?;
+            (pumped_client + leftover.len() as u64, pumped_received)
+        }
+    };
+    let final_exchange = raw_mqtt_exchange(
+        &exchange_id,
+        &started_at,
+        started,
+        &url,
+        kind,
+        peer,
+        sent,
+        received,
+    );
+    config.capture.record_update(&final_exchange);
+    info!(
+        url = %url,
+        exchange = %exchange_id,
+        sent,
+        received,
+        kind = kind.protocol(),
+        "raw mqtt tunnel closed"
+    );
     Ok(())
 }
 
@@ -175,8 +409,19 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, config: Arc<ProxyConfig
     let (method, target, _version) = parse_request_line(&head)?;
 
     if method.eq_ignore_ascii_case("CONNECT") {
-        if is_raw_mqtt_tunnel(&head) {
-            return handle_raw_tunnel(stream, &target, config.timeout, &leftover).await;
+        if let Some(kind) = raw_mqtt_tunnel_kind(&head) {
+            let request_headers = parse_headers(&head);
+            let return_exchange_id = header(&request_headers, RETURN_EXCHANGE_ID_HEADER).is_some();
+            return handle_raw_tunnel(
+                stream,
+                &target,
+                config.as_ref(),
+                peer,
+                &leftover,
+                kind,
+                return_exchange_id,
+            )
+            .await;
         }
         let (host, port) = split_host_port(&target, 443);
         stream
@@ -4317,6 +4562,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Store;
 
     #[test]
     fn redacts_only_sensitive_headers() {
@@ -4538,31 +4784,274 @@ mod tests {
             .await
             .is_err());
     }
+    fn mqtt_test_packet(first: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![first];
+        let mut len = body.len();
+        loop {
+            let mut digit = (len % 128) as u8;
+            len /= 128;
+            if len > 0 {
+                digit |= 0x80;
+            }
+            out.push(digit);
+            if len == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn mqtt_test_config(
+        name: &str,
+        limits: crate::ws::FrameLimits,
+    ) -> (
+        Arc<ProxyConfig>,
+        CaptureBus,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "htk-mqtt-proxy-{name}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ca = Arc::new(Ca::load_or_create(&dir.join("ca")).expect("ca"));
+        let store_dir = dir.join("store");
+        let capture =
+            CaptureBus::open_with_store_and_limits(&dir.join("capture.jsonl"), &store_dir, limits)
+                .expect("capture");
+        let config = ProxyConfig {
+            listen: "127.0.0.1:0".parse().expect("listen"),
+            ca,
+            capture: capture.clone(),
+            timeout: Duration::from_secs(2),
+            max_body_bytes: 1024 * 1024,
+            pool: Arc::new(UpstreamPool::default()),
+            upstream_tls: None,
+            rules: None,
+            pause: None,
+        };
+        (Arc::new(config), capture, dir, store_dir)
+    }
+
+    fn response_exchange_id(head: &str) -> Option<String> {
+        head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case(EXCHANGE_ID_HEADER)
+                .then(|| value.trim().to_string())
+        })
+    }
+
     #[tokio::test]
-    async fn raw_mqtt_tunnel_relays_bytes_verbatim() {
+    async fn raw_mqtt_tunnel_captures_plaintext_packets_exchange_and_session_totals() {
         let origin = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("origin bind");
         let origin_addr = origin.local_addr().expect("origin addr");
-        let echo = tokio::spawn(async move {
+        let connect = mqtt_test_packet(0x10, b"\x00\x04MQTT\x05\x02\x00\x3c\x00\x00client-a");
+        let connack = mqtt_test_packet(0x20, b"\x00\x00\x00");
+        let publish = mqtt_test_packet(0x32, b"\x00\x03a/b\x00\x07hello!");
+        let server_publish = mqtt_test_packet(0x30, b"\x00\x03s/t\x00\x05world");
+        let connect_expected = connect.clone();
+        let publish_expected = publish.clone();
+        let connack_expected = connack.clone();
+        let server_publish_expected = server_publish.clone();
+        let origin_task = tokio::spawn(async move {
             let (mut socket, _) = origin.accept().await.expect("origin accept");
-            let mut buf = [0u8; 64];
-            let n = socket.read(&mut buf).await.expect("origin read");
-            socket.write_all(&buf[..n]).await.expect("origin write");
+            let mut got_connect = vec![0u8; connect_expected.len()];
+            socket
+                .read_exact(&mut got_connect)
+                .await
+                .expect("origin read connect");
+            assert_eq!(got_connect, connect_expected);
+            socket
+                .write_all(&connack_expected)
+                .await
+                .expect("origin connack");
+            let mut got_publish = vec![0u8; publish_expected.len()];
+            socket
+                .read_exact(&mut got_publish)
+                .await
+                .expect("origin read publish");
+            assert_eq!(got_publish, publish_expected);
+            socket
+                .write_all(&server_publish_expected)
+                .await
+                .expect("origin publish");
+            let _ = socket.read(&mut [0u8; 1]).await;
         });
+
+        let (config, capture, dir, store_dir) =
+            mqtt_test_config("plain", crate::ws::FrameLimits::default());
+        let session = capture.start_session("raw mqtt").expect("session");
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("proxy bind");
         let proxy_addr = proxy.local_addr().expect("proxy addr");
-        let relay = tokio::spawn(async move {
-            let (mut client, _) = proxy.accept().await.expect("proxy accept");
-            let (head, _leftover) = read_head(&mut client).await.expect("proxy head");
+        let proxy_config = Arc::clone(&config);
+        let proxy_task = tokio::spawn(async move {
+            let (mut client, peer) = proxy.accept().await.expect("proxy accept");
+            let (head, leftover) = read_head(&mut client).await.expect("proxy head");
+            assert!(is_raw_mqtt_tunnel(&head));
+            assert_eq!(raw_mqtt_tunnel_kind(&head), Some(RawMqttTunnelKind::Plain));
             let (method, target, _) = parse_request_line(&head).expect("request line");
             assert!(method.eq_ignore_ascii_case("CONNECT"));
-            assert!(is_raw_mqtt_tunnel(&head));
-            handle_raw_tunnel(client, &target, Duration::from_secs(2), &[])
-                .await
-                .expect("raw tunnel");
+            handle_raw_tunnel(
+                client,
+                &target,
+                proxy_config.as_ref(),
+                peer,
+                &leftover,
+                RawMqttTunnelKind::Plain,
+                true,
+            )
+            .await
+            .expect("raw tunnel");
+        });
+
+        let mut client = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+        let request = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Htk-Return-Exchange-Id: 1\r\nX-Htk-Tunnel-Protocol: mqtt\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        let mut wire = request.into_bytes();
+        wire.extend_from_slice(&connect);
+        client
+            .write_all(&wire)
+            .await
+            .expect("write CONNECT + packet");
+
+        let (response_head, extra) = read_head(&mut client).await.expect("read 200");
+        assert!(response_head.starts_with("HTTP/1.1 200"), "{response_head}");
+        assert!(extra.is_empty());
+        let exchange_id = response_exchange_id(&response_head).expect("exchange id header");
+        assert!(exchange_id.starts_with("ex_"));
+
+        let mut got_connack = vec![0u8; connack.len()];
+        client
+            .read_exact(&mut got_connack)
+            .await
+            .expect("read connack");
+        assert_eq!(got_connack, connack);
+        client.write_all(&publish).await.expect("write publish");
+        let mut got_server_publish = vec![0u8; server_publish.len()];
+        client
+            .read_exact(&mut got_server_publish)
+            .await
+            .expect("read server publish");
+        assert_eq!(got_server_publish, server_publish);
+        drop(client);
+
+        proxy_task.await.expect("proxy task");
+        origin_task.await.expect("origin task");
+        capture.flush().await;
+
+        let store = Store::open(&store_dir).expect("store");
+        let exchange = store
+            .exchange(&exchange_id)
+            .expect("exchange")
+            .expect("recorded");
+        let expected_url = format!("mqtt://127.0.0.1:{}/", origin_addr.port());
+        assert_eq!(exchange.url, expected_url);
+        assert_eq!(exchange.method, "MQTT");
+        assert_eq!(exchange.status, 101);
+        assert_eq!(exchange.protocol, "mqtt");
+        assert!(!exchange.tls);
+        let sent = (connect.len() + publish.len()) as usize;
+        let received = (connack.len() + server_publish.len()) as usize;
+        assert_eq!(exchange.request_body_bytes, sent);
+        assert_eq!(exchange.response_body_bytes, received);
+        assert!(exchange
+            .request_headers
+            .iter()
+            .any(|(name, value)| name == "x-htk-mqtt-capture" && value == "packets"));
+        assert!(!exchange.request_headers.iter().any(|(name, _)| name
+            .eq_ignore_ascii_case(RETURN_EXCHANGE_ID_HEADER)
+            || name.eq_ignore_ascii_case(TUNNEL_PROTOCOL_HEADER)));
+        assert!(exchange
+            .response_headers
+            .iter()
+            .any(|(name, value)| name == "x-htk-mqtt-bytes-client-to-server"
+                && value == &sent.to_string()));
+
+        let frames = store.ws_frames(&exchange_id, 20).expect("frames");
+        assert_eq!(frames.len(), 4);
+        let expected_payloads = [
+            (true, connect.clone()),
+            (false, connack.clone()),
+            (true, publish.clone()),
+            (false, server_publish.clone()),
+        ];
+        for (index, (frame, (direction, payload))) in
+            frames.iter().zip(expected_payloads.iter()).enumerate()
+        {
+            assert_eq!(frame.sequence, index as u64);
+            assert_eq!(frame.client_to_server, *direction);
+            assert_eq!(frame.opcode, 2);
+            assert_eq!(frame.length, payload.len() as u64);
+            assert_eq!(frame.preview, payload.clone());
+            assert!(!frame.payload_truncated);
+            assert!(!frame.truncated);
+            assert_eq!(frame.payload_size, payload.len() as u64);
+            let blob = frame.payload_blob.as_deref().expect("frame payload blob");
+            assert_eq!(
+                store.get_blob(blob).expect("read blob"),
+                Some(payload.clone())
+            );
+        }
+
+        let stored_session = store.session(&session.id).expect("session").expect("row");
+        assert_eq!(stored_session.request_count, 1);
+        assert_eq!(stored_session.bytes_captured, (sent + received) as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn raw_mqtt_tunnel_opt_in_controls_exchange_id_and_never_forwards_markers() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("origin bind");
+        let origin_addr = origin.local_addr().expect("origin addr");
+        let payload = mqtt_test_packet(0x10, b"small-connect");
+        let expected = payload.clone();
+        let origin_task = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.expect("origin accept");
+            let mut got = vec![0u8; expected.len()];
+            socket.read_exact(&mut got).await.expect("origin read");
+            assert_eq!(
+                got, expected,
+                "HTTP CONNECT head/markers must not reach broker"
+            );
+            socket.write_all(b"ok").await.expect("origin write");
+            let _ = socket.read(&mut [0u8; 1]).await;
+        });
+        let (config, capture, dir, store_dir) =
+            mqtt_test_config("opt-in", crate::ws::FrameLimits::default());
+        let _session = capture.start_session("no opt-in").expect("session");
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("proxy bind");
+        let proxy_addr = proxy.local_addr().expect("proxy addr");
+        let proxy_config = Arc::clone(&config);
+        let proxy_task = tokio::spawn(async move {
+            let (mut client, peer) = proxy.accept().await.expect("proxy accept");
+            let (head, leftover) = read_head(&mut client).await.expect("proxy head");
+            let (_method, target, _) = parse_request_line(&head).expect("request line");
+            handle_raw_tunnel(
+                client,
+                &target,
+                proxy_config.as_ref(),
+                peer,
+                &leftover,
+                RawMqttTunnelKind::Plain,
+                false,
+            )
+            .await
+            .expect("raw tunnel");
         });
         let mut client = TcpStream::connect(proxy_addr).await.expect("connect proxy");
         let request = format!(
@@ -4570,20 +5059,214 @@ mod tests {
             origin_addr.port(),
             origin_addr.port()
         );
-        client
-            .write_all(request.as_bytes())
-            .await
-            .expect("write CONNECT");
-        let response = "HTTP/1.1 200 Connection Established\r\n\r\n";
-        let mut established = vec![0u8; response.len()];
-        client.read_exact(&mut established).await.expect("read 200");
-        assert_eq!(established, response.as_bytes());
-        client.write_all(b"mqtt-bytes").await.expect("write tunnel bytes");
-        let mut echoed = [0u8; 10];
-        client.read_exact(&mut echoed).await.expect("read echoed bytes");
-        assert_eq!(&echoed, b"mqtt-bytes");
+        let mut wire = request.into_bytes();
+        wire.extend_from_slice(&payload);
+        client.write_all(&wire).await.expect("write");
+        let (response_head, extra) = read_head(&mut client).await.expect("read 200");
+        assert!(response_head.starts_with("HTTP/1.1 200"));
+        assert!(extra.is_empty());
+        assert!(
+            response_exchange_id(&response_head).is_none(),
+            "exchange id must not be returned without opt-in:\n{response_head}"
+        );
+        let mut ok = [0u8; 2];
+        client.read_exact(&mut ok).await.expect("echo");
+        assert_eq!(&ok, b"ok");
         drop(client);
-        let _ = relay.await;
-        let _ = echo.await;
+        proxy_task.await.expect("proxy task");
+        origin_task.await.expect("origin task");
+        capture.flush().await;
+        let store = Store::open(&store_dir).expect("store");
+        let exchange = store.recent(1).expect("recent").remove(0);
+        assert_eq!(exchange.protocol, "mqtt");
+        assert_eq!(exchange.request_body_bytes, payload.len());
+        assert_eq!(exchange.response_body_bytes, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn raw_mqtts_tunnel_records_opaque_exchange_and_byte_counts_without_frames() {
+        let raw_client: Vec<u8> = vec![0x16, 0x03, 0x01, 0x02, 0x00, 0x01, 0x00, 0xfc];
+        let raw_server: Vec<u8> = vec![0x16, 0x03, 0x03, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef];
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("origin bind");
+        let origin_addr = origin.local_addr().expect("origin addr");
+        let client_expected = raw_client.clone();
+        let server_reply = raw_server.clone();
+        let origin_task = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.expect("origin accept");
+            let mut got = vec![0u8; client_expected.len()];
+            socket.read_exact(&mut got).await.expect("origin read");
+            assert_eq!(got, client_expected);
+            socket.write_all(&server_reply).await.expect("origin write");
+            let mut tail = Vec::new();
+            socket.read_to_end(&mut tail).await.expect("origin tail");
+            assert!(tail.is_empty(), "unexpected extra bytes after TLS payload");
+        });
+        let (config, capture, dir, store_dir) =
+            mqtt_test_config("tls", crate::ws::FrameLimits::default());
+        let session = capture.start_session("raw mqtts").expect("session");
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("proxy bind");
+        let proxy_addr = proxy.local_addr().expect("proxy addr");
+        let proxy_config = Arc::clone(&config);
+        let proxy_task = tokio::spawn(async move {
+            let (mut client, peer) = proxy.accept().await.expect("proxy accept");
+            let (head, leftover) = read_head(&mut client).await.expect("proxy head");
+            assert_eq!(raw_mqtt_tunnel_kind(&head), Some(RawMqttTunnelKind::Tls));
+            let (_method, target, _) = parse_request_line(&head).expect("request line");
+            handle_raw_tunnel(
+                client,
+                &target,
+                proxy_config.as_ref(),
+                peer,
+                &leftover,
+                RawMqttTunnelKind::Tls,
+                true,
+            )
+            .await
+            .expect("raw mqtts tunnel");
+        });
+        let mut client = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+        let request = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Htk-Return-Exchange-Id: 1\r\nX-Htk-Tunnel-Protocol: mqtts\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        let mut wire = request.into_bytes();
+        wire.extend_from_slice(&raw_client);
+        client.write_all(&wire).await.expect("write CONNECT + tls");
+        let (response_head, extra) = read_head(&mut client).await.expect("read 200");
+        assert!(response_head.starts_with("HTTP/1.1 200"));
+        assert!(extra.is_empty());
+        let exchange_id = response_exchange_id(&response_head).expect("exchange id");
+        let mut got = vec![0u8; raw_server.len()];
+        client.read_exact(&mut got).await.expect("read tls reply");
+        assert_eq!(got, raw_server);
+        drop(client);
+        proxy_task.await.expect("proxy task");
+        origin_task.await.expect("origin task");
+        capture.flush().await;
+
+        let store = Store::open(&store_dir).expect("store");
+        let exchange = store
+            .exchange(&exchange_id)
+            .expect("exchange")
+            .expect("row");
+        assert_eq!(exchange.protocol, "mqtts");
+        assert!(exchange.tls);
+        assert_eq!(exchange.method, "MQTT");
+        assert_eq!(exchange.status, 101);
+        assert_eq!(
+            exchange.url,
+            format!("mqtts://127.0.0.1:{}/", origin_addr.port())
+        );
+        assert_eq!(exchange.request_body_bytes, raw_client.len());
+        assert_eq!(exchange.response_body_bytes, raw_server.len());
+        assert!(exchange
+            .request_headers
+            .iter()
+            .any(|(name, value)| name == "x-htk-mqtt-capture" && value == "opaque-tls"));
+        assert!(store
+            .ws_frames(&exchange_id, 10)
+            .expect("frames")
+            .is_empty());
+        let stored_session = store.session(&session.id).expect("session").expect("row");
+        assert_eq!(stored_session.request_count, 1);
+        assert_eq!(
+            stored_session.bytes_captured,
+            (raw_client.len() + raw_server.len()) as u64
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn raw_mqtt_tunnel_applies_frame_and_exchange_payload_limits() {
+        let client_payload = vec![0xab; 300];
+        let client_packet = mqtt_test_packet(0x30, &client_payload);
+        let server_packet = mqtt_test_packet(0x20, &vec![0xcd; 90]);
+        let client_expected = client_packet.clone();
+        let server_reply = server_packet.clone();
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("origin bind");
+        let origin_addr = origin.local_addr().expect("origin addr");
+        let origin_task = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.expect("origin accept");
+            let mut got = vec![0u8; client_expected.len()];
+            socket.read_exact(&mut got).await.expect("origin read");
+            assert_eq!(got, client_expected);
+            socket.write_all(&server_reply).await.expect("origin write");
+            let _ = socket.read(&mut [0u8; 1]).await;
+        });
+        let (config, capture, dir, store_dir) =
+            mqtt_test_config("limits", crate::ws::FrameLimits::new(8, 12));
+        let _session = capture.start_session("limits").expect("session");
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("proxy bind");
+        let proxy_addr = proxy.local_addr().expect("proxy addr");
+        let proxy_config = Arc::clone(&config);
+        let proxy_task = tokio::spawn(async move {
+            let (mut client, peer) = proxy.accept().await.expect("proxy accept");
+            let (head, leftover) = read_head(&mut client).await.expect("proxy head");
+            let (_method, target, _) = parse_request_line(&head).expect("request line");
+            handle_raw_tunnel(
+                client,
+                &target,
+                proxy_config.as_ref(),
+                peer,
+                &leftover,
+                RawMqttTunnelKind::Plain,
+                true,
+            )
+            .await
+            .expect("raw tunnel");
+        });
+        let mut client = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+        let request = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Htk-Return-Exchange-Id: 1\r\nX-Htk-Tunnel-Protocol: mqtt\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        let mut wire = request.into_bytes();
+        wire.extend_from_slice(&client_packet);
+        client.write_all(&wire).await.expect("write");
+        let (response_head, extra) = read_head(&mut client).await.expect("read 200");
+        assert!(extra.is_empty());
+        let exchange_id = response_exchange_id(&response_head).expect("exchange id");
+        let mut got = vec![0u8; server_packet.len()];
+        client.read_exact(&mut got).await.expect("read server");
+        assert_eq!(got, server_packet);
+        drop(client);
+        proxy_task.await.expect("proxy task");
+        origin_task.await.expect("origin task");
+        capture.flush().await;
+
+        let store = Store::open(&store_dir).expect("store");
+        let exchange = store
+            .exchange(&exchange_id)
+            .expect("exchange")
+            .expect("row");
+        assert_eq!(exchange.request_body_bytes, client_packet.len());
+        assert_eq!(exchange.response_body_bytes, server_packet.len());
+        let frames = store.ws_frames(&exchange_id, 10).expect("frames");
+        assert_eq!(frames.len(), 2, "limits must not drop packet metadata");
+        let first = &frames[0];
+        assert_eq!(first.length, client_packet.len() as u64);
+        assert_eq!(first.preview.len(), 256);
+        assert!(first.truncated, "preview exceeds 256 bytes");
+        assert!(first.payload_truncated);
+        assert_eq!(first.payload_size, 8);
+        assert!(first.payload_blob.is_some());
+        let second = &frames[1];
+        assert_eq!(second.length, server_packet.len() as u64);
+        assert!(!second.truncated);
+        assert!(second.payload_truncated);
+        assert_eq!(second.payload_size, 4, "remaining exchange payload budget");
+        assert!(second.payload_blob.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

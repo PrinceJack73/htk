@@ -765,7 +765,7 @@ export interface MqttConnectResult {
   /** Daemon proxy address when route is `proxy`. */
   proxyHost?: string;
   proxyPort?: number;
-  /** Captured exchange id when the proxy captured the connection (WebSocket upgrade). */
+  /** Captured exchange id when the proxy captured the connection (WebSocket upgrade or raw MQTT/MQTTS tunnel). */
   exchangeId?: string;
   /** True when an exchange id is available for "View in session". */
   captured?: boolean;

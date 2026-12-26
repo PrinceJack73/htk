@@ -1467,10 +1467,12 @@ describe('MqttManager MQTT 5, wills, sessions, unsubscribe, binary and routing',
     await waitForEvent(v4Events, (event) => event.kind === 'close');
   });
 
-  it('routes raw TCP MQTT through the daemon CONNECT proxy and labels direct fallbacks', async () => {
+  it('routes raw TCP MQTT through the daemon CONNECT proxy, returns tunnel exchange ids and labels direct fallbacks', async () => {
     const broker = await startAdvancedBroker({ protocolVersion: 4 });
     cleanups.push(() => broker.close());
-    const proxy = await startMqttConnectProxy();
+    const proxy = await startMqttConnectProxy({
+      exchangeId: 'ex_mqtt_raw_capture',
+    });
     cleanups.push(() => proxy.close());
     const events: MqttEventRow[] = [];
     const manager = new MqttManager<object>((_sender, event) => events.push(event));
@@ -1486,10 +1488,10 @@ describe('MqttManager MQTT 5, wills, sessions, unsubscribe, binary and routing',
       route: 'proxy',
       proxyHost: proxy.host,
       proxyPort: proxy.port,
-      captured: false,
+      exchangeId: 'ex_mqtt_raw_capture',
+      captured: true,
       protocolVersion: 4,
     });
-    expect(result.exchangeId).toBeUndefined();
     expect(proxy.connectRequests).toHaveLength(1);
     expect(proxy.connectRequests[0]).toContain('X-Htk-Tunnel-Protocol: mqtt');
     expect(proxy.connectRequests[0]).toContain('X-Htk-Return-Exchange-Id: 1');

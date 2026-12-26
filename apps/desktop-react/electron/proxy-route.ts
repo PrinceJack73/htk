@@ -697,11 +697,12 @@ export interface RawProxyTunnel {
 /**
  * Open a raw TCP tunnel through the daemon's HTTP CONNECT proxy.
  *
- * `X-Htk-Tunnel-Protocol: mqtt` opts into the daemon's byte-relay path for
- * MQTT-over-TCP/TLS: the proxy connects to the broker and relays bytes
- * verbatim (TLS stays end-to-end between the client and the broker). The
- * proxy does not synthesize an HTTP exchange for raw MQTT tunnels, so
- * `exchangeId` is present only when the daemon emits `X-Htk-Exchange-Id`.
+ * `X-Htk-Tunnel-Protocol: mqtt` (or `mqtts`) opts into the daemon's byte-relay
+ * path for MQTT-over-TCP/TLS: the proxy connects to the broker and relays
+ * bytes verbatim (TLS stays end-to-end between the client and the broker).
+ * The daemon records a tunnel exchange (MQTT packets for plaintext `mqtt`,
+ * opaque directional byte counts for `mqtts`) and returns its id through
+ * `X-Htk-Exchange-Id` when `X-Htk-Return-Exchange-Id: 1` is present.
  */
 export async function openRawProxyTunnel(
   proxy: ProxyRouteConfig,

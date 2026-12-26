@@ -19,6 +19,7 @@ pub mod h3_server;
 pub mod h3_upstream;
 pub mod har;
 pub mod har_import;
+pub mod mqtt;
 pub mod pairing;
 pub mod pause;
 pub mod proxy;
