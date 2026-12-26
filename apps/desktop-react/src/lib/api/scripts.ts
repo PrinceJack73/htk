@@ -5,6 +5,7 @@
  * imported from either tool work without rewriting.
  */
 import type { ApiSendResponse } from '@shared/contract';
+import type { RequestlyModuleBundle } from '@shared/requestly-packages';
 import {
   API_METHODS,
   newId,
@@ -22,6 +23,7 @@ import {
 import type { ApiTestResult } from './assertions';
 import { base64ToBytes, bytesToBase64, bytesToUtf8, utf8ToBytes } from './encoding';
 import { createScriptRequire } from './script-require';
+import { buildBundledModulePrelude } from './script-module-prelude';
 import {
   SCRIPT_CANCELLED_MESSAGE,
   awaitAbortable,
@@ -157,6 +159,8 @@ export interface ApiScriptRunInput {
   signal?: AbortSignal;
   /** Optional sandbox-specific script compiler. The default uses AsyncFunction (Node fallback). */
   evaluate?: ScriptEvaluator;
+  /** Bundled Requestly npm module map resolved by the Electron main process. */
+  bundledModules?: RequestlyModuleBundle;
 }
 
 export interface ApiScriptRunResult {
@@ -2975,10 +2979,16 @@ export async function runApiScripts(
       };
     };
 
-    const scriptRequire = createScriptRequire({
-      sendRequest: async (request) =>
-        input.sendRequest(normalizeSendRequest(request, requestState.url.toString())),
-    });
+    const scriptRequire = createScriptRequire(
+      {
+        sendRequest: async (request) =>
+          input.sendRequest(normalizeSendRequest(request, requestState.url.toString())),
+      },
+      { moduleBundle: input.bundledModules },
+    );
+    const bundledModulePrelude = input.bundledModules
+      ? buildBundledModulePrelude(input.bundledModules)
+      : '';
 
     const location = Object.assign([...(input.info.location ?? [])], { current: input.request.name });
     const info = {
@@ -3184,7 +3194,10 @@ export async function runApiScripts(
     try {
       await Promise.race([
         (async () => {
-          await evaluate(script.source, [...SCRIPT_PARAM_NAMES], [
+          const evaluationSource = bundledModulePrelude
+            ? `${bundledModulePrelude}\n${script.source}`
+            : script.source;
+          await evaluate(evaluationSource, [...SCRIPT_PARAM_NAMES], [
             rq, pm, scriptConsole, legacyPostman, legacyTests,
             wrappedSetTimeout, wrappedClear, wrappedSetInterval, wrappedClear, wrappedSetTimeout, wrappedClear, fetchShim,
             scriptRequire,

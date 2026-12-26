@@ -80,7 +80,7 @@ const CHOICES: {
     value: 'requestly',
     label: 'Requestly export',
     description:
-      'Requestly API Client .requestly.json export (collections, environments, custom packages and safe require() shims)',
+      'Requestly API Client .requestly.json export (collections, environments, custom packages, safe require() shims and Requestly npm packages installed in Settings)',
     extensions: ['json'],
   },
 ];

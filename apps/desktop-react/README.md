@@ -223,14 +223,21 @@ deferred items.
   renderer and are not a security boundary for untrusted code. Imported
   Requestly custom packages are inlined into scripts that require them
   (CommonJS `module.exports`/`exports`, relative paths, cycles and caching are
-  supported). `require()` also provides safe pure-JS shims for common Node
-  built-ins (`crypto`, `buffer`, `url`, `querystring`, `path`, `util`,
-  `assert`, `events`, `atob`, `btoa`) and compatibility packages (`lodash`,
-  `lodash.get`/`set`/`has`/`unset`/`merge`, `crypto-js`, `uuid`, `moment`,
-  `dayjs`, `axios` via `sendRequest`, `qs`, `query-string`). Filesystem,
-  process, network and other dangerous Node modules are blocked with explicit
-  errors, and unsupported npm packages are reported accurately at import and
-  runtime.
+  supported). Settings → Requestly npm packages can install arbitrary npm
+  packages into `~/.htk/requestly-modules/node_modules` with npm (explicit
+  consent, argv-only spawn with `--ignore-scripts`) or register an existing
+  `node_modules` directory; the Electron main process resolves package
+  versions, scoped/nested dependencies, JSON modules and cycles into a virtual
+  CommonJS module map executed inside the same sandbox without host fs,
+  process or network access. `require()` also provides safe pure-JS shims for
+  common Node built-ins (`crypto`, `buffer`, `url`, `querystring`, `path`,
+  `util`, `assert`, `events`, `stream`, `string_decoder`, `atob`, `btoa`) and
+  compatibility packages (`lodash`, `lodash.get`/`set`/`has`/`unset`/`merge`,
+  `crypto-js`, `uuid`, `moment`, `dayjs`, `axios` via `sendRequest`, `qs`,
+  `query-string`). Filesystem, process, network and other dangerous Node
+  modules stay blocked with explicit errors; unbundlable, missing, ESM-only,
+  native-addon and syntax-broken packages are reported accurately at import
+  and runtime.
 - **Rules / Paused / Mocks**: structured rules editor + raw JSON mode +
   import/export + match tester + pause conditions, breakpoints with
   edit-before-continue and auto-resume when conditions do not match, mock
@@ -258,24 +265,33 @@ deferred items.
   captured). MQTT 5 enhanced AUTH challenge/response is not implemented.
 - **API scripts** run in a dedicated Web Worker with a hard timeout and
   disabled ambient network APIs; scripts from third-party collections are
-  still code you chose to run. `require()` only exposes local Requestly
-  packages and bounded compatibility shims: arbitrary npm packages are never
-  installed or executed, `crypto` omits symmetric ciphers/asymmetric signing
-  APIs, `crypto-js` covers MD5/SHA1/SHA256/SHA512/HMAC and common encoders,
-  `lodash` covers common collection/object/string helpers (no chaining or
-  `template`), and `moment`/`dayjs` cover core parsing/formatting/add/diff
-  operations. Bare Requestly globals (`_`, `CryptoJS`, `xml2Json`) are not
-  injected; load libraries with `require()`. Plugin hooks run in a short-lived
-  Blob Worker with network APIs disabled and a 5 s timeout where available
+  still code you chose to run. Requestly npm packages are installed only on
+  explicit consent via npm into a managed directory or resolved read-only from
+  user-added `node_modules` folders, then bundled as CommonJS/JSON module
+  maps. Only CommonJS `.js`/`.cjs` and `.json` files are bundled: ESM-only
+  packages, native addons (`.node`), packages exceeding bundle limits and
+  packages requiring blocked built-ins or missing dependencies fail with
+  explicit errors/import warnings. npm installs use `--ignore-scripts`, so
+  native/lifecycle build scripts are never executed. `crypto` still omits
+  symmetric ciphers/asymmetric signing APIs, `crypto-js` covers
+  MD5/SHA1/SHA256/SHA512/HMAC and common encoders, `lodash` covers common
+  collection/object/string helpers (no chaining or `template`), and
+  `moment`/`dayjs` cover core parsing/formatting/add/diff operations. Bare
+  Requestly globals (`_`, `CryptoJS`, `xml2Json`) are not injected; load
+  libraries with `require()`. Plugin hooks run in a short-lived Blob Worker
+  with network APIs disabled and a 5 s timeout where available
   (tests/browser fallback is best-effort, not a hard security boundary).
 - GraphQL subscriptions run over the WebSocket transport (graphql-transport-ws
   with legacy graphql-ws fallback); GraphQL-over-SSE subscriptions and
   incremental `@defer`/`@stream` are not implemented, and interactive OAuth2
   tokens are not auto-refreshed for WebSocket upgrades.
 - **Scripts/visualizer**: partial blocks (`{{#>}}`) and non-inline decorators
-  are rejected with clear errors; custom helpers render synchronously; Requestly
-  `require()` uses bounded compatibility shims rather than installing arbitrary
-  npm packages.
+  are rejected with clear errors; custom helpers render synchronously.
+  Requestly `require()` resolves installed npm packages from the managed
+  Requestly package directory (or configured `node_modules` folders); bundles
+  are limited to static CommonJS/JSON dependency graphs and the configured
+  module/size/depth caps, so dynamic `require()` targets and blocked
+  fs/process/network APIs fail explicitly instead of silently falling back.
 - **Large responses**: whole-body pretty formatting is skipped above 8 MB
   (raw text remains highlighted and copy/save stay full); very large JSON is
   parsed on the main thread, and the virtualizers have a 1 GB text-source

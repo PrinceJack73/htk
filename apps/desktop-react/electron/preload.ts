@@ -218,6 +218,19 @@ const bridge: HtkBridge = {
     credentials: (profile: string) =>
       ipcRenderer.invoke('aws:credentials', profile),
   },
+  requestlyPackages: {
+    state: () => ipcRenderer.invoke('requestly-packages:state'),
+    resolve: (specifiers: string[]) =>
+      ipcRenderer.invoke('requestly-packages:resolve', specifiers),
+    install: (specifiers: string[], consent: boolean) =>
+      ipcRenderer.invoke('requestly-packages:install', specifiers, consent),
+    remove: (name: string) =>
+      ipcRenderer.invoke('requestly-packages:remove', name),
+    addDirectory: (directory: string) =>
+      ipcRenderer.invoke('requestly-packages:addDirectory', directory),
+    removeDirectory: (directory: string) =>
+      ipcRenderer.invoke('requestly-packages:removeDirectory', directory),
+  },
   desktop: {
     getSettings: () => ipcRenderer.invoke('desktop:getSettings'),
     setSettings: (patch: Partial<DesktopSettings>) =>

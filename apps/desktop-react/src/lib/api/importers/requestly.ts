@@ -52,6 +52,13 @@ import {
 } from '../environments';
 import { applyImportedCollectionScriptTrust } from '../scripts';
 import { classifyRequiredModule } from '../script-require';
+import {
+  extractRequestlyRequireSpecifiers,
+  isRequestlyBuiltin,
+  isRequestlyRelativeSpecifier,
+  type RequestlyPackageResolution,
+  type RequestlyResolvedPackage,
+} from '@shared/requestly-packages';
 
 export const DEFAULT_REQUESTLY_COLLECTION_NAME = 'Imported Requestly collections';
 const MAX_RECORDS = 5000;
@@ -63,11 +70,25 @@ const REQUESTLY_PACKAGE_PRELUDE_MARKER = '/* htk:requestly-packages */';
 const REQUESTLY_PACKAGE_REQUIRE_CALL =
   /(^|[^A-Za-z0-9_$.])require\s*\(\s*(?:(['"])([^'"\\\r\n]+)\2|`([^`$\\\r\n]*)`)\s*\)/g;
 
+export interface RequestlyImportOptions {
+  fallbackName?: string;
+  trustScripts?: boolean;
+  /**
+   * Resolved/bundled npm package information from the Electron main process
+   * (or a synchronous resolver in tests). Used to report bundled, blocked,
+   * missing and unbundlable packages accurately at import.
+   */
+  packageResolution?:
+    | RequestlyPackageResolution
+    | ((specifiers: string[]) => RequestlyPackageResolution);
+}
+
 export interface RequestlyImportResult {
   collections: CollectionModel[];
   environments: ApiEnvironmentModel[];
   warnings: string[];
   requestCount: number;
+  packageResolution?: RequestlyPackageResolution;
 }
 
 function stringify(value: unknown): string {
@@ -1636,14 +1657,7 @@ function parseRequestlyPackages(raw: unknown, warnings: string[]): RequestlyPack
 }
 
 function requestlyPackageRequires(source: string): string[] {
-  const ids: string[] = [];
-  REQUESTLY_PACKAGE_REQUIRE_CALL.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = REQUESTLY_PACKAGE_REQUIRE_CALL.exec(source)) !== null) {
-    const rawId = (match[3] ?? match[4] ?? '').trim();
-    if (rawId) ids.push(rawId);
-  }
-  return ids;
+  return extractRequestlyRequireSpecifiers(source);
 }
 
 function buildRequestlyPackageRuntime(
@@ -1714,13 +1728,19 @@ function requestlyExternalRequireWarning(
   subject: string,
   rawId: string,
   verb = 'calls require',
+  resolutionMap?: Map<string, RequestlyResolvedPackage>,
 ): string | null {
+  const resolutionEntry = resolutionMap?.get(rawId);
+  if (resolutionEntry?.status === 'bundled' || resolutionEntry?.status === 'shim') return null;
   const info = classifyRequiredModule(rawId);
   if (info.kind === 'builtin' || info.kind === 'package') return null;
   const subjectAction =
     verb === 'requires' ? `${subject} requires "${rawId}"` : `${subject} calls require("${rawId}")`;
-  if (info.kind === 'blocked') {
-    return `${subjectAction}, which is blocked in HTK API scripts (${info.reason}).`;
+  if (resolutionEntry?.status === 'blocked' || info.kind === 'blocked') {
+    return `${subjectAction}, which is blocked in HTK API scripts (${resolutionEntry?.reason ?? info.reason}).`;
+  }
+  if (resolutionEntry && (resolutionEntry.status === 'error' || resolutionEntry.status === 'missing')) {
+    return `${subjectAction}, which is not available in HTK API scripts (${resolutionEntry.reason ?? info.reason}).`;
   }
   return `${subjectAction}, which is not available in HTK API scripts (${info.reason}${info.hint ? `; ${info.hint}` : ''}).`;
 }
@@ -1732,6 +1752,7 @@ function applyRequestlyPackagesToScript(
   warnings: string[],
   warningKeys: Set<string>,
   usedPackages: Set<string>,
+  resolutionMap?: Map<string, RequestlyResolvedPackage>,
 ): string {
   if (!source.trim()) return source;
   const scriptUsed = new Set<string>();
@@ -1753,7 +1774,12 @@ function applyRequestlyPackagesToScript(
     },
   );
   for (const rawId of unresolved) {
-    const message = requestlyExternalRequireWarning(`Requestly script (${label})`, rawId);
+    const message = requestlyExternalRequireWarning(
+      `Requestly script (${label})`,
+      rawId,
+      'calls require',
+      resolutionMap,
+    );
     if (message && !warningKeys.has(message)) {
       warningKeys.add(message);
       warnings.push(message);
@@ -1779,6 +1805,7 @@ function applyRequestlyPackagesToScript(
           `Requestly custom package "${pkg.name}"`,
           rawDep,
           'requires',
+          resolutionMap,
         );
         if (message && !warningKeys.has(message)) {
           warningKeys.add(message);
@@ -1797,6 +1824,7 @@ function applyRequestlyPackagesToScripts(
   warnings: string[],
   warningKeys: Set<string>,
   usedPackages: Set<string>,
+  resolutionMap?: Map<string, RequestlyResolvedPackage>,
 ): ApiScriptsModel {
   return {
     preRequest: applyRequestlyPackagesToScript(
@@ -1806,6 +1834,7 @@ function applyRequestlyPackagesToScripts(
       warnings,
       warningKeys,
       usedPackages,
+      resolutionMap,
     ),
     postResponse: applyRequestlyPackagesToScript(
       scripts.postResponse,
@@ -1814,6 +1843,7 @@ function applyRequestlyPackagesToScripts(
       warnings,
       warningKeys,
       usedPackages,
+      resolutionMap,
     ),
   };
 }
@@ -1825,6 +1855,7 @@ function applyRequestlyPackagesToItems(
   warnings: string[],
   warningKeys: Set<string>,
   usedPackages: Set<string>,
+  resolutionMap?: Map<string, RequestlyResolvedPackage>,
 ): void {
   for (const item of items) {
     if (item.kind === 'folder') {
@@ -1835,6 +1866,7 @@ function applyRequestlyPackagesToItems(
         warnings,
         warningKeys,
         usedPackages,
+        resolutionMap,
       );
       applyRequestlyPackagesToItems(
         item.items,
@@ -1843,6 +1875,7 @@ function applyRequestlyPackagesToItems(
         warnings,
         warningKeys,
         usedPackages,
+        resolutionMap,
       );
     } else {
       item.scripts = applyRequestlyPackagesToScripts(
@@ -1852,14 +1885,55 @@ function applyRequestlyPackagesToItems(
         warnings,
         warningKeys,
         usedPackages,
+        resolutionMap,
       );
     }
   }
 }
 
+function collectRequestlyScriptTexts(collection: CollectionModel): string[] {
+  const texts: string[] = [];
+  const pushScripts = (scripts: ApiScriptsModel) => {
+    if (scripts.preRequest) texts.push(scripts.preRequest);
+    if (scripts.postResponse) texts.push(scripts.postResponse);
+  };
+  pushScripts(collection.scripts);
+  const walk = (items: ApiItemModel[]) => {
+    for (const item of items) {
+      pushScripts(item.scripts);
+      if (item.kind === 'folder') walk(item.items);
+    }
+  };
+  walk(collection.items);
+  return texts;
+}
+
+function collectRequestlyNpmSpecifiers(
+  packages: RequestlyPackageRecord[],
+  collections: CollectionModel[],
+  packageMap: Map<string, RequestlyPackageRecord>,
+): string[] {
+  const sources: string[] = [];
+  for (const pkg of packages) sources.push(pkg.content);
+  for (const collection of collections) sources.push(...collectRequestlyScriptTexts(collection));
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const source of sources) {
+    for (const rawId of extractRequestlyRequireSpecifiers(source)) {
+      const trimmed = rawId.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      if (isRequestlyRelativeSpecifier(trimmed) || isRequestlyBuiltin(trimmed)) continue;
+      if (packageMap.has(normalizeRequestlyPackageId(trimmed))) continue;
+      seen.add(trimmed);
+      result.push(trimmed);
+    }
+  }
+  return result;
+}
+
 export function importRequestly(
   document: string,
-  options?: { fallbackName?: string; trustScripts?: boolean },
+  options?: RequestlyImportOptions,
 ): RequestlyImportResult {
   const normalized = document.replace(/^\uFEFF/, '');
   if (!normalized.trim()) throw new Error('The Requestly export is empty.');
@@ -2193,6 +2267,25 @@ export function importRequestly(
       };
     }
   }
+  let packageResolution: RequestlyPackageResolution | undefined;
+  if (options?.packageResolution) {
+    try {
+      packageResolution =
+        typeof options.packageResolution === 'function'
+          ? options.packageResolution(
+              collectRequestlyNpmSpecifiers(packages, collections, packageMap),
+            )
+          : options.packageResolution;
+    } catch (error) {
+      warnings.push(
+        `Requestly npm package resolution failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  const resolutionMap = packageResolution
+    ? new Map(packageResolution.resolved.map((entry) => [entry.specifier, entry]))
+    : undefined;
+
   const usedPackages = new Set<string>();
   const packageWarningKeys = new Set<string>();
   for (const collection of collections) {
@@ -2203,6 +2296,7 @@ export function importRequestly(
       warnings,
       packageWarningKeys,
       usedPackages,
+      resolutionMap,
     );
     applyRequestlyPackagesToItems(
       collection.items,
@@ -2211,7 +2305,32 @@ export function importRequestly(
       warnings,
       packageWarningKeys,
       usedPackages,
+      resolutionMap,
     );
+  }
+  if (packageResolution) {
+    const seenWarnings = new Set(warnings);
+    for (const warning of packageResolution.warnings) {
+      if (!warning || seenWarnings.has(warning)) continue;
+      const topLevelFailure = packageResolution.resolved.find(
+        (entry) =>
+          (entry.status === 'missing' || entry.status === 'error') &&
+          warning.startsWith('Requestly package "') &&
+          warning.includes(`"${entry.specifier}"`),
+      );
+      if (
+        topLevelFailure &&
+        warnings.some(
+          (existing) =>
+            existing.includes(`require("${topLevelFailure.specifier}")`) ||
+            existing.includes(`requires "${topLevelFailure.specifier}"`),
+        )
+      ) {
+        continue;
+      }
+      seenWarnings.add(warning);
+      warnings.push(warning);
+    }
   }
   for (const pkg of packages) {
     const key = normalizeRequestlyPackageId(pkg.name);
@@ -2280,6 +2399,7 @@ export function importRequestly(
     environments,
     warnings,
     requestCount,
+    ...(packageResolution ? { packageResolution } : {}),
   };
 }
 

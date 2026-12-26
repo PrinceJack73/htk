@@ -671,6 +671,425 @@ const eventsShim: ScriptShimFactory = (module) => {
   module.exports = { EventEmitter, default: EventEmitter, once: EventEmitter.once };
 };
 
+// ---------------------------------------------------------------------------
+// Minimal pure-JS stream / string_decoder shims
+// ---------------------------------------------------------------------------
+
+class ScriptStream extends ScriptEventEmitter {
+  readable = true;
+  writable = true;
+  writableEnded = false;
+  readableEnded = false;
+  destroyed = false;
+  readableEncoding: string | null = null;
+  private bufferedChunks: unknown[] = [];
+  private flowing = false;
+  private endEmitted = false;
+
+  setEncoding(encoding: string): this {
+    this.readableEncoding = String(encoding || 'utf8');
+    return this;
+  }
+
+  private convertChunk(chunk: unknown): unknown {
+    if (
+      this.readableEncoding &&
+      (chunk instanceof ScriptBuffer || chunk instanceof Uint8Array)
+    ) {
+      const buffer = chunk instanceof ScriptBuffer ? chunk : ScriptBuffer.from(chunk);
+      return buffer.toString(this.readableEncoding);
+    }
+    return chunk;
+  }
+
+  push(chunk: unknown): boolean {
+    if (chunk === null || chunk === undefined) {
+      this.readableEnded = true;
+      this.flushBuffered();
+      this.maybeEmitEnd();
+      return false;
+    }
+    const converted = this.convertChunk(chunk);
+    if (this.flowing || this.listenerCount('data') > 0) {
+      this.emit('data', converted);
+      return true;
+    }
+    this.bufferedChunks.push(converted);
+    return true;
+  }
+
+  private flushBuffered(): void {
+    if (!this.flowing) return;
+    while (this.bufferedChunks.length > 0) {
+      const chunk = this.bufferedChunks.shift();
+      this.emit('data', chunk);
+    }
+  }
+
+  private maybeEmitEnd(): void {
+    if (this.readableEnded && !this.endEmitted && this.bufferedChunks.length === 0) {
+      this.endEmitted = true;
+      this.emit('end');
+      this.emit('close');
+    }
+  }
+
+  override on(event: string | symbol, listener: (...args: unknown[]) => void): this {
+    super.on(event, listener);
+    if (event === 'data') {
+      this.flowing = true;
+      this.flushBuffered();
+    }
+    if (event === 'end' || event === 'close') {
+      this.maybeEmitEnd();
+    }
+    return this;
+  }
+
+  override addListener(event: string | symbol, listener: (...args: unknown[]) => void): this {
+    return this.on(event, listener);
+  }
+
+  pause(): this {
+    this.flowing = false;
+    return this;
+  }
+
+  resume(): this {
+    this.flowing = true;
+    this.flushBuffered();
+    this.maybeEmitEnd();
+    return this;
+  }
+
+  isPaused(): boolean {
+    return !this.flowing;
+  }
+
+  get readableLength(): number {
+    return this.bufferedChunks.length;
+  }
+
+  read(): unknown {
+    return this.bufferedChunks.shift() ?? null;
+  }
+
+  unshift(chunk: unknown): void {
+    this.bufferedChunks.unshift(chunk);
+  }
+
+  pipe<T extends { write?: (chunk: unknown) => unknown; end?: (chunk?: unknown) => unknown }>(
+    destination: T,
+    options?: { end?: boolean },
+  ): T {
+    this.on('data', (chunk) => {
+      destination.write?.(chunk);
+    });
+    this.on('end', () => {
+      if (options?.end !== false) destination.end?.();
+    });
+    return destination;
+  }
+
+  _write(
+    _chunk: unknown,
+    _encoding: unknown,
+    callback: (error?: unknown, result?: unknown) => void,
+  ): void {
+    callback(null);
+  }
+
+  _transform(
+    chunk: unknown,
+    encoding: unknown,
+    callback: (error?: unknown, result?: unknown) => void,
+  ): void {
+    void encoding;
+    callback(null, chunk);
+  }
+
+  write(
+    chunk: unknown,
+    encodingOrCallback?: unknown,
+    maybeCallback?: (error?: unknown) => void,
+  ): boolean {
+    let encoding: unknown = encodingOrCallback;
+    let callback = maybeCallback;
+    if (typeof encodingOrCallback === 'function') {
+      callback = encodingOrCallback as (error?: unknown) => void;
+      encoding = undefined;
+    }
+    let called = false;
+    const done = (error?: unknown, result?: unknown) => {
+      if (called) return;
+      called = true;
+      if (error) {
+        this.emit('error', error);
+        callback?.(error);
+      } else {
+        callback?.();
+      }
+      void result;
+    };
+    try {
+      this._write(chunk, encoding ?? 'utf8', done);
+    } catch (error) {
+      this.emit('error', error);
+      callback?.(error);
+      return false;
+    }
+    return true;
+  }
+
+  end(
+    chunkOrCallback?: unknown,
+    encoding?: unknown,
+    maybeCallback?: () => void,
+  ): this {
+    let chunk: unknown;
+    let callback = maybeCallback;
+    if (typeof chunkOrCallback === 'function') callback = chunkOrCallback as () => void;
+    else if (chunkOrCallback !== undefined && chunkOrCallback !== null) {
+      chunk = chunkOrCallback;
+      if (typeof encoding === 'function') callback = encoding as () => void;
+    }
+    if (chunk !== undefined) this.write(chunk);
+    this.writableEnded = true;
+    this.readableEnded = true;
+    this.emit('finish');
+    this.push(null);
+    callback?.();
+    return this;
+  }
+
+  destroy(error?: unknown): this {
+    if (this.destroyed) return this;
+    this.destroyed = true;
+    this.writableEnded = true;
+    this.readableEnded = true;
+    if (error) this.emit('error', error);
+    this.emit('close');
+    return this;
+  }
+}
+
+class ScriptReadable extends ScriptStream {
+  readable = true;
+  writable = false;
+  constructor(options?: { read?: (size?: number) => unknown }) {
+    super();
+    if (options && typeof options.read === 'function') {
+      (this as { _read?: (size?: number) => unknown })._read = options.read;
+    }
+  }
+  _read(_size?: number): void {}
+}
+
+class ScriptWritable extends ScriptStream {
+  readable = false;
+  writable = true;
+  constructor(options?: { write?: (chunk: unknown, encoding: unknown, cb: (error?: unknown) => void) => void }) {
+    super();
+    if (options && typeof options.write === 'function') {
+      this._write = (chunk, encoding, cb) => options.write!(chunk, encoding, cb);
+    }
+  }
+}
+
+class ScriptDuplex extends ScriptStream {
+  constructor(options?: { read?: (size?: number) => unknown; write?: (chunk: unknown, encoding: unknown, cb: (error?: unknown) => void) => void }) {
+    super();
+    if (options && typeof options.write === 'function') {
+      this._write = (chunk, encoding, cb) => options.write!(chunk, encoding, cb);
+    }
+    if (options && typeof options.read === 'function') {
+      (this as { _read?: (size?: number) => unknown })._read = options.read;
+    }
+  }
+}
+
+class ScriptTransform extends ScriptDuplex {
+  constructor(options?: {
+    transform?: (chunk: unknown, encoding: unknown, cb: (error?: unknown, result?: unknown) => void) => void;
+    read?: (size?: number) => unknown;
+    write?: (chunk: unknown, encoding: unknown, cb: (error?: unknown) => void) => void;
+  }) {
+    super(options);
+    if (options && typeof options.transform === 'function') {
+      const transform = options.transform;
+      this._transform = (chunk, encoding, cb) => transform.call(this, chunk, encoding, cb);
+    }
+  }
+
+  override _write(
+    chunk: unknown,
+    encoding: unknown,
+    callback: (error?: unknown, result?: unknown) => void,
+  ): void {
+    let called = false;
+    const done = (error?: unknown, result?: unknown) => {
+      if (called) return;
+      called = true;
+      if (error) callback(error);
+      else {
+        if (result !== undefined && result !== null) this.push(result);
+        callback(null);
+      }
+    };
+    try {
+      this._transform(chunk, encoding, done);
+    } catch (error) {
+      callback(error);
+    }
+  }
+}
+
+class ScriptPassThrough extends ScriptTransform {
+  constructor(options?: {
+    transform?: (chunk: unknown, encoding: unknown, cb: (error?: unknown, result?: unknown) => void) => void;
+  }) {
+    super(options);
+  }
+}
+
+const streamShim: ScriptShimFactory = (module) => {
+  class Stream extends ScriptStream {}
+  Object.assign(Stream, {
+    Stream,
+    Readable: ScriptReadable,
+    Writable: ScriptWritable,
+    Duplex: ScriptDuplex,
+    Transform: ScriptTransform,
+    PassThrough: ScriptPassThrough,
+  });
+  const finished = (stream: ScriptStream, callback?: (error?: unknown) => void) => {
+    let done = false;
+    const finish = (error?: unknown) => {
+      if (done) return;
+      done = true;
+      callback?.(error);
+    };
+    stream.on('end', () => finish());
+    stream.on('finish', () => finish());
+    stream.on('close', () => finish());
+    stream.on('error', (error) => finish(error));
+    if (stream.destroyed) finish();
+    return () => {};
+  };
+  const pipeline = (...args: unknown[]) => {
+    const callback =
+      typeof args[args.length - 1] === 'function'
+        ? (args.pop() as (error?: unknown) => void)
+        : undefined;
+    const streams = args.filter(
+      (entry): entry is ScriptStream =>
+        Boolean(entry) && typeof entry === 'object' && 'pipe' in (entry as object),
+    );
+    for (let i = 0; i < streams.length - 1; i++) {
+      streams[i].pipe(streams[i + 1] as ScriptStream & { write?: (chunk: unknown) => unknown; end?: () => unknown });
+    }
+    if (streams.length > 0) finished(streams[streams.length - 1], callback);
+    else callback?.();
+    return streams[streams.length - 1];
+  };
+  const streamModule: Record<string, unknown> = {
+    Stream,
+    Readable: ScriptReadable,
+    Writable: ScriptWritable,
+    Duplex: ScriptDuplex,
+    Transform: ScriptTransform,
+    PassThrough: ScriptPassThrough,
+    finished,
+    pipeline,
+    default: Stream,
+  };
+  (ScriptReadable as unknown as Record<string, unknown>)['from'] = (
+    iterable: Iterable<unknown> | AsyncIterable<unknown>,
+  ) => {
+    const readable = new ScriptReadable();
+    void (async () => {
+      try {
+        for await (const chunk of iterable) readable.push(chunk);
+      } catch (error) {
+        readable.emit('error', error);
+      } finally {
+        readable.push(null);
+      }
+    })();
+    return readable;
+  };
+  module.exports = streamModule;
+};
+
+function decodeStringDecoderChunk(encoding: string, value: unknown, stream: boolean): string {
+  const bytes = value instanceof ScriptBuffer || value instanceof Uint8Array
+    ? value
+    : ScriptBuffer.from(value as string | number[] | ArrayBuffer);
+  const normalized = String(encoding || 'utf8').toLowerCase().replace(/[-_]/g, '');
+  if (normalized === 'utf16le' || normalized === 'ucs2') {
+    const len = bytes.length - (bytes.length % 2);
+    let out = '';
+    for (let i = 0; i < len; i += 2) {
+      out += String.fromCharCode(bytes[i] | (bytes[i + 1] << 8));
+    }
+    return out;
+  }
+  if (normalized === 'latin1' || normalized === 'binary' || normalized === 'ascii') {
+    let out = '';
+    for (const byte of bytes) out += String.fromCharCode(byte);
+    return out;
+  }
+  try {
+    return new TextDecoder('utf-8').decode(bytes, { stream });
+  } catch {
+    return bytes instanceof ScriptBuffer ? bytes.toString('utf8') : '';
+  }
+}
+
+class ScriptStringDecoder {
+  encoding: string;
+  private pending: Uint8Array = new Uint8Array(0);
+  constructor(encoding = 'utf8') {
+    this.encoding = String(encoding || 'utf8');
+  }
+  write(value: unknown): string {
+    const bytes = value instanceof Uint8Array
+      ? value
+      : ScriptBuffer.from(value as string | number[] | ArrayBuffer);
+    if (String(this.encoding).toLowerCase().replace(/[-_]/g, '') === 'utf8') {
+      const merged = new Uint8Array(this.pending.length + bytes.length);
+      merged.set(this.pending);
+      merged.set(bytes, this.pending.length);
+      // Preserve an incomplete trailing UTF-8 sequence for the next write().
+      let cut = merged.length;
+      const maxBack = Math.min(3, merged.length);
+      for (let back = 1; back <= maxBack; back++) {
+        const byte = merged[merged.length - back];
+        if ((byte & 0b11000000) !== 0b10000000) {
+          const needed = (byte & 0b10000000) === 0 ? 1 : (byte & 0b11100000) === 0b11000000 ? 2 : (byte & 0b11110000) === 0b11100000 ? 3 : 4;
+          if (needed > back) cut = merged.length - back;
+          break;
+        }
+        if (back === maxBack) cut = merged.length;
+      }
+      const complete = merged.subarray(0, cut);
+      this.pending = merged.subarray(cut).slice();
+      return decodeStringDecoderChunk(this.encoding, complete, false);
+    }
+    return decodeStringDecoderChunk(this.encoding, bytes, false);
+  }
+  end(value?: unknown): string {
+    const tail = value != null ? this.write(value) : '';
+    const pending = this.pending;
+    this.pending = new Uint8Array(0);
+    return `${tail}${pending.length ? decodeStringDecoderChunk(this.encoding, pending, false) : ''}`;
+  }
+}
+
+const stringDecoderShim: ScriptShimFactory = (module) => {
+  module.exports = { StringDecoder: ScriptStringDecoder, default: ScriptStringDecoder };
+};
+
 function deepStrictEqual(left: unknown, right: unknown, seen = new WeakMap<object, object>()): boolean {
   if (Object.is(left, right)) return true;
   if (typeof left !== 'object' || typeof right !== 'object' || left == null || right == null) {
@@ -825,6 +1244,23 @@ const utilShim: ScriptShimFactory = (module) => {
     },
     deprecate: (fn: (...args: unknown[]) => unknown) => fn,
     debuglog: () => () => {},
+    isArray: Array.isArray,
+    isBoolean: (value: unknown) => typeof value === 'boolean' || value instanceof Boolean,
+    isBuffer: (value: unknown) => value instanceof ScriptBuffer,
+    isDate: (value: unknown) => value instanceof Date,
+    isError: (value: unknown) => value instanceof Error,
+    isFunction: (value: unknown) => typeof value === 'function',
+    isNull: (value: unknown) => value === null,
+    isNullOrUndefined: (value: unknown) => value == null,
+    isNumber: (value: unknown) => typeof value === 'number' || value instanceof Number,
+    isObject: (value: unknown) => value !== null && typeof value === 'object',
+    isPrimitive: (value: unknown) => value === null || (typeof value !== 'object' && typeof value !== 'function'),
+    isRegExp: (value: unknown) => value instanceof RegExp,
+    isString: (value: unknown) => typeof value === 'string' || value instanceof String,
+    isSymbol: (value: unknown) => typeof value === 'symbol',
+    isUndefined: (value: unknown) => value === undefined,
+    _extend: (target: Record<string, unknown>, source: Record<string, unknown>) =>
+      Object.assign(target, source),
     TextEncoder,
     TextDecoder,
     types: {
@@ -937,6 +1373,8 @@ export const BUILTIN_SHIM_FACTORIES: Record<string, ScriptShimFactory> = {
   events: eventsShim,
   path: pathShim,
   querystring: querystringShim,
+  stream: streamShim,
+  string_decoder: stringDecoderShim,
   url: urlShim,
   util: utilShim,
   atob: (module) => {
