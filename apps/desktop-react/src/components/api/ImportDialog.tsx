@@ -32,7 +32,7 @@ const CHOICES: {
     value: 'auto',
     label: 'Auto-detect',
     description: 'Detect the format from the pasted document or selected file',
-    extensions: ['json', 'yaml', 'yml', 'http', 'rest', 'har', 'bru', 'sh', 'curl'],
+    extensions: ['json', 'yaml', 'yml', 'http', 'rest', 'har', 'bru', 'sh', 'curl', 'grpcurl', 'xml', 'wsdl'],
   },
   {
     value: 'postman',
@@ -63,6 +63,19 @@ const CHOICES: {
     label: 'cURL command',
     description: 'One or more curl commands or a shell file path',
     extensions: ['sh', 'curl', 'txt'],
+  },
+  {
+    value: 'grpcurl',
+    label: 'gRPCurl command',
+    description: 'One or more grpcurl commands or a shell file path',
+    extensions: ['sh', 'grpcurl', 'txt'],
+  },
+  {
+    value: 'soap',
+    label: 'SoapUI project / WSDL',
+    description:
+      'SoapUI project XML or WSDL 1.1/2.0 document with SOAP requests',
+    extensions: ['xml', 'wsdl', 'txt'],
   },
   {
     value: 'har',
@@ -97,6 +110,8 @@ function looksLikeDocument(source: string): boolean {
   if (/^(openapi|swagger)\s*:/i.test(trimmed)) return true;
   if (/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\S+/i.test(trimmed)) return true;
   if (/^curl(?:\.exe)?\s+/i.test(trimmed)) return true;
+  if (/^grpcurl(?:\.exe)?\s+/i.test(trimmed)) return true;
+  if (trimmed.startsWith('<')) return true;
   return false;
 }
 
@@ -163,7 +178,7 @@ export function ImportDialog({
       if (choice === 'auto') {
         if (!detected) {
           throw new Error(
-            'Could not detect the import format. Choose Postman, OpenAPI 3, .http, Insomnia, cURL, HAR, Bruno or Requestly in the Format list.',
+            'Could not detect the import format. Choose Postman, OpenAPI 3, .http, Insomnia, cURL, gRPCurl, SoapUI/WSDL, HAR, Bruno or Requestly in the Format list.',
           );
         }
         target = detected;
@@ -212,7 +227,7 @@ export function ImportDialog({
   return (
     <Modal
       title="Import API collection"
-      subtitle="Import a Postman collection, OpenAPI 3 spec, .http file, Insomnia export, cURL command, HAR export, Bruno request or Requestly export (including custom packages and safe require() shims)."
+      subtitle="Import a Postman collection, OpenAPI 3 spec, .http file, Insomnia export, cURL command, gRPCurl command, SoapUI project / WSDL, HAR export, Bruno request or Requestly export (including custom packages and safe require() shims)."
       icon={<FolderOpen size={18} />}
       onClose={() => !busy && onClose()}
       width={720}
@@ -307,7 +322,7 @@ export function ImportDialog({
           <textarea
             value={source}
             onChange={(event) => setSource(event.target.value)}
-            placeholder="Paste a Postman, OpenAPI, .http, Insomnia, cURL, HAR, Bruno or Requestly document, or drop a file here"
+            placeholder="Paste a Postman, OpenAPI, .http, Insomnia, cURL, gRPCurl, SoapUI/WSDL, HAR, Bruno or Requestly document, or drop a file here"
             spellCheck={false}
             rows={9}
             className="htk-data w-full resize-y border-0 bg-transparent p-1 text-[12px] text-[var(--htk-text-primary)] outline-none placeholder:text-[var(--htk-text-tertiary)]"

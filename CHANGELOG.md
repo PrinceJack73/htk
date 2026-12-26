@@ -3,6 +3,37 @@
 All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.yaml`
 (`<marketing>+<build>`), which is also stamped into the macOS bundle.
 
+## [Unreleased] — 2026-12-27
+
+### Desktop React
+
+- **gRPCurl command import:** the unified API Import dialog and auto-detect
+  now accept one or more `grpcurl` commands (including `$` prompts, shell line
+  continuations, quoting, comments and `;`/`&&`/`||` separators). Supports
+  `-plaintext`, `-insecure`, `-proto`, `-protoset`, `-import-path`, repeatable
+  `-H`/`-rpc-header` metadata, `-d` JSON bodies, `-rpc-timeout`, `-max-time`,
+  `-format`, `-vv`/`-v`, host:port targets (TLS by default, HTTP for
+  `-plaintext`) and fully-qualified `service/method` or `service.method`
+  methods. Commands map into stored gRPC requests with metadata, JSON message
+  text, TLS/deadline settings and reflection/schema-source context; local
+  `.proto`/protoset references and stdin/file bodies produce clear warnings
+  instead of fabricated schema or content. Introspection commands (`list`,
+  `describe`) and malformed flags are skipped with warnings.
+- **SoapUI project and WSDL import:** XML imports accept SoapUI project XML
+  (`<con:soapui-project>` interfaces/operations/requests, endpoints, SOAP
+  actions, envelopes and basic auth) plus WSDL 1.1 and WSDL 2.0 documents.
+  SOAP operations become POST requests with `text/xml` or
+  `application/soap+xml` content types, `SOAPAction` headers or SOAP 1.2 action
+  parameters, generated envelope placeholders from inline schemas/messages
+  (document/literal and rpc) and folders per service/port. A compact safe XML
+  parser enforces size/depth/node limits and rejects DTDs/entities; warnings
+  cover unresolved imports/schema imports, non-SOAP/HTTP bindings,
+  WS-Security policies, MTOM/attachments and encoded use.
+- **gRPCurl copy/export bonus:** gRPC requests now offer a gRPCurl code snippet
+  in the Snippets dialog, and the Export dialog writes a runnable `.grpcurl.sh`
+  script for collections containing gRPC requests, with warnings for skipped
+  non-gRPC requests or unresolved variables.
+
 ## [0.10.30] — 2026-12-24
 
 ### Desktop

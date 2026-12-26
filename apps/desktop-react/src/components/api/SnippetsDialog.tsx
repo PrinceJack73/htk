@@ -8,6 +8,7 @@ import {
 } from '@/lib/api-model';
 import {
   SNIPPET_FORMATS,
+  buildGrpcurlCommand,
   buildSnippet,
   type SnippetFormat,
 } from '@/lib/api/snippets';
@@ -17,7 +18,9 @@ import { cn } from '@/lib/utils';
 import { Button, Label, Modal } from './ui';
 
 function languageFor(format: SnippetFormat): string {
-  if (format === 'curl' || format === 'httpie' || format === 'raw') return 'plaintext';
+  if (format === 'curl' || format === 'grpcurl' || format === 'httpie' || format === 'raw') {
+    return 'plaintext';
+  }
   if (format === 'fetch' || format === 'jest') return 'javascript';
   if (format === 'pythonRequests' || format === 'pythonHttpx' || format === 'pytest') return 'python';
   if (format === 'go' || format === 'goTest') return 'go';
@@ -36,6 +39,11 @@ export function SnippetsDialog({
   const [copied, setCopied] = useState(false);
   const request = workspace.selectedRequest;
   const collection = workspace.selectedCollection;
+  const isGrpc = request?.body.mode === 'grpc';
+  const activeFormat: SnippetFormat = isGrpc ? 'grpcurl' : format;
+  const formats = isGrpc
+    ? SNIPPET_FORMATS.filter((item) => item.id === 'grpcurl')
+    : SNIPPET_FORMATS.filter((item) => item.id !== 'grpcurl');
 
   const snippet = useMemo(() => {
     if (!request || !collection) return '';
@@ -84,6 +92,18 @@ export function SnippetsDialog({
     if (authorization) ensureHeader('Authorization', authorization);
     if (auth.type === 'apikey' && auth.apiKeyName && auth.apiKeyInHeader) {
       ensureHeader(auth.apiKeyName, auth.apiKeyValue);
+    }
+    if (request.body.mode === 'grpc') {
+      return buildGrpcurlCommand({
+        url,
+        tls: request.body.grpcTls,
+        verifyTls: request.settings.verifyTls,
+        timeoutMs: request.settings.timeoutMs,
+        messageJson: resolve(request.body.text),
+        metadataText: resolve(request.body.grpcMetadata),
+        headers,
+        schemaName: resolve(request.body.grpcSchemaName),
+      });
     }
     let bodyText: string | null = null;
     const body = request.body;
@@ -148,14 +168,14 @@ export function SnippetsDialog({
     >
       <div className="flex h-full min-h-0 flex-col">
         <div className="flex shrink-0 flex-wrap gap-1 border-b border-[var(--htk-hairline)] p-2">
-          {SNIPPET_FORMATS.map((item) => (
+          {formats.map((item) => (
             <button
               key={item.id}
               type="button"
               onClick={() => setFormat(item.id)}
               className={cn(
                 'h-6 rounded px-2 text-[11px] outline-none',
-                format === item.id
+                activeFormat === item.id
                   ? 'bg-[var(--htk-signal-dim)] text-[var(--htk-signal)]'
                   : 'text-[var(--htk-text-secondary)] hover:bg-[var(--htk-raised)]',
               )}
@@ -167,7 +187,7 @@ export function SnippetsDialog({
         <div className="min-h-0 flex-1">
           <CodeEditor
             value={snippet}
-            language={languageFor(format)}
+            language={languageFor(activeFormat)}
             readOnly
             ariaLabel="Generated code snippet"
           />

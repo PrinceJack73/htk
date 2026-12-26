@@ -2,7 +2,9 @@
 import { looksLikeHarDocument } from './har';
 import { looksLikeBrunoDocument } from './bruno';
 import { looksLikeCurlDocument } from './curl';
+import { looksLikeGrpcurlDocument } from './grpcurl';
 import { looksLikeRequestlyDocument } from './requestly';
+import { looksLikeSoapDocument } from './soap';
 
 export type ApiImportFormat =
   | 'postman'
@@ -10,6 +12,8 @@ export type ApiImportFormat =
   | 'httpFile'
   | 'insomnia'
   | 'curl'
+  | 'grpcurl'
+  | 'soap'
   | 'har'
   | 'bruno'
   | 'requestly';
@@ -64,6 +68,8 @@ export function detectApiImportFormat(source: string): ApiImportFormat | null {
     return null;
   }
   if (/^(openapi|swagger)\s*:/m.test(trimmed)) return 'openapi';
+  if (looksLikeSoapDocument(trimmed)) return 'soap';
+  if (looksLikeGrpcurlDocument(trimmed)) return 'grpcurl';
   if (looksLikeBrunoDocument(trimmed)) return 'bruno';
   if (
     trimmed.includes('###') ||
@@ -81,6 +87,8 @@ export const API_IMPORT_FORMAT_LABELS: Record<ApiImportFormat, string> = {
   httpFile: '.http file',
   insomnia: 'Insomnia export',
   curl: 'cURL command',
+  grpcurl: 'gRPCurl command',
+  soap: 'SoapUI project / WSDL',
   har: 'HAR 1.2 export',
   bruno: 'Bruno request',
   requestly: 'Requestly export',
