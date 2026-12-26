@@ -20,7 +20,8 @@
     "package:win:x64": "npm run build && node scripts/stage-release-resources.mjs --platform win --arch x64 && electron-builder --win --x64 --publish never",
     "package:linux": "npm run build && node scripts/stage-release-resources.mjs --platform linux && electron-builder --linux --publish never",
     "postinstall": "install-electron",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:oauth-deeplink:smoke": "node scripts/oauth-deeplink-smoke.mjs"
   },
   "keywords": [
     "htk",
@@ -70,6 +71,15 @@
     "productName": "HTK",
     "artifactName": "htk-${version}-${os}-${arch}.${ext}",
     "asar": true,
+    "protocols": [
+      {
+        "name": "HTK OAuth Callback",
+        "schemes": [
+          "htk-oauth"
+        ],
+        "role": "Viewer"
+      }
+    ],
     "directories": {
       "output": "release"
     },

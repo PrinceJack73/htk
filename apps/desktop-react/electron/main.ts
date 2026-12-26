@@ -1,4 +1,3 @@
-import path from 'node:path';
 import { app, BrowserWindow } from 'electron';
 import type { DaemonState, ShellAction } from '../shared/contract';
 import { DaemonSupervisor } from './daemon';
@@ -6,6 +5,11 @@ import { DesktopShell } from './desktop';
 import { HtkGrpcClient } from './grpc';
 import { registerIpc } from './ipc';
 import { OAuthDeepLinkDispatcher } from './oauth-loopback';
+import {
+  dispatchDeepLinkArgs,
+  registerOAuthProtocol,
+  unregisterOAuthProtocol,
+} from './oauth-protocol';
 import { describeError } from './paths';
 import { openExternalUrl } from './safe-url';
 import { WindowController } from './window';
@@ -34,25 +38,38 @@ if (!gotSingleInstanceLock) {
   let broadcastAgain = false;
   let lastDaemonIdentity = '';
 
+  const protocolClient = {
+    setAsDefaultProtocolClient: (
+      scheme: string,
+      executablePath?: string,
+      args?: string[],
+    ) =>
+      executablePath
+        ? app.setAsDefaultProtocolClient(scheme, executablePath, args)
+        : app.setAsDefaultProtocolClient(scheme),
+    removeAsDefaultProtocolClient: (scheme: string) =>
+      app.removeAsDefaultProtocolClient(scheme),
+  };
   const oauthDeepLinks = new OAuthDeepLinkDispatcher({
     registerProtocol: (scheme) => {
-      const entry = process.argv[1] ? path.resolve(process.argv[1]) : '';
-      const registered =
-        process.defaultApp && entry
-          ? app.setAsDefaultProtocolClient(scheme, process.execPath, [entry])
-          : app.setAsDefaultProtocolClient(scheme);
+      const registered = registerOAuthProtocol(protocolClient, scheme, {
+        isPackaged: app.isPackaged,
+        defaultApp: Boolean(process.defaultApp),
+        execPath: process.execPath,
+        argv: process.argv,
+      });
       if (!registered) {
         throw new Error(
-          `The operating system did not accept ${scheme}:// protocol registration.`,
+          `The operating system did not accept ${scheme}:// protocol registration.${
+            process.platform === 'darwin' && app.isPackaged
+              ? ' Packaged macOS builds can only register URL schemes declared in Info.plist.'
+              : ''
+          }`,
         );
       }
     },
     unregisterProtocol: (scheme) => {
-      try {
-        app.removeAsDefaultProtocolClient(scheme);
-      } catch {
-        // Protocol registration cleanup is best effort.
-      }
+      unregisterOAuthProtocol(protocolClient, scheme);
     },
   });
 
@@ -132,9 +149,7 @@ if (!gotSingleInstanceLock) {
   });
 
   app.on('second-instance', (_event, commandLine) => {
-    for (const arg of commandLine ?? []) {
-      if (typeof arg === 'string' && oauthDeepLinks.handleUrl(arg)) break;
-    }
+    dispatchDeepLinkArgs(commandLine, oauthDeepLinks);
     if (app.isReady()) {
       showMainWindow();
     } else {

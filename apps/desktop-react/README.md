@@ -74,6 +74,62 @@ The dev script uses the repository's Rust daemon automatically (`HTK_BIN`
 overrides the lookup). `npm run dev:web` serves the renderer in a browser for
 visual work, but `window.htk` is only available inside Electron.
 
+## OAuth custom-scheme callbacks and deep links
+
+Interactive OAuth 2.0 supports loopback callbacks, custom URI schemes, and
+manual paste for non-loopback `https://` callbacks. Custom-scheme callbacks are
+handled by `OAuthDeepLinkDispatcher` in `electron/oauth-loopback.ts` and wired
+in `electron/main.ts` / `electron/oauth-protocol.ts`:
+
+- **Packaged configuration**: `package.json` `build.protocols` declares the
+  built-in `htk-oauth://` scheme. Electron Builder writes it into macOS
+  `Info.plist` `CFBundleURLTypes` and the Linux desktop file
+  `x-scheme-handler/htk-oauth` entry. No signing or notarization is required
+  for URL-scheme handling; unsigned/ad-hoc builds and dev Electron runs use
+  the same runtime registration API.
+- **Packaged vs dev registration**: `app.setAsDefaultProtocolClient(scheme)`
+  is used for packaged builds (the installed bundle/binary owns the scheme).
+  Development Electron runs use
+  `app.setAsDefaultProtocolClient(scheme, process.execPath, [appEntry])` so
+  the OS launches Electron with the app entry script instead of the default
+  Electron app. Registration happens when the first pending flow for a scheme
+  begins and `app.removeAsDefaultProtocolClient(scheme)` runs after the last
+  pending flow completes, fails, times out, is cancelled, or the app quits.
+- **OS delivery**: macOS `open-url` events and Windows/Linux `second-instance`
+  command-line arguments are routed to the dispatcher. `app.requestSingleInstanceLock()`
+  keeps one app instance; a second launch forwards its argv. Malformed,
+  wrong-path, wrong-state and duplicate/already-settled URLs are rejected or
+  ignored without crashing or fulfilling another flow; parallel pending flows
+  sharing a callback URL are routed by matching state.
+- **macOS packaged caveat**: macOS only routes schemes declared in the app's
+  `Info.plist` at build time. Packaged builds therefore include `htk-oauth`;
+  using a different custom scheme requires adding it to `build.protocols`
+  before packaging. Other schemes fail registration with a clear error. Use
+  `htk-oauth://callback`, a loopback callback URL, or the manual paste flow
+  for packaged macOS builds.
+- **Windows/Linux note**: Windows registers the scheme per user at runtime
+  through Electron's registry helper. Linux routing depends on the installed
+  desktop entry declaring `x-scheme-handler/<scheme>` (provided by
+  `build.protocols` for packaged builds).
+- **Real OS click-through smoke harness** (macOS; run after
+  `npm run build:electron`):
+
+  ```sh
+  npm run test:oauth-deeplink:smoke
+  ```
+
+  `scripts/oauth-deeplink-smoke.mjs` copies Electron to a uniquely named,
+  ad-hoc signed temp app under `~/Applications`, adds an isolated temporary
+  URL scheme to its `Info.plist`, uses a temp `userData` directory, and drives
+  real LaunchServices `open <scheme>://...` delivery through the compiled
+  dispatcher's `open-url` path plus a real second-instance argv forwarding
+  path. It verifies malformed URL rejection, end-to-end code/state delivery,
+  duplicate handling, and protocol unregistration, then removes the temp app
+  and LaunchServices registration. It never touches the user's HTK app/data
+  or installed protocol handlers. Use `--keep-temp` to inspect artifacts after
+  a run. Windows/Linux OS-level invocation is not automated by this script;
+  unit tests cover their argv/registration logic.
+
 ## Packaging
 
 Artifacts are built with Electron Builder. `npm run package:*` runs the

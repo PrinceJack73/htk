@@ -185,6 +185,7 @@ export function oauthCallbackMatches(
   } catch {
     return false;
   }
+  if (url.username || url.password) return false;
   const scheme = url.protocol.replace(/:$/, '').toLowerCase();
   if (scheme !== analysis.scheme) return false;
   if (url.hostname.toLowerCase() !== (analysis.hostname ?? '')) return false;

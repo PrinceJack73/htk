@@ -4,6 +4,9 @@ import {
   assertOAuth2State,
   buildOAuth2AuthorizationRequest,
   formatOAuthError,
+  isBareOAuth2CodeInput,
+  OAUTH2_MANUAL_CALLBACK_COPY,
+  OAuth2ManualPendingTransaction,
   oauth2TokenExpiryStatus,
   oauth2TokenMetadata,
   OAuth2Exception,
@@ -901,13 +904,31 @@ describe('OAuth 2.0 interactive token exchange and persistence helpers', () => {
     expect(result.token.accessToken).toBe('manual-token');
     expect(result.redirectUri).toBe('https://app.test/callback');
 
+    // A bare code is rejected when a non-empty state is configured because
+    // the CSRF state cannot be checked.
     requestMock.mockReset();
+    manualCallback.mockResolvedValueOnce('bare-manual-code');
+    await expect(
+      runOAuth2InteractiveFlow(auth, { provider, manualCallback, openExternal }),
+    ).rejects.toThrow(/full redirected callback URL|state/i);
+    expect(requestMock).not.toHaveBeenCalled();
+
+    // Explicit user confirmation bound to the pending flow/state/code allows
+    // the bare-code fallback once; the transaction is then consumed.
     requestMock.mockResolvedValueOnce(
       jsonResponse({ access_token: 'bare-code-token', token_type: 'Bearer' }),
     );
-    manualCallback.mockResolvedValueOnce('bare-manual-code');
+    manualCallback.mockResolvedValueOnce({
+      input: 'bare-manual-code',
+      bareCodeConfirmation: {
+        flowId: 'flow-bare',
+        state: 'state-manual',
+        code: 'bare-manual-code',
+      },
+    });
     const bareResult = await runOAuth2InteractiveFlow(auth, {
       provider,
+      flowId: 'flow-bare',
       manualCallback,
       openExternal,
     });
@@ -917,6 +938,26 @@ describe('OAuth 2.0 interactive token exchange and persistence helpers', () => {
       redirect_uri: 'https://app.test/callback',
     });
     expect(requestMock).toHaveBeenCalledTimes(1);
+
+    // A confirmation for another flow/state does not authorize the bare code.
+    requestMock.mockReset();
+    manualCallback.mockResolvedValueOnce({
+      input: 'bare-manual-code',
+      bareCodeConfirmation: {
+        flowId: 'flow-other',
+        state: 'state-manual',
+        code: 'bare-manual-code',
+      },
+    });
+    await expect(
+      runOAuth2InteractiveFlow(auth, {
+        provider,
+        flowId: 'flow-bare-2',
+        manualCallback,
+        openExternal,
+      }),
+    ).rejects.toThrow(/confirmation does not match/i);
+    expect(requestMock).not.toHaveBeenCalled();
 
     requestMock.mockReset();
     manualCallback.mockResolvedValueOnce(
@@ -969,11 +1010,12 @@ describe('OAuth 2.0 interactive token exchange and persistence helpers', () => {
     expect(requestMock).not.toHaveBeenCalled();
   });
 
-  it('parses manual callback query and fragment forms and rejects bare codes', () => {
+  it('parses manual callback query and fragment forms and rejects unconfirmed bare codes', () => {
     const options = {
       expectedState: 'state-1',
       responseType: 'code' as const,
       redirectUri: 'https://app.test/cb',
+      flowId: 'flow-1',
     };
     expect(
       parseOAuth2ManualCallback('?code=abc&state=state-1', options),
@@ -989,11 +1031,82 @@ describe('OAuth 2.0 interactive token exchange and persistence helpers', () => {
       state: 'state-1',
       redirectUri: 'https://app.test/cb',
     });
-    expect(parseOAuth2ManualCallback('bare-code', options)).toEqual({
+    expect(() => parseOAuth2ManualCallback('bare-code', options)).toThrow(
+      /full redirected callback URL/i,
+    );
+    expect(() => parseOAuth2ManualCallback('bare-code', options)).toThrow(
+      /Paste code without state/,
+    );
+    expect(isBareOAuth2CodeInput('bare-code')).toBe(true);
+    expect(isBareOAuth2CodeInput('https://app.test/cb?code=abc&state=state-1')).toBe(false);
+    expect(isBareOAuth2CodeInput('?code=abc&state=state-1')).toBe(false);
+    expect(isBareOAuth2CodeInput('#access_token=tok&state=state-1')).toBe(false);
+
+    // Explicit confirmation is bound to flow id, displayed state and code.
+    const confirmation = {
+      flowId: 'flow-1',
+      state: 'state-1',
+      code: 'bare-code',
+    };
+    expect(
+      parseOAuth2ManualCallback('bare-code', {
+        ...options,
+        bareCodeConfirmation: confirmation,
+      }),
+    ).toEqual({
       code: 'bare-code',
       state: 'state-1',
       redirectUri: 'https://app.test/cb',
     });
+    expect(() =>
+      parseOAuth2ManualCallback('bare-code', {
+        ...options,
+        bareCodeConfirmation: { ...confirmation, flowId: 'flow-stale' },
+      }),
+    ).toThrow(/pending authorization transaction/i);
+    expect(() =>
+      parseOAuth2ManualCallback('bare-code', {
+        ...options,
+        bareCodeConfirmation: { ...confirmation, state: 'state-other' },
+      }),
+    ).toThrow(/displayed OAuth state/i);
+    expect(() =>
+      parseOAuth2ManualCallback('different-code', {
+        ...options,
+        bareCodeConfirmation: confirmation,
+      }),
+    ).toThrow(/code changed/i);
+    expect(() =>
+      parseOAuth2ManualCallback('bare-code', {
+        ...options,
+        flowId: undefined,
+        bareCodeConfirmation: confirmation,
+      }),
+    ).toThrow(/pending authorization transaction/i);
+
+    // Without a configured state, a bare code is accepted and preserves state-free behavior.
+    expect(
+      parseOAuth2ManualCallback('bare-code', {
+        ...options,
+        expectedState: '',
+        flowId: undefined,
+      }),
+    ).toEqual({
+      code: 'bare-code',
+      state: '',
+      redirectUri: 'https://app.test/cb',
+    });
+    expect(
+      parseOAuth2ManualCallback('https://app.test/cb?code=abc', {
+        ...options,
+        expectedState: '',
+      }),
+    ).toEqual({
+      code: 'abc',
+      state: '',
+      redirectUri: 'https://app.test/cb',
+    });
+
     expect(() => parseOAuth2ManualCallback('?code=abc', options)).toThrow(
       /missing the state/i,
     );
@@ -1009,6 +1122,73 @@ describe('OAuth 2.0 interactive token exchange and persistence helpers', () => {
         responseType: 'token',
       }),
     ).toMatchObject({ accessToken: 'tok', expiresIn: 60, state: 'state-1' });
+  });
+
+  it('expires and consumes pending manual transactions once with no state leak', () => {
+    let now = 10_000;
+    const make = (flowId: string, expectedState = 'state-a') =>
+      new OAuth2ManualPendingTransaction({
+        flowId,
+        expectedState,
+        redirectUri: 'https://app.test/callback',
+        responseType: 'code',
+        timeoutMs: 1000,
+        now: () => now,
+      });
+
+    const transaction = make('flow-a');
+    expect(transaction.pending).toBe(true);
+    const result = transaction.consume(
+      'https://app.test/callback?code=abc&state=state-a',
+    );
+    expect(result.code).toBe('abc');
+    expect(transaction.status).toBe('consumed');
+    expect(() => transaction.consume('https://app.test/callback?code=abc&state=state-a')).toThrow(
+      /already been completed/i,
+    );
+    // A new request/transaction cannot reuse the previous state confirmation.
+    const next = make('flow-b', 'state-b');
+    expect(() =>
+      next.consume('bare-code', {
+        bareCodeConfirmation: {
+          flowId: 'flow-a',
+          state: 'state-a',
+          code: 'bare-code',
+        },
+      }),
+    ).toThrow(/confirmation does not match/i);
+    expect(next.pending).toBe(false);
+
+    const expiring = make('flow-c');
+    now += 1000;
+    expect(expiring.status).toBe('expired');
+    expect(expiring.pending).toBe(false);
+    expect(() => expiring.consume('https://app.test/callback?code=abc&state=state-a')).toThrow(
+      /timed out/i,
+    );
+    expect(() =>
+      expiring.consume('bare-code', {
+        bareCodeConfirmation: { flowId: 'flow-c', state: 'state-a', code: 'bare-code' },
+      }),
+    ).toThrow(/timed out/i);
+
+    const cancelled = make('flow-d');
+    cancelled.cancel();
+    expect(cancelled.status).toBe('cancelled');
+    expect(() => cancelled.consume('bare-code')).toThrow(/cancelled/i);
+  });
+
+  it('exposes manual callback UI copy for full-URL and explicit bare-code fallback', () => {
+    expect(OAUTH2_MANUAL_CALLBACK_COPY.title).toBe('Manual callback');
+    expect(OAUTH2_MANUAL_CALLBACK_COPY.instructions).toMatch(/full redirected URL/i);
+    expect(OAUTH2_MANUAL_CALLBACK_COPY.instructions).toMatch(/state/i);
+    expect(OAUTH2_MANUAL_CALLBACK_COPY.copyFullUrlHint).toMatch(/address bar/i);
+    expect(OAUTH2_MANUAL_CALLBACK_COPY.bareCodeTitle).toMatch(/only shows/i);
+    expect(OAUTH2_MANUAL_CALLBACK_COPY.bareCodeWarning).toMatch(/cannot be verified/i);
+    expect(OAUTH2_MANUAL_CALLBACK_COPY.bareCodeCheckbox).toBe('Paste code without state');
+    expect(OAUTH2_MANUAL_CALLBACK_COPY.bareCodeSubmit).toBe('Paste code without state');
+    expect(OAUTH2_MANUAL_CALLBACK_COPY.bareCodeBindState('state-xyz')).toContain('state-xyz');
+    expect(OAUTH2_MANUAL_CALLBACK_COPY.bareCodeStateLabel).toBe('Expected OAuth state');
   });
 
   it('validates state and formats token expiry status', () => {

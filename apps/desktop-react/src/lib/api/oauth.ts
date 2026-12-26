@@ -831,11 +831,51 @@ export async function buildOAuth2AuthorizationRequest(
   };
 }
 
+export interface OAuth2BareCodeConfirmation {
+  /** Pending flow id the confirmation was issued for. */
+  flowId: string;
+  /** Exact expected OAuth state displayed to the user at confirmation time. */
+  state: string;
+  /** Exact pasted code the user confirmed. */
+  code: string;
+}
+
 export interface OAuth2ManualCallbackOptions {
   expectedState: string;
   responseType: 'code' | 'token';
   redirectUri: string;
+  /** Pending flow id; required when bareCodeConfirmation is provided. */
+  flowId?: string;
+  /**
+   * Explicit user confirmation for pasting a bare authorization code when a
+   * non-empty OAuth state is configured. It must match the pending flow id,
+   * expected state and pasted code exactly.
+   */
+  bareCodeConfirmation?: OAuth2BareCodeConfirmation;
 }
+
+/**
+ * UI copy for manual callback completion, kept testable outside the component.
+ */
+export const OAUTH2_MANUAL_CALLBACK_COPY = {
+  title: 'Manual callback',
+  instructions:
+    'Complete consent in the browser. Copy the full redirected URL from the browser address bar (including the code and state parameters) and paste it below. The OAuth state is verified before the code is exchanged.',
+  copyFullUrlHint:
+    'Providers that return the callback in the address bar work best: copy the entire redirected URL, not only the code.',
+  complete: 'Complete authorization',
+  openInBrowser: 'Open in browser',
+  copyAuthorizationUrl: 'Copy authorization URL',
+  cancel: 'Cancel',
+  bareCodeTitle: 'Browser only shows the authorization code?',
+  bareCodeWarning:
+    'A bare code has no state parameter, so the OAuth state cannot be verified. Copy the full redirected URL from the address bar when possible. Only continue if you copied this exact code directly from the provider authorization you just completed.',
+  bareCodeCheckbox: 'Paste code without state',
+  bareCodeBindState: (state: string) =>
+    `Accept the bare code only for the displayed OAuth state: ${state}`,
+  bareCodeStateLabel: 'Expected OAuth state',
+  bareCodeSubmit: 'Paste code without state',
+} as const;
 
 function parseExpiresInSeconds(raw: string | null): number | undefined {
   if (!raw) return undefined;
@@ -843,11 +883,62 @@ function parseExpiresInSeconds(raw: string | null): number | undefined {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
+function isBareCodeCandidate(raw: string): boolean {
+  if (!raw) return false;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return false;
+  if (raw.startsWith('?') || raw.startsWith('#')) return false;
+  return !/(?:^|[?&#])(?:code|state|error|error_description|access_token|token_type|expires_in|scope)=/.test(
+    raw,
+  );
+}
+
+/**
+ * True when the pasted value looks like a single bare authorization code
+ * (rather than a callback URL, query or fragment string).
+ */
+export function isBareOAuth2CodeInput(input: string): boolean {
+  const raw = (input ?? '').trim();
+  if (!isBareCodeCandidate(raw)) return false;
+  return raw.length <= 4096 && !/[\s#?]/.test(raw);
+}
+
+function validateBareCodeConfirmation(
+  raw: string,
+  expectedState: string,
+  options: OAuth2ManualCallbackOptions,
+): void {
+  const confirmation = options.bareCodeConfirmation;
+  if (!confirmation) {
+    throw new OAuth2Exception(
+      'Paste the full redirected callback URL (including the state parameter) so the OAuth state can be verified. If the browser only shows the authorization code, explicitly confirm "Paste code without state" for this request.',
+    );
+  }
+  const flowId = (options.flowId ?? '').trim();
+  if (!flowId || confirmation.flowId !== flowId) {
+    throw new OAuth2Exception(
+      'The bare-code confirmation does not match the pending authorization transaction. Restart authorization and confirm again.',
+    );
+  }
+  if (
+    !confirmation.state ||
+    !constantTimeStringEqual(expectedState, confirmation.state)
+  ) {
+    throw new OAuth2Exception(
+      'The bare-code confirmation does not match the displayed OAuth state. Restart authorization and confirm the newly displayed state.',
+    );
+  }
+  if (confirmation.code !== raw) {
+    throw new OAuth2Exception(
+      'The code changed after bare-code confirmation. Review the pasted code and confirm again.',
+    );
+  }
+}
+
 /**
  * Parse a manually pasted OAuth redirect URL (or query/fragment string) and
- * validate its state against the pending authorization request. Bare codes are
- * rejected because the CSRF state cannot be validated without the callback
- * parameters.
+ * validate its state against the pending authorization request. A bare code
+ * is accepted only when no state is configured or after an explicit
+ * confirmation bound to the pending flow, displayed state and code.
  */
 export function parseOAuth2ManualCallback(
   input: string,
@@ -859,6 +950,8 @@ export function parseOAuth2ManualCallback(
       'Paste the redirected callback URL (including the state parameter) to complete authorization.',
     );
   }
+  const expectedState = options.expectedState ?? '';
+  const hasConfiguredState = expectedState.trim().length > 0;
   let candidate: string | null = null;
   if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
     candidate = raw;
@@ -873,10 +966,6 @@ export function parseOAuth2ManualCallback(
   ) {
     candidate = `https://oauth-callback.invalid/?${raw}`;
   } else {
-    // A bare authorization code has no callback parameters (and therefore no
-    // state to compare). Accept it for code flows; users paste it explicitly
-    // after completing consent. Full callback URLs still require a matching
-    // state below.
     if (options.responseType === 'token') {
       throw new OAuth2Exception(
         'Paste the full implicit callback URL (including the access token and state).',
@@ -885,9 +974,17 @@ export function parseOAuth2ManualCallback(
     if (raw.length > 4096 || /[\s#?]/.test(raw)) {
       throw new OAuth2Exception('The pasted authorization code is not valid.');
     }
+    if (!hasConfiguredState) {
+      return {
+        code: raw,
+        state: '',
+        redirectUri: options.redirectUri,
+      };
+    }
+    validateBareCodeConfirmation(raw, expectedState, options);
     return {
       code: raw,
-      state: options.expectedState,
+      state: expectedState,
       redirectUri: options.redirectUri,
     };
   }
@@ -905,7 +1002,9 @@ export function parseOAuth2ManualCallback(
     }
   }
   const state = params.get('state') ?? '';
-  assertOAuth2State(options.expectedState, state);
+  if (hasConfiguredState) {
+    assertOAuth2State(expectedState, state);
+  }
   const providerError = params.get('error');
   if (providerError) {
     const description = params.get('error_description');
@@ -938,11 +1037,120 @@ export function parseOAuth2ManualCallback(
   return { code, state, redirectUri: options.redirectUri };
 }
 
+export interface OAuth2ManualPendingTransactionOptions {
+  flowId: string;
+  expectedState: string;
+  redirectUri: string;
+  responseType: 'code' | 'token';
+  timeoutMs: number;
+  /** Test hook; defaults to Date.now. */
+  now?: () => number;
+}
+
+/**
+ * Single-use pending manual callback transaction. A confirmation for a bare
+ * code is only accepted while this exact transaction is pending, unexpired
+ * and bound to its flow id and expected state.
+ */
+export class OAuth2ManualPendingTransaction {
+  readonly flowId: string;
+  readonly expectedState: string;
+  readonly redirectUri: string;
+  readonly responseType: 'code' | 'token';
+  readonly timeoutMs: number;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  private state: 'pending' | 'consumed' | 'cancelled' | 'expired' = 'pending';
+  private readonly now: () => number;
+
+  constructor(options: OAuth2ManualPendingTransactionOptions) {
+    const flowId = (options.flowId ?? '').trim();
+    if (!flowId) {
+      throw new OAuth2Exception('OAuth flow id is required.');
+    }
+    this.flowId = flowId;
+    this.expectedState = options.expectedState ?? '';
+    this.redirectUri = options.redirectUri;
+    this.responseType = options.responseType;
+    this.timeoutMs = Math.max(0, options.timeoutMs);
+    this.now = options.now ?? Date.now;
+    this.createdAt = this.now();
+    this.expiresAt = this.createdAt + this.timeoutMs;
+  }
+
+  get status(): 'pending' | 'consumed' | 'cancelled' | 'expired' {
+    if (this.state === 'pending' && this.now() >= this.expiresAt) {
+      this.state = 'expired';
+    }
+    return this.state;
+  }
+
+  get pending(): boolean {
+    return this.status === 'pending';
+  }
+
+  consume(
+    input: string,
+    options?: { bareCodeConfirmation?: OAuth2BareCodeConfirmation },
+  ): OAuthLoopbackResult {
+    const status = this.status;
+    if (status !== 'pending') {
+      if (status === 'consumed') {
+        throw new OAuth2Exception(
+          'This manual authorization transaction has already been completed. Start authorization again.',
+        );
+      }
+      if (status === 'expired') {
+        throw new OAuth2Exception(
+          `OAuth authorization timed out after ${formatOAuthTimeout(this.timeoutMs)}. Start authorization again.`,
+        );
+      }
+      throw new OAuth2Exception('Authorization cancelled.');
+    }
+    try {
+      const result = parseOAuth2ManualCallback(input, {
+        expectedState: this.expectedState,
+        responseType: this.responseType,
+        redirectUri: this.redirectUri,
+        flowId: this.flowId,
+        bareCodeConfirmation: options?.bareCodeConfirmation,
+      });
+      this.state = 'consumed';
+      return result;
+    } catch (error) {
+      this.state = 'consumed';
+      throw error;
+    }
+  }
+
+  cancel(): void {
+    if (this.state === 'pending') this.state = 'cancelled';
+  }
+}
+
+function formatOAuthTimeout(timeoutMs: number): string {
+  return timeoutMs >= 1000
+    ? `${Math.round(timeoutMs / 1000)}s`
+    : `${timeoutMs}ms`;
+}
+
 export interface OAuth2ManualCallbackContext {
   authorization: OAuth2AuthorizationRequest;
   flowId: string;
   responseType: 'code' | 'token';
 }
+
+export interface OAuth2ManualCallbackSubmission {
+  input: string;
+  /** Explicit user confirmation when submitting a bare code with state configured. */
+  bareCodeConfirmation?: OAuth2BareCodeConfirmation;
+}
+
+export type OAuth2ManualCallbackResult =
+  | string
+  | OAuth2ManualCallbackSubmission
+  | null
+  | undefined;
 
 export interface OAuth2InteractiveFlowResult {
   token: OAuth2Token;
@@ -986,7 +1194,9 @@ export async function runOAuth2InteractiveFlow(
     authorizeLoopback?: (params: OAuthLoopbackParams) => Promise<OAuthLoopbackResult>;
     manualCallback?: (
       context: OAuth2ManualCallbackContext,
-    ) => Promise<string | null | undefined> | string | null | undefined;
+    ) =>
+      | Promise<OAuth2ManualCallbackResult>
+      | OAuth2ManualCallbackResult;
     openExternal?: (url: string) => Promise<void>;
   },
 ): Promise<OAuth2InteractiveFlowResult> {
@@ -1025,8 +1235,15 @@ export async function runOAuth2InteractiveFlow(
         'This OAuth 2.0 callback URL requires manual completion. Open the authorization URL, then paste the redirected URL (or code) to finish.',
       );
     }
-    let pasted: string | null | undefined;
     const timeoutMs = options?.timeoutMs ?? OAUTH2_INTERACTIVE_TIMEOUT_MS;
+    const transaction = new OAuth2ManualPendingTransaction({
+      flowId,
+      expectedState: authorization.state,
+      redirectUri: authorization.redirectUri,
+      responseType,
+      timeoutMs,
+    });
+    let pasted: OAuth2ManualCallbackResult;
     let manualTimer: ReturnType<typeof setTimeout> | null = null;
     try {
       const callbackPromise = Promise.resolve().then(() =>
@@ -1038,19 +1255,17 @@ export async function runOAuth2InteractiveFlow(
       );
       const timeoutPromise = new Promise<never>((_, reject) => {
         manualTimer = setTimeout(() => {
-          const duration =
-            timeoutMs >= 1000
-              ? `${Math.round(timeoutMs / 1000)}s`
-              : `${timeoutMs}ms`;
+          transaction.cancel();
           reject(
             new OAuth2Exception(
-              `OAuth authorization timed out after ${duration}. Try again.`,
+              `OAuth authorization timed out after ${formatOAuthTimeout(timeoutMs)}. Try again.`,
             ),
           );
         }, timeoutMs);
       });
       pasted = await Promise.race([callbackPromise, timeoutPromise]);
     } catch (error) {
+      transaction.cancel();
       if (error instanceof OAuth2Exception) throw error;
       throw new OAuth2Exception(
         error instanceof Error ? error.message : String(error),
@@ -1058,13 +1273,18 @@ export async function runOAuth2InteractiveFlow(
     } finally {
       if (manualTimer) clearTimeout(manualTimer);
     }
-    if (pasted == null || !pasted.trim()) {
+    const submission =
+      typeof pasted === 'string'
+        ? { input: pasted }
+        : pasted && typeof pasted === 'object'
+          ? pasted
+          : null;
+    if (!submission || !submission.input || !submission.input.trim()) {
+      transaction.cancel();
       throw new OAuth2Exception('Authorization cancelled.');
     }
-    result = parseOAuth2ManualCallback(pasted, {
-      expectedState: authorization.state,
-      responseType,
-      redirectUri: authorization.redirectUri,
+    result = transaction.consume(submission.input, {
+      bareCodeConfirmation: submission.bareCodeConfirmation,
     });
   } else {
     const authorizeLoopback =

@@ -10,9 +10,12 @@ import {
   buildOAuth2AuthorizationRequest,
   createOAuthFlowId,
   formatOAuthError,
+  isBareOAuth2CodeInput,
+  OAUTH2_MANUAL_CALLBACK_COPY,
   oauth2TokenExpiryStatus,
   parseOAuth2ManualCallback,
   type OAuth2AuthorizationRequest,
+  type OAuth2ManualCallbackResult,
 } from '@/lib/api/oauth';
 import { cn } from '@/lib/utils';
 import { Button, Input, Label, Notice, Select, TextArea, Toggle } from './ui';
@@ -171,13 +174,15 @@ const OAuth2Fields = ({
   const [now, setNow] = useState(() => new Date());
   const activeFlowRef = useRef<string | null>(null);
   const manualResolverRef = useRef<{
-    resolve: (input: string) => void;
+    resolve: (input: OAuth2ManualCallbackResult) => void;
     reject: (error: Error) => void;
   } | null>(null);
   const [manualCallback, setManualCallback] = useState<{
     authorization: OAuth2AuthorizationRequest;
+    flowId: string;
     input: string;
     error: string | null;
+    bareCodeConfirmed: boolean;
   } | null>(null);
   const cancelOAuth2 = workspace.cancelOAuth2;
 
@@ -252,8 +257,14 @@ const OAuth2Fields = ({
     try {
       const token = await workspace.authorizeOAuth2(owner, auth, {
         flowId,
-        manualCallback: async ({ authorization }) => {
-          setManualCallback({ authorization, input: '', error: null });
+        manualCallback: async ({ authorization, flowId: manualFlowId }) => {
+          setManualCallback({
+            authorization,
+            flowId: manualFlowId,
+            input: '',
+            error: null,
+            bareCodeConfirmed: false,
+          });
           setAuthorizeState((current) => ({
             ...current,
             status: 'authorizing',
@@ -261,7 +272,7 @@ const OAuth2Fields = ({
               'Paste the redirected callback URL (including the state parameter) below to finish authorization.',
             flowId,
           }));
-          return await new Promise<string>((resolve, reject) => {
+          return await new Promise<OAuth2ManualCallbackResult>((resolve, reject) => {
             manualResolverRef.current = {
               resolve: (value) => {
                 manualResolverRef.current = null;
@@ -324,16 +335,43 @@ const OAuth2Fields = ({
     void cancelOAuth2(flowId);
   };
 
+  const manualInputRaw = manualCallback?.input.trim() ?? '';
+  const manualResponseType: 'code' | 'token' =
+    manualCallback?.authorization.grant === 'implicit' ? 'token' : 'code';
+  const manualBareCode =
+    manualResponseType === 'code' && isBareOAuth2CodeInput(manualInputRaw);
+  const manualNeedsBareCodeConfirmation = Boolean(
+    manualCallback &&
+      manualBareCode &&
+      manualCallback.authorization.state.trim(),
+  );
+  const manualCanSubmit = Boolean(
+    manualCallback &&
+      manualInputRaw &&
+      (!manualNeedsBareCodeConfirmation ||
+        manualCallback.bareCodeConfirmed),
+  );
+
   const submitManualCallback = () => {
     const current = manualCallback;
     const pending = manualResolverRef.current;
     if (!current || !pending) return;
+    const input = current.input.trim();
+    const bareCodeConfirmation =
+      manualNeedsBareCodeConfirmation && current.bareCodeConfirmed
+        ? {
+            flowId: current.flowId,
+            state: current.authorization.state,
+            code: input,
+          }
+        : undefined;
     try {
-      parseOAuth2ManualCallback(current.input, {
+      parseOAuth2ManualCallback(input, {
         expectedState: current.authorization.state,
-        responseType:
-          current.authorization.grant === 'implicit' ? 'token' : 'code',
+        responseType: manualResponseType,
         redirectUri: current.authorization.redirectUri,
+        flowId: current.flowId,
+        bareCodeConfirmation,
       });
     } catch (error) {
       setManualCallback((existing) =>
@@ -341,7 +379,6 @@ const OAuth2Fields = ({
       );
       return;
     }
-    const input = current.input;
     manualResolverRef.current = null;
     setManualCallback(null);
     setAuthorizeState((state) =>
@@ -349,7 +386,9 @@ const OAuth2Fields = ({
         ? { ...state, message: 'Completing authorization and requesting tokens…' }
         : state,
     );
-    pending.resolve(input);
+    pending.resolve(
+      bareCodeConfirmation ? { input, bareCodeConfirmation } : input,
+    );
   };
 
   const refreshAccessToken = async () => {
@@ -604,14 +643,15 @@ const OAuth2Fields = ({
       {interactive && manualCallback ? (
         <div className="space-y-2 rounded-md border border-[var(--htk-border-strong)] bg-[var(--htk-surface)] p-3">
           <div className="text-[12px] font-medium text-[var(--htk-text-primary)]">
-            Manual callback
+            {OAUTH2_MANUAL_CALLBACK_COPY.title}
           </div>
           <Hint>
-            Complete consent in the browser. The provider redirects to{' '}
-            <span className="font-mono">{manualCallback.authorization.redirectUri}</span>. Paste
-            the full redirected URL (including the state parameter) below, or just the
-            authorization code, to finish authorization.
+            {OAUTH2_MANUAL_CALLBACK_COPY.instructions.replace(
+              'below.',
+              `below (redirect URI: ${manualCallback.authorization.redirectUri}).`,
+            )}
           </Hint>
+          <Hint>{OAUTH2_MANUAL_CALLBACK_COPY.copyFullUrlHint}</Hint>
           <div className="flex flex-wrap items-center gap-2">
             <Button
               size="sm"
@@ -621,7 +661,7 @@ const OAuth2Fields = ({
                   .catch(() => undefined)
               }
             >
-              Open in browser
+              {OAUTH2_MANUAL_CALLBACK_COPY.openInBrowser}
             </Button>
             <Button
               size="sm"
@@ -631,32 +671,75 @@ const OAuth2Fields = ({
                   .catch(() => undefined)
               }
             >
-              Copy authorization URL
+              {OAUTH2_MANUAL_CALLBACK_COPY.copyAuthorizationUrl}
             </Button>
           </div>
           <TextArea
             value={manualCallback.input}
             onChange={(input) =>
               setManualCallback((current) =>
-                current ? { ...current, input, error: null } : current,
+                current
+                  ? { ...current, input, error: null, bareCodeConfirmed: false }
+                  : current,
               )
             }
             rows={3}
             placeholder={`${manualCallback.authorization.redirectUri}?code=...&state=...`}
             className="text-[11px]"
           />
+          {manualNeedsBareCodeConfirmation ? (
+            <div className="space-y-2 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-bg)] p-2.5">
+              <div className="text-[11px] font-medium text-[var(--htk-text-primary)]">
+                {OAUTH2_MANUAL_CALLBACK_COPY.bareCodeTitle}
+              </div>
+              <Hint>{OAUTH2_MANUAL_CALLBACK_COPY.bareCodeWarning}</Hint>
+              <div className="break-all font-mono text-[10px] text-[var(--htk-text-secondary)]">
+                {OAUTH2_MANUAL_CALLBACK_COPY.bareCodeStateLabel}:{' '}
+                {manualCallback.authorization.state}
+              </div>
+              <label className="flex items-start gap-2 text-[11px] text-[var(--htk-text-primary)]">
+                <input
+                  type="checkbox"
+                  checked={manualCallback.bareCodeConfirmed}
+                  onChange={(event) =>
+                    setManualCallback((current) =>
+                      current
+                        ? {
+                            ...current,
+                            bareCodeConfirmed: event.target.checked,
+                            error: null,
+                          }
+                        : current,
+                    )
+                  }
+                  className="mt-0.5 accent-[var(--htk-signal)]"
+                />
+                <span>
+                  <span className="font-medium">
+                    {OAUTH2_MANUAL_CALLBACK_COPY.bareCodeCheckbox}
+                  </span>{' '}
+                  —{' '}
+                  {OAUTH2_MANUAL_CALLBACK_COPY.bareCodeBindState(
+                    manualCallback.authorization.state,
+                  )}
+                </span>
+              </label>
+            </div>
+          ) : null}
           {manualCallback.error ? <Notice tone="danger">{manualCallback.error}</Notice> : null}
           <div className="flex flex-wrap items-center gap-2">
             <Button
               size="sm"
               variant="signal"
               onClick={submitManualCallback}
-              disabled={!manualCallback.input.trim()}
+              disabled={!manualCanSubmit}
             >
-              Complete authorization
+              {manualNeedsBareCodeConfirmation
+                ? OAUTH2_MANUAL_CALLBACK_COPY.bareCodeSubmit
+                : OAUTH2_MANUAL_CALLBACK_COPY.complete}
             </Button>
             <Button size="sm" variant="danger" onClick={cancelAuthorize}>
-              Cancel
+              {OAUTH2_MANUAL_CALLBACK_COPY.cancel}
             </Button>
           </div>
         </div>
