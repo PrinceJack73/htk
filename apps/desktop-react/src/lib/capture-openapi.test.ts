@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { OpenApiContract, parseYamlSubset } from './capture-openapi';
+import { OpenApiContract, parseOpenApiYaml, parseYamlSubset } from './capture-openapi';
 import { decodeProtoToString, parseProtoSchema } from './capture-proto';
 
 const spec = JSON.stringify({
@@ -37,14 +37,51 @@ const spec = JSON.stringify({
 });
 
 describe('OpenAPI contract validation', () => {
-  it('parses YAML subsets', () => {
-    const parsed = parseYamlSubset(
-      ['openapi: 3.0.0', 'info:', '  title: Test', 'paths:', '  /x:', '    get:', '      responses:', "        '200':", '          description: ok'].join(
-        '\n',
-      ),
+  it('parses YAML documents with anchors, merge keys, block scalars and flow collections', () => {
+    const parsed = parseOpenApiYaml(
+      [
+        '# leading comment',
+        'openapi: 3.0.3',
+        'info:',
+        '  title: Test # trailing comment',
+        'base: &base',
+        '  type: object',
+        '  required: [id]',
+        '  properties:',
+        '    id: { type: integer }',
+        'merged:',
+        '  <<: *base',
+        '  description: "value # not a comment"',
+        'quoted:',
+        '  "quoted key": [1, 2, { nested: true }]',
+        "  'single key': ok",
+        'literal: |-',
+        '  line one',
+        '  line two',
+        'folded: >',
+        '  hello',
+        '  world',
+      ].join('\n'),
     ) as Record<string, unknown>;
-    expect(parsed.openapi).toBe('3.0.0');
+    expect(parsed.openapi).toBe('3.0.3');
     expect((parsed.info as Record<string, unknown>).title).toBe('Test');
+    const merged = parsed.merged as Record<string, unknown>;
+    expect(merged.type).toBe('object');
+    expect(merged.required).toEqual(['id']);
+    expect(merged.description).toBe('value # not a comment');
+    expect(merged.properties).toEqual({ id: { type: 'integer' } });
+    expect((parsed.quoted as Record<string, unknown>)['quoted key']).toEqual([
+      1,
+      2,
+      { nested: true },
+    ]);
+    expect((parsed.quoted as Record<string, unknown>)['single key']).toBe('ok');
+    expect(parsed.literal).toBe('line one\nline two');
+    expect(parsed.folded).toBe('hello world\n');
+    expect(parseYamlSubset('a:\n  - x\n  - y\nb: true\n')).toEqual({
+      a: ['x', 'y'],
+      b: true,
+    });
   });
 
   it('validates a documented YAML OpenAPI document with parameters', () => {
@@ -136,6 +173,108 @@ describe('OpenAPI contract validation', () => {
     expect(() => OpenApiContract.parse('')).toThrow('empty');
     expect(() => OpenApiContract.parse('{"swagger":"2.0"}')).toThrow('Not an OpenAPI 3');
     expect(() => OpenApiContract.parse('{bad json')).toThrow('not valid JSON');
+  });
+});
+
+describe('OpenAPI YAML full parser', () => {
+  it('validates realistic OpenAPI 3 YAML with anchors, multiline text and quoted keys', () => {
+    const yaml = `---
+# Real-world-like OpenAPI document
+openapi: 3.0.3
+info:
+  title: "Orders API: v2"
+  version: "2.0.0"
+  description: >-
+    Multi-line description
+    with a folded paragraph.
+servers:
+  - url: https://api.test/v1 # production base path
+    description: Production
+components:
+  parameters:
+    IdParam: &idParam
+      name: id
+      in: path
+      required: true
+      schema:
+        type: integer
+  schemas:
+    Order: &order
+      type: object
+      required:
+        - id
+        - status
+      properties:
+        id:
+          type: integer
+        status:
+          type: string
+          enum:
+            - pending
+            - paid
+        metadata:
+          type: object
+          additionalProperties: true
+paths:
+  "/orders/{id}":
+    parameters:
+      - *idParam
+    get:
+      summary: |
+        Fetch an order
+        by id
+      parameters:
+        - name: expand
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                <<: *order
+                description: Order response
+`;
+    const contract = OpenApiContract.parse(yaml);
+    expect(contract.title).toBe('Orders API: v2');
+    expect(contract.version).toBe('3.0.3');
+    const ok = contract.validate({
+      method: 'GET',
+      url: 'https://api.test/v1/orders/7?expand=items',
+      status: 200,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/json; charset=utf-8' }],
+      responseBody: '{"id":7,"status":"paid","metadata":{"source":"web"}}',
+    });
+    expect(ok.matched).toBe(true);
+    expect(ok.operation).toBe('GET /orders/{id}');
+    expect(ok.clean).toBe(true);
+    const missing = contract.validate({
+      method: 'GET',
+      url: 'https://api.test/v1/orders/7',
+      status: 200,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+      responseBody: '{"id":"wrong","status":"lost"}',
+    });
+    const titles = missing.findings.map((finding) => finding.title);
+    expect(titles).toContain('Missing required query parameter');
+    expect(titles).toContain('Unexpected type');
+    expect(titles).toContain('Value not in enum');
+  });
+
+  it('reports clear errors for invalid YAML documents', () => {
+    expect(() =>
+      OpenApiContract.parse('openapi: 3.0.3\ninfo:\n  title: "unterminated\n'),
+    ).toThrow(/not valid YAML/);
+    expect(() => OpenApiContract.parse('openapi: 3.0.3\npaths: [unclosed\n')).toThrow(
+      /not valid YAML/,
+    );
+    expect(() =>
+      OpenApiContract.parse('openapi: 3.0.3\ninfo: {}\n---\nopenapi: 3.0.3\ninfo: {}\n'),
+    ).toThrow(/not valid YAML/);
+    expect(() => parseOpenApiYaml('a: &a [*a]')).toThrow();
   });
 });
 

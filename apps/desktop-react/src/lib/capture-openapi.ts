@@ -1,8 +1,10 @@
 /**
  * Lightweight OpenAPI 3 contract checks for a captured exchange.
- * Ported from Flutter openapi_contract.dart, with a compact YAML subset parser
- * so OpenAPI YAML documents work without adding a runtime dependency.
+ * Ported from Flutter openapi_contract.dart. YAML documents are decoded with
+ * the full `yaml` package (anchors/aliases, merge keys, block scalars, flow
+ * collections and comments) shared with the OpenAPI importer.
  */
+import { parseDocument } from 'yaml';
 import type { Header } from '@shared/contract';
 
 export type ContractSeverity = 'info' | 'warning' | 'error';
@@ -49,236 +51,60 @@ function text(value: unknown): string {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal YAML parser (maps, sequences, scalars, flow collections)
+// YAML document parsing
 // ---------------------------------------------------------------------------
 
-interface YamlLine {
-  indent: number;
-  content: string;
+const MAX_YAML_ALIASES = 500;
+
+/**
+ * Decode a YAML document with the full YAML 1.2 parser. Merge keys (`<<`) are
+ * resolved, anchors/aliases are expanded with a defensive alias cap, and parse
+ * errors include useful line/column context.
+ */
+export function parseOpenApiYaml(source: string): unknown {
+  const document = parseDocument(source, {
+    merge: true,
+    prettyErrors: true,
+    strict: false,
+  });
+  if (document.errors.length > 0) {
+    const first = document.errors[0];
+    const message = first.message.trim();
+    throw new Error(message || 'Invalid YAML document.');
+  }
+  let decoded: unknown;
+  try {
+    decoded = document.toJS({ maxAliasCount: MAX_YAML_ALIASES });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(message || 'Could not decode the YAML document.');
+  }
+  assertAcyclicYamlValue(decoded, new Set());
+  return decoded;
 }
 
-function stripYamlComment(line: string): string {
-  let quote: string | null = null;
-  for (let i = 0; i < line.length; i += 1) {
-    const char = line[i];
-    if (quote) {
-      if (char === '\\' && quote === '"') {
-        i += 1;
-        continue;
-      }
-      if (char === quote) quote = null;
-      continue;
-    }
-    if (char === '"' || char === "'") {
-      quote = char;
-      continue;
-    }
-    if (char === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
-      return line.slice(0, i).trimEnd();
-    }
+function assertAcyclicYamlValue(value: unknown, stack: Set<object>): void {
+  if (!value || typeof value !== 'object') return;
+  if (stack.has(value)) {
+    throw new Error('Recursive YAML alias detected.');
   }
-  return line.trimEnd();
+  stack.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (const item of value) assertAcyclicYamlValue(item, stack);
+    } else {
+      for (const item of Object.values(value as Record<string, unknown>)) {
+        assertAcyclicYamlValue(item, stack);
+      }
+    }
+  } finally {
+    stack.delete(value);
+  }
 }
 
-function splitKey(content: string): { key: string; rest: string } | null {
-  let quote: string | null = null;
-  for (let i = 0; i < content.length; i += 1) {
-    const char = content[i];
-    if (quote) {
-      if (char === '\\' && quote === '"') {
-        i += 1;
-        continue;
-      }
-      if (char === quote) quote = null;
-      continue;
-    }
-    if (char === '"' || char === "'") {
-      quote = char;
-      continue;
-    }
-    if (char === ':' && (i + 1 === content.length || /\s/.test(content[i + 1]))) {
-      let key = content.slice(0, i).trim();
-      if (
-        (key.startsWith('"') && key.endsWith('"')) ||
-        (key.startsWith("'") && key.endsWith("'"))
-      ) {
-        key = key.slice(1, -1);
-      }
-      return { key, rest: content.slice(i + 1).trim() };
-    }
-  }
-  return null;
-}
-
-function parseYamlScalar(raw: string): unknown {
-  const value = raw.trim();
-  if (value === '') return null;
-  if (value === 'null' || value === '~') return null;
-  if (value === 'true') return true;
-  if (value === 'false') return false;
-  if (
-    (value.startsWith('"') && value.endsWith('"')) ||
-    (value.startsWith("'") && value.endsWith("'"))
-  ) {
-    const inner = value.slice(1, -1);
-    if (value.startsWith('"')) {
-      try {
-        return JSON.parse(value);
-      } catch {
-        return inner;
-      }
-    }
-    return inner.replace(/''/g, "'");
-  }
-  if (value.startsWith('{') || value.startsWith('[')) {
-    try {
-      return JSON.parse(value);
-    } catch {
-      // fall through to a simple flow parser
-    }
-    if (value.startsWith('[') && value.endsWith(']')) {
-      return splitFlow(value.slice(1, -1)).map(parseYamlScalar);
-    }
-    if (value.startsWith('{') && value.endsWith('}')) {
-      const result: JsonMap = {};
-      for (const part of splitFlow(value.slice(1, -1))) {
-        const pair = splitKey(part);
-        if (!pair) continue;
-        result[pair.key] = parseYamlScalar(pair.rest);
-      }
-      return result;
-    }
-  }
-  if (/^[-+]?\d+$/.test(value)) return Number.parseInt(value, 10);
-  if (/^[-+]?\d*\.\d+$/.test(value)) return Number.parseFloat(value);
-  return value;
-}
-
-function splitFlow(value: string): string[] {
-  const parts: string[] = [];
-  let quote: string | null = null;
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < value.length; i += 1) {
-    const char = value[i];
-    if (quote) {
-      if (char === quote) quote = null;
-      continue;
-    }
-    if (char === '"' || char === "'") quote = char;
-    else if (char === '[' || char === '{') depth += 1;
-    else if (char === ']' || char === '}') depth -= 1;
-    else if (char === ',' && depth === 0) {
-      parts.push(value.slice(start, i).trim());
-      start = i + 1;
-    }
-  }
-  const last = value.slice(start).trim();
-  if (last) parts.push(last);
-  return parts;
-}
-
+/** @deprecated Use parseOpenApiYaml. Kept as an alias for older callers. */
 export function parseYamlSubset(source: string): unknown {
-  const lines: YamlLine[] = [];
-  for (const raw of source.replace(/\r\n?/g, '\n').split('\n')) {
-    const withoutComment = stripYamlComment(raw);
-    if (!withoutComment.trim()) continue;
-    const trimmed = withoutComment.trim();
-    if (trimmed === '---' || trimmed === '...') continue;
-    const indent = withoutComment.length - withoutComment.trimStart().length;
-    lines.push({ indent, content: trimmed });
-  }
-  if (lines.length === 0) return null;
-  let index = 0;
-
-  const parseBlock = (indent: number): unknown => {
-    if (index >= lines.length) return null;
-    if (lines[index].content === '-' || lines[index].content.startsWith('- ')) {
-      return parseSequence(indent);
-    }
-    return parseMapping(indent);
-  };
-
-  const parseNestedValue = (parentIndent: number): unknown => {
-    if (index < lines.length && lines[index].indent > parentIndent) {
-      return parseBlock(lines[index].indent);
-    }
-    return null;
-  };
-
-  const parseMapping = (indent: number): JsonMap => {
-    const result: JsonMap = {};
-    while (index < lines.length) {
-      const line = lines[index];
-      if (line.indent !== indent) break;
-      if (line.content === '-' || line.content.startsWith('- ')) break;
-      const pair = splitKey(line.content);
-      if (!pair) throw new Error(`Invalid YAML line: ${line.content}`);
-      index += 1;
-      if (pair.rest === '|' || pair.rest === '>') {
-        const parts: string[] = [];
-        while (index < lines.length && lines[index].indent > indent) {
-          parts.push(lines[index].content);
-          index += 1;
-        }
-        result[pair.key] = pair.rest === '>' ? parts.join(' ') : parts.join('\n');
-      } else if (pair.rest === '') {
-        result[pair.key] = parseNestedValue(indent);
-      } else {
-        result[pair.key] = parseYamlScalar(pair.rest);
-      }
-    }
-    return result;
-  };
-
-  const parseSequence = (indent: number): unknown[] => {
-    const result: unknown[] = [];
-    while (index < lines.length) {
-      const line = lines[index];
-      if (line.indent !== indent) break;
-      if (!(line.content === '-' || line.content.startsWith('- '))) break;
-      const rest = line.content === '-' ? '' : line.content.slice(1).trimStart();
-      index += 1;
-      if (!rest) {
-        result.push(parseNestedValue(indent));
-        continue;
-      }
-      const pair = splitKey(rest);
-      if (!pair) {
-        result.push(parseYamlScalar(rest));
-        continue;
-      }
-      // A sequence item that starts a mapping, e.g. `- name: limit`.
-      const item: JsonMap = {};
-      const keyIndent = line.indent + 2;
-      if (pair.rest === '') {
-        if (index < lines.length && lines[index].indent > keyIndent) {
-          item[pair.key] = parseBlock(lines[index].indent);
-        } else {
-          item[pair.key] = null;
-        }
-      } else {
-        item[pair.key] = parseYamlScalar(pair.rest);
-      }
-      // Remaining keys of the same item are indented at least keyIndent.
-      while (index < lines.length && lines[index].indent >= keyIndent) {
-        if (
-          lines[index].indent === keyIndent &&
-          !(lines[index].content === '-' || lines[index].content.startsWith('- '))
-        ) {
-          const extra = parseMapping(keyIndent);
-          Object.assign(item, extra);
-          break;
-        }
-        break;
-      }
-      result.push(item);
-    }
-    return result;
-  };
-
-  const root = parseBlock(lines[0].indent);
-  return root;
+  return parseOpenApiYaml(source);
 }
 
 // ---------------------------------------------------------------------------
@@ -372,7 +198,7 @@ export class OpenApiContract {
       }
     } else {
       try {
-        decoded = parseYamlSubset(trimmed);
+        decoded = parseOpenApiYaml(trimmed);
       } catch (error) {
         throw new Error(`OpenAPI document is not valid YAML: ${describe(error)}`);
       }

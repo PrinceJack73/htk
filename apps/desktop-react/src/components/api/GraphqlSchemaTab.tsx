@@ -253,8 +253,9 @@ export function GraphqlSchemaTab({ workspace }: { workspace: ApiWorkspace }) {
 
       <div className="text-[11px] leading-[1.4] text-[var(--htk-text-tertiary)]">
         An attached schema document is a live reference: a URL travels with the request, while a
-        local file stays on this machine. With no document attached, the schema is fetched from the
-        request URL using its headers and auth.
+        local file stays on this machine. Schema URLs and introspection use the request's current
+        headers, auth and variables; if a schema URL is a GraphQL endpoint, introspection is tried
+        as a fallback. With no document attached, the schema is introspected from the request URL.
       </div>
     </div>
   );

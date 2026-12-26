@@ -11,6 +11,7 @@ import {
   buildSnippet,
   type SnippetFormat,
 } from '@/lib/api/snippets';
+import { buildGraphqlWirePayload } from '@/lib/api/graphql';
 import { CodeEditor } from '@/components/htk/CodeEditor';
 import { cn } from '@/lib/utils';
 import { Button, Label, Modal } from './ui';
@@ -93,17 +94,7 @@ export function SnippetsDialog({
       bodyText = resolve(body.base64);
       ensureHeader('Content-Type', 'application/octet-stream');
     } else if (body.mode === 'graphql') {
-      let variables: unknown = {};
-      try {
-        variables = JSON.parse(resolve(body.graphqlVariables) || '{}');
-      } catch {
-        variables = {};
-      }
-      const payload: Record<string, unknown> = {
-        query: resolve(body.text),
-        variables,
-      };
-      if (body.operationName.trim()) payload.operationName = body.operationName.trim();
+      const payload = buildGraphqlWirePayload(body, resolve);
       bodyText = JSON.stringify(payload, null, 2);
       ensureHeader('Content-Type', 'application/json');
     } else if (body.mode === 'multipart') {

@@ -9,9 +9,10 @@ import {
 } from 'lucide-react';
 import type { ApiWorkspace } from '@/lib/use-api';
 import {
-  effectiveGraphqlOperationName,
-  parseGraphqlOperations,
+  formatGraphqlVariables,
+  graphqlVariablesError,
   persistedQueryIdError,
+  resolveGraphqlOperationSelection,
   schemaRootType,
   schemaToMonacoPayload,
   schemaTypeCount,
@@ -26,6 +27,7 @@ import { configureMonaco } from '@/lib/monaco-env';
 import { cn } from '@/lib/utils';
 import { Button, IconButton, Input, Label } from './ui';
 import { Switch } from '@/components/motion/switch';
+import { GraphqlSubscriptionPanel } from './GraphqlSubscriptionPanel';
 
 let graphqlLanguageRegistered = false;
 
@@ -65,17 +67,6 @@ function ensureGraphqlLanguage() {
   });
   graphqlLanguageRegistered = true;
   return m;
-}
-
-function invalidJson(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed) return false;
-  try {
-    JSON.parse(trimmed);
-    return false;
-  } catch {
-    return true;
-  }
 }
 
 function namedType(reference: string): string {
@@ -435,8 +426,11 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
   const operationName = request?.body.operationName ?? '';
   const persistedId = request?.body.persistedQueryId ?? '';
   const schema = workspace.graphqlSchema;
-  const operations = useMemo(() => parseGraphqlOperations(query), [query]);
-  const selectedOperation = operationName || effectiveGraphqlOperationName(query, operationName);
+  const selection = useMemo(
+    () => resolveGraphqlOperationSelection(query, operationName),
+    [query, operationName],
+  );
+  const operations = selection.operations;
   const validation = useMemo(
     () =>
       validateGraphqlQuery({
@@ -447,18 +441,18 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
     [query, operationName, schema],
   );
   const findings = validation.findings;
-  const variablesInvalid = invalidJson(variablesText);
+  const variablesError = graphqlVariablesError(variablesText);
   const persistedError = persistedQueryIdError(persistedId);
-  const defaultSelected = useMemo(() => {
-    if (operationName) {
-      const found = operations.find((op) => op.name === operationName);
-      if (found) return found;
-    }
-    return operations.find((op) => op.name) ?? operations[0] ?? null;
-  }, [operations, operationName]);
-  const selectedIsMissing =
-    !!operationName && !operations.some((op) => op.name === operationName);
-  const displayed = defaultSelected;
+  const selectedIsMissing = selection.missing;
+  const displayed = selection.operation;
+  const operationButtonLabel = displayed
+    ? displayed.label ||
+      `${displayed.type} ${displayed.name ?? '(anonymous)'}`
+    : selection.missing
+      ? `Missing operation "${operationName}"`
+      : selection.ambiguous
+        ? `Choose operation (${operations.length})`
+        : null;
 
   useEffect(() => {
     const m = ensureGraphqlLanguage();
@@ -568,7 +562,7 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
           </Button>
         </div>
         <div className="mt-1 flex h-7 shrink-0 items-center gap-1.5">
-          {displayed ? (
+          {operations.length > 0 && operationButtonLabel ? (
             <>
               <button
                 type="button"
@@ -576,14 +570,15 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
                 className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-2 text-left text-[12px] text-[var(--htk-text-primary)] outline-none hover:bg-[var(--htk-raised)]"
               >
                 <span className="min-w-0 flex-1 truncate">
-                  {displayed.label ||
-                    `${displayed.type} ${displayed.name ?? '(anonymous)'}`}
+                  {operationButtonLabel}
                 </span>
                 <ChevronDown size={11} className="text-[var(--htk-text-tertiary)]" />
               </button>
-              <span className="rounded border border-[color-mix(in_srgb,var(--htk-signal)_32%,transparent)] bg-[var(--htk-signal-dim)] px-1.5 py-0.5 font-mono text-[9px] uppercase text-[var(--htk-signal)]">
-                {displayed.type}
-              </span>
+              {displayed ? (
+                <span className="rounded border border-[color-mix(in_srgb,var(--htk-signal)_32%,transparent)] bg-[var(--htk-signal-dim)] px-1.5 py-0.5 font-mono text-[9px] uppercase text-[var(--htk-signal)]">
+                  {displayed.type}
+                </span>
+              ) : null}
             </>
           ) : null}
         </div>
@@ -592,7 +587,7 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
             <span className="text-[var(--htk-warn)]">
               Selected operation "{operationName}" is not declared in this query.
             </span>
-          ) : operations.length > 1 && !operationName ? (
+          ) : selection.ambiguous ? (
             <span className="text-[var(--htk-warn)]">
               Multiple operations — choose one to validate and send.
             </span>
@@ -631,11 +626,26 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
         </div>
         <div className="mt-2 flex h-[18px] shrink-0 items-center gap-2">
           <Label>Variables</Label>
-          {variablesInvalid ? (
-            <span className="ml-auto truncate text-[11px] text-[var(--htk-warn)]">
-              Invalid JSON — {'{}'} will be sent
+          {variablesError ? (
+            <span
+              className="ml-auto min-w-0 truncate text-[11px] text-[var(--htk-danger)]"
+              title={variablesError}
+            >
+              Invalid JSON — fix before sending: {variablesError}
             </span>
           ) : null}
+          <Button
+            size="xs"
+            variant="quiet"
+            disabled={!variablesText.trim() || !!variablesError}
+            className={cn(variablesError ? '' : 'ml-auto')}
+            onClick={() => {
+              const result = formatGraphqlVariables(variablesText);
+              if (!result.error) updateBody({ graphqlVariables: result.formatted });
+            }}
+          >
+            Format JSON
+          </Button>
         </div>
         <div className="mt-1 flex min-h-[86px] flex-[2] flex-col overflow-hidden rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)]">
           <CodeEditor
@@ -666,7 +676,13 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
             {persistedError}
           </div>
         ) : null}
-        {operationMenuOpen && displayed ? (
+        {displayed?.type === 'subscription' ? (
+          <GraphqlSubscriptionPanel
+            key={`${request.id}:${displayed.index}`}
+            workspace={workspace}
+          />
+        ) : null}
+        {operationMenuOpen && operations.length > 0 ? (
           <div className="absolute left-2 right-2 top-[78px] z-30 max-h-[150px] overflow-auto rounded-md border border-[var(--htk-border-strong)] bg-[var(--htk-overlay)] p-1 shadow-xl">
             {operations.map((operation, index) => (
               <button
@@ -677,8 +693,8 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
                   updateBody({ operationName: operation.name ?? '' });
                 }}
                 className={cn(
-                  'flex h-6 w-full items-center rounded px-2 text-left text-[12px] outline-none',
-                  operation.name === displayed.name
+                  'flex h-6 w-full items-center gap-2 rounded px-2 text-left text-[12px] outline-none',
+                  displayed?.index === operation.index
                     ? 'bg-[var(--htk-signal-dim)] text-[var(--htk-signal)]'
                     : 'text-[var(--htk-text-primary)] hover:bg-[var(--htk-raised)]',
                 )}
@@ -686,6 +702,9 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
                 <span className="truncate">
                   {operation.label ||
                     `${operation.type} ${operation.name ?? '(anonymous)'}`}
+                </span>
+                <span className="ml-auto shrink-0 font-mono text-[9px] uppercase text-[var(--htk-text-tertiary)]">
+                  {operation.type}
                 </span>
               </button>
             ))}
@@ -733,7 +752,15 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
             {schema ? (
               <SchemaExplorer
                 schema={schema}
-                onReplaceQuery={(generated) => updateBody({ text: generated })}
+                onReplaceQuery={(generated) =>
+                  updateBody({
+                    text: generated,
+                    operationName: resolveGraphqlOperationSelection(
+                      generated,
+                      '',
+                    ).operationName,
+                  })
+                }
               />
             ) : !workspace.graphqlSchemaLoading ? (
               <div className="flex flex-1 items-center justify-center p-3 text-center text-[11px] leading-[1.4] text-[var(--htk-text-tertiary)]">

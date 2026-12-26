@@ -3781,6 +3781,45 @@ export function useApiWorkspace(connected: boolean) {
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
         throw new Error('Enter a valid GraphQL schema URL (http or https).');
       }
+      // Fetch schema URLs with the saved request's headers and auth (including
+      // resolved variables and signing/session headers), just like
+      // introspection, so private schema endpoints work.
+      const headers: Record<string, string> = {};
+      try {
+        const probe: RequestModel = {
+          ...request,
+          method: 'GET',
+          url: url.trim(),
+          params: [],
+          body: {
+            ...request.body,
+            mode: 'none',
+            text: '',
+            base64: '',
+            graphqlVariables: '',
+            operationName: '',
+            persistedQueryId: '',
+          },
+          tests: [],
+          extract: [],
+        };
+        const built = await buildDocumentForRequest(collection, probe, {
+          reportWarnings: false,
+        });
+        if (!built.skipped && Array.isArray(built.document['headers'])) {
+          for (const rawHeader of built.document['headers'] as unknown[]) {
+            if (!rawHeader || typeof rawHeader !== 'object') continue;
+            const entry = rawHeader as Record<string, unknown>;
+            const name = typeof entry['name'] === 'string' ? entry['name'].trim() : '';
+            const value =
+              typeof entry['value'] === 'string' ? entry['value'] : String(entry['value'] ?? '');
+            if (name) headers[name] = value;
+          }
+        }
+      } catch {
+        // Fall back to an unauthenticated GET if the pre-request build fails;
+        // the GET/introspection pair below still reports a useful error.
+      }
       let documentError: string | null = null;
       try {
         const response: HttpResponseData = await window.htk.http.request({
@@ -3789,6 +3828,7 @@ export function useApiWorkspace(connected: boolean) {
           headers: {
             Accept:
               'application/graphql-response+json, application/graphql, application/json, text/plain, */*',
+            ...headers,
           },
           timeoutMs: 10000,
         });
@@ -3807,12 +3847,13 @@ export function useApiWorkspace(connected: boolean) {
       try {
         return await introspectGraphqlSchema(request, collection, url.trim());
       } catch (err) {
+        const suffix = documentError ? ` (schema download: ${documentError})` : '';
         throw new Error(
-          `That URL did not return a schema document, and introspecting it failed: ${describe(err)}`,
+          `That URL did not return a schema document${suffix}, and introspecting it failed: ${describe(err)}`,
         );
       }
     },
-    [introspectGraphqlSchema],
+    [buildDocumentForRequest, introspectGraphqlSchema],
   );
 
   const loadGraphqlSchemaFor = useCallback(

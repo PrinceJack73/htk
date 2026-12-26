@@ -44,6 +44,9 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
 - [ ] **3c. Conditional breakpoints** — deferred: needs daemon/core condition
   support (status class, latency, header) before the desktop can pause on them.
 - [x] **4. OpenAPI contract validation** — implemented 2026-12-01.
+  The capture contract dialog decodes YAML with the full `yaml` package
+  (anchors/aliases, merge keys, block scalars, flow collections and clear
+  line/column errors), matching API import/export.
   JSON/YAML spec loader, path/method matching, required parameters, media
   types and JSON-schema body checks in the Contract dialog.
 - [x] **5a. Mock responses from captures** — implemented 2026-12-01.
@@ -90,6 +93,13 @@ Effort: **S** ≈ days, **M** ≈ 1–2 weeks, **L** ≈ several weeks.
   Query-aware selection parsing walks response data against the fetched schema
   for nested objects/lists, scalars, enums, nullability and fragments, with
   path-based findings and caps.
+- [x] **GraphQL depth parity** — implemented 2026-12-26.
+  Operation selection enforces `operationName` for multi-operation documents;
+  variables validate as a JSON object with formatting; schema URL fetches use
+  the request's headers/auth; response summaries show structured error codes,
+  paths, locations and extensions; persisted-query payloads match snippets;
+  subscriptions run over WebSocket (`graphql-transport-ws` with legacy
+  `graphql-ws` fallback) with resolved headers/auth and variables.
 - [x] **gRPC `.proto` import + schema-aware decoding** — implemented 2026-12-01.
   Paste a `.proto` (or a path) and choose the root message; field names, scalar
   types, enums, nested messages, maps and packed repeated fields decode in gRPC
