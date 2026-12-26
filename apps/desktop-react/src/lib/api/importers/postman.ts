@@ -3,6 +3,8 @@ import {
   parseAuth,
   parseBody,
   parseKeyValues,
+  parseMqttSubscriptions,
+  parseSocketIoEvents,
   parseWebSocketMessages,
   splitUrlQuery,
   mergeUrlParams,
@@ -35,9 +37,11 @@ import {
   asMap,
   asString,
   bodyGraphql,
+  bodyMqtt,
   bodyMultipart,
   bodyNone,
   bodyRaw,
+  bodySocketIo,
   bodyWebsocket,
   emptyMultipartField,
   ensureHeader,
@@ -48,6 +52,7 @@ import {
   makeNewIdSafe,
 } from './common';
 import { parseWebSocketSubprotocols } from '../websocket';
+import { normalizeSocketIoVersion } from '@shared/socketio-protocol';
 
 export const POSTMAN_COLLECTION_SCHEMA =
   'https://schema.getpostman.com/json/collection/v2.1.0/collection.json';
@@ -277,16 +282,41 @@ function parsePostmanRequest(
     if (parsed && parsed.key) headers.push(parsed);
   }
   const protocolHint = asString(map['protocol']).trim().toLowerCase();
-  const websocket =
-    /^wss?:\/\//i.test(url.trim()) ||
-    protocolHint === 'websocket' ||
-    protocolHint === 'ws' ||
-    protocolHint === 'wss';
-  const body = parsePostmanBody(
-    map['body'],
-    websocket ? headers.map((header) => ({ ...header })) : headers,
-    warnings,
+  const protocolExtension = asMap(map['_htk_protocol']);
+  const mqttExtension = asMap(map['_htk_mqtt'] ?? protocolExtension['mqtt']);
+  const socketioExtension = asMap(
+    map['_htk_socketio'] ?? protocolExtension['socketio'],
   );
+  const rawBodyMap = asMap(map['body']);
+  const bodyModeHint = asString(rawBodyMap['mode']).trim().toLowerCase();
+  const mqtt =
+    protocolHint === 'mqtt' ||
+    protocolHint === 'mqtts' ||
+    /^mqtts?:\/\//i.test(url.trim()) ||
+    Object.keys(mqttExtension).length > 0 ||
+    bodyModeHint === 'mqtt';
+  const socketio =
+    !mqtt &&
+    (protocolHint === 'socketio' ||
+      protocolHint === 'socket.io' ||
+      protocolHint === 'socket_io' ||
+      Object.keys(socketioExtension).length > 0 ||
+      bodyModeHint === 'socketio');
+  const websocket =
+    !mqtt &&
+    !socketio &&
+    (/^wss?:\/\//i.test(url.trim()) ||
+      protocolHint === 'websocket' ||
+      protocolHint === 'ws' ||
+      protocolHint === 'wss');
+  const body =
+    mqtt || socketio
+      ? bodyNone()
+      : parsePostmanBody(
+          map['body'],
+          websocket ? headers.map((header) => ({ ...header })) : headers,
+          warnings,
+        );
   const auth =
     map['auth'] == null
       ? { ...collectionAuth }
@@ -301,6 +331,136 @@ function parsePostmanRequest(
   }
   if (typeof map['timeout'] === 'number') {
     settings.timeoutMs = Math.max(1, Math.min(600000, Math.trunc(map['timeout'])));
+  }
+  if (mqtt) {
+    const mergedUrl = mergeUrlParams(url, params);
+    url = mergedUrl;
+    params = [];
+    const publish = asMap(mqttExtension['publish'] ?? mqttExtension['message']);
+    const rawBodyText = asString(rawBodyMap['raw']);
+    const keepaliveRaw = Number(
+      mqttExtension['keepalive'] ?? mqttExtension['keepAlive'] ?? 60,
+    );
+    const keepalive = Number.isFinite(keepaliveRaw)
+      ? Math.min(65535, Math.max(0, Math.trunc(keepaliveRaw)))
+      : 60;
+    const qosRaw = Number(
+      mqttExtension['publishQos'] ??
+        mqttExtension['publish_qos'] ??
+        publish['qos'] ??
+        0,
+    );
+    const publishQos = qosRaw === 1 || qosRaw === 2 ? qosRaw : 0;
+    const timeoutRaw = Number(mqttExtension['timeoutMs']);
+    if (Number.isFinite(timeoutRaw) && timeoutRaw > 0) {
+      settings.timeoutMs = Math.min(600000, Math.max(1, Math.trunc(timeoutRaw)));
+    }
+    if (typeof mqttExtension['verifyTls'] === 'boolean') {
+      settings.verifyTls = mqttExtension['verifyTls'];
+    }
+    return makeImportedRequest({
+      name: name || fallbackRequestName(url),
+      method,
+      url,
+      headers,
+      params,
+      body: bodyMqtt({
+        clientId: asString(mqttExtension['clientId'] ?? mqttExtension['client_id']),
+        username: asString(mqttExtension['username'] ?? mqttExtension['user']),
+        password: asString(mqttExtension['password'] ?? mqttExtension['pass']),
+        keepalive,
+        cleanSession: asBool(
+          mqttExtension['cleanSession'] ?? mqttExtension['clean_session'],
+          true,
+        ),
+        subscriptions: parseMqttSubscriptions(
+          mqttExtension['subscriptions'] ?? mqttExtension['topics'],
+        ),
+        publishTopic: asString(
+          mqttExtension['publishTopic'] ??
+            mqttExtension['publish_topic'] ??
+            publish['topic'] ??
+            mqttExtension['topic'],
+        ),
+        publishPayload: asString(
+          mqttExtension['publishPayload'] ??
+            mqttExtension['publish_payload'] ??
+            publish['payload'] ??
+            publish['message'] ??
+            (rawBodyText || ''),
+        ),
+        publishQos,
+        publishRetain: asBool(
+          mqttExtension['publishRetain'] ??
+            mqttExtension['publish_retain'] ??
+            publish['retain'],
+          false,
+        ),
+      }),
+      settings,
+      auth,
+    });
+  }
+  if (socketio) {
+    const mergedUrl = mergeUrlParams(url, params);
+    url = mergedUrl;
+    params = [];
+    const rawNamespaces = socketioExtension['namespaces'];
+    const namespaces = Array.isArray(rawNamespaces)
+      ? rawNamespaces.map((entry) => asString(entry).trim()).filter(Boolean).join(', ')
+      : asString(rawNamespaces).trim() || '/';
+    const rawAuth = socketioExtension['auth'];
+    const authText =
+      rawAuth == null
+        ? ''
+        : typeof rawAuth === 'string'
+          ? rawAuth
+          : (() => {
+              try {
+                return JSON.stringify(rawAuth);
+              } catch {
+                return '';
+              }
+            })();
+    const rawBodyText = asString(rawBodyMap['raw']);
+    const timeoutRaw = Number(socketioExtension['timeoutMs']);
+    if (Number.isFinite(timeoutRaw) && timeoutRaw > 0) {
+      settings.timeoutMs = Math.min(600000, Math.max(1, Math.trunc(timeoutRaw)));
+    }
+    if (typeof socketioExtension['verifyTls'] === 'boolean') {
+      settings.verifyTls = socketioExtension['verifyTls'];
+    }
+    return makeImportedRequest({
+      name: name || fallbackRequestName(url),
+      method,
+      url,
+      headers,
+      params,
+      body: bodySocketIo({
+        version: normalizeSocketIoVersion(socketioExtension['version']),
+        namespaces,
+        auth: authText,
+        eventNamespace:
+          asString(
+            socketioExtension['eventNamespace'] ??
+              socketioExtension['event_namespace'],
+          ).trim() || '/',
+        eventName: asString(
+          socketioExtension['eventName'] ?? socketioExtension['event_name'],
+        ),
+        eventArgs:
+          asString(
+            socketioExtension['eventArgs'] ??
+              socketioExtension['event_args'] ??
+              (rawBodyText.trim().startsWith('[') ? rawBodyText : '[]'),
+          ) || '[]',
+        events: parseSocketIoEvents(
+          socketioExtension['events'] ?? socketioExtension['savedEvents'],
+        ),
+      }),
+      settings,
+      auth,
+    });
   }
   if (websocket) {
     const mergedUrl = mergeUrlParams(url, params);
@@ -1186,6 +1346,7 @@ function exportAuth(auth: ApiAuthModel) {
 function exportBody(request: RequestModel) {
   const body = request.body;
   if (body.mode === 'none') return null;
+  if (body.mode === 'socketio' || body.mode === 'mqtt') return null;
   if (body.mode === 'websocket') {
     if (!body.text && !body.base64) return null;
     return {
@@ -1348,6 +1509,51 @@ function exportRequest(request: RequestModel) {
     })),
     url,
   };
+  if (request.body.mode === 'socketio') {
+    const body = request.body;
+    result['protocol'] = 'socketio';
+    result['_htk_socketio'] = {
+      version: body.socketioVersion,
+      namespaces: body.socketioNamespaces,
+      auth: body.socketioAuth,
+      eventNamespace: body.socketioEventNamespace,
+      eventName: body.socketioEventName,
+      eventArgs: body.socketioEventArgs,
+      events: body.socketioEvents.map((event) => ({
+        id: event.id,
+        name: event.name,
+        event: event.event,
+        args: event.args,
+        namespace: event.namespace,
+        ack: event.ack,
+      })),
+      timeoutMs: request.settings.timeoutMs,
+      verifyTls: request.settings.verifyTls,
+    };
+  }
+  if (request.body.mode === 'mqtt') {
+    const body = request.body;
+    result['protocol'] = 'mqtt';
+    result['_htk_mqtt'] = {
+      clientId: body.mqttClientId,
+      username: body.mqttUsername,
+      password: body.mqttPassword,
+      keepalive: body.mqttKeepalive,
+      cleanSession: body.mqttCleanSession,
+      subscriptions: body.mqttSubscriptions.map((subscription) => ({
+        id: subscription.id,
+        topic: subscription.topic,
+        qos: subscription.qos,
+        enabled: subscription.enabled,
+      })),
+      publishTopic: body.mqttPublishTopic,
+      publishPayload: body.mqttPublishPayload,
+      publishQos: body.mqttPublishQos,
+      publishRetain: body.mqttPublishRetain,
+      timeoutMs: request.settings.timeoutMs,
+      verifyTls: request.settings.verifyTls,
+    };
+  }
   if (request.body.mode === 'websocket') {
     const isWebsocket = request.body;
     const protocols = parseWebSocketSubprotocols(isWebsocket.websocketSubprotocols);

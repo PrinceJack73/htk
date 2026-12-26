@@ -1,4 +1,5 @@
-import type { ApiCollectionDocument } from '@shared/contract';
+import type { ApiCollectionDocument, MqttQos, SocketIoVersion } from '@shared/contract';
+import { normalizeSocketIoVersion } from '@shared/socketio-protocol';
 import {
   apiBuildVariableScope,
   type ApiVariableScope,
@@ -46,7 +47,9 @@ export type BodyMode =
   | 'multipart'
   | 'graphql'
   | 'grpc'
-  | 'websocket';
+  | 'websocket'
+  | 'socketio'
+  | 'mqtt';
 export type RawBodyType = 'text' | 'html' | 'json' | 'xml' | 'javascript';
 export const RAW_BODY_TYPES: RawBodyType[] = ['text', 'html', 'json', 'xml', 'javascript'];
 export const RAW_BODY_CONTENT_TYPES: Record<RawBodyType, string> = {
@@ -72,6 +75,23 @@ export interface WebSocketMessageModel {
   kind: WebSocketMessageKind;
   /** UTF-8 text for `text`, base64 bytes for `binary`. */
   payload: string;
+}
+
+export interface SocketIoEventModel {
+  id: string;
+  name: string;
+  event: string;
+  /** JSON array text for the event arguments. */
+  args: string;
+  namespace: string;
+  ack: boolean;
+}
+
+export interface MqttSubscriptionModel {
+  id: string;
+  topic: string;
+  qos: MqttQos;
+  enabled: boolean;
 }
 
 export interface MultipartFieldModel {
@@ -105,6 +125,26 @@ export interface RequestBodyModel {
   websocketSubprotocols: string;
   /** Saved outgoing WebSocket message presets persisted with the request. */
   websocketMessages: WebSocketMessageModel[];
+  socketioVersion: SocketIoVersion;
+  /** Comma or newline separated Socket.IO namespaces (default `/`). */
+  socketioNamespaces: string;
+  /** JSON object text sent as the Socket.IO auth payload. */
+  socketioAuth: string;
+  socketioEventNamespace: string;
+  socketioEventName: string;
+  /** JSON array text for the composer arguments. */
+  socketioEventArgs: string;
+  socketioEvents: SocketIoEventModel[];
+  mqttClientId: string;
+  mqttUsername: string;
+  mqttPassword: string;
+  mqttKeepalive: number;
+  mqttCleanSession: boolean;
+  mqttSubscriptions: MqttSubscriptionModel[];
+  mqttPublishTopic: string;
+  mqttPublishPayload: string;
+  mqttPublishQos: MqttQos;
+  mqttPublishRetain: boolean;
 }
 
 export interface RequestSettingsModel {
@@ -1599,6 +1639,113 @@ function websocketMessageToRaw(message: WebSocketMessageModel): JsonMap {
   };
 }
 
+function parseSocketIoNamespacesValue(raw: unknown): string {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((entry) => str(entry).trim())
+      .filter(Boolean)
+      .join(', ');
+  }
+  return str(raw).trim() || '/';
+}
+
+function parseSocketIoEvent(rawValue: unknown, index: number): SocketIoEventModel | null {
+  if (typeof rawValue === 'string') {
+    const event = rawValue.trim();
+    if (!event) return null;
+    return {
+      id: newId('sioe'),
+      name: event,
+      event,
+      args: '[]',
+      namespace: '/',
+      ack: false,
+    };
+  }
+  const raw = map(rawValue);
+  if (Object.keys(raw).length === 0) return null;
+  const event = str(raw.event ?? raw.eventName ?? raw.name).trim();
+  if (!event) return null;
+  const argsRaw = raw.args ?? raw.arguments ?? raw.payload;
+  let args = '[]';
+  if (typeof argsRaw === 'string') {
+    args = argsRaw.trim() || '[]';
+  } else if (argsRaw != null) {
+    try {
+      args = JSON.stringify(argsRaw);
+    } catch {
+      args = '[]';
+    }
+  }
+  return {
+    id: str(raw.id) || newId('sioe'),
+    name: str(raw.name).trim() || event,
+    event,
+    args,
+    namespace: str(raw.namespace).trim() || '/',
+    ack: bool(raw.ack ?? raw.withAck ?? raw.requiresAck, false),
+  };
+}
+
+export function parseSocketIoEvents(raw: unknown): SocketIoEventModel[] {
+  return list(raw)
+    .map((entry, index) => parseSocketIoEvent(entry, index))
+    .filter((entry): entry is SocketIoEventModel => entry !== null);
+}
+
+function socketIoEventToRaw(event: SocketIoEventModel): JsonMap {
+  return {
+    id: event.id,
+    name: event.name,
+    event: event.event,
+    args: event.args,
+    namespace: event.namespace,
+    ack: event.ack,
+  };
+}
+
+function parseMqttQos(raw: unknown, fallback: MqttQos = 0): MqttQos {
+  const parser = (value: unknown): MqttQos | null => {
+    const numeric = typeof value === 'number' ? value : Number(str(value).trim());
+    if (numeric === 0 || numeric === 1 || numeric === 2) return numeric;
+    return null;
+  };
+  return parser(raw) ?? fallback;
+}
+
+function parseMqttSubscription(rawValue: unknown): MqttSubscriptionModel | null {
+  if (typeof rawValue === 'string') {
+    const topic = rawValue.trim();
+    if (!topic) return null;
+    return { id: newId('mqtts'), topic, qos: 0, enabled: true };
+  }
+  const raw = map(rawValue);
+  if (Object.keys(raw).length === 0) return null;
+  const topic = str(raw.topic ?? raw.filter).trim();
+  if (!topic) return null;
+  return {
+    id: str(raw.id) || newId('mqtts'),
+    topic,
+    qos: parseMqttQos(raw.qos, 0),
+    enabled: bool(raw.enabled ?? raw.isEnabled, true),
+  };
+}
+
+export function parseMqttSubscriptions(raw: unknown): MqttSubscriptionModel[] {
+  return list(raw)
+    .map(parseMqttSubscription)
+    .filter((entry): entry is MqttSubscriptionModel => entry !== null);
+}
+
+function mqttSubscriptionToRaw(subscription: MqttSubscriptionModel): JsonMap {
+  return {
+    id: subscription.id,
+    topic: subscription.topic,
+    qos: subscription.qos,
+    enabled: subscription.enabled,
+  };
+}
+
 export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyModel {
   const raw = map(rawValue);
   const modeText = str(raw.mode).toLowerCase();
@@ -1629,6 +1776,14 @@ export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyMo
       break;
     case 'websocket':
       mode = 'websocket';
+      break;
+    case 'socketio':
+    case 'socket.io':
+    case 'socket_io':
+      mode = 'socketio';
+      break;
+    case 'mqtt':
+      mode = 'mqtt';
       break;
     default:
       warnings?.push(`Unsupported body mode "${modeText}"; kept as raw.`);
@@ -1714,6 +1869,60 @@ export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyMo
     websocketMessages: parseWebSocketMessages(
       raw.websocket_messages ?? raw.websocketMessages,
     ),
+    socketioVersion: normalizeSocketIoVersion(
+      raw.socketio_version ?? raw.socketioVersion,
+    ),
+    socketioNamespaces: parseSocketIoNamespacesValue(
+      raw.socketio_namespaces ?? raw.socketioNamespaces,
+    ),
+    socketioAuth: (() => {
+      const value = raw.socketio_auth ?? raw.socketioAuth;
+      if (value == null) return '';
+      if (typeof value === 'string') return value;
+      try {
+        return JSON.stringify(value);
+      } catch {
+        return '';
+      }
+    })(),
+    socketioEventNamespace:
+      str(raw.socketio_event_namespace ?? raw.socketioEventNamespace).trim() || '/',
+    socketioEventName: str(
+      raw.socketio_event_name ?? raw.socketioEventName,
+    ),
+    socketioEventArgs: str(
+      raw.socketio_event_args ?? raw.socketioEventArgs,
+      '[]',
+    ) || '[]',
+    socketioEvents: parseSocketIoEvents(
+      raw.socketio_events ?? raw.socketioEvents,
+    ),
+    mqttClientId: str(raw.mqtt_client_id ?? raw.mqttClientId),
+    mqttUsername: str(raw.mqtt_username ?? raw.mqttUsername),
+    mqttPassword: str(raw.mqtt_password ?? raw.mqttPassword),
+    mqttKeepalive: Math.min(
+      65535,
+      Math.max(0, int(raw.mqtt_keepalive ?? raw.mqttKeepalive, 60)),
+    ),
+    mqttCleanSession: bool(
+      raw.mqtt_clean_session ?? raw.mqttCleanSession,
+      true,
+    ),
+    mqttSubscriptions: parseMqttSubscriptions(
+      raw.mqtt_subscriptions ?? raw.mqttSubscriptions,
+    ),
+    mqttPublishTopic: str(raw.mqtt_publish_topic ?? raw.mqttPublishTopic),
+    mqttPublishPayload: str(
+      raw.mqtt_publish_payload ?? raw.mqttPublishPayload,
+    ),
+    mqttPublishQos: parseMqttQos(
+      raw.mqtt_publish_qos ?? raw.mqttPublishQos,
+      0,
+    ),
+    mqttPublishRetain: bool(
+      raw.mqtt_publish_retain ?? raw.mqttPublishRetain,
+      false,
+    ),
   };
 }
 
@@ -1733,6 +1942,56 @@ function bodyToRaw(body: RequestBodyModel, previous: unknown): JsonMap {
   delete prev['grpc_transport'];
   delete prev['websocket_subprotocols'];
   delete prev['websocket_messages'];
+  delete prev['socketio_version'];
+  delete prev['socketio_namespaces'];
+  delete prev['socketio_auth'];
+  delete prev['socketio_event_namespace'];
+  delete prev['socketio_event_name'];
+  delete prev['socketio_event_args'];
+  delete prev['socketio_events'];
+  delete prev['mqtt_client_id'];
+  delete prev['mqtt_username'];
+  delete prev['mqtt_password'];
+  delete prev['mqtt_keepalive'];
+  delete prev['mqtt_clean_session'];
+  delete prev['mqtt_subscriptions'];
+  delete prev['mqtt_publish_topic'];
+  delete prev['mqtt_publish_payload'];
+  delete prev['mqtt_publish_qos'];
+  delete prev['mqtt_publish_retain'];
+  if (body.mode === 'socketio') {
+    return {
+      ...prev,
+      mode: 'socketio',
+      text: body.text,
+      base64: body.base64,
+      socketio_version: body.socketioVersion,
+      socketio_namespaces: body.socketioNamespaces,
+      socketio_auth: body.socketioAuth,
+      socketio_event_namespace: body.socketioEventNamespace,
+      socketio_event_name: body.socketioEventName,
+      socketio_event_args: body.socketioEventArgs,
+      socketio_events: body.socketioEvents.map(socketIoEventToRaw),
+    };
+  }
+  if (body.mode === 'mqtt') {
+    return {
+      ...prev,
+      mode: 'mqtt',
+      text: body.text,
+      base64: body.base64,
+      mqtt_client_id: body.mqttClientId,
+      mqtt_username: body.mqttUsername,
+      mqtt_password: body.mqttPassword,
+      mqtt_keepalive: body.mqttKeepalive,
+      mqtt_clean_session: body.mqttCleanSession,
+      mqtt_subscriptions: body.mqttSubscriptions.map(mqttSubscriptionToRaw),
+      mqtt_publish_topic: body.mqttPublishTopic,
+      mqtt_publish_payload: body.mqttPublishPayload,
+      mqtt_publish_qos: body.mqttPublishQos,
+      mqtt_publish_retain: body.mqttPublishRetain,
+    };
+  }
   if (body.mode === 'websocket') {
     return {
       ...prev,
@@ -2448,6 +2707,8 @@ export function makeNewRequest(
     graphql?: boolean;
     grpc?: boolean;
     websocket?: boolean;
+    socketio?: boolean;
+    mqtt?: boolean;
     method?: string;
     url?: string;
   },
@@ -2455,6 +2716,8 @@ export function makeNewRequest(
   const graphql = options?.graphql ?? false;
   const grpc = options?.grpc ?? false;
   const websocket = options?.websocket ?? false;
+  const socketio = options?.socketio ?? false;
+  const mqtt = options?.mqtt ?? false;
   return {
     kind: 'request',
     id: newId('req'),
@@ -2464,7 +2727,17 @@ export function makeNewRequest(
     headers: [],
     params: [],
     body: {
-      mode: websocket ? 'websocket' : grpc ? 'grpc' : graphql ? 'graphql' : 'none',
+      mode: socketio
+        ? 'socketio'
+        : mqtt
+          ? 'mqtt'
+          : websocket
+            ? 'websocket'
+            : grpc
+              ? 'grpc'
+              : graphql
+                ? 'graphql'
+                : 'none',
       rawType: 'text',
       text: grpc ? '{}' : graphql ? 'query MyQuery {\n  \n}' : '',
       base64: '',
@@ -2481,6 +2754,23 @@ export function makeNewRequest(
       grpcTransport: 'auto',
       websocketSubprotocols: '',
       websocketMessages: [],
+      socketioVersion: 'v4',
+      socketioNamespaces: '/',
+      socketioAuth: '',
+      socketioEventNamespace: '/',
+      socketioEventName: '',
+      socketioEventArgs: '[]',
+      socketioEvents: [],
+      mqttClientId: '',
+      mqttUsername: '',
+      mqttPassword: '',
+      mqttKeepalive: 60,
+      mqttCleanSession: true,
+      mqttSubscriptions: [],
+      mqttPublishTopic: '',
+      mqttPublishPayload: '',
+      mqttPublishQos: 0,
+      mqttPublishRetain: false,
     },
     settings: {
       timeoutMs: 30000,
@@ -2524,8 +2814,16 @@ export function addRequestToCollection(
   parentFolderId?: string | null,
   grpc = false,
   websocket = false,
+  socketio = false,
+  mqtt = false,
 ): { collection: CollectionModel; request: RequestModel } {
-  const request = makeNewRequest(name, { graphql, grpc, websocket });
+  const request = makeNewRequest(name, {
+    graphql,
+    grpc,
+    websocket,
+    socketio,
+    mqtt,
+  });
   return {
     collection: addItemToCollection(collection, request, parentFolderId),
     request,
@@ -2605,6 +2903,33 @@ export interface BuiltSendDocument {
 }
 
 function bodyWireJson(body: RequestBodyModel): JsonMap {
+  if (body.mode === 'socketio') {
+    return {
+      mode: 'socketio',
+      socketio_version: body.socketioVersion,
+      socketio_namespaces: body.socketioNamespaces,
+      socketio_auth: body.socketioAuth,
+      socketio_event_namespace: body.socketioEventNamespace,
+      socketio_event_name: body.socketioEventName,
+      socketio_event_args: body.socketioEventArgs,
+      socketio_events: body.socketioEvents.map(socketIoEventToRaw),
+    };
+  }
+  if (body.mode === 'mqtt') {
+    return {
+      mode: 'mqtt',
+      mqtt_client_id: body.mqttClientId,
+      mqtt_username: body.mqttUsername,
+      mqtt_password: body.mqttPassword,
+      mqtt_keepalive: body.mqttKeepalive,
+      mqtt_clean_session: body.mqttCleanSession,
+      mqtt_subscriptions: body.mqttSubscriptions.map(mqttSubscriptionToRaw),
+      mqtt_publish_topic: body.mqttPublishTopic,
+      mqtt_publish_payload: body.mqttPublishPayload,
+      mqtt_publish_qos: body.mqttPublishQos,
+      mqtt_publish_retain: body.mqttPublishRetain,
+    };
+  }
   if (body.mode === 'websocket') {
     return { mode: 'websocket', text: body.text, base64: '' };
   }
@@ -2685,7 +3010,13 @@ export function requestAutoHeaders(
   collectionAuth?: ApiAuthModel | null,
   oauthToken?: string | null,
 ): AutoRequestHeader[] {
-  if (request.body.mode === 'websocket') return [];
+  if (
+    request.body.mode === 'websocket' ||
+    request.body.mode === 'socketio' ||
+    request.body.mode === 'mqtt'
+  ) {
+    return [];
+  }
   const explicit = new Set(
     request.headers
       .filter((header) => header.enabled && header.key.trim() !== '')
@@ -2798,6 +3129,12 @@ export function validateRequestForSend(request: RequestModel): string | null {
   if (body.mode === 'websocket') {
     return 'WebSocket requests connect and send from the WebSocket request workspace.';
   }
+  if (body.mode === 'socketio') {
+    return 'Socket.IO requests connect and emit from the Socket.IO request workspace.';
+  }
+  if (body.mode === 'mqtt') {
+    return 'MQTT requests connect, subscribe and publish from the MQTT request workspace.';
+  }
   if (body.mode === 'multipart') {
     const enabled = body.multipart.filter(
       (field) => field.enabled && field.name !== '',
@@ -2851,6 +3188,27 @@ export function resolveRequestStrings(
       name: resolve(message.name),
       payload: resolve(message.payload),
     })),
+    socketioNamespaces: resolve(body.socketioNamespaces),
+    socketioAuth: resolve(body.socketioAuth),
+    socketioEventNamespace: resolve(body.socketioEventNamespace),
+    socketioEventName: resolve(body.socketioEventName),
+    socketioEventArgs: resolve(body.socketioEventArgs),
+    socketioEvents: body.socketioEvents.map((event) => ({
+      ...event,
+      name: resolve(event.name),
+      event: resolve(event.event),
+      args: resolve(event.args),
+      namespace: resolve(event.namespace),
+    })),
+    mqttClientId: resolve(body.mqttClientId),
+    mqttUsername: resolve(body.mqttUsername),
+    mqttPassword: resolve(body.mqttPassword),
+    mqttSubscriptions: body.mqttSubscriptions.map((subscription) => ({
+      ...subscription,
+      topic: resolve(subscription.topic),
+    })),
+    mqttPublishTopic: resolve(body.mqttPublishTopic),
+    mqttPublishPayload: resolve(body.mqttPublishPayload),
     multipart: body.multipart.map((field) => ({
       ...field,
       name: resolve(field.name),

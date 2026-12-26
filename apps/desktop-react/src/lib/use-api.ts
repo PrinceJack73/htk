@@ -1393,6 +1393,99 @@ export function useApiWorkspace(connected: boolean) {
     ],
   );
 
+  const newSocketIoRequest = useCallback(
+    (folderId?: string | null) => {
+      let target = currentSelectedCollection();
+      let key: string;
+      if (!target) {
+        target = newCollectionModel('New collection');
+        key = collectionKey(target);
+        commitCollections((current) => [...current, target as CollectionModel]);
+      } else {
+        key = collectionKey(target);
+      }
+      const { collection: updated, request } = addRequestToCollection(
+        target,
+        'Socket.IO request',
+        false,
+        folderId ?? null,
+        false,
+        false,
+        true,
+      );
+      commitCollections((current) =>
+        current.map((item) => (collectionKey(item) === key ? updated : item)),
+      );
+      setSelectedCollectionKey(key);
+      setSelectedRequestId(request.id);
+      commitExpanded((current) => {
+        const next = new Set(current);
+        next.add(key);
+        if (folderId) next.add(folderId);
+        return next;
+      });
+      markDirty(key, request.id);
+      setResponse(null);
+      setSendError(null);
+      return request;
+    },
+    [
+      commitCollections,
+      commitExpanded,
+      currentSelectedCollection,
+      markDirty,
+      setSelectedCollectionKey,
+      setSelectedRequestId,
+    ],
+  );
+
+  const newMqttRequest = useCallback(
+    (folderId?: string | null) => {
+      let target = currentSelectedCollection();
+      let key: string;
+      if (!target) {
+        target = newCollectionModel('New collection');
+        key = collectionKey(target);
+        commitCollections((current) => [...current, target as CollectionModel]);
+      } else {
+        key = collectionKey(target);
+      }
+      const { collection: updated, request } = addRequestToCollection(
+        target,
+        'MQTT request',
+        false,
+        folderId ?? null,
+        false,
+        false,
+        false,
+        true,
+      );
+      commitCollections((current) =>
+        current.map((item) => (collectionKey(item) === key ? updated : item)),
+      );
+      setSelectedCollectionKey(key);
+      setSelectedRequestId(request.id);
+      commitExpanded((current) => {
+        const next = new Set(current);
+        next.add(key);
+        if (folderId) next.add(folderId);
+        return next;
+      });
+      markDirty(key, request.id);
+      setResponse(null);
+      setSendError(null);
+      return request;
+    },
+    [
+      commitCollections,
+      commitExpanded,
+      currentSelectedCollection,
+      markDirty,
+      setSelectedCollectionKey,
+      setSelectedRequestId,
+    ],
+  );
+
   const addCapturedRequest = useCallback(
     (draft: { method: string; url: string; headers: Header[]; bodyBase64: string }) => {
       let target = currentSelectedCollection();
@@ -2218,6 +2311,16 @@ export function useApiWorkspace(connected: boolean) {
       if (requestInput.body.mode === 'websocket') {
         throw new Error(
           'WebSocket requests connect and send from the WebSocket request workspace, not the HTTP runner.',
+        );
+      }
+      if (requestInput.body.mode === 'socketio') {
+        throw new Error(
+          'Socket.IO requests connect and emit from the Socket.IO request workspace, not the HTTP runner.',
+        );
+      }
+      if (requestInput.body.mode === 'mqtt') {
+        throw new Error(
+          'MQTT requests connect, subscribe and publish from the MQTT request workspace, not the HTTP runner.',
         );
       }
       const report = options?.reportWarnings ?? true;
@@ -3994,6 +4097,24 @@ export function useApiWorkspace(connected: boolean) {
     for (const message of selectedRequest.body.websocketMessages) {
       check(message.payload);
     }
+    check(selectedRequest.body.socketioNamespaces);
+    check(selectedRequest.body.socketioAuth);
+    check(selectedRequest.body.socketioEventNamespace);
+    check(selectedRequest.body.socketioEventName);
+    check(selectedRequest.body.socketioEventArgs);
+    for (const event of selectedRequest.body.socketioEvents) {
+      check(event.event);
+      check(event.args);
+      check(event.namespace);
+    }
+    check(selectedRequest.body.mqttClientId);
+    check(selectedRequest.body.mqttUsername);
+    check(selectedRequest.body.mqttPassword);
+    for (const subscription of selectedRequest.body.mqttSubscriptions) {
+      check(subscription.topic);
+    }
+    check(selectedRequest.body.mqttPublishTopic);
+    check(selectedRequest.body.mqttPublishPayload);
     return [...scope.unresolved].sort();
   }, [selectedRequest, selectedCollection, activeEnvironment, globalsState]);
 
@@ -4052,6 +4173,8 @@ export function useApiWorkspace(connected: boolean) {
     newRequest,
     newGrpcRequest,
     newWebSocketRequest,
+    newSocketIoRequest,
+    newMqttRequest,
     addCapturedRequest,
     newFolder,
     saveSelectedCollection,

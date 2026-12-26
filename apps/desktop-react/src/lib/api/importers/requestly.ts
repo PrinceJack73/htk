@@ -3,6 +3,8 @@ import {
   normalizeKeyValueDataType,
   normalizeRawBodyType,
   parseAuth,
+  parseMqttSubscriptions,
+  parseSocketIoEvents,
   parseWebSocketMessages,
   type ApiAuthModel,
   type ApiItemModel,
@@ -20,9 +22,11 @@ import {
   asString,
   bodyGraphql,
   bodyJson,
+  bodyMqtt,
   bodyMultipart,
   bodyNone,
   bodyRaw,
+  bodySocketIo,
   bodyWebsocket,
   emptyMultipartField,
   ensureHeader,
@@ -31,6 +35,7 @@ import {
   makeImportedRequest,
 } from './common';
 import { parseWebSocketSubprotocols } from '../websocket';
+import { normalizeSocketIoVersion } from '@shared/socketio-protocol';
 import {
   newApiVariable,
   newEnvironment,
@@ -793,6 +798,224 @@ function parseWebsocketApi(
   });
 }
 
+function appendQueryParams(
+  url: string,
+  raw: unknown,
+): string {
+  const queryParams = mappedPairs(raw, false);
+  let result = url;
+  for (const param of queryParams) {
+    if (!param.enabled || !param.key.trim()) continue;
+    const separator = result.includes('?') ? '&' : '?';
+    result += `${separator}${encodeURIComponent(param.key)}=${encodeURIComponent(param.value)}`;
+  }
+  return result;
+}
+
+function parseSocketIoApi(
+  record: Record<string, any>,
+  data: Record<string, any>,
+  _legacy: boolean,
+  warnings: string[],
+): RequestModel {
+  const requestRaw = data['request'];
+  const request =
+    requestRaw && typeof requestRaw === 'object' && !Array.isArray(requestRaw)
+      ? asMap(requestRaw)
+      : data;
+  const headers = mappedPairs(request['headers'], true);
+  let url = applyPathVariables(
+    stringify(request['url']),
+    request['pathVariables'] ?? request['path_variables'],
+  );
+  url = appendQueryParams(url, request['queryParams'] ?? request['query_params']);
+  const rawNamespaces =
+    request['namespaces'] ?? data['namespaces'];
+  const namespaces = Array.isArray(rawNamespaces)
+    ? rawNamespaces.map((entry) => stringify(entry).trim()).filter(Boolean).join(', ')
+    : stringify(rawNamespaces).trim() || '/';
+  const rawAuth =
+    request['authPayload'] ??
+    request['socketioAuth'] ??
+    request['auth_payload'] ??
+    data['authPayload'] ??
+    data['socketioAuth'];
+  const authText =
+    rawAuth == null
+      ? ''
+      : typeof rawAuth === 'string'
+        ? rawAuth
+        : (() => {
+            try {
+              return JSON.stringify(rawAuth);
+            } catch {
+              return '';
+            }
+          })();
+  const events = parseSocketIoEvents(
+    request['events'] ??
+      request['savedEvents'] ??
+      request['messages'] ??
+      data['events'] ??
+      data['savedEvents'],
+  );
+  const settings: Partial<RequestModel['settings']> = {};
+  const timeoutRaw = Number(request['timeoutMs'] ?? data['timeoutMs']);
+  if (Number.isFinite(timeoutRaw) && timeoutRaw > 0) {
+    settings.timeoutMs = Math.min(600000, Math.max(1, Math.trunc(timeoutRaw)));
+  }
+  if (typeof request['verifyTls'] === 'boolean') {
+    settings.verifyTls = request['verifyTls'];
+  }
+  const auth = parseRequestlyAuth(data['auth'] ?? request['auth'], warnings);
+  const scripts = readRequestlyScripts(data, record);
+  const id = stringify(record['id']).trim();
+  return makeImportedRequest({
+    id: id || undefined,
+    name: requestName(stringify(record['name']), url),
+    method: httpMethod(request['method'], 'GET'),
+    url,
+    headers,
+    params: [],
+    body: bodySocketIo({
+      version: normalizeSocketIoVersion(
+        request['version'] ?? data['version'] ?? request['socketioVersion'],
+      ),
+      namespaces,
+      auth: authText,
+      eventNamespace:
+        stringify(
+          request['eventNamespace'] ??
+            request['event_namespace'] ??
+            data['eventNamespace'],
+        ).trim() || '/',
+      eventName: stringify(
+        request['eventName'] ?? request['event_name'] ?? data['eventName'],
+      ),
+      eventArgs:
+        stringify(
+          request['eventArgs'] ??
+            request['event_args'] ??
+            data['eventArgs'] ??
+            stringify(asMap(request['body'])['raw'] ?? '[]'),
+        ) || '[]',
+      events,
+    }),
+    settings,
+    auth,
+    scripts,
+  });
+}
+
+function parseMqttApi(
+  record: Record<string, any>,
+  data: Record<string, any>,
+  _legacy: boolean,
+  warnings: string[],
+): RequestModel {
+  const requestRaw = data['request'];
+  const request =
+    requestRaw && typeof requestRaw === 'object' && !Array.isArray(requestRaw)
+      ? asMap(requestRaw)
+      : data;
+  const headers = mappedPairs(request['headers'], true);
+  let url = applyPathVariables(
+    stringify(
+      request['url'] ??
+        request['brokerUrl'] ??
+        request['broker_url'] ??
+        request['broker'] ??
+        data['url'],
+    ),
+    request['pathVariables'] ?? request['path_variables'],
+  );
+  url = appendQueryParams(url, request['queryParams'] ?? request['query_params']);
+  const publish = asMap(request['publish'] ?? data['publish']);
+  const keepaliveRaw = Number(
+    request['keepalive'] ?? request['keepAlive'] ?? data['keepalive'] ?? 60,
+  );
+  const keepalive = Number.isFinite(keepaliveRaw)
+    ? Math.min(65535, Math.max(0, Math.trunc(keepaliveRaw)))
+    : 60;
+  const qosRaw = Number(
+    request['publishQos'] ??
+      request['publish_qos'] ??
+      publish['qos'] ??
+      data['publishQos'] ??
+      0,
+  );
+  const publishQos = qosRaw === 1 || qosRaw === 2 ? qosRaw : 0;
+  const settings: Partial<RequestModel['settings']> = {};
+  const timeoutRaw = Number(request['timeoutMs'] ?? data['timeoutMs']);
+  if (Number.isFinite(timeoutRaw) && timeoutRaw > 0) {
+    settings.timeoutMs = Math.min(600000, Math.max(1, Math.trunc(timeoutRaw)));
+  }
+  if (typeof request['verifyTls'] === 'boolean') {
+    settings.verifyTls = request['verifyTls'];
+  }
+  const auth = parseRequestlyAuth(data['auth'] ?? request['auth'], warnings);
+  const scripts = readRequestlyScripts(data, record);
+  const id = stringify(record['id']).trim();
+  return makeImportedRequest({
+    id: id || undefined,
+    name: requestName(stringify(record['name']), url),
+    method: httpMethod(request['method'], 'GET'),
+    url,
+    headers,
+    params: [],
+    body: bodyMqtt({
+      clientId: stringify(
+        request['clientId'] ??
+          request['client_id'] ??
+          data['clientId'] ??
+          data['client_id'],
+      ),
+      username: stringify(
+        request['username'] ?? request['user'] ?? data['username'] ?? data['user'],
+      ),
+      password: stringify(
+        request['password'] ?? request['pass'] ?? data['password'] ?? data['pass'],
+      ),
+      keepalive,
+      cleanSession: asBool(
+        request['cleanSession'] ?? request['clean_session'] ?? data['cleanSession'],
+        true,
+      ),
+      subscriptions: parseMqttSubscriptions(
+        request['subscriptions'] ??
+          request['topics'] ??
+          data['subscriptions'] ??
+          data['topics'],
+      ),
+      publishTopic: stringify(
+        request['publishTopic'] ??
+          request['publish_topic'] ??
+          publish['topic'] ??
+          request['topic'] ??
+          data['publishTopic'],
+      ),
+      publishPayload: stringify(
+        request['publishPayload'] ??
+          request['publish_payload'] ??
+          publish['payload'] ??
+          publish['message'] ??
+          data['publishPayload'],
+      ),
+      publishQos,
+      publishRetain: asBool(
+        request['publishRetain'] ??
+          request['publish_retain'] ??
+          publish['retain'] ??
+          data['publishRetain'],
+        false,
+      ),
+    }),
+    settings,
+    auth,
+    scripts,
+  });
+}
+
 function parseGraphqlApi(
   record: Record<string, any>,
   data: Record<string, any>,
@@ -1274,7 +1497,10 @@ export function importRequestly(
     const isHttp = dataType === 'http' || (legacy && !dataType);
     const isGraphql = dataType === 'graphql';
     const isWebsocket = dataType === 'websocket';
-    if (!isHttp && !isGraphql && !isWebsocket) {
+    const isSocketio =
+      dataType === 'socketio' || dataType === 'socket.io' || dataType === 'socket_io';
+    const isMqtt = dataType === 'mqtt';
+    if (!isHttp && !isGraphql && !isWebsocket && !isSocketio && !isMqtt) {
       if (!dataType) malformedRecords++;
       else {
         const label = unsupportedTypeLabel(dataType);
@@ -1287,11 +1513,15 @@ export function importRequestly(
       continue;
     }
     try {
-      const request = isWebsocket
-        ? parseWebsocketApi(record, data, legacy, warnings)
-        : isGraphql
-          ? parseGraphqlApi(record, data, legacy, warnings)
-          : parseHttpApi(record, data, legacy, warnings);
+      const request = isSocketio
+        ? parseSocketIoApi(record, data, legacy, warnings)
+        : isMqtt
+          ? parseMqttApi(record, data, legacy, warnings)
+          : isWebsocket
+            ? parseWebsocketApi(record, data, legacy, warnings)
+            : isGraphql
+              ? parseGraphqlApi(record, data, legacy, warnings)
+              : parseHttpApi(record, data, legacy, warnings);
       acceptedRequests++;
       const targetKey = targetForRecord(record);
       if (targetKey) nodesByKey[targetKey].children.push(request);
@@ -1359,7 +1589,7 @@ export function importRequestly(
   }
   for (const [label, count] of Object.entries(unsupportedTypes)) {
     warnings.push(
-      `${count} Requestly ${label} ${count === 1 ? 'request was' : 'requests were'} skipped: only HTTP, GraphQL and WebSocket requests are supported.`,
+      `${count} Requestly ${label} ${count === 1 ? 'request was' : 'requests were'} skipped: only HTTP, GraphQL, WebSocket, Socket.IO and MQTT requests are supported.`,
     );
   }
   const packages = root['packages'];
@@ -1393,7 +1623,7 @@ export function importRequestly(
   for (const collection of collections) countItems(collection.items);
   if ((collections.length === 0 || requestCount === 0) && environments.length === 0) {
     throw new Error(
-      'The Requestly export contains no importable HTTP, GraphQL or WebSocket requests.',
+      'The Requestly export contains no importable HTTP, GraphQL, WebSocket, Socket.IO or MQTT requests.',
     );
   }
   return { collections, environments, warnings, requestCount };
@@ -1436,6 +1666,7 @@ function requestlyScripts(scripts: ApiScriptsModel): Record<string, unknown> | n
 function encodeRequestlyBody(body: RequestBodyModel, warnings: string[]): Record<string, unknown> | null {
   if (body.mode === 'none') return null;
   if (body.mode === 'graphql') return null;
+  if (body.mode === 'socketio' || body.mode === 'mqtt') return null;
   if (body.mode === 'multipart') {
     return {
       contentType: 'multipart/form-data',
@@ -1483,6 +1714,72 @@ function encodeRequestlyRequest(
     isEnabled: param.enabled,
   }));
   const scripts = requestlyScripts(request.scripts);
+  if (request.body.mode === 'socketio') {
+    const body = request.body;
+    return {
+      type: 'socketio',
+      request: {
+        url: request.url,
+        method: request.method || 'GET',
+        headers,
+        queryParams,
+        version: body.socketioVersion,
+        namespaces: body.socketioNamespaces
+          .split(/[,\n]+/)
+          .map((entry) => entry.trim())
+          .filter(Boolean),
+        authPayload: body.socketioAuth,
+        eventNamespace: body.socketioEventNamespace,
+        eventName: body.socketioEventName,
+        eventArgs: body.socketioEventArgs,
+        events: body.socketioEvents.map((event) => ({
+          id: event.id,
+          name: event.name,
+          event: event.event,
+          args: event.args,
+          namespace: event.namespace,
+          ack: event.ack,
+        })),
+        timeoutMs: request.settings.timeoutMs,
+        verifyTls: request.settings.verifyTls,
+      },
+      auth: requestlyAuth(request.auth, warnings),
+      ...(scripts ? { scripts } : {}),
+    };
+  }
+  if (request.body.mode === 'mqtt') {
+    const body = request.body;
+    return {
+      type: 'mqtt',
+      request: {
+        url: request.url,
+        method: request.method || 'GET',
+        headers,
+        queryParams,
+        clientId: body.mqttClientId,
+        username: body.mqttUsername,
+        password: body.mqttPassword,
+        keepalive: body.mqttKeepalive,
+        cleanSession: body.mqttCleanSession,
+        subscriptions: body.mqttSubscriptions.map((subscription) => ({
+          id: subscription.id,
+          topic: subscription.topic,
+          qos: subscription.qos,
+          isEnabled: subscription.enabled,
+        })),
+        publish: {
+          topic: body.mqttPublishTopic,
+          payload: body.mqttPublishPayload,
+          qos: body.mqttPublishQos,
+          retain: body.mqttPublishRetain,
+        },
+        timeoutMs: request.settings.timeoutMs,
+        verifyTls: request.settings.verifyTls,
+      },
+      auth: requestlyAuth(request.auth, warnings),
+      ...(scripts ? { scripts } : {}),
+    };
+  }
   if (request.body.mode === 'websocket') {
     const body = request.body;
     return {

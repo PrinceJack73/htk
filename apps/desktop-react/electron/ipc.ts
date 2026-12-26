@@ -5,6 +5,9 @@ import type {
   DesktopSettings,
   FileFilter,
   HttpRequestParams,
+  MqttConnectParams,
+  MqttPublishParams,
+  MqttSubscribeParams,
   OAuthLoopbackParams,
   ReplayParams,
   ResolvePausedParams,
@@ -12,6 +15,9 @@ import type {
   SendWsFrameParams,
   SendWsFramesParams,
   SessionExchangesParams,
+  SocketIoAckParams,
+  SocketIoConnectParams,
+  SocketIoEmitParams,
   StreamEventsParams,
   TrayStatus,
   WebSocketConnectParams,
@@ -28,6 +34,8 @@ import {
 import type { HtkGrpcClient } from './grpc';
 import { httpRequest } from './http';
 import { runOAuthLoopbackFlow } from './oauth-loopback';
+import { MqttManager } from './mqtt';
+import { SocketIoManager } from './socketio';
 import { WebSocketManager } from './websocket';
 import { awsCredentials } from './aws';
 import { dataDirectory, describeError } from './paths';
@@ -65,6 +73,24 @@ export function registerIpc(ctx: IpcContext): void {
     if (trackedWsSenders.has(sender)) return;
     trackedWsSenders.add(sender);
     sender.once('destroyed', () => websocketManager.closeSender(sender));
+  };
+  const socketIoManager = new SocketIoManager<WebContents>((sender, event) => {
+    if (!sender.isDestroyed()) sender.send('socketio:event', event);
+  });
+  const trackedSocketIoSenders = new WeakSet<WebContents>();
+  const trackSocketIoSender = (sender: WebContents) => {
+    if (trackedSocketIoSenders.has(sender)) return;
+    trackedSocketIoSenders.add(sender);
+    sender.once('destroyed', () => socketIoManager.closeSender(sender));
+  };
+  const mqttManager = new MqttManager<WebContents>((sender, event) => {
+    if (!sender.isDestroyed()) sender.send('mqtt:event', event);
+  });
+  const trackedMqttSenders = new WeakSet<WebContents>();
+  const trackMqttSender = (sender: WebContents) => {
+    if (trackedMqttSenders.has(sender)) return;
+    trackedMqttSenders.add(sender);
+    sender.once('destroyed', () => mqttManager.closeSender(sender));
   };
 
   // ---------------------------------------------------------------- app / storage
@@ -313,6 +339,38 @@ export function registerIpc(ctx: IpcContext): void {
   );
   ipcMain.handle('ws:close', (_event, connectionId: string) => {
     websocketManager.close(connectionId);
+  });
+  ipcMain.handle(
+    'socketio:connect',
+    (event, params: SocketIoConnectParams) => {
+      trackSocketIoSender(event.sender);
+      return socketIoManager.connect(event.sender, params);
+    },
+  );
+  ipcMain.handle('socketio:emit', (_event, params: SocketIoEmitParams) =>
+    socketIoManager.emit(params),
+  );
+  ipcMain.handle('socketio:ack', (_event, params: SocketIoAckParams) =>
+    socketIoManager.ack(params),
+  );
+  ipcMain.handle('socketio:close', (_event, connectionId: string) => {
+    socketIoManager.close(connectionId);
+  });
+  ipcMain.handle('mqtt:connect', (event, params: MqttConnectParams) => {
+    trackMqttSender(event.sender);
+    return mqttManager.connect(event.sender, params);
+  });
+  ipcMain.handle('mqtt:subscribe', (_event, params: MqttSubscribeParams) =>
+    mqttManager.subscribe(params),
+  );
+  ipcMain.handle('mqtt:publish', (_event, params: MqttPublishParams) =>
+    mqttManager.publish(params),
+  );
+  ipcMain.handle('mqtt:ping', (_event, connectionId: string) =>
+    mqttManager.ping(connectionId),
+  );
+  ipcMain.handle('mqtt:close', (_event, connectionId: string) => {
+    mqttManager.close(connectionId);
   });
   ipcMain.handle('aws:credentials', (_event, profile: string) =>
     awsCredentials(profile),

@@ -592,6 +592,28 @@ export default function App() {
         },
       },
       {
+        id: 'api-new-socketio-request',
+        label: 'New Socket.IO request',
+        group: 'API',
+        keywords: ['socket.io', 'socketio', 'engine.io', 'sio', 'realtime'],
+        icon: Plus,
+        onSelect: () => {
+          setSection('api');
+          api.newSocketIoRequest();
+        },
+      },
+      {
+        id: 'api-new-mqtt-request',
+        label: 'New MQTT request',
+        group: 'API',
+        keywords: ['mqtt', 'broker', 'publish', 'subscribe', 'iot'],
+        icon: Plus,
+        onSelect: () => {
+          setSection('api');
+          api.newMqttRequest();
+        },
+      },
+      {
         id: 'api-save',
         label: 'Save API collection',
         group: 'API',

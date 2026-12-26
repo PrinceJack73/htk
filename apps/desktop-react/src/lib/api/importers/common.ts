@@ -8,11 +8,13 @@ import {
   type ApiItemModel,
   type CollectionModel,
   type KeyValue,
+  type MqttSubscriptionModel,
   type MultipartFieldModel,
   type RawBodyType,
   type RequestBodyModel,
   type RequestModel,
   type RequestSettingsModel,
+  type SocketIoEventModel,
   type WebSocketMessageModel,
 } from '../../api-model';
 
@@ -141,6 +143,23 @@ export function bodyNone(): RequestBodyModel {
     grpcTransport: 'auto',
     websocketSubprotocols: '',
     websocketMessages: [],
+    socketioVersion: 'v4',
+    socketioNamespaces: '/',
+    socketioAuth: '',
+    socketioEventNamespace: '/',
+    socketioEventName: '',
+    socketioEventArgs: '[]',
+    socketioEvents: [],
+    mqttClientId: '',
+    mqttUsername: '',
+    mqttPassword: '',
+    mqttKeepalive: 60,
+    mqttCleanSession: true,
+    mqttSubscriptions: [],
+    mqttPublishTopic: '',
+    mqttPublishPayload: '',
+    mqttPublishQos: 0,
+    mqttPublishRetain: false,
   };
 }
 
@@ -157,6 +176,56 @@ export function bodyWebsocket(init?: {
     base64: init?.base64 ?? '',
     websocketSubprotocols: init?.subprotocols ?? '',
     websocketMessages: init?.messages ?? [],
+  };
+}
+
+export function bodySocketIo(init?: {
+  version?: RequestBodyModel['socketioVersion'];
+  namespaces?: string;
+  auth?: string;
+  eventNamespace?: string;
+  eventName?: string;
+  eventArgs?: string;
+  events?: SocketIoEventModel[];
+}): RequestBodyModel {
+  return {
+    ...bodyNone(),
+    mode: 'socketio',
+    socketioVersion: init?.version ?? 'v4',
+    socketioNamespaces: init?.namespaces ?? '/',
+    socketioAuth: init?.auth ?? '',
+    socketioEventNamespace: init?.eventNamespace ?? '/',
+    socketioEventName: init?.eventName ?? '',
+    socketioEventArgs: init?.eventArgs ?? '[]',
+    socketioEvents: init?.events ?? [],
+  };
+}
+
+export function bodyMqtt(init?: {
+  clientId?: string;
+  username?: string;
+  password?: string;
+  keepalive?: number;
+  cleanSession?: boolean;
+  subscriptions?: MqttSubscriptionModel[];
+  publishTopic?: string;
+  publishPayload?: string;
+  publishQos?: RequestBodyModel['mqttPublishQos'];
+  publishRetain?: boolean;
+}): RequestBodyModel {
+  return {
+    ...bodyNone(),
+    mode: 'mqtt',
+    mqttClientId: init?.clientId ?? '',
+    mqttUsername: init?.username ?? '',
+    mqttPassword: init?.password ?? '',
+    mqttKeepalive: init?.keepalive ?? 60,
+    mqttCleanSession: init?.cleanSession ?? true,
+    mqttSubscriptions: init?.subscriptions ?? [],
+    mqttPublishTopic: init?.publishTopic ?? '',
+    mqttPublishPayload: init?.publishPayload ?? '',
+    mqttPublishQos: init?.publishQos ?? 0,
+    mqttPublishRetain: init?.publishRetain ?? false,
   };
 }
 

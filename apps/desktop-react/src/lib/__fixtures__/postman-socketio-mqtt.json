@@ -1,0 +1,76 @@
+{
+  "info": {
+    "name": "Realtime fixtures",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "Socket.IO chat",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "X-Trace", "value": "abc" },
+          { "key": "Authorization", "value": "Bearer {{token}}" }
+        ],
+        "url": {
+          "raw": "http://localhost:3000/socket.io",
+          "protocol": "http",
+          "host": ["localhost"],
+          "port": "3000",
+          "path": ["socket.io"]
+        },
+        "_htk_socketio": {
+          "version": "v4",
+          "namespaces": "/, /chat",
+          "auth": { "token": "{{token}}" },
+          "eventNamespace": "/chat",
+          "eventName": "message",
+          "eventArgs": "[\"hello\"]",
+          "events": [
+            {
+              "id": "sioe_fixture",
+              "name": "Join room",
+              "event": "join",
+              "args": "[\"general\"]",
+              "namespace": "/chat",
+              "ack": true
+            }
+          ],
+          "timeoutMs": 5000,
+          "verifyTls": false
+        }
+      }
+    },
+    {
+      "name": "MQTT sensors",
+      "request": {
+        "protocol": "mqtt",
+        "method": "GET",
+        "header": [{ "key": "X-Client", "value": "fixture" }],
+        "url": {
+          "raw": "mqtt://broker.local:1883",
+          "protocol": "mqtt",
+          "host": ["broker", "local"],
+          "port": "1883"
+        },
+        "_htk_mqtt": {
+          "clientId": "htk-{{client}}",
+          "username": "sensor-user",
+          "password": "sensor-pass",
+          "keepalive": 30,
+          "cleanSession": false,
+          "subscriptions": [
+            { "topic": "sensors/#", "qos": 1, "enabled": true },
+            { "topic": "ignored/topic", "qos": 0, "enabled": false }
+          ],
+          "publishTopic": "cmd/device",
+          "publishPayload": "{\"on\":true}",
+          "publishQos": 2,
+          "publishRetain": true,
+          "timeoutMs": 4000,
+          "verifyTls": false
+        }
+      }
+    }
+  ]
+}
