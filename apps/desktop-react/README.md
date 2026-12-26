@@ -322,10 +322,20 @@ deferred items.
   libraries with `require()`. Plugin hooks run in a short-lived Blob Worker
   with network APIs disabled and a 5 s timeout where available
   (tests/browser fallback is best-effort, not a hard security boundary).
-- GraphQL subscriptions run over the WebSocket transport (graphql-transport-ws
-  with legacy graphql-ws fallback); GraphQL-over-SSE subscriptions and
-  incremental `@defer`/`@stream` are not implemented, and interactive OAuth2
-  tokens are not auto-refreshed for WebSocket upgrades.
+- **GraphQL subscriptions and incremental delivery**: subscriptions support
+  WebSocket (`graphql-transport-ws` with legacy `graphql-ws` fallback) and
+  GraphQL-over-SSE distinct-connections mode (POST with GET fallback on
+  405/501; multiplexed single-connection SSE is not implemented). Incremental
+  `@defer`/`@stream` responses parse multipart/mixed and SSE patches with
+  progressive UI updates; streamed HTTP/1.1 requests bypass daemon API history
+  and daemon cookie persistence, reject compressed streamed bodies, and long-
+  lived SSE streams rely on explicit disconnect rather than an idle timeout.
+  Interactive OAuth2 tokens are not auto-refreshed for WebSocket upgrades.
+- **Import formats**: gRPCurl commands and SoapUI projects/WSDL 1.1/2.0 import
+  into gRPC and SOAP requests (gRPCurl also exports as a snippet/script).
+  Pasted gRPCurl local files (`-proto`, `-protoset`, cert/`@file` paths) and
+  WSDL/XSD external imports cannot be read offline; schema placeholders and
+  unsupported WS-Security/MTOM/encoded bindings are reported with warnings.
 - **Scripts/visualizer**: partial blocks (`{{#>}}`) and non-inline decorators
   are rejected with clear errors; custom helpers render synchronously.
   Requestly `require()` resolves installed npm packages from the managed
