@@ -24,6 +24,7 @@ import {
   teamRelayUrlProblem,
   type TeamShareSettings,
 } from '@/lib/stores';
+import { APP_VERSION } from '@/lib/app-version';
 import {
   CopyButton,
   DialogButton,
@@ -119,7 +120,7 @@ export function TeamBundleDialog({
   onClose,
   collections,
   selectedCollectionId = null,
-  appVersion = '0.10.x',
+  appVersion = APP_VERSION,
   onImported,
   onCollectionsImported,
   onExport,

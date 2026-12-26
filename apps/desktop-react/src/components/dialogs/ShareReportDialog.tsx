@@ -23,6 +23,7 @@ import {
   StatusLine,
 } from './DialogShell';
 import { cn } from '@/lib/utils';
+import { APP_VERSION } from '@/lib/app-version';
 
 export interface ShareReportDialogProps {
   open?: boolean;
@@ -59,7 +60,7 @@ export function ShareReportDialog({
   report,
   exchange,
   sessionLabel = '',
-  appVersion = '0.10.x',
+  appVersion = APP_VERSION,
   appBuild = 'desktop',
   platform = 'desktop',
   requestBody,

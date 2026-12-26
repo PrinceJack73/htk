@@ -39,6 +39,7 @@ import {
 } from '@/lib/capture-request';
 import type { ContractRequest } from '@/lib/capture-openapi';
 import type { ProtoSchema } from '@/lib/capture-proto';
+import { APP_VERSION } from '@/lib/app-version';
 import { bytesToText } from '@/lib/body-content';
 import { decodeBase64, formatBytes, formatDuration, formatTime, splitUrl, statusTone } from '@/lib/format';
 import type { CaptureWorkspace } from '@/lib/use-capture';
@@ -677,7 +678,7 @@ export function CaptureInspector({
           sessionLabel={workspace.sessionLabel}
           requestBody={dialog.requestBody}
           responseBody={dialog.responseBody ?? (responseBodyTextForOverview || null)}
-          appVersion={appInfo?.version ?? '0.1.0'}
+          appVersion={appInfo?.version ?? APP_VERSION}
           platform={appInfo?.platform ?? 'unknown'}
           onClose={() => setDialog(null)}
         />

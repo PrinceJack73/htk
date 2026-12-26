@@ -1,8 +1,8 @@
 {
   "name": "@htk/desktop-react",
-  "version": "0.1.0",
+  "version": "0.10.30",
   "private": true,
-  "description": "HTK desktop UI — React + Electron migration track",
+  "description": "HTK desktop app — React + Electron",
   "main": "dist-electron/electron/main.js",
   "scripts": {
     "dev": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on tcp:5173 && npm run build:electron && cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5173 electron .\"",
@@ -12,8 +12,13 @@
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.electron.json",
     "start": "npm run build && electron .",
     "preview": "vite preview",
-    "package:mac": "npm run build && electron-builder --mac",
-    "package:win": "npm run build && electron-builder --win",
+    "stage:resources": "node scripts/stage-release-resources.mjs",
+    "package:mac": "npm run build && node scripts/stage-release-resources.mjs --platform mac && electron-builder --mac --publish never",
+    "package:mac:arm64": "npm run build && node scripts/stage-release-resources.mjs --platform mac --arch arm64 && electron-builder --mac --arm64 --publish never",
+    "package:mac:x64": "npm run build && node scripts/stage-release-resources.mjs --platform mac --arch x64 && electron-builder --mac --x64 --publish never",
+    "package:win": "npm run build && node scripts/stage-release-resources.mjs --platform win && electron-builder --win --publish never",
+    "package:win:x64": "npm run build && node scripts/stage-release-resources.mjs --platform win --arch x64 && electron-builder --win --x64 --publish never",
+    "package:linux": "npm run build && node scripts/stage-release-resources.mjs --platform linux && electron-builder --linux --publish never",
     "postinstall": "install-electron",
     "test": "vitest run"
   },
@@ -63,6 +68,8 @@
   "build": {
     "appId": "tools.htk.desktop",
     "productName": "HTK",
+    "artifactName": "htk-${version}-${os}-${arch}.${ext}",
+    "asar": true,
     "directories": {
       "output": "release"
     },
@@ -73,9 +80,38 @@
     ],
     "extraResources": [
       {
-        "from": "../../core/crates/htk-proto/proto/htk.proto",
-        "to": "proto/htk.proto"
+        "from": "release-resources/bin",
+        "to": "bin"
+      },
+      {
+        "from": "release-resources/proto",
+        "to": "proto"
       }
-    ]
+    ],
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.developer-tools",
+      "icon": "build/icon.icns"
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Development",
+      "icon": "build/icons"
+    }
   }
 }

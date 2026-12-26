@@ -1,7 +1,7 @@
 /**
  * Compact .proto parser and schema-aware protobuf wire decoder.
  * Ported from the Flutter proto_schema.dart core (paste/import flow; live
- * reflection is intentionally out of scope for the React build).
+ * gRPC server reflection is not implemented yet).
  */
 
 export class ProtoSchemaError extends Error {}

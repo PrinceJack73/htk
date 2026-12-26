@@ -1,10 +1,10 @@
-# HTK desktop — React + Electron migration track
+# HTK desktop (React + Electron)
 
-This app is the in-progress React/Electron replacement for the Flutter desktop
-UI (`apps/desktop`). It lives side by side with the Flutter app during the
-migration so the shipped release keeps working while each screen is ported.
-
-Branch: `feat/react-desktop-ui`
+Electron desktop app for HTK. It shares the Rust `htk` daemon and protobuf
+contract (`core/crates/htk-proto/proto/htk.proto`) with the Flutter desktop app
+in `apps/desktop`, which remains the shipping `0.10.30` release while this app
+is prepared for cutover. The package version tracks the workspace release
+(`package.json` is `0.10.30`).
 
 ## Stack
 
@@ -16,7 +16,7 @@ Branch: `feat/react-desktop-ui`
   registry) for motion primitives: command palette, tabs, tooltip and theme
   toggle
 - **@grpc/grpc-js + @grpc/proto-loader** in the main process talking to the
-  existing Rust `htk` daemon (`core/crates/htk-proto/proto/htk.proto`)
+  Rust `htk` daemon
 
 ## Architecture
 
@@ -28,28 +28,32 @@ electron/
   grpc.ts        Typed gRPC client (CaptureService) + event normalization
 shared/
   contract.ts    Serializable IPC contract shared by main and renderer
+scripts/
+  stage-release-resources.mjs  Stages + validates bin/htk[.exe] and proto for packaging
 src/
-  App.tsx        44px command bar, 48px rail, 24px status bar, shortcuts
+  App.tsx        Command bar, rail, status bar, shortcuts
   screens/       Capture, API client, Rules, Paused, System, Devices, Settings
   components/    HTK primitives + beUI components under components/motion
-  lib/           API collection model, format/body helpers, capture daemon hooks
+  lib/           API collection/script/auth models, formatting, version helpers
+build/           Installer icons derived from the HTK brand assets
 ```
 
 The renderer never talks to the daemon directly. `window.htk` exposes
-`daemon`, `capture`, `sessions`, `api`, `rules`, `paused`, `app` and `window`
-namespaces. The main process owns:
+`daemon`, `capture`, `sessions`, `api`, `rules`, `paused`, `devices`, `app` and
+`window` namespaces. The main process owns:
 
 - **Daemon lifecycle**: adopts a daemon already listening on `HTK_DAEMON_HOST`
   / `HTK_DAEMON_PORT` (default `127.0.0.1:8090`), otherwise spawns
-  `htk daemon --grpc <host>:<port>` from the bundled path, `HTK_BIN`, dev
-  `core/target/**` builds, or PATH. It only stops a daemon it owns.
+  `htk daemon --grpc <host>:<port>` from the bundled path
+  (`<resources>/bin/htk[.exe]`), `HTK_BIN`, dev `core/target/**` builds, or
+  PATH. It only stops a daemon it owns.
 - **Authentication**: bearer token from `HTK_TOKEN_FILE` or
   `~/.htk/daemon-token`.
 - **gRPC**: unary RPCs plus the long-lived `StreamEvents` subscription, with
   bytes/base64 and camelCase normalization kept at the IPC boundary.
 
 Env overrides: `HTK_BIN`, `HTK_DAEMON_HOST`, `HTK_DAEMON_PORT`,
-`HTK_TOKEN_FILE`, `HTK_PROTO_PATH`.
+`HTK_TOKEN_FILE`, `HTK_PROTO_PATH`, `HTK_DAEMON_LOG`.
 
 ## Run
 
@@ -59,7 +63,7 @@ npm install            # postinstall fetches the Electron runtime
 npm run dev            # Vite dev server + Electron
 # or
 npm run build && npm start
-npm test               # Vitest unit tests (API document/send model)
+npm test               # Vitest unit tests
 npm run typecheck
 ```
 
@@ -70,36 +74,91 @@ The dev script uses the repository's Rust daemon automatically (`HTK_BIN`
 overrides the lookup). `npm run dev:web` serves the renderer in a browser for
 visual work, but `window.htk` is only available inside Electron.
 
-## Current migration slice
+## Packaging
 
-The React/Electron app now covers the full Flutter desktop UI surface:
+Artifacts are built with Electron Builder. `npm run package:*` runs the
+production build, stages the daemon and proto, then invokes Electron Builder
+with `--publish never`.
 
-- **App shell**: command bar, 48px rail, 24px status bar, session controls,
-  command palette (`⌘K`), keyboard shortcuts (`⌘1`–`⌘8`, `⌘F`, `?`),
-  dark/light/system appearance persisted to `~/.htk/ui.json` + desktop settings,
-  tray/menu-bar actions, launch-at-login/menu-bar/close-to-tray settings.
+```sh
+# Build the release daemon for the target platform/arch first, e.g. host mac:
+cd ../.. && cargo build --release --manifest-path core/Cargo.toml --target aarch64-apple-darwin -p htk-cli
+
+cd apps/desktop-react
+npm run package:mac          # host arch: dmg + zip in release/
+npm run package:mac:arm64
+npm run package:mac:x64
+npm run package:win          # host arch: NSIS installer in release/
+npm run package:win:x64
+npm run package:linux        # AppImage
+```
+
+`scripts/stage-release-resources.mjs` resolves the daemon from
+`HTK_DAEMON_BIN`/`HTK_BIN`, `core/target/<rust-triple>/release/htk[.exe]`, or
+the host `core/target/release/htk[.exe]` (host builds only). It validates the
+executable format and architecture (Mach-O/PE/ELF) and fails with the exact
+build command if missing or mismatched. It writes:
+
+```
+release-resources/
+  bin/htk or htk.exe     -> <app resources>/bin/htk[.exe]
+  proto/htk.proto        -> <app resources>/proto/htk.proto
+```
+
+`release-resources/` is gitignored and recreated on every package run. The
+packaged app looks for the daemon at `<resources>/bin/htk[.exe]` and the
+contract at `<resources>/proto/htk.proto`. Signing/notarization credentials
+are not configured or invoked by these scripts; see
+[`RELEASE_CHECKLIST.md`](./RELEASE_CHECKLIST.md) for release validation and
+deferred items.
+
+## Implemented UI surface
+
+- **App shell**: command bar, rail, status bar showing `HTK <version>` sourced
+  from package/app info, session controls, command palette (`⌘K`), keyboard
+  shortcuts (`⌘1`–`⌘8`, `⌘F`, `?`), dark/light/system appearance + accent
+  colour persisted to `~/.htk/ui.json` and desktop settings, tray/menu-bar
+  actions, launch-at-login/menu-bar/close-to-tray settings.
 - **Capture**: sessions manager (start/stop/pause/resume/rename/delete/export
   HAR/import HAR, history paging, jump-to-row), server search + saved views +
-  filters + tag annotations, virtualized rows, inspector Overview/Headers/Body/
-  Frames/Events/Trailers, replay with header/body overrides, editable body via
-  bundled Monaco, WebSocket frame composer/injection, SSE merge/paging,
-  advanced body viewer (JSON tree, HTML/XML preview, forms/multipart, images,
-  gRPC/protobuf/binary), cookie jar, JWT details, snippets, diff, OpenAPI
-  contract, explainer, share report, proto schema.
+  filters + tag annotations, virtualized rows, inspector
+  Overview/Headers/Body/Frames/Events/Trailers, replay with header/body
+  overrides, editable body via bundled Monaco, WebSocket frame
+  composer/injection, SSE merge/paging, advanced body viewer (JSON tree,
+  HTML/XML preview, forms/multipart, images, gRPC/protobuf/binary), cookie
+  jar, JWT details, snippets, diff, OpenAPI contract, explainer, share report,
+  proto schema paste/file import. JSON response bodies render in a collapsible
+  coloured tree with line numbers and fold controls, expanded by default for
+  bodies up to the viewer limits (256 KiB / 200 children per node / depth 64).
 - **API client**: collections/folders CRUD/rename/delete/search, environments
   and globals with secrets, collection sessions/cookies, HTTP/GraphQL/gRPC
-  requests, full builder (typed params with bulk edit/headers/body/multipart/auth/OAuth2/tests/
-  comments/settings/plugins), GraphQL operations/schema explorer/validation/
-  auto-introspection/Monaco completion, saved gRPC requests with unary/server-
-  streaming/client-streaming/bidirectional modes and `.proto` parsing, response pane with GraphQL summary/headers/
-  trailers/body editing/diff/snippets, assertions/extractions runner with
-  data files and JSON/JUnit/SARIF reports, history paging/reopen/clear,
-  Postman/OpenAPI/cURL/Bruno/Insomnia/Requestly/HAR/.http import/export,
-  encrypted team bundles.
-- **Rules / Paused / Mocks**: structured rules editor + raw JSON mode + import/
-  export + match tester + pause conditions, breakpoints with edit-before-
-  continue and auto-resume when conditions do not match, mock library overlay
-  and rule application, mock from selected capture.
+  requests (gRPC unary, server-streaming, client-streaming and bidirectional
+  streaming with saved frames and `.proto` schemas), full builder (typed params
+  with bulk edit, headers with bulk edit/auto headers, body modes/multipart/raw
+  content types, auth, OAuth 2, pre-request/post-response scripts, tests,
+  comments, settings, plugins), GraphQL operations/schema explorer/validation/
+  auto-introspection/Monaco completion, response pane with GraphQL
+  summary/headers/trailers/body editing/JSON response tree/diff/snippets,
+  assertions/extractions runner with CSV/JSON data files and JUnit/SARIF
+  reports, history paging/reopen/clear, Postman/OpenAPI/cURL/Bruno/Insomnia/
+  Requestly/HAR/.http import/export, encrypted team bundles.
+- **Authorization**: `Inherit`, `None`, collection session, Basic, Bearer, JWT
+  Bearer (HS/RSA/ECDSA/PSS signing), API key, OAuth 2.0 (client credentials,
+  authorization code, PKCE, implicit, password, refresh token, manual token),
+  OAuth 1.0, Digest, NTLM, Hawk, AWS Signature v4 (including profile
+  credentials from `~/.aws/credentials`), Akamai EdgeGrid, ASAP and custom
+  header auth, with automatic auth headers shown in the request preview.
+- **Scripts**: pre-request and post-response JavaScript at collection, folder
+  and request scope, inherited collection → folder → request. Exposes
+  Postman `pm`/`postman` and Requestly `rq` compatible facades (variables,
+  request/response mutation, tests/expectations, `sendRequest`, dynamic
+  variables, console capture), a 15 s timeout, `nextRequest` and skip support.
+  Scripts run in the renderer with `require()` unavailable and are not a
+  security boundary for untrusted code.
+- **Rules / Paused / Mocks**: structured rules editor + raw JSON mode +
+  import/export + match tester + pause conditions, breakpoints with
+  edit-before-continue and auto-resume when conditions do not match, mock
+  library overlay and rule application, mock from selected capture.
 - **System / Devices / Settings / Plugins**: native macOS/Windows system proxy
   and CA trust toggles, daemon lifecycle/status, remote access + pairing QR/
   link + device revocation, daemon settings, team relay/AI assist settings,
@@ -109,13 +168,23 @@ The React/Electron app now covers the full Flutter desktop UI surface:
   OpenAPI contract validation, exchange explainer, proto schema parser,
   redacted share reports and encrypted team bundles.
 
-Platform/limitation notes:
+## Known limitations
 
-- gRPC reflection is not wired yet (`.proto` paste/file import is supported).
-- OpenAPI YAML uses a compact YAML subset parser in the capture dialog; API
-  import uses the `yaml` package.
-- Installer/DMG/NSIS packaging with bundled `htk`/`htk.exe` is still the next
-  release-engineering step; `npm run package:mac|win` scaffolding exists.
+- **gRPC server reflection** is not implemented yet. Capture protobuf decoding
+  uses pasted/opened `.proto` files, and the API client's saved gRPC requests
+  use `.proto` schemas; live reflection target lookup remains deferred.
+- **API scripts** run in the renderer with a timeout but no worker sandbox;
+  treat scripts from third-party collections as code you chose to run. Plugin
+  hooks run in a short-lived Blob Worker with network APIs disabled and a 5 s
+  timeout where available (tests/browser fallback is best-effort, not a hard
+  security boundary).
+- OpenAPI YAML in the capture contract dialog uses a compact YAML subset
+  parser; API import/export uses the full `yaml` package.
+- Installers are unsigned by default: no paid code signing, notarization or
+  publishing is performed by the packaging scripts. Auto-update is not wired
+  (no `electron-updater`); updates are manual installs for now. macOS universal
+  packaging and Linux artifact validation remain deferred; build per-arch
+  packages for now.
 
 ## beUI components
 

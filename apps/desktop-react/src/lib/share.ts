@@ -7,6 +7,7 @@
  * verification) and are shared by the dialogs and unit tests.
  */
 import type { Header } from '@shared/contract';
+import { APP_VERSION } from './app-version';
 
 export type HeaderMap = Record<string, string>;
 export type HeaderInput = Header[] | HeaderMap | undefined | null;
@@ -498,7 +499,7 @@ export function buildShareReport(options: ShareReportOptions): ShareReportDocume
   const normalized = normalizeExchange(options.exchange);
   const now = options.generatedAt ?? new Date();
   const sessionLabel = options.sessionLabel ?? '';
-  const appVersion = options.appVersion ?? '0.10.x';
+  const appVersion = options.appVersion ?? APP_VERSION;
   const appBuild = options.appBuild ?? 'desktop';
   const platform = options.platform ?? 'desktop';
   const url = redactUrl(normalized.url);
