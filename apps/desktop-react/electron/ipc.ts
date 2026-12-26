@@ -5,6 +5,7 @@ import type {
   DesktopSettings,
   FileFilter,
   HttpRequestParams,
+  OAuthLoopbackParams,
   ReplayParams,
   ResolvePausedParams,
   SearchExchangesParams,
@@ -23,6 +24,7 @@ import {
 } from './dialogs';
 import type { HtkGrpcClient } from './grpc';
 import { httpRequest } from './http';
+import { runOAuthLoopbackFlow } from './oauth-loopback';
 import { awsCredentials } from './aws';
 import { dataDirectory, describeError } from './paths';
 import { openExternalUrl } from './safe-url';
@@ -289,6 +291,51 @@ export function registerIpc(ctx: IpcContext): void {
   ipcMain.handle('aws:credentials', (_event, profile: string) =>
     awsCredentials(profile),
   );
+
+  // ---------------------------------------------------------------- OAuth loopback
+
+  const oauthFlows = new Map<string, { cancel: (reason?: string) => void }>();
+  ipcMain.handle(
+    'oauth:authorizeLoopback',
+    async (_event, params: OAuthLoopbackParams) => {
+      const flowId = typeof params?.flowId === 'string' ? params.flowId.trim() : '';
+      if (!flowId) throw new Error('OAuth flow id is required.');
+      if (flowId.length > 128) throw new Error('OAuth flow id is too long.');
+      if (oauthFlows.has(flowId)) {
+        throw new Error('An OAuth authorization flow with this id is already running.');
+      }
+      const authorizationUrl =
+        typeof params?.authorizationUrl === 'string' ? params.authorizationUrl.trim() : '';
+      const state = typeof params?.state === 'string' ? params.state : '';
+      if (!authorizationUrl) throw new Error('OAuth authorization URL is required.');
+      if (!state.trim()) throw new Error('OAuth state is required.');
+      const responseType = params?.responseType === 'token' ? 'token' : 'code';
+      const requestedTimeout = Number(params?.timeoutMs);
+      const timeoutMs =
+        Number.isFinite(requestedTimeout) && requestedTimeout > 0
+          ? Math.min(Math.max(Math.round(requestedTimeout), 1000), 10 * 60_000)
+          : 5 * 60_000;
+
+      return await runOAuthLoopbackFlow({
+        authorizationUrl,
+        expectedState: state,
+        responseType,
+        timeoutMs,
+        openExternal: openExternalUrl,
+        onSession: (session) => {
+          oauthFlows.set(flowId, { cancel: session.cancel });
+        },
+        onSessionClosed: () => {
+          oauthFlows.delete(flowId);
+        },
+      });
+    },
+  );
+  ipcMain.handle('oauth:cancelLoopback', (_event, flowId: string) => {
+    if (typeof flowId !== 'string') return;
+    const flow = oauthFlows.get(flowId.trim());
+    if (flow) flow.cancel('Authorization cancelled.');
+  });
 
   ipcMain.handle('desktop:getSettings', () => desktop.getSettings());
   ipcMain.handle(
