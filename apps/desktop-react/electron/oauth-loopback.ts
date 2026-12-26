@@ -954,11 +954,76 @@ export interface OAuthDeepLinkDispatcherOptions {
 export class OAuthDeepLinkDispatcher {
   private pending = new Map<
     string,
-    { session: OAuthCustomSchemeSession; scheme: string }
+    {
+      session: OAuthCustomSchemeSession;
+      scheme: string;
+      analysis: OAuthCallbackAnalysis;
+      expectedState: string;
+    }
   >();
   private schemeCounts = new Map<string, number>();
+  private pendingRegistrations = new Map<string, Promise<void>>();
 
   constructor(private readonly options: OAuthDeepLinkDispatcherOptions = {}) {}
+
+  private async acquireScheme(scheme: string): Promise<void> {
+    for (;;) {
+      const inflight = this.pendingRegistrations.get(scheme);
+      if (inflight) {
+        try {
+          await inflight;
+        } catch {
+          // Retry registration below if the concurrent attempt failed.
+        }
+        continue;
+      }
+      const count = this.schemeCounts.get(scheme) ?? 0;
+      if (count > 0) {
+        this.schemeCounts.set(scheme, count + 1);
+        return;
+      }
+      const attempt = Promise.resolve()
+        .then(() => this.options.registerProtocol?.(scheme))
+        .then((registered) => {
+          if (registered === false) {
+            throw new Error('The operating system rejected the protocol registration.');
+          }
+        });
+      this.pendingRegistrations.set(scheme, attempt);
+      try {
+        await attempt;
+        this.schemeCounts.set(scheme, 1);
+        return;
+      } catch (error) {
+        throw error instanceof OAuthLoopbackError
+          ? error
+          : new OAuthLoopbackError(
+              `Could not register custom OAuth callback scheme "${scheme}": ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+              'invalid_request',
+            );
+      } finally {
+        if (this.pendingRegistrations.get(scheme) === attempt) {
+          this.pendingRegistrations.delete(scheme);
+        }
+      }
+    }
+  }
+
+  private releaseScheme(scheme: string): void {
+    const remaining = (this.schemeCounts.get(scheme) ?? 1) - 1;
+    if (remaining > 0) {
+      this.schemeCounts.set(scheme, remaining);
+      return;
+    }
+    this.schemeCounts.delete(scheme);
+    try {
+      this.options.unregisterProtocol?.(scheme);
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
 
   async begin(
     flowId: string,
@@ -983,24 +1048,7 @@ export class OAuthDeepLinkDispatcher {
       );
     }
     const scheme = analysis.scheme;
-    const previousCount = this.schemeCounts.get(scheme) ?? 0;
-    if (previousCount === 0) {
-      try {
-        const registered = await this.options.registerProtocol?.(scheme);
-        if (registered === false) {
-          throw new Error('The operating system rejected the protocol registration.');
-        }
-      } catch (error) {
-        throw error instanceof OAuthLoopbackError
-          ? error
-          : new OAuthLoopbackError(
-              `Could not register custom OAuth callback scheme "${scheme}": ${
-                error instanceof Error ? error.message : String(error)
-              }`,
-              'invalid_request',
-            );
-      }
-    }
+    await this.acquireScheme(scheme);
     let session: OAuthCustomSchemeSession;
     try {
       session = await beginOAuthCustomScheme({
@@ -1008,17 +1056,15 @@ export class OAuthDeepLinkDispatcher {
         registerProtocol: undefined,
       });
     } catch (error) {
-      if (previousCount === 0) {
-        try {
-          this.options.unregisterProtocol?.(scheme);
-        } catch {
-          // Best-effort cleanup.
-        }
-      }
+      this.releaseScheme(scheme);
       throw error;
     }
-    this.schemeCounts.set(scheme, previousCount + 1);
-    this.pending.set(id, { session, scheme });
+    this.pending.set(id, {
+      session,
+      scheme,
+      analysis,
+      expectedState: options.expectedState,
+    });
     const release = () => this.release(id);
     void session.result.then(release, release);
     return session;
@@ -1028,25 +1074,48 @@ export class OAuthDeepLinkDispatcher {
     const entry = this.pending.get(flowId);
     if (!entry) return;
     this.pending.delete(flowId);
-    const remaining = (this.schemeCounts.get(entry.scheme) ?? 1) - 1;
-    if (remaining > 0) {
-      this.schemeCounts.set(entry.scheme, remaining);
-      return;
-    }
-    this.schemeCounts.delete(entry.scheme);
-    try {
-      this.options.unregisterProtocol?.(entry.scheme);
-    } catch {
-      // Best-effort cleanup.
-    }
+    this.releaseScheme(entry.scheme);
   }
 
-  /** Route a deep-link URL to a pending flow. Returns true when handled. */
+  /**
+   * Route a deep-link URL to a pending flow. Returns true when handled.
+   * When multiple flows share a callback URL, the flow whose expected state
+   * matches wins; a malformed, duplicate (already settled) or unrelated URL is
+   * ignored without disturbing other pending flows.
+   */
   handleUrl(rawUrl: string): boolean {
-    for (const entry of [...this.pending.values()]) {
-      if (entry.session.handleCallbackUrl(rawUrl)) return true;
+    if (typeof rawUrl !== 'string') return false;
+    const incoming = rawUrl.trim();
+    if (!incoming || incoming.length > MAX_DEEP_LINK_LENGTH) return false;
+    let state = '';
+    try {
+      const url = new URL(incoming);
+      state = parseDeepLinkParams(url).get('state') ?? '';
+    } catch {
+      return false;
     }
-    return false;
+    const matching: Array<{
+      session: OAuthCustomSchemeSession;
+      expectedState: string;
+    }> = [];
+    for (const entry of this.pending.values()) {
+      if (!oauthCallbackMatches(entry.analysis, incoming)) continue;
+      matching.push({
+        session: entry.session,
+        expectedState: entry.expectedState,
+      });
+    }
+    if (matching.length === 0) return false;
+    if (state) {
+      const exact = matching.find((entry) =>
+        safeStateEqual(entry.expectedState, state),
+      );
+      if (exact) return exact.session.handleCallbackUrl(incoming);
+    }
+    // Preserve state-mismatch rejection for a callback targeting the
+    // configured URL: rejecting one flow must not discard another pending
+    // flow waiting for its own state.
+    return matching[0].session.handleCallbackUrl(incoming);
   }
 
   cancel(flowId: string, reason?: string): boolean {

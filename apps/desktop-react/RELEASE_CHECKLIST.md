@@ -59,6 +59,16 @@ Run each package command from `apps/desktop-react` and verify output in
 - [ ] Repeat at least one packaged launch per platform with an existing
       external daemon on `127.0.0.1:8090`: the app must adopt it and must not
       stop it on quit.
+- [ ] Custom OAuth callback scheme `htk-oauth` is declared in packaged output
+      (macOS `Info.plist` `CFBundleURLTypes`, Linux desktop
+      `x-scheme-handler/htk-oauth`; Windows runtime registration). Run an OAuth
+      authorize flow with `htk-oauth://callback`, complete the redirect, and
+      confirm the callback code/state reaches the app and the scheme is
+      unregistered after the flow. No code signing/notarization is required
+      for protocol handling. On macOS, run
+      `npm run build:electron && npm run test:oauth-deeplink:smoke` for the
+      isolated real OS click-through harness (temp app/data, does not touch an
+      installed HTK app).
 
 ## 4. Clean-install smoke test
 

@@ -424,6 +424,11 @@ describe('Electron OAuth custom-scheme deep-link flow', () => {
     expect(dispatcher.handleUrl('myapp://other?code=x&state=state-custom')).toBe(false);
     expect(dispatcher.handleUrl('not a url')).toBe(false);
     expect(
+      dispatcher.handleUrl(
+        'myapp://user:pass@callback?code=x&state=state-custom',
+      ),
+    ).toBe(false);
+    expect(
       dispatcher.handleUrl('myapp://callback?code=deep-code&state=state-custom'),
     ).toBe(true);
     await expect(session.result).resolves.toEqual({

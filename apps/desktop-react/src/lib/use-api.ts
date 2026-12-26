@@ -93,6 +93,7 @@ import {
   runOAuth2InteractiveFlow,
   serializeOAuth2Token,
   type OAuth2ManualCallbackContext,
+  type OAuth2ManualCallbackResult,
   type OAuth2Token,
 } from './api/oauth';
 import { applyAuthSigning, COMPUTED_AUTH_TYPES } from './api/auth-signing';
@@ -1969,7 +1970,9 @@ export function useApiWorkspace(connected: boolean) {
         timeoutMs?: number;
         manualCallback?: (
           context: OAuth2ManualCallbackContext,
-        ) => Promise<string | null | undefined> | string | null | undefined;
+        ) =>
+          | Promise<OAuth2ManualCallbackResult>
+          | OAuth2ManualCallbackResult;
       },
     ): Promise<OAuth2Token> => {
       const collection = currentSelectedCollection();
