@@ -46,6 +46,7 @@ import { MqttManager, type MqttConnectOptions } from './mqtt';
 import { SocketIoManager } from './socketio';
 import { WebSocketManager, type WebSocketConnectOptions } from './websocket';
 import { awsCredentials } from './aws';
+import { RequestlyPackageManager } from './requestly-packages';
 import { dataDirectory, describeError } from './paths';
 import { openExternalUrl } from './safe-url';
 import {
@@ -114,6 +115,8 @@ async function resolveProxyRoute(
 
 export function registerIpc(ctx: IpcContext): void {
   const { supervisor, grpcClient, desktop, windows, oauthDeepLinks } = ctx;
+  const requestlyPackages = new RequestlyPackageManager();
+  app.once('before-quit', () => requestlyPackages.dispose());
   const websocketManager = new WebSocketManager<WebContents>((sender, event) => {
     if (!sender.isDestroyed()) sender.send('ws:event', event);
   });
@@ -443,6 +446,28 @@ export function registerIpc(ctx: IpcContext): void {
   });
   ipcMain.handle('aws:credentials', (_event, profile: string) =>
     awsCredentials(profile),
+  );
+
+  ipcMain.handle('requestly-packages:state', () => requestlyPackages.state());
+  ipcMain.handle('requestly-packages:resolve', (_event, specifiers: string[]) =>
+    requestlyPackages.resolve(specifiers),
+  );
+  ipcMain.handle(
+    'requestly-packages:install',
+    (_event, specifiers: string[], consent: boolean) =>
+      requestlyPackages.install(specifiers, consent),
+  );
+  ipcMain.handle('requestly-packages:remove', (_event, name: string) =>
+    requestlyPackages.remove(name),
+  );
+  ipcMain.handle(
+    'requestly-packages:addDirectory',
+    (_event, directory: string) => requestlyPackages.addDirectory(directory),
+  );
+  ipcMain.handle(
+    'requestly-packages:removeDirectory',
+    (_event, directory: string) =>
+      requestlyPackages.removeDirectory(directory),
   );
 
   // ---------------------------------------------------------------- OAuth loopback

@@ -144,6 +144,10 @@ import { importHarCollection } from './api/importers/har';
 import { importInsomniaExport } from './api/importers/insomnia';
 import { importBrunoRequest } from './api/importers/bruno';
 import { importRequestly, encodeRequestlyCollection } from './api/importers/requestly';
+import {
+  resolveRequestlyDocumentPackages,
+  resolveRequestlyScriptModules,
+} from './api/requestly-package-bridge';
 import { detectApiImportFormat, type ApiImportFormat } from './api/importers/detect';
 import {
   encodePostmanEnvironment,
@@ -2335,6 +2339,10 @@ export function useApiWorkspace(connected: boolean) {
           ? scriptRequestFromDocument(options.requestDocument, request)
           : request;
       const runChain = options?.scriptRunRequestChain ?? initialScriptRunRequestChain(request.id);
+      const bundledModules = await resolveRequestlyScriptModules(
+        sources.map((source) => source.source),
+      );
+      throwIfAborted(signal);
       const result = await runApiScriptsIsolated({
         phase,
         scripts: sources,
@@ -2342,6 +2350,7 @@ export function useApiWorkspace(connected: boolean) {
         response: options?.response ?? null,
         depth: runChain.depth,
         ...(signal ? { signal } : {}),
+        ...(bundledModules ? { bundledModules } : {}),
         variables: {
           environment: environment
             ? {
@@ -3233,11 +3242,21 @@ export function useApiWorkspace(connected: boolean) {
           return addImportedCollections([result.collection], result.warnings, options);
         }
         case 'requestly': {
+          let packageResolution: Awaited<ReturnType<typeof resolveRequestlyDocumentPackages>> = null;
+          const resolutionWarnings: string[] = [];
+          try {
+            packageResolution = await resolveRequestlyDocumentPackages(content);
+          } catch (error) {
+            resolutionWarnings.push(
+              `Requestly npm package resolution failed: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
           const result = importRequestly(content, {
             fallbackName: override || undefined,
             trustScripts,
+            ...(packageResolution ? { packageResolution } : {}),
           });
-          const warnings = [...result.warnings];
+          const warnings = [...result.warnings, ...resolutionWarnings];
           if (override && result.collections.length) {
             result.collections[0].name = override;
             if (result.collections.length > 1) {

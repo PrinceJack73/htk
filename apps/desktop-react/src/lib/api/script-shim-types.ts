@@ -19,6 +19,10 @@ export interface ScriptCommonJsModule {
 export type ScriptRequireFunction = ((id: string) => unknown) & {
   resolve: (id: string) => string;
   cache: Record<string, ScriptCommonJsModule>;
+  /** Internal hook used by the generated module prelude inside the sandbox. */
+  __htkRegisterBundledFactories?: (
+    factories: Record<string, ScriptBundledModuleFactory>,
+  ) => void;
 };
 
 export type ScriptShimFactory = (
@@ -26,4 +30,13 @@ export type ScriptShimFactory = (
   exports: Record<string, unknown>,
   require: ScriptRequireFunction,
   context: ScriptRequireContext,
+) => void;
+
+export type ScriptBundledModuleFactory = (
+  this: unknown,
+  module: ScriptCommonJsModule,
+  exports: Record<string, unknown>,
+  require: ScriptRequireFunction,
+  filename: string,
+  dirname: string,
 ) => void;

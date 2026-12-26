@@ -20,6 +20,11 @@ import type {
   GrpcReflectedService,
   GrpcReflectionVersion,
 } from './grpc-reflection';
+import type {
+  RequestlyPackageInstallResult,
+  RequestlyPackageResolution,
+  RequestlyPackagesState,
+} from './requestly-packages';
 
 export type {
   SocketIoTransport,
@@ -37,6 +42,18 @@ export type {
   GrpcReflectedService,
   GrpcReflectionVersion,
 } from './grpc-reflection';
+export type {
+  RequestlyBundledModule,
+  RequestlyBundledPackage,
+  RequestlyModuleBundle,
+  RequestlyModuleFormat,
+  RequestlyPackageInstallResult,
+  RequestlyPackageResolution,
+  RequestlyPackageStatus,
+  RequestlyPackagesState,
+  RequestlyResolvedPackage,
+  InstalledRequestlyPackage,
+} from './requestly-packages';
 
 export type ThemePreference = 'system' | 'dark' | 'light';
 
@@ -1007,6 +1024,14 @@ export interface HtkBridge {
   };
   aws: {
     credentials(profile: string): Promise<AwsCredentials | null>;
+  };
+  requestlyPackages: {
+    state(): Promise<RequestlyPackagesState>;
+    resolve(specifiers: string[]): Promise<RequestlyPackageResolution>;
+    install(specifiers: string[], consent: boolean): Promise<RequestlyPackageInstallResult>;
+    remove(name: string): Promise<RequestlyPackageInstallResult>;
+    addDirectory(directory: string): Promise<RequestlyPackagesState>;
+    removeDirectory(directory: string): Promise<RequestlyPackagesState>;
   };
   desktop: {
     getSettings(): Promise<DesktopSettings>;

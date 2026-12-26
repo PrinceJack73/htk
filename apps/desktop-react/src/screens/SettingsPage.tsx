@@ -38,6 +38,7 @@ import {
   type TeamShareSettings,
 } from '@/lib/stores';
 import { PluginsSection } from '@/screens/PluginsSection';
+import { RequestlyPackagesSection } from '@/components/api/RequestlyPackagesSection';
 import { DevicesPage } from '@/screens/DevicesPage';
 import { SystemPage } from '@/screens/SystemPage';
 import {
@@ -770,6 +771,7 @@ export function SettingsPage({
             <Row label="Appearance" value="~/.htk/ui.json" />
             <Row label="Team sharing" value="~/.htk/team_share.json · token in secrets" mono={false} />
             <Row label="AI assist" value="~/.htk/ai_assist.json · key in secrets" mono={false} />
+            <Row label="Requestly packages" value="~/.htk/requestly-modules/node_modules" />
             <Row label="Control endpoint" value={daemon ? `${daemon.host}:${daemon.port}` : ''} />
             <Row label="Daemon binary" value={daemon?.binaryPath ?? ''} />
             <Row label="Managed log" value={daemon?.logPath ?? ''} />
@@ -1110,6 +1112,8 @@ export function SettingsPage({
           </SectionCard>
 
           <PluginsSection />
+
+          <RequestlyPackagesSection />
 
           <SectionCard
             title="Daemon settings"

@@ -39,8 +39,13 @@ const ALIAS_ROOTS = [
   ['@shared/', new URL('./shared/', APP_ROOT_URL)],
 ];
 
+let sandboxImportsLocked = false;
+
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (sandboxImportsLocked) {
+      throw new Error('Dynamic imports are disabled in the API script sandbox.');
+    }
     for (const [prefix, root] of ALIAS_ROOTS) {
       if (specifier.startsWith(prefix)) {
         const resolved = resolveSourceFile(
@@ -84,6 +89,25 @@ const {
   runApiScripts,
 } = await import('./scripts.ts');
 const { ScriptBuffer } = await import('./script-buffer.ts');
+sandboxImportsLocked = true;
+
+// Remove host process reachability through constructor chains/global lookups.
+// The worker is disposable and the script runtime no longer needs `process`
+// after its modules are loaded.
+try {
+  delete globalThis.process;
+} catch {
+  // Fall through to defineProperty below.
+}
+try {
+  Object.defineProperty(globalThis, 'process', {
+    value: undefined,
+    writable: false,
+    configurable: false,
+  });
+} catch {
+  // Best-effort hardening.
+}
 
 const post = (message) => {
   try {
