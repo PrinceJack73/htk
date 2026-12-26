@@ -23,6 +23,8 @@ import type {
   MqttPayloadEncoding,
 } from '@shared/contract';
 import {
+  decodeMqttPayloadInput,
+  mqttBytesToBase64,
   validateMqttBrokerUrl,
   type MqttQos,
 } from '@shared/mqtt-protocol';
@@ -84,6 +86,25 @@ interface TranscriptEntry {
   sessionPresent?: boolean;
   propertiesText?: string;
   replayed?: boolean;
+  authChallengeId?: string;
+  authState?: MqttEventRow['authState'];
+  authPhase?: MqttEventRow['authPhase'];
+  authStep?: number;
+  authMethod?: string;
+  authDataBase64?: string;
+}
+
+interface AuthPromptState {
+  connectionId: string;
+  challengeId: string;
+  method: string;
+  dataBase64: string;
+  phase: 'connect' | 'reauthenticate';
+  step: number;
+  input: string;
+  encoding: MqttPayloadEncoding;
+  busy: boolean;
+  error: string | null;
 }
 
 const MAX_DISPLAY_PAYLOAD = 64 * 1024;
@@ -222,6 +243,15 @@ function TranscriptRow({
         <span className="rounded-[3px] border border-[var(--htk-hairline)] px-1 font-mono text-[9px] uppercase text-[var(--htk-text-tertiary)]">
           {mqttEventKindLabel(entry as unknown as MqttEventRow)}
         </span>
+        {entry.authState ? (
+          <span
+            className="rounded-[3px] border border-[color-mix(in_srgb,var(--htk-info)_40%,transparent)] px-1 font-mono text-[9px] uppercase text-[var(--htk-info)]"
+            title={entry.authDataBase64 ? `data: ${entry.authDataBase64.slice(0, 160)}` : undefined}
+          >
+            AUTH {entry.authState}
+            {entry.authMethod ? ` · ${entry.authMethod}` : ''}
+          </span>
+        ) : null}
         {entry.topic ? (
           <span className="min-w-0 truncate rounded-[3px] border border-[color-mix(in_srgb,var(--htk-signal)_30%,transparent)] px-1 font-mono text-[9px] text-[var(--htk-signal)]">
             {entry.topic}
@@ -350,6 +380,8 @@ export function MqttWorkspace({
   const [copiedAll, setCopiedAll] = useState(false);
   const [activeTopics, setActiveTopics] = useState<string[]>([]);
   const [payloadFileName, setPayloadFileName] = useState<string | null>(null);
+  const [authPrompt, setAuthPrompt] = useState<AuthPromptState | null>(null);
+  const [reauthenticating, setReauthenticating] = useState(false);
 
   const connectionIdRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
@@ -394,7 +426,35 @@ export function MqttWorkspace({
         sessionPresent: event.sessionPresent,
         propertiesText: event.propertiesText,
         replayed: event.replayed,
+        authChallengeId: event.authChallengeId,
+        authState: event.authState,
+        authPhase: event.authPhase,
+        authStep: event.authStep,
+        authMethod: event.authMethod,
+        authDataBase64: event.authDataBase64,
       });
+      if (event.authState === 'challenge' && event.authChallengeId) {
+        setAuthPrompt({
+          connectionId: event.connectionId,
+          challengeId: event.authChallengeId,
+          method: event.authMethod ?? '',
+          dataBase64: event.authDataBase64 ?? '',
+          phase: event.authPhase ?? 'connect',
+          step: event.authStep ?? 1,
+          input: '',
+          encoding: 'base64',
+          busy: false,
+          error: null,
+        });
+      } else if (
+        event.kind === 'close' ||
+        event.authState === 'error' ||
+        event.authState === 'success'
+      ) {
+        setAuthPrompt((current) =>
+          current && current.connectionId === event.connectionId ? null : current,
+        );
+      }
       if (event.kind === 'close') {
         if (connectionIdRef.current === event.connectionId) {
           connectionIdRef.current = null;
@@ -412,6 +472,12 @@ export function MqttWorkspace({
     return window.htk.mqtt.onEvent((event) => {
       const current = connectionIdRef.current;
       if (!current) {
+        // Enhanced authentication challenges arrive before the connect promise
+        // resolves; show the prompt immediately so the handshake can finish.
+        if (event.authChallengeId && event.authState === 'challenge') {
+          handleMqttEvent(event);
+          return;
+        }
         pendingEventsRef.current.push(event);
         if (pendingEventsRef.current.length > 100) pendingEventsRef.current.shift();
         return;
@@ -596,6 +662,100 @@ export function MqttWorkspace({
       appendEntry({ kind: 'error', timestampMs: Date.now(), error: message });
     } finally {
       if (mountedRef.current) setUnsubscribing(false);
+    }
+  };
+
+  const submitAuthResponse = async () => {
+    const prompt = authPrompt;
+    if (!prompt || prompt.busy) return;
+    let bytes: Uint8Array;
+    try {
+      bytes = decodeMqttPayloadInput(prompt.input, prompt.encoding);
+    } catch (err) {
+      setAuthPrompt((current) =>
+        current && current.challengeId === prompt.challengeId
+          ? { ...current, error: describeError(err) }
+          : current,
+      );
+      return;
+    }
+    const dataBase64 = mqttBytesToBase64(bytes);
+    setAuthPrompt((current) =>
+      current && current.challengeId === prompt.challengeId
+        ? { ...current, busy: true, error: null }
+        : current,
+    );
+    try {
+      await window.htk.mqtt.respondAuth({
+        connectionId: prompt.connectionId,
+        challengeId: prompt.challengeId,
+        dataBase64,
+      });
+      setAuthPrompt((current) =>
+        current && current.challengeId === prompt.challengeId ? null : current,
+      );
+    } catch (err) {
+      setAuthPrompt((current) =>
+        current && current.challengeId === prompt.challengeId
+          ? { ...current, busy: false, error: describeError(err) }
+          : current,
+      );
+    }
+  };
+
+  const cancelAuthChallenge = async () => {
+    const prompt = authPrompt;
+    if (!prompt || prompt.busy) return;
+    setAuthPrompt((current) =>
+      current && current.challengeId === prompt.challengeId
+        ? { ...current, busy: true, error: null }
+        : current,
+    );
+    try {
+      await window.htk.mqtt.respondAuth({
+        connectionId: prompt.connectionId,
+        challengeId: prompt.challengeId,
+        cancel: true,
+      });
+      setAuthPrompt((current) =>
+        current && current.challengeId === prompt.challengeId ? null : current,
+      );
+    } catch (err) {
+      setAuthPrompt((current) =>
+        current && current.challengeId === prompt.challengeId
+          ? { ...current, busy: true, error: describeError(err) }
+          : current,
+      );
+    }
+  };
+
+  const handleReauthenticate = async () => {
+    const id = connectionIdRef.current;
+    if (!id || reauthenticating) return;
+    setError(null);
+    setReauthenticating(true);
+    appendEntry({
+      kind: 'system',
+      timestampMs: Date.now(),
+      text: 'Sending MQTT AUTH Re-authenticate…',
+    });
+    try {
+      await window.htk.mqtt.reauthenticate({ connectionId: id });
+      if (mountedRef.current) {
+        appendEntry({
+          kind: 'system',
+          timestampMs: Date.now(),
+          text: 'MQTT re-authentication completed.',
+        });
+      }
+    } catch (err) {
+      const message = describeError(err);
+      setError(message);
+      if (mountedRef.current) {
+        appendEntry({ kind: 'error', timestampMs: Date.now(), error: message });
+      }
+    } finally {
+      if (mountedRef.current) setReauthenticating(false);
     }
   };
 
@@ -1001,6 +1161,22 @@ export function MqttWorkspace({
                 will configured
               </span>
             ) : null}
+            {handshake.authenticationMethod ? (
+              <span className="font-mono text-[10px] text-[var(--htk-info)]">
+                auth {handshake.authenticationMethod}
+              </span>
+            ) : null}
+            {handshake.authenticationMethod ? (
+              <Button
+                size="xs"
+                variant="quiet"
+                disabled={reauthenticating}
+                onClick={() => void handleReauthenticate()}
+                title="Send MQTT 5 AUTH Re-authenticate and answer the broker challenge"
+              >
+                {reauthenticating ? 'Re-authenticating…' : 'Re-authenticate'}
+              </Button>
+            ) : null}
             <Button
               size="xs"
               variant="quiet"
@@ -1043,6 +1219,76 @@ export function MqttWorkspace({
       {handshake?.route === 'direct' && handshake.fallbackReason ? (
         <div className="shrink-0 px-3 pt-2">
           <Notice tone="warn">{handshake.fallbackReason}</Notice>
+        </div>
+      ) : null}
+      {authPrompt ? (
+        <div className="shrink-0 px-3 pt-2">
+          <div className="rounded-md border border-[color-mix(in_srgb,var(--htk-info)_45%,transparent)] bg-[color-mix(in_srgb,var(--htk-info)_8%,var(--htk-surface))] p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Label>
+                MQTT 5 enhanced authentication challenge #{authPrompt.step}
+              </Label>
+              <span className="font-mono text-[10px] text-[var(--htk-info)]">
+                {authPrompt.method || '(method)'} · {authPrompt.phase === 'connect' ? 'connection' : 're-authentication'}
+              </span>
+            </div>
+            <div className="mt-1.5 font-mono text-[10px] leading-4 text-[var(--htk-text-secondary)] break-all">
+              Broker Authentication Data (base64):{' '}
+              {authPrompt.dataBase64 || '(empty)'}
+            </div>
+            <div className="mt-2 flex flex-wrap items-start gap-2">
+              <div className="min-w-[200px] flex-1">
+                <Input
+                  type="password"
+                  value={authPrompt.input}
+                  onChange={(value) =>
+                    setAuthPrompt((current) =>
+                      current ? { ...current, input: value, error: null } : current,
+                    )
+                  }
+                  placeholder="Response Authentication Data"
+                  className="h-8"
+                />
+              </div>
+              <Select
+                value={authPrompt.encoding}
+                onChange={(value) =>
+                  setAuthPrompt((current) =>
+                    current
+                      ? { ...current, encoding: value as MqttPayloadEncoding }
+                      : current,
+                  )
+                }
+                options={PAYLOAD_ENCODING_OPTIONS}
+                className="h-8 w-[100px]"
+              />
+              <Button
+                variant="signal"
+                size="md"
+                disabled={authPrompt.busy}
+                onClick={() => void submitAuthResponse()}
+              >
+                {authPrompt.busy ? 'Sending…' : 'Send AUTH response'}
+              </Button>
+              <Button
+                variant="outline"
+                size="md"
+                disabled={authPrompt.busy}
+                onClick={() => void cancelAuthChallenge()}
+              >
+                Cancel
+              </Button>
+            </div>
+            {authPrompt.error ? (
+              <div className="mt-1.5 text-[11px] text-[var(--htk-danger)]">
+                {authPrompt.error}
+              </div>
+            ) : null}
+            <div className="mt-1.5 text-[10px] leading-4 text-[var(--htk-text-tertiary)]">
+              The response is sent in an MQTT 5 AUTH packet with the same authentication
+              method. Response data is not written to saved collections.
+            </div>
+          </div>
         </div>
       ) : null}
 
@@ -1588,6 +1834,46 @@ export function MqttWorkspace({
                 </div>
               </div>
             </div>
+
+            {isMqtt5 ? (
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <Label>Enhanced authentication method</Label>
+                  <div className="mt-1.5">
+                    <Input
+                      value={request.body.mqttAuthenticationMethod}
+                      onChange={(value) =>
+                        updateBody({ mqttAuthenticationMethod: value })
+                      }
+                      placeholder="e.g. SCRAM-SHA-256"
+                      className="h-8"
+                    />
+                  </div>
+                  <div className="mt-1 text-[11px] leading-4 text-[var(--htk-text-tertiary)]">
+                    MQTT 5 CONNECT Authentication Method. Leave blank for username/password
+                    only connections.
+                  </div>
+                </div>
+                <div>
+                  <Label>Initial authentication data</Label>
+                  <div className="mt-1.5">
+                    <Input
+                      type="password"
+                      value={request.body.mqttAuthenticationData}
+                      onChange={(value) =>
+                        updateBody({ mqttAuthenticationData: value })
+                      }
+                      placeholder="base64 encoded (optional)"
+                      className="h-8"
+                    />
+                  </div>
+                  <div className="mt-1 text-[11px] leading-4 text-[var(--htk-text-tertiary)]">
+                    Base64 Authentication Data sent in CONNECT. Server challenges
+                    prompt for a response in this workspace.
+                  </div>
+                </div>
+              </div>
+            ) : null}
 
             <div className="grid grid-cols-2 gap-4">
               <div>

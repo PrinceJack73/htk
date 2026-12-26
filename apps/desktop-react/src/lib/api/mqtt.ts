@@ -85,6 +85,49 @@ export function buildMqttConnectParams(
   }
   const protocolVersion =
     request.body.mqttProtocolVersion === 5 ? 5 : 4;
+  const authenticationMethod = resolve(
+    request.body.mqttAuthenticationMethod,
+  ).trim();
+  const authenticationData = resolve(
+    request.body.mqttAuthenticationData,
+  ).trim();
+  if (
+    protocolVersion !== 5 &&
+    (authenticationMethod.length > 0 || authenticationData.length > 0)
+  ) {
+    return {
+      params: null,
+      error: 'MQTT enhanced authentication requires MQTT 5.0 (protocol level 5).',
+    };
+  }
+  if (authenticationData.length > 0 && authenticationMethod.length === 0) {
+    return {
+      params: null,
+      error: 'MQTT authentication data requires an authentication method.',
+    };
+  }
+  if (authenticationMethod.includes('\u0000')) {
+    return {
+      params: null,
+      error: 'MQTT authentication method cannot contain a null character.',
+    };
+  }
+  if (authenticationData.length > 0) {
+    try {
+      const bytes = mqttBase64ToBytes(authenticationData);
+      if (bytes.length > 0xffff) {
+        return {
+          params: null,
+          error: 'MQTT authentication data exceeds 65535 bytes.',
+        };
+      }
+    } catch (error) {
+      return {
+        params: null,
+        error: `MQTT authentication data is invalid base64: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
   if (protocolVersion === 5) {
     const sessionExpiry = Number(request.body.mqttSessionExpiryInterval);
     const sessionExpiryError = validateUint(
@@ -214,6 +257,10 @@ export function buildMqttConnectParams(
     ...(clientId ? { clientId } : {}),
     ...(username.length > 0 ? { username } : {}),
     ...(password.length > 0 ? { password } : {}),
+    ...(authenticationMethod.length > 0
+      ? { authenticationMethod }
+      : {}),
+    ...(authenticationData.length > 0 ? { authenticationData } : {}),
     keepalive: keepaliveRaw,
     protocolVersion,
     cleanSession: request.body.mqttCleanSession,

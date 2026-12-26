@@ -1012,6 +1012,20 @@ function parseMqttApi(
       password: stringify(
         request['password'] ?? request['pass'] ?? data['password'] ?? data['pass'],
       ),
+      authenticationMethod: stringify(
+        request['authenticationMethod'] ??
+          request['authentication_method'] ??
+          request['authMethod'] ??
+          data['authenticationMethod'] ??
+          data['authentication_method'],
+      ),
+      authenticationData: stringify(
+        request['authenticationData'] ??
+          request['authentication_data'] ??
+          request['authData'] ??
+          data['authenticationData'] ??
+          data['authentication_data'],
+      ),
       keepalive,
       protocolVersion: parseMqttProtocolVersion(
         request['protocolVersion'] ??
@@ -2416,6 +2430,8 @@ function encodeRequestlyRequest(
         clientId: body.mqttClientId,
         username: body.mqttUsername,
         password: body.mqttPassword,
+        authenticationMethod: body.mqttAuthenticationMethod,
+        authenticationData: body.mqttAuthenticationData,
         keepalive: body.mqttKeepalive,
         protocolVersion: body.mqttProtocolVersion,
         cleanSession: body.mqttCleanSession,

@@ -379,6 +379,16 @@ function parsePostmanRequest(
         clientId: asString(mqttExtension['clientId'] ?? mqttExtension['client_id']),
         username: asString(mqttExtension['username'] ?? mqttExtension['user']),
         password: asString(mqttExtension['password'] ?? mqttExtension['pass']),
+        authenticationMethod: asString(
+          mqttExtension['authenticationMethod'] ??
+            mqttExtension['authentication_method'] ??
+            mqttExtension['authMethod'],
+        ),
+        authenticationData: asString(
+          mqttExtension['authenticationData'] ??
+            mqttExtension['authentication_data'] ??
+            mqttExtension['authData'],
+        ),
         keepalive,
         protocolVersion: parseMqttProtocolVersion(
           mqttExtension['protocolVersion'] ?? mqttExtension['protocol_version'],
@@ -1773,6 +1783,8 @@ function exportRequest(request: RequestModel) {
       clientId: body.mqttClientId,
       username: body.mqttUsername,
       password: body.mqttPassword,
+      authenticationMethod: body.mqttAuthenticationMethod,
+      authenticationData: body.mqttAuthenticationData,
       keepalive: body.mqttKeepalive,
       protocolVersion: body.mqttProtocolVersion,
       cleanSession: body.mqttCleanSession,

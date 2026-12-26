@@ -9,8 +9,10 @@ import type {
   GrpcReflectionParams,
   HtkBridge,
   HttpRequestParams,
+  MqttAuthResponseParams,
   MqttConnectParams,
   MqttPublishParams,
+  MqttReauthenticateParams,
   MqttSubscribeParams,
   MqttUnsubscribeParams,
   OAuthLoopbackParams,
@@ -211,6 +213,10 @@ const bridge: HtkBridge = {
       ipcRenderer.invoke('mqtt:ping', connectionId),
     close: (connectionId: string) =>
       ipcRenderer.invoke('mqtt:close', connectionId),
+    respondAuth: (params: MqttAuthResponseParams) =>
+      ipcRenderer.invoke('mqtt:authResponse', params),
+    reauthenticate: (params: MqttReauthenticateParams) =>
+      ipcRenderer.invoke('mqtt:reauthenticate', params),
     onEvent: (callback: (event: MqttEventRow) => void) =>
       subscription('mqtt:event', callback),
   },

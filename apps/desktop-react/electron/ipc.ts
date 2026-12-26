@@ -6,8 +6,10 @@ import type {
   FileFilter,
   GrpcReflectionParams,
   HttpRequestParams,
+  MqttAuthResponseParams,
   MqttConnectParams,
   MqttPublishParams,
+  MqttReauthenticateParams,
   MqttSubscribeParams,
   MqttUnsubscribeParams,
   OAuthLoopbackParams,
@@ -441,6 +443,16 @@ export function registerIpc(ctx: IpcContext): void {
   ipcMain.handle('mqtt:close', (_event, connectionId: string) => {
     mqttManager.close(connectionId);
   });
+  ipcMain.handle(
+    'mqtt:authResponse',
+    (_event, params: MqttAuthResponseParams) =>
+      mqttManager.respondAuth(params),
+  );
+  ipcMain.handle(
+    'mqtt:reauthenticate',
+    (_event, params: MqttReauthenticateParams) =>
+      mqttManager.reauthenticate(params),
+  );
   ipcMain.handle('aws:credentials', (_event, profile: string) =>
     awsCredentials(profile),
   );

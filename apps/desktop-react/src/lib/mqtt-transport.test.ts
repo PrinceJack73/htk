@@ -7,6 +7,7 @@ import type { MqttEventRow } from '@shared/contract';
 import {
   MqttStreamDecoder,
   encodeMqttPacket,
+  type MqttAuthPacket,
   type MqttConnectPacket,
   type MqttPacket,
   type MqttPacketIdPacket,
@@ -1573,5 +1574,554 @@ describe('MqttManager MQTT 5, wills, sessions, unsubscribe, binary and routing',
     );
     manager.close(result.connectionId);
     await waitForEvent(events, (event) => event.kind === 'close');
+  });
+});
+
+
+interface AuthBroker {
+  url: string;
+  connects: MqttConnectPacket[];
+  authPacketsFromClient: MqttAuthPacket[];
+  reauthRequests: MqttAuthPacket[];
+  close(): Promise<void>;
+}
+
+interface AuthBrokerOptions {
+  challengeRounds?: Uint8Array[];
+  reauthRounds?: Uint8Array[];
+  challengeMethod?: string;
+  connackCode?: number;
+  connackAuthMethod?: string;
+  connackAuthData?: Uint8Array;
+  silentOnReauth?: boolean;
+  successAuthBeforeConnack?: boolean;
+  serverSendsReauth?: boolean;
+}
+
+async function startAuthBroker(options: AuthBrokerOptions = {}): Promise<AuthBroker> {
+  const sockets = new Set<Socket>();
+  const broker: AuthBroker = {
+    url: '',
+    connects: [],
+    authPacketsFromClient: [],
+    reauthRequests: [],
+    close: async () => {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.setNoDelay(true);
+    socket.on('close', () => sockets.delete(socket));
+    socket.on('error', () => undefined);
+    const decoder = new MqttStreamDecoder(1024 * 1024, 5);
+    const send = (packet: MqttPacket) => {
+      if (!socket.destroyed) {
+        socket.write(
+          Buffer.from(encodeMqttPacket(packet, undefined, { protocolVersion: 5 })),
+        );
+      }
+    };
+    let mode: 'connect' | 'reauth' | null = null;
+    let negotiatedMethod = 'SCRAM-SHA-256';
+    let remaining: Uint8Array[] = [];
+    const sendConnack = (code = options.connackCode ?? 0) => {
+      const props: Record<string, unknown> = {};
+      if (options.connackAuthMethod) props.authenticationMethod = options.connackAuthMethod;
+      else if (negotiatedMethod) props.authenticationMethod = negotiatedMethod;
+      if (options.connackAuthData) props.authenticationData = options.connackAuthData;
+      send({
+        type: 'CONNACK',
+        sessionPresent: false,
+        returnCode: code,
+        reasonCode: code,
+        ...(Object.keys(props).length > 0
+          ? { properties: props as never }
+          : {}),
+      });
+    };
+    const sendNextChallenge = () => {
+      const data = remaining.shift() ?? new Uint8Array();
+      send({
+        type: 'AUTH',
+        reasonCode: 0x18,
+        properties: {
+          authenticationMethod: options.challengeMethod ?? negotiatedMethod,
+          authenticationData: data,
+        },
+      });
+    };
+    const beginChallenges = (nextMode: 'connect' | 'reauth') => {
+      mode = nextMode;
+      remaining = [
+        ...(nextMode === 'connect'
+          ? options.challengeRounds ?? []
+          : options.reauthRounds ?? options.challengeRounds ?? []),
+      ].map((entry) => Uint8Array.from(entry));
+      sendNextChallenge();
+    };
+    socket.on('data', (chunk: Buffer) => {
+      let packets: MqttPacket[];
+      try {
+        packets = decoder.push(
+          new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength),
+        );
+      } catch {
+        socket.destroy();
+        return;
+      }
+      for (const packet of packets) {
+        if (packet.type === 'CONNECT') {
+          broker.connects.push(packet);
+          negotiatedMethod =
+            packet.properties?.authenticationMethod ?? 'SCRAM-SHA-256';
+          if (options.serverSendsReauth) {
+            send({
+              type: 'AUTH',
+              reasonCode: 0x19,
+              properties: { authenticationMethod: negotiatedMethod },
+            });
+          } else if ((options.challengeRounds?.length ?? 0) > 0) {
+            beginChallenges('connect');
+          } else {
+            if (options.successAuthBeforeConnack) {
+              send({
+                type: 'AUTH',
+                reasonCode: 0x00,
+                properties: {
+                  authenticationMethod: negotiatedMethod,
+                  authenticationData: new Uint8Array([9, 8]),
+                },
+              });
+            }
+            sendConnack();
+          }
+          continue;
+        }
+        if (packet.type === 'AUTH') {
+          broker.authPacketsFromClient.push(packet);
+          if (packet.reasonCode === 0x19) {
+            broker.reauthRequests.push(packet);
+            if (options.silentOnReauth) continue;
+            negotiatedMethod =
+              packet.properties?.authenticationMethod ?? negotiatedMethod;
+            beginChallenges('reauth');
+            continue;
+          }
+          if (packet.reasonCode === 0x18 && mode) {
+            if (remaining.length > 0) {
+              sendNextChallenge();
+            } else if (mode === 'connect') {
+              const authData = packet.properties?.authenticationData;
+              const finishMethod = mode;
+              mode = null;
+              if (options.connackCode && options.connackCode !== 0) {
+                sendConnack(options.connackCode);
+              } else {
+                send({
+                  type: 'CONNACK',
+                  sessionPresent: false,
+                  returnCode: 0,
+                  reasonCode: 0,
+                  properties: {
+                    authenticationMethod:
+                      options.connackAuthMethod ??
+                      (finishMethod === 'connect'
+                        ? packet.properties?.authenticationMethod ?? negotiatedMethod
+                        : negotiatedMethod),
+                    ...(authData ? { authenticationData: authData } : {}),
+                  },
+                });
+              }
+            } else {
+              mode = null;
+              send({
+                type: 'AUTH',
+                reasonCode: 0x00,
+                properties: {
+                  authenticationMethod: negotiatedMethod,
+                  ...(packet.properties?.authenticationData
+                    ? { authenticationData: packet.properties.authenticationData }
+                    : {}),
+                },
+              });
+            }
+          }
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address() as AddressInfo;
+  broker.url = `mqtt://127.0.0.1:${address.port}`;
+  return broker;
+}
+
+describe('MqttManager MQTT 5 enhanced authentication', () => {
+  const cleanups: (() => Promise<void> | void)[] = [];
+  afterEach(async () => {
+    for (const cleanup of cleanups.reverse()) {
+      await cleanup();
+    }
+    cleanups.length = 0;
+  });
+
+  it('answers multi-round AUTH challenges with CONNECT method/data through a callback hook', async () => {
+    const broker = await startAuthBroker({
+      challengeRounds: [new TextEncoder().encode('challenge-1'), new TextEncoder().encode('challenge-2')],
+    });
+    cleanups.push(() => broker.close());
+    const events: MqttEventRow[] = [];
+    const manager = new MqttManager<object>((_sender, event) => events.push(event));
+    cleanups.push(() => manager.closeAll());
+    const seen: Array<{ phase: string; step: number; data: string; method: string }> = [];
+    const result = await manager.connect(
+      {},
+      {
+        url: broker.url,
+        protocolVersion: 5,
+        authenticationMethod: 'SCRAM-SHA-256',
+        authenticationData: Buffer.from('n,,n=user,r=nonce').toString('base64'),
+        clientId: 'auth-client',
+        keepalive: 0,
+        timeoutMs: 2000,
+      },
+      {
+        authHandler: async (challenge) => {
+          seen.push({
+            phase: challenge.phase,
+            step: challenge.step,
+            data: Buffer.from(challenge.data).toString(),
+            method: challenge.method,
+          });
+          return {
+            dataBase64: Buffer.from(`client-proof-${challenge.step}`).toString('base64'),
+          };
+        },
+      },
+    );
+    expect(result).toMatchObject({
+      protocolVersion: 5,
+      authenticationMethod: 'SCRAM-SHA-256',
+      scheme: 'mqtt',
+    });
+    expect(seen).toEqual([
+      { phase: 'connect', step: 1, data: 'challenge-1', method: 'SCRAM-SHA-256' },
+      { phase: 'connect', step: 2, data: 'challenge-2', method: 'SCRAM-SHA-256' },
+    ]);
+    const connect = broker.connects[0];
+    expect(connect.properties).toMatchObject({
+      authenticationMethod: 'SCRAM-SHA-256',
+    });
+    expect(Buffer.from(connect.properties?.authenticationData ?? []).toString()).toBe(
+      'n,,n=user,r=nonce',
+    );
+    const responses = broker.authPacketsFromClient.filter(
+      (packet) => packet.reasonCode === 0x18,
+    );
+    expect(responses).toHaveLength(2);
+    expect(responses.map((packet) => Buffer.from(packet.properties?.authenticationData ?? []).toString())).toEqual([
+      'client-proof-1',
+      'client-proof-2',
+    ]);
+    expect(responses.every((packet) => packet.properties?.authenticationMethod === 'SCRAM-SHA-256')).toBe(true);
+    const challenges = events.filter((event) => event.authState === 'challenge');
+    const clientResponses = events.filter((event) => event.authState === 'response');
+    expect(challenges).toHaveLength(2);
+    expect(clientResponses).toHaveLength(2);
+    expect(challenges[0]).toMatchObject({
+      authChallengeId: challenges[0].authChallengeId,
+      authMethod: 'SCRAM-SHA-256',
+      authPhase: 'connect',
+      authStep: 1,
+    });
+    expect(
+      Buffer.from(challenges[0].authDataBase64 ?? '', 'base64').toString(),
+    ).toBe('challenge-1');
+    expect(events.some((event) => event.authState === 'success' && event.authPhase === 'connect')).toBe(true);
+    expect(events.some((event) => event.kind === 'connect')).toBe(true);
+    manager.close(result.connectionId);
+  });
+
+  it('waits for respondAuth when no callback hook is configured and rejects bad challenge ids', async () => {
+    const broker = await startAuthBroker({
+      challengeRounds: [new TextEncoder().encode('server-first')],
+    });
+    cleanups.push(() => broker.close());
+    const events: MqttEventRow[] = [];
+    const manager = new MqttManager<object>((_sender, event) => events.push(event));
+    cleanups.push(() => manager.closeAll());
+    const pending = manager.connect({}, {
+      url: broker.url,
+      protocolVersion: 5,
+      authenticationMethod: 'PLAIN-CHALLENGE',
+      clientId: 'interactive-client',
+      keepalive: 0,
+      timeoutMs: 2000,
+    });
+    const challenge = await waitForEvent(
+      events,
+      (event) => event.authState === 'challenge' && Boolean(event.authChallengeId),
+    );
+    await expect(
+      manager.respondAuth({
+        connectionId: challenge.connectionId,
+        challengeId: 'not-the-challenge',
+        dataBase64: Buffer.from('nope').toString('base64'),
+      }),
+    ).rejects.toThrow(/no matching/i);
+    await expect(
+      manager.respondAuth({
+        connectionId: challenge.connectionId,
+        challengeId: challenge.authChallengeId!,
+        dataBase64: '***not-base64***',
+      }),
+    ).rejects.toThrow(/base64/i);
+    await manager.respondAuth({
+      connectionId: challenge.connectionId,
+      challengeId: challenge.authChallengeId!,
+      dataBase64: Buffer.from('interactive-proof').toString('base64'),
+    });
+    const result = await pending;
+    expect(result.authenticationMethod).toBe('PLAIN-CHALLENGE');
+    expect(
+      Buffer.from(
+        broker.authPacketsFromClient[0]?.properties?.authenticationData ?? [],
+      ).toString(),
+    ).toBe('interactive-proof');
+    manager.close(result.connectionId);
+  });
+
+  it('fails on cancelled challenges, method mismatches, server 0x19 and CONNACK error codes', async () => {
+    const cancelBroker = await startAuthBroker({
+      challengeRounds: [new TextEncoder().encode('cancel-me')],
+    });
+    cleanups.push(() => cancelBroker.close());
+    const cancelEvents: MqttEventRow[] = [];
+    const cancelManager = new MqttManager<object>((_sender, event) =>
+      cancelEvents.push(event),
+    );
+    cleanups.push(() => cancelManager.closeAll());
+    const pendingCancel = cancelManager.connect({}, {
+      url: cancelBroker.url,
+      protocolVersion: 5,
+      authenticationMethod: 'CANCEL-ME',
+      keepalive: 0,
+      timeoutMs: 2000,
+    });
+    const cancelChallenge = await waitForEvent(
+      cancelEvents,
+      (event) => event.authState === 'challenge',
+    );
+    await cancelManager.respondAuth({
+      connectionId: cancelChallenge.connectionId,
+      challengeId: cancelChallenge.authChallengeId!,
+      cancel: true,
+    });
+    await expect(pendingCancel).rejects.toThrow(/cancelled/i);
+
+    const mismatchBroker = await startAuthBroker({
+      challengeRounds: [new TextEncoder().encode('x')],
+      challengeMethod: 'OTHER-METHOD',
+    });
+    cleanups.push(() => mismatchBroker.close());
+    const mismatchManager = new MqttManager<object>(() => undefined);
+    cleanups.push(() => mismatchManager.closeAll());
+    await expect(
+      mismatchManager.connect(
+        {},
+        {
+          url: mismatchBroker.url,
+          protocolVersion: 5,
+          authenticationMethod: 'SCRAM-SHA-256',
+          keepalive: 0,
+          timeoutMs: 2000,
+        },
+        { authHandler: () => 'never-sent' },
+      ),
+    ).rejects.toThrow(/method mismatch/i);
+
+    const refusedBroker = await startAuthBroker({
+      challengeRounds: [],
+      connackCode: 0x8c,
+    });
+    cleanups.push(() => refusedBroker.close());
+    const refusedManager = new MqttManager<object>(() => undefined);
+    cleanups.push(() => refusedManager.closeAll());
+    await expect(
+      refusedManager.connect({}, {
+        url: refusedBroker.url,
+        protocolVersion: 5,
+        authenticationMethod: 'UNKNOWN-METHOD',
+        keepalive: 0,
+        timeoutMs: 2000,
+      }),
+    ).rejects.toThrow(/bad authentication method/i);
+
+    const serverReauthBroker = await startAuthBroker({
+      challengeRounds: [],
+      serverSendsReauth: true,
+    });
+    cleanups.push(() => serverReauthBroker.close());
+    const serverReauthManager = new MqttManager<object>(() => undefined);
+    cleanups.push(() => serverReauthManager.closeAll());
+    await expect(
+      serverReauthManager.connect({}, {
+        url: serverReauthBroker.url,
+        protocolVersion: 5,
+        authenticationMethod: 'SCRAM-SHA-256',
+        keepalive: 0,
+        timeoutMs: 2000,
+      }),
+    ).rejects.toThrow(/only clients may initiate/i);
+  });
+
+  it('handles server AUTH Success (0x00) before CONNACK and sends the final response', async () => {
+    const broker = await startAuthBroker({
+      challengeRounds: [new TextEncoder().encode('only-round')],
+      successAuthBeforeConnack: true,
+      connackAuthData: new Uint8Array([7, 7]),
+    });
+    cleanups.push(() => broker.close());
+    const events: MqttEventRow[] = [];
+    const manager = new MqttManager<object>((_sender, event) => events.push(event));
+    cleanups.push(() => manager.closeAll());
+    const result = await manager.connect(
+      {},
+      {
+        url: broker.url,
+        protocolVersion: 5,
+        authenticationMethod: 'SCRAM-SHA-256',
+        keepalive: 0,
+        timeoutMs: 2000,
+      },
+      { authHandler: async () => new Uint8Array([1, 2, 3]) },
+    );
+    expect(result.authenticationMethod).toBe('SCRAM-SHA-256');
+    const successes = events.filter(
+      (event) => event.authState === 'success' && event.authPhase === 'connect',
+    );
+    expect(successes).toHaveLength(1);
+    expect(successes[0].code).toBe(0);
+    expect(events.some((event) => event.kind === 'connect')).toBe(true);
+    manager.close(result.connectionId);
+  });
+
+  it('validates enhanced authentication options and unsupported protocol levels', async () => {
+    const broker = await startAuthBroker({ challengeRounds: [] });
+    cleanups.push(() => broker.close());
+    const manager = new MqttManager<object>(() => undefined);
+    cleanups.push(() => manager.closeAll());
+    await expect(
+      manager.connect({}, {
+        url: broker.url,
+        protocolVersion: 4,
+        authenticationMethod: 'SCRAM-SHA-256',
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow(/requires MQTT 5/i);
+    await expect(
+      manager.connect({}, {
+        url: broker.url,
+        protocolVersion: 5,
+        authenticationData: Buffer.from('x').toString('base64'),
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow(/requires an authentication method/i);
+    await expect(
+      manager.connect({}, {
+        url: broker.url,
+        protocolVersion: 5,
+        authenticationMethod: '   ',
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow(/cannot be blank/i);
+    await expect(
+      manager.connect({}, {
+        url: broker.url,
+        protocolVersion: 5,
+        authenticationMethod: 'SCRAM-SHA-256',
+        authenticationData: '***',
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow(/invalid base64/i);
+  });
+
+  it('supports client-initiated re-authentication (0x19 challenge, 0x18 response, 0x00 success)', async () => {
+    const broker = await startAuthBroker({
+      challengeRounds: [],
+      reauthRounds: [new TextEncoder().encode('reauth-challenge')],
+    });
+    cleanups.push(() => broker.close());
+    const events: MqttEventRow[] = [];
+    const manager = new MqttManager<object>((_sender, event) => events.push(event));
+    cleanups.push(() => manager.closeAll());
+    const seen: Array<{ phase: string; step: number; data: string }> = [];
+    const result = await manager.connect(
+      {},
+      {
+        url: broker.url,
+        protocolVersion: 5,
+        authenticationMethod: 'SCRAM-SHA-256',
+        keepalive: 0,
+        timeoutMs: 2000,
+      },
+      {
+        authHandler: async (challenge) => {
+          seen.push({
+            phase: challenge.phase,
+            step: challenge.step,
+            data: Buffer.from(challenge.data).toString(),
+          });
+          return `reauth-proof-${challenge.step}`;
+        },
+      },
+    );
+    await manager.reauthenticate({ connectionId: result.connectionId });
+    expect(seen).toEqual([
+      { phase: 'reauthenticate', step: 1, data: 'reauth-challenge' },
+    ]);
+    expect(broker.reauthRequests).toHaveLength(1);
+    expect(broker.reauthRequests[0]).toMatchObject({
+      type: 'AUTH',
+      reasonCode: 0x19,
+      properties: { authenticationMethod: 'SCRAM-SHA-256' },
+    });
+    const clientResponse = broker.authPacketsFromClient.find(
+      (packet) => packet.reasonCode === 0x18,
+    );
+    expect(Buffer.from(clientResponse?.properties?.authenticationData ?? []).toString()).toBe(
+      'reauth-proof-1',
+    );
+    expect(events.some((event) => event.authState === 'reauthenticate' && event.direction === 'out')).toBe(true);
+    expect(events.some((event) => event.authState === 'response' && event.authPhase === 'reauthenticate')).toBe(true);
+    expect(events.some((event) => event.authState === 'success' && event.authPhase === 'reauthenticate')).toBe(true);
+    await expect(
+      manager.reauthenticate({ connectionId: 'missing-connection' }),
+    ).rejects.toThrow(/not open/i);
+    manager.close(result.connectionId);
+  });
+
+  it('times out a re-authentication challenge and closes the stalled connection', async () => {
+    const broker = await startAuthBroker({
+      challengeRounds: [],
+      silentOnReauth: true,
+    });
+    cleanups.push(() => broker.close());
+    const events: MqttEventRow[] = [];
+    const manager = new MqttManager<object>((_sender, event) => events.push(event));
+    cleanups.push(() => manager.closeAll());
+    const result = await manager.connect({}, {
+      url: broker.url,
+      protocolVersion: 5,
+      authenticationMethod: 'SCRAM-SHA-256',
+      keepalive: 0,
+      timeoutMs: 200,
+    });
+    await expect(
+      manager.reauthenticate({ connectionId: result.connectionId }),
+    ).rejects.toThrow(/timed out/i);
+    expect(events.some((event) => event.kind === 'close')).toBe(true);
   });
 });
