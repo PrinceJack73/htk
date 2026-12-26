@@ -1,8 +1,21 @@
 import { useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Eraser, Eye, FileCode2, ShieldAlert } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Eraser,
+  Eye,
+  FileCode2,
+  ShieldAlert,
+} from 'lucide-react';
 import type { ApiWorkspace } from '@/lib/use-api';
 import type { ApiScriptsModel } from '@/lib/api-model';
 import { requestAncestorFolders } from '@/lib/api/scripts';
+import {
+  buildVisualizerDocument,
+  renderVisualizerTemplate,
+} from '@/lib/api/visualizer-template';
 import { CodeEditor } from '@/components/htk/CodeEditor';
 import { cn } from '@/lib/utils';
 import { Button, Label, Notice, UnderlineTabs } from './ui';
@@ -177,12 +190,55 @@ export function ScriptsTab({ workspace }: { workspace: ApiWorkspace }) {
   const collection = workspace.selectedCollection;
   const [phase, setPhase] = useState<Phase>('pre');
   const [scopesOpen, setScopesOpen] = useState(false);
-  const [visualizerTab, setVisualizerTab] = useState<'template' | 'data'>('template');
+  const [visualizerTab, setVisualizerTab] = useState<'rendered' | 'html' | 'data'>('rendered');
+  const [htmlView, setHtmlView] = useState<'rendered' | 'raw'>('rendered');
+  const [copiedVisualizer, setCopiedVisualizer] = useState<string | null>(null);
   const folders = useMemo(
     () => (collection && request ? requestAncestorFolders(collection, request.id) : []),
     [collection, request],
   );
+  const visualizer = workspace.scriptVisualizer;
+  const visualizerDataText = useMemo(() => {
+    if (!visualizer) return '';
+    if (typeof visualizer.data === 'string') return visualizer.data;
+    try {
+      return JSON.stringify(visualizer.data, null, 2) ?? String(visualizer.data);
+    } catch {
+      return String(visualizer.data);
+    }
+  }, [visualizer]);
+  const renderedVisualizer = useMemo(
+    () =>
+      visualizer
+        ? renderVisualizerTemplate(visualizer.template, visualizer.data)
+        : { html: '', error: null },
+    [visualizer],
+  );
+  const visualizerDocument = useMemo(
+    () => buildVisualizerDocument(renderedVisualizer.html),
+    [renderedVisualizer.html],
+  );
   if (!request || !collection) return null;
+
+  const visualizerCopyText =
+    visualizerTab === 'rendered'
+      ? renderedVisualizer.html
+      : visualizerTab === 'html'
+        ? htmlView === 'raw'
+          ? visualizer?.template ?? ''
+          : renderedVisualizer.html
+        : visualizerDataText;
+  const copyVisualizer = async () => {
+    try {
+      await navigator.clipboard.writeText(visualizerCopyText);
+      setCopiedVisualizer(visualizerTab);
+      window.setTimeout(() => {
+        setCopiedVisualizer((current) => (current === visualizerTab ? null : current));
+      }, 1_600);
+    } catch {
+      // Ignore clipboard denial.
+    }
+  };
 
   const scripts = request.scripts;
   const setScripts = (patch: Partial<ApiScriptsModel>) =>
@@ -202,18 +258,6 @@ export function ScriptsTab({ workspace }: { workspace: ApiWorkspace }) {
   );
   const scriptTestsPassed = scriptTests.filter((test) => test.passed).length;
   const scriptTestsFailed = scriptTests.filter((test) => test.failed).length;
-  const visualizer = workspace.scriptVisualizer;
-  const visualizerDataText = visualizer
-    ? typeof visualizer.data === 'string'
-      ? visualizer.data
-      : (() => {
-          try {
-            return JSON.stringify(visualizer.data, null, 2) ?? String(visualizer.data);
-          } catch {
-            return String(visualizer.data);
-          }
-        })()
-    : '';
 
   return (
     <div className="space-y-3 p-3">
@@ -222,12 +266,14 @@ export function ScriptsTab({ workspace }: { workspace: ApiWorkspace }) {
           <div className="flex flex-wrap items-center gap-2">
             <ShieldAlert size={13} className="shrink-0" />
             <span className="min-w-0 flex-1">
-              Scripts in this imported collection are disabled until you review them.
+              Scripts in this imported collection are disabled until you review them. They
+              stay off until you enable them.
             </span>
             <Button
               size="xs"
               variant="outline"
               onClick={() => workspace.setSelectedCollectionScriptsTrusted(true)}
+              title="Trust this collection and enable its scripts"
             >
               Enable scripts
             </Button>
@@ -369,31 +415,106 @@ export function ScriptsTab({ workspace }: { workspace: ApiWorkspace }) {
             <div className="flex-1" />
             <UnderlineTabs
               value={visualizerTab}
-              onChange={(value) => setVisualizerTab(value as 'template' | 'data')}
+              onChange={(value) =>
+                setVisualizerTab(value as 'rendered' | 'html' | 'data')
+              }
               options={[
-                { value: 'template', label: 'Template' },
+                { value: 'rendered', label: 'Rendered' },
+                { value: 'html', label: 'HTML' },
                 { value: 'data', label: 'Data' },
               ]}
               className="border-b-0"
             />
+            <Button
+              size="xs"
+              variant="quiet"
+              onClick={() => void copyVisualizer()}
+              title="Copy the current visualizer view"
+            >
+              {copiedVisualizer === visualizerTab ? (
+                <Check size={11} />
+              ) : (
+                <Copy size={11} />
+              )}
+              {copiedVisualizer === visualizerTab ? 'Copied' : 'Copy'}
+            </Button>
           </div>
-          <div className="max-h-[220px] overflow-auto whitespace-pre-wrap break-words rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-2 font-mono text-[11px] leading-[1.5] text-[var(--htk-text-secondary)]">
-            {visualizerTab === 'template' ? (
-              visualizer.template || (
-                <span className="text-[var(--htk-text-tertiary)]">(empty template)</span>
-              )
+          {visualizerTab === 'rendered' ? (
+            renderedVisualizer.error ? (
+              <Notice tone="danger">
+                Visualizer template error: {renderedVisualizer.error}
+              </Notice>
+            ) : !visualizer.template.trim() ? (
+              <div className="rounded-md border border-dashed border-[var(--htk-hairline)] px-3 py-3 text-center text-[11px] text-[var(--htk-text-tertiary)]">
+                (empty template)
+              </div>
             ) : (
-              visualizerDataText || (
+              <iframe
+                title="Visualizer rendered preview"
+                sandbox=""
+                srcDoc={visualizerDocument}
+                className="h-[280px] w-full rounded-md border border-[var(--htk-hairline)] bg-white"
+              />
+            )
+          ) : visualizerTab === 'html' ? (
+            <div className="space-y-2">
+              <div className="flex items-center gap-1">
+                <Button
+                  size="xs"
+                  variant={htmlView === 'rendered' ? 'outline' : 'quiet'}
+                  onClick={() => setHtmlView('rendered')}
+                >
+                  Rendered HTML
+                </Button>
+                <Button
+                  size="xs"
+                  variant={htmlView === 'raw' ? 'outline' : 'quiet'}
+                  onClick={() => setHtmlView('raw')}
+                >
+                  Raw template
+                </Button>
+              </div>
+              {htmlView === 'rendered' && renderedVisualizer.error ? (
+                <Notice tone="danger">
+                  Visualizer template error: {renderedVisualizer.error}
+                </Notice>
+              ) : (
+                <div className="max-h-[220px] overflow-auto whitespace-pre-wrap break-words rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-2 font-mono text-[11px] leading-[1.5] text-[var(--htk-text-secondary)]">
+                  {htmlView === 'raw' ? (
+                    visualizer.template || (
+                      <span className="text-[var(--htk-text-tertiary)]">
+                        (empty template)
+                      </span>
+                    )
+                  ) : (
+                    renderedVisualizer.html || (
+                      <span className="text-[var(--htk-text-tertiary)]">
+                        (empty HTML)
+                      </span>
+                    )
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="max-h-[220px] overflow-auto whitespace-pre-wrap break-words rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-2 font-mono text-[11px] leading-[1.5] text-[var(--htk-text-secondary)]">
+              {visualizerDataText || (
                 <span className="text-[var(--htk-text-tertiary)]">(no data)</span>
-              )
-            )}
-          </div>
+              )}
+            </div>
+          )}
           <div className="text-[10px] leading-[1.45] text-[var(--htk-text-tertiary)]">
             <span className="inline-flex items-center gap-1">
-              <Eye size={10} /> Raw visualizer template and data from{' '}
+              <Eye size={10} /> Rendered from{' '}
               <span className="font-mono">rq.visualizer.set()</span> /{' '}
-              <span className="font-mono">pm.visualizer.set()</span>. Inline HTML rendering is not
-              executed in the desktop client.
+              <span className="font-mono">pm.visualizer.set()</span> in a sandboxed iframe
+              (scripts, forms and network disabled). Supports{' '}
+              <span className="font-mono">{'{{value}}'}</span> (escaped),{' '}
+              <span className="font-mono">{'{{{html}}}'}</span> (raw),{' '}
+              <span className="font-mono">#if</span>,{' '}
+              <span className="font-mono">#unless</span>,{' '}
+              <span className="font-mono">#each</span> and{' '}
+              <span className="font-mono">#with</span>.
             </span>
           </div>
         </div>

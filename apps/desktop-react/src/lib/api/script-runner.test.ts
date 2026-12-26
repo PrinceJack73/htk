@@ -342,6 +342,141 @@ describe('isolated script runner', () => {
   });
 });
 
+describe('Node worker fallback isolation', () => {
+  it('hard-terminates a synchronous infinite loop and streams prior logs', async () => {
+    const started = Date.now();
+    const result = await runApiScriptsIsolated(
+      scriptInput({
+        timeoutMs: 100,
+        scripts: [
+          {
+            scope: 'request',
+            name: 'Loop',
+            source: `console.log('before loop'); while (true) {}`,
+          },
+        ],
+      }),
+      { timeoutMs: 100, hardTimeoutMs: 500 },
+    );
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(result.error).toBe('Script timed out after 100 ms and was stopped.');
+    expect(result.logs.map((entry) => entry.message)).toEqual([
+      'before loop',
+      'Script timed out after 100 ms and was stopped.',
+    ]);
+  });
+
+  it('times out and cancels async scripts without hanging', async () => {
+    const timedOut = await runApiScriptsIsolated(
+      scriptInput({
+        timeoutMs: 80,
+        scripts: [
+          {
+            scope: 'request',
+            name: 'Hang',
+            source: 'await new Promise(() => {});',
+          },
+        ],
+      }),
+      { timeoutMs: 80, hardTimeoutMs: 2_000 },
+    );
+    expect(timedOut.error).toMatch(/timed out after 80 ms/i);
+
+    const controller = new AbortController();
+    const started = Date.now();
+    const promise = runApiScriptsIsolated(
+      scriptInput({
+        scripts: [{ scope: 'request', name: 'Loop', source: 'while (true) {}' }],
+      }),
+      {
+        timeoutMs: 5_000,
+        hardTimeoutMs: 10_000,
+        signal: controller.signal,
+      },
+    );
+    setTimeout(() => controller.abort(), 100);
+    const cancelled = await promise;
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(cancelled.error).toBe('Script was cancelled.');
+
+    const alreadyAborted = new AbortController();
+    alreadyAborted.abort();
+    const immediate = await runApiScriptsIsolated(scriptInput(), {
+      signal: alreadyAborted.signal,
+      hardTimeoutMs: 5_000,
+    });
+    expect(immediate.error).toBe('Script was cancelled.');
+  });
+
+  it('preserves pm/rq APIs, timers, tests, visualizer and async RPC forwarding', async () => {
+    const sendRequest = vi.fn(async (request: { url: string }) => ({
+      status: request.url.includes('fetch') ? 203 : 201,
+      headers: [{ name: 'content-type', value: 'text/plain' }],
+      bodyBase64: utf8ToBase64(request.url.includes('fetch') ? 'fetched' : 'sent'),
+      durationMs: 5,
+    }));
+    const runRequest = vi.fn(async () => ({
+      status: 202,
+      headers: [{ name: 'content-type', value: 'application/json' }],
+      bodyBase64: utf8ToBase64('{"saved":true}'),
+      durationMs: 4,
+    }));
+    const result = await runApiScriptsIsolated(
+      scriptInput({
+        sendRequest,
+        runRequest,
+        scripts: [
+          {
+            scope: 'request',
+            name: 'RPC',
+            source: `
+              const res = await rq.sendRequest({
+                url: 'https://api.test/rpc',
+                method: 'POST',
+                headers: { 'X-Test': '1' },
+              });
+              console.log('send', res.code, res.text());
+              const saved = await rq.execution.runRequest('req_saved', { variables: { a: 1 } });
+              console.log('saved', saved.code, saved.json().saved);
+              const fetched = await fetch('https://api.test/fetch');
+              console.log('fetch', fetched.status, await fetched.text());
+              const delayed = await new Promise((resolve) =>
+                setTimeout(() => resolve('timer-ok'), 10),
+              );
+              console.log('timer', delayed);
+              rq.visualizer.set('<p>{{name}}</p>', { name: 'Ada' });
+              rq.test('math works', () => {
+                rq.expect(2).to.equal(2);
+              });
+            `,
+          },
+        ],
+      }),
+      { timeoutMs: 2_000, hardTimeoutMs: 4_000 },
+    );
+    expect(result.error).toBeNull();
+    expect(sendRequest).toHaveBeenCalledTimes(2);
+    expect(sendRequest.mock.calls[0][0]).toMatchObject({
+      url: 'https://api.test/rpc',
+      method: 'POST',
+      headers: { 'X-Test': '1' },
+    });
+    expect(runRequest).toHaveBeenCalledWith('req_saved', { a: 1 });
+    expect(result.logs.map((entry) => entry.message)).toEqual([
+      'send 201 sent',
+      'saved 202 true',
+      'fetch 203 fetched',
+      'timer timer-ok',
+    ]);
+    expect(result.tests).toHaveLength(1);
+    expect(result.tests[0]).toMatchObject({ name: 'math works', passed: true });
+    expect(result.visualizer).toMatchObject({
+      template: '<p>{{name}}</p>',
+      data: { name: 'Ada' },
+    });
+  });
+});
+
 describe('saved-request runRequest orchestration', () => {
   it('finds the saved request, applies variable overrides, runs post scripts and maps the response', async () => {
     const collection = collectionWithSavedRequests();

@@ -98,6 +98,7 @@ import { applyAuthSigning, COMPUTED_AUTH_TYPES } from './api/auth-signing';
 import {
   applyScriptRuntimeOps,
   applyScriptVariableOps,
+  applyImportedCollectionScriptTrust,
   collectionHasScripts,
   collectionScriptGuardMessage,
   collectionScriptsUntrusted,
@@ -2694,8 +2695,13 @@ export function useApiWorkspace(connected: boolean) {
   // -------------------------------------------------------------------------
 
   const addImportedCollections = useCallback(
-    async (incoming: CollectionModel[], warnings: string[]): Promise<string[]> => {
+    async (
+      incoming: CollectionModel[],
+      warnings: string[],
+      options?: { trustScripts?: boolean },
+    ): Promise<string[]> => {
       if (incoming.length === 0) return warnings;
+      const trustScripts = options?.trustScripts === true;
       const existingKeys = new Set(collectionsRef.current.map(collectionKey));
       const normalized = incoming.map((collection) => {
         let rawId = String(collection.raw.id ?? '') || newId('col');
@@ -2706,8 +2712,9 @@ export function useApiWorkspace(connected: boolean) {
           docId: '',
           raw: { ...collection.raw, id: rawId },
         };
-        // Imported collections with scripts stay disabled until the user reviews them.
-        return collectionHasScripts(next) ? withCollectionScriptsTrust(next, false) : next;
+        // Imported collections with scripts stay disabled unless the import
+        // explicitly consented to enabling them.
+        return applyImportedCollectionScriptTrust(next, trustScripts);
       });
       const scriptGuardWarnings = normalized
         .filter((collection) => collectionScriptsUntrusted(collection))
@@ -2822,7 +2829,10 @@ export function useApiWorkspace(connected: boolean) {
   );
 
   const saveImportedOpenApi = useCallback(
-    async (result: OpenApiImportResult): Promise<string[]> => {
+    async (
+      result: OpenApiImportResult,
+      options?: { trustScripts?: boolean },
+    ): Promise<string[]> => {
       const collection = result.collection;
       const imported = result.variables.filter((variable) => variable.key.trim());
       if (imported.length) {
@@ -2831,7 +2841,11 @@ export function useApiWorkspace(connected: boolean) {
           (variable) => !importedKeys.has(variable.key.trim()),
         );
       }
-      let warnings = await addImportedCollections([collection], result.warnings);
+      let warnings = await addImportedCollections(
+        [collection],
+        result.warnings,
+        options,
+      );
       if (imported.length) {
         const baseName = collection.name.trim() || 'OpenAPI environment';
         let environment = environmentsRef.current.find(
@@ -2900,50 +2914,57 @@ export function useApiWorkspace(connected: boolean) {
       format: ApiImportFormat,
       content: string,
       name?: string,
+      options?: { trustScripts?: boolean },
     ): Promise<string[]> => {
       const override = name?.trim() || undefined;
+      const trustScripts = options?.trustScripts === true;
       switch (format) {
         case 'postman': {
           const result = importPostmanCollection(content, {
             fallbackName: override || 'Imported collection',
+            trustScripts,
           });
           if (override) result.collection.name = override;
-          return addImportedCollections([result.collection], result.warnings);
+          return addImportedCollections([result.collection], result.warnings, options);
         }
         case 'openapi': {
           const result = importOpenApi(content, { name: override });
-          return saveImportedOpenApi(result);
+          return saveImportedOpenApi(result, options);
         }
         case 'httpFile': {
           const result = parseHttpFile(content, {
             fallbackName: override || undefined,
           });
           if (override) result.collection.name = override;
-          return addImportedCollections([result.collection], result.warnings);
+          return addImportedCollections([result.collection], result.warnings, options);
         }
         case 'insomnia': {
           const result = importInsomniaExport(content, { fallbackName: override });
           if (override) result.collection.name = override;
-          return addImportedCollections([result.collection], result.warnings);
+          return addImportedCollections([result.collection], result.warnings, options);
         }
         case 'curl': {
           const result = importCurlCommands(content, { fallbackName: override });
           if (override) result.collection.name = override;
-          return addImportedCollections([result.collection], result.warnings);
+          return addImportedCollections([result.collection], result.warnings, options);
         }
         case 'har': {
           const result = importHarCollection(content, { fallbackName: override });
           if (override) result.collection.name = override;
-          return addImportedCollections([result.collection], result.warnings);
+          return addImportedCollections([result.collection], result.warnings, options);
         }
         case 'bruno': {
-          const result = importBrunoRequest(content, { fallbackName: override });
+          const result = importBrunoRequest(content, {
+            fallbackName: override,
+            trustScripts,
+          });
           if (override) result.collection.name = override;
-          return addImportedCollections([result.collection], result.warnings);
+          return addImportedCollections([result.collection], result.warnings, options);
         }
         case 'requestly': {
           const result = importRequestly(content, {
             fallbackName: override || undefined,
+            trustScripts,
           });
           const warnings = [...result.warnings];
           if (override && result.collections.length) {
@@ -2954,7 +2975,11 @@ export function useApiWorkspace(connected: boolean) {
               );
             }
           }
-          let allWarnings = await addImportedCollections(result.collections, warnings);
+          let allWarnings = await addImportedCollections(
+            result.collections,
+            warnings,
+            options,
+          );
           if (result.environments.length) {
             allWarnings = await saveImportedEnvironments(
               result.environments,
@@ -2970,14 +2995,18 @@ export function useApiWorkspace(connected: boolean) {
   );
 
   const importAuto = useCallback(
-    async (content: string, name?: string): Promise<string[]> => {
+    async (
+      content: string,
+      name?: string,
+      options?: { trustScripts?: boolean },
+    ): Promise<string[]> => {
       const detected = detectApiImportFormat(content);
       if (!detected) {
         throw new Error(
           'Could not detect the import format. Choose Postman, OpenAPI 3, .http, Insomnia, cURL, HAR, Bruno or Requestly in the Format list.',
         );
       }
-      return importByFormat(detected, content, name);
+      return importByFormat(detected, content, name, options);
     },
     [importByFormat],
   );
