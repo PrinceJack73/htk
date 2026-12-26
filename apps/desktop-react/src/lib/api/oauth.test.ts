@@ -1,9 +1,16 @@
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  assertOAuth2State,
   buildOAuth2AuthorizationRequest,
+  formatOAuthError,
+  oauth2TokenExpiryStatus,
+  oauth2TokenMetadata,
   OAuth2Exception,
   OAuth2TokenProvider,
+  parseStoredOAuth2Token,
+  runOAuth2InteractiveFlow,
+  serializeOAuth2Token,
   type OAuthAuthFields,
 } from './oauth';
 
@@ -307,5 +314,388 @@ describe('OAuth 2.0 authorization URL builder', () => {
         oauthScope: '',
       }),
     ).rejects.toThrow(/client ID is empty/i);
+  });
+});
+
+
+describe('OAuth 2.0 interactive token exchange and persistence helpers', () => {
+  it('exchanges authorization codes with PKCE and optional client secret', async () => {
+    requestMock.mockResolvedValueOnce(
+      jsonResponse({
+        access_token: 'code-access',
+        refresh_token: 'refresh-new',
+        expires_in: 3600,
+        token_type: 'Bearer',
+        scope: 'read',
+      }),
+    );
+    let now = new Date('2026-02-01T00:00:00Z');
+    const provider = new OAuth2TokenProvider({ clock: () => now, cacheSkewSeconds: 30 });
+    const auth = baseFields({
+      oauthGrant: 'authorizationCodePkce',
+      oauthClientSecret: '',
+      oauthTokenUrl: 'https://auth.example.test/token?resource=api',
+      token: '',
+    });
+    const token = await provider.exchangeAuthorizationCode(auth, 'code-123', {
+      codeVerifier: 'verifier-abc',
+      redirectUri: 'http://127.0.0.1:4321/callback',
+    });
+    expect(token.accessToken).toBe('code-access');
+    expect(token.headerValue).toBe('Bearer code-access');
+    expect(token.refreshToken).toBe('refresh-new');
+    expect(token.expiresAt?.toISOString()).toBe('2026-02-01T01:00:00.000Z');
+    expect(requestMock).toHaveBeenCalledTimes(1);
+    const request = requestMock.mock.calls[0][0];
+    expect(request.url).toBe('https://auth.example.test/token?resource=api');
+    expect(formOf(0)).toEqual({
+      grant_type: 'authorization_code',
+      code: 'code-123',
+      client_id: 'client-id',
+      redirect_uri: 'http://127.0.0.1:4321/callback',
+      code_verifier: 'verifier-abc',
+    });
+    expect(formOf(0)).not.toHaveProperty('client_secret');
+
+    // The exchanged token is cached in memory and reused for requests.
+    const reused = await provider.obtainToken(auth);
+    expect(reused.accessToken).toBe('code-access');
+    expect(requestMock).toHaveBeenCalledTimes(1);
+    now = new Date('2026-02-01T00:30:00Z');
+    expect((await provider.obtainToken(auth)).headerValue).toBe('Bearer code-access');
+
+    // Confidential clients still send a client secret when configured.
+    requestMock.mockResolvedValueOnce(
+      jsonResponse({ access_token: 'confidential-code', token_type: 'Bearer' }),
+    );
+    const confidential = await provider.exchangeAuthorizationCode(
+      baseFields({
+        oauthGrant: 'authorizationCode',
+        token: '',
+      }),
+      'code-confidential',
+      { redirectUri: 'https://app.test/callback' },
+    );
+    expect(confidential.accessToken).toBe('confidential-code');
+    expect(formOf(1)).toEqual({
+      grant_type: 'authorization_code',
+      code: 'code-confidential',
+      client_id: 'client-id',
+      redirect_uri: 'https://app.test/callback',
+      client_secret: 'client-secret',
+    });
+
+    await expect(
+      provider.exchangeAuthorizationCode(
+        baseFields({ oauthGrant: 'authorizationCodePkce', token: '' }),
+        'code-123',
+      ),
+    ).rejects.toThrow(/code verifier is missing/i);
+    await expect(
+      provider.exchangeAuthorizationCode(
+        baseFields({ oauthGrant: 'clientCredentials', token: '' }),
+        'code-123',
+      ),
+    ).rejects.toThrow(/does not exchange/i);
+    await expect(
+      provider.exchangeAuthorizationCode(
+        baseFields({ oauthGrant: 'authorizationCode', token: '' }),
+        '   ',
+      ),
+    ).rejects.toThrow(/authorization code is empty/i);
+    await expect(
+      provider.exchangeAuthorizationCode(
+        baseFields({ oauthGrant: 'authorizationCode', token: '', oauthTokenUrl: '' }),
+        'code-123',
+      ),
+    ).rejects.toThrow(/token URL is empty/i);
+    await expect(
+      provider.exchangeAuthorizationCode(
+        baseFields({ oauthGrant: 'authorizationCode', token: '', oauthClientId: '' }),
+        'code-123',
+      ),
+    ).rejects.toThrow(/client ID is empty/i);
+  });
+
+  it('builds implicit tokens and serializes/parses them for encrypted storage', async () => {
+    const now = new Date('2026-03-01T00:00:00Z');
+    const provider = new OAuth2TokenProvider({ clock: () => now });
+    const auth = baseFields({
+      oauthGrant: 'implicit',
+      token: '',
+      oauthHeaderPrefix: '',
+    });
+    const token = provider.createImplicitToken(auth, {
+      accessToken: 'Bearer implicit-token',
+      tokenType: 'Bearer',
+      expiresIn: 120,
+      scope: 'openid profile',
+    });
+    expect(token.accessToken).toBe('implicit-token');
+    expect(token.headerValue).toBe('implicit-token');
+    expect(token.tokenType).toBe('');
+    expect(token.scope).toBe('openid profile');
+    expect(token.expiresAt?.toISOString()).toBe('2026-03-01T00:02:00.000Z');
+    expect((await provider.obtainToken(auth)).accessToken).toBe('implicit-token');
+    expect(requestMock).not.toHaveBeenCalled();
+
+    expect(oauth2TokenMetadata(token)).toEqual({
+      oauthRefreshToken: null,
+      oauthLastRefreshAt: '2026-03-01T00:00:00.000Z',
+      oauthAccessTokenExpiresAt: '2026-03-01T00:02:00.000Z',
+    });
+
+    const serialized = serializeOAuth2Token(token);
+    expect(serialized).not.toContain('refresh');
+    const parsed = parseStoredOAuth2Token(serialized, auth);
+    expect(parsed?.accessToken).toBe('implicit-token');
+    expect(parsed?.headerValue).toBe('implicit-token');
+    expect(parsed?.issuedAt.toISOString()).toBe('2026-03-01T00:00:00.000Z');
+    expect(parsed?.expiresAt?.toISOString()).toBe('2026-03-01T00:02:00.000Z');
+    expect(parsed?.scope).toBe('openid profile');
+
+    // Parsing tolerates missing/corrupt values and defaults prefix from auth.
+    expect(parseStoredOAuth2Token(null)).toBeNull();
+    expect(parseStoredOAuth2Token('not-json')).toBeNull();
+    expect(parseStoredOAuth2Token(JSON.stringify({ accessToken: 'x' }))).toBeNull();
+    expect(
+      parseStoredOAuth2Token(
+        JSON.stringify({
+          accessToken: 'stored',
+          issuedAt: now.toISOString(),
+          expiresAt: null,
+        }),
+        baseFields({ oauthHeaderPrefix: 'Token' }),
+      )?.headerValue,
+    ).toBe('Token stored');
+
+    expect(() =>
+      provider.createImplicitToken(auth, { accessToken: '   ' }),
+    ).toThrow(/empty access token/i);
+  });
+
+  it('refreshes expired interactive tokens and reports expiry errors clearly', async () => {
+    let now = new Date('2026-04-01T00:00:00Z');
+    const provider = new OAuth2TokenProvider({
+      clock: () => now,
+      cacheSkewSeconds: 30,
+    });
+    const tokenUrl = 'https://auth.example.test/token';
+    const auth = baseFields({
+      oauthGrant: 'authorizationCodePkce',
+      token: '',
+      oauthClientSecret: '',
+      oauthTokenUrl: tokenUrl,
+      oauthRefreshToken: '',
+    });
+    provider.createImplicitToken(auth, { accessToken: 'old-token', expiresIn: 60 });
+    expect((await provider.obtainToken(auth)).accessToken).toBe('old-token');
+    expect(requestMock).not.toHaveBeenCalled();
+
+    // Inside the skew window with a refresh token, proactively refresh.
+    now = new Date('2026-04-01T00:00:40Z');
+    requestMock.mockResolvedValueOnce(
+      jsonResponse({
+        access_token: 'fresh-token',
+        refresh_token: 'refresh-rotated',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      }),
+    );
+    const refreshed = await provider.obtainToken({
+      ...auth,
+      oauthRefreshToken: 'refresh-1',
+    });
+    expect(refreshed.accessToken).toBe('fresh-token');
+    expect(refreshed.refreshToken).toBe('refresh-rotated');
+    expect(requestMock).toHaveBeenCalledTimes(1);
+    expect(formOf(0)).toEqual({
+      grant_type: 'refresh_token',
+      refresh_token: 'refresh-1',
+      client_id: 'client-id',
+      scope: 'read write',
+    });
+    // Cached after refresh.
+    expect((await provider.obtainToken({ ...auth, oauthRefreshToken: 'refresh-1' })).accessToken).toBe(
+      'fresh-token',
+    );
+    expect(requestMock).toHaveBeenCalledTimes(1);
+
+    // Actually expired without refresh token gives a clear expiry error.
+    let expiryNow = new Date('2026-04-01T00:00:00Z');
+    const expiredProvider = new OAuth2TokenProvider({
+      clock: () => expiryNow,
+      cacheSkewSeconds: 30,
+    });
+    expiredProvider.createImplicitToken(auth, { accessToken: 'old-token', expiresIn: 60 });
+    expiryNow = new Date('2026-04-01T00:01:00Z');
+    now = expiryNow;
+    await expect(expiredProvider.obtainToken(auth)).rejects.toThrow(
+      /access token has expired/i,
+    );
+
+    // Expired token with a failing refresh reports both expiry and failure.
+    requestMock.mockResolvedValueOnce({
+      status: 400,
+      headers: [],
+      bodyBase64: Buffer.from('{"error":"invalid_grant"}').toString('base64'),
+      error: '',
+    });
+    await expect(
+      expiredProvider.obtainToken({ ...auth, oauthRefreshToken: 'bad-refresh' }),
+    ).rejects.toThrow(/expired and refresh failed/i);
+
+    // Refresh token alone (after reload) works without a cached access token.
+    const reloadedProvider = new OAuth2TokenProvider({ clock: () => now });
+    requestMock.mockResolvedValueOnce(
+      jsonResponse({ access_token: 'reloaded-token', expires_in: 600 }),
+    );
+    const reloaded = await reloadedProvider.obtainToken({
+      ...auth,
+      oauthRefreshToken: 'refresh-reload',
+    });
+    expect(reloaded.accessToken).toBe('reloaded-token');
+    expect(reloaded.refreshToken).toBe('refresh-reload');
+  });
+
+  it('runs interactive code/PKCE and implicit flows through loopback authorization', async () => {
+    const authorizeLoopback = vi.fn();
+    (window.htk as any).oauth = { authorizeLoopback };
+    requestMock.mockResolvedValueOnce(
+      jsonResponse({
+        access_token: 'flow-token',
+        refresh_token: 'flow-refresh',
+        expires_in: 900,
+        token_type: 'Bearer',
+      }),
+    );
+    const auth = baseFields({
+      oauthGrant: 'authorizationCodePkce',
+      oauthAuthorizationUrl: 'https://provider.test/authorize',
+      oauthCallbackUrl: '',
+      oauthClientId: 'client-id',
+      oauthClientSecret: '',
+      oauthTokenUrl: 'https://auth.example.test/token',
+      oauthState: 'state-fixed',
+      oauthHeaderPrefix: 'Bearer',
+      token: '',
+    });
+    authorizeLoopback.mockResolvedValueOnce({
+      state: 'state-fixed',
+      code: 'loopback-code',
+      redirectUri: 'http://127.0.0.1:54321/callback',
+    });
+    const fixedNow = new Date('2026-05-01T00:00:00Z');
+    const provider = new OAuth2TokenProvider({ clock: () => fixedNow });
+    const result = await runOAuth2InteractiveFlow(auth, {
+      provider,
+      flowId: 'flow-1',
+    });
+    expect(authorizeLoopback).toHaveBeenCalledTimes(1);
+    const params = authorizeLoopback.mock.calls[0][0];
+    expect(params.flowId).toBe('flow-1');
+    expect(params.responseType).toBe('code');
+    expect(params.state).toBe('state-fixed');
+    const authorizeUrl = new URL(params.authorizationUrl);
+    expect(authorizeUrl.searchParams.get('state')).toBe('state-fixed');
+    expect(authorizeUrl.searchParams.get('code_challenge_method')).toBe('S256');
+    expect(authorizeUrl.searchParams.get('code_challenge')).toBe(result.authorization.codeChallenge);
+    expect(result.redirectUri).toBe('http://127.0.0.1:54321/callback');
+    expect(result.token.accessToken).toBe('flow-token');
+    expect(formOf(0)).toMatchObject({
+      grant_type: 'authorization_code',
+      code: 'loopback-code',
+      redirect_uri: 'http://127.0.0.1:54321/callback',
+      code_verifier: result.authorization.codeVerifier,
+    });
+    expect((await provider.obtainToken(auth)).accessToken).toBe('flow-token');
+
+    // State mismatch in the loopback result fails before exchanging the code.
+    requestMock.mockClear();
+    authorizeLoopback.mockResolvedValueOnce({
+      state: 'tampered',
+      code: 'loopback-code',
+      redirectUri: 'http://127.0.0.1:54321/callback',
+    });
+    await expect(runOAuth2InteractiveFlow(auth, { provider })).rejects.toThrow(
+      /state mismatch/i,
+    );
+    expect(requestMock).not.toHaveBeenCalled();
+
+    // Implicit flow stores the callback token directly without a token request.
+    authorizeLoopback.mockResolvedValueOnce({
+      state: 'state-fixed',
+      accessToken: 'implicit-loopback',
+      tokenType: 'Bearer',
+      expiresIn: 600,
+      scope: 'read',
+      redirectUri: 'http://127.0.0.1:54321/callback',
+    });
+    const implicitAuth = baseFields({
+      oauthGrant: 'implicit',
+      oauthAuthorizationUrl: 'https://provider.test/authorize',
+      oauthState: 'state-fixed',
+      token: '',
+    });
+    const implicit = await runOAuth2InteractiveFlow(implicitAuth, { provider });
+    expect(implicit.token.accessToken).toBe('implicit-loopback');
+    expect(implicit.token.expiresAt?.toISOString()).toBe('2026-05-01T00:10:00.000Z');
+    expect(authorizeLoopback.mock.calls.at(-1)?.[0].responseType).toBe('token');
+    expect(requestMock).not.toHaveBeenCalled();
+
+    // Cancellation/errors reject with the main-process message.
+    authorizeLoopback.mockRejectedValueOnce(new Error('Authorization cancelled.'));
+    await expect(runOAuth2InteractiveFlow(auth, { provider })).rejects.toThrow(
+      /cancelled/i,
+    );
+    authorizeLoopback.mockResolvedValueOnce({
+      state: 'state-fixed',
+      redirectUri: 'http://127.0.0.1:54321/callback',
+    });
+    await expect(runOAuth2InteractiveFlow(auth, { provider })).rejects.toThrow(
+      /authorization code/i,
+    );
+
+    // Without the Electron bridge, interactive authorization reports a clear error.
+    vi.stubGlobal('window', { htk: { http: { request: requestMock } } });
+    await expect(runOAuth2InteractiveFlow(auth, { provider })).rejects.toThrow(
+      /desktop app/i,
+    );
+    await expect(
+      runOAuth2InteractiveFlow(baseFields({ oauthGrant: 'clientCredentials' }), { provider }),
+    ).rejects.toThrow(/does not use interactive/i);
+  });
+
+  it('validates state and formats token expiry status', () => {
+    expect(() => assertOAuth2State('state-1', 'state-1')).not.toThrow();
+    expect(() => assertOAuth2State('', 'state-1')).toThrow(/state is empty/i);
+    expect(() => assertOAuth2State('state-1', null)).toThrow(/missing the state/i);
+    expect(() => assertOAuth2State('state-1', 'state-2')).toThrow(/state mismatch/i);
+
+    const now = new Date('2026-06-01T12:00:00Z');
+    expect(oauth2TokenExpiryStatus(null, now)).toMatchObject({
+      state: 'none',
+      label: '',
+    });
+    expect(oauth2TokenExpiryStatus('not-a-date', now).state).toBe('none');
+    expect(
+      oauth2TokenExpiryStatus(new Date('2026-06-01T12:30:00Z'), now),
+    ).toMatchObject({ state: 'active', label: 'Expires in 30m' });
+    expect(
+      oauth2TokenExpiryStatus('2026-06-01T11:55:00Z', now),
+    ).toMatchObject({ state: 'expired', label: 'Expired 5m ago' });
+    expect(
+      oauth2TokenExpiryStatus('2026-06-02T14:00:00Z', now).label,
+    ).toBe('Expires in 1d 2h');
+    expect(oauth2TokenExpiryStatus('2026-06-01T12:00:20Z', now).label).toBe(
+      'Expires in 20s',
+    );
+
+    expect(
+      formatOAuthError(
+        new Error("Error invoking remote method 'oauth:authorizeLoopback': Error: Authorization cancelled."),
+      ),
+    ).toBe('Authorization cancelled.');
+    expect(formatOAuthError('OAuth2Exception: bad state')).toBe('bad state');
   });
 });

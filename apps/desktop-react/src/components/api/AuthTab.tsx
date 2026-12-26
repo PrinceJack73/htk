@@ -1,10 +1,15 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ApiWorkspace } from '@/lib/use-api';
 import {
   authIsConfigured,
   type ApiAuthModel,
 } from '@/lib/api-model';
-import { buildOAuth2AuthorizationRequest } from '@/lib/api/oauth';
+import {
+  buildOAuth2AuthorizationRequest,
+  createOAuthFlowId,
+  formatOAuthError,
+  oauth2TokenExpiryStatus,
+} from '@/lib/api/oauth';
 import { cn } from '@/lib/utils';
 import { Button, Input, Label, Notice, Select, TextArea, Toggle } from './ui';
 
@@ -133,20 +138,61 @@ const JWT_ALGORITHMS = [
   'PS512',
 ].map((value) => ({ value, label: value }));
 
+type OAuthAuthorizeStatus = 'idle' | 'authorizing' | 'success' | 'cancelled' | 'error';
+
+interface OAuthAuthorizeState {
+  status: OAuthAuthorizeStatus;
+  message: string;
+  flowId: string | null;
+}
+
 const OAuth2Fields = ({
   auth,
   update,
+  workspace,
+  owner,
 }: {
   auth: ApiAuthModel;
   update: (patch: Partial<ApiAuthModel>) => void;
+  workspace: ApiWorkspace;
+  owner: 'request' | 'collection';
 }) => {
   const [authorizationUrl, setAuthorizationUrl] = useState('');
   const [urlError, setUrlError] = useState<string | null>(null);
+  const [authorizeState, setAuthorizeState] = useState<OAuthAuthorizeState>({
+    status: 'idle',
+    message: '',
+    flowId: null,
+  });
+  const [now, setNow] = useState(() => new Date());
+  const activeFlowRef = useRef<string | null>(null);
+  const cancelOAuth2 = workspace.cancelOAuth2;
+
   const interactive =
     auth.oauthGrant === 'authorizationCode' ||
     auth.oauthGrant === 'authorizationCodePkce' ||
     auth.oauthGrant === 'implicit';
   const needsTokenUrl = auth.oauthGrant !== 'implicit' && auth.oauthGrant !== 'manual';
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(new Date()), 15_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(
+    () => () => {
+      const flowId = activeFlowRef.current;
+      activeFlowRef.current = null;
+      if (flowId) void cancelOAuth2(flowId);
+    },
+    [cancelOAuth2],
+  );
+
+  const tokenExpiry = useMemo(
+    () => oauth2TokenExpiryStatus(auth.oauthAccessTokenExpiresAt, now),
+    [auth.oauthAccessTokenExpiresAt, now],
+  );
+  const derivedExpired = tokenExpiry.state === 'expired';
 
   const generateAuthorizationUrl = async () => {
     setUrlError(null);
@@ -155,9 +201,127 @@ const OAuth2Fields = ({
       setAuthorizationUrl(request.url);
     } catch (error) {
       setAuthorizationUrl('');
-      setUrlError(error instanceof Error ? error.message : String(error));
+      setUrlError(formatOAuthError(error));
     }
   };
+
+  const authorize = async () => {
+    const flowId = createOAuthFlowId();
+    activeFlowRef.current = flowId;
+    setAuthorizeState({
+      status: 'authorizing',
+      message: 'Opening the system browser and waiting for the OAuth callback on localhost…',
+      flowId,
+    });
+    try {
+      const token = await workspace.authorizeOAuth2(owner, auth, { flowId });
+      if (activeFlowRef.current === flowId) activeFlowRef.current = null;
+      setAuthorizeState({
+        status: 'success',
+        message: token.expiresAt
+          ? `Authorization succeeded. Access token acquired (expires ${token.expiresAt.toLocaleString()}).`
+          : 'Authorization succeeded. Access token acquired.',
+        flowId: null,
+      });
+      setNow(new Date());
+    } catch (error) {
+      if (activeFlowRef.current === flowId) activeFlowRef.current = null;
+      const message = formatOAuthError(error);
+      const cancelled =
+        /cancel/i.test(message) ||
+        (error instanceof Error && error.name === 'OAuthLoopbackError' && /cancel/i.test(error.message));
+      setAuthorizeState({
+        status: cancelled ? 'cancelled' : 'error',
+        message,
+        flowId: null,
+      });
+    }
+  };
+
+  const cancelAuthorize = () => {
+    const flowId = activeFlowRef.current ?? authorizeState.flowId;
+    if (!flowId) return;
+    setAuthorizeState((current) => ({
+      ...current,
+      message: 'Cancelling authorization…',
+    }));
+    void cancelOAuth2(flowId);
+  };
+
+  const refreshAccessToken = async () => {
+    setAuthorizeState({
+      status: 'authorizing',
+      message: 'Refreshing the access token…',
+      flowId: null,
+    });
+    try {
+      const token = await workspace.refreshOAuth2(owner, auth);
+      setAuthorizeState({
+        status: 'success',
+        message: token.expiresAt
+          ? `Access token refreshed (expires ${token.expiresAt.toLocaleString()}).`
+          : 'Access token refreshed.',
+        flowId: null,
+      });
+      setNow(new Date());
+    } catch (error) {
+      setAuthorizeState({
+        status: 'error',
+        message: formatOAuthError(error),
+        flowId: null,
+      });
+    }
+  };
+
+  const authorizing = authorizeState.status === 'authorizing';
+  const statusLabel =
+    authorizeState.status === 'authorizing'
+      ? authorizeState.flowId
+        ? 'Authorizing'
+        : 'Refreshing'
+      : authorizeState.status === 'success'
+        ? derivedExpired
+          ? 'Expired'
+          : 'Success'
+        : authorizeState.status === 'cancelled'
+          ? 'Cancelled'
+          : authorizeState.status === 'error'
+            ? 'Error'
+            : derivedExpired
+              ? 'Expired'
+              : '';
+  const statusText =
+    authorizeState.status === 'authorizing'
+      ? authorizeState.message
+      : authorizeState.status === 'success'
+        ? derivedExpired
+          ? 'The access token has expired. Authorize again or refresh to obtain a new token.'
+          : authorizeState.message
+        : authorizeState.status === 'cancelled'
+          ? authorizeState.message || 'Authorization cancelled.'
+          : authorizeState.status === 'error'
+            ? `Authorization failed: ${authorizeState.message}`
+            : derivedExpired
+              ? `The access token ${tokenExpiry.label.toLowerCase()}. Authorize again or refresh to obtain a new token.`
+              : '';
+  const statusTone =
+    authorizeState.status === 'error'
+      ? 'danger'
+      : authorizeState.status === 'cancelled' || derivedExpired
+        ? 'warn'
+        : authorizeState.status === 'success'
+          ? 'signal'
+          : 'info';
+  const showStatus = authorizeState.status !== 'idle' || derivedExpired;
+  const authorizeLabel = authorizing
+    ? authorizeState.flowId
+      ? 'Authorizing…'
+      : 'Working…'
+    : authorizeState.status === 'cancelled' || authorizeState.status === 'error'
+      ? 'Retry authorization'
+      : authorizeState.status === 'success' || derivedExpired
+        ? 'Authorize again'
+        : 'Authorize';
 
   return (
     <div className="max-w-[720px] space-y-3">
@@ -191,7 +355,7 @@ const OAuth2Fields = ({
               label="Callback URL"
               value={auth.oauthCallbackUrl}
               onChange={(oauthCallbackUrl) => update({ oauthCallbackUrl })}
-              placeholder="https://app.example.com/callback"
+              placeholder="Optional custom callback (Authorize uses localhost)"
             />
           </>
         ) : null}
@@ -227,7 +391,7 @@ const OAuth2Fields = ({
               label="State"
               value={auth.oauthState}
               onChange={(oauthState) => update({ oauthState })}
-              placeholder="Optional CSRF state"
+              placeholder="Optional CSRF state (generated when blank)"
             />
             {auth.oauthGrant === 'authorizationCodePkce' ? (
               <SelectField
@@ -278,20 +442,71 @@ const OAuth2Fields = ({
         {auth.oauthGrant === 'manual' || interactive ? (
           <div className="col-span-2">
             <Field
-              label="Access token"
+              label={interactive ? 'Access token (manual fallback)' : 'Access token'}
               value={auth.token}
               onChange={(token) => update({ token })}
               password
               placeholder="Paste an access token obtained from the provider"
               hint={
                 interactive
-                  ? 'Use the authorization URL below to obtain a token, then paste it here. It is attached to requests with the header prefix above.'
+                  ? 'Optional manual fallback: paste a token obtained elsewhere. It is used instead of the browser-authorized token and attached with the header prefix above.'
                   : undefined
               }
             />
           </div>
         ) : null}
       </div>
+
+      {interactive ? (
+        <div className="space-y-2 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="signal"
+              onClick={() => void authorize()}
+              disabled={authorizing}
+            >
+              {authorizeLabel}
+            </Button>
+            {authorizing && authorizeState.flowId ? (
+              <Button size="sm" variant="danger" onClick={cancelAuthorize}>
+                Cancel
+              </Button>
+            ) : null}
+            {auth.oauthRefreshToken.trim() && auth.oauthGrant !== 'implicit' ? (
+              <Button
+                size="sm"
+                onClick={() => void refreshAccessToken()}
+                disabled={authorizing}
+              >
+                Refresh token
+              </Button>
+            ) : null}
+          </div>
+          {showStatus ? (
+            <Notice tone={statusTone}>
+              {statusLabel ? (
+                <span className="font-medium uppercase tracking-[0.3px]">{statusLabel}: </span>
+              ) : null}
+              {statusText}
+            </Notice>
+          ) : null}
+          {tokenExpiry.state !== 'none' ? (
+            <div className="text-[11px] text-[var(--htk-text-secondary)]">
+              Access token status: {tokenExpiry.label}
+              {tokenExpiry.expiresAt
+                ? ` (${tokenExpiry.expiresAt.toLocaleString()})`
+                : ''}
+            </div>
+          ) : null}
+          <Hint>
+            Authorize opens your system browser and starts a temporary localhost callback server
+            for this flow, validates the returned state, and exchanges the authorization code
+            (including PKCE when selected). The access token is cached in memory and stored via
+            the encrypted secret store; only refresh/expiry metadata is written to the collection.
+          </Hint>
+        </div>
+      ) : null}
 
       {interactive ? (
         <div className="space-y-2 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-3">
@@ -328,9 +543,8 @@ const OAuth2Fields = ({
             />
           ) : null}
           <Hint>
-            Authorization-code/PKCE/implicit browser flows need the provider redirect handled on a
-            registered callback URL. The generated URL starts the consent flow; after the provider
-            redirects, paste the returned access token into the field above to send requests.
+            Manual fallback: generate a URL for a custom registered callback URL, complete consent
+            in the browser, then paste the returned token into the access token field above.
           </Hint>
         </div>
       ) : null}
@@ -345,8 +559,9 @@ const OAuth2Fields = ({
           </div>
         ) : null}
         <div>
-          The access token is exchanged when sending and kept in memory only; refresh-token
-          rotation is written back to this auth document.
+          The access token is exchanged/cached when authorizing or sending and kept in memory
+          plus the encrypted secret store; refresh-token rotation and expiry metadata are written
+          back to this auth document.
         </div>
       </div>
     </div>
@@ -356,9 +571,13 @@ const OAuth2Fields = ({
 function AuthFields({
   auth,
   onChange,
+  workspace,
+  owner,
 }: {
   auth: ApiAuthModel;
   onChange: (patch: Partial<ApiAuthModel>) => void;
+  workspace: ApiWorkspace;
+  owner: 'request' | 'collection';
 }) {
   const update = (patch: Partial<ApiAuthModel>) => onChange(patch);
 
@@ -529,7 +748,7 @@ function AuthFields({
     );
   }
   if (auth.type === 'oauth2') {
-    return <OAuth2Fields auth={auth} update={update} />;
+    return <OAuth2Fields auth={auth} update={update} workspace={workspace} owner={owner} />;
   }
   if (auth.type === 'digest') {
     return (
@@ -1055,10 +1274,15 @@ export function AuthTab({ workspace }: { workspace: ApiWorkspace }) {
               />
             </label>
           </div>
-          <AuthFields auth={collection.auth} onChange={updateCollectionAuth} />
+          <AuthFields
+            auth={collection.auth}
+            onChange={updateCollectionAuth}
+            workspace={workspace}
+            owner="collection"
+          />
         </div>
       ) : (
-        <AuthFields auth={auth} onChange={updateRequestAuth} />
+        <AuthFields auth={auth} onChange={updateRequestAuth} workspace={workspace} owner="request" />
       )}
       <div className="text-[11px] text-[var(--htk-text-tertiary)]">
         Secrets stay local; variable references like {'{{token}}'} are resolved from the request,

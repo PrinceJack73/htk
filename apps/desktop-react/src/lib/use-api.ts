@@ -84,7 +84,16 @@ import {
   sessionAllowsUrl,
   type ApiSessionModel,
 } from './api/session';
-import { OAuth2TokenProvider, type OAuth2Token } from './api/oauth';
+import {
+  OAuth2Exception,
+  OAuth2TokenProvider,
+  isInteractiveOAuth2Grant,
+  oauth2SecretAccount,
+  parseStoredOAuth2Token,
+  runOAuth2InteractiveFlow,
+  serializeOAuth2Token,
+  type OAuth2Token,
+} from './api/oauth';
 import { applyAuthSigning, COMPUTED_AUTH_TYPES } from './api/auth-signing';
 import {
   applyScriptRuntimeOps,
@@ -172,6 +181,17 @@ export function collectionKey(collection: CollectionModel): string {
 
 export function collectionContextId(collection: CollectionModel): string {
   return collection.docId || String(collection.raw.id ?? '');
+}
+
+function oauth2StorageScopeId(
+  collection: CollectionModel,
+  requestId: string,
+  requestOwnsAuth: boolean,
+): string {
+  const base = collectionContextId(collection) || collectionKey(collection);
+  return requestOwnsAuth
+    ? `${base}:request:${requestId}`
+    : `${base}:collection`;
 }
 
 function headerValueFrom(
@@ -1603,7 +1623,18 @@ export function useApiWorkspace(connected: boolean) {
   // -------------------------------------------------------------------------
 
   const persistOAuthMetadata = useCallback(
-    (collectionKeyValue: string, requestId: string, requestOwnsAuth: boolean, token: OAuth2Token) => {
+    (
+      collectionKeyValue: string,
+      requestId: string,
+      requestOwnsAuth: boolean,
+      token: OAuth2Token,
+      options?: { storeAccessToken?: boolean; storageScopeId?: string },
+    ) => {
+      const nextRefreshToken = (current: string) =>
+        token.refreshToken && token.refreshToken !== current
+          ? token.refreshToken
+          : current;
+      const expiresAt = token.expiresAt ? token.expiresAt.toISOString() : null;
       commitCollections((current) =>
         current.map((collection) => {
           if (collectionKey(collection) !== collectionKeyValue) return collection;
@@ -1612,14 +1643,9 @@ export function useApiWorkspace(connected: boolean) {
               ...request,
               auth: {
                 ...request.auth,
-                oauthRefreshToken:
-                  token.refreshToken && token.refreshToken !== request.auth.oauthRefreshToken
-                    ? token.refreshToken
-                    : request.auth.oauthRefreshToken,
+                oauthRefreshToken: nextRefreshToken(request.auth.oauthRefreshToken),
                 oauthLastRefreshAt: token.issuedAt.toISOString(),
-                oauthAccessTokenExpiresAt: token.expiresAt
-                  ? token.expiresAt.toISOString()
-                  : null,
+                oauthAccessTokenExpiresAt: expiresAt,
               },
             }));
           }
@@ -1628,21 +1654,196 @@ export function useApiWorkspace(connected: boolean) {
             ...collection,
             auth: {
               ...collection.auth,
-              oauthRefreshToken:
-                token.refreshToken && token.refreshToken !== collection.auth.oauthRefreshToken
-                  ? token.refreshToken
-                  : collection.auth.oauthRefreshToken,
+              oauthRefreshToken: nextRefreshToken(collection.auth.oauthRefreshToken),
               oauthLastRefreshAt: token.issuedAt.toISOString(),
-              oauthAccessTokenExpiresAt: token.expiresAt
-                ? token.expiresAt.toISOString()
-                : null,
+              oauthAccessTokenExpiresAt: expiresAt,
             },
           };
         }),
       );
+      if (
+        options?.storeAccessToken &&
+        options.storageScopeId &&
+        typeof window !== 'undefined' &&
+        window.htk?.secrets?.set
+      ) {
+        void window.htk.secrets
+          .set(
+            oauth2SecretAccount(options.storageScopeId),
+            serializeOAuth2Token(token),
+          )
+          .catch(() => undefined);
+      }
     },
     [commitCollections],
   );
+
+  const loadStoredInteractiveToken = useCallback(
+    async (auth: ApiAuthModel, storageScopeId: string) => {
+      const provider = oauthProviderRef.current;
+      if (!provider || provider.hasInteractiveToken(auth)) return;
+      if (
+        typeof window === 'undefined' ||
+        !window.htk?.secrets?.get
+      ) {
+        return;
+      }
+      try {
+        const raw = await window.htk.secrets.get(
+          oauth2SecretAccount(storageScopeId),
+        );
+        const stored = parseStoredOAuth2Token(raw, auth);
+        if (stored) provider.seedInteractiveToken(auth, stored);
+      } catch {
+        // Treat unavailable secrets as absent.
+      }
+    },
+    [],
+  );
+
+  const persistInteractiveOAuthToken = useCallback(
+    async (
+      collection: CollectionModel,
+      requestId: string | null,
+      owner: 'request' | 'collection',
+      token: OAuth2Token,
+    ) => {
+      const requestOwnsAuth = owner === 'request';
+      const targetRequestId = requestOwnsAuth ? requestId ?? '' : '';
+      if (requestOwnsAuth && !targetRequestId) {
+        throw new OAuth2Exception('Select a request before authorizing OAuth 2.0.');
+      }
+      const storageScopeId = oauth2StorageScopeId(
+        collection,
+        targetRequestId,
+        requestOwnsAuth,
+      );
+      if (
+        typeof window !== 'undefined' &&
+        window.htk?.secrets?.set
+      ) {
+        try {
+          await window.htk.secrets.set(
+            oauth2SecretAccount(storageScopeId),
+            serializeOAuth2Token(token),
+          );
+        } catch {
+          // The access token is still cached in memory for this session.
+        }
+      }
+      const key = collectionKey(collection);
+      const nextRefreshToken = (current: string) =>
+        token.refreshToken && token.refreshToken !== current
+          ? token.refreshToken
+          : current;
+      const expiresAt = token.expiresAt ? token.expiresAt.toISOString() : null;
+      commitCollections((current) =>
+        current.map((item) => {
+          if (collectionKey(item) !== key) return item;
+          if (requestOwnsAuth) {
+            return updateRequest(item, targetRequestId, (request) => ({
+              ...request,
+              auth: {
+                ...request.auth,
+                token: '',
+                oauthRefreshToken: nextRefreshToken(request.auth.oauthRefreshToken),
+                oauthLastRefreshAt: token.issuedAt.toISOString(),
+                oauthAccessTokenExpiresAt: expiresAt,
+              },
+            }));
+          }
+          if (item.auth.type !== 'oauth2') return item;
+          return {
+            ...item,
+            auth: {
+              ...item.auth,
+              token: '',
+              oauthRefreshToken: nextRefreshToken(item.auth.oauthRefreshToken),
+              oauthLastRefreshAt: token.issuedAt.toISOString(),
+              oauthAccessTokenExpiresAt: expiresAt,
+            },
+          };
+        }),
+      );
+      rememberSecrets([token.accessToken, token.headerValue]);
+      const updatedCollection = collectionsRef.current.find(
+        (item) => collectionKey(item) === key,
+      );
+      if (updatedCollection) {
+        markDirty(key, requestOwnsAuth ? targetRequestId : undefined);
+        if (updatedCollection.docId) {
+          await persistCollectionIfPossible(updatedCollection);
+        }
+      }
+    },
+    [
+      commitCollections,
+      markDirty,
+      persistCollectionIfPossible,
+      rememberSecrets,
+    ],
+  );
+
+  const authorizeOAuth2 = useCallback(
+    async (
+      owner: 'request' | 'collection',
+      auth: ApiAuthModel,
+      options?: { flowId?: string; timeoutMs?: number },
+    ): Promise<OAuth2Token> => {
+      const collection = currentSelectedCollection();
+      if (!collection) {
+        throw new OAuth2Exception('Select a collection before authorizing OAuth 2.0.');
+      }
+      const requestId =
+        owner === 'request' ? selectedRequestRef.current?.id ?? null : null;
+      if (owner === 'request' && !requestId) {
+        throw new OAuth2Exception('Select a request before authorizing OAuth 2.0.');
+      }
+      const result = await runOAuth2InteractiveFlow(auth, {
+        flowId: options?.flowId,
+        timeoutMs: options?.timeoutMs,
+        provider: oauthProviderRef.current ?? undefined,
+      });
+      await persistInteractiveOAuthToken(collection, requestId, owner, result.token);
+      return result.token;
+    },
+    [currentSelectedCollection, persistInteractiveOAuthToken],
+  );
+
+  const refreshOAuth2 = useCallback(
+    async (
+      owner: 'request' | 'collection',
+      auth: ApiAuthModel,
+    ): Promise<OAuth2Token> => {
+      const collection = currentSelectedCollection();
+      if (!collection) {
+        throw new OAuth2Exception('Select a collection before refreshing OAuth 2.0.');
+      }
+      const requestId =
+        owner === 'request' ? selectedRequestRef.current?.id ?? null : null;
+      if (owner === 'request' && !requestId) {
+        throw new OAuth2Exception('Select a request before refreshing OAuth 2.0.');
+      }
+      const token = await oauthProviderRef.current!.refreshInteractiveToken(auth);
+      await persistInteractiveOAuthToken(collection, requestId, owner, token);
+      return token;
+    },
+    [currentSelectedCollection, persistInteractiveOAuthToken],
+  );
+
+  const cancelOAuth2 = useCallback(async (flowId: string) => {
+    if (
+      typeof window === 'undefined' ||
+      !window.htk?.oauth?.cancelLoopback
+    ) {
+      return;
+    }
+    try {
+      await window.htk.oauth.cancelLoopback(flowId);
+    } catch {
+      // Cancellation is best effort.
+    }
+  }, []);
 
   const executeScriptHttpRequest = useCallback(
     async (request: ScriptSendRequest): Promise<ScriptHttpResponseData> => {
@@ -1962,11 +2163,21 @@ export function useApiWorkspace(connected: boolean) {
       };
       let built = buildSendDocumentWithContext(collection, request, context);
       const requestOwnsAuth = request.auth.type === 'oauth2';
+      const oauthStorageScopeId = oauth2StorageScopeId(
+        collection,
+        request.id,
+        requestOwnsAuth,
+      );
       let sessionMessages: string[] = [];
       let oauthRequestError: string | null = null;
 
       if (built.auth.type === 'oauth2') {
         try {
+          const interactiveGrant = isInteractiveOAuth2Grant(built.auth.oauthGrant);
+          const usingManualToken = Boolean(built.auth.token.trim());
+          if (interactiveGrant && !usingManualToken) {
+            await loadStoredInteractiveToken(built.auth, oauthStorageScopeId);
+          }
           const token = await oauthProviderRef.current!.obtainToken({
             type: built.auth.type,
             username: built.auth.username,
@@ -1982,7 +2193,16 @@ export function useApiWorkspace(connected: boolean) {
             oauthTokenType: built.auth.oauthTokenType,
           });
           rememberSecrets([token.accessToken, token.headerValue]);
-          persistOAuthMetadata(collectionKey(collection), request.id, requestOwnsAuth, token);
+          persistOAuthMetadata(
+            collectionKey(collection),
+            request.id,
+            requestOwnsAuth,
+            token,
+            {
+              storeAccessToken: interactiveGrant && !usingManualToken,
+              storageScopeId: oauthStorageScopeId,
+            },
+          );
           built = buildSendDocumentWithContext(collection, request, {
             ...context,
             oauthToken: token.headerValue,
@@ -2096,7 +2316,13 @@ export function useApiWorkspace(connected: boolean) {
         request,
       };
     },
-    [persistOAuthMetadata, redactSecret, rememberSecrets, runScriptPhase],
+    [
+      loadStoredInteractiveToken,
+      persistOAuthMetadata,
+      redactSecret,
+      rememberSecrets,
+      runScriptPhase,
+    ],
   );
 
   const send = useCallback(async () => {
@@ -3650,6 +3876,11 @@ export function useApiWorkspace(connected: boolean) {
     refreshGraphqlSchema,
     forgetRecentSchema,
     locationDisplayName,
+
+    // OAuth 2.0 interactive authorization
+    authorizeOAuth2,
+    refreshOAuth2,
+    cancelOAuth2,
 
     // Helpers exposed for UI
     collectionKey,

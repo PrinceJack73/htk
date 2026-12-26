@@ -8,6 +8,7 @@ import type {
   FileFilter,
   HtkBridge,
   HttpRequestParams,
+  OAuthLoopbackParams,
   ReplayParams,
   ResolvePausedParams,
   SearchExchangesParams,
@@ -151,6 +152,12 @@ const bridge: HtkBridge = {
   http: {
     request: (params: HttpRequestParams) =>
       ipcRenderer.invoke('http:request', params),
+  },
+  oauth: {
+    authorizeLoopback: (params: OAuthLoopbackParams) =>
+      ipcRenderer.invoke('oauth:authorizeLoopback', params),
+    cancelLoopback: (flowId: string) =>
+      ipcRenderer.invoke('oauth:cancelLoopback', flowId),
   },
   aws: {
     credentials: (profile: string) =>

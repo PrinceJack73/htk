@@ -436,6 +436,27 @@ export interface HttpResponseData {
   error: string;
 }
 
+export interface OAuthLoopbackParams {
+  /** Caller-generated flow id used to cancel the pending authorization. */
+  flowId: string;
+  /** Authorization URL built by the renderer (state/PKCE included). */
+  authorizationUrl: string;
+  /** Expected CSRF state; callbacks with any other state are rejected. */
+  state: string;
+  responseType?: 'code' | 'token';
+  timeoutMs?: number;
+}
+
+export interface OAuthLoopbackResult {
+  state: string;
+  redirectUri: string;
+  code?: string;
+  accessToken?: string;
+  tokenType?: string;
+  expiresIn?: number;
+  scope?: string;
+}
+
 export interface SendWsFrameParams {
   exchangeId: string;
   clientToServer: boolean;
@@ -550,6 +571,12 @@ export interface HtkBridge {
   };
   http: {
     request(params: HttpRequestParams): Promise<HttpResponseData>;
+  };
+  oauth: {
+    /** Start a loopback HTTP callback server, open the system browser and await the callback. */
+    authorizeLoopback(params: OAuthLoopbackParams): Promise<OAuthLoopbackResult>;
+    /** Cancel a pending loopback authorization and close its callback server. */
+    cancelLoopback(flowId: string): Promise<void>;
   };
   aws: {
     credentials(profile: string): Promise<AwsCredentials | null>;

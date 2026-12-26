@@ -16,5 +16,9 @@
   "include": [
     "electron",
     "shared"
+  ],
+  "exclude": [
+    "electron/**/*.test.ts",
+    "shared/**/*.test.ts"
   ]
 }
