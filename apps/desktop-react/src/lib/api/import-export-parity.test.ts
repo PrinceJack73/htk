@@ -367,7 +367,7 @@ describe('Requestly custom package import', () => {
     expect(collection.raw._requestly_packages).toHaveLength(3);
   });
 
-  it('warns about external requires inside packages but still preserves the package source', () => {
+  it('recognizes shimmed dependencies and warns accurately about blocked or unavailable requires', async () => {
     const result = importRequestly(
       JSON.stringify({
         meta: { version: '1.1.0' },
@@ -382,7 +382,8 @@ describe('Requestly custom package import', () => {
               type: 'http',
               request: { method: 'GET', url: 'https://api.test/crypto' },
               scripts: {
-                preRequest: 'const helper = require("crypto-helper.js"); console.log(helper);',
+                preRequest:
+                  'const helper = require("crypto-helper.js"); console.log(helper.sign("payload"));',
               },
             },
           },
@@ -390,22 +391,49 @@ describe('Requestly custom package import', () => {
         packages: [
           {
             name: 'crypto-helper',
-            content: 'const crypto = require("crypto"); module.exports = crypto;',
+            content:
+              'const crypto = require("crypto"); const fs = require("fs"); const leftPad = require("left-pad"); module.exports = { sign: (text) => crypto.createHash("sha256").update(text).digest("hex"), fs, leftPad };',
           },
         ],
       }),
     );
 
-    expect(
-      result.warnings.some(
-        (warning) =>
-          warning.includes('Requestly custom package "crypto-helper" requires "crypto"') &&
-          warning.includes('not available in HTK API scripts'),
-      ),
-    ).toBe(true);
+    const warnings = result.warnings.join('\n');
+    expect(warnings).not.toContain('requires "crypto"');
+    expect(warnings).toContain('Requestly custom package "crypto-helper" requires "fs"');
+    expect(warnings).toContain('blocked in HTK API scripts');
+    expect(warnings).toContain('Requestly custom package "crypto-helper" requires "left-pad"');
+    expect(warnings).toContain('not available in HTK API scripts');
     const request = result.collections[0].items[0];
     if (request.kind !== 'request') throw new Error('expected request');
-    expect(request.scripts.preRequest).toContain('module.exports = crypto;');
+    expect(request.scripts.preRequest).toContain('module.exports = {');
+    expect(request.scripts.preRequest).toContain('module.exports = { sign:');
+
+    const run = await runApiScripts({
+      phase: 'pre-request',
+      scripts: [{ scope: 'request', name: request.name, source: request.scripts.preRequest }],
+      request,
+      variables: {
+        environment: { id: 'env_pkg', name: 'Env', values: {} },
+        collection: {},
+        globals: {},
+        request: {},
+        runtime: {},
+        iteration: {},
+      },
+      info: {
+        requestId: request.id,
+        requestName: request.name,
+        iteration: 1,
+        iterationCount: 1,
+        location: ['External package deps', request.name],
+      },
+      sendRequest: async () => {
+        throw new Error('unexpected sendRequest');
+      },
+    });
+    expect(run.error).toContain('"fs"');
+    expect(run.error).toContain('blocked');
   });
 
   it('preserves a packages-only export in collection metadata instead of discarding it', () => {

@@ -83,6 +83,7 @@ const {
   API_SCRIPT_DEFAULT_TIMEOUT_MS,
   runApiScripts,
 } = await import('./scripts.ts');
+const { ScriptBuffer } = await import('./script-buffer.ts');
 
 const post = (message) => {
   try {
@@ -92,9 +93,19 @@ const post = (message) => {
   }
 };
 
-// Deny ambient network APIs even before user code runs. User scripts receive
-// the runtime's fetch shim and sendRequest RPC instead; these globals exist
-// only so constructor/global access cannot bypass the host-mediated network.
+// Replace Node's Buffer with the sandbox-safe implementation, then deny
+// ambient network APIs even before user code runs. User scripts receive the
+// runtime's fetch shim and sendRequest RPC instead; these globals exist only
+// so constructor/global access cannot bypass the host-mediated network.
+try {
+  Object.defineProperty(globalThis, 'Buffer', {
+    value: ScriptBuffer,
+    writable: false,
+    configurable: false,
+  });
+} catch {
+  // Best-effort hardening.
+}
 for (const name of ['fetch', 'WebSocket', 'XMLHttpRequest', 'EventSource']) {
   try {
     Object.defineProperty(globalThis, name, {
@@ -172,7 +183,6 @@ const SHADOWED_GLOBALS = [
   '__filename',
   'global',
   'globalThis',
-  'Buffer',
 ];
 
 /**
@@ -182,12 +192,13 @@ const SHADOWED_GLOBALS = [
  * timeout/cancellation.
  */
 async function evaluate(source, paramNames, args) {
+  const shadowed = SHADOWED_GLOBALS.filter((name) => !paramNames.includes(name));
   const fn = new AsyncFunction(
     ...paramNames,
-    ...SHADOWED_GLOBALS,
+    ...shadowed,
     `"use strict";\n${source}\n//# sourceURL=htk-api-script.js\n`,
   );
-  await fn(...args, ...SHADOWED_GLOBALS.map(() => undefined));
+  await fn(...args, ...shadowed.map(() => undefined));
 }
 
 async function handleRun(message) {
