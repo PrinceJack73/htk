@@ -16,13 +16,17 @@ import {
   type ApiScriptsModel,
 } from '../../api-model';
 import {
+  assertionDisplayName,
   buildHeaderContainsAssertion,
   buildJsonPathEqualsAssertion,
+  buildJsonPathExistsAssertion,
   buildResponseTimeAssertion,
   buildStatusAssertion,
   buildStatusRangeAssertion,
   parseApiAssertion,
+  parseApiExtraction,
   type ApiAssertionModel,
+  type ApiExtractionModel,
 } from '../assertions';
 import {
   asBool,
@@ -44,6 +48,7 @@ import {
 
 export const POSTMAN_COLLECTION_SCHEMA =
   'https://schema.getpostman.com/json/collection/v2.1.0/collection.json';
+const POSTMAN_TEST_MARKER = '// htk:postman-tests';
 
 export interface PostmanImportResult {
   collection: CollectionModel;
@@ -331,6 +336,7 @@ function parseItems(
       if (request) {
         const events = parsePostmanEvents(map['event'], warnings, name || 'request');
         request.tests.push(...events.assertions);
+        request.extract = events.extractions;
         request.scripts = events.scripts;
         request.comments.push(...parseComments(map, warnings));
         items.push(request);
@@ -422,6 +428,18 @@ const TEXT_EQL = new RegExp(
 const SCRIPT_WRAPPER =
   /^(?:pm\.test\(|pm\.sendRequest\(|\}\)|\)\;|\};|if\s*\(|for\s*\(|while\s*\(|[{}]\s*;?\s*$)/;
 const PATH_SEGMENT = new RegExp(`^\\[\\s*(?:(\\d+)|(${JS_STRING}))\\s*\\]$`);
+const STATUS_ONE_OF = new RegExp(
+  `pm\\.expect\\(\\s*pm\\.response\\.code\\s*\\)\\.to\\.be\\.oneOf\\(\\s*\\[([^\\]]*)\\]\\s*\\)`,
+);
+const CONTENT_TYPE_CONTAINS = new RegExp(
+  `pm\\.expect\\(\\s*pm\\.response\\.headers\\.get\\(\\s*(${JS_STRING})\\s*\\)\\s*(?:\\?\\?|\\|\\|)\\s*""\\s*\\)\\.to\\.(?:be\\.)?(?:include|contain)\\(\\s*(${JS_STRING})\\s*\\)`,
+);
+const EXTRACTION_SET_LINE = new RegExp(
+  `^(?:pm|rq)\\.(?:environment|collectionVariables)\\.set\\(\\s*(${JS_STRING})\\s*,\\s*([\\s\\S]+?)\\s*\\)\\s*;?\\s*$`,
+);
+const EXTRACTION_HEADER_GET = new RegExp(
+  `^pm\\.response\\.headers\\.get\\(\\s*(${JS_STRING})\\s*\\)$`,
+);
 
 function jsLiteral(raw: string): unknown {
   const text = raw.trim();
@@ -525,6 +543,192 @@ function normalizeJsonPath(raw: string): string {
   return out || path;
 }
 
+function parseStatusTokens(raw: string): number[] | null {
+  const text = raw.trim();
+  if (!text) return null;
+  let parts: string[];
+  if (text.startsWith('[')) {
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(decoded)) return null;
+    parts = decoded.map((value) => String(value));
+  } else {
+    parts = text.split(',');
+  }
+  const values: number[] = [];
+  for (const part of parts) {
+    let token = part.trim();
+    if (!token) return null;
+    if (
+      (token.startsWith('"') && token.endsWith('"')) ||
+      (token.startsWith("'") && token.endsWith("'"))
+    ) {
+      token = token.slice(1, -1).trim();
+    }
+    if (!/^\d{1,3}$/.test(token)) return null;
+    values.push(Number.parseInt(token, 10));
+  }
+  return values.length ? values : null;
+}
+
+function parseJsValue(raw: string): { ok: true; value: unknown } | { ok: false } {
+  const text = raw.trim();
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch {
+    // Fall through to JS literal syntax.
+  }
+  try {
+    return { ok: true, value: jsLiteral(text) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function encodeJsonValueSafe(value: unknown): string {
+  try {
+    const encoded = JSON.stringify(value);
+    return encoded === undefined ? 'null' : encoded;
+  } catch {
+    return String(value);
+  }
+}
+
+function parseExpectJsonLine(line: string): ApiAssertionModel | null {
+  const prefix = 'pm.expect(pm.response.json()';
+  if (!line.startsWith(prefix)) return null;
+  let index = prefix.length;
+  let access = '';
+  if (line[index] === ')') {
+    index++;
+  } else if (line[index] === '.' || line[index] === '[') {
+    const start = index;
+    let bracket = 0;
+    let quote: string | null = null;
+    let escaped = false;
+    while (index < line.length) {
+      const char = line[index];
+      if (quote) {
+        if (escaped) escaped = false;
+        else if (char === '\\') escaped = true;
+        else if (char === quote) quote = null;
+        index++;
+        continue;
+      }
+      if (char === '"' || char === "'" || char === '`') {
+        quote = char;
+        index++;
+        continue;
+      }
+      if (char === '[') bracket++;
+      else if (char === ']') {
+        if (bracket > 0) bracket--;
+      } else if (char === '(' && bracket === 0) {
+        return null;
+      } else if (char === ')' && bracket === 0) {
+        break;
+      }
+      index++;
+    }
+    if (quote || line[index] !== ')') return null;
+    access = line.slice(start, index).trim();
+    index++;
+  } else {
+    return null;
+  }
+  const tail = line.slice(index).trim();
+  const existsMatch = /^\.to\.(?:be\.)?(?:exist|ok)(?:\s*;)?$/i.exec(tail);
+  const notUndefinedMatch =
+    /^\.to\.not\.be\.(?:undefined|null)(?:\s*;)?$/i.exec(tail);
+  if (existsMatch || notUndefinedMatch) {
+    if (!access) return buildJsonPathExistsAssertion('');
+    const path = normalizeJsonPath(access);
+    return buildJsonPathExistsAssertion(path);
+  }
+  const eqMatch =
+    /^\.to(?:\.deep)?(?:\.be)?\.(?:eql|equal)\(([\s\S]*)\)\s*;?$/.exec(
+      tail,
+    );
+  if (eqMatch) {
+    const parsed = parseJsValue(eqMatch[1]);
+    if (!parsed.ok) return null;
+    const expected = encodeJsonValueSafe(parsed.value);
+    if (!access) {
+      return {
+        ...buildStatusAssertion(200),
+        type: 'body',
+        target: '',
+        operator: 'equalsJson',
+        expected,
+      };
+    }
+    return {
+      ...buildJsonPathEqualsAssertion(normalizeJsonPath(access), parsed.value),
+      expected,
+    };
+  }
+  const containsMatch =
+    /^\.to(?:\.be)?\.(?:include|contain)\(([\s\S]*)\)\s*;?$/.exec(tail);
+  if (containsMatch) {
+    if (!access) return null;
+    const parsed = parseJsValue(containsMatch[1]);
+    if (!parsed.ok) return null;
+    return {
+      ...buildStatusAssertion(200),
+      type: 'body',
+      target: normalizeJsonPath(access),
+      operator: 'jsonPathContains',
+      expected: encodeJsonValueSafe(parsed.value),
+    };
+  }
+  return null;
+}
+
+function mapExtractionLine(line: string): ApiExtractionModel | null {
+  const match = EXTRACTION_SET_LINE.exec(line);
+  if (!match) return null;
+  let name: string;
+  try {
+    name = jsLiteral(match[1]) as string;
+  } catch {
+    return null;
+  }
+  if (!name.trim()) return null;
+  const valueExpression = match[2].trim();
+  if (/^(?:String\(\s*)?pm\.response\.code\s*\)?$/.test(valueExpression)) {
+    return parseApiExtraction({ name, source: 'status', path: '' });
+  }
+  const headerMatch = EXTRACTION_HEADER_GET.exec(valueExpression);
+  if (headerMatch) {
+    let headerName: string;
+    try {
+      headerName = jsLiteral(headerMatch[1]) as string;
+    } catch {
+      return null;
+    }
+    return parseApiExtraction({ name, source: 'header', path: headerName });
+  }
+  if (valueExpression.startsWith('pm.response.json()')) {
+    const suffix = valueExpression.slice('pm.response.json()'.length).trim();
+    if (!suffix) return parseApiExtraction({ name, source: 'json', path: '' });
+    if (!suffix.startsWith('.') && !suffix.startsWith('[')) return null;
+    try {
+      return parseApiExtraction({
+        name,
+        source: 'json',
+        path: normalizeJsonPath(suffix),
+      });
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 function mapTestLine(line: string): ApiAssertionModel | null {
   let match = STATUS_CALL.exec(line);
   if (match) return buildStatusAssertion(Number.parseInt(match[1], 10));
@@ -552,6 +756,36 @@ function mapTestLine(line: string): ApiAssertionModel | null {
   if (match) {
     return buildStatusRangeAssertion(`${match[1]}-${match[2]}`);
   }
+  match = STATUS_ONE_OF.exec(line);
+  if (match) {
+    const values = parseStatusTokens(match[1]);
+    if (values) {
+      return {
+        ...buildStatusAssertion(200),
+        operator: 'oneOf',
+        expected: values.join(', '),
+      };
+    }
+  }
+  match = CONTENT_TYPE_CONTAINS.exec(line);
+  if (match) {
+    try {
+      const headerName = jsLiteral(match[1]) as string;
+      if (headerName.trim().toLowerCase() === 'content-type') {
+        return {
+          ...buildStatusAssertion(200),
+          type: 'contentType',
+          target: '',
+          operator: 'contains',
+          expected: jsLiteral(match[2]) as string,
+        };
+      }
+    } catch {
+      // Fall through to the header matcher.
+    }
+  }
+  const jsonExpect = parseExpectJsonLine(line);
+  if (jsonExpect) return jsonExpect;
   match = DURATION_BELOW.exec(line);
   if (match) {
     const operator = match[1];
@@ -638,14 +872,21 @@ function postmanEventSource(
 
 function inspectPostmanTestSource(source: string): {
   assertions: ApiAssertionModel[];
+  extractions: ApiExtractionModel[];
   unsupported: number;
 } {
   const assertions: ApiAssertionModel[] = [];
+  const extractions: ApiExtractionModel[] = [];
   let unsupported = 0;
   for (const rawLine of source.split('\n')) {
     const line = rawLine.trim();
     if (!line || line.startsWith('//')) continue;
     try {
+      const extraction = mapExtractionLine(line);
+      if (extraction) {
+        extractions.push(extraction);
+        continue;
+      }
       const mapped = mapTestLine(line);
       if (mapped) assertions.push(mapped);
       else if (!SCRIPT_WRAPPER.test(line)) unsupported++;
@@ -653,17 +894,22 @@ function inspectPostmanTestSource(source: string): {
       unsupported++;
     }
   }
-  return { assertions, unsupported };
+  return { assertions, extractions, unsupported };
 }
 
 export function parsePostmanEvents(
   rawEvents: unknown,
   warnings: string[],
   label: string,
-): { scripts: ApiScriptsModel; assertions: ApiAssertionModel[] } {
+): {
+  scripts: ApiScriptsModel;
+  assertions: ApiAssertionModel[];
+  extractions: ApiExtractionModel[];
+} {
   const preParts: string[] = [];
   const postParts: string[] = [];
   const assertions: ApiAssertionModel[] = [];
+  const extractions: ApiExtractionModel[] = [];
   const events = Array.isArray(rawEvents)
     ? rawEvents
     : rawEvents && typeof rawEvents === 'object'
@@ -682,6 +928,23 @@ export function parsePostmanEvents(
     }
     const source = postmanEventSource(map['script'], warnings, label);
     if (!source.trim()) continue;
+    const sourceLines = source.split('\n');
+    const markerIndex = sourceLines.findIndex(
+      (line) => line.trim() === POSTMAN_TEST_MARKER,
+    );
+    if (markerIndex >= 0) {
+      const scriptSource = sourceLines.slice(0, markerIndex).join('\n');
+      if (scriptSource.trim()) postParts.push(scriptSource);
+      const declarativeSource = sourceLines.slice(markerIndex + 1).join('\n');
+      const inspectedDeclarative = inspectPostmanTestSource(declarativeSource);
+      if (inspectedDeclarative.unsupported > 0) {
+        if (declarativeSource.trim()) postParts.push(declarativeSource);
+      } else {
+        assertions.push(...inspectedDeclarative.assertions);
+        extractions.push(...inspectedDeclarative.extractions);
+      }
+      continue;
+    }
     const inspected = inspectPostmanTestSource(source);
     if (inspected.unsupported > 0) {
       // Complex Postman test scripts become real post-response scripts so
@@ -689,6 +952,7 @@ export function parsePostmanEvents(
       postParts.push(source);
     } else {
       assertions.push(...inspected.assertions);
+      extractions.push(...inspected.extractions);
     }
   }
   return {
@@ -697,6 +961,7 @@ export function parsePostmanEvents(
       postResponse: postParts.join('\n\n'),
     },
     assertions,
+    extractions,
   };
 }
 
@@ -1041,7 +1306,257 @@ function exportRequest(request: RequestModel) {
   return result;
 }
 
-function exportScriptEvents(scripts: ApiScriptsModel): Record<string, unknown>[] {
+function jsonPathToJsAccess(path: string): string | null {
+  let text = path.trim();
+  if (!text || text === '$') return '';
+  if (text.startsWith('$')) text = text.slice(1);
+  const identifier = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+  let out = '';
+  let index = 0;
+  while (index < text.length) {
+    if (text[index] === '.' || (index === 0 && text[index] !== '[')) {
+      if (text[index] === '.') index++;
+      const start = index;
+      while (index < text.length && text[index] !== '.' && text[index] !== '[') {
+        index++;
+      }
+      const key = text.slice(start, index).trim();
+      if (!key) return null;
+      out += identifier.test(key) ? `.${key}` : `[${JSON.stringify(key)}]`;
+      continue;
+    }
+    if (text[index] === '[') {
+      let cursor = index + 1;
+      let quote: string | null = null;
+      let escaped = false;
+      while (cursor < text.length) {
+        const char = text[cursor];
+        if (quote) {
+          if (escaped) escaped = false;
+          else if (char === '\\') escaped = true;
+          else if (char === quote) quote = null;
+        } else if (char === '"' || char === "'") {
+          quote = char;
+        } else if (char === ']') {
+          break;
+        }
+        cursor++;
+      }
+      if (cursor >= text.length || quote) return null;
+      const inner = text.slice(index + 1, cursor).trim();
+      if (/^\d+$/.test(inner)) {
+        out += `[${Number.parseInt(inner, 10)}]`;
+      } else if (
+        (inner.startsWith('"') && inner.endsWith('"')) ||
+        (inner.startsWith("'") && inner.endsWith("'"))
+      ) {
+        let key: unknown;
+        try {
+          key = jsLiteral(inner);
+        } catch {
+          return null;
+        }
+        out += `[${JSON.stringify(String(key))}]`;
+      } else {
+        return null;
+      }
+      index = cursor + 1;
+      continue;
+    }
+    return null;
+  }
+  return out;
+}
+
+function decodeAssertionExpected(raw: string): unknown {
+  const text = raw.trim();
+  if (!text) return '';
+  try {
+    return JSON.parse(text);
+  } catch {
+    return raw;
+  }
+}
+
+function exportAssertionExpression(assertion: ApiAssertionModel): string | null {
+  switch (assertion.type) {
+    case 'status': {
+      if (assertion.operator === 'equals') {
+        const expected = assertion.expected.trim();
+        if (!/^\d{1,3}$/.test(expected)) return null;
+        return `pm.response.to.have.status(${Number.parseInt(expected, 10)});`;
+      }
+      if (assertion.operator === 'inRange') {
+        const raw = (assertion.target.trim() || assertion.expected.trim())
+          .toLowerCase()
+          .replace(/[–—]/g, '-');
+        const cls = /^([1-5])xx$/.exec(raw);
+        if (cls) {
+          const keyword: Record<string, string> = {
+            '1': 'info',
+            '2': 'success',
+            '3': 'redirection',
+            '4': 'clientError',
+            '5': 'serverError',
+          };
+          return `pm.response.to.be.${keyword[cls[1]]};`;
+        }
+        const range = /^(\d{1,3})\s*(?:-|\.\.)\s*(\d{1,3})$/.exec(raw);
+        if (range) {
+          return `pm.expect(pm.response.code).to.be.within(${Number.parseInt(range[1], 10)}, ${Number.parseInt(range[2], 10)});`;
+        }
+        if (/^\d{3}$/.test(raw)) {
+          const code = Number.parseInt(raw, 10);
+          return `pm.expect(pm.response.code).to.be.within(${code}, ${code});`;
+        }
+        return null;
+      }
+      if (assertion.operator === 'oneOf') {
+        const values = parseStatusTokens(assertion.expected);
+        if (!values) return null;
+        return `pm.expect(pm.response.code).to.be.oneOf([${values.join(', ')}]);`;
+      }
+      return null;
+    }
+    case 'duration': {
+      let text = assertion.expected.trim().toLowerCase();
+      if (text.endsWith('ms')) text = text.slice(0, -2).trim();
+      if (!/^\d+$/.test(text)) return null;
+      const ms = Number.parseInt(text, 10);
+      return assertion.operator === 'lessThan'
+        ? `pm.expect(pm.response.responseTime).to.be.below(${ms});`
+        : `pm.expect(pm.response.responseTime).to.be.at.most(${ms});`;
+    }
+    case 'header': {
+      const name = assertion.target.trim();
+      if (!name) return null;
+      if (assertion.operator === 'exists') {
+        return `pm.response.to.have.header(${JSON.stringify(name)});`;
+      }
+      if (assertion.operator === 'equals') {
+        return `pm.expect(pm.response.headers.get(${JSON.stringify(name)})).to.eql(${JSON.stringify(assertion.expected)});`;
+      }
+      if (assertion.operator === 'contains') {
+        return `pm.expect(pm.response.headers.get(${JSON.stringify(name)})).to.include(${JSON.stringify(assertion.expected)});`;
+      }
+      return null;
+    }
+    case 'body': {
+      if (assertion.operator === 'contains') {
+        return `pm.expect(pm.response.text()).to.include(${JSON.stringify(assertion.expected)});`;
+      }
+      if (assertion.operator === 'equalsJson') {
+        const raw = assertion.expected.trim();
+        if (!raw) return null;
+        let compact: string;
+        try {
+          const parsed: unknown = JSON.parse(raw);
+          compact = JSON.stringify(parsed);
+        } catch {
+          return null;
+        }
+        return `pm.expect(pm.response.json()).to.eql(${compact});`;
+      }
+      if (
+        assertion.operator === 'jsonPathExists' ||
+        assertion.operator === 'jsonPathEquals' ||
+        assertion.operator === 'jsonPathContains'
+      ) {
+        const access = jsonPathToJsAccess(assertion.target);
+        if (access == null) return null;
+        const base = `pm.response.json()${access}`;
+        if (assertion.operator === 'jsonPathExists') {
+          return `pm.expect(${base}).to.exist;`;
+        }
+        const expected = decodeAssertionExpected(assertion.expected);
+        const literal = JSON.stringify(expected);
+        return assertion.operator === 'jsonPathEquals'
+          ? `pm.expect(${base}).to.eql(${literal});`
+          : `pm.expect(${base}).to.include(${literal});`;
+      }
+      return null;
+    }
+    case 'contentType':
+      return `pm.expect(pm.response.headers.get("Content-Type") ?? "").to.include(${JSON.stringify(assertion.expected)});`;
+    default:
+      return null;
+  }
+}
+
+function exportExtractionLine(extraction: ApiExtractionModel): string | null {
+  const name = extraction.name.trim();
+  if (!name) return null;
+  let expression: string;
+  if (extraction.source === 'status') {
+    expression = 'String(pm.response.code)';
+  } else if (extraction.source === 'header') {
+    const header = extraction.path.trim();
+    if (!header) return null;
+    expression = `pm.response.headers.get(${JSON.stringify(header)})`;
+  } else {
+    const access = jsonPathToJsAccess(extraction.path);
+    if (access == null) return null;
+    expression = `pm.response.json()${access}`;
+  }
+  return `pm.collectionVariables.set(${JSON.stringify(name)}, ${expression});`;
+}
+
+function buildPostmanDeclarativeSource(
+  request: RequestModel,
+  warnings?: string[],
+): string {
+  const lines: string[] = [];
+  let disabled = 0;
+  for (const assertion of request.tests) {
+    if (!assertion.enabled) {
+      disabled++;
+      continue;
+    }
+    const expression = exportAssertionExpression(assertion);
+    if (!expression) {
+      warnings?.push(
+        `Could not export assertion "${assertionDisplayName(assertion)}" on "${request.name}" to Postman.`,
+      );
+      continue;
+    }
+    lines.push(
+      `pm.test(${JSON.stringify(assertionDisplayName(assertion))}, function () {`,
+    );
+    lines.push(`  ${expression}`);
+    lines.push('});');
+  }
+  for (const extraction of request.extract) {
+    const line = exportExtractionLine(extraction);
+    if (!line) {
+      warnings?.push(
+        `Could not export Extract rule "${extraction.name.trim() || '(unnamed)'}" on "${request.name}" to Postman.`,
+      );
+      continue;
+    }
+    lines.push(line);
+  }
+  if (disabled > 0) {
+    warnings?.push(
+      `${disabled} disabled assertion${disabled === 1 ? '' : 's'} on "${request.name}" ${disabled === 1 ? 'was' : 'were'} not exported to Postman because Postman has no disabled test state.`,
+    );
+  }
+  return lines.join('\n');
+}
+
+function joinScriptParts(parts: string[]): string {
+  let out = '';
+  for (const part of parts) {
+    if (!part) continue;
+    if (!out) out = part;
+    else out += out.endsWith('\n') ? part : `\n${part}`;
+  }
+  return out;
+}
+
+function exportScriptEvents(
+  scripts: ApiScriptsModel,
+  extraPostResponse = '',
+): Record<string, unknown>[] {
   const events: Record<string, unknown>[] = [];
   if (scripts.preRequest.trim()) {
     events.push({
@@ -1052,28 +1567,41 @@ function exportScriptEvents(scripts: ApiScriptsModel): Record<string, unknown>[]
       },
     });
   }
-  if (scripts.postResponse.trim()) {
+  const postResponse = extraPostResponse.trim()
+    ? scripts.postResponse.trim()
+      ? joinScriptParts([
+          scripts.postResponse,
+          POSTMAN_TEST_MARKER,
+          extraPostResponse,
+        ])
+      : extraPostResponse
+    : scripts.postResponse;
+  if (postResponse.trim()) {
     events.push({
       listen: 'test',
       script: {
         type: 'text/javascript',
-        exec: scripts.postResponse.split(/\r?\n/),
+        exec: postResponse.split(/\r?\n/),
       },
     });
   }
   return events;
 }
 
-function exportItem(item: ApiItemModel): Record<string, unknown> {
+function exportItem(
+  item: ApiItemModel,
+  warnings?: string[],
+): Record<string, unknown> {
   if (item.kind === 'folder') {
     const events = exportScriptEvents(item.scripts);
     return {
       name: item.name,
-      item: item.items.map(exportItem),
+      item: item.items.map((child) => exportItem(child, warnings)),
       ...(events.length ? { event: events } : {}),
     };
   }
-  const events = exportScriptEvents(item.scripts);
+  const declarativeSource = buildPostmanDeclarativeSource(item, warnings);
+  const events = exportScriptEvents(item.scripts, declarativeSource);
   return {
     name: item.name,
     request: exportRequest(item),
@@ -1096,24 +1624,6 @@ export function exportPostmanCollection(
   collection: CollectionModel,
   warnings?: string[],
 ): Record<string, unknown> {
-  const requests: RequestModel[] = [];
-  const walk = (items: ApiItemModel[]) => {
-    for (const item of items) {
-      if (item.kind === 'folder') walk(item.items);
-      else requests.push(item);
-    }
-  };
-  walk(collection.items);
-  if (requests.some((request) => request.extract.length > 0)) {
-    warnings?.push(
-      'Postman export omits Extract rules; response variables will not round-trip through Postman.',
-    );
-  }
-  if (requests.some((request) => request.tests.length > 0)) {
-    warnings?.push(
-      'Postman export omits declarative tests; they will not round-trip through Postman.',
-    );
-  }
   return {
     info: {
       name: collection.name,
@@ -1138,7 +1648,7 @@ export function exportPostmanCollection(
       const events = exportScriptEvents(collection.scripts);
       return events.length ? { event: events } : {};
     })(),
-    item: collection.items.map(exportItem),
+    item: collection.items.map((item) => exportItem(item, warnings)),
   };
 }
 

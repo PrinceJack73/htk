@@ -28,6 +28,12 @@ import {
   makeImportedCollection,
   makeImportedRequest,
 } from './common';
+import {
+  newApiVariable,
+  newEnvironment,
+  type ApiEnvironmentModel,
+  type ApiVariableModel as ApiEnvironmentVariableModel,
+} from '../environments';
 
 export const DEFAULT_REQUESTLY_COLLECTION_NAME = 'Imported Requestly collections';
 const MAX_RECORDS = 5000;
@@ -35,6 +41,7 @@ const MAX_REQUESTS = 5000;
 
 export interface RequestlyImportResult {
   collections: CollectionModel[];
+  environments: ApiEnvironmentModel[];
   warnings: string[];
   requestCount: number;
 }
@@ -830,6 +837,30 @@ class CollectionNode {
   }
 }
 
+function requestlyVariableText(valueMap: Record<string, any>): string {
+  const local = valueMap['localValue'];
+  const sync = valueMap['syncValue'];
+  const localText = local == null ? '' : stringify(local);
+  if (localText !== '') return localText;
+  const syncText = sync == null ? '' : stringify(sync);
+  if (syncText !== '') return syncText;
+  if (local != null) return localText;
+  if (sync != null) return syncText;
+  if (valueMap['value'] != null) return stringify(valueMap['value']);
+  return '';
+}
+
+function requestlyVariableIsSecret(valueMap: Record<string, any>): boolean {
+  const type = stringify(valueMap['type']).trim().toLowerCase();
+  if (type === 'secret' || type === 'vault' || type === 'sensitive') return true;
+  return (
+    valueMap['secret'] === true ||
+    valueMap['isSecret'] === true ||
+    valueMap['sensitive'] === true ||
+    valueMap['isSensitive'] === true
+  );
+}
+
 function collectionVariables(raw: unknown): KeyValue[] {
   const map = asMap(raw);
   const result: KeyValue[] = [];
@@ -837,19 +868,106 @@ function collectionVariables(raw: unknown): KeyValue[] {
     const key = stringify(rawKey).trim();
     if (!key) continue;
     const valueMap = asMap(rawValue);
-    const sync = valueMap['syncValue'];
-    const local = valueMap['localValue'];
-    const value = sync != null ? stringify(sync) : local != null ? stringify(local) : '';
+    const value =
+      rawValue && typeof rawValue === 'object'
+        ? requestlyVariableText(valueMap)
+        : stringify(rawValue);
     const isEnabled = valueMap['isEnabled'];
     const id = stringify(valueMap['id']).trim();
+    const secret = requestlyVariableIsSecret(valueMap);
     result.push({
       ...(id ? { id } : {}),
       key,
       value,
       enabled: typeof isEnabled === 'boolean' ? isEnabled : true,
+      ...(secret ? { secret: true } : {}),
     });
   }
   return result;
+}
+
+function requestlyEnvironmentVariables(
+  raw: unknown,
+  warnings: string[],
+): ApiEnvironmentVariableModel[] {
+  const variables: ApiEnvironmentVariableModel[] = [];
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        warnings.push('Skipped a malformed Requestly environment variable.');
+        continue;
+      }
+      const row = asMap(entry);
+      const key = stringify(row['key'] ?? row['name']).trim();
+      if (!key) continue;
+      const value = requestlyVariableText(row);
+      const id = stringify(row['id']).trim();
+      variables.push(
+        newApiVariable({
+          ...(id ? { id } : {}),
+          key,
+          value,
+          secret: requestlyVariableIsSecret(row),
+          enabled: enabledRow(row),
+        }),
+      );
+    }
+    return variables;
+  }
+  if (!raw || typeof raw !== 'object') return variables;
+  for (const [rawKey, rawValue] of Object.entries(asMap(raw))) {
+    const key = stringify(rawKey).trim();
+    if (!key) continue;
+    if (rawValue == null || typeof rawValue !== 'object' || Array.isArray(rawValue)) {
+      variables.push(
+        newApiVariable({
+          key,
+          value: stringify(rawValue),
+          secret: false,
+          enabled: true,
+        }),
+      );
+      continue;
+    }
+    const row = asMap(rawValue);
+    const id = stringify(row['id']).trim();
+    variables.push(
+      newApiVariable({
+        ...(id ? { id } : {}),
+        key,
+        value: requestlyVariableText(row),
+        secret: requestlyVariableIsSecret(row),
+        enabled: enabledRow(row),
+      }),
+    );
+  }
+  return variables;
+}
+
+function parseRequestlyEnvironment(
+  raw: unknown,
+  fallbackName: string,
+  warnings: string[],
+  fallbackId = '',
+): ApiEnvironmentModel | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    warnings.push('Skipped a malformed Requestly environment.');
+    return null;
+  }
+  const map = asMap(raw);
+  const data = asMap(map['data']);
+  const rawVariables =
+    map['variables'] ??
+    map['values'] ??
+    data['variables'] ??
+    data['values'];
+  const environment = newEnvironment(
+    stringify(map['name'] ?? data['name']).trim() || fallbackName,
+  );
+  const id = stringify(map['id'] ?? data['id']).trim() || fallbackId.trim();
+  if (id) environment.id = id;
+  environment.variables = requestlyEnvironmentVariables(rawVariables, warnings);
+  return environment;
 }
 
 export function importRequestly(
@@ -913,7 +1031,15 @@ export function importRequestly(
     throw new Error('Requestly export is missing a records list.');
   }
   if (rawRecords.length === 0) {
-    throw new Error('The Requestly export contains no records to import.');
+    const rawEnvironmentEntries = root['environments'];
+    const hasEnvironmentEntries = Array.isArray(rawEnvironmentEntries)
+      ? rawEnvironmentEntries.length > 0
+      : rawEnvironmentEntries != null &&
+        typeof rawEnvironmentEntries === 'object' &&
+        Object.keys(asMap(rawEnvironmentEntries)).length > 0;
+    if (!hasEnvironmentEntries) {
+      throw new Error('The Requestly export contains no records to import.');
+    }
   }
   let sourceRecords = rawRecords;
   if (rawRecords.length > MAX_RECORDS) {
@@ -934,6 +1060,32 @@ export function importRequestly(
     if (id && !byId[id]) byId[id] = record;
   }
   const activeRecords = records.filter((record) => !isDeleted(record, byId));
+  const environments: ApiEnvironmentModel[] = [];
+  const rawEnvironments = root['environments'];
+  if (Array.isArray(rawEnvironments)) {
+    rawEnvironments.forEach((rawEnvironment, index) => {
+      const parsed = parseRequestlyEnvironment(
+        rawEnvironment,
+        `Requestly environment ${index + 1}`,
+        warnings,
+      );
+      if (parsed) environments.push(parsed);
+    });
+  } else if (rawEnvironments && typeof rawEnvironments === 'object') {
+    let index = 0;
+    for (const [rawKey, rawEnvironment] of Object.entries(asMap(rawEnvironments))) {
+      index++;
+      const parsed = parseRequestlyEnvironment(
+        rawEnvironment,
+        `Requestly environment ${index}`,
+        warnings,
+        rawKey,
+      );
+      if (parsed) environments.push(parsed);
+    }
+  } else if (rawEnvironments != null) {
+    warnings.push('Skipped malformed Requestly environments.');
+  }
   let exampleCount = 0;
   const nodesByKey: Record<string, CollectionNode> = {};
   const orderedNodes: CollectionNode[] = [];
@@ -1013,6 +1165,18 @@ export function importRequestly(
   for (const record of activeRecords) {
     const recordType = stringify(record['type']).trim().toLowerCase();
     if (recordType === 'example' || recordType === 'example_api') continue;
+    if (recordType === 'environment') {
+      const parsed = parseRequestlyEnvironment(
+        {
+          ...record,
+          ...asMap(record['data']),
+        },
+        `Requestly environment ${environments.length + 1}`,
+        warnings,
+      );
+      if (parsed) environments.push(parsed);
+      continue;
+    }
     if (recordType === 'collection') {
       const node = nodeByRecord.get(record);
       if (node && node.parentKey) {
@@ -1120,15 +1284,16 @@ export function importRequestly(
       `${count} Requestly ${label} ${count === 1 ? 'request was' : 'requests were'} skipped: only HTTP and GraphQL requests are supported.`,
     );
   }
-  const environments = root['environments'];
-  if (Array.isArray(environments) && environments.length) {
-    warnings.push(
-      `${environments.length} Requestly environments were not imported; re-create them in Environments.`,
-    );
-  }
   const packages = root['packages'];
-  if (Array.isArray(packages) && packages.length) {
-    warnings.push(`${packages.length} Requestly packages were not imported.`);
+  const packageCount = Array.isArray(packages)
+    ? packages.length
+    : packages && typeof packages === 'object'
+      ? Object.keys(asMap(packages)).length
+      : 0;
+  if (packageCount > 0) {
+    warnings.push(
+      `${packageCount} Requestly package${packageCount === 1 ? ' was' : 's were'} not imported: custom script packages are not supported by the script runtime.`,
+    );
   }
   if (malformedRecords) {
     warnings.push(
@@ -1148,10 +1313,10 @@ export function importRequestly(
     }
   };
   for (const collection of collections) countItems(collection.items);
-  if (collections.length === 0 || requestCount === 0) {
+  if ((collections.length === 0 || requestCount === 0) && environments.length === 0) {
     throw new Error(
       'The Requestly export contains no importable HTTP or GraphQL requests.',
     );
   }
-  return { collections, warnings, requestCount };
+  return { collections, environments, warnings, requestCount };
 }

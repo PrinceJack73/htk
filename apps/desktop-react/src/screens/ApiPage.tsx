@@ -73,8 +73,9 @@ function ExportDialog({
         </div>
         <div className="text-[12px] leading-[1.45] text-[var(--htk-text-secondary)]">
           Postman export keeps requests, folders, headers, params, bodies, auth, scripts, comments and
-          collection variables. Declarative tests and Extract rules are omitted and reported as
-          warnings.
+          collection variables. Declarative assertions are exported as pm.test/pm.expect checks and
+          Extract rules as variable assignments in the Postman test script; disabled assertions are
+          reported as warnings.
         </div>
         {error ? <Notice tone="danger">{error}</Notice> : null}
         <div className="flex items-center justify-end gap-2">
