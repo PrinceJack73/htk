@@ -14,8 +14,7 @@ import { CopyButton } from '@/components/motion/copy-button';
 import { SelectMenu } from '@/components/htk/SelectMenu';
 import { MarkdownPreview } from '@/components/htk/MarkdownPreview';
 import {
-  BODY_HEX_RENDER_LIMIT,
-  BODY_JSON_TREE_LIMIT,
+  BASE64_ROW_CHARS,
   BODY_MAX_GRPC_MESSAGES,
   BODY_MAX_JSON_CHILDREN,
   BODY_MAX_PARTS,
@@ -23,17 +22,23 @@ import {
   BODY_MAX_PROTOBUF_FIELDS,
   BODY_MAX_SCALAR_CHARS,
   BODY_RAW_RENDER_LIMIT,
+  base64RowCount,
+  base64RowText,
   bodyExtension,
   bytesToBase64,
   bytesToText,
   collectJsonTreeExpansion,
   compactHex,
+  computeVirtualRowWindow,
+  countHexSearchMatches,
+  createJsonTreeModel,
   decodeGrpcBody,
   decodeProtobuf,
   describeBytes,
   detectBodyKind,
-  flattenJsonTree,
+  formatHexRow,
   hexDump,
+  hexRowCount,
   imageDimensions,
   inflateGrpcBody,
   isProbablyText,
@@ -49,6 +54,7 @@ import {
   unsignedHex,
   type BodyKind,
   type GrpcBody,
+  type JsonTreeRow,
   type ProtobufField,
 } from '@/lib/body-content';
 import { decodeBase64 } from '@/lib/format';
@@ -61,13 +67,13 @@ import { cn } from '@/lib/utils';
 import {
   RESPONSE_TEXT_FORMATS,
   RESPONSE_TEXT_FORMAT_LABELS,
+  RESPONSE_TEXT_FORMAT_MAX_CHARS,
   RESPONSE_TEXT_SAFETY_MAX_CHARS,
   SYNTAX_TOKEN_COLORS,
   computeVirtualLineWindow,
   countSearchMatches,
   createResponseTextLineSource,
   detectResponseTextFormat,
-  filterTextLines,
   formatResponseText,
   type ResponseTextFormat,
   type SyntaxTokenKind,
@@ -98,14 +104,12 @@ type ViewMode = 'pretty' | 'raw' | 'base64' | 'hex';
 function HighlightedText({
   text,
   query,
-  filter,
 }: {
   text: string;
   query: string;
-  filter: boolean;
 }) {
   const needle = query.trim();
-  const display = filter && needle ? filterTextLines(text, needle) : text;
+  const display = text;
   if (!needle) return <>{display}</>;
   const lower = display.toLowerCase();
   const lowerNeedle = needle.toLowerCase();
@@ -160,10 +164,7 @@ function ResponseTextBlock({
   wrapClass: string;
 }) {
   const source = useMemo(
-    () =>
-      format
-        ? createResponseTextLineSource(text, format, query, filter)
-        : null,
+    () => createResponseTextLineSource(text, format ?? 'text', query, filter),
     [text, format, query, filter],
   );
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -190,11 +191,15 @@ function ResponseTextBlock({
       source.lineTokens(index);
     }
   }, [source]);
-  const lineDigits = Math.max(2, String(Math.max(1, lineCount)).length);
+  const maxLineNumber =
+    source && source.lineCount > 0
+      ? source.lineNumber(source.lineCount - 1)
+      : 1;
+  const lineDigits = Math.max(2, String(Math.max(1, maxLineNumber)).length);
   return (
     <div className="flex h-full min-h-0 flex-col">
       {leading ? <div className="shrink-0 p-3 pb-0">{leading}</div> : null}
-      {format && source ? (
+      {source && lineCount > 0 ? (
         <div
           ref={scrollRef}
           className="min-h-0 flex-1 overflow-auto py-3"
@@ -228,7 +233,7 @@ function ResponseTextBlock({
                     className="sticky left-0 z-[1] shrink-0 select-none bg-[var(--htk-canvas)] pr-2 text-right font-mono text-[11px] leading-[19.5px] tabular-nums text-[var(--htk-text-tertiary)] group-hover:bg-[var(--htk-raised)]"
                     style={{ width: `calc(${lineDigits}ch + 14px)` }}
                   >
-                    {index + 1}
+                    {source.lineNumber ? source.lineNumber(index) : index + 1}
                   </span>
                   <div
                     className={cn(
@@ -262,24 +267,21 @@ function ResponseTextBlock({
             })}
           </div>
         </div>
-      ) : format ? (
+      ) : source ? (
+        <div className="min-h-0 flex-1 overflow-auto p-3">
+          <pre className="htk-data m-0 text-[var(--htk-text-tertiary)]">
+            {filter && query.trim() ? 'No lines match this filter.' : ''}
+          </pre>
+        </div>
+      ) : (
         <div className="min-h-0 flex-1 overflow-auto p-3">
           <Note tone="warn">
             This text is too large to highlight interactively (
             {describeBytes(text.length)} exceeds the{' '}
-            {describeBytes(RESPONSE_TEXT_SAFETY_MAX_CHARS)} safety limit).
-            Copy and Save still include the full body.
+            {describeBytes(RESPONSE_TEXT_SAFETY_MAX_CHARS)} memory safety
+            limit). Copy and Save still include the full body.
           </Note>
         </div>
-      ) : (
-        <pre
-          className={cn(
-            'htk-data m-0 min-h-0 flex-1 overflow-auto p-3 leading-[1.5] text-[var(--htk-text-primary)]',
-            wrapClass,
-          )}
-        >
-          <HighlightedText text={text} query={query} filter={filter} />
-        </pre>
       )}
     </div>
   );
@@ -384,41 +386,170 @@ function jsonScalarTone(value: unknown): string {
   return 'var(--htk-text-primary)';
 }
 
+const FIXED_ROW_HEIGHT = 20;
+
+function FixedHeightVirtualRows({
+  rowCount,
+  ariaLabel,
+  query,
+  renderText,
+}: {
+  rowCount: number;
+  ariaLabel: string;
+  query: string;
+  renderText: (index: number) => string;
+}) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(600);
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    const measure = () => setViewportHeight(element.clientHeight || 600);
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(measure);
+      observer.observe(element);
+      return () => observer.disconnect();
+    }
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, []);
+  const rowWindow = computeVirtualRowWindow({
+    rowCount,
+    rowHeight: FIXED_ROW_HEIGHT,
+    scrollTop,
+    viewportHeight,
+    overscan: 24,
+  });
+  const lineDigits = Math.max(2, String(Math.max(1, rowCount)).length);
+  const rows: ReactNode[] = [];
+  for (let index = rowWindow.startIndex; index < rowWindow.endIndex; index += 1) {
+    const text = renderText(index);
+    rows.push(
+      <div
+        key={index}
+        data-index={index}
+        className="group flex min-w-full items-start hover:bg-[var(--htk-raised)]"
+        style={{
+          position: 'absolute',
+          top: `${(index - rowWindow.startIndex) * FIXED_ROW_HEIGHT}px`,
+          left: 0,
+          width: 'max-content',
+          minWidth: '100%',
+          height: `${FIXED_ROW_HEIGHT}px`,
+        }}
+      >
+        <span
+          className="sticky left-0 z-[1] flex h-5 shrink-0 select-none items-center justify-end bg-[var(--htk-canvas)] pr-2 text-right font-mono text-[11px] leading-[19.5px] tabular-nums text-[var(--htk-text-tertiary)] group-hover:bg-[var(--htk-raised)]"
+          style={{ width: `calc(${lineDigits}ch + 14px)` }}
+        >
+          {index + 1}
+        </span>
+        <div className="htk-data min-w-0 flex-1 whitespace-pre pl-2 pr-3 leading-[20px] text-[var(--htk-text-primary)]">
+          <HighlightedText text={text} query={query} />
+        </div>
+      </div>,
+    );
+  }
+  return (
+    <div
+      ref={scrollRef}
+      className="h-full min-h-0 overflow-auto py-3"
+      aria-label={ariaLabel}
+      onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+    >
+      <div
+        style={{
+          height: `${rowWindow.totalHeight}px`,
+          position: 'relative',
+          minWidth: '100%',
+        }}
+      >
+        <div
+          style={{
+            position: 'absolute',
+            top: `${rowWindow.offsetY}px`,
+            left: 0,
+            minWidth: '100%',
+            height: `${Math.max(0, rowWindow.endIndex - rowWindow.startIndex) * FIXED_ROW_HEIGHT}px`,
+          }}
+        >
+          {rows}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function HexView({ bytes, query }: { bytes: Uint8Array; query: string }) {
+  const rowCount = hexRowCount(bytes.length);
+  if (rowCount === 0) {
+    return (
+      <div className="flex h-full items-center justify-center text-[12px] text-[var(--htk-text-tertiary)]">
+        Empty body
+      </div>
+    );
+  }
+  return (
+    <FixedHeightVirtualRows
+      rowCount={rowCount}
+      ariaLabel="Hex view"
+      renderText={(index) => formatHexRow(bytes, index)}
+      query={query}
+    />
+  );
+}
+
+function Base64View({ base64, query }: { base64: string; query: string }) {
+  const rowCount = base64RowCount(base64.length, BASE64_ROW_CHARS);
+  if (rowCount === 0) {
+    return (
+      <div className="flex h-full items-center justify-center text-[12px] text-[var(--htk-text-tertiary)]">
+        Empty body
+      </div>
+    );
+  }
+  return (
+    <FixedHeightVirtualRows
+      rowCount={rowCount}
+      ariaLabel="Base64 view"
+      renderText={(index) => base64RowText(base64, index, BASE64_ROW_CHARS)}
+      query={query}
+    />
+  );
+}
+
 function JsonTree({ value }: { value: unknown }) {
   const initialExpansion = useMemo(() => collectJsonTreeExpansion(value), [value]);
-  const [expanded, setExpanded] = useState<Set<string>>(
-    () => new Set(initialExpansion.ids),
+  const model = useMemo(
+    () => createJsonTreeModel(value, initialExpansion.ids),
+    [value, initialExpansion],
   );
-  useEffect(() => {
-    setExpanded(new Set(initialExpansion.ids));
-  }, [initialExpansion]);
-  const rows = useMemo(() => flattenJsonTree(value, expanded), [value, expanded]);
-  const visibleNodes = useMemo(
-    () => rows.reduce((count, row) => count + (row.kind === 'node' ? 1 : 0), 0),
-    [rows],
-  );
+  const [, setVersion] = useState(0);
+  const rerender = () => setVersion((version) => version + 1);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const rowCount = model.rowCount;
+  const visibleNodes = model.visibleNodeCount;
   const virtualizer = useVirtualizer({
-    count: rows.length,
+    count: rowCount,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 20,
     overscan: 24,
   });
   const toggle = (id: string) => {
-    setExpanded((current) => {
-      const next = new Set(current);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+    model.toggle(id);
+    rerender();
   };
   const expandAll = () => {
-    setExpanded(collectJsonTreeExpansion(value).ids);
+    model.expandAll();
+    rerender();
   };
   const collapseAll = () => {
-    setExpanded(new Set());
+    model.collapseAll();
+    rerender();
   };
-  const lineDigits = Math.max(2, String(rows.length).length);
+  const lineDigits = Math.max(2, String(rowCount).length);
   const gutterWidth = `calc(${lineDigits + 1}ch + 22px)`;
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -462,7 +593,7 @@ function JsonTree({ value }: { value: unknown }) {
         >
           {virtualizer.getVirtualItems().map((virtualRow) => {
             const index = virtualRow.index;
-            const row = rows[index];
+            const row: JsonTreeRow | undefined = model.rowAt(index);
             if (!row) return null;
             const lineNumber = (
               <span
@@ -1015,8 +1146,6 @@ export function BodyViewer({
       kind,
       text: rawText,
       clippedRaw,
-      hex: hexDump(bytes, BODY_HEX_RENDER_LIMIT),
-      binary: !isProbablyText(bytes),
     };
   }, [base64, contentType]);
 
@@ -1057,9 +1186,7 @@ export function BodyViewer({
 
   const jsonParsed = useMemo(
     () =>
-      decoded &&
-      (kind === 'json' || kind === 'text') &&
-      decoded.bytes.length <= BODY_JSON_TREE_LIMIT
+      decoded && (kind === 'json' || kind === 'text')
         ? tryDecodeJson(decoded.text)
         : null,
     [decoded, kind],
@@ -1076,25 +1203,51 @@ export function BodyViewer({
     format === 'auto' ? detectedFormat : format;
   const textLikeKind =
     kind === 'json' || kind === 'html' || kind === 'xml' || kind === 'text';
-  const formatted = useMemo(
-    () =>
-      decoded && textLikeKind
-        ? formatResponseText(decoded.text, effectiveFormat)
-        : { text: decoded?.text ?? '', warning: null as string | null },
-    [decoded, textLikeKind, effectiveFormat],
+  const queryActive = query.trim().length > 0;
+  const showJsonTree = Boolean(
+    textLikeKind &&
+      effectiveFormat === 'json' &&
+      jsonTree &&
+      jsonParsed?.valid &&
+      !queryActive,
   );
+  const formatted = useMemo(() => {
+    if (!decoded || !textLikeKind) {
+      return { text: decoded?.text ?? '', warning: null as string | null };
+    }
+    if (showJsonTree) {
+      // The tree renders parsed data directly; avoid allocating a full pretty
+      // string duplicate of a large JSON body.
+      return { text: decoded.text, warning: null as string | null };
+    }
+    if (
+      decoded.text.length > RESPONSE_TEXT_FORMAT_MAX_CHARS &&
+      effectiveFormat !== 'text'
+    ) {
+      return {
+        text: decoded.text,
+        warning: `Skipped whole-body ${RESPONSE_TEXT_FORMAT_LABELS[effectiveFormat]} formatting for this ${describeBytes(decoded.text.length)} response; showing syntax-highlighted raw text.`,
+      };
+    }
+    return formatResponseText(decoded.text, effectiveFormat);
+  }, [decoded, textLikeKind, effectiveFormat, showJsonTree]);
   const searchableText =
     mode === 'raw'
       ? decoded?.text ?? ''
       : mode === 'base64'
         ? base64 ?? ''
         : mode === 'hex'
-          ? decoded?.hex ?? ''
+          ? ''
           : textLikeKind
             ? formatted.text
             : decoded?.text ?? '';
-  const matchCount = countSearchMatches(searchableText, query);
-  const queryActive = query.trim().length > 0;
+  const matchCount = useMemo(() => {
+    if (!queryActive) return 0;
+    if (mode === 'hex' && decoded) {
+      return countHexSearchMatches(decoded.bytes, query);
+    }
+    return countSearchMatches(searchableText, query);
+  }, [queryActive, mode, decoded, searchableText, query]);
   const wrapClass = wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre';
 
   const bodyCopyText = useCallback(() => {
@@ -1170,8 +1323,6 @@ export function BodyViewer({
     );
   }
 
-  const jsonLimited = kind === 'json' && decoded.bytes.length > BODY_JSON_TREE_LIMIT;
-
   const renderTextBlock = (
     text: string,
     leading?: ReactNode,
@@ -1217,13 +1368,7 @@ export function BodyViewer({
       ) {
         return <MarkdownPreview text={decoded.text} wrap={wrap} />;
       }
-      if (
-        effectiveFormat === 'json' &&
-        jsonTree &&
-        jsonParsed?.valid &&
-        !queryActive &&
-        !jsonLimited
-      ) {
+      if (showJsonTree && jsonParsed?.valid) {
         return <JsonTree value={jsonParsed.value} />;
       }
       const notices: ReactNode[] = [];
@@ -1232,14 +1377,6 @@ export function BodyViewer({
           <Note key="clipped" tone="warn">
             Showing the first {describeBytes(BODY_RAW_RENDER_LIMIT)} of{' '}
             {describeBytes(decoded.bytes.length)}. Copy and Save use the full body.
-          </Note>,
-        );
-      }
-      if (jsonLimited && effectiveFormat === 'json' && jsonTree && !queryActive) {
-        notices.push(
-          <Note key="json-limit" tone="warn">
-            JSON tree limited to {describeBytes(BODY_JSON_TREE_LIMIT)} of{' '}
-            {describeBytes(decoded.bytes.length)}. Showing plain text; Copy and Save use the full body.
           </Note>,
         );
       }
@@ -1349,18 +1486,11 @@ export function BodyViewer({
       textLikeKind ? effectiveFormat : null,
     );
 
-  const renderBase64 = () => renderTextBlock(base64 ?? '');
+  const renderBase64 = () => (
+    <Base64View base64={base64 ?? ''} query={query} />
+  );
 
-  const renderHex = () =>
-    renderTextBlock(
-      decoded.hex,
-      decoded.bytes.length > BODY_HEX_RENDER_LIMIT ? (
-        <Note tone="warn">
-          Hex view limited to {describeBytes(BODY_HEX_RENDER_LIMIT)} of{' '}
-          {describeBytes(decoded.bytes.length)}. Copy and Save use the full body.
-        </Note>
-      ) : undefined,
-    );
+  const renderHex = () => <HexView bytes={decoded.bytes} query={query} />;
 
   const formatOptions = [
     {

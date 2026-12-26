@@ -49,15 +49,16 @@ export function detectResponseTextFormat(
   if (type.includes('markdown')) return 'markdown';
   if (type.includes('yaml') || type.includes('yml')) return 'yaml';
   if (kind === 'text' || type.startsWith('text/')) {
-    const trimmed = text.trimStart();
-    if (
-      (trimmed.startsWith('{') || trimmed.startsWith('[')) &&
-      tryDecodeJson(text).valid
-    ) {
-      return 'json';
+    // Inspect only a prefix instead of trimStart()-copying a huge body.
+    let start = 0;
+    while (start < text.length && /\s/.test(text[start])) start += 1;
+    const first = text[start];
+    if (first === '{' || first === '[') {
+      if (tryDecodeJson(text).valid) return 'json';
     }
-    if (/^(?:<!doctype html|<html\b)/i.test(trimmed)) return 'html';
-    if (/^<\?xml\b/i.test(trimmed)) return 'xml';
+    const prefix = text.slice(start, start + 512);
+    if (/^(?:<!doctype html|<html\b)/i.test(prefix)) return 'html';
+    if (/^<\?xml\b/i.test(prefix)) return 'xml';
   }
   return 'text';
 }
@@ -371,9 +372,22 @@ export function formatResponseText(
   return { text, warning: null };
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 export function countSearchMatches(text: string, query: string): number {
   const needle = query.trim();
   if (!needle) return 0;
+  // For modest strings keep exact toLowerCase semantics. For huge responses,
+  // avoid allocating a second full-size lowercase copy: a case-insensitive
+  // regex scans the original string in place.
+  if (text.length > 2 * 1024 * 1024) {
+    const pattern = new RegExp(escapeRegExp(needle), 'gi');
+    let count = 0;
+    while (pattern.exec(text) !== null) count += 1;
+    return count;
+  }
   const haystack = text.toLowerCase();
   const lower = needle.toLowerCase();
   let count = 0;
@@ -457,18 +471,28 @@ export const SYNTAX_TOKEN_COLORS: Record<SyntaxTokenKind, string> = {
 };
 
 /**
- * Hard safety ceiling for the interactive text renderer. Normal large
- * responses (1 MB+, 20k+ numbered lines) stay highlighted and virtualized;
- * only truly pathological bodies (hundreds of MB) are refused with a clear
- * message instead of freezing the UI.
+ * Last-resort memory-exhaustion guard for the lazy line source. 128 MB bodies
+ * are well below this and stay interactive with line numbers, highlighting,
+ * chunked long lines and search; only truly extreme multi-hundred-MB strings
+ * hit this with a clear message instead of exhausting the renderer heap.
  */
-export const RESPONSE_TEXT_SAFETY_MAX_CHARS = 128 * 1024 * 1024;
+export const RESPONSE_TEXT_SAFETY_MAX_CHARS = 1024 * 1024 * 1024;
 /** @deprecated Highlighting no longer has a low character cap. */
 export const RESPONSE_TEXT_HIGHLIGHT_MAX_CHARS = RESPONSE_TEXT_SAFETY_MAX_CHARS;
 /** @deprecated Tokenization is lazy per visible line and has no token cap. */
 export const RESPONSE_TEXT_HIGHLIGHT_MAX_TOKENS = Number.POSITIVE_INFINITY;
 /** @deprecated Numbered lines are virtualized and have no line-count cap. */
 export const RESPONSE_TEXT_MAX_NUMBERED_LINES = Number.POSITIVE_INFINITY;
+/**
+ * Whole-body pretty-printers duplicate the entire response. Large bodies keep
+ * raw bytes syntax-highlighted lazily instead of allocating another huge copy.
+ */
+export const RESPONSE_TEXT_FORMAT_MAX_CHARS = 8 * 1024 * 1024;
+/**
+ * Very long logical lines (minified JSON, base64 inside text, etc.) are split
+ * into virtual display rows so a single 128 MB line cannot freeze layout.
+ */
+export const RESPONSE_TEXT_LONG_LINE_CHARS = 2048;
 
 function pushToken(tokens: SyntaxToken[], kind: SyntaxTokenKind, text: string): void {
   if (!text) return;
@@ -1910,13 +1934,31 @@ export function tokenizeResponseTextLine(
 }
 
 export interface ResponseTextLineSource {
+  /** Number of virtual display rows (long logical lines wrap into rows). */
   readonly lineCount: number;
+  /** Number of original newline-delimited logical lines. */
+  readonly logicalLineCount: number;
   lineText(index: number): string;
   lineTokens(index: number): HighlightedSyntaxToken[];
+  /** 1-based source line number for a display row. */
+  lineNumber(index: number): number;
 }
 
 export interface ResponseTextLineSourceOptions {
   maxChars?: number;
+  /** Override the long-line chunk width (primarily for tests). */
+  longLineChars?: number;
+}
+
+function lineMatchesNeedle(
+  text: string,
+  start: number,
+  end: number,
+  needle: string,
+): boolean {
+  if (end <= start) return false;
+  const line = text.slice(start, end);
+  return line.toLowerCase().includes(needle);
 }
 
 export function createResponseTextLineSource(
@@ -1929,45 +1971,169 @@ export function createResponseTextLineSource(
   const maxChars = options.maxChars ?? RESPONSE_TEXT_SAFETY_MAX_CHARS;
   if (text.length > maxChars) return null;
   const needle = query.trim();
-  const display = filter && needle ? filterTextLines(text, needle) : text;
-  if (display.length > maxChars) return null;
-  if (display.length === 0) {
-    return { lineCount: 0, lineText: () => '', lineTokens: () => [] };
+  const chunkChars = Math.max(
+    1,
+    Math.floor(options.longLineChars ?? RESPONSE_TEXT_LONG_LINE_CHARS),
+  );
+  if (text.length === 0) {
+    return {
+      lineCount: 0,
+      logicalLineCount: 0,
+      lineText: () => '',
+      lineTokens: () => [],
+      lineNumber: () => 1,
+    };
   }
+
+  // Index logical line starts once; filtering maps to selected line indexes
+  // instead of allocating a filtered copy of the whole body.
   const starts: number[] = [0];
   let cursor = 0;
-  while (cursor < display.length) {
-    const newline = display.indexOf('\n', cursor);
+  while (cursor < text.length) {
+    const newline = text.indexOf('\n', cursor);
     if (newline < 0) break;
     starts.push(newline + 1);
     cursor = newline + 1;
   }
-  const lineCount = starts.length;
+  const logicalLineCount = starts.length;
+  const contentEndFor = (logicalIndex: number): number => {
+    let end =
+      logicalIndex + 1 < logicalLineCount
+        ? starts[logicalIndex + 1] - 1
+        : text.length;
+    const start = starts[logicalIndex];
+    if (end > start && text.charCodeAt(end - 1) === 13) end -= 1;
+    return end;
+  };
+  let selectedLines: number[] | null = null;
+  if (filter && needle) {
+    const lowerNeedle = needle.toLowerCase();
+    selectedLines = [];
+    for (let logical = 0; logical < logicalLineCount; logical += 1) {
+      if (
+        lineMatchesNeedle(
+          text,
+          starts[logical],
+          contentEndFor(logical),
+          lowerNeedle,
+        )
+      ) {
+        selectedLines.push(logical);
+      }
+    }
+  }
+  const selectedCount = selectedLines ? selectedLines.length : logicalLineCount;
+  if (selectedCount === 0) {
+    return {
+      lineCount: 0,
+      logicalLineCount,
+      lineText: () => '',
+      lineTokens: () => [],
+      lineNumber: () => 1,
+    };
+  }
+
+  // Only build a row -> (logical line, chunk offset) map when at least one
+  // selected line exceeds the chunk width. Ordinary line sets stay 1:1.
+  let hasLongLine = false;
+  for (let position = 0; position < selectedCount; position += 1) {
+    const logical = selectedLines ? selectedLines[position] : position;
+    const length = contentEndFor(logical) - starts[logical];
+    if (length > chunkChars) {
+      hasLongLine = true;
+      break;
+    }
+  }
+  let rowLine: number[] | null = null;
+  let rowOffset: number[] | null = null;
+  let lineCount = selectedCount;
+  if (hasLongLine) {
+    rowLine = [];
+    rowOffset = [];
+    for (let position = 0; position < selectedCount; position += 1) {
+      const logical = selectedLines ? selectedLines[position] : position;
+      const start = starts[logical];
+      const length = contentEndFor(logical) - start;
+      const chunks = Math.max(1, Math.ceil(length / chunkChars));
+      for (let chunk = 0; chunk < chunks; chunk += 1) {
+        rowLine.push(position);
+        rowOffset!.push(chunk * chunkChars);
+      }
+    }
+    lineCount = rowLine.length;
+  }
+  const rowLogicalLine = (rowIndex: number): number => {
+    const position = rowLine ? rowLine[rowIndex] : rowIndex;
+    return selectedLines ? selectedLines[position] : position;
+  };
+  const lineNumber = (rowIndex: number): number => {
+    if (rowIndex < 0 || rowIndex >= lineCount) return 1;
+    return rowLogicalLine(rowIndex) + 1;
+  };
   const lineText = (index: number): string => {
     if (index < 0 || index >= lineCount) return '';
-    const start = starts[index];
-    let end = index + 1 < lineCount ? starts[index + 1] - 1 : display.length;
-    if (end > start && display.charCodeAt(end - 1) === 13) end -= 1;
-    return display.slice(start, end);
+    const logical = rowLogicalLine(index);
+    const start = starts[logical];
+    const end = contentEndFor(logical);
+    if (!rowLine || !rowOffset) return text.slice(start, end);
+    const offset = rowOffset[index];
+    return text.slice(start + offset, Math.min(end, start + offset + chunkChars));
   };
+
   const cache: Array<HighlightedSyntaxToken[] | undefined> = new Array(lineCount);
-  let processed = 0;
-  let state = initialResponseLineSyntaxState(format);
+  const stateless = format === 'text' || format === 'yaml';
+  const checkpointInterval = 256;
+  const checkpoints = new Map<number, ResponseLineSyntaxState>();
+  const initialState = initialResponseLineSyntaxState(format);
+  let processedThrough = 0;
+  let stateAfterProcessed = initialState;
+
   const lineTokens = (index: number): HighlightedSyntaxToken[] => {
     if (index < 0 || index >= lineCount) return [];
     const cached = cache[index];
-    if (cached) return cached;
-    while (processed <= index) {
-      const currentLine = lineText(processed);
-      const nextLine = processed + 1 < lineCount ? lineText(processed + 1) : null;
-      const result = tokenizeResponseTextLine(currentLine, state, nextLine);
-      state = result.state;
-      cache[processed] = highlightLineTokens(result.tokens, needle);
-      processed += 1;
+    if (cached !== undefined) return cached;
+    if (stateless) {
+      const result = tokenizeResponseTextLine(lineText(index), initialState, null);
+      const highlighted = highlightLineTokens(result.tokens, needle);
+      cache[index] = highlighted;
+      return highlighted;
     }
-    return cache[index] ?? [];
+    if (index >= processedThrough) {
+      // Sequential / forward scrolling advances a single rolling state, so
+      // each row is tokenized at most once and only requested rows cache tokens.
+      let state = stateAfterProcessed;
+      for (let row = processedThrough; row <= index; row += 1) {
+        if (row % checkpointInterval === 0) checkpoints.set(row, state);
+        const nextLine = row + 1 < lineCount ? lineText(row + 1) : null;
+        const result = tokenizeResponseTextLine(lineText(row), state, nextLine);
+        state = result.state;
+        if (row === index) {
+          const highlighted = highlightLineTokens(result.tokens, needle);
+          cache[index] = highlighted;
+          processedThrough = index + 1;
+          stateAfterProcessed = state;
+          return highlighted;
+        }
+      }
+    }
+    // Backward/random access resumes from the nearest checkpoint at most one
+    // checkpoint interval before the requested row.
+    let base = Math.floor(index / checkpointInterval) * checkpointInterval;
+    while (base > 0 && !checkpoints.has(base)) base -= checkpointInterval;
+    let state = checkpoints.get(base) ?? initialState;
+    for (let row = base; row <= index; row += 1) {
+      const nextLine = row + 1 < lineCount ? lineText(row + 1) : null;
+      const result = tokenizeResponseTextLine(lineText(row), state, nextLine);
+      state = result.state;
+      if (row === index) {
+        const highlighted = highlightLineTokens(result.tokens, needle);
+        cache[index] = highlighted;
+        return highlighted;
+      }
+    }
+    return [];
   };
-  return { lineCount, lineText, lineTokens };
+  return { lineCount, logicalLineCount, lineText, lineTokens, lineNumber };
 }
 
 export interface VirtualLineWindow {

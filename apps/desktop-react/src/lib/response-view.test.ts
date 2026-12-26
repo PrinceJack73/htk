@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  RESPONSE_TEXT_FORMAT_MAX_CHARS,
   RESPONSE_TEXT_SAFETY_MAX_CHARS,
   SYNTAX_TOKEN_COLORS,
   buildResponseTextLines,
@@ -205,8 +206,67 @@ describe('response syntax highlighting', () => {
     ]);
 
     // Guard rails only refuse pathological inputs, with an overridable ceiling.
-    expect(RESPONSE_TEXT_SAFETY_MAX_CHARS).toBeGreaterThan(1024 * 1024);
+    expect(RESPONSE_TEXT_SAFETY_MAX_CHARS).toBeGreaterThan(128 * 1024 * 1024);
+    expect(RESPONSE_TEXT_FORMAT_MAX_CHARS).toBeGreaterThan(1024 * 1024);
     expect(buildResponseTextLines('0123456789', 'text', '', false, { maxChars: 5 })).toBeNull();
+  });
+
+  it('chunks very long lines into lazy virtual rows with original line numbers', () => {
+    const longLine = 'abcdefghij'.repeat(1_000);
+    const source = createResponseTextLineSource(
+      `${longLine}\nshort`,
+      'text',
+      '',
+      false,
+      { longLineChars: 2_048 },
+    )!;
+    expect(source.logicalLineCount).toBe(2);
+    expect(source.lineCount).toBe(6);
+    expect(source.lineText(0)).toHaveLength(2_048);
+    expect(source.lineNumber(0)).toBe(1);
+    expect(source.lineNumber(4)).toBe(1);
+    expect(source.lineNumber(5)).toBe(2);
+    expect(source.lineText(5)).toBe('short');
+    const rebuilt = Array.from({ length: 5 }, (_, index) =>
+      source.lineText(index),
+    ).join('');
+    expect(rebuilt).toBe(longLine);
+    expect(source.lineTokens(0)[0].text).toHaveLength(2_048);
+    // Filtering maps selected lines back to their original line numbers.
+    const filtered = createResponseTextLineSource(
+      'first\nsecond\nthird',
+      'text',
+      'THIRD',
+      true,
+    )!;
+    expect(filtered.logicalLineCount).toBe(3);
+    expect(filtered.lineCount).toBe(1);
+    expect(filtered.lineText(0)).toBe('third');
+    expect(filtered.lineNumber(0)).toBe(3);
+  });
+
+  it('resumes cross-line highlighting from checkpoints on backward jumps', () => {
+    const lines = Array.from({ length: 700 }, (_, index) => {
+      if (index === 0) return '/* start';
+      if (index === 699) return 'end */ const x = 1;';
+      return `const v${index} = ${index};`;
+    });
+    const source = createResponseTextLineSource(lines.join('\n'), 'javascript')!;
+    expect(
+      source.lineTokens(699).some((token) => token.kind === 'keyword' && token.text === 'const'),
+    ).toBe(true);
+    const backward = source.lineTokens(400);
+    expect(backward.length).toBeGreaterThan(0);
+    expect(backward.every((token) => token.kind === 'comment')).toBe(true);
+    expect(
+      source.lineTokens(699).some((token) => token.kind === 'keyword' && token.text === 'const'),
+    ).toBe(true);
+  });
+
+  it('counts matches in large bodies without allocating a lowercase copy', () => {
+    const large = 'needle '.repeat(320_000);
+    expect(large.length).toBeGreaterThan(2 * 1024 * 1024);
+    expect(countSearchMatches(large, 'NEEDLE')).toBe(320_000);
   });
 
   it('carries cross-line syntax state in the lazy line tokenizers', () => {
