@@ -18,6 +18,9 @@ import type {
   ShellAction,
   StreamEventsParams,
   TrayStatus,
+  WebSocketConnectParams,
+  WebSocketEventRow,
+  WebSocketSendParams,
 } from '../shared/contract';
 
 function subscription<T>(channel: string, callback: (value: T) => void): () => void {
@@ -158,6 +161,15 @@ const bridge: HtkBridge = {
       ipcRenderer.invoke('oauth:authorizeLoopback', params),
     cancelLoopback: (flowId: string) =>
       ipcRenderer.invoke('oauth:cancelLoopback', flowId),
+  },
+  websocket: {
+    connect: (params: WebSocketConnectParams) =>
+      ipcRenderer.invoke('ws:connect', params),
+    send: (params: WebSocketSendParams) => ipcRenderer.invoke('ws:send', params),
+    close: (connectionId: string) =>
+      ipcRenderer.invoke('ws:close', connectionId),
+    onEvent: (callback: (event: WebSocketEventRow) => void) =>
+      subscription('ws:event', callback),
   },
   aws: {
     credentials: (profile: string) =>

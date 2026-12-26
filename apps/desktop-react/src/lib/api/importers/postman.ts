@@ -3,6 +3,7 @@ import {
   parseAuth,
   parseBody,
   parseKeyValues,
+  parseWebSocketMessages,
   splitUrlQuery,
   mergeUrlParams,
   API_METHODS,
@@ -33,6 +34,7 @@ import {
   bodyMultipart,
   bodyNone,
   bodyRaw,
+  bodyWebsocket,
   emptyMultipartField,
   ensureHeader,
   fallbackRequestName,
@@ -41,6 +43,7 @@ import {
   makeImportedRequest,
   makeNewIdSafe,
 } from './common';
+import { parseWebSocketSubprotocols } from '../websocket';
 
 export const POSTMAN_COLLECTION_SCHEMA =
   'https://schema.getpostman.com/json/collection/v2.1.0/collection.json';
@@ -261,14 +264,24 @@ function parsePostmanRequest(
     rawRequest && typeof rawRequest === 'object' && !Array.isArray(rawRequest)
       ? asMap(rawRequest)
       : { url: rawRequest, method: 'GET' };
-  const [url, params] = parsePostmanUrl(map['url'], warnings);
+  let [url, params] = parsePostmanUrl(map['url'], warnings);
   const method = asString(map['method'], 'GET').toUpperCase();
   const headers: KeyValue[] = [];
   for (const rawHeader of asList(map['header'])) {
     const parsed = parseKeyValues([rawHeader])[0];
     if (parsed && parsed.key) headers.push(parsed);
   }
-  const body = parsePostmanBody(map['body'], headers, warnings);
+  const protocolHint = asString(map['protocol']).trim().toLowerCase();
+  const websocket =
+    /^wss?:\/\//i.test(url.trim()) ||
+    protocolHint === 'websocket' ||
+    protocolHint === 'ws' ||
+    protocolHint === 'wss';
+  const body = parsePostmanBody(
+    map['body'],
+    websocket ? headers.map((header) => ({ ...header })) : headers,
+    warnings,
+  );
   const auth =
     map['auth'] == null
       ? { ...collectionAuth }
@@ -283,6 +296,39 @@ function parsePostmanRequest(
   }
   if (typeof map['timeout'] === 'number') {
     settings.timeoutMs = Math.max(1, Math.min(600000, Math.trunc(map['timeout'])));
+  }
+  if (websocket) {
+    const mergedUrl = mergeUrlParams(url, params);
+    url = mergedUrl;
+    params = [];
+    const wsExtension = asMap(map['_htk_websocket']);
+    let subprotocolHeader = '';
+    for (let index = headers.length - 1; index >= 0; index -= 1) {
+      if (headers[index].key.trim().toLowerCase() === 'sec-websocket-protocol') {
+        subprotocolHeader = headers[index].value;
+        headers.splice(index, 1);
+      }
+    }
+    const subprotocols = asString(wsExtension['subprotocols']).trim() || subprotocolHeader;
+    const messages = parseWebSocketMessages(wsExtension['messages']);
+    const initialText =
+      body.mode === 'base64' ? '' : body.text;
+    const initialBase64 = body.mode === 'base64' ? body.base64 : '';
+    return makeImportedRequest({
+      name: name || fallbackRequestName(url),
+      method,
+      url,
+      headers,
+      params,
+      body: bodyWebsocket({
+        subprotocols,
+        messages,
+        text: initialText,
+        base64: initialBase64,
+      }),
+      settings,
+      auth,
+    });
   }
   return makeImportedRequest({
     name: name || fallbackRequestName(url),
@@ -875,6 +921,14 @@ function exportAuth(auth: ApiAuthModel) {
 function exportBody(request: RequestModel) {
   const body = request.body;
   if (body.mode === 'none') return null;
+  if (body.mode === 'websocket') {
+    if (!body.text && !body.base64) return null;
+    return {
+      mode: 'raw',
+      raw: body.text || body.base64,
+      options: { raw: { language: 'text' } },
+    };
+  }
   const isEmpty =
     body.mode === 'base64'
       ? !body.base64
@@ -1029,6 +1083,32 @@ function exportRequest(request: RequestModel) {
     })),
     url,
   };
+  if (request.body.mode === 'websocket') {
+    const isWebsocket = request.body;
+    const protocols = parseWebSocketSubprotocols(isWebsocket.websocketSubprotocols);
+    const headerList = result['header'] as Record<string, unknown>[];
+    if (
+      protocols.length > 0 &&
+      !headerList.some(
+        (header) =>
+          String(header['key'] ?? '').trim().toLowerCase() === 'sec-websocket-protocol',
+      )
+    ) {
+      headerList.push({
+        key: 'Sec-WebSocket-Protocol',
+        value: protocols.join(', '),
+      });
+    }
+    result['_htk_websocket'] = {
+      subprotocols: isWebsocket.websocketSubprotocols,
+      messages: isWebsocket.websocketMessages.map((message) => ({
+        id: message.id,
+        name: message.name,
+        kind: message.kind,
+        payload: message.payload,
+      })),
+    };
+  }
   const body = exportBody(request);
   if (body) result['body'] = body;
   if (

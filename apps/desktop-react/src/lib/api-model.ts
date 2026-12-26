@@ -38,7 +38,15 @@ export type KeyValue = {
   dataType?: KeyValueDataType;
 };
 
-export type BodyMode = 'none' | 'raw' | 'json' | 'base64' | 'multipart' | 'graphql' | 'grpc';
+export type BodyMode =
+  | 'none'
+  | 'raw'
+  | 'json'
+  | 'base64'
+  | 'multipart'
+  | 'graphql'
+  | 'grpc'
+  | 'websocket';
 export type RawBodyType = 'text' | 'html' | 'json' | 'xml' | 'javascript';
 export const RAW_BODY_TYPES: RawBodyType[] = ['text', 'html', 'json', 'xml', 'javascript'];
 export const RAW_BODY_CONTENT_TYPES: Record<RawBodyType, string> = {
@@ -56,6 +64,15 @@ export const RAW_BODY_TYPE_LABELS: Record<RawBodyType, string> = {
   javascript: 'JavaScript',
 };
 export type GrpcCallMode = 'unary' | 'serverStreaming' | 'clientStreaming' | 'bidi';
+export type WebSocketMessageKind = 'text' | 'binary';
+
+export interface WebSocketMessageModel {
+  id: string;
+  name: string;
+  kind: WebSocketMessageKind;
+  /** UTF-8 text for `text`, base64 bytes for `binary`. */
+  payload: string;
+}
 
 export interface MultipartFieldModel {
   id: string;
@@ -84,6 +101,10 @@ export interface RequestBodyModel {
   grpcMetadata: string;
   grpcCompression: string;
   grpcTransport: string;
+  /** Comma or newline separated Sec-WebSocket-Protocol offers. */
+  websocketSubprotocols: string;
+  /** Saved outgoing WebSocket message presets persisted with the request. */
+  websocketMessages: WebSocketMessageModel[];
 }
 
 export interface RequestSettingsModel {
@@ -1528,6 +1549,56 @@ export function rawBodyLanguage(rawType: RawBodyType): string {
   }
 }
 
+function parseWebSocketSubprotocols(raw: unknown): string {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((entry) => str(entry).trim())
+      .filter(Boolean)
+      .join(', ');
+  }
+  return str(raw).trim();
+}
+
+function parseWebSocketMessage(rawValue: unknown, index: number): WebSocketMessageModel | null {
+  if (typeof rawValue === 'string') {
+    return {
+      id: newId('wsm'),
+      name: `Message ${index + 1}`,
+      kind: 'text',
+      payload: rawValue,
+    };
+  }
+  const raw = map(rawValue);
+  if (Object.keys(raw).length === 0) return null;
+  const kindRaw = str(raw.kind ?? raw.mode ?? raw.type, 'text').trim().toLowerCase();
+  const kind: WebSocketMessageKind = kindRaw === 'binary' || kindRaw === 'base64' ? 'binary' : 'text';
+  const payload =
+    kind === 'binary'
+      ? str(raw.payload ?? raw.base64 ?? raw.data)
+      : str(raw.payload ?? raw.text ?? raw.data);
+  return {
+    id: str(raw.id) || newId('wsm'),
+    name: str(raw.name) || `Message ${index + 1}`,
+    kind,
+    payload,
+  };
+}
+
+export function parseWebSocketMessages(raw: unknown): WebSocketMessageModel[] {
+  return list(raw)
+    .map((entry, index) => parseWebSocketMessage(entry, index))
+    .filter((entry): entry is WebSocketMessageModel => entry !== null);
+}
+
+function websocketMessageToRaw(message: WebSocketMessageModel): JsonMap {
+  return {
+    id: message.id,
+    name: message.name,
+    kind: message.kind,
+    payload: message.payload,
+  };
+}
+
 export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyModel {
   const raw = map(rawValue);
   const modeText = str(raw.mode).toLowerCase();
@@ -1555,6 +1626,9 @@ export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyMo
       break;
     case 'grpc':
       mode = 'grpc';
+      break;
+    case 'websocket':
+      mode = 'websocket';
       break;
     default:
       warnings?.push(`Unsupported body mode "${modeText}"; kept as raw.`);
@@ -1634,6 +1708,12 @@ export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyMo
     grpcMetadata: str(raw.grpc_metadata),
     grpcCompression: str(raw.grpc_compression, 'identity') || 'identity',
     grpcTransport: str(raw.grpc_transport, 'auto') || 'auto',
+    websocketSubprotocols: parseWebSocketSubprotocols(
+      raw.websocket_subprotocols ?? raw.websocketSubprotocols,
+    ),
+    websocketMessages: parseWebSocketMessages(
+      raw.websocket_messages ?? raw.websocketMessages,
+    ),
   };
 }
 
@@ -1651,6 +1731,18 @@ function bodyToRaw(body: RequestBodyModel, previous: unknown): JsonMap {
   delete prev['grpc_metadata'];
   delete prev['grpc_compression'];
   delete prev['grpc_transport'];
+  delete prev['websocket_subprotocols'];
+  delete prev['websocket_messages'];
+  if (body.mode === 'websocket') {
+    return {
+      ...prev,
+      mode: 'websocket',
+      text: body.text,
+      base64: body.base64,
+      websocket_subprotocols: body.websocketSubprotocols,
+      websocket_messages: body.websocketMessages.map(websocketMessageToRaw),
+    };
+  }
   if (body.mode === 'grpc') {
     return {
       ...prev,
@@ -2352,10 +2444,17 @@ export function moveItemInCollection(
 
 export function makeNewRequest(
   name = 'New request',
-  options?: { graphql?: boolean; grpc?: boolean; method?: string; url?: string },
+  options?: {
+    graphql?: boolean;
+    grpc?: boolean;
+    websocket?: boolean;
+    method?: string;
+    url?: string;
+  },
 ): RequestModel {
   const graphql = options?.graphql ?? false;
   const grpc = options?.grpc ?? false;
+  const websocket = options?.websocket ?? false;
   return {
     kind: 'request',
     id: newId('req'),
@@ -2365,7 +2464,7 @@ export function makeNewRequest(
     headers: [],
     params: [],
     body: {
-      mode: grpc ? 'grpc' : graphql ? 'graphql' : 'none',
+      mode: websocket ? 'websocket' : grpc ? 'grpc' : graphql ? 'graphql' : 'none',
       rawType: 'text',
       text: grpc ? '{}' : graphql ? 'query MyQuery {\n  \n}' : '',
       base64: '',
@@ -2380,6 +2479,8 @@ export function makeNewRequest(
       grpcMetadata: '',
       grpcCompression: 'identity',
       grpcTransport: 'auto',
+      websocketSubprotocols: '',
+      websocketMessages: [],
     },
     settings: {
       timeoutMs: 30000,
@@ -2422,8 +2523,9 @@ export function addRequestToCollection(
   graphql = false,
   parentFolderId?: string | null,
   grpc = false,
+  websocket = false,
 ): { collection: CollectionModel; request: RequestModel } {
-  const request = makeNewRequest(name, { graphql, grpc });
+  const request = makeNewRequest(name, { graphql, grpc, websocket });
   return {
     collection: addItemToCollection(collection, request, parentFolderId),
     request,
@@ -2503,6 +2605,9 @@ export interface BuiltSendDocument {
 }
 
 function bodyWireJson(body: RequestBodyModel): JsonMap {
+  if (body.mode === 'websocket') {
+    return { mode: 'websocket', text: body.text, base64: '' };
+  }
   if (body.mode === 'multipart') {
     return {
       mode: 'multipart',
@@ -2580,6 +2685,7 @@ export function requestAutoHeaders(
   collectionAuth?: ApiAuthModel | null,
   oauthToken?: string | null,
 ): AutoRequestHeader[] {
+  if (request.body.mode === 'websocket') return [];
   const explicit = new Set(
     request.headers
       .filter((header) => header.enabled && header.key.trim() !== '')
@@ -2689,6 +2795,9 @@ export function hasInvalidGraphqlVariables(body: RequestBodyModel): boolean {
 
 export function validateRequestForSend(request: RequestModel): string | null {
   const body = request.body;
+  if (body.mode === 'websocket') {
+    return 'WebSocket requests connect and send from the WebSocket request workspace.';
+  }
   if (body.mode === 'multipart') {
     const enabled = body.multipart.filter(
       (field) => field.enabled && field.name !== '',
@@ -2736,6 +2845,12 @@ export function resolveRequestStrings(
     base64: resolve(body.base64),
     graphqlVariables: resolve(body.graphqlVariables),
     persistedQueryId: resolve(body.persistedQueryId),
+    websocketSubprotocols: resolve(body.websocketSubprotocols),
+    websocketMessages: body.websocketMessages.map((message) => ({
+      ...message,
+      name: resolve(message.name),
+      payload: resolve(message.payload),
+    })),
     multipart: body.multipart.map((field) => ({
       ...field,
       name: resolve(field.name),

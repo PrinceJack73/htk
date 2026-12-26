@@ -142,7 +142,7 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
     workspace.setNotice('Response body copied to the request body');
   };
 
-  const editableMode = (current: 'none' | 'raw' | 'json' | 'base64' | 'multipart' | 'graphql' | 'grpc') =>
+  const editableMode = (current: 'none' | 'raw' | 'json' | 'base64' | 'multipart' | 'graphql' | 'grpc' | 'websocket') =>
     current === 'json' ? 'json' : 'raw';
 
   const pluginSelection =

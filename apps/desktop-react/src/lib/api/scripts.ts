@@ -1662,6 +1662,8 @@ class RequestState {
           grpcMetadata: '',
           grpcCompression: 'identity',
           grpcTransport: 'auto',
+          websocketSubprotocols: '',
+          websocketMessages: [],
         },
         this.log,
       );

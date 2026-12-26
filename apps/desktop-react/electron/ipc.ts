@@ -14,7 +14,10 @@ import type {
   SessionExchangesParams,
   StreamEventsParams,
   TrayStatus,
+  WebSocketConnectParams,
+  WebSocketSendParams,
 } from '../shared/contract';
+import type { WebContents } from 'electron';
 import type { DaemonSupervisor } from './daemon';
 import type { DesktopShell } from './desktop';
 import {
@@ -25,6 +28,7 @@ import {
 import type { HtkGrpcClient } from './grpc';
 import { httpRequest } from './http';
 import { runOAuthLoopbackFlow } from './oauth-loopback';
+import { WebSocketManager } from './websocket';
 import { awsCredentials } from './aws';
 import { dataDirectory, describeError } from './paths';
 import { openExternalUrl } from './safe-url';
@@ -53,6 +57,15 @@ export interface IpcContext {
 
 export function registerIpc(ctx: IpcContext): void {
   const { supervisor, grpcClient, desktop, windows } = ctx;
+  const websocketManager = new WebSocketManager<WebContents>((sender, event) => {
+    if (!sender.isDestroyed()) sender.send('ws:event', event);
+  });
+  const trackedWsSenders = new WeakSet<WebContents>();
+  const trackWsSender = (sender: WebContents) => {
+    if (trackedWsSenders.has(sender)) return;
+    trackedWsSenders.add(sender);
+    sender.once('destroyed', () => websocketManager.closeSender(sender));
+  };
 
   // ---------------------------------------------------------------- app / storage
 
@@ -288,6 +301,19 @@ export function registerIpc(ctx: IpcContext): void {
   ipcMain.handle('http:request', (_event, params: HttpRequestParams) =>
     httpRequest(params),
   );
+  ipcMain.handle(
+    'ws:connect',
+    (event, params: WebSocketConnectParams) => {
+      trackWsSender(event.sender);
+      return websocketManager.connect(event.sender, params);
+    },
+  );
+  ipcMain.handle('ws:send', (_event, params: WebSocketSendParams) =>
+    websocketManager.send(params),
+  );
+  ipcMain.handle('ws:close', (_event, connectionId: string) => {
+    websocketManager.close(connectionId);
+  });
   ipcMain.handle('aws:credentials', (_event, profile: string) =>
     awsCredentials(profile),
   );
