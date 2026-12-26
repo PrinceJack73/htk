@@ -512,7 +512,12 @@ export function ApiSidebar({
             >
               <Plus size={11} /> New
             </Button>
-            <Button size="xs" variant="quiet" onClick={onOpenImport} title="Import a collection">
+            <Button
+              size="xs"
+              variant="quiet"
+              onClick={onOpenImport}
+              title="Import a collection from Postman, OpenAPI, .http, Insomnia, cURL, gRPCurl, SoapUI/WSDL, HAR, Bruno or Requestly"
+            >
               <Upload size={11} /> Import
             </Button>
             <Button
@@ -520,7 +525,7 @@ export function ApiSidebar({
               variant="quiet"
               disabled={!workspace.selectedCollection}
               onClick={onOpenExport}
-              title="Export the selected collection as Postman v2.1"
+              title="Export the selected collection as Postman, Requestly or gRPCurl"
             >
               <Download size={11} /> Export
             </Button>

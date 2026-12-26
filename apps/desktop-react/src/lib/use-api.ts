@@ -140,10 +140,13 @@ import { importPostmanCollection, encodePostmanCollection } from './api/importer
 import { importOpenApi, type OpenApiImportResult } from './api/importers/openapi';
 import { parseHttpFile } from './api/importers/http-file';
 import { importCurlCommands } from './api/importers/curl';
+import { importGrpcurlCommands } from './api/importers/grpcurl';
+import { importSoapDocument } from './api/importers/soap';
 import { importHarCollection } from './api/importers/har';
 import { importInsomniaExport } from './api/importers/insomnia';
 import { importBrunoRequest } from './api/importers/bruno';
 import { importRequestly, encodeRequestlyCollection } from './api/importers/requestly';
+import { buildGrpcurlCommand } from './api/snippets';
 import { detectApiImportFormat, type ApiImportFormat } from './api/importers/detect';
 import {
   encodePostmanEnvironment,
@@ -3219,6 +3222,16 @@ export function useApiWorkspace(connected: boolean) {
           if (override) result.collection.name = override;
           return addImportedCollections([result.collection], result.warnings, options);
         }
+        case 'grpcurl': {
+          const result = importGrpcurlCommands(content, { fallbackName: override });
+          if (override) result.collection.name = override;
+          return addImportedCollections([result.collection], result.warnings, options);
+        }
+        case 'soap': {
+          const result = importSoapDocument(content, { fallbackName: override });
+          if (override) result.collection.name = override;
+          return addImportedCollections([result.collection], result.warnings, options);
+        }
         case 'har': {
           const result = importHarCollection(content, { fallbackName: override });
           if (override) result.collection.name = override;
@@ -3274,7 +3287,7 @@ export function useApiWorkspace(connected: boolean) {
       const detected = detectApiImportFormat(content);
       if (!detected) {
         throw new Error(
-          'Could not detect the import format. Choose Postman, OpenAPI 3, .http, Insomnia, cURL, HAR, Bruno or Requestly in the Format list.',
+          'Could not detect the import format. Choose Postman, OpenAPI 3, .http, Insomnia, cURL, gRPCurl, SoapUI/WSDL, HAR, Bruno or Requestly in the Format list.',
         );
       }
       return importByFormat(detected, content, name, options);
@@ -3326,6 +3339,78 @@ export function useApiWorkspace(connected: boolean) {
       return path;
     },
     [],
+  );
+
+  const exportGrpcurl = useCallback(
+    async (collection?: CollectionModel | null): Promise<string | null> => {
+      const target = collection ?? selectedCollectionRef.current;
+      if (!target) throw new Error('Select a collection to export.');
+      const warnings: string[] = [];
+      const lines: string[] = ['#!/bin/sh', ''];
+      let requestCount = 0;
+      for (const request of flattenRequests(target)) {
+        if (request.body.mode !== 'grpc') {
+          warnings.push(
+            `Skipped non-gRPC request "${request.name}" in gRPCurl export.`,
+          );
+          continue;
+        }
+        const previews = apiPreviewVariables({
+          request,
+          collection: target,
+          environment: activeEnvironment,
+          globals: globalsState,
+        });
+        const resolve = (value: string) => resolvePreviewText(value, previews);
+        const headers: Record<string, string> = {};
+        for (const header of request.headers) {
+          if (!header.enabled || !header.key.trim()) continue;
+          headers[resolve(header.key)] = resolve(header.value);
+        }
+        const command = buildGrpcurlCommand({
+          url: resolve(request.url),
+          tls: request.body.grpcTls,
+          verifyTls: request.settings.verifyTls,
+          timeoutMs: request.settings.timeoutMs,
+          messageJson: resolve(request.body.text),
+          metadataText: resolve(request.body.grpcMetadata),
+          headers,
+          schemaName: resolve(request.body.grpcSchemaName),
+        });
+        lines.push(`# ${request.name}`, command, '');
+        if (command.includes('{{')) {
+          warnings.push(
+            `gRPCurl request "${request.name}" still contains unresolved {{variables}}.`,
+          );
+        }
+        if (command.includes(API_SECRET_MASK)) {
+          warnings.push(
+            `Secret values in gRPCurl request "${request.name}" were masked in the exported script.`,
+          );
+        }
+        requestCount++;
+      }
+      if (requestCount === 0) {
+        throw new Error(
+          'No gRPC requests were found in the selected collection for gRPCurl export.',
+        );
+      }
+      setLastExportWarnings(warnings);
+      const safe =
+        target.name
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9._-]+/g, '-')
+          .replace(/-{2,}/g, '-')
+          .replace(/^[-.]+|[-.]+$/g, '') || 'collection';
+      const path = await window.htk.dialogs.saveText(
+        `htk-${safe}.grpcurl.sh`,
+        lines.join('\n'),
+      );
+      if (path) setExportStatus(`Exported to ${path}`);
+      return path;
+    },
+    [activeEnvironment, globalsState],
   );
 
   // -------------------------------------------------------------------------
@@ -4477,6 +4562,7 @@ export function useApiWorkspace(connected: boolean) {
     saveImportedOpenApi,
     exportPostman,
     exportRequestly,
+    exportGrpcurl,
     setExportStatus,
 
     // Team bundle

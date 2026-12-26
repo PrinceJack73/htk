@@ -38,7 +38,7 @@ function ExportDialog({
     return count(collection.items);
   })();
 
-  const runExport = async (format: 'postman' | 'requestly') => {
+  const runExport = async (format: 'postman' | 'requestly' | 'grpcurl') => {
     if (!collection || busy) return;
     setBusy(true);
     setError(null);
@@ -46,7 +46,9 @@ function ExportDialog({
       const path =
         format === 'postman'
           ? await workspace.exportPostman(collection)
-          : await workspace.exportRequestly(collection);
+          : format === 'requestly'
+            ? await workspace.exportRequestly(collection)
+            : await workspace.exportGrpcurl(collection);
       if (path) onClose();
       else setBusy(false);
     } catch (err) {
@@ -58,10 +60,10 @@ function ExportDialog({
   return (
     <Modal
       title="Export collection"
-      subtitle="Write a Postman Collection v2.1 or Requestly v1.1 JSON document."
+      subtitle="Write a Postman Collection v2.1, Requestly v1.1 JSON document or gRPCurl shell script."
       icon={<Download size={16} />}
       onClose={() => !busy && onClose()}
-      width={560}
+      width={620}
     >
       <div className="space-y-3 p-4">
         <div>
@@ -72,7 +74,7 @@ function ExportDialog({
             </div>
             <div className="mt-0.5 text-[11px] text-[var(--htk-text-tertiary)]">
               {collection
-                ? `${requestCount} request${requestCount === 1 ? '' : 's'} · Postman v2.1 or Requestly v1.1 JSON`
+                ? `${requestCount} request${requestCount === 1 ? '' : 's'} · Postman v2.1, Requestly v1.1 or gRPCurl`
                 : 'Select a collection in the sidebar first.'}
             </div>
           </div>
@@ -85,7 +87,9 @@ function ExportDialog({
           are exported as pm.test/pm.expect checks, Extract rules as variable assignments, and
           disabled assertions as inert // htk:disabled-assertion markers that do not run in
           Postman and are restored on HTK import. Requestly export maps URL, headers, query params,
-          basic bodies, WebSocket, Socket.IO and MQTT settings, simple auth and scripts.
+          basic bodies, WebSocket, Socket.IO and MQTT settings, simple auth and scripts. gRPCurl
+          export writes a shell script with one grpcurl command per gRPC request, resolved where
+          possible from variables, and reports skipped non-gRPC requests.
         </div>
         {error ? <Notice tone="danger">{error}</Notice> : null}
         <div className="flex items-center justify-end gap-2">
@@ -99,6 +103,14 @@ function ExportDialog({
           >
             <Download size={12} />
             {busy ? 'Exporting…' : 'Export Requestly'}
+          </Button>
+          <Button
+            size="sm"
+            disabled={!collection || busy}
+            onClick={() => void runExport('grpcurl')}
+          >
+            <Download size={12} />
+            {busy ? 'Exporting…' : 'Export gRPCurl'}
           </Button>
           <Button
             size="sm"
