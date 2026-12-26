@@ -1744,6 +1744,7 @@ class RequestState {
           grpcMetadata: '',
           grpcCompression: 'identity',
           grpcTransport: 'auto',
+          grpcTls: true,
           websocketSubprotocols: '',
           websocketMessages: [],
           socketioVersion: 'v4',

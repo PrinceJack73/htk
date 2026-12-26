@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Download,
   FileCode2,
   FolderOpen,
   RefreshCw,
@@ -8,21 +9,40 @@ import {
   Square,
   XCircle,
 } from 'lucide-react';
-import type { ApiStreamEnvelope, ApiStreamEventRow } from '@shared/contract';
+import type {
+  ApiStreamEnvelope,
+  ApiStreamEventRow,
+} from '@shared/contract';
+import type {
+  GrpcReflectedMethod,
+  GrpcReflectedService,
+} from '@shared/grpc-reflection';
 import type { ApiWorkspace } from '@/lib/use-api';
-import type { GrpcCallMode, RequestBodyModel } from '@/lib/api-model';
+import {
+  requestAutoHeaders,
+  type GrpcCallMode,
+  type RequestBodyModel,
+} from '@/lib/api-model';
 import {
   GrpcFrameCodec,
   ProtoDecodeException,
   buildGrpcBidiOpenDocument,
   buildGrpcStreamDocument,
+  decodeGrpcStatusDetail,
   decodeMessage,
   decompressGrpcMessage,
   encodeGrpcClientFrame,
+  formatGrpcTimeout,
+  grpcMethodPathFromUrl,
+  grpcMethodUrl,
+  grpcModeForMethod,
+  grpcStatusName,
   messageTemplate,
+  parseGrpcMetadata,
   parseGrpcStatus,
   parseProtoSchema,
   type GrpcCompression,
+  type GrpcStatusDetails,
   type GrpcTransport,
   type ProtoSchema,
 } from '@/lib/api/grpc';
@@ -30,7 +50,7 @@ import { base64ToBytes, bytesToBase64, bytesToUtf8 } from '@/lib/api/encoding';
 import { CodeEditor } from '@/components/htk/CodeEditor';
 import { InputContextMenu } from '@/components/htk/InputContextMenu';
 import { cn } from '@/lib/utils';
-import { Button, Input, Label, Modal, Notice, Segmented, Select } from './ui';
+import { Button, Input, Label, Modal, Notice, Segmented, Select, Toggle } from './ui';
 
 interface StoredProto {
   sourceName: string;
@@ -43,6 +63,7 @@ type CompressionOption = GrpcCompression;
 interface GrpcMessageRow {
   index: number;
   size: number;
+  wireSize: number;
   compressed: boolean;
   decoded: string;
   receivedAt: number;
@@ -69,6 +90,7 @@ interface ComposerCall {
   sent: GrpcSentRow[];
   grpcStatus: number | null;
   grpcMessage: string | null;
+  grpcStatusDetails: GrpcStatusDetails | null;
   error: string | null;
   durationMs: number;
   receivedBytes: number;
@@ -91,6 +113,7 @@ function initCall(streamId: string): ComposerCall {
     sent: [],
     grpcStatus: null,
     grpcMessage: null,
+    grpcStatusDetails: null,
     error: null,
     durationMs: 0,
     receivedBytes: 0,
@@ -98,18 +121,28 @@ function initCall(streamId: string): ComposerCall {
   };
 }
 
-function parseMetadata(text: string): Record<string, string> {
-  const metadata: Record<string, string> = {};
-  for (const line of text.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const colon = trimmed.indexOf(':');
-    if (colon <= 0) {
-      throw new Error('Metadata lines must be "key: value".');
-    }
-    metadata[trimmed.slice(0, colon).trim()] = trimmed.slice(colon + 1).trim();
-  }
-  return metadata;
+function describeReflectionError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  return (
+    raw
+      .replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '')
+      .trim() || 'gRPC reflection failed.'
+  );
+}
+
+function streamingLabel(method: GrpcReflectedMethod): string {
+  if (method.clientStreaming && method.serverStreaming) return 'bidi';
+  if (method.clientStreaming) return 'client stream';
+  if (method.serverStreaming) return 'server stream';
+  return 'unary';
+}
+
+function shortTypeName(schema: ProtoSchema, fullName: string): string {
+  const clean = fullName.startsWith('.') ? fullName.slice(1) : fullName;
+  const prefix = schema.package ? `${schema.package}.` : '';
+  if (prefix && clean.startsWith(prefix)) return clean.slice(prefix.length);
+  const dot = clean.lastIndexOf('.');
+  return dot >= 0 ? clean.slice(dot + 1) : clean;
 }
 
 function responseCompressionFromHeaders(headers: Record<string, string>): CompressionOption {
@@ -277,7 +310,20 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
   const [bidiMode, setBidiModeState] = useState<GrpcCallMode>(
     (initialBody?.grpcMode as GrpcCallMode) || 'unary',
   );
+  const [tls, setTlsState] = useState<boolean>(initialBody?.grpcTls ?? true);
+  const [timeoutText, setTimeoutText] = useState(
+    String(request?.settings.timeoutMs ?? 60000),
+  );
   const [error, setError] = useState<string | null>(null);
+  const [reflecting, setReflecting] = useState(false);
+  const [reflectionError, setReflectionError] = useState<string | null>(null);
+  const [reflectionInfo, setReflectionInfo] = useState<{
+    target: string;
+    secure: boolean;
+    version: string;
+    files: number;
+    at: number;
+  } | null>(null);
   const [schemaOpen, setSchemaOpen] = useState(false);
   const [call, setCallState] = useState<ComposerCall | null>(null);
   const [busy, setBusy] = useState(false);
@@ -336,6 +382,22 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
     setBidiModeState(value);
     patchBody({ grpcMode: value });
   };
+  const setTls = (value: boolean) => {
+    setTlsState(value);
+    patchBody({ grpcTls: value });
+  };
+  const timeoutMs = request?.settings.timeoutMs ?? 60000;
+  const commitTimeout = (raw: string) => {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    const next = Number.isFinite(parsed)
+      ? Math.min(600000, Math.max(1, parsed))
+      : timeoutMs;
+    setTimeoutText(String(next));
+    workspace.updateSelectedRequest((current) => ({
+      ...current,
+      settings: { ...current.settings, timeoutMs: next },
+    }));
+  };
   const setCall = (updater: ComposerCall | null | ((prev: ComposerCall | null) => ComposerCall | null)) => {
     const next =
       typeof updater === 'function'
@@ -390,6 +452,167 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
     setError(null);
   };
 
+  const collectGrpcMetadata = (): Record<string, string> => {
+    if (!request || !collection) return {};
+    const out: Record<string, string> = {};
+    for (const header of request.headers) {
+      if (!header.enabled) continue;
+      const key = header.key.trim().toLowerCase();
+      if (key) out[key] = header.value;
+    }
+    for (const auto of requestAutoHeaders(request, collection.auth)) {
+      if (!auto.enabled || auto.overridden || auto.pending) continue;
+      const lower = auto.name.trim().toLowerCase();
+      if (
+        !lower ||
+        lower === 'accept' ||
+        lower === 'accept-encoding' ||
+        lower === 'content-type'
+      ) {
+        continue;
+      }
+      if (!(lower in out)) out[lower] = auto.value;
+    }
+    const explicit = parseGrpcMetadata(metadata);
+    for (const [key, value] of Object.entries(explicit)) {
+      const lower = key.trim().toLowerCase();
+      if (lower) out[lower] = value;
+    }
+    return out;
+  };
+
+  const applyReflectedSchema = (
+    parsed: ProtoSchema,
+    sourceName: string,
+    text: string,
+    service: GrpcReflectedService | null,
+    method: GrpcReflectedMethod | null,
+  ) => {
+    const target = method
+      ? parsed.message(method.inputType) ?? parsed.userMessages[0] ?? null
+      : parsed.userMessages[0] ?? null;
+    const nextMessageName = target?.fullName ?? method?.inputType ?? messageNameRef.current;
+    const nextBody = target ? messageTemplate(parsed, target.fullName) : body;
+    const nextUrl =
+      service && method
+        ? grpcMethodUrl(url, service.name, method.name, { secure: tls }) || url
+        : url;
+    const nextMode = method ? grpcModeForMethod(method) : bidiMode;
+    schemaRef.current = parsed;
+    setSchemaState(parsed);
+    setSchemaSourceNameState(sourceName);
+    setSchemaTextState(text);
+    messageNameRef.current = nextMessageName;
+    setMessageNameState(nextMessageName);
+    setBodyState(nextBody);
+    setBidiModeState(nextMode);
+    setUrlState(nextUrl);
+    workspace.updateSelectedRequest((current) => ({
+      ...current,
+      url: nextUrl,
+      body: {
+        ...current.body,
+        grpcSchemaName: sourceName,
+        grpcSchemaText: text,
+        grpcMessageName: nextMessageName,
+        text: nextBody,
+        grpcMode: nextMode,
+      },
+    }));
+    setError(null);
+  };
+
+  const applyReflectionResult = (result: Awaited<ReturnType<typeof window.htk.api.reflectGrpcSchema>>) => {
+    const parsed = parseProtoSchema(result.protoSource);
+    const fromUrl = grpcMethodPathFromUrl(url);
+    let service: GrpcReflectedService | null = null;
+    let method: GrpcReflectedMethod | null = null;
+    for (const candidateService of result.services) {
+      for (const candidateMethod of candidateService.methods) {
+        if (
+          fromUrl &&
+          candidateService.name === fromUrl.service &&
+          candidateMethod.name === fromUrl.method
+        ) {
+          service = candidateService;
+          method = candidateMethod;
+          break;
+        }
+      }
+      if (method) break;
+    }
+    if (!method) {
+      const firstService = result.services.find((item) => item.methods.length > 0) ?? null;
+      if (firstService) {
+        service = firstService;
+        method = firstService.methods[0] ?? null;
+      }
+    }
+    applyReflectedSchema(
+      parsed,
+      `reflection · ${result.target}`,
+      result.protoSource,
+      service,
+      method,
+    );
+    setReflectionInfo({
+      target: result.target,
+      secure: result.secure,
+      version: result.reflectionVersion,
+      files: result.files.length,
+      at: Date.now(),
+    });
+  };
+
+  const reflectSchema = async () => {
+    if (reflecting) return;
+    const target = url.trim();
+    if (!target) {
+      setReflectionError('Enter the gRPC target URL before fetching a schema.');
+      return;
+    }
+    if (typeof window.htk.api?.reflectGrpcSchema !== 'function') {
+      setReflectionError('gRPC server reflection is only available in the desktop app.');
+      return;
+    }
+    let reflectionMetadata: Record<string, string>;
+    try {
+      reflectionMetadata = collectGrpcMetadata();
+    } catch (err) {
+      setReflectionError(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    setReflecting(true);
+    setReflectionError(null);
+    try {
+      const result = await window.htk.api.reflectGrpcSchema({
+        target,
+        tls,
+        metadata: reflectionMetadata,
+        timeoutMs,
+      });
+      applyReflectionResult(result);
+    } catch (err) {
+      setReflectionError(describeReflectionError(err));
+    } finally {
+      setReflecting(false);
+    }
+  };
+
+  const selectReflectedMethod = (
+    service: GrpcReflectedService,
+    method: GrpcReflectedMethod,
+  ) => {
+    const activeSchema = schemaRef.current;
+    if (!activeSchema) return;
+    const sourceName =
+      schemaSourceName ||
+      (reflectionInfo ? `reflection · ${reflectionInfo.target}` : 'reflection');
+    const source = schemaText || '';
+    applyReflectedSchema(activeSchema, sourceName, source, service, method);
+    setReflectionError(null);
+  };
+
   const updateCallForStream = useCallback(
     (streamId: string, mutate: (current: ComposerCall) => ComposerCall) => {
       if (streamIdRef.current !== streamId) return;
@@ -424,6 +647,7 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
             headers: nextHeaders,
             grpcStatus: status.code,
             grpcMessage: status.message,
+            grpcStatusDetails: status.details,
             ...(compressionError
               ? { error: compressionError, running: false, done: true }
               : {}),
@@ -441,6 +665,7 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
             trailers: nextTrailers,
             grpcStatus: status.code,
             grpcMessage: status.message,
+            grpcStatusDetails: status.details,
           };
         });
         return;
@@ -487,6 +712,7 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
                 {
                   index: current.messages.length,
                   size: payload.length,
+                  wireSize: frame.message.length,
                   compressed: frame.compressed,
                   decoded,
                   receivedAt: Date.now(),
@@ -503,6 +729,7 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
                 {
                   index: current.messages.length,
                   size: frame.message.length,
+                  wireSize: frame.message.length,
                   compressed: frame.compressed,
                   decoded: `<decompress failed: ${decodeError}>`,
                   receivedAt: Date.now(),
@@ -609,7 +836,7 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
     }
     let parsedMetadata: Record<string, string>;
     try {
-      parsedMetadata = parseMetadata(metadata);
+      parsedMetadata = collectGrpcMetadata();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       return;
@@ -624,6 +851,7 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
         url,
         messageJson: body,
         metadata: parsedMetadata,
+        timeoutMs,
         compression: compressionRef.current,
         transport,
       });
@@ -653,7 +881,7 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
     }
     let parsedMetadata: Record<string, string>;
     try {
-      parsedMetadata = parseMetadata(metadata);
+      parsedMetadata = collectGrpcMetadata();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       return;
@@ -682,6 +910,7 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
         const document = buildGrpcBidiOpenDocument({
           url,
           metadata: parsedMetadata,
+          timeoutMs,
           compression: compressionRef.current,
           transport,
         });
@@ -762,6 +991,17 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
         label: message.fullName,
       }))
     : [];
+  const reflectedTarget =
+    reflectionInfo?.target ??
+    (schemaSourceName.startsWith('reflection · ')
+      ? schemaSourceName.slice('reflection · '.length)
+      : '');
+  const reflectedServices = activeSchema?.services ?? [];
+  const reflectedMethodCount = reflectedServices.reduce(
+    (total, service) => total + service.methods.length,
+    0,
+  );
+  const currentMethodPath = grpcMethodPathFromUrl(url);
   const callGrpcFailed = call?.grpcStatus != null && call.grpcStatus !== 0;
   const callStatusLabel = !call
     ? ''
@@ -793,6 +1033,12 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
             className="h-8 min-w-0 flex-1 font-mono text-[12px]"
           />
         </InputContextMenu>
+        <Toggle
+          checked={tls}
+          onChange={setTls}
+          label="TLS"
+          disabled={!!call?.running}
+        />
         <Button
           size="sm"
           onClick={() => void workspace.saveSelectedCollection()}
@@ -809,7 +1055,7 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
       </div>
       <div className="flex min-h-0 flex-1 gap-3 p-3">
         <div className="flex w-[420px] shrink-0 flex-col gap-2 overflow-auto pr-1">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Label>Schema</Label>
             <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--htk-text-secondary)]">
               {activeSchema
@@ -819,6 +1065,24 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
             <Button size="sm" onClick={() => setSchemaOpen(true)}>
               <FolderOpen size={12} /> {activeSchema ? 'Change' : 'Choose'}
             </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={reflecting || !!call?.running}
+              onClick={() => void reflectSchema()}
+              title="Fetch the .proto schema and services from gRPC server reflection"
+            >
+              {reflecting ? (
+                <RefreshCw size={12} className="animate-spin" />
+              ) : (
+                <Download size={12} />
+              )}
+              {reflecting
+                ? 'Reflecting…'
+                : reflectedTarget
+                  ? 'Refresh'
+                  : 'Fetch schema'}
+            </Button>
           </div>
           {!activeSchema ? (
             <Notice tone="warn">
@@ -827,8 +1091,80 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
           ) : (
             <div className="text-[11px] text-[var(--htk-text-tertiary)]">
               {activeSchema.userMessages.length} messages · schema-aware JSON
+              {reflectedServices.length > 0
+                ? ` · ${reflectedServices.length} services · ${reflectedMethodCount} methods`
+                : ''}
             </div>
           )}
+          {reflecting ? (
+            <Notice tone="info">
+              Fetching gRPC reflection schema from {url.trim() || 'the target'}…
+            </Notice>
+          ) : reflectionError ? (
+            <Notice tone="danger">{reflectionError}</Notice>
+          ) : reflectionInfo ? (
+            <Notice tone="info">
+              Reflected {reflectedServices.length} services · {reflectedMethodCount}{' '}
+              methods from {reflectionInfo.target} ({reflectionInfo.version},{' '}
+              {reflectionInfo.files} descriptor files)
+            </Notice>
+          ) : reflectedTarget ? (
+            <Notice tone="info">
+              Saved reflected schema from {reflectedTarget}. Use Refresh to fetch it
+              again.
+            </Notice>
+          ) : null}
+          {reflectedServices.length > 0 ? (
+            <div>
+              <div className="flex items-center gap-2">
+                <Label className="flex-1">Services</Label>
+                <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+                  {reflectedServices.length} services · {reflectedMethodCount} methods
+                </span>
+              </div>
+              <div className="mt-1 max-h-[150px] overflow-auto rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)]">
+                {reflectedServices.map((service) => (
+                  <div key={service.name}>
+                    <div className="sticky top-0 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-1.5 py-1 font-mono text-[10px] text-[var(--htk-signal)]">
+                      {service.name}
+                    </div>
+                    {service.methods.map((method) => {
+                      const active =
+                        currentMethodPath?.service === service.name &&
+                        currentMethodPath?.method === method.name;
+                      return (
+                        <button
+                          key={`${service.name}/${method.name}`}
+                          type="button"
+                          onClick={() => selectReflectedMethod(service, method)}
+                          title={`${method.inputType} → ${method.outputType}`}
+                          className={cn(
+                            'flex w-full items-center gap-1.5 px-1.5 py-1 text-left font-mono text-[10px] outline-none',
+                            active
+                              ? 'bg-[var(--htk-signal-dim)] text-[var(--htk-signal)]'
+                              : 'text-[var(--htk-text-secondary)] hover:bg-[var(--htk-raised)]',
+                          )}
+                        >
+                          <span className="min-w-0 flex-1 truncate">{method.name}</span>
+                          <span className="shrink-0 uppercase text-[var(--htk-text-tertiary)]">
+                            {streamingLabel(method)}
+                          </span>
+                          <span className="max-w-[150px] truncate text-[var(--htk-text-tertiary)]">
+                            {activeSchema
+                              ? `${shortTypeName(activeSchema, method.inputType)} → ${shortTypeName(
+                                  activeSchema,
+                                  method.outputType,
+                                )}`
+                              : ''}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
           <div>
             <div className="flex items-center gap-2">
               <Label className="flex-1">Request message</Label>
@@ -865,6 +1201,10 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
               placeholder={'authorization: Bearer …\nx-tenant: demo'}
               className="htk-data mt-1 w-full resize-y rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-1.5 text-[11px] text-[var(--htk-text-primary)] outline-none"
             />
+            <div className="mt-1 text-[10px] text-[var(--htk-text-tertiary)]">
+              Request headers and Auth are also sent; metadata lines here override them.
+              Used for calls and reflection.
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             <Label>Compression</Label>
@@ -918,6 +1258,24 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
               ]}
               className="h-6 text-[11px]"
             />
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Label>Deadline</Label>
+            <Input
+              value={timeoutText}
+              onChange={setTimeoutText}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.currentTarget.blur();
+                }
+              }}
+              onBlur={() => commitTimeout(timeoutText)}
+              placeholder="60000"
+              className="h-6 w-[90px] font-mono text-[11px]"
+            />
+            <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+              ms · grpc-timeout: {formatGrpcTimeout(timeoutMs)}
+            </span>
           </div>
           <div>
             <div className="flex items-center gap-2">
@@ -979,7 +1337,8 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
             ) : null}
           </div>
           <div className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
-            https required · auto prefers h3
+            https required to send · TLS toggle applies to reflection and bare
+            host:port targets · auto prefers h3
           </div>
         </div>
 
@@ -1041,7 +1400,13 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
                       ) : (
                         <XCircle size={10} />
                       )}
-                      {call.grpcStatus === 0 ? 'gRPC OK' : `gRPC ${call.grpcStatus}`}
+                      {call.grpcStatus === 0
+                        ? 'gRPC OK'
+                        : `gRPC ${call.grpcStatus}${
+                            grpcStatusName(call.grpcStatus)
+                              ? ` ${grpcStatusName(call.grpcStatus)}`
+                              : ''
+                          }`}
                     </span>
                     {call.grpcMessage ? (
                       <span
@@ -1057,6 +1422,40 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
                       </span>
                     ) : null}
                   </div>
+                ) : null}
+                {call.grpcStatusDetails &&
+                (call.grpcStatusDetails.details.length > 0 ||
+                  call.grpcStatusDetails.message) ? (
+                  <details className="mt-1.5 rounded border border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2 py-1.5 text-[10px]">
+                    <summary className="cursor-pointer font-mono uppercase text-[var(--htk-text-tertiary)]">
+                      Status details
+                      {call.grpcStatusDetails.code != null
+                        ? ` · ${call.grpcStatusDetails.code}${
+                            grpcStatusName(call.grpcStatusDetails.code)
+                              ? ` ${grpcStatusName(call.grpcStatusDetails.code)}`
+                              : ''
+                          }`
+                        : ''}
+                    </summary>
+                    {call.grpcStatusDetails.message ? (
+                      <div className="mt-1 whitespace-pre-wrap break-words text-[var(--htk-text-secondary)]">
+                        {call.grpcStatusDetails.message}
+                      </div>
+                    ) : null}
+                    {call.grpcStatusDetails.details.map((detail, index) => {
+                      const decoded = decodeGrpcStatusDetail(activeSchema, detail);
+                      return (
+                        <div key={index} className="mt-1.5">
+                          <div className="font-mono text-[10px] text-[var(--htk-info)]">
+                            {detail.typeUrl || decoded.typeName || 'detail'}
+                          </div>
+                          <pre className="htk-data mt-0.5 whitespace-pre-wrap break-all text-[10px] text-[var(--htk-text-secondary)]">
+                            {decoded.decoded ?? detail.valueBase64}
+                          </pre>
+                        </div>
+                      );
+                    })}
+                  </details>
                 ) : null}
               </div>
               {Object.keys(call.headers).length > 0 ? (
@@ -1089,7 +1488,7 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
                             Sent {index}
                           </span>
                           <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
-                            {sent.byteCount} B
+                            {sent.byteCount} B · {sent.at - call.startedAt} ms
                           </span>
                         </div>
                         <pre className="htk-data mt-1 whitespace-pre-wrap break-all text-[11px] text-[var(--htk-text-primary)]">
@@ -1118,6 +1517,9 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
                           </span>
                           <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
                             {message.size} B
+                            {message.compressed && message.wireSize !== message.size
+                              ? ` (${message.wireSize} B wire)`
+                              : ''}
                           </span>
                           {message.compressed ? (
                             <span className="rounded border border-[var(--htk-hairline)] px-1 font-mono text-[9px] uppercase text-[var(--htk-warn)]">

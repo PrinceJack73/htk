@@ -6,9 +6,19 @@
 
 import type { SocketIoVersion } from './socketio-protocol';
 import type { MqttQos } from './mqtt-protocol';
+import type {
+  GrpcReflectedMethod,
+  GrpcReflectedService,
+  GrpcReflectionVersion,
+} from './grpc-reflection';
 
 export type { SocketIoVersion } from './socketio-protocol';
 export type { MqttQos } from './mqtt-protocol';
+export type {
+  GrpcReflectedMethod,
+  GrpcReflectedService,
+  GrpcReflectionVersion,
+} from './grpc-reflection';
 
 export type ThemePreference = 'system' | 'dark' | 'light';
 
@@ -343,6 +353,24 @@ export interface ApiStreamEventRow {
 export interface ApiStreamEnvelope {
   streamId: string;
   event: ApiStreamEventRow;
+}
+
+export interface GrpcReflectionParams {
+  /** `https://host:port/pkg.Service/Method` or a bare `host:port` target. */
+  target: string;
+  /** Applies to bare host:port targets; an http(s):// scheme in the URL wins. */
+  tls?: boolean;
+  metadata?: Record<string, string>;
+  timeoutMs?: number;
+}
+
+export interface GrpcReflectionResult {
+  target: string;
+  secure: boolean;
+  reflectionVersion: GrpcReflectionVersion;
+  files: string[];
+  protoSource: string;
+  services: GrpcReflectedService[];
 }
 
 export interface PairingOfferRow {
@@ -759,6 +787,7 @@ export interface HtkBridge {
     saveCollection(document: ApiCollectionDocument): Promise<ApiCollectionDocument>;
     deleteCollection(id: string): Promise<void>;
     sendRequest(document: string): Promise<ApiSendResponse>;
+    reflectGrpcSchema(params: GrpcReflectionParams): Promise<GrpcReflectionResult>;
     streamApiRequest(document: string): Promise<{ streamId: string; error?: string }>;
     bidiApiRequest(document: string): Promise<{ streamId: string; error?: string }>;
     sendBidiData(streamId: string, base64: string): Promise<void>;
