@@ -101,8 +101,8 @@ Use a fresh OS user account or move `~/.htk` aside (then restore it):
 
 ## 6. Known deferred items
 
-- [ ] gRPC server reflection target lookup (use `.proto` paste/file import for
-      now; the capture proto decoder and API gRPC composer are schema-based).
+- [ ] gRPC outgoing h2c/grpc-web transport and custom-root/mTLS reflection UI
+      (live reflection v1/v1alpha and `.proto` schemas already work).
 - [ ] macOS universal app/daemon packaging (build arm64/x64 separately for
       now); packaged `htk` is per-architecture.
 - [ ] Auto-update/Sparkle-equivalent mechanism.

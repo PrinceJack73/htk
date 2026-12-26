@@ -184,12 +184,17 @@ deferred items.
   HTML/XML preview, forms/multipart, images, gRPC/protobuf/binary), cookie
   jar, JWT details, snippets, diff, OpenAPI contract, explainer, share report,
   proto schema paste/file import. JSON response bodies render in a collapsible
-  coloured tree with line numbers and fold controls, expanded by default for
-  bodies up to the viewer limits (256 KiB / 200 children per node / depth 64).
+  coloured tree with line numbers and fold controls, expanded by default with
+  lazy tree flattening and virtualized rows for large and deep payloads; text
+  and hex/base64 views are virtualized for large bodies as well.
 - **API client**: collections/folders CRUD/rename/delete/search, environments
   and globals with secrets, collection sessions/cookies, HTTP/GraphQL/gRPC
   requests (gRPC unary, server-streaming, client-streaming and bidirectional
-  streaming with saved frames and `.proto` schemas), full builder (typed params
+  streaming with saved frames, `.proto` schemas, live gRPC server reflection
+  v1/v1alpha with Fetch/Refresh schema, status details/deadlines/TLS toggles),
+  Socket.IO (WebSocket and HTTP long-polling with upgrade, binary events/acks,
+  auto-reconnect), MQTT (3.1.1 and 5.0, wills, session replay, unsubscribe,
+  binary payloads), full builder (typed params
   with bulk edit, headers with bulk edit/auto headers, body modes/multipart/raw
   content types, auth, OAuth 2, pre-request/post-response scripts, tests,
   comments, settings, plugins), GraphQL operation selection, variables
@@ -241,9 +246,16 @@ deferred items.
 
 ## Known limitations
 
-- **gRPC server reflection** is not implemented yet. Capture protobuf decoding
-  uses pasted/opened `.proto` files, and the API client's saved gRPC requests
-  use `.proto` schemas; live reflection target lookup remains deferred.
+- **gRPC reflection**: live reflection v1/v1alpha is implemented for API
+  requests; outgoing gRPC sends still require `https://`/TLS through the
+  daemon (no h2c/grpc-web), reflection uses system roots (no custom CA or mTLS
+  UI), and computed auth (OAuth/JWT/AWS/etc.) must be supplied as metadata
+  rather than auto-applied. Capture protobuf decoding still uses pasted/opened
+  `.proto` files.
+- **Protocols**: Socket.IO supports WebSocket and HTTP long-polling (binary
+  polling always uses base64 framing); MQTT raw TCP/TLS proxy tunnels are byte
+  relays without a synthesized capture exchange (MQTT over `ws://`/`wss://` is
+  captured). MQTT 5 enhanced AUTH challenge/response is not implemented.
 - **API scripts** run in a dedicated Web Worker with a hard timeout and
   disabled ambient network APIs; scripts from third-party collections are
   still code you chose to run. `require()` only exposes local Requestly
@@ -257,9 +269,17 @@ deferred items.
   Blob Worker with network APIs disabled and a 5 s timeout where available
   (tests/browser fallback is best-effort, not a hard security boundary).
 - GraphQL subscriptions run over the WebSocket transport (graphql-transport-ws
-  with legacy graphql-ws fallback); GraphQL-over-SSE subscriptions are not
-  implemented, and interactive OAuth2 tokens are not auto-refreshed for
-  WebSocket upgrades.
+  with legacy graphql-ws fallback); GraphQL-over-SSE subscriptions and
+  incremental `@defer`/`@stream` are not implemented, and interactive OAuth2
+  tokens are not auto-refreshed for WebSocket upgrades.
+- **Scripts/visualizer**: partial blocks (`{{#>}}`) and non-inline decorators
+  are rejected with clear errors; custom helpers render synchronously; Requestly
+  `require()` uses bounded compatibility shims rather than installing arbitrary
+  npm packages.
+- **Large responses**: whole-body pretty formatting is skipped above 8 MB
+  (raw text remains highlighted and copy/save stay full); very large JSON is
+  parsed on the main thread, and the virtualizers have a 1 GB text-source
+  memory guard.
 - Installers are unsigned by default: no paid code signing, notarization or
   publishing is performed by the packaging scripts. Auto-update is not wired
   (no `electron-updater`); updates are manual installs for now. macOS universal
