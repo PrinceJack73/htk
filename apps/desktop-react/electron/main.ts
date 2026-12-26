@@ -1,9 +1,11 @@
+import path from 'node:path';
 import { app, BrowserWindow } from 'electron';
 import type { DaemonState, ShellAction } from '../shared/contract';
 import { DaemonSupervisor } from './daemon';
 import { DesktopShell } from './desktop';
 import { HtkGrpcClient } from './grpc';
 import { registerIpc } from './ipc';
+import { OAuthDeepLinkDispatcher } from './oauth-loopback';
 import { describeError } from './paths';
 import { openExternalUrl } from './safe-url';
 import { WindowController } from './window';
@@ -31,6 +33,28 @@ if (!gotSingleInstanceLock) {
   let broadcastInFlight = false;
   let broadcastAgain = false;
   let lastDaemonIdentity = '';
+
+  const oauthDeepLinks = new OAuthDeepLinkDispatcher({
+    registerProtocol: (scheme) => {
+      const entry = process.argv[1] ? path.resolve(process.argv[1]) : '';
+      const registered =
+        process.defaultApp && entry
+          ? app.setAsDefaultProtocolClient(scheme, process.execPath, [entry])
+          : app.setAsDefaultProtocolClient(scheme);
+      if (!registered) {
+        throw new Error(
+          `The operating system did not accept ${scheme}:// protocol registration.`,
+        );
+      }
+    },
+    unregisterProtocol: (scheme) => {
+      try {
+        app.removeAsDefaultProtocolClient(scheme);
+      } catch {
+        // Protocol registration cleanup is best effort.
+      }
+    },
+  });
 
   function broadcast(channel: string, ...args: unknown[]): void {
     for (const win of BrowserWindow.getAllWindows()) {
@@ -102,7 +126,15 @@ if (!gotSingleInstanceLock) {
     broadcast('api:stream-event', envelope);
   });
 
-  app.on('second-instance', () => {
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    if (typeof url === 'string') oauthDeepLinks.handleUrl(url);
+  });
+
+  app.on('second-instance', (_event, commandLine) => {
+    for (const arg of commandLine ?? []) {
+      if (typeof arg === 'string' && oauthDeepLinks.handleUrl(arg)) break;
+    }
     if (app.isReady()) {
       showMainWindow();
     } else {
@@ -156,6 +188,7 @@ if (!gotSingleInstanceLock) {
         desktop: shell,
         windows,
         buildDaemonState,
+        oauthDeepLinks,
       });
 
       void broadcastDaemonState().catch(() => undefined);
@@ -188,6 +221,7 @@ if (!gotSingleInstanceLock) {
     event.preventDefault();
     if (quitting) return;
     quitting = true;
+    oauthDeepLinks.dispose();
     try {
       grpcClient.close();
     } catch {

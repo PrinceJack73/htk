@@ -445,6 +445,12 @@ export interface OAuthLoopbackParams {
   state: string;
   responseType?: 'code' | 'token';
   timeoutMs?: number;
+  /**
+   * Exact configured callback URL. Empty/omitted uses a random localhost
+   * loopback port; http loopback URLs bind that exact port/path; custom URI
+   * schemes wait for an OS deep link.
+   */
+  redirectUri?: string;
 }
 
 export interface OAuthLoopbackResult {
@@ -628,9 +634,12 @@ export interface HtkBridge {
     request(params: HttpRequestParams): Promise<HttpResponseData>;
   };
   oauth: {
-    /** Start a loopback HTTP callback server, open the system browser and await the callback. */
+    /**
+     * Start an interactive OAuth callback: a loopback HTTP server (random or
+     * exact configured callback URL) or a custom-scheme deep-link wait.
+     */
     authorizeLoopback(params: OAuthLoopbackParams): Promise<OAuthLoopbackResult>;
-    /** Cancel a pending loopback authorization and close its callback server. */
+    /** Cancel a pending interactive authorization and clean up its listener. */
     cancelLoopback(flowId: string): Promise<void>;
   };
   websocket: {

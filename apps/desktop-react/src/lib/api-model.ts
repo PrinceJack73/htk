@@ -153,6 +153,10 @@ export interface ApiAuthModel {
   oauthTokenType: 'accessToken' | 'idToken';
   oauthCodeChallengeMethod: 'S256' | 'plain';
   oauthState: string;
+  /** Extra form parameters appended to OAuth 2.0 token requests. */
+  oauthCustomTokenParams: KeyValue[];
+  /** Extra HTTP headers appended to OAuth 2.0 token requests. */
+  oauthCustomTokenHeaders: KeyValue[];
   // Digest
   digestAlgorithm: string;
   digestQop: string;
@@ -555,6 +559,36 @@ export function keyValueToRaw(row: KeyValue): JsonMap {
   };
 }
 
+function parseOAuthRequestKeyValues(...values: unknown[]): KeyValue[] {
+  for (const value of values) {
+    if (value == null || value === '') continue;
+    let decoded: unknown = value;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed) continue;
+      try {
+        decoded = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+    }
+    if (Array.isArray(decoded)) {
+      const rows = parseKeyValues(decoded);
+      if (rows.length > 0) return rows;
+    } else if (decoded && typeof decoded === 'object') {
+      const rows = Object.entries(decoded as Record<string, unknown>).map(
+        ([key, entry]) => ({
+          key,
+          value: str(entry),
+          enabled: true,
+        }),
+      );
+      if (rows.length > 0) return rows;
+    }
+  }
+  return [];
+}
+
 // ---------------------------------------------------------------------------
 // Auth
 // ---------------------------------------------------------------------------
@@ -601,6 +635,8 @@ export function emptyAuth(type = 'none'): ApiAuthModel {
     oauthTokenType: 'accessToken',
     oauthCodeChallengeMethod: 'S256',
     oauthState: '',
+    oauthCustomTokenParams: [],
+    oauthCustomTokenHeaders: [],
     digestAlgorithm: 'MD5',
     digestQop: 'auth',
     digestDisableRetry: false,
@@ -1000,6 +1036,26 @@ export function parseAuth(rawValue: unknown, warnings?: string[]): ApiAuthModel 
     ) ||
     (typeof raw['attachment'] === 'string' ? String(raw['attachment']) : '')
   ).toLowerCase();
+  const oauthCustomTokenParams = parseOAuthRequestKeyValues(
+    raw['oauth_custom_token_params'],
+    raw['oauthCustomTokenParams'],
+    raw['customTokenParams'],
+    raw['custom_token_params'],
+    field('customTokenParams'),
+    field('custom_token_params'),
+    config['customTokenParams'],
+    config['custom_token_params'],
+  );
+  const oauthCustomTokenHeaders = parseOAuthRequestKeyValues(
+    raw['oauth_custom_token_headers'],
+    raw['oauthCustomTokenHeaders'],
+    raw['customTokenHeaders'],
+    raw['custom_token_headers'],
+    field('customTokenHeaders'),
+    field('custom_token_headers'),
+    config['customTokenHeaders'],
+    config['custom_token_headers'],
+  );
   return {
     type: parsed ?? 'none',
     username: pick('username') || configStr('username'),
@@ -1062,6 +1118,8 @@ export function parseAuth(rawValue: unknown, warnings?: string[]): ApiAuthModel 
         ? 'plain'
         : 'S256',
     oauthState: pick('state', 'oauth_state') || configStr('state'),
+    oauthCustomTokenParams,
+    oauthCustomTokenHeaders,
     digestAlgorithm,
     digestQop,
     digestDisableRetry: pickBool(false, 'disableRetry', 'disable_retry', 'digest_disable_retry'),
@@ -1229,6 +1287,8 @@ export function authToRaw(auth: ApiAuthModel): JsonMap {
     oauth_token_type: auth.oauthTokenType,
     oauth_code_challenge_method: auth.oauthCodeChallengeMethod,
     oauth_state: auth.oauthState,
+    oauth_custom_token_params: auth.oauthCustomTokenParams.map(keyValueToRaw),
+    oauth_custom_token_headers: auth.oauthCustomTokenHeaders.map(keyValueToRaw),
     digest_algorithm: auth.digestAlgorithm,
     digest_qop: auth.digestQop,
     digest_disable_retry: auth.digestDisableRetry,
@@ -1406,6 +1466,16 @@ export function resolveAuthStrings(
     oauthCallbackUrl: resolve(auth.oauthCallbackUrl),
     oauthHeaderPrefix: resolve(auth.oauthHeaderPrefix),
     oauthState: resolve(auth.oauthState),
+    oauthCustomTokenParams: auth.oauthCustomTokenParams.map((row) => ({
+      ...row,
+      key: resolve(row.key),
+      value: resolve(row.value),
+    })),
+    oauthCustomTokenHeaders: auth.oauthCustomTokenHeaders.map((row) => ({
+      ...row,
+      key: resolve(row.key),
+      value: resolve(row.value),
+    })),
     ntlmDomain: resolve(auth.ntlmDomain),
     ntlmWorkstation: resolve(auth.ntlmWorkstation),
     oauth1ConsumerKey: resolve(auth.oauth1ConsumerKey),

@@ -92,6 +92,7 @@ import {
   parseStoredOAuth2Token,
   runOAuth2InteractiveFlow,
   serializeOAuth2Token,
+  type OAuth2ManualCallbackContext,
   type OAuth2Token,
 } from './api/oauth';
 import { applyAuthSigning, COMPUTED_AUTH_TYPES } from './api/auth-signing';
@@ -1870,7 +1871,13 @@ export function useApiWorkspace(connected: boolean) {
     async (
       owner: 'request' | 'collection',
       auth: ApiAuthModel,
-      options?: { flowId?: string; timeoutMs?: number },
+      options?: {
+        flowId?: string;
+        timeoutMs?: number;
+        manualCallback?: (
+          context: OAuth2ManualCallbackContext,
+        ) => Promise<string | null | undefined> | string | null | undefined;
+      },
     ): Promise<OAuth2Token> => {
       const collection = currentSelectedCollection();
       if (!collection) {
@@ -1884,6 +1891,7 @@ export function useApiWorkspace(connected: boolean) {
       const result = await runOAuth2InteractiveFlow(auth, {
         flowId: options?.flowId,
         timeoutMs: options?.timeoutMs,
+        manualCallback: options?.manualCallback,
         provider: oauthProviderRef.current ?? undefined,
       });
       await persistInteractiveOAuthToken(collection, requestId, owner, result.token);
@@ -2316,6 +2324,8 @@ export function useApiWorkspace(connected: boolean) {
             oauthRefreshToken: built.auth.oauthRefreshToken,
             oauthHeaderPrefix: built.auth.oauthHeaderPrefix,
             oauthTokenType: built.auth.oauthTokenType,
+            oauthCustomTokenParams: built.auth.oauthCustomTokenParams,
+            oauthCustomTokenHeaders: built.auth.oauthCustomTokenHeaders,
           });
           rememberSecrets([token.accessToken, token.headerValue]);
           persistOAuthMetadata(

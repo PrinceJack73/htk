@@ -372,6 +372,13 @@ describe('api model', () => {
         oauth_refresh_token: 'refresh-1',
         oauth_last_refresh_at: '2026-01-01T00:00:00.000Z',
         oauth_access_token_expires_at: '2026-01-01T01:00:00.000Z',
+        oauth_custom_token_params: [
+          { id: 'cp1', key: 'audience', value: 'https://api.test', enabled: true },
+          { key: 'off', value: '1', enabled: false },
+        ],
+        oauth_custom_token_headers: [
+          { id: 'ch1', key: 'X-Tenant', value: 'demo', enabled: true },
+        ],
       },
       items: [
         {
@@ -431,6 +438,13 @@ describe('api model', () => {
     expect(collection.auth.oauthGrant).toBe('refreshToken');
     expect(collection.auth.oauthRefreshToken).toBe('refresh-1');
     expect(collection.auth.oauthLastRefreshAt).toBe('2026-01-01T00:00:00.000Z');
+    expect(collection.auth.oauthCustomTokenParams).toEqual([
+      { id: 'cp1', key: 'audience', value: 'https://api.test', enabled: true },
+      { id: undefined, key: 'off', value: '1', enabled: false },
+    ]);
+    expect(collection.auth.oauthCustomTokenHeaders).toEqual([
+      { id: 'ch1', key: 'X-Tenant', value: 'demo', enabled: true },
+    ]);
     const request = findRequest(collection, 'req_x')!;
     expect(request.body.mode).toBe('multipart');
     expect(request.body.multipart).toHaveLength(3);
@@ -472,6 +486,13 @@ describe('api model', () => {
       is_file: true,
     });
     expect(saved.auth.oauth_refresh_token).toBe('refresh-1');
+    expect(saved.auth.oauth_custom_token_params).toEqual([
+      { id: 'cp1', key: 'audience', value: 'https://api.test', enabled: true },
+      { key: 'off', value: '1', enabled: false },
+    ]);
+    expect(saved.auth.oauth_custom_token_headers).toEqual([
+      { id: 'ch1', key: 'X-Tenant', value: 'demo', enabled: true },
+    ]);
   });
 
   it('migrates legacy collection versions and defaults missing auth correctly', () => {
