@@ -179,6 +179,8 @@ export function ApiPage({
           <MqttWorkspace
             key={workspace.selectedRequest.id}
             workspace={workspace}
+            daemon={daemon}
+            onOpenExchange={onOpenExchange}
           />
         </div>
       ) : workspace.selectedRequest?.body.mode === 'grpc' ? (

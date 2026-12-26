@@ -1,8 +1,13 @@
 /** Requestly API Client export import (v1.1.0 + legacy v1.0.0). */
 import {
   normalizeKeyValueDataType,
+  keyValueToRaw,
   normalizeRawBodyType,
   parseAuth,
+  parseKeyValues,
+  parseMqttMessages,
+  parseMqttPayloadEncoding,
+  parseMqttProtocolVersion,
   parseMqttSubscriptions,
   parseSocketIoEvents,
   parseWebSocketMessages,
@@ -938,6 +943,7 @@ function parseMqttApi(
   );
   url = appendQueryParams(url, request['queryParams'] ?? request['query_params']);
   const publish = asMap(request['publish'] ?? data['publish']);
+  const will = asMap(request['will'] ?? publish['will'] ?? data['will']);
   const keepaliveRaw = Number(
     request['keepalive'] ?? request['keepAlive'] ?? data['keepalive'] ?? 60,
   );
@@ -984,15 +990,82 @@ function parseMqttApi(
         request['password'] ?? request['pass'] ?? data['password'] ?? data['pass'],
       ),
       keepalive,
+      protocolVersion: parseMqttProtocolVersion(
+        request['protocolVersion'] ??
+          request['protocol_version'] ??
+          data['protocolVersion'],
+        4,
+      ),
       cleanSession: asBool(
         request['cleanSession'] ?? request['clean_session'] ?? data['cleanSession'],
         true,
+      ),
+      sessionExpiryInterval: Number(
+        request['sessionExpiryInterval'] ??
+          request['session_expiry_interval'] ??
+          data['sessionExpiryInterval'] ??
+          0,
+      ),
+      receiveMaximum: Number(
+        request['receiveMaximum'] ??
+          request['receive_maximum'] ??
+          data['receiveMaximum'] ??
+          65535,
+      ),
+      maximumPacketSize: Number(
+        request['maximumPacketSize'] ??
+          request['maximum_packet_size'] ??
+          data['maximumPacketSize'] ??
+          0,
+      ),
+      topicAliasMaximum: Number(
+        request['topicAliasMaximum'] ??
+          request['topic_alias_maximum'] ??
+          data['topicAliasMaximum'] ??
+          0,
+      ),
+      willEnabled: asBool(
+        request['willEnabled'] ??
+          request['will_enabled'] ??
+          will['enabled'],
+        asString(will['topic'] ?? request['willTopic']).trim() !== '',
+      ),
+      willTopic: stringify(will['topic'] ?? request['willTopic'] ?? request['will_topic']),
+      willPayload: stringify(will['payload'] ?? request['willPayload'] ?? request['will_payload']),
+      willPayloadEncoding: parseMqttPayloadEncoding(
+        will['payloadEncoding'] ??
+          will['encoding'] ??
+          request['willPayloadEncoding'],
+        'text',
+      ),
+      willQos: Number(will['qos'] ?? request['willQos'] ?? 0) as RequestBodyModel['mqttWillQos'],
+      willRetain: asBool(will['retain'] ?? request['willRetain'], false),
+      willDelayInterval: Number(
+        will['delayInterval'] ??
+          will['delay_interval'] ??
+          request['willDelayInterval'] ??
+          0,
+      ),
+      willMessageExpiryInterval: Number(
+        will['messageExpiryInterval'] ??
+          will['message_expiry_interval'] ??
+          request['willMessageExpiryInterval'] ??
+          0,
+      ),
+      willContentType: stringify(will['contentType'] ?? will['content_type'] ?? request['willContentType']),
+      willResponseTopic: stringify(will['responseTopic'] ?? will['response_topic'] ?? request['willResponseTopic']),
+      willCorrelationData: stringify(will['correlationData'] ?? will['correlation_data'] ?? request['willCorrelationData']),
+      willUserProperties: parseKeyValues(
+        will['userProperties'] ?? will['user_properties'] ?? request['willUserProperties'],
       ),
       subscriptions: parseMqttSubscriptions(
         request['subscriptions'] ??
           request['topics'] ??
           data['subscriptions'] ??
           data['topics'],
+      ),
+      messages: parseMqttMessages(
+        request['messages'] ?? request['savedMessages'] ?? data['messages'],
       ),
       publishTopic: stringify(
         request['publishTopic'] ??
@@ -1008,6 +1081,12 @@ function parseMqttApi(
           publish['message'] ??
           data['publishPayload'],
       ),
+      publishPayloadEncoding: parseMqttPayloadEncoding(
+        publish['payloadEncoding'] ??
+          publish['encoding'] ??
+          request['publishPayloadEncoding'],
+        'text',
+      ),
       publishQos,
       publishRetain: asBool(
         request['publishRetain'] ??
@@ -1015,6 +1094,40 @@ function parseMqttApi(
           publish['retain'] ??
           data['publishRetain'],
         false,
+      ),
+      publishContentType: stringify(
+        publish['contentType'] ?? publish['content_type'] ?? request['publishContentType'],
+      ),
+      publishResponseTopic: stringify(
+        publish['responseTopic'] ??
+          publish['response_topic'] ??
+          request['publishResponseTopic'],
+      ),
+      publishCorrelationData: stringify(
+        publish['correlationData'] ??
+          publish['correlation_data'] ??
+          request['publishCorrelationData'],
+      ),
+      publishMessageExpiryInterval: Number(
+        publish['messageExpiryInterval'] ??
+          publish['message_expiry_interval'] ??
+          request['publishMessageExpiryInterval'] ??
+          0,
+      ),
+      publishTopicAlias: Number(
+        publish['topicAlias'] ??
+          publish['topic_alias'] ??
+          request['publishTopicAlias'] ??
+          0,
+      ),
+      publishPayloadFormatIndicator: asBool(
+        publish['payloadFormatIndicator'] ?? request['publishPayloadFormatIndicator'],
+        false,
+      ),
+      publishUserProperties: parseKeyValues(
+        publish['userProperties'] ??
+          publish['user_properties'] ??
+          request['publishUserProperties'],
       ),
     }),
     settings,
@@ -2230,18 +2343,54 @@ function encodeRequestlyRequest(
         username: body.mqttUsername,
         password: body.mqttPassword,
         keepalive: body.mqttKeepalive,
+        protocolVersion: body.mqttProtocolVersion,
         cleanSession: body.mqttCleanSession,
+        sessionExpiryInterval: body.mqttSessionExpiryInterval,
+        receiveMaximum: body.mqttReceiveMaximum,
+        maximumPacketSize: body.mqttMaximumPacketSize,
+        topicAliasMaximum: body.mqttTopicAliasMaximum,
+        will: {
+          enabled: body.mqttWillEnabled,
+          topic: body.mqttWillTopic,
+          payload: body.mqttWillPayload,
+          payloadEncoding: body.mqttWillPayloadEncoding,
+          qos: body.mqttWillQos,
+          retain: body.mqttWillRetain,
+          delayInterval: body.mqttWillDelayInterval,
+          messageExpiryInterval: body.mqttWillMessageExpiryInterval,
+          contentType: body.mqttWillContentType,
+          responseTopic: body.mqttWillResponseTopic,
+          correlationData: body.mqttWillCorrelationData,
+          userProperties: body.mqttWillUserProperties.map(keyValueToRaw),
+        },
         subscriptions: body.mqttSubscriptions.map((subscription) => ({
           id: subscription.id,
           topic: subscription.topic,
           qos: subscription.qos,
           isEnabled: subscription.enabled,
         })),
+        messages: body.mqttMessages.map((message) => ({
+          id: message.id,
+          name: message.name,
+          topic: message.topic,
+          payload: message.payload,
+          payloadEncoding: message.payloadEncoding,
+          qos: message.qos,
+          retain: message.retain,
+        })),
         publish: {
           topic: body.mqttPublishTopic,
           payload: body.mqttPublishPayload,
+          payloadEncoding: body.mqttPublishPayloadEncoding,
           qos: body.mqttPublishQos,
           retain: body.mqttPublishRetain,
+          contentType: body.mqttPublishContentType,
+          responseTopic: body.mqttPublishResponseTopic,
+          correlationData: body.mqttPublishCorrelationData,
+          messageExpiryInterval: body.mqttPublishMessageExpiryInterval,
+          topicAlias: body.mqttPublishTopicAlias,
+          payloadFormatIndicator: body.mqttPublishPayloadFormatIndicator,
+          userProperties: body.mqttPublishUserProperties.map(keyValueToRaw),
         },
         timeoutMs: request.settings.timeoutMs,
         verifyTls: request.settings.verifyTls,

@@ -11,6 +11,7 @@ import type {
   MqttConnectParams,
   MqttPublishParams,
   MqttSubscribeParams,
+  MqttUnsubscribeParams,
   OAuthLoopbackParams,
   ReplayParams,
   ResolvePausedParams,
@@ -196,6 +197,8 @@ const bridge: HtkBridge = {
       ipcRenderer.invoke('mqtt:connect', params),
     subscribe: (params: MqttSubscribeParams) =>
       ipcRenderer.invoke('mqtt:subscribe', params),
+    unsubscribe: (params: MqttUnsubscribeParams) =>
+      ipcRenderer.invoke('mqtt:unsubscribe', params),
     publish: (params: MqttPublishParams) =>
       ipcRenderer.invoke('mqtt:publish', params),
     ping: (connectionId: string) =>

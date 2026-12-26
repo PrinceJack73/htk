@@ -1,11 +1,21 @@
 import type {
   MqttConnectParams,
+  MqttConnectResult,
   MqttEventRow,
+  MqttPayloadEncoding,
   MqttPublishParams,
   MqttSubackRow,
   MqttSubscribeParams,
+  MqttUnsubackRow,
+  MqttUnsubscribeParams,
+  MqttUserProperty,
 } from '@shared/contract';
 import {
+  decodeMqttPayloadInput,
+  mqttBase64ToBytes,
+  mqttBytesToBase64,
+  mqttBytesToHex,
+  mqttReasonName,
   parseMqttBrokerUrl,
   validateMqttBrokerUrl,
   validateMqttTopicFilter,
@@ -14,15 +24,35 @@ import {
 } from '@shared/mqtt-protocol';
 import {
   newId,
+  type KeyValue,
+  type MqttMessageModel,
   type MqttSubscriptionModel,
   type RequestModel,
 } from '../api-model';
 
-export { parseMqttBrokerUrl, validateMqttBrokerUrl };
+export { decodeMqttPayloadInput, parseMqttBrokerUrl, validateMqttBrokerUrl };
 
 export interface MqttConnectBuild {
   params: MqttConnectParams | null;
   error: string | null;
+}
+
+function validateUint(
+  value: number,
+  label: string,
+  min: number,
+  max: number,
+): string | null {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    return `${label} must be a whole number between ${min} and ${max}.`;
+  }
+  return null;
+}
+
+function userPropertiesFromRows(rows: KeyValue[]): MqttUserProperty[] {
+  return rows
+    .filter((row) => row.enabled && row.key.trim() !== '')
+    .map((row) => ({ key: row.key.trim(), value: row.value }));
 }
 
 export function buildMqttConnectParams(
@@ -53,6 +83,124 @@ export function buildMqttConnectParams(
       error: 'MQTT keepalive must be a whole number between 0 and 65535 seconds.',
     };
   }
+  const protocolVersion =
+    request.body.mqttProtocolVersion === 5 ? 5 : 4;
+  if (protocolVersion === 5) {
+    const sessionExpiry = Number(request.body.mqttSessionExpiryInterval);
+    const sessionExpiryError = validateUint(
+      sessionExpiry,
+      'MQTT session expiry interval',
+      0,
+      0xffff_ffff,
+    );
+    if (sessionExpiryError) return { params: null, error: sessionExpiryError };
+    const receiveMaximum = Number(request.body.mqttReceiveMaximum);
+    const receiveError = validateUint(
+      receiveMaximum,
+      'MQTT receive maximum',
+      1,
+      65535,
+    );
+    if (receiveError) return { params: null, error: receiveError };
+    const maximumPacketSize = Number(request.body.mqttMaximumPacketSize);
+    const maxPacketError = validateUint(
+      maximumPacketSize,
+      'MQTT maximum packet size',
+      0,
+      0xffff_ffff,
+    );
+    if (maxPacketError) return { params: null, error: maxPacketError };
+    const topicAliasMaximum = Number(request.body.mqttTopicAliasMaximum);
+    const aliasError = validateUint(
+      topicAliasMaximum,
+      'MQTT topic alias maximum',
+      0,
+      65535,
+    );
+    if (aliasError) return { params: null, error: aliasError };
+  }
+  let will: MqttConnectParams['will'];
+  if (request.body.mqttWillEnabled) {
+    const topic = resolve(request.body.mqttWillTopic).trim();
+    if (!topic) {
+      return { params: null, error: 'Enter a will topic.' };
+    }
+    try {
+      validateMqttTopicName(topic);
+    } catch (error) {
+      return {
+        params: null,
+        error: `Will topic: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    const payload = resolve(request.body.mqttWillPayload);
+    const payloadEncoding: MqttPayloadEncoding =
+      request.body.mqttWillPayloadEncoding === 'base64' ||
+      request.body.mqttWillPayloadEncoding === 'hex'
+        ? request.body.mqttWillPayloadEncoding
+        : 'text';
+    try {
+      decodeMqttPayloadInput(payload, payloadEncoding);
+    } catch (error) {
+      return {
+        params: null,
+        error: `Will payload: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    const willQos = request.body.mqttWillQos;
+    if (willQos !== 0 && willQos !== 1 && willQos !== 2) {
+      return { params: null, error: 'Will QoS must be 0, 1 or 2.' };
+    }
+    const properties: NonNullable<MqttConnectParams['will']>['properties'] = {};
+    if (protocolVersion === 5) {
+      const delay = Number(request.body.mqttWillDelayInterval);
+      const delayError = validateUint(
+        delay,
+        'Will delay interval',
+        0,
+        0xffff_ffff,
+      );
+      if (delayError) return { params: null, error: delayError };
+      const expiry = Number(request.body.mqttWillMessageExpiryInterval);
+      const expiryError = validateUint(
+        expiry,
+        'Will message expiry interval',
+        0,
+        0xffff_ffff,
+      );
+      if (expiryError) return { params: null, error: expiryError };
+      if (delay > 0) properties.willDelayInterval = delay;
+      if (expiry > 0) properties.messageExpiryInterval = expiry;
+      const contentType = resolve(request.body.mqttWillContentType);
+      if (contentType) properties.contentType = contentType;
+      const responseTopic = resolve(request.body.mqttWillResponseTopic).trim();
+      if (responseTopic) {
+        try {
+          validateMqttTopicName(responseTopic);
+        } catch (error) {
+          return {
+            params: null,
+            error: `Will response topic: ${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
+        properties.responseTopic = responseTopic;
+      }
+      const correlationData = resolve(request.body.mqttWillCorrelationData);
+      if (correlationData) properties.correlationData = correlationData;
+      const userProperties = userPropertiesFromRows(
+        request.body.mqttWillUserProperties,
+      );
+      if (userProperties.length > 0) properties.userProperties = userProperties;
+    }
+    will = {
+      topic,
+      payload,
+      payloadEncoding,
+      qos: willQos as MqttQos,
+      retain: request.body.mqttWillRetain,
+      ...(Object.keys(properties).length > 0 ? { properties } : {}),
+    };
+  }
   const headers = request.headers
     .filter((header) => header.enabled && header.key.trim() !== '')
     .map((header) => ({
@@ -60,20 +208,32 @@ export function buildMqttConnectParams(
       value: resolve(header.value),
     }))
     .filter((header) => header.name !== '');
-  return {
-    error: null,
-    params: {
-      url,
-      ...(headers.length ? { headers } : {}),
-      ...(clientId ? { clientId } : {}),
-      ...(username.length > 0 ? { username } : {}),
-      ...(password.length > 0 ? { password } : {}),
-      keepalive: keepaliveRaw,
-      cleanSession: request.body.mqttCleanSession,
-      timeoutMs: request.settings.timeoutMs,
-      verifyTls: request.settings.verifyTls,
-    },
+  const params: MqttConnectParams = {
+    url,
+    ...(headers.length ? { headers } : {}),
+    ...(clientId ? { clientId } : {}),
+    ...(username.length > 0 ? { username } : {}),
+    ...(password.length > 0 ? { password } : {}),
+    keepalive: keepaliveRaw,
+    protocolVersion,
+    cleanSession: request.body.mqttCleanSession,
+    ...(protocolVersion === 5
+      ? {
+          sessionExpiryInterval: request.body.mqttSessionExpiryInterval,
+          receiveMaximum: request.body.mqttReceiveMaximum,
+          ...(request.body.mqttMaximumPacketSize > 0
+            ? { maximumPacketSize: request.body.mqttMaximumPacketSize }
+            : {}),
+          ...(request.body.mqttTopicAliasMaximum > 0
+            ? { topicAliasMaximum: request.body.mqttTopicAliasMaximum }
+            : {}),
+        }
+      : {}),
+    ...(will ? { will } : {}),
+    timeoutMs: request.settings.timeoutMs,
+    verifyTls: request.settings.verifyTls,
   };
+  return { error: null, params };
 }
 
 export interface MqttSubscribeBuild {
@@ -113,6 +273,49 @@ export function buildMqttSubscribeParams(
   };
 }
 
+export interface MqttUnsubscribeBuild {
+  params: MqttUnsubscribeParams | null;
+  error: string | null;
+}
+
+export function buildMqttUnsubscribeParams(
+  request: RequestModel | null,
+  connectionId: string,
+  topics: string[] | undefined,
+  resolve: (value: string) => string,
+): MqttUnsubscribeBuild {
+  const rawTopics =
+    topics && topics.length > 0
+      ? topics
+      : (request?.body.mqttSubscriptions ?? [])
+          .filter((subscription) => subscription.enabled)
+          .map((subscription) => subscription.topic);
+  const resolved: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawTopics) {
+    const topic = resolve(String(raw ?? '')).trim();
+    if (!topic) continue;
+    try {
+      validateMqttTopicFilter(topic);
+    } catch (error) {
+      return {
+        params: null,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    if (seen.has(topic)) continue;
+    seen.add(topic);
+    resolved.push(topic);
+  }
+  if (resolved.length === 0) {
+    return {
+      params: null,
+      error: 'Add at least one enabled subscription topic to unsubscribe from.',
+    };
+  }
+  return { error: null, params: { connectionId, topics: resolved } };
+}
+
 export interface MqttPublishBuild {
   params: MqttPublishParams | null;
   error: string | null;
@@ -134,20 +337,78 @@ export function buildMqttPublishParams(
     };
   }
   const payload = resolve(request.body.mqttPublishPayload);
+  const payloadEncoding: MqttPayloadEncoding =
+    request.body.mqttPublishPayloadEncoding === 'base64' ||
+    request.body.mqttPublishPayloadEncoding === 'hex'
+      ? request.body.mqttPublishPayloadEncoding
+      : 'text';
+  try {
+    decodeMqttPayloadInput(payload, payloadEncoding);
+  } catch (error) {
+    return {
+      params: null,
+      error:
+        error instanceof Error
+          ? `Publish payload: ${error.message}`
+          : String(error),
+    };
+  }
   const qos = request.body.mqttPublishQos;
   if (qos !== 0 && qos !== 1 && qos !== 2) {
     return { params: null, error: 'Publish QoS must be 0, 1 or 2.' };
   }
-  return {
-    error: null,
-    params: {
-      connectionId,
-      topic,
-      payload,
-      qos: qos as MqttQos,
-      retain: request.body.mqttPublishRetain,
-    },
+  const params: MqttPublishParams = {
+    connectionId,
+    topic,
+    payload,
+    ...(payloadEncoding !== 'text' ? { payloadEncoding } : {}),
+    qos: qos as MqttQos,
+    retain: request.body.mqttPublishRetain,
   };
+  if (request.body.mqttProtocolVersion === 5) {
+    if (request.body.mqttPublishPayloadFormatIndicator) {
+      params.payloadFormatIndicator = 1;
+    }
+    const expiry = Number(request.body.mqttPublishMessageExpiryInterval);
+    const expiryError = validateUint(
+      expiry,
+      'Publish message expiry interval',
+      0,
+      0xffff_ffff,
+    );
+    if (expiryError) return { params: null, error: expiryError };
+    if (expiry > 0) params.messageExpiryInterval = expiry;
+    const contentType = resolve(request.body.mqttPublishContentType);
+    if (contentType) params.contentType = contentType;
+    const responseTopic = resolve(request.body.mqttPublishResponseTopic).trim();
+    if (responseTopic) {
+      try {
+        validateMqttTopicName(responseTopic);
+      } catch (error) {
+        return {
+          params: null,
+          error: `Response topic: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+      params.responseTopic = responseTopic;
+    }
+    const correlationData = resolve(request.body.mqttPublishCorrelationData);
+    if (correlationData) params.correlationData = correlationData;
+    const topicAlias = Number(request.body.mqttPublishTopicAlias);
+    const aliasError = validateUint(
+      topicAlias,
+      'Publish topic alias',
+      0,
+      65535,
+    );
+    if (aliasError) return { params: null, error: aliasError };
+    if (topicAlias > 0) params.topicAlias = topicAlias;
+    const userProperties = userPropertiesFromRows(
+      request.body.mqttPublishUserProperties,
+    );
+    if (userProperties.length > 0) params.userProperties = userProperties;
+  }
+  return { error: null, params };
 }
 
 export function makeMqttSubscription(topic = ''): MqttSubscriptionModel {
@@ -157,6 +418,64 @@ export function makeMqttSubscription(topic = ''): MqttSubscriptionModel {
     qos: 0,
     enabled: true,
   };
+}
+
+export function makeMqttMessage(
+  name = 'Saved message',
+  init?: Partial<Omit<MqttMessageModel, 'id'>>,
+): MqttMessageModel {
+  return {
+    id: newId('mqttm'),
+    name: name.trim() || 'Saved message',
+    topic: init?.topic ?? '',
+    payload: init?.payload ?? '',
+    payloadEncoding: init?.payloadEncoding ?? 'text',
+    qos: init?.qos ?? 0,
+    retain: init?.retain ?? false,
+  };
+}
+
+export interface MqttBinaryPreview {
+  size: number;
+  base64: string;
+  hex: string;
+  truncated: boolean;
+}
+
+/** Build bounded base64/hex previews from raw base64 bytes for safe display. */
+export function mqttBinaryPreview(
+  payloadBase64: string,
+  maxBytes = 2048,
+): MqttBinaryPreview {
+  let bytes: Uint8Array;
+  try {
+    bytes = mqttBase64ToBytes(payloadBase64);
+  } catch {
+    bytes = new TextEncoder().encode(String(payloadBase64 ?? ''));
+  }
+  const limit = Math.max(0, Math.floor(maxBytes));
+  const slice = bytes.length > limit ? bytes.subarray(0, limit) : bytes;
+  return {
+    size: bytes.length,
+    base64: mqttBytesToBase64(slice),
+    hex: mqttBytesToHex(slice),
+    truncated: bytes.length > limit,
+  };
+}
+
+export function mqttRouteLabel(
+  result: Pick<
+    MqttConnectResult,
+    'route' | 'proxyHost' | 'proxyPort' | 'fallbackReason'
+  >,
+): string {
+  if (result.route === 'proxy') {
+    const host = result.proxyHost || '127.0.0.1';
+    return result.proxyPort
+      ? `daemon proxy ${host}:${result.proxyPort}`
+      : `daemon proxy ${host}`;
+  }
+  return 'direct';
 }
 
 export function mqttEventDirectionLabel(
@@ -173,7 +492,7 @@ export function mqttEventKindLabel(row: Pick<MqttEventRow, 'kind'>): string {
     case 'message':
       return 'message';
     case 'sent':
-      return 'publish';
+      return 'sent';
     case 'control':
       return 'control';
     case 'connect':
@@ -193,9 +512,14 @@ export function mqttEventPreview(row: MqttEventRow): string {
   if (row.kind === 'message' || row.kind === 'sent') {
     const qos = row.qos != null ? `QoS ${row.qos}` : '';
     const retain = row.retain ? ' retain' : '';
-    const payload = (row.payload ?? '').replace(/\s+/g, ' ').trim();
+    const dup = row.dup ? ' DUP' : '';
+    const payload =
+      row.payloadFormat === 'binary'
+        ? `[binary ${row.size ?? 0} bytes]`
+        : (row.payload ?? '').replace(/\s+/g, ' ').trim();
     const compact = payload.length > 120 ? `${payload.slice(0, 120)}…` : payload;
-    return `${row.topic ?? ''} ${qos}${retain} ${compact}`.trim();
+    const props = row.propertiesText ? ` ${row.propertiesText}` : '';
+    return `${row.topic ?? ''} ${qos}${retain}${dup} ${compact}${props}`.trim();
   }
   return row.text || row.reason || '';
 }
@@ -214,10 +538,15 @@ export function formatMqttEventForCopy(row: MqttEventRow): string {
     meta.push(`qos=${row.qos}`);
   }
   if (row.retain) meta.push('retain');
+  if (row.dup) meta.push('dup');
   if (row.packetId != null) meta.push(`id=${row.packetId}`);
+  if (row.replayed) meta.push('replayed');
+  if (row.propertiesText) meta.push(row.propertiesText);
   const payload =
     row.kind === 'message' || row.kind === 'sent'
-      ? row.payload ?? ''
+      ? row.payloadFormat === 'binary' && row.payloadBase64
+        ? `base64:${row.payloadBase64}`
+        : row.payload ?? ''
       : row.kind === 'error'
         ? row.error ?? ''
         : row.kind === 'close'
@@ -238,7 +567,35 @@ export function summarizeMqttSubacks(rows: MqttSubackRow[]): string {
     );
   }
   if (failed.length > 0) {
-    parts.push(`Rejected: ${failed.map((row) => row.topic).join(', ')}`);
+    parts.push(
+      `Rejected: ${failed
+        .map((row) => `${row.topic}${row.reason ? ` (${row.reason})` : ''}`)
+        .join(', ')}`,
+    );
+  }
+  return parts.join(' · ');
+}
+
+export function summarizeMqttUnsubacks(
+  rows: MqttUnsubackRow[],
+  topicCount = rows.length,
+): string {
+  const success = rows.filter((row) => row.success);
+  const failed = rows.filter((row) => !row.success);
+  const parts: string[] = [];
+  if (success.length > 0 || failed.length === 0) {
+    parts.push(`Unsubscribed from ${success.map((row) => row.topic).join(', ') || `${topicCount} topic(s)`}`);
+  }
+  if (failed.length > 0) {
+    parts.push(
+      `Failed: ${failed
+        .map((row) =>
+          row.reason
+            ? `${row.topic} (${row.reason})`
+            : `${row.topic} (${mqttReasonName(row.code) || row.code})`,
+        )
+        .join(', ')}`,
+    );
   }
   return parts.join(' · ');
 }

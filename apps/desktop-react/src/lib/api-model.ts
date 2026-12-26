@@ -1,4 +1,10 @@
-import type { ApiCollectionDocument, MqttQos, SocketIoVersion } from '@shared/contract';
+import type {
+  ApiCollectionDocument,
+  MqttPayloadEncoding,
+  MqttProtocolVersion,
+  MqttQos,
+  SocketIoVersion,
+} from '@shared/contract';
 import { normalizeSocketIoVersion } from '@shared/socketio-protocol';
 import {
   apiBuildVariableScope,
@@ -94,6 +100,16 @@ export interface MqttSubscriptionModel {
   enabled: boolean;
 }
 
+export interface MqttMessageModel {
+  id: string;
+  name: string;
+  topic: string;
+  payload: string;
+  payloadEncoding: MqttPayloadEncoding;
+  qos: MqttQos;
+  retain: boolean;
+}
+
 export interface MultipartFieldModel {
   id: string;
   name: string;
@@ -139,12 +155,38 @@ export interface RequestBodyModel {
   mqttUsername: string;
   mqttPassword: string;
   mqttKeepalive: number;
+  mqttProtocolVersion: MqttProtocolVersion;
   mqttCleanSession: boolean;
+  mqttSessionExpiryInterval: number;
+  mqttReceiveMaximum: number;
+  mqttMaximumPacketSize: number;
+  mqttTopicAliasMaximum: number;
+  mqttWillEnabled: boolean;
+  mqttWillTopic: string;
+  mqttWillPayload: string;
+  mqttWillPayloadEncoding: MqttPayloadEncoding;
+  mqttWillQos: MqttQos;
+  mqttWillRetain: boolean;
+  mqttWillDelayInterval: number;
+  mqttWillMessageExpiryInterval: number;
+  mqttWillContentType: string;
+  mqttWillResponseTopic: string;
+  mqttWillCorrelationData: string;
+  mqttWillUserProperties: KeyValue[];
   mqttSubscriptions: MqttSubscriptionModel[];
   mqttPublishTopic: string;
   mqttPublishPayload: string;
+  mqttPublishPayloadEncoding: MqttPayloadEncoding;
   mqttPublishQos: MqttQos;
   mqttPublishRetain: boolean;
+  mqttPublishContentType: string;
+  mqttPublishResponseTopic: string;
+  mqttPublishCorrelationData: string;
+  mqttPublishMessageExpiryInterval: number;
+  mqttPublishTopicAlias: number;
+  mqttPublishPayloadFormatIndicator: boolean;
+  mqttPublishUserProperties: KeyValue[];
+  mqttMessages: MqttMessageModel[];
 }
 
 export interface RequestSettingsModel {
@@ -1816,6 +1858,102 @@ function mqttSubscriptionToRaw(subscription: MqttSubscriptionModel): JsonMap {
   };
 }
 
+export function parseMqttPayloadEncoding(
+  raw: unknown,
+  fallback: MqttPayloadEncoding = 'text',
+): MqttPayloadEncoding {
+  const value = str(raw).trim().toLowerCase();
+  if (value === 'text' || value === 'utf8' || value === 'utf-8') return 'text';
+  if (value === 'base64' || value === 'b64') return 'base64';
+  if (value === 'hex' || value === 'base16') return 'hex';
+  return fallback;
+}
+
+export function parseMqttProtocolVersion(
+  raw: unknown,
+  fallback: MqttProtocolVersion = 4,
+): MqttProtocolVersion {
+  if (raw === 5 || raw === '5') return 5;
+  if (raw === 4 || raw === '4') return 4;
+  const value = str(raw).trim().toLowerCase();
+  if (
+    value === '5' ||
+    value === '5.0' ||
+    value === 'mqtt5' ||
+    value === 'mqttv5' ||
+    value === 'v5'
+  ) {
+    return 5;
+  }
+  if (
+    value === '4' ||
+    value === '3.1.1' ||
+    value === 'mqtt3.1.1' ||
+    value === 'mqttv3.1.1' ||
+    value === 'v3.1.1'
+  ) {
+    return 4;
+  }
+  return fallback;
+}
+
+function parseMqttMessage(rawValue: unknown): MqttMessageModel | null {
+  const raw = map(rawValue);
+  if (Object.keys(raw).length === 0) return null;
+  const payloadSource =
+    raw.payload ?? raw.body ?? raw.value ?? raw.message ?? raw.text ?? '';
+  const name = str(raw.name ?? raw.label).trim();
+  const topic = str(raw.topic ?? raw.publishTopic).trim();
+  if (!name && payloadSource === '' && !topic) return null;
+  return {
+    id: str(raw.id) || newId('mqttm'),
+    name: name || 'Saved message',
+    topic,
+    payload: typeof payloadSource === 'string' ? payloadSource : JSON.stringify(payloadSource),
+    payloadEncoding: parseMqttPayloadEncoding(
+      raw.payloadEncoding ??
+        raw.payload_encoding ??
+        raw.encoding ??
+        raw.payloadFormat ??
+        raw.format,
+      'text',
+    ),
+    qos: parseMqttQos(raw.qos ?? raw.publishQos, 0),
+    retain: bool(raw.retain ?? raw.publishRetain, false),
+  };
+}
+
+export function parseMqttMessages(raw: unknown): MqttMessageModel[] {
+  return list(raw)
+    .map(parseMqttMessage)
+    .filter((entry): entry is MqttMessageModel => entry !== null);
+}
+
+function mqttMessageToRaw(message: MqttMessageModel): JsonMap {
+  return {
+    id: message.id,
+    name: message.name,
+    topic: message.topic,
+    payload: message.payload,
+    payload_encoding: message.payloadEncoding,
+    qos: message.qos,
+    retain: message.retain,
+  };
+}
+
+function parseMqttUserProperties(raw: unknown): KeyValue[] {
+  return parseKeyValues(raw);
+}
+
+function mqttUserPropertiesToRaw(rows: KeyValue[]): JsonMap[] {
+  return rows.map(keyValueToRaw);
+}
+
+function clampUint(raw: unknown, fallback: number, min: number, max: number): number {
+  const value = int(raw, fallback);
+  return Math.min(max, Math.max(min, value));
+}
+
 export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyModel {
   const raw = map(rawValue);
   const modeText = str(raw.mode).toLowerCase();
@@ -1974,9 +2112,70 @@ export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyMo
       65535,
       Math.max(0, int(raw.mqtt_keepalive ?? raw.mqttKeepalive, 60)),
     ),
+    mqttProtocolVersion: parseMqttProtocolVersion(
+      raw.mqtt_protocol_version ?? raw.mqttProtocolVersion,
+      4,
+    ),
     mqttCleanSession: bool(
       raw.mqtt_clean_session ?? raw.mqttCleanSession,
       true,
+    ),
+    mqttSessionExpiryInterval: clampUint(
+      raw.mqtt_session_expiry_interval ?? raw.mqttSessionExpiryInterval,
+      0,
+      0,
+      0xffff_ffff,
+    ),
+    mqttReceiveMaximum: clampUint(
+      raw.mqtt_receive_maximum ?? raw.mqttReceiveMaximum,
+      65535,
+      1,
+      65535,
+    ),
+    mqttMaximumPacketSize: clampUint(
+      raw.mqtt_maximum_packet_size ?? raw.mqttMaximumPacketSize,
+      0,
+      0,
+      0xffff_ffff,
+    ),
+    mqttTopicAliasMaximum: clampUint(
+      raw.mqtt_topic_alias_maximum ?? raw.mqttTopicAliasMaximum,
+      0,
+      0,
+      65535,
+    ),
+    mqttWillEnabled: bool(raw.mqtt_will_enabled ?? raw.mqttWillEnabled, false),
+    mqttWillTopic: str(raw.mqtt_will_topic ?? raw.mqttWillTopic),
+    mqttWillPayload: str(raw.mqtt_will_payload ?? raw.mqttWillPayload),
+    mqttWillPayloadEncoding: parseMqttPayloadEncoding(
+      raw.mqtt_will_payload_encoding ?? raw.mqttWillPayloadEncoding,
+      'text',
+    ),
+    mqttWillQos: parseMqttQos(raw.mqtt_will_qos ?? raw.mqttWillQos, 0),
+    mqttWillRetain: bool(raw.mqtt_will_retain ?? raw.mqttWillRetain, false),
+    mqttWillDelayInterval: clampUint(
+      raw.mqtt_will_delay_interval ?? raw.mqttWillDelayInterval,
+      0,
+      0,
+      0xffff_ffff,
+    ),
+    mqttWillMessageExpiryInterval: clampUint(
+      raw.mqtt_will_message_expiry_interval ?? raw.mqttWillMessageExpiryInterval,
+      0,
+      0,
+      0xffff_ffff,
+    ),
+    mqttWillContentType: str(
+      raw.mqtt_will_content_type ?? raw.mqttWillContentType,
+    ),
+    mqttWillResponseTopic: str(
+      raw.mqtt_will_response_topic ?? raw.mqttWillResponseTopic,
+    ),
+    mqttWillCorrelationData: str(
+      raw.mqtt_will_correlation_data ?? raw.mqttWillCorrelationData,
+    ),
+    mqttWillUserProperties: parseMqttUserProperties(
+      raw.mqtt_will_user_properties ?? raw.mqttWillUserProperties,
     ),
     mqttSubscriptions: parseMqttSubscriptions(
       raw.mqtt_subscriptions ?? raw.mqttSubscriptions,
@@ -1984,6 +2183,13 @@ export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyMo
     mqttPublishTopic: str(raw.mqtt_publish_topic ?? raw.mqttPublishTopic),
     mqttPublishPayload: str(
       raw.mqtt_publish_payload ?? raw.mqttPublishPayload,
+    ),
+    mqttPublishPayloadEncoding: parseMqttPayloadEncoding(
+      raw.mqtt_publish_payload_encoding ??
+        raw.mqttPublishPayloadEncoding ??
+        raw.mqtt_publish_payload_format ??
+        raw.mqttPublishPayloadFormat,
+      'text',
     ),
     mqttPublishQos: parseMqttQos(
       raw.mqtt_publish_qos ?? raw.mqttPublishQos,
@@ -1993,6 +2199,37 @@ export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyMo
       raw.mqtt_publish_retain ?? raw.mqttPublishRetain,
       false,
     ),
+    mqttPublishContentType: str(
+      raw.mqtt_publish_content_type ?? raw.mqttPublishContentType,
+    ),
+    mqttPublishResponseTopic: str(
+      raw.mqtt_publish_response_topic ?? raw.mqttPublishResponseTopic,
+    ),
+    mqttPublishCorrelationData: str(
+      raw.mqtt_publish_correlation_data ?? raw.mqttPublishCorrelationData,
+    ),
+    mqttPublishMessageExpiryInterval: clampUint(
+      raw.mqtt_publish_message_expiry_interval ??
+        raw.mqttPublishMessageExpiryInterval,
+      0,
+      0,
+      0xffff_ffff,
+    ),
+    mqttPublishTopicAlias: clampUint(
+      raw.mqtt_publish_topic_alias ?? raw.mqttPublishTopicAlias,
+      0,
+      0,
+      65535,
+    ),
+    mqttPublishPayloadFormatIndicator: bool(
+      raw.mqtt_publish_payload_format_indicator ??
+        raw.mqttPublishPayloadFormatIndicator,
+      false,
+    ),
+    mqttPublishUserProperties: parseMqttUserProperties(
+      raw.mqtt_publish_user_properties ?? raw.mqttPublishUserProperties,
+    ),
+    mqttMessages: parseMqttMessages(raw.mqtt_messages ?? raw.mqttMessages),
   };
 }
 
@@ -2023,12 +2260,39 @@ function bodyToRaw(body: RequestBodyModel, previous: unknown): JsonMap {
   delete prev['mqtt_username'];
   delete prev['mqtt_password'];
   delete prev['mqtt_keepalive'];
+  delete prev['mqtt_protocol_version'];
   delete prev['mqtt_clean_session'];
+  delete prev['mqtt_session_expiry_interval'];
+  delete prev['mqtt_receive_maximum'];
+  delete prev['mqtt_maximum_packet_size'];
+  delete prev['mqtt_topic_alias_maximum'];
+  delete prev['mqtt_will_enabled'];
+  delete prev['mqtt_will_topic'];
+  delete prev['mqtt_will_payload'];
+  delete prev['mqtt_will_payload_encoding'];
+  delete prev['mqtt_will_qos'];
+  delete prev['mqtt_will_retain'];
+  delete prev['mqtt_will_delay_interval'];
+  delete prev['mqtt_will_message_expiry_interval'];
+  delete prev['mqtt_will_content_type'];
+  delete prev['mqtt_will_response_topic'];
+  delete prev['mqtt_will_correlation_data'];
+  delete prev['mqtt_will_user_properties'];
   delete prev['mqtt_subscriptions'];
   delete prev['mqtt_publish_topic'];
   delete prev['mqtt_publish_payload'];
+  delete prev['mqtt_publish_payload_encoding'];
+  delete prev['mqtt_publish_payload_format'];
   delete prev['mqtt_publish_qos'];
   delete prev['mqtt_publish_retain'];
+  delete prev['mqtt_publish_content_type'];
+  delete prev['mqtt_publish_response_topic'];
+  delete prev['mqtt_publish_correlation_data'];
+  delete prev['mqtt_publish_message_expiry_interval'];
+  delete prev['mqtt_publish_topic_alias'];
+  delete prev['mqtt_publish_payload_format_indicator'];
+  delete prev['mqtt_publish_user_properties'];
+  delete prev['mqtt_messages'];
   if (body.mode === 'socketio') {
     return {
       ...prev,
@@ -2054,12 +2318,44 @@ function bodyToRaw(body: RequestBodyModel, previous: unknown): JsonMap {
       mqtt_username: body.mqttUsername,
       mqtt_password: body.mqttPassword,
       mqtt_keepalive: body.mqttKeepalive,
+      mqtt_protocol_version: body.mqttProtocolVersion,
       mqtt_clean_session: body.mqttCleanSession,
+      mqtt_session_expiry_interval: body.mqttSessionExpiryInterval,
+      mqtt_receive_maximum: body.mqttReceiveMaximum,
+      mqtt_maximum_packet_size: body.mqttMaximumPacketSize,
+      mqtt_topic_alias_maximum: body.mqttTopicAliasMaximum,
+      mqtt_will_enabled: body.mqttWillEnabled,
+      mqtt_will_topic: body.mqttWillTopic,
+      mqtt_will_payload: body.mqttWillPayload,
+      mqtt_will_payload_encoding: body.mqttWillPayloadEncoding,
+      mqtt_will_qos: body.mqttWillQos,
+      mqtt_will_retain: body.mqttWillRetain,
+      mqtt_will_delay_interval: body.mqttWillDelayInterval,
+      mqtt_will_message_expiry_interval: body.mqttWillMessageExpiryInterval,
+      mqtt_will_content_type: body.mqttWillContentType,
+      mqtt_will_response_topic: body.mqttWillResponseTopic,
+      mqtt_will_correlation_data: body.mqttWillCorrelationData,
+      mqtt_will_user_properties: mqttUserPropertiesToRaw(
+        body.mqttWillUserProperties,
+      ),
       mqtt_subscriptions: body.mqttSubscriptions.map(mqttSubscriptionToRaw),
       mqtt_publish_topic: body.mqttPublishTopic,
       mqtt_publish_payload: body.mqttPublishPayload,
+      mqtt_publish_payload_encoding: body.mqttPublishPayloadEncoding,
       mqtt_publish_qos: body.mqttPublishQos,
       mqtt_publish_retain: body.mqttPublishRetain,
+      mqtt_publish_content_type: body.mqttPublishContentType,
+      mqtt_publish_response_topic: body.mqttPublishResponseTopic,
+      mqtt_publish_correlation_data: body.mqttPublishCorrelationData,
+      mqtt_publish_message_expiry_interval:
+        body.mqttPublishMessageExpiryInterval,
+      mqtt_publish_topic_alias: body.mqttPublishTopicAlias,
+      mqtt_publish_payload_format_indicator:
+        body.mqttPublishPayloadFormatIndicator,
+      mqtt_publish_user_properties: mqttUserPropertiesToRaw(
+        body.mqttPublishUserProperties,
+      ),
+      mqtt_messages: body.mqttMessages.map(mqttMessageToRaw),
     };
   }
   if (body.mode === 'websocket') {
@@ -2835,12 +3131,38 @@ export function makeNewRequest(
       mqttUsername: '',
       mqttPassword: '',
       mqttKeepalive: 60,
+      mqttProtocolVersion: 4,
       mqttCleanSession: true,
+      mqttSessionExpiryInterval: 0,
+      mqttReceiveMaximum: 65535,
+      mqttMaximumPacketSize: 0,
+      mqttTopicAliasMaximum: 0,
+      mqttWillEnabled: false,
+      mqttWillTopic: '',
+      mqttWillPayload: '',
+      mqttWillPayloadEncoding: 'text',
+      mqttWillQos: 0,
+      mqttWillRetain: false,
+      mqttWillDelayInterval: 0,
+      mqttWillMessageExpiryInterval: 0,
+      mqttWillContentType: '',
+      mqttWillResponseTopic: '',
+      mqttWillCorrelationData: '',
+      mqttWillUserProperties: [],
       mqttSubscriptions: [],
       mqttPublishTopic: '',
       mqttPublishPayload: '',
+      mqttPublishPayloadEncoding: 'text',
       mqttPublishQos: 0,
       mqttPublishRetain: false,
+      mqttPublishContentType: '',
+      mqttPublishResponseTopic: '',
+      mqttPublishCorrelationData: '',
+      mqttPublishMessageExpiryInterval: 0,
+      mqttPublishTopicAlias: 0,
+      mqttPublishPayloadFormatIndicator: false,
+      mqttPublishUserProperties: [],
+      mqttMessages: [],
     },
     settings: {
       timeoutMs: 30000,
@@ -2988,16 +3310,48 @@ function bodyWireJson(body: RequestBodyModel): JsonMap {
   if (body.mode === 'mqtt') {
     return {
       mode: 'mqtt',
+      mqtt_protocol_version: body.mqttProtocolVersion,
       mqtt_client_id: body.mqttClientId,
       mqtt_username: body.mqttUsername,
       mqtt_password: body.mqttPassword,
       mqtt_keepalive: body.mqttKeepalive,
       mqtt_clean_session: body.mqttCleanSession,
+      mqtt_session_expiry_interval: body.mqttSessionExpiryInterval,
+      mqtt_receive_maximum: body.mqttReceiveMaximum,
+      mqtt_maximum_packet_size: body.mqttMaximumPacketSize,
+      mqtt_topic_alias_maximum: body.mqttTopicAliasMaximum,
+      mqtt_will_enabled: body.mqttWillEnabled,
+      mqtt_will_topic: body.mqttWillTopic,
+      mqtt_will_payload: body.mqttWillPayload,
+      mqtt_will_payload_encoding: body.mqttWillPayloadEncoding,
+      mqtt_will_qos: body.mqttWillQos,
+      mqtt_will_retain: body.mqttWillRetain,
+      mqtt_will_delay_interval: body.mqttWillDelayInterval,
+      mqtt_will_message_expiry_interval: body.mqttWillMessageExpiryInterval,
+      mqtt_will_content_type: body.mqttWillContentType,
+      mqtt_will_response_topic: body.mqttWillResponseTopic,
+      mqtt_will_correlation_data: body.mqttWillCorrelationData,
+      mqtt_will_user_properties: mqttUserPropertiesToRaw(
+        body.mqttWillUserProperties,
+      ),
       mqtt_subscriptions: body.mqttSubscriptions.map(mqttSubscriptionToRaw),
       mqtt_publish_topic: body.mqttPublishTopic,
       mqtt_publish_payload: body.mqttPublishPayload,
+      mqtt_publish_payload_encoding: body.mqttPublishPayloadEncoding,
       mqtt_publish_qos: body.mqttPublishQos,
       mqtt_publish_retain: body.mqttPublishRetain,
+      mqtt_publish_content_type: body.mqttPublishContentType,
+      mqtt_publish_response_topic: body.mqttPublishResponseTopic,
+      mqtt_publish_correlation_data: body.mqttPublishCorrelationData,
+      mqtt_publish_message_expiry_interval:
+        body.mqttPublishMessageExpiryInterval,
+      mqtt_publish_topic_alias: body.mqttPublishTopicAlias,
+      mqtt_publish_payload_format_indicator:
+        body.mqttPublishPayloadFormatIndicator,
+      mqtt_publish_user_properties: mqttUserPropertiesToRaw(
+        body.mqttPublishUserProperties,
+      ),
+      mqtt_messages: body.mqttMessages.map(mqttMessageToRaw),
     };
   }
   if (body.mode === 'websocket') {
@@ -3273,12 +3627,36 @@ export function resolveRequestStrings(
     mqttClientId: resolve(body.mqttClientId),
     mqttUsername: resolve(body.mqttUsername),
     mqttPassword: resolve(body.mqttPassword),
+    mqttWillTopic: resolve(body.mqttWillTopic),
+    mqttWillPayload: resolve(body.mqttWillPayload),
+    mqttWillContentType: resolve(body.mqttWillContentType),
+    mqttWillResponseTopic: resolve(body.mqttWillResponseTopic),
+    mqttWillCorrelationData: resolve(body.mqttWillCorrelationData),
+    mqttWillUserProperties: body.mqttWillUserProperties.map((row) => ({
+      ...row,
+      key: resolve(row.key),
+      value: resolve(row.value),
+    })),
     mqttSubscriptions: body.mqttSubscriptions.map((subscription) => ({
       ...subscription,
       topic: resolve(subscription.topic),
     })),
     mqttPublishTopic: resolve(body.mqttPublishTopic),
     mqttPublishPayload: resolve(body.mqttPublishPayload),
+    mqttPublishContentType: resolve(body.mqttPublishContentType),
+    mqttPublishResponseTopic: resolve(body.mqttPublishResponseTopic),
+    mqttPublishCorrelationData: resolve(body.mqttPublishCorrelationData),
+    mqttPublishUserProperties: body.mqttPublishUserProperties.map((row) => ({
+      ...row,
+      key: resolve(row.key),
+      value: resolve(row.value),
+    })),
+    mqttMessages: body.mqttMessages.map((message) => ({
+      ...message,
+      name: resolve(message.name),
+      topic: resolve(message.topic),
+      payload: resolve(message.payload),
+    })),
     multipart: body.multipart.map((field) => ({
       ...field,
       name: resolve(field.name),

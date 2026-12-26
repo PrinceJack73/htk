@@ -5,10 +5,20 @@
  */
 
 import type { SocketIoVersion } from './socketio-protocol';
-import type { MqttQos } from './mqtt-protocol';
+import type {
+  MqttPayloadEncoding,
+  MqttProtocolVersion,
+  MqttQos,
+  MqttUserProperty,
+} from './mqtt-protocol';
 
 export type { SocketIoVersion } from './socketio-protocol';
-export type { MqttQos } from './mqtt-protocol';
+export type {
+  MqttPayloadEncoding,
+  MqttProtocolVersion,
+  MqttQos,
+  MqttUserProperty,
+} from './mqtt-protocol';
 
 export type ThemePreference = 'system' | 'dark' | 'light';
 
@@ -610,6 +620,26 @@ export interface SocketIoEventRow {
   error?: string;
 }
 
+export interface MqttWillPropertiesParams {
+  willDelayInterval?: number;
+  payloadFormatIndicator?: 0 | 1;
+  messageExpiryInterval?: number;
+  contentType?: string;
+  responseTopic?: string;
+  correlationData?: string;
+  userProperties?: MqttUserProperty[];
+}
+
+export interface MqttWillParams {
+  topic: string;
+  /** Payload text, base64 or hex according to payloadEncoding (default text). */
+  payload: string;
+  payloadEncoding?: MqttPayloadEncoding;
+  qos: MqttQos;
+  retain: boolean;
+  properties?: MqttWillPropertiesParams;
+}
+
 export interface MqttConnectParams {
   /** mqtt://, mqtts://, ws:// or wss:// broker URL. */
   url: string;
@@ -620,7 +650,25 @@ export interface MqttConnectParams {
   password?: string;
   /** Keepalive in seconds (0 disables PINGREQ). */
   keepalive?: number;
+  /** 4 = MQTT 3.1.1 (default), 5 = MQTT 5.0. */
+  protocolVersion?: MqttProtocolVersion;
+  /** Clean session (3.1.1) / clean start (5.0). */
   cleanSession?: boolean;
+  /** MQTT 5 session expiry interval in seconds. */
+  sessionExpiryInterval?: number;
+  /** MQTT 5 receive maximum (1..65535). */
+  receiveMaximum?: number;
+  /** MQTT 5 maximum packet size in bytes (0/undefined leaves the default). */
+  maximumPacketSize?: number;
+  /** MQTT 5 topic alias maximum. */
+  topicAliasMaximum?: number;
+  requestResponseInformation?: boolean;
+  requestProblemInformation?: boolean;
+  userProperties?: MqttUserProperty[];
+  authenticationMethod?: string;
+  /** Optional base64-encoded authentication data. */
+  authenticationData?: string;
+  will?: MqttWillParams;
   timeoutMs?: number;
   verifyTls?: boolean;
 }
@@ -634,16 +682,35 @@ export interface MqttConnectResult {
   clientId: string;
   sessionPresent: boolean;
   keepalive: number;
+  protocolVersion: MqttProtocolVersion;
+  /** Whether the connection went through the daemon proxy or connected directly. */
+  route: 'proxy' | 'direct';
+  /** Daemon proxy address when route is `proxy`. */
+  proxyHost?: string;
+  proxyPort?: number;
+  /** Captured exchange id when the proxy captured the connection (WebSocket upgrade). */
+  exchangeId?: string;
+  /** True when an exchange id is available for "View in session". */
+  captured?: boolean;
+  /** Why a direct connection was used instead of the daemon proxy. */
+  fallbackReason?: string;
+  /** Whether a will was configured for this connection. */
+  willConfigured?: boolean;
 }
 
 export interface MqttSubscriptionRequest {
   topic: string;
   qos: MqttQos;
+  noLocal?: boolean;
+  retainAsPublished?: boolean;
+  retainHandling?: 0 | 1 | 2;
 }
 
 export interface MqttSubscribeParams {
   connectionId: string;
   subscriptions: MqttSubscriptionRequest[];
+  subscriptionIdentifier?: number;
+  userProperties?: MqttUserProperty[];
 }
 
 export interface MqttSubackRow {
@@ -654,13 +721,37 @@ export interface MqttSubackRow {
   reason?: string;
 }
 
+export interface MqttUnsubscribeParams {
+  connectionId: string;
+  topics: string[];
+  userProperties?: MqttUserProperty[];
+}
+
+export interface MqttUnsubackRow {
+  topic: string;
+  success: boolean;
+  code: number;
+  reason?: string;
+}
+
 export interface MqttPublishParams {
   connectionId: string;
   topic: string;
-  /** UTF-8 payload text. */
+  /** Payload text, base64 or hex according to payloadEncoding (default text). */
   payload: string;
+  payloadEncoding?: MqttPayloadEncoding;
   qos: MqttQos;
   retain: boolean;
+  dup?: boolean;
+  payloadFormatIndicator?: 0 | 1;
+  messageExpiryInterval?: number;
+  contentType?: string;
+  responseTopic?: string;
+  /** Correlation data text (UTF-8, or base64 when correlationDataEncoding is base64). */
+  correlationData?: string;
+  correlationDataEncoding?: MqttPayloadEncoding;
+  userProperties?: MqttUserProperty[];
+  topicAlias?: number;
 }
 
 export interface MqttPublishResult {
@@ -681,10 +772,15 @@ export interface MqttEventRow {
   timestampMs: number;
   direction?: 'in' | 'out';
   topic?: string;
-  /** UTF-8 text payload for publish/sent/received messages. */
+  /** Lossy UTF-8 text payload for publish/sent/received messages. */
   payload?: string;
+  /** Exact payload bytes (base64) for safe binary rendering. */
+  payloadBase64?: string;
+  /** `binary` when the payload is not valid UTF-8 text. */
+  payloadFormat?: 'text' | 'binary';
   qos?: number;
   retain?: boolean;
+  dup?: boolean;
   packetId?: number;
   text?: string;
   size?: number;
@@ -692,6 +788,10 @@ export interface MqttEventRow {
   reason?: string;
   error?: string;
   sessionPresent?: boolean;
+  /** Rendered MQTT 5 property summary (user properties, expiry, content type, ...). */
+  propertiesText?: string;
+  /** Whether this publish was replayed from a persisted session after reconnect. */
+  replayed?: boolean;
 }
 
 /** The object exposed as `window.htk` by `electron/preload.ts`. */
@@ -819,6 +919,7 @@ export interface HtkBridge {
   mqtt: {
     connect(params: MqttConnectParams): Promise<MqttConnectResult>;
     subscribe(params: MqttSubscribeParams): Promise<MqttSubackRow[]>;
+    unsubscribe(params: MqttUnsubscribeParams): Promise<MqttUnsubackRow[]>;
     publish(params: MqttPublishParams): Promise<MqttPublishResult>;
     ping(connectionId: string): Promise<void>;
     close(connectionId: string): Promise<void>;

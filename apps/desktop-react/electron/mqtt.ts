@@ -12,26 +12,47 @@ import type {
   MqttSubackRow,
   MqttSubscribeParams,
   MqttTransportScheme,
+  MqttUnsubackRow,
+  MqttUnsubscribeParams,
+  MqttUserProperty,
+  MqttWillParams,
 } from '../shared/contract';
 import {
   MQTT_CONNACK_REASONS,
   MQTT_DEFAULT_MAX_PACKET_BYTES,
   MqttStreamDecoder,
+  decodeMqttPayloadInput,
   encodeMqttPacket,
+  mqttBytesToBase64,
+  mqttPayloadIsUtf8Text,
+  mqttReasonName,
   parseMqttBrokerUrl,
   validateMqttTopicFilter,
   validateMqttTopicName,
+  type MqttConnectPacket,
   type MqttPacket,
+  type MqttProperties,
+  type MqttProtocolVersion,
+  type MqttPublishPacket,
   type MqttQos,
   type MqttSubscription,
+  type MqttWill,
 } from '../shared/mqtt-protocol';
 import { WS_OPCODE_BINARY, WS_OPCODE_TEXT } from '../shared/ws-protocol';
-import { WebSocketManager } from './websocket';
+import { WebSocketManager, type WebSocketConnectOptions } from './websocket';
+import { openRawProxyTunnel, type ProxyRouteConfig } from './proxy';
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 const MAX_CONNECT_TIMEOUT_MS = 5 * 60_000;
 const MAX_SUBSCRIPTIONS_PER_REQUEST = 100;
 const MAX_PENDING_OPERATIONS = 1024;
+
+export interface MqttConnectOptions {
+  /** Route the MQTT connection through the daemon's local HTTP proxy. */
+  proxy?: ProxyRouteConfig;
+  /** Set when the caller had to fall back to a direct connection. */
+  directReason?: string;
+}
 
 interface PendingConnect {
   resolve: (result: MqttConnectResult) => void;
@@ -46,8 +67,16 @@ interface PendingSubscribe {
   timer: NodeJS.Timeout;
 }
 
+interface PendingUnsubscribe {
+  topics: string[];
+  resolve: (rows: MqttUnsubackRow[]) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
 interface PendingPublish {
   stage: 'puback' | 'pubrec' | 'pubcomp';
+  packet: MqttPublishPacket;
   resolve: (result: MqttPublishResult) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
@@ -58,6 +87,20 @@ interface PendingPing {
   resolve: () => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
+}
+
+interface StoredPublish {
+  packetId: number;
+  packet: MqttPublishPacket;
+  stage: 'puback' | 'pubrec' | 'pubcomp';
+}
+
+interface MqttSessionState {
+  key: string;
+  outbound: Map<number, StoredPublish>;
+  inboundQos2: Set<number>;
+  nextPacketId: number;
+  expiryTimer: NodeJS.Timeout | null;
 }
 
 type ManagedTransport =
@@ -74,7 +117,12 @@ interface ManagedMqtt<TSender> {
   maxPacketBytes: number;
   clientId: string;
   keepalive: number;
+  protocolVersion: MqttProtocolVersion;
   cleanSession: boolean;
+  sessionExpiryInterval: number;
+  sessionKey: string;
+  sessionState: MqttSessionState;
+  serverReceiveMaximum: number;
   timeoutMs: number;
   connected: boolean;
   closing: boolean;
@@ -82,11 +130,19 @@ interface ManagedMqtt<TSender> {
   sessionPresent: boolean;
   pendingConnect: PendingConnect | null;
   pendingSubscribes: Map<number, PendingSubscribe>;
+  pendingUnsubscribes: Map<number, PendingUnsubscribe>;
   pendingPublishes: Map<number, PendingPublish>;
   pendingPing: PendingPing | null;
   keepaliveTimer: NodeJS.Timeout | null;
   nextPacketId: number;
   inboundQos2: Set<number>;
+  inboundTopicAliases: Map<number, string>;
+  route: 'proxy' | 'direct';
+  proxyHost?: string;
+  proxyPort?: number;
+  exchangeId?: string;
+  fallbackReason?: string;
+  willConfigured: boolean;
 }
 
 function describeError(error: unknown): string {
@@ -118,8 +174,220 @@ function normalizeQos(value: unknown): MqttQos {
   throw new Error('MQTT QoS must be 0, 1 or 2.');
 }
 
+function normalizeProtocolVersion(value: unknown): MqttProtocolVersion {
+  if (value === undefined || value === null) return 4;
+  if (value === 4 || value === 5) return value;
+  throw new Error('MQTT protocol version must be 4 (3.1.1) or 5 (5.0).');
+}
+
+function normalizeUint32(
+  value: unknown,
+  fallback: number,
+  label: string,
+): number {
+  if (value === undefined || value === null) return fallback;
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > 0xffff_ffff
+  ) {
+    throw new Error(`${label} must be an integer between 0 and 4294967295.`);
+  }
+  return value;
+}
+
+function normalizeUint16(
+  value: unknown,
+  fallback: number,
+  label: string,
+  min = 0,
+): number {
+  if (value === undefined || value === null) return fallback;
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < min ||
+    value > 0xffff
+  ) {
+    throw new Error(`${label} must be an integer between ${min} and 65535.`);
+  }
+  return value;
+}
+
+function normalizeUserProperties(
+  raw: MqttUserProperty[] | undefined,
+  label: string,
+): MqttUserProperty[] | undefined {
+  if (raw == null) return undefined;
+  if (!Array.isArray(raw)) throw new Error(`${label} must be an array.`);
+  const out: MqttUserProperty[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry.key !== 'string' || entry.key.length === 0) {
+      throw new Error(`${label} require a non-empty key.`);
+    }
+    out.push({ key: entry.key, value: String(entry.value ?? '') });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function encodeCorrelationData(
+  value: string | undefined,
+  label: string,
+): Uint8Array | undefined {
+  if (value == null || value === '') return undefined;
+  return new TextEncoder().encode(value);
+}
+
+function buildWill(will: MqttWillParams | undefined, version: MqttProtocolVersion): MqttWill | undefined {
+  if (!will) return undefined;
+  const topic = String(will.topic ?? '').trim();
+  validateMqttTopicName(topic);
+  const qos = normalizeQos(will.qos);
+  const payload = decodeMqttPayloadInput(
+    String(will.payload ?? ''),
+    will.payloadEncoding ?? 'text',
+  );
+  if (version !== 5) {
+    return { topic, payload, qos, retain: will.retain === true };
+  }
+  const props = will.properties ?? {};
+  const properties: MqttProperties = {};
+  if (props.willDelayInterval !== undefined) {
+    properties.willDelayInterval = normalizeUint32(
+      props.willDelayInterval,
+      0,
+      'MQTT will delay interval',
+    );
+  }
+  if (props.payloadFormatIndicator !== undefined) {
+    if (props.payloadFormatIndicator !== 0 && props.payloadFormatIndicator !== 1) {
+      throw new Error('MQTT will payload format indicator must be 0 or 1.');
+    }
+    properties.payloadFormatIndicator = props.payloadFormatIndicator;
+  }
+  if (props.messageExpiryInterval !== undefined) {
+    properties.messageExpiryInterval = normalizeUint32(
+      props.messageExpiryInterval,
+      0,
+      'MQTT will message expiry interval',
+    );
+  }
+  if (props.contentType) properties.contentType = String(props.contentType);
+  if (props.responseTopic) {
+    const responseTopic = String(props.responseTopic).trim();
+    validateMqttTopicName(responseTopic);
+    properties.responseTopic = responseTopic;
+  }
+  const correlation = encodeCorrelationData(
+    props.correlationData,
+    'MQTT will correlation data',
+  );
+  if (correlation) properties.correlationData = correlation;
+  const userProperties = normalizeUserProperties(
+    props.userProperties,
+    'MQTT will user properties',
+  );
+  if (userProperties) properties.userProperties = userProperties;
+  return {
+    topic,
+    payload,
+    qos,
+    retain: will.retain === true,
+    ...(Object.keys(properties).length > 0 ? { properties } : {}),
+  };
+}
+
+function summarizeMqttProperties(properties: MqttProperties | undefined): string {
+  if (!properties) return '';
+  const parts: string[] = [];
+  if (properties.sessionExpiryInterval !== undefined) {
+    parts.push(`sessionExpiry=${properties.sessionExpiryInterval}s`);
+  }
+  if (properties.receiveMaximum !== undefined) {
+    parts.push(`receiveMax=${properties.receiveMaximum}`);
+  }
+  if (properties.maximumPacketSize !== undefined) {
+    parts.push(`maxPacketSize=${properties.maximumPacketSize}`);
+  }
+  if (properties.topicAliasMaximum !== undefined) {
+    parts.push(`topicAliasMax=${properties.topicAliasMaximum}`);
+  }
+  if (properties.topicAlias !== undefined) {
+    parts.push(`topicAlias=${properties.topicAlias}`);
+  }
+  if (properties.willDelayInterval !== undefined) {
+    parts.push(`willDelay=${properties.willDelayInterval}s`);
+  }
+  if (properties.messageExpiryInterval !== undefined) {
+    parts.push(`messageExpiry=${properties.messageExpiryInterval}s`);
+  }
+  if (properties.payloadFormatIndicator !== undefined) {
+    parts.push(`payloadFormat=${properties.payloadFormatIndicator}`);
+  }
+  if (properties.contentType) parts.push(`contentType=${properties.contentType}`);
+  if (properties.responseTopic) parts.push(`responseTopic=${properties.responseTopic}`);
+  if (properties.correlationData) {
+    parts.push(`correlationData=${properties.correlationData.length}B`);
+  }
+  if (properties.reasonString) parts.push(`reason=${properties.reasonString}`);
+  if (properties.userProperties?.length) {
+    parts.push(
+      `userProperties=${properties.userProperties
+        .map((entry) => `${entry.key}=${entry.value}`)
+        .join(',')}`,
+    );
+  }
+  if (properties.assignedClientIdentifier) {
+    parts.push(`assignedClientId=${properties.assignedClientIdentifier}`);
+  }
+  if (properties.serverKeepAlive !== undefined) {
+    parts.push(`serverKeepAlive=${properties.serverKeepAlive}`);
+  }
+  if (properties.reasonString === undefined && properties.responseInformation) {
+    parts.push(`responseInfo=${properties.responseInformation}`);
+  }
+  return parts.join(' · ');
+}
+
+function payloadEventFields(bytes: Uint8Array): Pick<
+  MqttEventRow,
+  'payload' | 'payloadBase64' | 'payloadFormat' | 'size'
+> {
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  const format = mqttPayloadIsUtf8Text(bytes) ? 'text' : 'binary';
+  return {
+    payload: text,
+    payloadBase64: mqttBytesToBase64(bytes),
+    payloadFormat: format,
+    size: bytes.length,
+  };
+}
+
+function sessionKeyFor(
+  protocolVersion: MqttProtocolVersion,
+  scheme: string,
+  hostname: string,
+  port: number,
+  path: string,
+  clientId: string,
+): string {
+  return `${protocolVersion}|${scheme}|${hostname.toLowerCase()}|${port}|${path}|${clientId}`;
+}
+
+function newSessionState(key: string): MqttSessionState {
+  return {
+    key,
+    outbound: new Map(),
+    inboundQos2: new Set(),
+    nextPacketId: 1,
+    expiryTimer: null,
+  };
+}
+
 export class MqttManager<TSender = unknown> {
   private readonly connections = new Map<string, ManagedMqtt<TSender>>();
+  private readonly sessions = new Map<string, MqttSessionState>();
   private readonly wsByWsId = new Map<string, ManagedMqtt<TSender>>();
   private readonly pendingWsEvents = new Map<
     string,
@@ -269,6 +537,65 @@ export class MqttManager<TSender = unknown> {
     this.finish(managed, message, 1006);
   }
 
+  private shouldPersistSession(managed: ManagedMqtt<TSender>): boolean {
+    if (managed.protocolVersion === 4) return !managed.cleanSession;
+    return managed.sessionExpiryInterval > 0;
+  }
+
+  private clearStoredSession(key: string): void {
+    const existing = this.sessions.get(key);
+    if (!existing) return;
+    if (existing.expiryTimer) {
+      clearTimeout(existing.expiryTimer);
+      existing.expiryTimer = null;
+    }
+    this.sessions.delete(key);
+  }
+
+  private scheduleSessionExpiry(managed: ManagedMqtt<TSender>): void {
+    if (managed.protocolVersion !== 5) return;
+    const state = managed.sessionState;
+    if (state.expiryTimer) {
+      clearTimeout(state.expiryTimer);
+      state.expiryTimer = null;
+    }
+    if (managed.sessionExpiryInterval === 0xffff_ffff) return;
+    const delayMs = Math.max(0, managed.sessionExpiryInterval * 1000);
+    const timer = setTimeout(() => {
+      state.expiryTimer = null;
+      if (this.sessions.get(state.key) === state) {
+        this.sessions.delete(state.key);
+      }
+    }, delayMs);
+    timer.unref?.();
+    state.expiryTimer = timer;
+  }
+
+  private persistPendingSession(managed: ManagedMqtt<TSender>): void {
+    const state = managed.sessionState;
+    for (const [packetId, pending] of managed.pendingPublishes) {
+      if (pending.packet.qos === 0) continue;
+      state.outbound.set(packetId, {
+        packetId,
+        packet: pending.packet,
+        stage: pending.stage,
+      });
+    }
+    state.nextPacketId = managed.nextPacketId;
+    if (this.shouldPersistSession(managed)) {
+      if (state.expiryTimer) {
+        clearTimeout(state.expiryTimer);
+        state.expiryTimer = null;
+      }
+      this.sessions.set(state.key, state);
+      this.scheduleSessionExpiry(managed);
+    } else if (this.sessions.get(state.key) === state) {
+      if (state.expiryTimer) clearTimeout(state.expiryTimer);
+      state.expiryTimer = null;
+      this.sessions.delete(state.key);
+    }
+  }
+
   private finish(managed: ManagedMqtt<TSender>, reason: string, code: number): void {
     if (managed.closedFinal) return;
     managed.closedFinal = true;
@@ -277,6 +604,7 @@ export class MqttManager<TSender = unknown> {
       clearTimeout(managed.keepaliveTimer);
       managed.keepaliveTimer = null;
     }
+    this.persistPendingSession(managed);
     if (managed.pendingConnect) {
       const pending = managed.pendingConnect;
       managed.pendingConnect = null;
@@ -288,6 +616,11 @@ export class MqttManager<TSender = unknown> {
       pending.reject(new Error(reason));
     }
     managed.pendingSubscribes.clear();
+    for (const pending of managed.pendingUnsubscribes.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error(reason));
+    }
+    managed.pendingUnsubscribes.clear();
     for (const pending of managed.pendingPublishes.values()) {
       clearTimeout(pending.timer);
       pending.reject(new Error(reason));
@@ -298,7 +631,7 @@ export class MqttManager<TSender = unknown> {
       managed.pendingPing.reject(new Error(reason));
       managed.pendingPing = null;
     }
-    managed.inboundQos2.clear();
+    managed.inboundTopicAliases.clear();
     this.connections.delete(managed.id);
     const transport = managed.transport;
     managed.transport = null;
@@ -331,7 +664,9 @@ export class MqttManager<TSender = unknown> {
     if (managed.closedFinal || !managed.transport) {
       throw new Error('MQTT connection is not open.');
     }
-    const bytes = encodeMqttPacket(packet, managed.maxPacketBytes);
+    const bytes = encodeMqttPacket(packet, managed.maxPacketBytes, {
+      protocolVersion: managed.protocolVersion,
+    });
     const transport = managed.transport;
     if (transport.kind === 'tcp') {
       const socket = transport.socket;
@@ -393,7 +728,9 @@ export class MqttManager<TSender = unknown> {
       managed.nextPacketId = id >= 65535 ? 1 : id + 1;
       if (
         !managed.pendingSubscribes.has(id) &&
-        !managed.pendingPublishes.has(id)
+        !managed.pendingUnsubscribes.has(id) &&
+        !managed.pendingPublishes.has(id) &&
+        !managed.sessionState.outbound.has(id)
       ) {
         return id;
       }
@@ -401,17 +738,133 @@ export class MqttManager<TSender = unknown> {
     throw new Error('No MQTT packet identifiers are available.');
   }
 
+  private publishTimeout(
+    managed: ManagedMqtt<TSender>,
+    packetId: number,
+    pending: PendingPublish,
+  ): NodeJS.Timeout {
+    const timer = setTimeout(() => {
+      const current = managed.pendingPublishes.get(packetId);
+      if (!current || current !== pending) return;
+      managed.pendingPublishes.delete(packetId);
+      managed.sessionState.outbound.delete(packetId);
+      const error = new Error(
+        `MQTT publish ${packetId} timed out waiting for acknowledgement.`,
+      );
+      pending.reject(error);
+    }, managed.timeoutMs);
+    timer.unref?.();
+    return timer;
+  }
+
+  private makeReplayPending(
+    managed: ManagedMqtt<TSender>,
+    packetId: number,
+    packet: MqttPublishPacket,
+    stage: PendingPublish['stage'],
+  ): PendingPublish {
+    let resolvePublish!: (result: MqttPublishResult) => void;
+    let rejectPublish!: (error: Error) => void;
+    const promise = new Promise<MqttPublishResult>((resolve, reject) => {
+      resolvePublish = resolve;
+      rejectPublish = reject;
+    });
+    void promise.catch(() => undefined);
+    const pending: PendingPublish = {
+      stage,
+      packet,
+      resolve: resolvePublish,
+      reject: rejectPublish,
+      timer: null as unknown as NodeJS.Timeout,
+    };
+    pending.timer = this.publishTimeout(managed, packetId, pending);
+    managed.pendingPublishes.set(packetId, pending);
+    return pending;
+  }
+
+  private replaySessionState(managed: ManagedMqtt<TSender>): void {
+    if (managed.closedFinal || !managed.connected) return;
+    const entries = [...managed.sessionState.outbound.entries()];
+    for (const [packetId, stored] of entries) {
+      if (managed.closedFinal || !managed.connected) return;
+      if (managed.pendingPublishes.has(packetId)) continue;
+      if (stored.stage === 'pubcomp') {
+        const pending = this.makeReplayPending(
+          managed,
+          packetId,
+          { ...stored.packet, dup: true },
+          'pubcomp',
+        );
+        void this.writePacket(managed, { type: 'PUBREL', packetId })
+          .then(() => {
+            if (managed.closedFinal) return;
+            this.emitFor(managed, {
+              kind: 'control',
+              direction: 'out',
+              packetId,
+              text: `PUBREL ${packetId} (replayed)`,
+              replayed: true,
+            });
+          })
+          .catch((error) => {
+            clearTimeout(pending.timer);
+            if (!managed.closedFinal) {
+              this.failConnection(managed, describeError(error));
+            }
+          });
+      } else {
+        const publishedPacket: MqttPublishPacket = {
+          ...stored.packet,
+          dup: true,
+        };
+        this.makeReplayPending(
+          managed,
+          packetId,
+          publishedPacket,
+          stored.stage,
+        );
+        void this.writePacket(managed, publishedPacket)
+          .then(() => {
+            if (managed.closedFinal) return;
+            const fields = payloadEventFields(publishedPacket.payload);
+            this.emitFor(managed, {
+              kind: 'sent',
+              direction: 'out',
+              topic: publishedPacket.topic,
+              ...fields,
+              qos: publishedPacket.qos,
+              retain: publishedPacket.retain,
+              packetId,
+              dup: true,
+              replayed: true,
+              ...(publishedPacket.properties
+                ? { propertiesText: summarizeMqttProperties(publishedPacket.properties) }
+                : {}),
+            });
+          })
+          .catch((error) => {
+            if (!managed.closedFinal) {
+              this.failConnection(managed, describeError(error));
+            }
+          });
+      }
+    }
+  }
+
   private handlePacket(managed: ManagedMqtt<TSender>, packet: MqttPacket): void {
     switch (packet.type) {
       case 'CONNACK': {
-        if (packet.returnCode !== 0) {
+        const code = packet.reasonCode ?? packet.returnCode;
+        if (code !== 0) {
           const message =
-            MQTT_CONNACK_REASONS[packet.returnCode] ||
-            `MQTT connection refused (code ${packet.returnCode})`;
+            managed.protocolVersion === 5
+              ? `MQTT 5 connection refused: ${mqttReasonName(code)} (${code})`
+              : MQTT_CONNACK_REASONS[code] ||
+                `MQTT connection refused (code ${code})`;
           const error = new Error(message);
           this.emitFor(managed, {
             kind: 'error',
-            code: packet.returnCode,
+            code,
             error: message,
           });
           this.rejectPendingConnect(managed, error);
@@ -420,6 +873,28 @@ export class MqttManager<TSender = unknown> {
         }
         managed.connected = true;
         managed.sessionPresent = packet.sessionPresent;
+        if (packet.properties?.maximumPacketSize !== undefined) {
+          managed.maxPacketBytes = Math.min(
+            managed.maxPacketBytes,
+            packet.properties.maximumPacketSize,
+          );
+        }
+        if (packet.properties?.receiveMaximum !== undefined) {
+          managed.serverReceiveMaximum = packet.properties.receiveMaximum;
+        }
+        if (packet.properties?.serverKeepAlive !== undefined) {
+          managed.keepalive = packet.properties.serverKeepAlive;
+        }
+        if (packet.properties?.assignedClientIdentifier) {
+          managed.clientId = packet.properties.assignedClientIdentifier;
+        }
+        if (!packet.sessionPresent && managed.cleanSession === false) {
+          // The broker discarded the previous session: drop stale replay state.
+          managed.sessionState.outbound.clear();
+          managed.sessionState.inboundQos2.clear();
+          managed.sessionState.nextPacketId = 1;
+          managed.nextPacketId = 1;
+        }
         const pending = managed.pendingConnect;
         const result: MqttConnectResult = {
           connectionId: managed.id,
@@ -428,12 +903,24 @@ export class MqttManager<TSender = unknown> {
           clientId: managed.clientId,
           sessionPresent: packet.sessionPresent,
           keepalive: managed.keepalive,
+          protocolVersion: managed.protocolVersion,
+          route: managed.route,
+          ...(managed.proxyHost ? { proxyHost: managed.proxyHost } : {}),
+          ...(managed.proxyPort ? { proxyPort: managed.proxyPort } : {}),
+          ...(managed.exchangeId ? { exchangeId: managed.exchangeId } : {}),
+          captured: Boolean(managed.exchangeId),
+          ...(managed.route === 'direct' && managed.fallbackReason
+            ? { fallbackReason: managed.fallbackReason }
+            : {}),
+          willConfigured: managed.willConfigured,
         };
+        const connackProps = summarizeMqttProperties(packet.properties);
         this.emitFor(managed, {
           kind: 'connect',
           direction: 'in',
           sessionPresent: packet.sessionPresent,
-          text: `Connected to ${managed.url} as ${managed.clientId}${packet.sessionPresent ? ' · session present' : ''}`,
+          ...(connackProps ? { propertiesText: connackProps } : {}),
+          text: `Connected to ${managed.url} as ${managed.clientId}${packet.sessionPresent ? ' · session present' : ''} · MQTT ${managed.protocolVersion === 5 ? '5.0' : '3.1.1'}${managed.route === 'proxy' ? ' · via daemon proxy' : ''}`,
         });
         this.resetKeepalive(managed);
         if (pending) {
@@ -441,34 +928,82 @@ export class MqttManager<TSender = unknown> {
           clearTimeout(pending.timer);
           pending.resolve(result);
         }
+        if (packet.sessionPresent) {
+          this.replaySessionState(managed);
+        }
+        return;
+      }
+      case 'AUTH': {
+        const reason = mqttReasonName(packet.reasonCode);
+        const props = summarizeMqttProperties(packet.properties);
+        this.emitFor(managed, {
+          kind: 'control',
+          direction: 'in',
+          code: packet.reasonCode,
+          text: `AUTH${packet.reasonCode != null ? ` ${reason} (${packet.reasonCode})` : ''}${props ? ` · ${props}` : ''}`,
+        });
+        if (
+          packet.reasonCode === 0x18 ||
+          packet.reasonCode === 0x19 ||
+          packet.properties?.authenticationMethod
+        ) {
+          this.failConnection(
+            managed,
+            'MQTT enhanced authentication (AUTH) is not supported by this client.',
+          );
+        }
         return;
       }
       case 'PUBLISH': {
-        const payload = new TextDecoder('utf-8', { fatal: false }).decode(
-          packet.payload,
-        );
-        this.emitFor(managed, {
-          kind: 'message',
-          direction: 'in',
-          topic: packet.topic,
-          payload,
-          qos: packet.qos,
-          retain: packet.retain,
-          ...(packet.packetId != null ? { packetId: packet.packetId } : {}),
-          size: packet.payload.length,
-        });
+        let topic = packet.topic;
+        const alias = packet.properties?.topicAlias;
+        if (managed.protocolVersion === 5 && alias != null) {
+          if (topic !== '') {
+            managed.inboundTopicAliases.set(alias, topic);
+          } else {
+            const mapped = managed.inboundTopicAliases.get(alias);
+            if (!mapped) {
+              throw new Error(
+                `MQTT 5 PUBLISH uses unknown topic alias ${alias}.`,
+              );
+            }
+            topic = mapped;
+          }
+        }
+        if (!topic) throw new Error('MQTT PUBLISH has an empty topic.');
+        validateMqttTopicName(topic);
+        const duplicateQos2 =
+          packet.qos === 2 &&
+          packet.packetId != null &&
+          managed.inboundQos2.has(packet.packetId);
+        if (!duplicateQos2) {
+          const fields = payloadEventFields(packet.payload);
+          const props = summarizeMqttProperties(packet.properties);
+          this.emitFor(managed, {
+            kind: 'message',
+            direction: 'in',
+            topic,
+            ...fields,
+            qos: packet.qos,
+            retain: packet.retain,
+            ...(packet.dup ? { dup: true } : {}),
+            ...(packet.packetId != null ? { packetId: packet.packetId } : {}),
+            ...(props ? { propertiesText: props } : {}),
+          });
+        }
         if (packet.qos === 1 && packet.packetId != null) {
+          const packetId = packet.packetId;
           void this.writePacket(managed, {
             type: 'PUBACK',
-            packetId: packet.packetId,
+            packetId,
           })
             .then(() => {
               if (managed.closedFinal) return;
               this.emitFor(managed, {
                 kind: 'control',
                 direction: 'out',
-                packetId: packet.packetId,
-                text: `PUBACK ${packet.packetId}`,
+                packetId,
+                text: `PUBACK ${packetId}`,
               });
             })
             .catch((error) => {
@@ -500,33 +1035,69 @@ export class MqttManager<TSender = unknown> {
         return;
       }
       case 'PUBACK': {
+        const code = packet.reasonCode ?? 0;
+        const props = summarizeMqttProperties(packet.properties);
         this.emitFor(managed, {
           kind: 'control',
           direction: 'in',
           packetId: packet.packetId,
-          text: `PUBACK ${packet.packetId}`,
+          ...(packet.reasonCode != null ? { code } : {}),
+          ...(props ? { propertiesText: props } : {}),
+          text: `PUBACK ${packet.packetId}${packet.reasonCode ? ` ${mqttReasonName(code)} (${code})` : ''}`,
         });
         const pending = managed.pendingPublishes.get(packet.packetId);
         if (pending) {
           managed.pendingPublishes.delete(packet.packetId);
+          managed.sessionState.outbound.delete(packet.packetId);
           clearTimeout(pending.timer);
-          pending.resolve({ packetId: packet.packetId });
+          if (code >= 0x80) {
+            pending.reject(
+              new Error(
+                `MQTT PUBACK ${packet.packetId} failed: ${mqttReasonName(code)} (${code}).`,
+              ),
+            );
+          } else {
+            pending.resolve({ packetId: packet.packetId });
+          }
+        } else {
+          managed.sessionState.outbound.delete(packet.packetId);
         }
         return;
       }
       case 'PUBREC': {
+        const code = packet.reasonCode ?? 0;
+        const props = summarizeMqttProperties(packet.properties);
         this.emitFor(managed, {
           kind: 'control',
           direction: 'in',
           packetId: packet.packetId,
-          text: `PUBREC ${packet.packetId}`,
+          ...(packet.reasonCode != null ? { code } : {}),
+          ...(props ? { propertiesText: props } : {}),
+          text: `PUBREC ${packet.packetId}${packet.reasonCode ? ` ${mqttReasonName(code)} (${code})` : ''}`,
         });
         const pending = managed.pendingPublishes.get(packet.packetId);
+        if (code >= 0x80) {
+          if (pending) {
+            managed.pendingPublishes.delete(packet.packetId);
+            clearTimeout(pending.timer);
+            managed.sessionState.outbound.delete(packet.packetId);
+            pending.reject(
+              new Error(
+                `MQTT PUBREC ${packet.packetId} failed: ${mqttReasonName(code)} (${code}).`,
+              ),
+            );
+          } else {
+            managed.sessionState.outbound.delete(packet.packetId);
+          }
+          return;
+        }
         if (pending) {
           pending.stage = 'pubcomp';
           clearTimeout(pending.timer);
           pending.timer = this.publishTimeout(managed, packet.packetId, pending);
         }
+        const stored = managed.sessionState.outbound.get(packet.packetId);
+        if (stored) stored.stage = 'pubcomp';
         void this.writePacket(managed, {
           type: 'PUBREL',
           packetId: packet.packetId,
@@ -548,11 +1119,13 @@ export class MqttManager<TSender = unknown> {
         return;
       }
       case 'PUBREL': {
+        const code = packet.reasonCode ?? 0;
         this.emitFor(managed, {
           kind: 'control',
           direction: 'in',
           packetId: packet.packetId,
-          text: `PUBREL ${packet.packetId}`,
+          ...(packet.reasonCode != null ? { code } : {}),
+          text: `PUBREL ${packet.packetId}${packet.reasonCode ? ` ${mqttReasonName(code)} (${code})` : ''}`,
         });
         managed.inboundQos2.delete(packet.packetId);
         void this.writePacket(managed, {
@@ -576,44 +1149,73 @@ export class MqttManager<TSender = unknown> {
         return;
       }
       case 'PUBCOMP': {
+        const code = packet.reasonCode ?? 0;
+        const props = summarizeMqttProperties(packet.properties);
         this.emitFor(managed, {
           kind: 'control',
           direction: 'in',
           packetId: packet.packetId,
-          text: `PUBCOMP ${packet.packetId}`,
+          ...(packet.reasonCode != null ? { code } : {}),
+          ...(props ? { propertiesText: props } : {}),
+          text: `PUBCOMP ${packet.packetId}${packet.reasonCode ? ` ${mqttReasonName(code)} (${code})` : ''}`,
         });
         const pending = managed.pendingPublishes.get(packet.packetId);
         if (pending) {
           managed.pendingPublishes.delete(packet.packetId);
+          managed.sessionState.outbound.delete(packet.packetId);
           clearTimeout(pending.timer);
-          pending.resolve({ packetId: packet.packetId });
+          if (code >= 0x80) {
+            pending.reject(
+              new Error(
+                `MQTT PUBCOMP ${packet.packetId} failed: ${mqttReasonName(code)} (${code}).`,
+              ),
+            );
+          } else {
+            pending.resolve({ packetId: packet.packetId });
+          }
+        } else {
+          managed.sessionState.outbound.delete(packet.packetId);
         }
         return;
       }
       case 'SUBACK': {
         const pending = managed.pendingSubscribes.get(packet.packetId);
         const rows: MqttSubackRow[] = [];
+        const codes = packet.reasonCodes ?? packet.returnCodes;
         if (pending) {
           for (let index = 0; index < pending.topics.length; index += 1) {
             const subscription = pending.topics[index];
-            const code = packet.returnCodes[index] ?? 0x80;
-            const granted = code !== 0x80;
+            const code = codes[index] ?? 0x80;
+            const granted = code < 0x80;
             rows.push({
               topic: subscription.topic,
               qos: subscription.qos,
               granted,
               code,
-              ...(granted ? {} : { reason: 'Broker rejected the subscription.' }),
+              ...(granted
+                ? {}
+                : {
+                    reason:
+                      managed.protocolVersion === 5
+                        ? mqttReasonName(code)
+                        : 'Broker rejected the subscription.',
+                  }),
             });
           }
         }
+        const props = summarizeMqttProperties(packet.properties);
         this.emitFor(managed, {
           kind: 'control',
           direction: 'in',
           packetId: packet.packetId,
-          code: packet.returnCodes[0],
-          text: `SUBACK ${packet.returnCodes
-            .map((code) => (code === 0x80 ? 'FAILED' : `QoS ${code}`))
+          code: codes[0],
+          ...(props ? { propertiesText: props } : {}),
+          text: `SUBACK ${codes
+            .map((code) =>
+              code === 0x80 || code >= 0x80
+                ? `FAILED${code !== 0x80 ? ` (${mqttReasonName(code)})` : ''}`
+                : `QoS ${code}`,
+            )
             .join(', ')}`,
         });
         if (pending) {
@@ -624,12 +1226,44 @@ export class MqttManager<TSender = unknown> {
         return;
       }
       case 'UNSUBACK': {
+        const pending = managed.pendingUnsubscribes.get(packet.packetId);
+        const rows: MqttUnsubackRow[] = [];
+        if (pending) {
+          for (let index = 0; index < pending.topics.length; index += 1) {
+            const topic = pending.topics[index];
+            const code =
+              managed.protocolVersion === 5
+                ? packet.reasonCodes?.[index] ?? 0
+                : 0;
+            const success = code < 0x80;
+            rows.push({
+              topic,
+              success,
+              code,
+              ...(success
+                ? {}
+                : {
+                    reason:
+                      managed.protocolVersion === 5
+                        ? mqttReasonName(code)
+                        : 'Broker rejected the unsubscribe.',
+                  }),
+            });
+          }
+        }
+        const props = summarizeMqttProperties(packet.properties);
         this.emitFor(managed, {
           kind: 'control',
           direction: 'in',
           packetId: packet.packetId,
-          text: `UNSUBACK ${packet.packetId}`,
+          ...(props ? { propertiesText: props } : {}),
+          text: `UNSUBACK ${packet.packetId}${packet.reasonCodes?.length ? ` ${packet.reasonCodes.map((code) => mqttReasonName(code)).join(', ')}` : ''}`,
         });
+        if (pending) {
+          managed.pendingUnsubscribes.delete(packet.packetId);
+          clearTimeout(pending.timer);
+          pending.resolve(rows);
+        }
         return;
       }
       case 'PINGRESP': {
@@ -647,33 +1281,31 @@ export class MqttManager<TSender = unknown> {
         this.resetKeepalive(managed);
         return;
       }
+      case 'DISCONNECT': {
+        const reason = mqttReasonName(packet.reasonCode);
+        this.emitFor(managed, {
+          kind: 'close',
+          direction: 'in',
+          code: packet.reasonCode,
+          reason: packet.reasonCode != null ? `Broker disconnected: ${reason}` : 'Broker disconnected',
+        });
+        this.finish(
+          managed,
+          packet.reasonCode != null
+            ? `Broker disconnected: ${reason}`
+            : 'Broker disconnected',
+          packet.reasonCode ?? 1000,
+        );
+        return;
+      }
       case 'PINGREQ':
         throw new Error('Received an unexpected PINGREQ from the broker.');
       case 'CONNECT':
       case 'SUBSCRIBE':
       case 'UNSUBSCRIBE':
-      case 'DISCONNECT':
       default:
         throw new Error(`Unexpected MQTT packet from broker: ${packet.type}`);
     }
-  }
-
-  private publishTimeout(
-    managed: ManagedMqtt<TSender>,
-    packetId: number,
-    pending: PendingPublish,
-  ): NodeJS.Timeout {
-    const timer = setTimeout(() => {
-      const current = managed.pendingPublishes.get(packetId);
-      if (!current || current !== pending) return;
-      managed.pendingPublishes.delete(packetId);
-      const error = new Error(
-        `MQTT publish ${packetId} timed out waiting for acknowledgement.`,
-      );
-      pending.reject(error);
-    }, managed.timeoutMs);
-    timer.unref?.();
-    return timer;
   }
 
   private async sendPing(
@@ -738,9 +1370,11 @@ export class MqttManager<TSender = unknown> {
   async connect(
     sender: TSender,
     params: MqttConnectParams,
+    options?: MqttConnectOptions,
   ): Promise<MqttConnectResult> {
     const rawUrl = typeof params?.url === 'string' ? params.url.trim() : '';
     const parsed = parseMqttBrokerUrl(rawUrl);
+    const protocolVersion = normalizeProtocolVersion(params.protocolVersion);
     const cleanSession = params.cleanSession !== false;
     const rawClientId = typeof params.clientId === 'string' ? params.clientId : '';
     if (Buffer.byteLength(rawClientId, 'utf8') > 0xffff) {
@@ -771,28 +1405,129 @@ export class MqttManager<TSender = unknown> {
     }
     const keepalive = normalizeKeepalive(params.keepalive);
     const timeoutMs = normalizeTimeout(params.timeoutMs);
-    encodeMqttPacket(
-      {
-        type: 'CONNECT',
-        cleanSession,
-        keepalive,
-        clientId,
-        ...(username != null ? { username } : {}),
-        ...(password != null ? { password } : {}),
-      },
-      MQTT_DEFAULT_MAX_PACKET_BYTES,
+    const sessionExpiryInterval =
+      protocolVersion === 5
+        ? normalizeUint32(
+            params.sessionExpiryInterval,
+            0,
+            'MQTT session expiry interval',
+          )
+        : 0;
+    const receiveMaximum =
+      protocolVersion === 5
+        ? normalizeUint16(
+            params.receiveMaximum,
+            65535,
+            'MQTT receive maximum',
+            1,
+          )
+        : 65535;
+    const maximumPacketSize =
+      protocolVersion === 5
+        ? normalizeUint32(
+            params.maximumPacketSize,
+            0,
+            'MQTT maximum packet size',
+          )
+        : 0;
+    const topicAliasMaximum =
+      protocolVersion === 5
+        ? normalizeUint16(
+            params.topicAliasMaximum,
+            0,
+            'MQTT topic alias maximum',
+          )
+        : 0;
+    const userProperties = normalizeUserProperties(
+      params.userProperties,
+      'MQTT CONNECT user properties',
     );
+    const properties: MqttProperties = {};
+    if (protocolVersion === 5) {
+      if (params.sessionExpiryInterval !== undefined) {
+        properties.sessionExpiryInterval = sessionExpiryInterval;
+      }
+      if (params.receiveMaximum !== undefined) {
+        properties.receiveMaximum = receiveMaximum;
+      }
+      if (maximumPacketSize > 0) properties.maximumPacketSize = maximumPacketSize;
+      if (topicAliasMaximum > 0) properties.topicAliasMaximum = topicAliasMaximum;
+      if (params.requestResponseInformation !== undefined) {
+        properties.requestResponseInformation = params.requestResponseInformation;
+      }
+      if (params.requestProblemInformation !== undefined) {
+        properties.requestProblemInformation = params.requestProblemInformation;
+      }
+      if (userProperties) properties.userProperties = userProperties;
+      if (params.authenticationMethod) {
+        properties.authenticationMethod = params.authenticationMethod;
+      }
+      if (params.authenticationData) {
+        properties.authenticationData = decodeMqttPayloadInput(
+          params.authenticationData,
+          'base64',
+        );
+      }
+    }
+    const will = buildWill(params.will, protocolVersion);
+    const connectPacket: MqttConnectPacket = {
+      type: 'CONNECT',
+      protocolLevel: protocolVersion,
+      cleanSession,
+      keepalive,
+      clientId,
+      ...(username != null ? { username } : {}),
+      ...(password != null ? { password } : {}),
+      ...(will ? { will } : {}),
+      ...(Object.keys(properties).length > 0 ? { properties } : {}),
+    };
+    const maxPacketBytes =
+      maximumPacketSize > 0
+        ? Math.min(MQTT_DEFAULT_MAX_PACKET_BYTES, maximumPacketSize)
+        : MQTT_DEFAULT_MAX_PACKET_BYTES;
+    encodeMqttPacket(connectPacket, maxPacketBytes, { protocolVersion });
+
+    const sessionKey = sessionKeyFor(
+      protocolVersion,
+      parsed.scheme,
+      parsed.hostname,
+      parsed.port,
+      `${parsed.url.pathname}${parsed.url.search}`,
+      clientId,
+    );
+    let sessionState: MqttSessionState;
+    if (cleanSession) {
+      this.clearStoredSession(sessionKey);
+      sessionState = newSessionState(sessionKey);
+    } else {
+      const existing = this.sessions.get(sessionKey);
+      if (existing) {
+        if (existing.expiryTimer) {
+          clearTimeout(existing.expiryTimer);
+          existing.expiryTimer = null;
+        }
+        sessionState = existing;
+      } else {
+        sessionState = newSessionState(sessionKey);
+      }
+    }
+
     const managed: ManagedMqtt<TSender> = {
       id: crypto.randomUUID(),
       sender,
       url: rawUrl,
       scheme: parsed.scheme,
       transport: null,
-      decoder: new MqttStreamDecoder(MQTT_DEFAULT_MAX_PACKET_BYTES),
-      maxPacketBytes: MQTT_DEFAULT_MAX_PACKET_BYTES,
+      decoder: new MqttStreamDecoder(maxPacketBytes, protocolVersion),
+      maxPacketBytes,
       clientId,
       keepalive,
+      protocolVersion,
       cleanSession,
+      sessionExpiryInterval,
+      sessionKey,
+      sessionState,
+      serverReceiveMaximum: 65535,
       timeoutMs,
       connected: false,
       closing: false,
@@ -800,11 +1535,15 @@ export class MqttManager<TSender = unknown> {
       sessionPresent: false,
       pendingConnect: null,
       pendingSubscribes: new Map(),
+      pendingUnsubscribes: new Map(),
       pendingPublishes: new Map(),
       pendingPing: null,
       keepaliveTimer: null,
-      nextPacketId: 1,
-      inboundQos2: new Set(),
+      nextPacketId: sessionState.nextPacketId,
+      inboundQos2: sessionState.inboundQos2,
+      inboundTopicAliases: new Map(),
+      route: 'direct',
+      willConfigured: will != null,
     };
     this.connections.set(managed.id, managed);
     try {
@@ -822,77 +1561,153 @@ export class MqttManager<TSender = unknown> {
       void connectPromise.catch(() => undefined);
 
       if (parsed.websocket) {
-        const wsResult = await this.wsManager.connect(sender, {
-          url: parsed.url.toString(),
-          headers: params.headers,
-          subprotocols: ['mqtt'],
-          timeoutMs,
-          verifyTls: params.verifyTls,
-        });
+        const wsOptions: WebSocketConnectOptions | undefined = options?.proxy
+          ? { proxy: options.proxy }
+          : options?.directReason
+            ? { directReason: options.directReason }
+            : undefined;
+        const wsResult = await this.wsManager.connect(
+          sender,
+          {
+            url: parsed.url.toString(),
+            headers: params.headers,
+            subprotocols: ['mqtt'],
+            timeoutMs,
+            verifyTls: params.verifyTls,
+          },
+          wsOptions,
+        );
         if (managed.closedFinal) {
           this.wsManager.close(wsResult.connectionId);
           throw new Error('MQTT connection was closed before it opened.');
         }
         managed.transport = { kind: 'ws', wsId: wsResult.connectionId };
+        managed.route = wsResult.route;
+        managed.proxyHost = wsResult.proxyHost;
+        managed.proxyPort = wsResult.proxyPort;
+        managed.exchangeId = wsResult.exchangeId;
+        managed.fallbackReason = wsResult.fallbackReason;
         this.wsByWsId.set(wsResult.connectionId, managed);
         const queued = this.pendingWsEvents.get(wsResult.connectionId) ?? [];
         this.pendingWsEvents.delete(wsResult.connectionId);
         for (const event of queued) this.onWsEvent(sender, event);
       } else {
-        const socket = parsed.secure
-          ? tls.connect({
+        let socket: Socket;
+        if (options?.proxy) {
+          const tunnel = await openRawProxyTunnel(
+            options.proxy,
+            parsed.hostname,
+            parsed.port,
+            parsed.secure ? 'mqtts' : 'mqtt',
+            timeoutMs,
+          );
+          socket = tunnel.socket;
+          managed.route = 'proxy';
+          managed.proxyHost = options.proxy.host;
+          managed.proxyPort = options.proxy.port;
+          managed.exchangeId = tunnel.exchangeId;
+          if (parsed.secure) {
+            const tlsSocket = tls.connect({
+              socket,
               host: parsed.hostname,
-              port: parsed.port,
-              rejectUnauthorized: params.verifyTls !== false,
               ...(isIP(parsed.hostname) === 0
                 ? { servername: parsed.hostname }
                 : {}),
-            })
-          : net.connect({ host: parsed.hostname, port: parsed.port });
-        socket.setNoDelay?.(true);
-        managed.transport = { kind: 'tcp', socket };
-        await new Promise<void>((resolve, reject) => {
-          let settled = false;
-          const cleanup = () => {
-            clearTimeout(timer);
-            socket.off('error', onError);
-          };
-          const onReady = () => {
-            if (settled) return;
-            settled = true;
-            cleanup();
-            resolve();
-          };
-          const onError = (error: Error) => {
-            if (settled) return;
-            settled = true;
-            cleanup();
-            reject(error);
-          };
-          const timer = setTimeout(() => {
-            onError(
-              new Error(`MQTT transport connect timed out after ${timeoutMs} ms`),
-            );
-          }, timeoutMs);
-          timer.unref?.();
-          socket.once(parsed.secure ? 'secureConnect' : 'connect', onReady);
-          socket.once('error', onError);
-        });
-        if (managed.closedFinal) {
-          throw new Error('MQTT connection was closed before it opened.');
+              rejectUnauthorized: params.verifyTls !== false,
+            });
+            await new Promise<void>((resolve, reject) => {
+              let settled = false;
+              const cleanup = () => {
+                tlsSocket.off('secureConnect', onReady);
+                tlsSocket.off('error', onError);
+                tlsSocket.off('close', onClose);
+              };
+              const onReady = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve();
+              };
+              const onError = (error: Error) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                reject(error);
+              };
+              const onClose = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                reject(new Error('MQTT proxy TLS handshake closed.'));
+              };
+              tlsSocket.once('secureConnect', onReady);
+              tlsSocket.once('error', onError);
+              tlsSocket.once('close', onClose);
+            });
+            socket = tlsSocket;
+          }
+          if (managed.closedFinal) {
+            throw new Error('MQTT connection was closed before it opened.');
+          }
+          managed.transport = { kind: 'tcp', socket };
+          this.attachTcpSocket(managed, socket);
+        } else {
+          const directSocket = parsed.secure
+            ? tls.connect({
+                host: parsed.hostname,
+                port: parsed.port,
+                rejectUnauthorized: params.verifyTls !== false,
+                ...(isIP(parsed.hostname) === 0
+                  ? { servername: parsed.hostname }
+                  : {}),
+              })
+            : net.connect({ host: parsed.hostname, port: parsed.port });
+          directSocket.setNoDelay?.(true);
+          managed.transport = { kind: 'tcp', socket: directSocket };
+          managed.route = 'direct';
+          managed.fallbackReason = options?.directReason;
+          await new Promise<void>((resolve, reject) => {
+            let settled = false;
+            const cleanup = () => {
+              clearTimeout(timer);
+              directSocket.off('error', onError);
+            };
+            const onReady = () => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              resolve();
+            };
+            const onError = (error: Error) => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              reject(error);
+            };
+            const timer = setTimeout(() => {
+              onError(
+                new Error(`MQTT transport connect timed out after ${timeoutMs} ms`),
+              );
+            }, timeoutMs);
+            timer.unref?.();
+            directSocket.once(parsed.secure ? 'secureConnect' : 'connect', onReady);
+            directSocket.once('error', onError);
+          });
+          if (managed.closedFinal) {
+            throw new Error('MQTT connection was closed before it opened.');
+          }
+          this.attachTcpSocket(managed, directSocket);
+          socket = directSocket;
         }
-        this.attachTcpSocket(managed, socket);
       }
 
-      await this.writePacket(managed, {
-        type: 'CONNECT',
-        cleanSession,
-        keepalive,
-        clientId,
-        ...(username != null ? { username } : {}),
-        ...(password != null ? { password } : {}),
-      });
+      await this.writePacket(managed, connectPacket);
       const result = await connectPromise;
+      if (this.shouldPersistSession(managed)) {
+        this.sessions.set(sessionKey, sessionState);
+      } else if (this.sessions.get(sessionKey) === sessionState) {
+        this.sessions.delete(sessionKey);
+      }
       return result;
     } catch (error) {
       const message = describeError(error);
@@ -927,10 +1742,38 @@ export class MqttManager<TSender = unknown> {
     const subscriptions: MqttSubscription[] = rawSubscriptions.map((entry) => {
       const topic = String(entry?.topic ?? '').trim();
       validateMqttTopicFilter(topic);
-      return { topic, qos: normalizeQos(entry?.qos) };
+      const qos = normalizeQos(entry?.qos);
+      if (managed.protocolVersion !== 5) return { topic, qos };
+      const options: MqttSubscription['options'] = {};
+      if (entry?.noLocal) options.noLocal = true;
+      if (entry?.retainAsPublished) options.retainAsPublished = true;
+      if (entry?.retainHandling === 1 || entry?.retainHandling === 2) {
+        options.retainHandling = entry.retainHandling;
+      }
+      return Object.keys(options).length > 0
+        ? { topic, qos, options }
+        : { topic, qos };
     });
     if (managed.pendingSubscribes.size >= MAX_PENDING_OPERATIONS) {
       throw new Error('Too many pending MQTT subscribe requests.');
+    }
+    const properties: MqttProperties = {};
+    if (managed.protocolVersion === 5) {
+      if (params.subscriptionIdentifier !== undefined) {
+        if (
+          !Number.isInteger(params.subscriptionIdentifier) ||
+          params.subscriptionIdentifier < 1 ||
+          params.subscriptionIdentifier > 268_435_455
+        ) {
+          throw new Error('MQTT subscription identifier must be between 1 and 268435455.');
+        }
+        properties.subscriptionIdentifier = params.subscriptionIdentifier;
+      }
+      const userProperties = normalizeUserProperties(
+        params.userProperties,
+        'MQTT SUBSCRIBE user properties',
+      );
+      if (userProperties) properties.userProperties = userProperties;
     }
     const packetId = this.allocatePacketId(managed);
     let resolveSub!: (rows: MqttSubackRow[]) => void;
@@ -960,6 +1803,7 @@ export class MqttManager<TSender = unknown> {
         type: 'SUBSCRIBE',
         packetId,
         subscriptions,
+        ...(Object.keys(properties).length > 0 ? { properties } : {}),
       });
     } catch (error) {
       const pending = managed.pendingSubscribes.get(packetId);
@@ -980,17 +1824,162 @@ export class MqttManager<TSender = unknown> {
     return promise;
   }
 
+  async unsubscribe(params: MqttUnsubscribeParams): Promise<MqttUnsubackRow[]> {
+    const managed = this.connections.get(params?.connectionId);
+    if (!managed || managed.closedFinal || !managed.connected) {
+      throw new Error('MQTT connection is not open.');
+    }
+    const rawTopics = Array.isArray(params.topics) ? params.topics : [];
+    if (rawTopics.length === 0) {
+      throw new Error('Add at least one MQTT topic filter to unsubscribe from.');
+    }
+    if (rawTopics.length > MAX_SUBSCRIPTIONS_PER_REQUEST) {
+      throw new Error(
+        `At most ${MAX_SUBSCRIPTIONS_PER_REQUEST} subscriptions can be removed at once.`,
+      );
+    }
+    const topics = rawTopics.map((topic) => {
+      const trimmed = String(topic ?? '').trim();
+      validateMqttTopicFilter(trimmed);
+      return trimmed;
+    });
+    if (managed.pendingUnsubscribes.size >= MAX_PENDING_OPERATIONS) {
+      throw new Error('Too many pending MQTT unsubscribe requests.');
+    }
+    const properties: MqttProperties = {};
+    if (managed.protocolVersion === 5) {
+      const userProperties = normalizeUserProperties(
+        params.userProperties,
+        'MQTT UNSUBSCRIBE user properties',
+      );
+      if (userProperties) properties.userProperties = userProperties;
+    }
+    const packetId = this.allocatePacketId(managed);
+    let resolveUnsub!: (rows: MqttUnsubackRow[]) => void;
+    let rejectUnsub!: (error: Error) => void;
+    const promise = new Promise<MqttUnsubackRow[]>((resolve, reject) => {
+      resolveUnsub = resolve;
+      rejectUnsub = reject;
+    });
+    void promise.catch(() => undefined);
+    const timer = setTimeout(() => {
+      const pending = managed.pendingUnsubscribes.get(packetId);
+      if (!pending) return;
+      managed.pendingUnsubscribes.delete(packetId);
+      pending.reject(new Error(`MQTT UNSUBACK ${packetId} timed out.`));
+    }, managed.timeoutMs);
+    timer.unref?.();
+    managed.pendingUnsubscribes.set(packetId, {
+      topics,
+      resolve: resolveUnsub,
+      reject: rejectUnsub,
+      timer,
+    });
+    try {
+      await this.writePacket(managed, {
+        type: 'UNSUBSCRIBE',
+        packetId,
+        topics,
+        ...(Object.keys(properties).length > 0 ? { properties } : {}),
+      });
+    } catch (error) {
+      const pending = managed.pendingUnsubscribes.get(packetId);
+      if (pending) {
+        managed.pendingUnsubscribes.delete(packetId);
+        clearTimeout(pending.timer);
+      }
+      throw error;
+    }
+    this.emitFor(managed, {
+      kind: 'control',
+      direction: 'out',
+      packetId,
+      text: `UNSUBSCRIBE ${topics.join(', ')}`,
+    });
+    return promise;
+  }
+
   async publish(params: MqttPublishParams): Promise<MqttPublishResult> {
     const managed = this.connections.get(params?.connectionId);
     if (!managed || managed.closedFinal || !managed.connected) {
       throw new Error('MQTT connection is not open.');
     }
     const topic = String(params.topic ?? '').trim();
-    validateMqttTopicName(topic);
+    const topicAlias = params.topicAlias;
+    if (
+      managed.protocolVersion === 5 &&
+      topic === '' &&
+      topicAlias != null
+    ) {
+      // Existing topic alias reuse with an empty topic.
+    } else {
+      validateMqttTopicName(topic);
+    }
     const qos = normalizeQos(params.qos);
     const retain = params.retain === true;
-    const payloadText = String(params.payload ?? '');
-    const payloadBytes = new TextEncoder().encode(payloadText);
+    const dup = params.dup === true;
+    if (qos === 0 && dup) {
+      throw new Error('QoS 0 MQTT PUBLISH must not set DUP.');
+    }
+    if (qos > 0 && managed.pendingPublishes.size >= managed.serverReceiveMaximum) {
+      throw new Error('MQTT receive maximum exceeded for in-flight publishes.');
+    }
+    const payloadBytes = decodeMqttPayloadInput(
+      String(params.payload ?? ''),
+      params.payloadEncoding ?? 'text',
+    );
+    const properties: MqttProperties = {};
+    if (managed.protocolVersion === 5) {
+      if (params.payloadFormatIndicator !== undefined) {
+        if (
+          params.payloadFormatIndicator !== 0 &&
+          params.payloadFormatIndicator !== 1
+        ) {
+          throw new Error('MQTT payload format indicator must be 0 or 1.');
+        }
+        properties.payloadFormatIndicator = params.payloadFormatIndicator;
+      }
+      if (params.messageExpiryInterval !== undefined) {
+        properties.messageExpiryInterval = normalizeUint32(
+          params.messageExpiryInterval,
+          0,
+          'MQTT message expiry interval',
+        );
+      }
+      if (params.contentType) properties.contentType = String(params.contentType);
+      if (params.responseTopic) {
+        const responseTopic = String(params.responseTopic).trim();
+        validateMqttTopicName(responseTopic);
+        properties.responseTopic = responseTopic;
+      }
+      if (params.correlationData) {
+        properties.correlationData = decodeMqttPayloadInput(
+          params.correlationData,
+          params.correlationDataEncoding ?? 'text',
+        );
+      }
+      const userProperties = normalizeUserProperties(
+        params.userProperties,
+        'MQTT PUBLISH user properties',
+      );
+      if (userProperties) properties.userProperties = userProperties;
+      if (topicAlias !== undefined) {
+        if (!Number.isInteger(topicAlias) || topicAlias < 1 || topicAlias > 0xffff) {
+          throw new Error('MQTT topic alias must be between 1 and 65535.');
+        }
+        properties.topicAlias = topicAlias;
+      }
+    } else if (
+      params.payloadFormatIndicator !== undefined ||
+      params.messageExpiryInterval !== undefined ||
+      params.contentType ||
+      params.responseTopic ||
+      params.correlationData ||
+      params.userProperties?.length ||
+      params.topicAlias !== undefined
+    ) {
+      throw new Error('MQTT 5 publish properties require protocol version 5.');
+    }
     const packetId =
       qos === 0 ? undefined : this.allocatePacketId(managed);
     if (packetId != null) {
@@ -998,38 +1987,36 @@ export class MqttManager<TSender = unknown> {
         throw new Error('Too many pending MQTT publishes.');
       }
     }
-    const encoded = encodeMqttPacket(
-      {
-        type: 'PUBLISH',
-        dup: false,
-        qos,
-        retain,
-        topic,
-        payload: payloadBytes,
-        ...(packetId != null ? { packetId } : {}),
-      },
-      managed.maxPacketBytes,
-    );
+    const publishPacket: MqttPublishPacket = {
+      type: 'PUBLISH',
+      dup,
+      qos,
+      retain,
+      topic,
+      payload: payloadBytes,
+      ...(packetId != null ? { packetId } : {}),
+      ...(Object.keys(properties).length > 0 ? { properties } : {}),
+    };
+    const encoded = encodeMqttPacket(publishPacket, managed.maxPacketBytes, {
+      protocolVersion: managed.protocolVersion,
+    });
     if (encoded.length > managed.maxPacketBytes) {
       throw new Error('MQTT publish exceeds the maximum packet size.');
     }
     if (qos === 0 || packetId == null) {
-      await this.writePacket(managed, {
-        type: 'PUBLISH',
-        dup: false,
-        qos,
-        retain,
-        topic,
-        payload: payloadBytes,
-      });
+      await this.writePacket(managed, publishPacket);
+      const fields = payloadEventFields(payloadBytes);
       this.emitFor(managed, {
         kind: 'sent',
         direction: 'out',
         topic,
-        payload: payloadText,
+        ...fields,
         qos,
         retain,
-        size: payloadBytes.length,
+        ...(dup ? { dup: true } : {}),
+        ...(publishPacket.properties
+          ? { propertiesText: summarizeMqttProperties(publishPacket.properties) }
+          : {}),
       });
       return {};
     }
@@ -1042,6 +2029,7 @@ export class MqttManager<TSender = unknown> {
     void promise.catch(() => undefined);
     const pending: PendingPublish = {
       stage: qos === 1 ? 'puback' : 'pubrec',
+      packet: publishPacket,
       resolve: resolvePublish,
       reject: rejectPublish,
       timer: null as unknown as NodeJS.Timeout,
@@ -1049,15 +2037,7 @@ export class MqttManager<TSender = unknown> {
     pending.timer = this.publishTimeout(managed, packetId, pending);
     managed.pendingPublishes.set(packetId, pending);
     try {
-      await this.writePacket(managed, {
-        type: 'PUBLISH',
-        dup: false,
-        qos,
-        retain,
-        topic,
-        payload: payloadBytes,
-        packetId,
-      });
+      await this.writePacket(managed, publishPacket);
     } catch (error) {
       const active = managed.pendingPublishes.get(packetId);
       if (active) {
@@ -1066,15 +2046,19 @@ export class MqttManager<TSender = unknown> {
       }
       throw error;
     }
+    const fields = payloadEventFields(payloadBytes);
     this.emitFor(managed, {
       kind: 'sent',
       direction: 'out',
       topic,
-      payload: payloadText,
+      ...fields,
       qos,
       retain,
+      ...(dup ? { dup: true } : {}),
       packetId,
-      size: payloadBytes.length,
+      ...(publishPacket.properties
+        ? { propertiesText: summarizeMqttProperties(publishPacket.properties) }
+        : {}),
     });
     return promise;
   }
@@ -1094,7 +2078,14 @@ export class MqttManager<TSender = unknown> {
     void (async () => {
       if (managed.connected) {
         try {
-          await this.writePacket(managed, { type: 'DISCONNECT' });
+          const disconnectProperties: MqttProperties | undefined =
+            managed.protocolVersion === 5 && managed.sessionExpiryInterval === 0
+              ? { sessionExpiryInterval: 0 }
+              : undefined;
+          await this.writePacket(managed, {
+            type: 'DISCONNECT',
+            ...(disconnectProperties ? { properties: disconnectProperties } : {}),
+          });
         } catch {
           // Best effort DISCONNECT before closing the socket.
         }
@@ -1116,5 +2107,10 @@ export class MqttManager<TSender = unknown> {
       this.close(managed.id);
     }
     this.wsManager.closeAll();
+    for (const state of this.sessions.values()) {
+      if (state.expiryTimer) clearTimeout(state.expiryTimer);
+    }
+    this.sessions.clear();
   }
 }
+

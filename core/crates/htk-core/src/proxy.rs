@@ -100,6 +100,60 @@ const RETURN_EXCHANGE_ID_HEADER: &str = "x-htk-return-exchange-id";
 /// Response header carrying the captured exchange id for an opted-in upgrade.
 const EXCHANGE_ID_HEADER: &str = "x-htk-exchange-id";
 
+/// Opt-in CONNECT header selecting a raw byte relay instead of TLS MITM /
+/// HTTP interception. Currently used by the desktop MQTT client for
+/// mqtt:// and mqtts:// connections.
+const TUNNEL_PROTOCOL_HEADER: &str = "x-htk-tunnel-protocol";
+
+/// True when a CONNECT request asks for the MQTT raw byte relay.
+fn is_raw_mqtt_tunnel(head: &str) -> bool {
+    let headers = parse_headers(head);
+    header(&headers, TUNNEL_PROTOCOL_HEADER)
+        .is_some_and(|value| value.eq_ignore_ascii_case("mqtt") || value.eq_ignore_ascii_case("mqtts"))
+}
+
+/// Relay a raw TCP tunnel for MQTT (mqtt:// / mqtts://). TLS for mqtts://
+/// remains end-to-end between the client and the broker. No HTTP exchange or
+/// MQTT packet capture is recorded for this path yet.
+async fn handle_raw_tunnel(
+    mut client: TcpStream,
+    target: &str,
+    timeout: Duration,
+    leftover: &[u8],
+) -> Result<()> {
+    let (host, port) = split_host_port(target, 1883);
+    let upstream = match tokio::time::timeout(timeout, TcpStream::connect((host.as_str(), port))).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => {
+            let _ = client
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            let _ = client.flush().await;
+            return Err(error).context("raw tunnel upstream connect failed");
+        }
+        Err(_) => {
+            let _ = client
+                .write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            let _ = client.flush().await;
+            bail!("raw tunnel upstream connect timed out");
+        }
+    };
+    let mut upstream = upstream;
+    let _ = upstream.set_nodelay(true);
+    client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await?;
+    client.flush().await?;
+    if !leftover.is_empty() {
+        upstream.write_all(leftover).await?;
+    }
+    tokio::io::copy_bidirectional(&mut client, &mut upstream)
+        .await
+        .context("raw tunnel relay")?;
+    Ok(())
+}
+
 mod incoming {
     use super::*;
 
@@ -121,6 +175,9 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, config: Arc<ProxyConfig
     let (method, target, _version) = parse_request_line(&head)?;
 
     if method.eq_ignore_ascii_case("CONNECT") {
+        if is_raw_mqtt_tunnel(&head) {
+            return handle_raw_tunnel(stream, &target, config.timeout, &leftover).await;
+        }
         let (host, port) = split_host_port(&target, 443);
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -4384,5 +4441,53 @@ mod tests {
         assert!(read_chunked_body(&mut input, VecDeque::new())
             .await
             .is_err());
+    }
+    #[tokio::test]
+    async fn raw_mqtt_tunnel_relays_bytes_verbatim() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("origin bind");
+        let origin_addr = origin.local_addr().expect("origin addr");
+        let echo = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.expect("origin accept");
+            let mut buf = [0u8; 64];
+            let n = socket.read(&mut buf).await.expect("origin read");
+            socket.write_all(&buf[..n]).await.expect("origin write");
+        });
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("proxy bind");
+        let proxy_addr = proxy.local_addr().expect("proxy addr");
+        let relay = tokio::spawn(async move {
+            let (mut client, _) = proxy.accept().await.expect("proxy accept");
+            let (head, _leftover) = read_head(&mut client).await.expect("proxy head");
+            let (method, target, _) = parse_request_line(&head).expect("request line");
+            assert!(method.eq_ignore_ascii_case("CONNECT"));
+            assert!(is_raw_mqtt_tunnel(&head));
+            handle_raw_tunnel(client, &target, Duration::from_secs(2), &[])
+                .await
+                .expect("raw tunnel");
+        });
+        let mut client = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+        let request = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Htk-Tunnel-Protocol: mqtt\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        client
+            .write_all(request.as_bytes())
+            .await
+            .expect("write CONNECT");
+        let response = "HTTP/1.1 200 Connection Established\r\n\r\n";
+        let mut established = vec![0u8; response.len()];
+        client.read_exact(&mut established).await.expect("read 200");
+        assert_eq!(established, response.as_bytes());
+        client.write_all(b"mqtt-bytes").await.expect("write tunnel bytes");
+        let mut echoed = [0u8; 10];
+        client.read_exact(&mut echoed).await.expect("read echoed bytes");
+        assert_eq!(&echoed, b"mqtt-bytes");
+        drop(client);
+        let _ = relay.await;
+        let _ = echo.await;
     }
 }

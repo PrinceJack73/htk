@@ -2,7 +2,11 @@
 import {
   parseAuth,
   parseBody,
+  keyValueToRaw,
   parseKeyValues,
+  parseMqttMessages,
+  parseMqttPayloadEncoding,
+  parseMqttProtocolVersion,
   parseMqttSubscriptions,
   parseSocketIoEvents,
   parseWebSocketMessages,
@@ -15,6 +19,7 @@ import {
   type CollectionModel,
   type KeyValue,
   type MultipartFieldModel,
+  type RequestBodyModel,
   type RequestModel,
   type ApiScriptsModel,
 } from '../../api-model';
@@ -339,6 +344,7 @@ function parsePostmanRequest(
     url = mergedUrl;
     params = [];
     const publish = asMap(mqttExtension['publish'] ?? mqttExtension['message']);
+    const will = asMap(mqttExtension['will']);
     const rawBodyText = asString(rawBodyMap['raw']);
     const keepaliveRaw = Number(
       mqttExtension['keepalive'] ?? mqttExtension['keepAlive'] ?? 60,
@@ -371,12 +377,116 @@ function parsePostmanRequest(
         username: asString(mqttExtension['username'] ?? mqttExtension['user']),
         password: asString(mqttExtension['password'] ?? mqttExtension['pass']),
         keepalive,
+        protocolVersion: parseMqttProtocolVersion(
+          mqttExtension['protocolVersion'] ?? mqttExtension['protocol_version'],
+          4,
+        ),
         cleanSession: asBool(
           mqttExtension['cleanSession'] ?? mqttExtension['clean_session'],
           true,
         ),
+        sessionExpiryInterval: Number(
+          mqttExtension['sessionExpiryInterval'] ??
+            mqttExtension['session_expiry_interval'] ??
+            0,
+        ),
+        receiveMaximum: Number(
+          mqttExtension['receiveMaximum'] ??
+            mqttExtension['receive_maximum'] ??
+            65535,
+        ),
+        maximumPacketSize: Number(
+          mqttExtension['maximumPacketSize'] ??
+            mqttExtension['maximum_packet_size'] ??
+            0,
+        ),
+        topicAliasMaximum: Number(
+          mqttExtension['topicAliasMaximum'] ??
+            mqttExtension['topic_alias_maximum'] ??
+            0,
+        ),
+        willEnabled: asBool(
+          mqttExtension['willEnabled'] ??
+            mqttExtension['will_enabled'] ??
+            will['enabled'],
+          asString(
+            mqttExtension['willTopic'] ??
+              mqttExtension['will_topic'] ??
+              will['topic'],
+          ).trim() !== '',
+        ),
+        willTopic: asString(
+          mqttExtension['willTopic'] ??
+            mqttExtension['will_topic'] ??
+            will['topic'],
+        ),
+        willPayload: asString(
+          mqttExtension['willPayload'] ??
+            mqttExtension['will_payload'] ??
+            will['payload'],
+        ),
+        willPayloadEncoding: parseMqttPayloadEncoding(
+          mqttExtension['willPayloadEncoding'] ??
+            mqttExtension['will_payload_encoding'] ??
+            will['payloadEncoding'] ??
+            will['encoding'],
+          'text',
+        ),
+        willQos: Number(
+          mqttExtension['willQos'] ??
+            mqttExtension['will_qos'] ??
+            will['qos'] ??
+            0,
+        ) as RequestBodyModel['mqttWillQos'],
+        willRetain: asBool(
+          mqttExtension['willRetain'] ??
+            mqttExtension['will_retain'] ??
+            will['retain'],
+          false,
+        ),
+        willDelayInterval: Number(
+          mqttExtension['willDelayInterval'] ??
+            mqttExtension['will_delay_interval'] ??
+            will['delayInterval'] ??
+            will['delay_interval'] ??
+            0,
+        ),
+        willMessageExpiryInterval: Number(
+          mqttExtension['willMessageExpiryInterval'] ??
+            mqttExtension['will_message_expiry_interval'] ??
+            will['messageExpiryInterval'] ??
+            will['message_expiry_interval'] ??
+            0,
+        ),
+        willContentType: asString(
+          mqttExtension['willContentType'] ??
+            mqttExtension['will_content_type'] ??
+            will['contentType'] ??
+            will['content_type'],
+        ),
+        willResponseTopic: asString(
+          mqttExtension['willResponseTopic'] ??
+            mqttExtension['will_response_topic'] ??
+            will['responseTopic'] ??
+            will['response_topic'],
+        ),
+        willCorrelationData: asString(
+          mqttExtension['willCorrelationData'] ??
+            mqttExtension['will_correlation_data'] ??
+            will['correlationData'] ??
+            will['correlation_data'],
+        ),
+        willUserProperties: parseKeyValues(
+          mqttExtension['willUserProperties'] ??
+            mqttExtension['will_user_properties'] ??
+            will['userProperties'] ??
+            will['user_properties'],
+        ),
         subscriptions: parseMqttSubscriptions(
           mqttExtension['subscriptions'] ?? mqttExtension['topics'],
+        ),
+        messages: parseMqttMessages(
+          mqttExtension['messages'] ?? mqttExtension['savedMessages'],
         ),
         publishTopic: asString(
           mqttExtension['publishTopic'] ??
@@ -391,12 +501,63 @@ function parsePostmanRequest(
             publish['message'] ??
             (rawBodyText || ''),
         ),
+        publishPayloadEncoding: parseMqttPayloadEncoding(
+          mqttExtension['publishPayloadEncoding'] ??
+            mqttExtension['publish_payload_encoding'] ??
+            publish['payloadEncoding'] ??
+            publish['encoding'],
+          'text',
+        ),
         publishQos,
         publishRetain: asBool(
           mqttExtension['publishRetain'] ??
             mqttExtension['publish_retain'] ??
             publish['retain'],
           false,
+        ),
+        publishContentType: asString(
+          mqttExtension['publishContentType'] ??
+            mqttExtension['publish_content_type'] ??
+            publish['contentType'] ??
+            publish['content_type'],
+        ),
+        publishResponseTopic: asString(
+          mqttExtension['publishResponseTopic'] ??
+            mqttExtension['publish_response_topic'] ??
+            publish['responseTopic'] ??
+            publish['response_topic'],
+        ),
+        publishCorrelationData: asString(
+          mqttExtension['publishCorrelationData'] ??
+            mqttExtension['publish_correlation_data'] ??
+            publish['correlationData'] ??
+            publish['correlation_data'],
+        ),
+        publishMessageExpiryInterval: Number(
+          mqttExtension['publishMessageExpiryInterval'] ??
+            mqttExtension['publish_message_expiry_interval'] ??
+            publish['messageExpiryInterval'] ??
+            publish['message_expiry_interval'] ??
+            0,
+        ),
+        publishTopicAlias: Number(
+          mqttExtension['publishTopicAlias'] ??
+            mqttExtension['publish_topic_alias'] ??
+            publish['topicAlias'] ??
+            publish['topic_alias'] ??
+            0,
+        ),
+        publishPayloadFormatIndicator: asBool(
+          mqttExtension['publishPayloadFormatIndicator'] ??
+            mqttExtension['publish_payload_format_indicator'] ??
+            publish['payloadFormatIndicator'],
+          false,
+        ),
+        publishUserProperties: parseKeyValues(
+          mqttExtension['publishUserProperties'] ??
+            mqttExtension['publish_user_properties'] ??
+            publish['userProperties'] ??
+            publish['user_properties'],
         ),
       }),
       settings,
@@ -1593,17 +1754,53 @@ function exportRequest(request: RequestModel) {
       username: body.mqttUsername,
       password: body.mqttPassword,
       keepalive: body.mqttKeepalive,
+      protocolVersion: body.mqttProtocolVersion,
       cleanSession: body.mqttCleanSession,
+      sessionExpiryInterval: body.mqttSessionExpiryInterval,
+      receiveMaximum: body.mqttReceiveMaximum,
+      maximumPacketSize: body.mqttMaximumPacketSize,
+      topicAliasMaximum: body.mqttTopicAliasMaximum,
+      will: {
+        enabled: body.mqttWillEnabled,
+        topic: body.mqttWillTopic,
+        payload: body.mqttWillPayload,
+        payloadEncoding: body.mqttWillPayloadEncoding,
+        qos: body.mqttWillQos,
+        retain: body.mqttWillRetain,
+        delayInterval: body.mqttWillDelayInterval,
+        messageExpiryInterval: body.mqttWillMessageExpiryInterval,
+        contentType: body.mqttWillContentType,
+        responseTopic: body.mqttWillResponseTopic,
+        correlationData: body.mqttWillCorrelationData,
+        userProperties: body.mqttWillUserProperties.map(keyValueToRaw),
+      },
       subscriptions: body.mqttSubscriptions.map((subscription) => ({
         id: subscription.id,
         topic: subscription.topic,
         qos: subscription.qos,
         enabled: subscription.enabled,
       })),
+      messages: body.mqttMessages.map((message) => ({
+        id: message.id,
+        name: message.name,
+        topic: message.topic,
+        payload: message.payload,
+        payloadEncoding: message.payloadEncoding,
+        qos: message.qos,
+        retain: message.retain,
+      })),
       publishTopic: body.mqttPublishTopic,
       publishPayload: body.mqttPublishPayload,
+      publishPayloadEncoding: body.mqttPublishPayloadEncoding,
       publishQos: body.mqttPublishQos,
       publishRetain: body.mqttPublishRetain,
+      publishContentType: body.mqttPublishContentType,
+      publishResponseTopic: body.mqttPublishResponseTopic,
+      publishCorrelationData: body.mqttPublishCorrelationData,
+      publishMessageExpiryInterval: body.mqttPublishMessageExpiryInterval,
+      publishTopicAlias: body.mqttPublishTopicAlias,
+      publishPayloadFormatIndicator: body.mqttPublishPayloadFormatIndicator,
+      publishUserProperties: body.mqttPublishUserProperties.map(keyValueToRaw),
       timeoutMs: request.settings.timeoutMs,
       verifyTls: request.settings.verifyTls,
     };
