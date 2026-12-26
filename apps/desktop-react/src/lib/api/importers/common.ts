@@ -141,6 +141,7 @@ export function bodyNone(): RequestBodyModel {
     grpcMetadata: '',
     grpcCompression: 'identity',
     grpcTransport: 'auto',
+    grpcTls: true,
     websocketSubprotocols: '',
     websocketMessages: [],
     socketioVersion: 'v4',

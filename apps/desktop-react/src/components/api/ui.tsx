@@ -186,6 +186,7 @@ export const Input = forwardRef<
     disabled?: boolean;
     className?: string;
     onKeyDown?: (event: React.KeyboardEvent<HTMLInputElement>) => void;
+    onBlur?: (event: React.FocusEvent<HTMLInputElement>) => void;
     onContextMenu?: (event: ReactMouseEvent<HTMLInputElement>) => void;
     inputMode?: React.HTMLAttributes<HTMLInputElement>['inputMode'];
     list?: string;
@@ -200,6 +201,7 @@ export const Input = forwardRef<
     disabled,
     className,
     onKeyDown,
+    onBlur,
     onContextMenu,
     inputMode,
     list,
@@ -216,6 +218,7 @@ export const Input = forwardRef<
       inputMode={inputMode}
       onChange={(event) => onChange(event.target.value)}
       onKeyDown={onKeyDown}
+      onBlur={onBlur}
       onContextMenu={onContextMenu}
       placeholder={placeholder}
       spellCheck={false}

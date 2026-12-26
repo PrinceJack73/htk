@@ -4,6 +4,7 @@ import type {
   DaemonState,
   DesktopSettings,
   FileFilter,
+  GrpcReflectionParams,
   HttpRequestParams,
   MqttConnectParams,
   MqttPublishParams,
@@ -32,6 +33,7 @@ import {
   saveTextDialog,
 } from './dialogs';
 import type { HtkGrpcClient } from './grpc';
+import { reflectGrpcServer } from './grpc-reflection';
 import { httpRequest } from './http';
 import {
   OAuthDeepLinkDispatcher,
@@ -306,6 +308,10 @@ export function registerIpc(ctx: IpcContext): void {
   );
   ipcMain.handle('api:sendRequest', (_event, document: string) =>
     grpcClient.sendApiRequest(document),
+  );
+  ipcMain.handle(
+    'api:reflectGrpcSchema',
+    (_event, params: GrpcReflectionParams) => reflectGrpcServer(params),
   );
   ipcMain.handle('api:streamApiRequest', (_event, document: string) =>
     grpcClient.streamApiRequest(document),

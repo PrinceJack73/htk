@@ -6,6 +6,7 @@ import type {
   DaemonState,
   DesktopSettings,
   FileFilter,
+  GrpcReflectionParams,
   HtkBridge,
   HttpRequestParams,
   MqttConnectParams,
@@ -117,6 +118,8 @@ const bridge: HtkBridge = {
       ipcRenderer.invoke('api:deleteCollection', id),
     sendRequest: (document: string) =>
       ipcRenderer.invoke('api:sendRequest', document),
+    reflectGrpcSchema: (params: GrpcReflectionParams) =>
+      ipcRenderer.invoke('api:reflectGrpcSchema', params),
     streamApiRequest: (document: string) =>
       ipcRenderer.invoke('api:streamApiRequest', document),
     bidiApiRequest: (document: string) =>

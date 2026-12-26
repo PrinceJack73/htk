@@ -121,6 +121,8 @@ export interface RequestBodyModel {
   grpcMetadata: string;
   grpcCompression: string;
   grpcTransport: string;
+  /** TLS toggle for gRPC targets (reflection; bare host:port targets). */
+  grpcTls: boolean;
   /** Comma or newline separated Sec-WebSocket-Protocol offers. */
   websocketSubprotocols: string;
   /** Saved outgoing WebSocket message presets persisted with the request. */
@@ -1933,6 +1935,7 @@ export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyMo
     grpcMetadata: str(raw.grpc_metadata),
     grpcCompression: str(raw.grpc_compression, 'identity') || 'identity',
     grpcTransport: str(raw.grpc_transport, 'auto') || 'auto',
+    grpcTls: bool(raw.grpc_tls ?? raw.grpcTls, true),
     websocketSubprotocols: parseWebSocketSubprotocols(
       raw.websocket_subprotocols ?? raw.websocketSubprotocols,
     ),
@@ -2010,6 +2013,7 @@ function bodyToRaw(body: RequestBodyModel, previous: unknown): JsonMap {
   delete prev['grpc_metadata'];
   delete prev['grpc_compression'];
   delete prev['grpc_transport'];
+  delete prev['grpc_tls'];
   delete prev['websocket_subprotocols'];
   delete prev['websocket_messages'];
   delete prev['socketio_version'];
@@ -2085,6 +2089,7 @@ function bodyToRaw(body: RequestBodyModel, previous: unknown): JsonMap {
       grpc_metadata: body.grpcMetadata,
       grpc_compression: body.grpcCompression,
       grpc_transport: body.grpcTransport,
+      grpc_tls: body.grpcTls,
     };
   }
   if (body.mode === 'multipart') {
@@ -2822,6 +2827,7 @@ export function makeNewRequest(
       grpcMetadata: '',
       grpcCompression: 'identity',
       grpcTransport: 'auto',
+      grpcTls: true,
       websocketSubprotocols: '',
       websocketMessages: [],
       socketioVersion: 'v4',

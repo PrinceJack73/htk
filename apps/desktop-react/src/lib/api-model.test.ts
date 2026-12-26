@@ -314,6 +314,7 @@ describe('api model', () => {
     expect(request.body.mode).toBe('grpc');
     expect(request.body.grpcMode).toBe('unary');
     expect(request.body.grpcCompression).toBe('identity');
+    expect(request.body.grpcTls).toBe(true);
 
     const edited = updateRequest(added.collection, request.id, (current) => ({
       ...current,
@@ -328,6 +329,7 @@ describe('api model', () => {
         grpcMetadata: 'x-tenant: demo',
         grpcCompression: 'gzip',
         grpcTransport: 'h2',
+        grpcTls: false,
       },
     }));
     const doc = collectionToDocument(edited);
@@ -341,6 +343,7 @@ describe('api model', () => {
       grpc_metadata: 'x-tenant: demo',
       grpc_compression: 'gzip',
       grpc_transport: 'h2',
+      grpc_tls: false,
     });
     const rebuilt = parseCollection(doc);
     const stored = findRequest(rebuilt, request.id)!;
@@ -353,6 +356,7 @@ describe('api model', () => {
       grpcMetadata: 'x-tenant: demo',
       grpcCompression: 'gzip',
       grpcTransport: 'h2',
+      grpcTls: false,
     });
     expect(stored.body.grpcSchemaText).toContain('message HelloRequest');
   });

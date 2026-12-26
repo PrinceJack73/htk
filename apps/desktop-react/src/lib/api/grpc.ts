@@ -3,6 +3,10 @@
  * JSON<->wire encoding/decoding, gRPC frame codec, compression helpers and
  * stream request document builders.
  */
+import type {
+  GrpcReflectedMethod,
+  GrpcReflectedService,
+} from '@shared/grpc-reflection';
 import { base64ToBytes, bytesToBase64, utf8ToBase64 } from './encoding';
 
 export class ProtoSchemaException extends Error {
@@ -53,6 +57,7 @@ export interface ProtoSchema {
   package: string;
   messages: Record<string, ProtoMessage>;
   enums: Record<string, ProtoEnum>;
+  services: GrpcReflectedService[];
   userMessages: ProtoMessage[];
   userEnums: ProtoEnum[];
   message(name: string): ProtoMessage | null;
@@ -210,6 +215,7 @@ export function parseProtoSchema(source: string): ProtoSchema {
   let packageName = '';
   const messages: Record<string, ProtoMessage> = {};
   const enums: Record<string, ProtoEnum> = {};
+  const services: GrpcReflectedService[] = [];
   const peek = () => (index < tokens.length ? tokens[index] : '');
   const next = () => (index < tokens.length ? tokens[index++] : '');
   const done = () => index >= tokens.length;
@@ -230,7 +236,7 @@ export function parseProtoSchema(source: string): ProtoSchema {
   };
   const skipBlock = () => {
     skipUntil('{');
-    let depth = 0;
+    let depth = 1;
     while (!done()) {
       const token = next();
       if (token === '{') depth++;
@@ -239,6 +245,10 @@ export function parseProtoSchema(source: string): ProtoSchema {
         if (depth <= 0) return;
       }
     }
+  };
+  const cleanTypeName = (value: string): string => {
+    const text = value.trim();
+    return text.startsWith('.') ? text.slice(1) : text;
   };
   const parseField = (message: ProtoMessage, scope: string) => {
     let repeated = false;
@@ -358,6 +368,58 @@ export function parseProtoSchema(source: string): ProtoSchema {
     };
     parseBody(message);
   };
+  const parseService = (scope: string) => {
+    const name = next();
+    if (!name) return;
+    const full = scope ? `${scope}.${name}` : name;
+    const service: GrpcReflectedService = { name: full, methods: [] };
+    if (peek() === '{') next();
+    while (!done() && peek() !== '}') {
+      const token = peek();
+      if (token === 'rpc') {
+        next();
+        const methodName = next();
+        if (!methodName) {
+          skipUntil(';');
+          continue;
+        }
+        if (peek() === '(') next();
+        let clientStreaming = false;
+        if (peek() === 'stream') {
+          clientStreaming = true;
+          next();
+        }
+        const inputType = cleanTypeName(next());
+        if (peek() === ')') next();
+        if (peek() === 'returns') next();
+        if (peek() === '(') next();
+        let serverStreaming = false;
+        if (peek() === 'stream') {
+          serverStreaming = true;
+          next();
+        }
+        const outputType = cleanTypeName(next());
+        if (peek() === ')') next();
+        service.methods.push({
+          name: methodName,
+          inputType,
+          outputType,
+          clientStreaming,
+          serverStreaming,
+        });
+        if (peek() === '{') skipBlock();
+        else skipUntil(';');
+      } else if (token === 'option' || token === 'reserved') {
+        skipUntil(';');
+      } else if (token === ';') {
+        next();
+      } else {
+        next();
+      }
+    }
+    if (peek() === '}') next();
+    services.push(service);
+  };
   while (!done()) {
     const token = peek();
     if (token === 'package') {
@@ -370,7 +432,10 @@ export function parseProtoSchema(source: string): ProtoSchema {
     } else if (token === 'enum') {
       next();
       parseEnum(packageName);
-    } else if (token === 'service' || token === 'extend') {
+    } else if (token === 'service') {
+      next();
+      parseService(packageName);
+    } else if (token === 'extend') {
       skipBlock();
     } else {
       next();
@@ -384,6 +449,7 @@ export function parseProtoSchema(source: string): ProtoSchema {
     package: packageName,
     messages: allMessages,
     enums,
+    services,
     userMessages: Object.values(messages).filter(
       (message) => !message.fullName.startsWith('google.protobuf.'),
     ),
@@ -1163,10 +1229,211 @@ export function decodeGrpcMessage(value: string): string {
   }
 }
 
+export function parseGrpcMetadata(text: string): Record<string, string> {
+  const metadata: Record<string, string> = {};
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const colon = trimmed.indexOf(':');
+    if (colon <= 0) {
+      throw new Error('Metadata lines must be "key: value".');
+    }
+    metadata[trimmed.slice(0, colon).trim()] = trimmed.slice(colon + 1).trim();
+  }
+  return metadata;
+}
+
+export type GrpcMethodMode = 'unary' | 'serverStreaming' | 'clientStreaming' | 'bidi';
+
+export function grpcModeForMethod(
+  method: Pick<GrpcReflectedMethod, 'clientStreaming' | 'serverStreaming'>,
+): GrpcMethodMode {
+  if (method.clientStreaming && method.serverStreaming) return 'bidi';
+  if (method.clientStreaming) return 'clientStreaming';
+  if (method.serverStreaming) return 'serverStreaming';
+  return 'unary';
+}
+
+/** Replace the method path of a gRPC target, keeping its host and scheme. */
+export function grpcMethodUrl(
+  currentUrl: string,
+  serviceName: string,
+  methodName: string,
+  options?: { secure?: boolean },
+): string {
+  const suffix = `${serviceName}/${methodName}`.replace(/^\/+/, '');
+  const trimmed = currentUrl.trim();
+  if (!trimmed) return '';
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/?#]+)/.exec(trimmed);
+  if (schemeMatch) {
+    return `${schemeMatch[1]}${schemeMatch[2]}/${suffix}`;
+  }
+  if (trimmed.startsWith('{{')) {
+    const close = trimmed.indexOf('}}');
+    if (close > 0) {
+      const authority = trimmed.slice(0, close + 2);
+      const rest = trimmed.slice(close + 2);
+      if (rest.startsWith('/') || !rest) {
+        return `${authority}/${suffix}`;
+      }
+    }
+  }
+  const clean = trimmed.split(/[?#]/)[0];
+  const slash = clean.indexOf('/');
+  const authority = slash >= 0 ? clean.slice(0, slash) : clean;
+  if (!authority) return '';
+  const scheme = options?.secure === false ? 'http' : 'https';
+  return `${scheme}://${authority.replace(/\/+$/, '')}/${suffix}`;
+}
+
+/** Extract the trailing `/package.Service/Method` pair from a gRPC URL. */
+export function grpcMethodPathFromUrl(
+  url: string,
+): { service: string; method: string } | null {
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  let pathname = '';
+  try {
+    pathname = new URL(trimmed).pathname;
+  } catch {
+    const clean = trimmed.split(/[?#]/)[0];
+    const scheme = clean.indexOf('://');
+    const start = clean.indexOf('/', scheme >= 0 ? scheme + 3 : 0);
+    if (start < 0) return null;
+    pathname = clean.slice(start);
+  }
+  const parts = pathname
+    .split('/')
+    .filter(Boolean)
+    .map((part) => {
+      try {
+        return decodeURIComponent(part);
+      } catch {
+        return part;
+      }
+    });
+  if (parts.length < 2) return null;
+  return {
+    service: parts[parts.length - 2],
+    method: parts[parts.length - 1],
+  };
+}
+
+export interface GrpcStatusDetail {
+  typeUrl: string;
+  valueBase64: string;
+}
+
+export interface GrpcStatusDetails {
+  code: number | null;
+  message: string;
+  details: GrpcStatusDetail[];
+}
+
 export interface GrpcStatusInfo {
   code: number | null;
+  codeName: string | null;
   message: string | null;
   detailsRaw: Uint8Array | null;
+  details: GrpcStatusDetails | null;
+}
+
+export const GRPC_STATUS_NAMES: Record<number, string> = {
+  0: 'OK',
+  1: 'CANCELLED',
+  2: 'UNKNOWN',
+  3: 'INVALID_ARGUMENT',
+  4: 'DEADLINE_EXCEEDED',
+  5: 'NOT_FOUND',
+  6: 'ALREADY_EXISTS',
+  7: 'PERMISSION_DENIED',
+  8: 'RESOURCE_EXHAUSTED',
+  9: 'FAILED_PRECONDITION',
+  10: 'ABORTED',
+  11: 'OUT_OF_RANGE',
+  12: 'UNIMPLEMENTED',
+  13: 'INTERNAL',
+  14: 'UNAVAILABLE',
+  15: 'DATA_LOSS',
+  16: 'UNAUTHENTICATED',
+};
+
+export function grpcStatusName(code: number | null): string | null {
+  return code != null ? GRPC_STATUS_NAMES[code] ?? 'UNKNOWN' : null;
+}
+
+function readLengthDelimited(reader: Reader): Uint8Array | null {
+  const lengthBig = reader.readVarint();
+  if (lengthBig == null) return null;
+  const length = Number(lengthBig);
+  if (!Number.isFinite(length) || length < 0) return null;
+  return reader.readBytes(length);
+}
+
+function decodeStatusDetailAny(bytes: Uint8Array): GrpcStatusDetail | null {
+  const reader = new Reader(bytes);
+  let typeUrl = '';
+  let value: Uint8Array = new Uint8Array();
+  try {
+    while (!reader.done) {
+      const tagBig = reader.readVarint();
+      if (tagBig == null) return null;
+      const tag = Number(tagBig);
+      const number = tag >> 3;
+      const wire = tag & 7;
+      if (wire === 2) {
+        const data = readLengthDelimited(reader);
+        if (data == null) return null;
+        if (number === 1) {
+          typeUrl = new TextDecoder('utf-8', { fatal: false }).decode(data);
+        } else if (number === 2) {
+          value = data;
+        }
+      } else {
+        skipUnknown(reader, wire);
+      }
+    }
+  } catch {
+    return null;
+  }
+  return { typeUrl, valueBase64: bytesToBase64(value) };
+}
+
+function decodeGrpcStatusDetails(bytes: Uint8Array): GrpcStatusDetails {
+  const reader = new Reader(bytes);
+  let code: number | null = null;
+  let message = '';
+  const details: GrpcStatusDetail[] = [];
+  try {
+    while (!reader.done) {
+      const tagBig = reader.readVarint();
+      if (tagBig == null) break;
+      const tag = Number(tagBig);
+      const number = tag >> 3;
+      const wire = tag & 7;
+      if (number === 1 && wire === 0) {
+        const raw = reader.readVarint();
+        if (raw != null) {
+          const low = Number(raw & 0xffffffffn);
+          code = low >= 0x80000000 ? low - 0x100000000 : low;
+        }
+      } else if (number === 2 && wire === 2) {
+        const data = readLengthDelimited(reader);
+        if (data) message = new TextDecoder('utf-8', { fatal: false }).decode(data);
+      } else if (number === 3 && wire === 2) {
+        const data = readLengthDelimited(reader);
+        if (data) {
+          const detail = decodeStatusDetailAny(data);
+          if (detail) details.push(detail);
+        }
+      } else {
+        skipUnknown(reader, wire);
+      }
+    }
+  } catch {
+    // Keep whatever was decoded before the malformed tail.
+  }
+  return { code, message, details };
 }
 
 export function parseGrpcStatus(
@@ -1181,14 +1448,45 @@ export function parseGrpcStatus(
   const code = parsed != null && Number.isFinite(parsed) ? parsed : null;
   const message = rawMessage == null ? null : decodeGrpcMessage(rawMessage);
   let detailsRaw: Uint8Array | null = null;
+  let details: GrpcStatusDetails | null = null;
   if (rawDetails) {
     try {
       detailsRaw = base64ToBytes(rawDetails.trim());
+      details = decodeGrpcStatusDetails(detailsRaw);
     } catch {
       detailsRaw = null;
     }
   }
-  return { code, message, detailsRaw };
+  return {
+    code,
+    codeName: grpcStatusName(code),
+    message,
+    detailsRaw,
+    details,
+  };
+}
+
+/** Decode a google.rpc.Status detail Any when the loaded schema knows its type. */
+export function decodeGrpcStatusDetail(
+  schema: ProtoSchema | null,
+  detail: GrpcStatusDetail,
+): { typeName: string; decoded: string | null } {
+  const typeName = detail.typeUrl.includes('/')
+    ? detail.typeUrl.slice(detail.typeUrl.lastIndexOf('/') + 1)
+    : detail.typeUrl;
+  if (!schema || !typeName) return { typeName, decoded: null };
+  const message = schema.message(typeName);
+  if (!message) return { typeName, decoded: null };
+  try {
+    const value = decodeMessage(
+      schema,
+      message.fullName,
+      base64ToBytes(detail.valueBase64),
+    );
+    return { typeName, decoded: JSON.stringify(value, null, 2) };
+  } catch {
+    return { typeName, decoded: null };
+  }
 }
 
 function grpcBaseHeaders(
