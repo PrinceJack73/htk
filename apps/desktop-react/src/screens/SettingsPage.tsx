@@ -48,6 +48,7 @@ import {
   type AccentColor,
 } from '@/lib/accent';
 import { cn } from '@/lib/utils';
+import { APP_VERSION } from '@/lib/app-version';
 
 export { DevicesPage, SystemPage };
 
@@ -723,7 +724,10 @@ export function SettingsPage({
       <div className="min-h-0 flex-1 overflow-auto">
         <div className="mx-auto w-full max-w-[860px] space-y-3 p-4">
           <SectionCard title="About">
-            <Row label="App" value={info ? `${info.name} ${info.version}` : ''} />
+            <Row
+              label="App"
+              value={info ? `${info.name} ${info.version}` : `HTK ${APP_VERSION}`}
+            />
             <Row
               label="Daemon version"
               value={

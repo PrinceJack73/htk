@@ -117,7 +117,7 @@ export function ProtoSchemaDialog({
   return (
     <CaptureDialog
       title="Proto schema"
-      subtitle="Paste or open a .proto file to decode protobuf wire fields and gRPC messages with field names and types. Live gRPC reflection is not included in the React preview."
+      subtitle="Paste or open a .proto file to decode protobuf wire fields and gRPC messages with field names and types. Live gRPC server reflection is not implemented yet."
       icon={<Braces size={16} />}
       onClose={onClose}
       className="w-[900px]"

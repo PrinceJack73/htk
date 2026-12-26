@@ -1103,7 +1103,7 @@ export default function App() {
             </span>
           ) : null}
           <span className="ml-auto">
-            {appInfo ? `HTK ${appInfo.version} · React preview` : 'React preview'}
+            {appInfo ? `${appInfo.name} ${appInfo.version}` : 'HTK'}
           </span>
         </footer>
         <CommandPalette

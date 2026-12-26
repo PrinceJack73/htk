@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { APP_VERSION } from './app-version';
 import type {
   ApiCollectionDocument,
   ApiHistoryEntry,
@@ -2555,7 +2556,7 @@ export function useApiWorkspace(connected: boolean) {
           'There are no collections to export from this workspace.',
         );
       }
-      let appVersion = '0.1.0';
+      let appVersion = APP_VERSION;
       try {
         if (typeof window.htk.app?.info === 'function') {
           appVersion = (await window.htk.app.info()).version || appVersion;
@@ -2599,7 +2600,7 @@ export function useApiWorkspace(connected: boolean) {
           'There are no collections to export from this workspace.',
         );
       }
-      let appVersion = '0.1.0';
+      let appVersion = APP_VERSION;
       try {
         if (typeof window.htk.app?.info === 'function') {
           appVersion = (await window.htk.app.info()).version || appVersion;
