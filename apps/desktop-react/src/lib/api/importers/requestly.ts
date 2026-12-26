@@ -42,6 +42,12 @@ import { applyImportedCollectionScriptTrust } from '../scripts';
 export const DEFAULT_REQUESTLY_COLLECTION_NAME = 'Imported Requestly collections';
 const MAX_RECORDS = 5000;
 const MAX_REQUESTS = 5000;
+const MAX_PACKAGES = 200;
+const MAX_PACKAGE_SOURCE_CHARS = 256 * 1024;
+const MAX_TOTAL_PACKAGE_SOURCE_CHARS = 2 * 1024 * 1024;
+const REQUESTLY_PACKAGE_PRELUDE_MARKER = '/* htk:requestly-packages */';
+const REQUESTLY_PACKAGE_REQUIRE_CALL =
+  /(^|[^A-Za-z0-9_$.])require\s*\(\s*(?:(['"])([^'"\\\r\n]+)\2|`([^`$\\\r\n]*)`)\s*\)/g;
 
 export interface RequestlyImportResult {
   collections: CollectionModel[];
@@ -1046,6 +1052,404 @@ function parseRequestlyEnvironment(
   return environment;
 }
 
+
+interface RequestlyPackageRecord {
+  id?: string;
+  name: string;
+  content: string;
+}
+
+function normalizeRequestlyPackageId(raw: string): string {
+  let name = raw.trim();
+  if (name.startsWith('./')) name = name.slice(2);
+  return name.replace(/\.(?:c|m)?js$/i, '');
+}
+
+function validRequestlyPackageName(name: string): boolean {
+  return (
+    name.length > 0 &&
+    name.length <= 100 &&
+    name === name.trim() &&
+    name !== '.' &&
+    name !== '..' &&
+    !/[/\\\u0000-\u001f\u007f]/.test(name)
+  );
+}
+
+function firstPackageString(
+  map: Record<string, any>,
+  keys: string[],
+): string | null {
+  for (const key of keys) {
+    const value = map[key];
+    if (typeof value === 'string') return value;
+    if (Array.isArray(value) && value.every((entry) => typeof entry === 'string')) {
+      return value.join('\n');
+    }
+  }
+  return null;
+}
+
+function packageContentFromFiles(
+  raw: unknown,
+  packageName: string,
+): string | null {
+  type PackageFile = { path: string; content: string };
+  const files: PackageFile[] = [];
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (typeof entry === 'string') {
+        files.push({ path: '', content: entry });
+        continue;
+      }
+      const file = asMap(entry);
+      if (Object.keys(file).length === 0) continue;
+      const path = stringify(file['path'] ?? file['name'] ?? file['filename']).trim();
+      const content = firstPackageString(file, [
+        'content',
+        'source',
+        'code',
+        'text',
+        'body',
+        'value',
+      ]);
+      if (content != null) files.push({ path, content });
+    }
+  } else if (raw && typeof raw === 'object') {
+    for (const [rawPath, entry] of Object.entries(asMap(raw))) {
+      const path = rawPath.trim();
+      if (typeof entry === 'string') {
+        files.push({ path, content: entry });
+        continue;
+      }
+      const file = asMap(entry);
+      const content = firstPackageString(file, [
+        'content',
+        'source',
+        'code',
+        'text',
+        'body',
+        'value',
+      ]);
+      if (content != null) files.push({ path, content });
+    }
+  }
+  if (files.length === 0) return null;
+  const baseName = normalizeRequestlyPackageId(packageName);
+  const exact = files.find((file) => {
+    const segments = file.path.split(/[/\\]/).filter(Boolean);
+    const fileName = (segments[segments.length - 1] ?? '').toLowerCase();
+    return (
+      fileName === `${baseName.toLowerCase()}.js` ||
+      fileName === `${baseName.toLowerCase()}.cjs` ||
+      fileName === `${baseName.toLowerCase()}.mjs`
+    );
+  });
+  if (exact) return exact.content;
+  const js = files.find((file) => /\.(?:c|m)?js$/i.test(file.path));
+  if (js) return js.content;
+  return files[0].content;
+}
+
+function packageContentFromEntry(entry: Record<string, any>, name: string): string | null {
+  const direct = firstPackageString(entry, [
+    'content',
+    'code',
+    'source',
+    'script',
+    'body',
+    'text',
+    'js',
+    'value',
+  ]);
+  if (direct != null) return direct;
+  const data = asMap(entry['data']);
+  if (Object.keys(data).length > 0) {
+    const nested = firstPackageString(data, [
+      'content',
+      'code',
+      'source',
+      'script',
+      'body',
+      'text',
+      'js',
+      'value',
+    ]);
+    if (nested != null) return nested;
+    if (data['files'] != null) {
+      const fromDataFiles = packageContentFromFiles(data['files'], name);
+      if (fromDataFiles != null) return fromDataFiles;
+    }
+  }
+  if (entry['files'] != null) {
+    const fromFiles = packageContentFromFiles(entry['files'], name);
+    if (fromFiles != null) return fromFiles;
+  }
+  return null;
+}
+
+function parseRequestlyPackages(raw: unknown, warnings: string[]): RequestlyPackageRecord[] {
+  if (raw == null) return [];
+  const entries: { entry: unknown; fallbackName: string }[] = [];
+  if (Array.isArray(raw)) {
+    for (const entry of raw) entries.push({ entry, fallbackName: '' });
+  } else if (typeof raw === 'object') {
+    for (const [key, entry] of Object.entries(asMap(raw))) {
+      entries.push({ entry, fallbackName: key });
+    }
+  } else {
+    warnings.push('Skipped malformed Requestly packages.');
+    return [];
+  }
+  let sourceEntries = entries;
+  if (sourceEntries.length > MAX_PACKAGES) {
+    warnings.push(
+      `Requestly export contained ${sourceEntries.length} packages; only the first ${MAX_PACKAGES} were imported.`,
+    );
+    sourceEntries = sourceEntries.slice(0, MAX_PACKAGES);
+  }
+  const packages: RequestlyPackageRecord[] = [];
+  const seen = new Set<string>();
+  let totalChars = 0;
+  for (const { entry, fallbackName } of sourceEntries) {
+    let name = fallbackName.trim();
+    let content: string | null = null;
+    let id = '';
+    if (typeof entry === 'string') {
+      content = entry;
+    } else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      const map = asMap(entry);
+      const metadata = asMap(map['metadata']);
+      name = stringify(
+        map['name'] ?? map['packageName'] ?? metadata['name'] ?? name,
+      ).trim();
+      id = stringify(map['id'] ?? metadata['id']).trim();
+      content = packageContentFromEntry(map, name);
+    } else {
+      warnings.push('Skipped a malformed Requestly package entry.');
+      continue;
+    }
+    if (!name) {
+      warnings.push('Skipped a Requestly package without a name.');
+      continue;
+    }
+    if (!validRequestlyPackageName(name)) {
+      warnings.push(
+        `Skipped Requestly custom package "${name}": package names must be 1-100 characters without path separators or control characters.`,
+      );
+      continue;
+    }
+    if (content == null) {
+      warnings.push(
+        `Skipped Requestly custom package "${name}": no JavaScript module source was found.`,
+      );
+      continue;
+    }
+    const key = normalizeRequestlyPackageId(name);
+    if (seen.has(key)) {
+      warnings.push(`Skipped duplicate Requestly custom package "${name}".`);
+      continue;
+    }
+    if (content.length > MAX_PACKAGE_SOURCE_CHARS) {
+      warnings.push(
+        `Skipped Requestly custom package "${name}": source exceeds the ${Math.round(MAX_PACKAGE_SOURCE_CHARS / 1024)} KiB import limit.`,
+      );
+      continue;
+    }
+    if (totalChars + content.length > MAX_TOTAL_PACKAGE_SOURCE_CHARS) {
+      warnings.push(
+        `Skipped Requestly custom package "${name}": total package source exceeds the ${Math.round(MAX_TOTAL_PACKAGE_SOURCE_CHARS / (1024 * 1024))} MiB import limit.`,
+      );
+      continue;
+    }
+    seen.add(key);
+    totalChars += content.length;
+    packages.push({ ...(id ? { id } : {}), name, content });
+  }
+  return packages;
+}
+
+function requestlyPackageRequires(source: string): string[] {
+  const ids: string[] = [];
+  REQUESTLY_PACKAGE_REQUIRE_CALL.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = REQUESTLY_PACKAGE_REQUIRE_CALL.exec(source)) !== null) {
+    const rawId = (match[3] ?? match[4] ?? '').trim();
+    if (rawId) ids.push(rawId);
+  }
+  return ids;
+}
+
+function buildRequestlyPackageRuntime(
+  keys: string[],
+  packageMap: Map<string, RequestlyPackageRecord>,
+): string {
+  const modules = keys
+    .map((key) => {
+      const pkg = packageMap.get(key);
+      if (!pkg) return '';
+      return `    ${JSON.stringify(key)}: function (module, exports, require) {\n${pkg.content}\n    }`;
+    })
+    .filter(Boolean)
+    .join(',\n');
+  return [
+    REQUESTLY_PACKAGE_PRELUDE_MARKER,
+    '// Inlined from Requestly custom packages so require() works inside HTK API scripts.',
+    'const __htkRequestlyRequire = (() => {',
+    '  const __modules = {',
+    modules,
+    '  };',
+    '  const __cache = {};',
+    '  const __normalize = (id) => String(id || "").trim().replace(/^\\.\\//, "").replace(/\\.(?:c|m)?js$/i, "");',
+    '  const __load = (id) => {',
+    '    const key = __normalize(id);',
+    '    if (!Object.prototype.hasOwnProperty.call(__modules, key)) {',
+    '      throw new Error("Cannot find package \'" + id + "\'");',
+    '    }',
+    '    if (Object.prototype.hasOwnProperty.call(__cache, key)) return __cache[key].exports;',
+    '    const module = { id: key, exports: {} };',
+    '    __cache[key] = module;',
+    '    try {',
+    '      __modules[key].call(module.exports, module, module.exports, __load);',
+    '    } catch (error) {',
+    '      delete __cache[key];',
+    '      throw error;',
+    '    }',
+    '    return module.exports;',
+    '  };',
+    '  return __load;',
+    '})();',
+  ].join('\n');
+}
+
+function applyRequestlyPackagesToScript(
+  source: string,
+  label: string,
+  packageMap: Map<string, RequestlyPackageRecord>,
+  warnings: string[],
+  warningKeys: Set<string>,
+  usedPackages: Set<string>,
+): string {
+  if (!source.trim() || packageMap.size === 0) return source;
+  const scriptUsed = new Set<string>();
+  const unresolved = new Set<string>();
+  REQUESTLY_PACKAGE_REQUIRE_CALL.lastIndex = 0;
+  const rewritten = source.replace(
+    REQUESTLY_PACKAGE_REQUIRE_CALL,
+    (match, lead: string, _quote: string, quoted: string | undefined, template: string | undefined) => {
+      const rawId = (quoted ?? template ?? '').trim();
+      if (!rawId) return match;
+      const key = normalizeRequestlyPackageId(rawId);
+      if (!packageMap.has(key)) {
+        unresolved.add(rawId);
+        return match;
+      }
+      scriptUsed.add(key);
+      usedPackages.add(key);
+      return `${lead}__htkRequestlyRequire(${JSON.stringify(key)})`;
+    },
+  );
+  for (const rawId of unresolved) {
+    const message = `Requestly script (${label}) calls require("${rawId}"), which is not available in HTK API scripts.`;
+    if (!warningKeys.has(message)) {
+      warningKeys.add(message);
+      warnings.push(message);
+    }
+  }
+  if (scriptUsed.size === 0) return source;
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const queue = [...scriptUsed];
+  while (queue.length > 0) {
+    const key = queue.shift()!;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const pkg = packageMap.get(key);
+    if (!pkg) continue;
+    ordered.push(key);
+    for (const rawDep of requestlyPackageRequires(pkg.content)) {
+      const depKey = normalizeRequestlyPackageId(rawDep);
+      if (packageMap.has(depKey)) {
+        if (!seen.has(depKey)) queue.push(depKey);
+      } else {
+        const message = `Requestly custom package "${pkg.name}" requires "${rawDep}", which is not available in HTK API scripts.`;
+        if (!warningKeys.has(message)) {
+          warningKeys.add(message);
+          warnings.push(message);
+        }
+      }
+    }
+  }
+  return `${buildRequestlyPackageRuntime(ordered, packageMap)}\n\n${rewritten}`;
+}
+
+function applyRequestlyPackagesToScripts(
+  scripts: ApiScriptsModel,
+  label: string,
+  packageMap: Map<string, RequestlyPackageRecord>,
+  warnings: string[],
+  warningKeys: Set<string>,
+  usedPackages: Set<string>,
+): ApiScriptsModel {
+  return {
+    preRequest: applyRequestlyPackagesToScript(
+      scripts.preRequest,
+      `${label} pre-request script`,
+      packageMap,
+      warnings,
+      warningKeys,
+      usedPackages,
+    ),
+    postResponse: applyRequestlyPackagesToScript(
+      scripts.postResponse,
+      `${label} post-response script`,
+      packageMap,
+      warnings,
+      warningKeys,
+      usedPackages,
+    ),
+  };
+}
+
+function applyRequestlyPackagesToItems(
+  items: ApiItemModel[],
+  collectionName: string,
+  packageMap: Map<string, RequestlyPackageRecord>,
+  warnings: string[],
+  warningKeys: Set<string>,
+  usedPackages: Set<string>,
+): void {
+  for (const item of items) {
+    if (item.kind === 'folder') {
+      item.scripts = applyRequestlyPackagesToScripts(
+        item.scripts,
+        `folder "${item.name}" in "${collectionName}"`,
+        packageMap,
+        warnings,
+        warningKeys,
+        usedPackages,
+      );
+      applyRequestlyPackagesToItems(
+        item.items,
+        collectionName,
+        packageMap,
+        warnings,
+        warningKeys,
+        usedPackages,
+      );
+    } else {
+      item.scripts = applyRequestlyPackagesToScripts(
+        item.scripts,
+        `request "${item.name}" in "${collectionName}"`,
+        packageMap,
+        warnings,
+        warningKeys,
+        usedPackages,
+      );
+    }
+  }
+}
+
 export function importRequestly(
   document: string,
   options?: { fallbackName?: string; trustScripts?: boolean },
@@ -1107,13 +1511,15 @@ export function importRequestly(
     throw new Error('Requestly export is missing a records list.');
   }
   if (rawRecords.length === 0) {
-    const rawEnvironmentEntries = root['environments'];
-    const hasEnvironmentEntries = Array.isArray(rawEnvironmentEntries)
-      ? rawEnvironmentEntries.length > 0
-      : rawEnvironmentEntries != null &&
-        typeof rawEnvironmentEntries === 'object' &&
-        Object.keys(asMap(rawEnvironmentEntries)).length > 0;
-    if (!hasEnvironmentEntries) {
+    const hasObjectOrArrayEntries = (raw: unknown): boolean =>
+      Array.isArray(raw)
+        ? raw.length > 0
+        : raw != null &&
+          typeof raw === 'object' &&
+          Object.keys(asMap(raw)).length > 0;
+    const hasEnvironmentEntries = hasObjectOrArrayEntries(root['environments']);
+    const hasPackageEntries = hasObjectOrArrayEntries(root['packages']);
+    if (!hasEnvironmentEntries && !hasPackageEntries) {
       throw new Error('The Requestly export contains no records to import.');
     }
   }
@@ -1161,6 +1567,11 @@ export function importRequestly(
     }
   } else if (rawEnvironments != null) {
     warnings.push('Skipped malformed Requestly environments.');
+  }
+  const packages = parseRequestlyPackages(root['packages'], warnings);
+  const packageMap = new Map<string, RequestlyPackageRecord>();
+  for (const pkg of packages) {
+    packageMap.set(normalizeRequestlyPackageId(pkg.name), pkg);
   }
   let exampleCount = 0;
   const nodesByKey: Record<string, CollectionNode> = {};
@@ -1355,23 +1766,68 @@ export function importRequestly(
       }),
     );
   }
+  if (packages.length > 0) {
+    const packageSnapshot = packages.map((pkg) => ({
+      ...(pkg.id ? { id: pkg.id } : {}),
+      name: pkg.name,
+      content: pkg.content,
+    }));
+    for (const collection of collections) {
+      collection.raw = {
+        ...collection.raw,
+        _requestly_packages: packageSnapshot,
+      };
+    }
+  }
+  const usedPackages = new Set<string>();
+  const packageWarningKeys = new Set<string>();
+  for (const collection of collections) {
+    collection.scripts = applyRequestlyPackagesToScripts(
+      collection.scripts,
+      `collection "${collection.name}"`,
+      packageMap,
+      warnings,
+      packageWarningKeys,
+      usedPackages,
+    );
+    applyRequestlyPackagesToItems(
+      collection.items,
+      collection.name,
+      packageMap,
+      warnings,
+      packageWarningKeys,
+      usedPackages,
+    );
+  }
+  for (const pkg of packages) {
+    const key = normalizeRequestlyPackageId(pkg.name);
+    if (usedPackages.has(key)) continue;
+    warnings.push(
+      `Requestly custom package "${pkg.name}" was not required by any imported script; HTK has no standalone package library, so its source was preserved only in collection metadata and is not re-exported to Requestly.`,
+    );
+  }
+  if (collections.length === 0 && environments.length === 0 && packages.length > 0) {
+    const packageOnly = makeImportedCollection(
+      (options?.fallbackName ?? '').trim() || 'Imported Requestly packages',
+      [],
+      { auth: makeAuth({ type: 'inherit' }) },
+    );
+    packageOnly.raw = {
+      ...packageOnly.raw,
+      _requestly_packages: packages.map((pkg) => ({
+        ...(pkg.id ? { id: pkg.id } : {}),
+        name: pkg.name,
+        content: pkg.content,
+      })),
+    };
+    collections.push(packageOnly);
+  }
   if (exampleCount) {
     warnings.push(`${exampleCount} saved Requestly examples were skipped.`);
   }
   for (const [label, count] of Object.entries(unsupportedTypes)) {
     warnings.push(
       `${count} Requestly ${label} ${count === 1 ? 'request was' : 'requests were'} skipped: only HTTP, GraphQL and WebSocket requests are supported.`,
-    );
-  }
-  const packages = root['packages'];
-  const packageCount = Array.isArray(packages)
-    ? packages.length
-    : packages && typeof packages === 'object'
-      ? Object.keys(asMap(packages)).length
-      : 0;
-  if (packageCount > 0) {
-    warnings.push(
-      `${packageCount} Requestly package${packageCount === 1 ? ' was' : 's were'} not imported: custom script packages are not supported by the script runtime.`,
     );
   }
   if (malformedRecords) {
@@ -1392,9 +1848,15 @@ export function importRequestly(
     }
   };
   for (const collection of collections) countItems(collection.items);
-  if ((collections.length === 0 || requestCount === 0) && environments.length === 0) {
+  const hasPackageOnlyCollection =
+    collections.length > 0 && requestCount === 0 && packages.length > 0;
+  if (
+    (collections.length === 0 || requestCount === 0) &&
+    environments.length === 0 &&
+    !hasPackageOnlyCollection
+  ) {
     throw new Error(
-      'The Requestly export contains no importable HTTP, GraphQL or WebSocket requests.',
+      'The Requestly export contains no importable HTTP, GraphQL or WebSocket requests, environments or custom packages.',
     );
   }
   return {

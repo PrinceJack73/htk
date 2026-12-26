@@ -79,7 +79,8 @@ const CHOICES: {
   {
     value: 'requestly',
     label: 'Requestly export',
-    description: 'Requestly API Client .requestly.json export (collections and environments)',
+    description:
+      'Requestly API Client .requestly.json export (collections, environments and custom packages)',
     extensions: ['json'],
   },
 ];
@@ -211,7 +212,7 @@ export function ImportDialog({
   return (
     <Modal
       title="Import API collection"
-      subtitle="Import a Postman collection, OpenAPI 3 spec, .http file, Insomnia export, cURL command, HAR export, Bruno request or Requestly export."
+      subtitle="Import a Postman collection, OpenAPI 3 spec, .http file, Insomnia export, cURL command, HAR export, Bruno request or Requestly export (including custom packages)."
       icon={<FolderOpen size={18} />}
       onClose={() => !busy && onClose()}
       width={720}

@@ -87,7 +87,9 @@ describe('Requestly environment import parity', () => {
             ],
           },
         ],
-        packages: [{ name: 'moment' }],
+        packages: [
+          { id: 'pkg_1', name: 'moment', content: 'module.exports = {};' },
+        ],
       }),
     );
 
@@ -143,10 +145,10 @@ describe('Requestly environment import parity', () => {
       result.warnings.some((warning) => warning.includes('malformed')),
     ).toBe(false);
     expect(
-      result.warnings.some(
-        (warning) =>
-          warning.includes('1 Requestly package was not imported') &&
-          warning.includes('custom script packages'),
+      result.warnings.some((warning) =>
+        warning.includes(
+          'Requestly custom package \"moment\" was not required by any imported script',
+        ),
       ),
     ).toBe(true);
   });
@@ -183,6 +185,247 @@ describe('Requestly environment import parity', () => {
       name: 'Mapped env',
       variables: [expect.objectContaining({ key: 'base', value: 'https://map.test' })],
     });
+  });
+});
+
+describe('Requestly custom package import', () => {
+  it('inlines custom package modules into collection, folder and request scripts', async () => {
+    const result = importRequestly(
+      JSON.stringify({
+        meta: { version: '1.1.0' },
+        records: [
+          {
+            id: 'col_pkg',
+            type: 'collection',
+            name: 'Packages',
+            data: {
+              scripts: {
+                preRequest: 'const shared = require("shared.js"); console.log(shared.label);',
+              },
+            },
+          },
+          {
+            id: 'folder_pkg',
+            type: 'collection',
+            parentId: 'col_pkg',
+            name: 'Nested',
+            data: {},
+          },
+          {
+            id: 'req_pkg',
+            type: 'api',
+            parentId: 'folder_pkg',
+            name: 'Signed',
+            data: {
+              type: 'http',
+              request: { method: 'GET', url: 'https://api.test/data' },
+              scripts: {
+                preRequest:
+                  'const helpers = require("signing-helpers.js");\nrq.collectionVariables.set("signed", helpers.sign("payload"));',
+                postResponse: 'const shared = require("shared"); console.log(shared.label);',
+              },
+            },
+          },
+        ],
+        packages: [
+          {
+            id: 'pkg_signing',
+            name: 'signing-helpers',
+            content:
+              'const shared = require("shared.js");\nmodule.exports = { sign: (text) => shared.label + ":" + text };',
+          },
+          {
+            name: 'shared',
+            content: 'module.exports = { label: "signed" };',
+          },
+        ],
+      }),
+    );
+
+    expect(result.warnings).toEqual([]);
+    expect(result.requestCount).toBe(1);
+    const collection = result.collections[0];
+    expect(collection.scripts.preRequest).toContain('/* htk:requestly-packages */');
+    expect(collection.scripts.preRequest).toContain('__htkRequestlyRequire("shared")');
+    expect(collection.scripts.preRequest).not.toContain('require("shared.js")');
+    expect(collection.raw._requestly_packages).toEqual([
+      {
+        id: 'pkg_signing',
+        name: 'signing-helpers',
+        content:
+          'const shared = require("shared.js");\nmodule.exports = { sign: (text) => shared.label + ":" + text };',
+      },
+      { name: 'shared', content: 'module.exports = { label: "signed" };' },
+    ]);
+    const folder = collection.items[0];
+    if (folder.kind !== 'folder') throw new Error('expected folder');
+    const request = folder.items[0];
+    if (request.kind !== 'request') throw new Error('expected request');
+    expect(request.scripts.preRequest).toContain('__htkRequestlyRequire("signing-helpers")');
+    expect(request.scripts.preRequest).not.toContain('require("signing-helpers.js")');
+    expect(request.scripts.preRequest).toContain('module.exports = { sign: (text)');
+    expect(request.scripts.preRequest).toContain('module.exports = { label: "signed" };');
+    expect(request.scripts.postResponse).toContain('__htkRequestlyRequire("shared")');
+
+    const run = await runApiScripts({
+      phase: 'pre-request',
+      scripts: [{ scope: 'request', name: request.name, source: request.scripts.preRequest }],
+      request,
+      variables: {
+        environment: { id: 'env_pkg', name: 'Env', values: {} },
+        collection: {},
+        globals: {},
+        request: {},
+        runtime: {},
+        iteration: {},
+      },
+      info: {
+        requestId: request.id,
+        requestName: request.name,
+        iteration: 1,
+        iterationCount: 1,
+        location: ['Packages', 'Nested', 'Signed'],
+      },
+      sendRequest: async () => {
+        throw new Error('unexpected sendRequest');
+      },
+    });
+    expect(run.error).toBeNull();
+    expect(run.variables.collection).toContainEqual({
+      kind: 'set',
+      key: 'signed',
+      value: 'signed:payload',
+    });
+  });
+
+  it('accepts package maps and file wrappers and warns accurately for unusable or unused packages', () => {
+    const result = importRequestly(
+      JSON.stringify({
+        meta: { version: '1.1.0' },
+        records: [
+          { id: 'c1', type: 'collection', name: 'Mapped packages' },
+          {
+            id: 'r1',
+            type: 'api',
+            parentId: 'c1',
+            name: 'Both',
+            data: {
+              type: 'http',
+              request: { method: 'GET', url: 'https://api.test/both' },
+              scripts: {
+                preRequest:
+                  'const alpha = require("alpha.js"); const beta = require("beta"); console.log(alpha.value + beta.value);',
+              },
+            },
+          },
+        ],
+        packages: {
+          alpha: 'module.exports = { value: 1 };',
+          beta: {
+            name: 'beta',
+            files: [
+              { path: 'README.md', content: 'documentation' },
+              { path: 'beta.js', content: 'module.exports = { value: 2 };' },
+            ],
+          },
+          gamma: { name: 'gamma', content: 'module.exports = { value: 3 };' },
+          broken: { name: 'broken' },
+        },
+      }),
+    );
+
+    expect(
+      result.warnings.some(
+        (warning) =>
+          warning.includes('Requestly custom package "broken"') &&
+          warning.includes('no JavaScript module source'),
+      ),
+    ).toBe(true);
+    expect(
+      result.warnings.some(
+        (warning) =>
+          warning.includes('Requestly custom package "gamma"') &&
+          warning.includes('not required by any imported script'),
+      ),
+    ).toBe(true);
+    expect(
+      result.warnings.some(
+        (warning) =>
+          warning.includes('custom package "alpha"') ||
+          warning.includes('custom package "beta"'),
+      ),
+    ).toBe(false);
+
+    const collection = result.collections[0];
+    const request = collection.items[0];
+    if (request.kind !== 'request') throw new Error('expected request');
+    expect(request.scripts.preRequest).toContain('__htkRequestlyRequire("alpha")');
+    expect(request.scripts.preRequest).toContain('__htkRequestlyRequire("beta")');
+    expect(request.scripts.preRequest).toContain('module.exports = { value: 1 };');
+    expect(request.scripts.preRequest).toContain('module.exports = { value: 2 };');
+    expect(request.scripts.preRequest).not.toContain('documentation');
+    expect(collection.raw._requestly_packages).toHaveLength(3);
+  });
+
+  it('warns about external requires inside packages but still preserves the package source', () => {
+    const result = importRequestly(
+      JSON.stringify({
+        meta: { version: '1.1.0' },
+        records: [
+          { id: 'c1', type: 'collection', name: 'External package deps' },
+          {
+            id: 'r1',
+            type: 'api',
+            parentId: 'c1',
+            name: 'Uses crypto',
+            data: {
+              type: 'http',
+              request: { method: 'GET', url: 'https://api.test/crypto' },
+              scripts: {
+                preRequest: 'const helper = require("crypto-helper.js"); console.log(helper);',
+              },
+            },
+          },
+        ],
+        packages: [
+          {
+            name: 'crypto-helper',
+            content: 'const crypto = require("crypto"); module.exports = crypto;',
+          },
+        ],
+      }),
+    );
+
+    expect(
+      result.warnings.some(
+        (warning) =>
+          warning.includes('Requestly custom package "crypto-helper" requires "crypto"') &&
+          warning.includes('not available in HTK API scripts'),
+      ),
+    ).toBe(true);
+    const request = result.collections[0].items[0];
+    if (request.kind !== 'request') throw new Error('expected request');
+    expect(request.scripts.preRequest).toContain('module.exports = crypto;');
+  });
+
+  it('preserves a packages-only export in collection metadata instead of discarding it', () => {
+    const result = importRequestly(
+      JSON.stringify({
+        meta: { version: '1.1.0' },
+        records: [],
+        packages: [{ name: 'standalone', content: 'module.exports = { ok: true };' }],
+      }),
+    );
+    expect(result.collections).toHaveLength(1);
+    expect(result.collections[0].name).toBe('Imported Requestly packages');
+    expect(result.collections[0].raw._requestly_packages).toEqual([
+      { name: 'standalone', content: 'module.exports = { ok: true };' },
+    ]);
+    expect(
+      result.warnings.some((warning) =>
+        warning.includes('Requestly custom package "standalone" was not required'),
+      ),
+    ).toBe(true);
   });
 });
 
@@ -320,7 +563,18 @@ describe('Postman assert/extract export parity', () => {
               { id: 'a14', name: 'Path contains', type: 'body', operator: 'jsonPathContains', target: 'data.name', expected: '"Ada"', enabled: true },
               { id: 'a15', name: 'Content type', type: 'contentType', operator: 'contains', expected: 'application/json', enabled: true },
               ...(withDisabled
-                ? [{ id: 'a16', name: 'Disabled', type: 'status', operator: 'equals', expected: '500', enabled: false }]
+                ? [
+                    { id: 'a16', name: 'Disabled', type: 'status', operator: 'equals', expected: '500', enabled: false },
+                    {
+                      id: 'a17',
+                      name: 'Disabled "path"\nsecond line',
+                      type: 'body',
+                      target: 'data.missing',
+                      operator: 'jsonPathEquals',
+                      expected: '"x"',
+                      enabled: false,
+                    },
+                  ]
                 : []),
             ],
             extract: [
@@ -427,25 +681,58 @@ describe('Postman assert/extract export parity', () => {
     ]);
   });
 
-  it('warns about disabled assertions instead of silently losing them', () => {
+  it('round-trips disabled assertions without executing them in Postman', () => {
     const collection = buildCollection(true);
+    const original = requestFrom(collection, 'Check');
+    const disabledAssertions = original.tests.filter((test) => !test.enabled);
+    const disabledAssertion = disabledAssertions[0];
+    if (!disabledAssertion) throw new Error('missing disabled assertion');
     const warnings: string[] = [];
     const document = exportPostmanCollection(collection, warnings) as Record<string, any>;
-    expect(
-      warnings.some(
-        (warning) =>
-          warning.includes('disabled assertion') && warning.includes('"Check"'),
-      ),
-    ).toBe(true);
+    expect(warnings).toEqual([]);
     const item = (document['item'] as Record<string, any>[])[0];
     const testEvent = (item['event'] as Record<string, any>[]).find(
       (event) => event['listen'] === 'test',
     );
-    const source = (testEvent?.['script']['exec'] as string[]).join('\n');
+    if (!testEvent) throw new Error('missing test event');
+    const source = (testEvent['script']['exec'] as string[]).join('\n');
     expect(source).not.toContain('pm.response.to.have.status(500)');
+    const markerLines = source
+      .split('\n')
+      .filter((line) => line.trim().startsWith('// htk:disabled-assertion '));
+    expect(markerLines).toHaveLength(2);
+    expect(
+      markerLines.map((line) =>
+        JSON.parse(line.trim().slice('// htk:disabled-assertion '.length)),
+      ),
+    ).toEqual(
+      disabledAssertions.map((assertion) => ({
+        id: assertion.id,
+        name: assertion.name,
+        type: assertion.type,
+        target: assertion.target,
+        operator: assertion.operator,
+        expected: assertion.expected,
+        enabled: false,
+      })),
+    );
+
     const imported = importPostmanCollection(JSON.stringify(document));
+    expect(imported.warnings).toEqual([]);
     const request = requestFrom(imported.collection, 'Check');
-    expect(request.tests).toHaveLength(15);
+    expect(request.tests).toHaveLength(17);
+    expect(request.tests.filter((test) => !test.enabled)).toEqual(disabledAssertions);
+    expect(request.tests.slice(0, 15).every((test) => test.enabled)).toBe(true);
+
+    const evaluated = evaluateApiAssertions(request.tests, {
+      status: 200,
+      durationMs: 100,
+      headers: [{ key: 'Content-Type', value: 'application/json' }],
+      body: JSON.stringify(sampleBody),
+      contentType: 'application/json',
+    });
+    expect(evaluated).toHaveLength(15);
+    expect(evaluated.some((result) => result.assertionId === disabledAssertion.id)).toBe(false);
   });
 
   it('keeps custom post-response scripts functional when combined with assertions and extracts', async () => {
@@ -468,6 +755,7 @@ describe('Postman assert/extract export parity', () => {
             tests: [
               { id: 'a1', name: 'Status OK', type: 'status', operator: 'equals', expected: '200', enabled: true },
               { id: 'a2', name: 'Token path', type: 'body', operator: 'jsonPathEquals', target: 'data.token', expected: '"abc"', enabled: true },
+              { id: 'a3', name: 'Never 500', type: 'status', operator: 'equals', expected: '500', enabled: false },
             ],
             extract: [{ id: 'e1', name: 'token', source: 'json', path: 'data.token' }],
           },
@@ -486,6 +774,8 @@ describe('Postman assert/extract export parity', () => {
     expect(exportedSource).toContain(
       'pm.collectionVariables.set("token", pm.response.json().data.token);',
     );
+    expect(exportedSource).toContain('// htk:disabled-assertion ');
+    expect(exportedSource).not.toContain('pm.response.to.have.status(500)');
 
     const result = await runApiScripts({
       phase: 'post-response',
@@ -537,11 +827,19 @@ describe('Postman assert/extract export parity', () => {
     const imported = importPostmanCollection(exported);
     const reimported = requestFrom(imported.collection, 'Mixed');
     expect(reimported.scripts.postResponse).toBe('console.log("custom post");');
-    expect(reimported.tests).toHaveLength(2);
+    expect(reimported.tests).toHaveLength(3);
     expect(reimported.tests.map((test) => test.operator)).toEqual([
       'equals',
       'jsonPathEquals',
+      'equals',
     ]);
+    expect(reimported.tests[2]).toMatchObject({
+      id: 'a3',
+      name: 'Never 500',
+      type: 'status',
+      expected: '500',
+      enabled: false,
+    });
     expect(reimported.extract).toEqual([
       expect.objectContaining({ name: 'token', source: 'json', path: 'data.token' }),
     ]);
