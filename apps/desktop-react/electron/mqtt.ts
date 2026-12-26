@@ -40,7 +40,7 @@ import {
 } from '../shared/mqtt-protocol';
 import { WS_OPCODE_BINARY, WS_OPCODE_TEXT } from '../shared/ws-protocol';
 import { WebSocketManager, type WebSocketConnectOptions } from './websocket';
-import { openRawProxyTunnel, type ProxyRouteConfig } from './proxy';
+import { openRawProxyTunnel, type ProxyRouteConfig } from './proxy-route';
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 const MAX_CONNECT_TIMEOUT_MS = 5 * 60_000;

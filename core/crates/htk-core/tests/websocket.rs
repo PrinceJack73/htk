@@ -291,6 +291,85 @@ async fn websocket_connect_tunnel_returns_exchange_id_and_captures_tls_upgrade()
         .all(|(name, _)| !name.eq_ignore_ascii_case("x-htk-exchange-id")));
 }
 
+/// Ordinary HTTP exchanges (used by Engine.IO HTTP polling) can also opt in
+/// to receiving their captured exchange id without leaking the marker into
+/// the capture itself.
+#[tokio::test]
+async fn http_exchange_returns_opted_in_exchange_id_without_capturing_marker() {
+    init_crypto();
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = origin_listener.local_addr().expect("origin addr");
+    let origin = tokio::spawn(async move {
+        let (mut stream, _) = origin_listener.accept().await.expect("accept origin");
+        let head = read_head(&mut stream).await;
+        assert!(
+            !head
+                .to_ascii_lowercase()
+                .contains("x-htk-return-exchange-id"),
+            "the opt-in marker must be stripped before forwarding: {head}"
+        );
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\nX-Origin: yes\r\n\r\nhello",
+            )
+            .await
+            .expect("response");
+        stream.flush().await.expect("flush");
+    });
+    let (proxy_addr, store_dir) = start_proxy().await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    let request = format!(
+        "GET http://{origin_addr}/socket.io/?EIO=4&transport=polling HTTP/1.1\r\n\
+         Host: {origin_addr}\r\n\
+         X-Htk-Return-Exchange-Id: 1\r\n\
+         X-Custom: poll\r\n\r\n"
+    );
+    client
+        .write_all(request.as_bytes())
+        .await
+        .expect("request");
+    client.flush().await.expect("flush");
+
+    let head = read_head(&mut client).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "expected 200:\n{head}");
+    let exchange_id = exchange_id_from_head(&head).expect("returned exchange id");
+    assert!(exchange_id.starts_with("ex_"), "unexpected exchange id: {exchange_id}");
+    let mut body = [0u8; 5];
+    client.read_exact(&mut body).await.expect("body");
+    assert_eq!(&body, b"hello");
+    drop(client);
+    let _ = origin.await;
+
+    let store = Store::open(&store_dir).expect("open store");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exchange = loop {
+        if let Some(exchange) = store
+            .recent(5)
+            .expect("recent")
+            .into_iter()
+            .find(|exchange| exchange.id == exchange_id)
+        {
+            break exchange;
+        }
+        assert!(Instant::now() < deadline, "HTTP exchange was not captured");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(exchange.status, 200);
+    assert!(exchange
+        .request_headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("x-custom") && value == "poll"));
+    assert!(exchange
+        .request_headers
+        .iter()
+        .all(|(name, _)| !name.eq_ignore_ascii_case("x-htk-return-exchange-id")));
+    assert!(exchange
+        .response_headers
+        .iter()
+        .all(|(name, _)| !name.eq_ignore_ascii_case("x-htk-exchange-id")));
+}
+
 /// A custom payload budget truncates frame payloads without affecting the
 /// 256 B preview or the frame metadata.
 #[tokio::test]

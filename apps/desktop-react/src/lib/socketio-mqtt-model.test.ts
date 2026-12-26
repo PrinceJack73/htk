@@ -352,6 +352,122 @@ describe('Socket.IO and MQTT request model', () => {
     });
   });
 
+  it('persists, resolves and import/exports Socket.IO transport and reconnect settings', () => {
+    const added = addRequestToCollection(
+      baseCollection('col_sio_settings'),
+      'Settings test',
+      false,
+      null,
+      false,
+      false,
+      true,
+    );
+    let collection = updateRequest(
+      added.collection,
+      added.request.id,
+      (current) => ({
+        ...current,
+        url: 'http://{{host}}:3000',
+        body: {
+          ...current.body,
+          socketioTransport: 'polling',
+          socketioReconnect: true,
+          socketioReconnectMaxAttempts: 7,
+        },
+      }),
+    );
+    const request = findRequest(collection, added.request.id)!;
+    expect(request.body).toMatchObject({
+      socketioTransport: 'polling',
+      socketioReconnect: true,
+      socketioReconnectMaxAttempts: 7,
+    });
+    const document = collectionToDocument(collection);
+    const raw = JSON.parse(document.document);
+    expect(raw.items[0].body).toMatchObject({
+      socketio_transport: 'polling',
+      socketio_reconnect: true,
+      socketio_reconnect_max_attempts: 7,
+    });
+    const reloaded = parseCollection(document);
+    expect(findRequest(reloaded, added.request.id)!.body).toEqual(request.body);
+
+    const resolved = resolveRequestStrings(request, (value) =>
+      value.replace('{{host}}', 'socket.test'),
+    );
+    const built = buildSocketIoConnectParams(resolved, (value) =>
+      value.replace('{{host}}', 'socket.test'),
+    );
+    expect(built.error).toBeNull();
+    expect(built.params).toMatchObject({
+      transport: 'polling',
+      reconnect: true,
+      reconnectMaxAttempts: 7,
+    });
+
+    const legacy = parseCollection({
+      id: 'col_sio_legacy_settings',
+      name: 'Legacy',
+      document: JSON.stringify({
+        version: 3,
+        items: [
+          {
+            type: 'request',
+            id: 'sio_settings',
+            name: 'Socket',
+            url: 'http://localhost:3000',
+            body: {
+              mode: 'socketio',
+              socketioTransport: 'ws',
+              socketioReconnect: 1,
+              socketioReconnectMaxAttempts: 999,
+            },
+          },
+        ],
+      }),
+      updatedAtUnixMs: 0,
+    });
+    const legacyRequest = findRequest(legacy, 'sio_settings')!;
+    expect(legacyRequest.body.socketioTransport).toBe('websocket');
+    expect(legacyRequest.body.socketioReconnect).toBe(true);
+    expect(legacyRequest.body.socketioReconnectMaxAttempts).toBe(100);
+
+    const postman = exportPostmanCollection(collection);
+    expect((postman as any).item[0].request._htk_socketio).toMatchObject({
+      transport: 'polling',
+      reconnect: true,
+      reconnectMaxAttempts: 7,
+    });
+    const postmanImport = importPostmanCollection(encodePostmanCollection(collection));
+    const postmanRequest = postmanImport.collection.items[0];
+    if (postmanRequest.kind !== 'request') throw new Error('expected request');
+    expect(postmanRequest.body).toMatchObject({
+      socketioTransport: 'polling',
+      socketioReconnect: true,
+      socketioReconnectMaxAttempts: 7,
+    });
+
+    const warnings: string[] = [];
+    const encoded = encodeRequestlyCollection(collection, warnings);
+    const requestlyDoc = JSON.parse(encoded);
+    const record = requestlyDoc.records.find(
+      (entry: any) => entry.type === 'api' && entry.data?.type === 'socketio',
+    );
+    expect(record.data.request).toMatchObject({
+      transport: 'polling',
+      reconnect: true,
+      reconnectMaxAttempts: 7,
+    });
+    const reimported = importRequestly(encoded);
+    const requestlyRequest = reimported.collections[0].items[0];
+    if (requestlyRequest.kind !== 'request') throw new Error('expected request');
+    expect(requestlyRequest.body).toMatchObject({
+      socketioTransport: 'polling',
+      socketioReconnect: true,
+      socketioReconnectMaxAttempts: 7,
+    });
+  });
+
   it('validates protocol inputs and formats transcript helpers', () => {
     const sio = makeNewRequest('Bad socket', { socketio: true, url: 'ftp://x' });
     expect(buildSocketIoConnectParams(sio, (value) => value).error).toMatch(/scheme/i);

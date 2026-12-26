@@ -1,9 +1,7 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { type Socket, isIP } from 'node:net';
-import tls from 'node:tls';
 import type {
   Header,
   WebSocketConnectParams,
@@ -26,19 +24,25 @@ import {
   parseWsClosePayload,
 } from '../shared/ws-protocol';
 import {
+  HEADER_SEPARATOR,
+  MAX_HANDSHAKE_HEAD_BYTES,
   INTERNAL_EXCHANGE_HEADER,
   REQUEST_EXCHANGE_HEADER,
+  type ProxyRouteConfig,
+  type RawHttpResponseHead,
   buildRawRequestHead,
+  connectTlsSocket,
+  describeError,
   filterInternalResponseHeaders,
   formatAuthority,
   formatHost,
   headerListValue,
   openTcpSocket,
-  parseRawHttpResponseHead,
+  readProxyCaPem,
   readRawHttpHead,
-  type ProxyRouteConfig,
-  type RawHttpResponseHead,
-} from './proxy';
+} from './proxy-route';
+
+export type WebSocketProxyConfig = ProxyRouteConfig;
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 30_000;
@@ -52,8 +56,6 @@ const RESERVED_HANDSHAKE_HEADERS = new Set([
   'sec-websocket-extensions',
 ]);
 const PROTOCOL_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-
-export type WebSocketProxyConfig = ProxyRouteConfig;
 
 export interface WebSocketConnectOptions {
   /** Route the upgrade through the daemon's local HTTP proxy. */
@@ -76,10 +78,6 @@ export function websocketAcceptKey(key: string): string {
     .createHash('sha1')
     .update(`${key}${WS_GUID}`)
     .digest('base64');
-}
-
-function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function flattenResponseHeaders(headers: http.IncomingHttpHeaders): Header[] {
@@ -606,16 +604,12 @@ function connectThroughProxy(
     [REQUEST_EXCHANGE_HEADER]: '1',
   };
   let caPem: string | undefined;
-  if (secure && verifyTls && proxy.caPath?.trim()) {
-    try {
-      caPem = fs.readFileSync(proxy.caPath, 'utf8');
-    } catch (error) {
-      return Promise.reject(
-        new Error(
-          `Could not read daemon CA certificate at ${proxy.caPath}: ${describeError(error)}`,
-        ),
-      );
-    }
+  try {
+    caPem = readProxyCaPem(proxy, secure, verifyTls);
+  } catch (error) {
+    return Promise.reject(
+      error instanceof Error ? error : new Error(String(error)),
+    );
   }
 
   return new Promise<HandshakeResult>((resolve, reject) => {
@@ -690,7 +684,7 @@ function connectThroughProxy(
 
     void (async () => {
       try {
-        raw = await openTcpSocket(proxy.host, proxy.port);
+        raw = await openTcpSocket(proxy.host, proxy.port, 'WebSocket proxy');
         if (settled) {
           raw.destroy();
           return;
@@ -728,46 +722,12 @@ function connectThroughProxy(
           );
         }
 
-        const tlsSocket = tls.connect({
-          socket: raw,
-          host: hostname,
-          ...(isIP(hostname) === 0 ? { servername: hostname } : {}),
-          ALPNProtocols: ['http/1.1'],
-          rejectUnauthorized: verifyTls,
-          ...(caPem ? { ca: caPem } : {}),
+        const tlsSocket = await connectTlsSocket(raw, hostname, {
+          caPem,
+          verifyTls,
+          label: 'WebSocket proxy TLS',
         });
         active = tlsSocket;
-        await new Promise<void>((resolveTls, rejectTls) => {
-          const cleanup = () => {
-            tlsSocket.off('secureConnect', onSecure);
-            tlsSocket.off('error', onError);
-            tlsSocket.off('close', onClose);
-          };
-          const onSecure = () => {
-            cleanup();
-            resolveTls();
-          };
-          const onError = (error: Error) => {
-            cleanup();
-            rejectTls(
-              new Error(
-                `WebSocket proxy TLS handshake failed: ${describeError(error)}`,
-              ),
-            );
-          };
-          const onClose = () => {
-            cleanup();
-            rejectTls(
-              new Error(
-                'WebSocket proxy TLS handshake failed: connection closed.',
-              ),
-            );
-          };
-          tlsSocket.once('secureConnect', onSecure);
-          tlsSocket.once('error', onError);
-          tlsSocket.once('close', onClose);
-          raw?.resume();
-        });
         if (settled) return;
         tlsSocket.write(buildRawRequestHead('GET', path, rawHeaders, authority));
         const parsed = await readRawHttpHead(tlsSocket, 'WebSocket handshake');

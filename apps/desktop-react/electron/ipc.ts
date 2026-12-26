@@ -396,9 +396,10 @@ export function registerIpc(ctx: IpcContext): void {
   });
   ipcMain.handle(
     'socketio:connect',
-    (event, params: SocketIoConnectParams) => {
+    async (event, params: SocketIoConnectParams) => {
       trackSocketIoSender(event.sender);
-      return socketIoManager.connect(event.sender, params);
+      const options = await resolveProxyRoute(ctx);
+      return socketIoManager.connect(event.sender, params, options);
     },
   );
   ipcMain.handle('socketio:emit', (_event, params: SocketIoEmitParams) =>

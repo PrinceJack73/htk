@@ -5,10 +5,15 @@
  */
 
 export type SocketIoVersion = 'v4' | 'v3' | 'v2';
+export type SocketIoTransport = 'websocket' | 'polling';
+export type SocketIoTransportMode = 'auto' | SocketIoTransport;
 
 export const SOCKETIO_DEFAULT_MAX_PACKET_BYTES = 16 * 1024 * 1024;
 export const SOCKETIO_MAX_NAMESPACES = 16;
+export const SOCKETIO_MAX_BINARY_ATTACHMENTS = 64;
 export const SOCKETIO_ENGINE_PACKET_SEPARATOR = '\x1e';
+export const SOCKETIO_BINARY_PLACEHOLDER_KEY = '_placeholder';
+export const SOCKETIO_BINARY_DISPLAY_KEY = '$binary';
 
 export const ENGINE_IO_OPEN = 0;
 export const ENGINE_IO_CLOSE = 1;
@@ -56,12 +61,43 @@ export type SocketIoPacket =
       kind: 'binary_event';
       namespace: string;
       ackId?: number;
+      attachments?: number;
+      event?: string;
+      args?: unknown[];
     }
   | {
       kind: 'binary_ack';
       namespace: string;
       ackId?: number;
+      attachments?: number;
+      args?: unknown[];
     };
+
+export interface SocketIoBinaryPlaceholder {
+  _placeholder: true;
+  num: number;
+}
+
+export interface SocketIoEncodedPacket {
+  text: string;
+  attachments: Uint8Array[];
+  binary: boolean;
+}
+
+export type EngineIoPayloadPacket =
+  | { kind: 'text'; text: string }
+  | { kind: 'binary'; data: Uint8Array };
+
+export function normalizeSocketIoTransportMode(
+  raw: unknown,
+): SocketIoTransportMode {
+  const text = String(raw ?? '').trim().toLowerCase();
+  if (text === 'websocket' || text === 'ws') return 'websocket';
+  if (text === 'polling' || text === 'poll' || text === 'long-polling' || text === 'longpolling') {
+    return 'polling';
+  }
+  return 'auto';
+}
 
 export function normalizeSocketIoVersion(raw: unknown): SocketIoVersion {
   const text = String(raw ?? '').trim().toLowerCase();
@@ -98,10 +134,15 @@ export function validateSocketIoUrl(rawUrl: string): string | null {
 }
 
 /**
- * Convert a user supplied server URL into the Engine.IO WebSocket endpoint
- * (`/socket.io/?EIO=4&transport=websocket` by default).
+ * Convert a user supplied server URL into an Engine.IO endpoint
+ * (`/socket.io/?EIO=4&transport=websocket` by default). Polling endpoints keep
+ * the http(s) scheme and select `transport=polling`.
  */
-export function buildSocketIoEndpoint(rawUrl: string, version: SocketIoVersion): string {
+export function buildSocketIoEndpoint(
+  rawUrl: string,
+  version: SocketIoVersion,
+  transport: SocketIoTransport = 'websocket',
+): string {
   const error = validateSocketIoUrl(rawUrl);
   if (error) throw new Error(error);
   const parsed = new URL(rawUrl.trim());
@@ -116,10 +157,18 @@ export function buildSocketIoEndpoint(rawUrl: string, version: SocketIoVersion):
   }
   const query = new URLSearchParams(parsed.search);
   query.set('EIO', String(socketIoEngineVersion(version)));
-  query.set('transport', 'websocket');
+  query.set('transport', transport);
   query.delete('sid');
   const search = query.toString();
-  return `${secure ? 'wss:' : 'ws:'}//${parsed.host}${pathname}${search ? `?${search}` : ''}`;
+  const scheme =
+    transport === 'polling'
+      ? secure
+        ? 'https:'
+        : 'http:'
+      : secure
+        ? 'wss:'
+        : 'ws:';
+  return `${scheme}//${parsed.host}${pathname}${search ? `?${search}` : ''}`;
 }
 
 export function normalizeSocketIoNamespace(raw: string): string {
@@ -291,10 +340,21 @@ export function parseSocketIoPacket(text: string): SocketIoPacket {
   let rest = raw.slice(2);
   const isBinary =
     socketType === SOCKET_IO_BINARY_EVENT || socketType === SOCKET_IO_BINARY_ACK;
+  let attachments: number | undefined;
   if (isBinary) {
-    const attachmentMatch = /^(?:\d+)?-/.exec(rest);
+    const attachmentMatch = /^(\d+)-/.exec(rest);
     if (!attachmentMatch) {
       throw new Error('Malformed Socket.IO binary attachment header.');
+    }
+    attachments = Number(attachmentMatch[1]);
+    if (
+      !Number.isSafeInteger(attachments) ||
+      attachments < 0 ||
+      attachments > SOCKETIO_MAX_BINARY_ATTACHMENTS
+    ) {
+      throw new Error(
+        `Socket.IO binary attachments must be between 0 and ${SOCKETIO_MAX_BINARY_ATTACHMENTS}.`,
+      );
     }
     rest = rest.slice(attachmentMatch[0].length);
   }
@@ -316,9 +376,47 @@ export function parseSocketIoPacket(text: string): SocketIoPacket {
     rest = rest.slice(idMatch[0].length);
   }
   if (isBinary) {
-    return socketType === SOCKET_IO_BINARY_EVENT
-      ? { kind: 'binary_event', namespace, ...(ackId != null ? { ackId } : {}) }
-      : { kind: 'binary_ack', namespace, ...(ackId != null ? { ackId } : {}) };
+    if (rest.length === 0) {
+      // Preserve the minimal header-only shape used by older callers/tests.
+      return socketType === SOCKET_IO_BINARY_EVENT
+        ? { kind: 'binary_event', namespace, ...(ackId != null ? { ackId } : {}) }
+        : { kind: 'binary_ack', namespace, ...(ackId != null ? { ackId } : {}) };
+    }
+    let binaryData: unknown;
+    try {
+      binaryData = JSON.parse(rest);
+    } catch {
+      throw new Error('Socket.IO binary packet payload is not valid JSON.');
+    }
+    if (!Array.isArray(binaryData)) {
+      throw new Error('Socket.IO binary packet payload must be a JSON array.');
+    }
+    validateSocketIoBinaryPlaceholders(binaryData, attachments ?? 0);
+    if (socketType === SOCKET_IO_BINARY_EVENT) {
+      if (typeof binaryData[0] !== 'string' || !binaryData[0]) {
+        throw new Error(
+          'Socket.IO binary EVENT packet must be a JSON array starting with an event name.',
+        );
+      }
+      return {
+        kind: 'binary_event',
+        namespace,
+        ...(ackId != null ? { ackId } : {}),
+        attachments: attachments ?? 0,
+        event: binaryData[0],
+        args: binaryData.slice(1),
+      };
+    }
+    if (ackId == null) {
+      throw new Error('Socket.IO binary ACK packet is missing an ack id.');
+    }
+    return {
+      kind: 'binary_ack',
+      namespace,
+      ackId,
+      attachments: attachments ?? 0,
+      args: binaryData,
+    };
   }
   let data: unknown = undefined;
   if (rest.length > 0) {
@@ -372,6 +470,349 @@ export function parseSocketIoPacket(text: string): SocketIoPacket {
     default:
       throw new Error(`Unsupported Socket.IO packet type: ${socketType}`);
   }
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    const slice = bytes.subarray(offset, Math.min(bytes.length, offset + chunk));
+    let part = '';
+    for (let index = 0; index < slice.length; index += 1) {
+      part += String.fromCharCode(slice[index]);
+    }
+    binary += part;
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(text: string): Uint8Array {
+  const compact = String(text ?? '').replace(/\s+/g, '');
+  if (!compact) return new Uint8Array();
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(compact)) {
+    throw new Error('Invalid base64 payload.');
+  }
+  const unpadded = compact.replace(/=+$/, '');
+  if (unpadded.length % 4 === 1) {
+    throw new Error('Invalid base64 payload.');
+  }
+  const padded = unpadded.padEnd(unpadded.length + ((4 - (unpadded.length % 4)) % 4), '=');
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+}
+
+export function socketIoBytesToBase64(bytes: Uint8Array): string {
+  return bytesToBase64(bytes);
+}
+
+export function socketIoBase64ToBytes(text: string): Uint8Array {
+  return base64ToBytes(text);
+}
+
+export function isSocketIoBinaryPlaceholder(value: unknown): value is SocketIoBinaryPlaceholder {
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    (value as Record<string, unknown>)['_placeholder'] === true
+  );
+}
+
+function collectPlaceholders(value: unknown, out: number[]): void {
+  if (Array.isArray(value)) {
+    for (const entry of value) collectPlaceholders(entry, out);
+    return;
+  }
+  if (!value || typeof value !== 'object' || value instanceof Uint8Array) return;
+  const record = value as Record<string, unknown>;
+  if (record['_placeholder'] === true) {
+    const num = record['num'];
+    if (typeof num !== 'number' || !Number.isSafeInteger(num) || num < 0) {
+      throw new Error('Socket.IO binary placeholder has an invalid num.');
+    }
+    out.push(num);
+    return;
+  }
+  for (const entry of Object.values(record)) collectPlaceholders(entry, out);
+}
+
+export function containsSocketIoBinaryPlaceholders(value: unknown): boolean {
+  const out: number[] = [];
+  collectPlaceholders(value, out);
+  return out.length > 0;
+}
+
+export function validateSocketIoBinaryPlaceholders(
+  value: unknown,
+  attachments: number,
+): void {
+  const out: number[] = [];
+  collectPlaceholders(value, out);
+  if (attachments < 0 || attachments > SOCKETIO_MAX_BINARY_ATTACHMENTS) {
+    throw new Error(
+      `Socket.IO binary attachments must be between 0 and ${SOCKETIO_MAX_BINARY_ATTACHMENTS}.`,
+    );
+  }
+  for (const num of out) {
+    if (num >= attachments) {
+      throw new Error(
+        `Socket.IO binary placeholder ${num} has no matching attachment (got ${attachments}).`,
+      );
+    }
+  }
+}
+
+/**
+ * Replace binary placeholder objects and Uint8Array values with actual bytes
+ * after all Engine.IO attachments have been received.
+ */
+export function resolveSocketIoBinaryPlaceholders(
+  value: unknown,
+  attachments: Uint8Array[],
+): unknown {
+  if (Array.isArray(value)) {
+    return value.map((entry) => resolveSocketIoBinaryPlaceholders(entry, attachments));
+  }
+  if (!value || typeof value !== 'object' || value instanceof Uint8Array) return value;
+  const record = value as Record<string, unknown>;
+  if (record['_placeholder'] === true) {
+    const num = record['num'];
+    if (
+      typeof num !== 'number' ||
+      !Number.isSafeInteger(num) ||
+      num < 0 ||
+      num >= attachments.length
+    ) {
+      throw new Error('Socket.IO binary placeholder does not match any attachment.');
+    }
+    return attachments[num];
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    out[key] = resolveSocketIoBinaryPlaceholders(entry, attachments);
+  }
+  return out;
+}
+
+function deconstructSocketIoBinary(
+  value: unknown,
+  attachments: Uint8Array[],
+): unknown {
+  if (value instanceof Uint8Array) {
+    if (attachments.length >= SOCKETIO_MAX_BINARY_ATTACHMENTS) {
+      throw new Error(
+        `At most ${SOCKETIO_MAX_BINARY_ATTACHMENTS} binary attachments are supported.`,
+      );
+    }
+    const num = attachments.length;
+    attachments.push(value);
+    return { _placeholder: true, num };
+  }
+  if (Array.isArray(value)) {
+    return value.map((entry) => deconstructSocketIoBinary(entry, attachments));
+  }
+  if (!value || typeof value !== 'object') return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    out[key] = deconstructSocketIoBinary(entry, attachments);
+  }
+  return out;
+}
+
+export function encodeSocketIoEventPacket(
+  namespace: string,
+  event: string,
+  args: unknown[],
+  ackId?: number,
+): SocketIoEncodedPacket {
+  const name = String(event ?? '');
+  if (!name) throw new Error('Socket.IO event name is required.');
+  if (!Array.isArray(args)) throw new Error('Socket.IO event arguments must be an array.');
+  if (ackId != null) {
+    if (!Number.isInteger(ackId) || ackId < 0) {
+      throw new Error('Socket.IO ack id must be a non-negative integer.');
+    }
+  }
+  const attachments: Uint8Array[] = [];
+  const payload = deconstructSocketIoBinary([name, ...args], attachments);
+  if (attachments.length === 0) {
+    return {
+      text: encodeSocketIoEvent(namespace, event, args, ackId),
+      attachments,
+      binary: false,
+    };
+  }
+  const body = JSON.stringify(payload);
+  const text = `4${SOCKET_IO_BINARY_EVENT}${attachments.length}-${namespacePrefix(namespace)}${ackId != null ? String(ackId) : ''}${body}`;
+  return { text, attachments, binary: true };
+}
+
+export function encodeSocketIoAckPacket(
+  namespace: string,
+  ackId: number,
+  args: unknown[],
+): SocketIoEncodedPacket {
+  if (!Number.isInteger(ackId) || ackId < 0) {
+    throw new Error('Socket.IO ack id must be a non-negative integer.');
+  }
+  if (!Array.isArray(args)) throw new Error('Socket.IO ack arguments must be an array.');
+  const attachments: Uint8Array[] = [];
+  const payload = deconstructSocketIoBinary(args, attachments);
+  if (attachments.length === 0) {
+    return {
+      text: encodeSocketIoAck(namespace, ackId, args),
+      attachments,
+      binary: false,
+    };
+  }
+  const body = JSON.stringify(payload);
+  const text = `4${SOCKET_IO_BINARY_ACK}${attachments.length}-${namespacePrefix(namespace)}${String(ackId)}${body}`;
+  return { text, attachments, binary: true };
+}
+
+/** Convert Uint8Array values inside args into JSON-friendly base64 markers. */
+export function serializeSocketIoArgsForDisplay(args: unknown[]): string {
+  return JSON.stringify(args, (_key, value) => {
+    if (value instanceof Uint8Array) {
+      return { [SOCKETIO_BINARY_DISPLAY_KEY]: bytesToBase64(value) };
+    }
+    return value;
+  });
+}
+
+export function encodeEngineIoPollingPayload(
+  packets: EngineIoPayloadPacket[],
+  version: SocketIoVersion,
+): string {
+  const engineVersion = socketIoEngineVersion(version);
+  const encoded = packets.map((packet) => {
+    if (packet.kind === 'text') return packet.text;
+    const base64 = bytesToBase64(packet.data);
+    return engineVersion === 3 ? `b4${base64}` : `b${base64}`;
+  });
+  if (engineVersion === 3) {
+    return encoded.map((packet) => `${packet.length}:${packet}`).join('');
+  }
+  return encoded.join(SOCKETIO_ENGINE_PACKET_SEPARATOR);
+}
+
+function decodeEngineIoBinaryPayload(
+  data: Uint8Array,
+  version: SocketIoVersion,
+): EngineIoPayloadPacket[] {
+  const out: EngineIoPayloadPacket[] = [];
+  let offset = 0;
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  while (offset < data.length) {
+    const flag = data[offset];
+    if (flag !== 0 && flag !== 1) {
+      throw new Error('Malformed Engine.IO binary polling payload.');
+    }
+    offset += 1;
+    let lengthText = '';
+    while (offset < data.length && data[offset] !== 0xff) {
+      const char = String.fromCharCode(data[offset]);
+      if (!/[0-9]/.test(char)) {
+        throw new Error('Malformed Engine.IO binary polling payload length.');
+      }
+      lengthText += char;
+      offset += 1;
+      if (lengthText.length > 10) {
+        throw new Error('Engine.IO binary polling packet length is too large.');
+      }
+    }
+    if (offset >= data.length || data[offset] !== 0xff || !lengthText) {
+      throw new Error('Malformed Engine.IO binary polling payload.');
+    }
+    offset += 1;
+    const length = Number(lengthText);
+    if (!Number.isSafeInteger(length) || length < 0 || offset + length > data.length) {
+      throw new Error('Malformed Engine.IO binary polling payload body.');
+    }
+    let payload = data.slice(offset, offset + length);
+    offset += length;
+    if (flag === 0) {
+      out.push({ kind: 'text', text: decoder.decode(payload) });
+    } else {
+      if (version === 'v2' && payload.length > 0 && payload[0] === ENGINE_IO_MESSAGE) {
+        payload = payload.slice(1);
+      }
+      out.push({ kind: 'binary', data: payload });
+    }
+  }
+  return out;
+}
+
+function decodeEngineIoTextPacket(
+  packet: string,
+  version: SocketIoVersion,
+): EngineIoPayloadPacket {
+  if (!packet.startsWith('b')) {
+    return { kind: 'text', text: packet };
+  }
+  if (socketIoEngineVersion(version) === 3) {
+    const typeChar = packet[1];
+    if (typeChar == null || !/^\d$/.test(typeChar)) {
+      throw new Error('Malformed Engine.IO base64 packet.');
+    }
+    if (Number(typeChar) !== ENGINE_IO_MESSAGE) {
+      throw new Error(`Unsupported Engine.IO binary packet type: ${typeChar}`);
+    }
+    return { kind: 'binary', data: base64ToBytes(packet.slice(2)) };
+  }
+  return { kind: 'binary', data: base64ToBytes(packet.slice(1)) };
+}
+
+function splitEngineIoV3StringPayload(text: string): string[] {
+  const out: string[] = [];
+  let offset = 0;
+  while (offset < text.length) {
+    let digits = '';
+    while (offset < text.length && /[0-9]/.test(text[offset])) {
+      digits += text[offset];
+      offset += 1;
+    }
+    if (!digits || text[offset] !== ':') {
+      throw new Error('Malformed Engine.IO v3 polling payload length.');
+    }
+    offset += 1;
+    const length = Number(digits);
+    if (!Number.isSafeInteger(length) || length < 0 || offset + length > text.length) {
+      throw new Error('Malformed Engine.IO v3 polling payload body.');
+    }
+    out.push(text.slice(offset, offset + length));
+    offset += length;
+  }
+  return out;
+}
+
+export function decodeEngineIoPollingPayload(
+  data: Uint8Array,
+  contentType: string | null | undefined,
+  version: SocketIoVersion,
+): EngineIoPayloadPacket[] {
+  const lowerType = String(contentType ?? '').toLowerCase();
+  const looksBinary =
+    lowerType.includes('application/octet-stream') ||
+    (data.length > 0 &&
+      (data[0] === 0 || data[0] === 1) &&
+      !(data.length >= 2 && data[1] >= 48 && data[1] <= 57 && lowerType.includes('text/plain')));
+  if (looksBinary && data.length > 0 && (data[0] === 0 || data[0] === 1)) {
+    return decodeEngineIoBinaryPayload(data, version);
+  }
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(data);
+  if (!text) return [];
+  let packets: string[];
+  if (socketIoEngineVersion(version) === 3) {
+    packets = splitEngineIoV3StringPayload(text);
+  } else {
+    packets = splitEngineIoPacketText(text);
+  }
+  return packets.map((packet) => decodeEngineIoTextPacket(packet, version));
 }
 
 function parseAckId(text: string): number {

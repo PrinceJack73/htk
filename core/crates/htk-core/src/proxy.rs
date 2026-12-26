@@ -437,6 +437,7 @@ where
                     &matched,
                     &actions,
                     config,
+                    return_exchange_id,
                 )
                 .await;
             }
@@ -453,6 +454,7 @@ where
                     &matched,
                     &actions,
                     config,
+                    return_exchange_id,
                 )
                 .await;
             }
@@ -613,7 +615,15 @@ where
         };
 
         if let Some(mock) = actions.mock.clone() {
-            return respond_mock_h1(client, mock, client_keep_alive, &meta, config).await;
+            return respond_mock_h1(
+                client,
+                mock,
+                client_keep_alive,
+                &meta,
+                config,
+                return_exchange_id,
+            )
+            .await;
         }
 
         // A WebSocket mock answers the handshake itself; an HTTP mock above wins
@@ -698,6 +708,7 @@ where
                         &matched,
                         &actions,
                         config,
+                        return_exchange_id,
                     )
                     .await;
                 }
@@ -743,6 +754,7 @@ where
                             &matched,
                             &actions,
                             config,
+                            return_exchange_id,
                         )
                         .await;
                     }
@@ -819,6 +831,7 @@ where
                                 &matched,
                                 &actions,
                                 config,
+                                return_exchange_id,
                             )
                             .await;
                         }
@@ -968,6 +981,7 @@ where
             pause_rule.as_deref(),
             client_keep_alive && !upstream_close,
             config,
+            return_exchange_id,
             sse.as_mut(),
         )
         .await?;
@@ -989,6 +1003,8 @@ where
             rebuild_head,
             keep_alive,
             config,
+            &meta.id,
+            return_exchange_id,
             sse.as_mut(),
         )
         .await?
@@ -1116,6 +1132,7 @@ async fn respond_mock_h1<S>(
     client_keep_alive: bool,
     meta: &ExchangeMeta,
     config: &ProxyConfig,
+    return_exchange_id: bool,
 ) -> Result<bool>
 where
     S: AsyncWrite + Unpin,
@@ -1163,6 +1180,12 @@ where
         head.push_str(name);
         head.push_str(": ");
         head.push_str(value);
+        head.push_str("\r\n");
+    }
+    if return_exchange_id {
+        head.push_str(EXCHANGE_ID_HEADER);
+        head.push_str(": ");
+        head.push_str(&meta.id);
         head.push_str("\r\n");
     }
     head.push_str(if client_keep_alive {
@@ -1521,6 +1544,7 @@ async fn proxy_h2_response<S>(
     matched: &[crate::rules::Rule],
     actions: &crate::rules::RuleActions,
     config: &ProxyConfig,
+    return_exchange_id: bool,
 ) -> Result<bool>
 where
     S: AsyncWrite + Unpin,
@@ -1577,7 +1601,13 @@ where
 
         if buffered.len() > MAX_OVERRIDE_BODY {
             warn!(url = %meta.url, "response body exceeds the override cap; streaming it untouched");
-            let head = h2_client_head(status, &response_headers, Framing::Chunked, keep_alive);
+            let head = h2_client_head_with_exchange(
+                status,
+                &response_headers,
+                Framing::Chunked,
+                keep_alive,
+                return_exchange_id.then_some(meta.id.as_str()),
+            );
             client.write_all(head.as_bytes()).await?;
             let mut captured = buffered.clone();
             captured.truncate(config.max_body_bytes);
@@ -1664,11 +1694,12 @@ where
 
             let no_body_status = status == 204 || status == 304 || (100..200).contains(&status);
             let head_only = meta.method.eq_ignore_ascii_case("HEAD");
-            let head = h2_client_head(
+            let head = h2_client_head_with_exchange(
                 status,
                 &response_headers,
                 Framing::Length(new_body.len()),
                 keep_alive,
+                return_exchange_id.then_some(meta.id.as_str()),
             );
             client.write_all(head.as_bytes()).await?;
             if !head_only && !no_body_status && !new_body.is_empty() {
@@ -1688,7 +1719,13 @@ where
             status = new_status;
         }
         // `h2_client_head` already ends with the blank line.
-        let head = h2_client_head(status, &response_headers, framing, keep_alive);
+        let head = h2_client_head_with_exchange(
+            status,
+            &response_headers,
+            framing,
+            keep_alive,
+            return_exchange_id.then_some(meta.id.as_str()),
+        );
         client.write_all(head.as_bytes()).await?;
 
         if framing == Framing::Empty {
@@ -1791,6 +1828,7 @@ async fn proxy_h3_response<S>(
     matched: &[crate::rules::Rule],
     actions: &crate::rules::RuleActions,
     config: &ProxyConfig,
+    return_exchange_id: bool,
 ) -> Result<bool>
 where
     S: AsyncWrite + Unpin,
@@ -1846,7 +1884,13 @@ where
 
         if buffered.len() > MAX_OVERRIDE_BODY {
             warn!(url = %meta.url, "response body exceeds the override cap; streaming it untouched");
-            let head = h2_client_head(status, &response_headers, Framing::Chunked, keep_alive);
+            let head = h2_client_head_with_exchange(
+                status,
+                &response_headers,
+                Framing::Chunked,
+                keep_alive,
+                return_exchange_id.then_some(meta.id.as_str()),
+            );
             client.write_all(head.as_bytes()).await?;
             let mut captured = buffered.clone();
             captured.truncate(config.max_body_bytes);
@@ -1931,11 +1975,12 @@ where
 
             let no_body_status = status == 204 || status == 304 || (100..200).contains(&status);
             let head_only = meta.method.eq_ignore_ascii_case("HEAD");
-            let head = h2_client_head(
+            let head = h2_client_head_with_exchange(
                 status,
                 &response_headers,
                 Framing::Length(new_body.len()),
                 keep_alive,
+                return_exchange_id.then_some(meta.id.as_str()),
             );
             client.write_all(head.as_bytes()).await?;
             if !head_only && !no_body_status && !new_body.is_empty() {
@@ -1954,7 +1999,13 @@ where
         if let Some(new_status) = actions.response_status {
             status = new_status;
         }
-        let head = h2_client_head(status, &response_headers, framing, keep_alive);
+        let head = h2_client_head_with_exchange(
+            status,
+            &response_headers,
+            framing,
+            keep_alive,
+            return_exchange_id.then_some(meta.id.as_str()),
+        );
         client.write_all(head.as_bytes()).await?;
 
         if framing == Framing::Empty {
@@ -2244,11 +2295,22 @@ fn resolve_push_url(parent_url: &str, target: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn h2_client_head(
     status: u16,
     headers: &[(String, String)],
     framing: Framing,
     keep_alive: bool,
+) -> String {
+    h2_client_head_with_exchange(status, headers, framing, keep_alive, None)
+}
+
+fn h2_client_head_with_exchange(
+    status: u16,
+    headers: &[(String, String)],
+    framing: Framing,
+    keep_alive: bool,
+    exchange_id: Option<&str>,
 ) -> String {
     let reason = http::StatusCode::from_u16(status)
         .ok()
@@ -2273,6 +2335,12 @@ fn h2_client_head(
     }
     if framing == Framing::Chunked {
         out.push_str("Transfer-Encoding: chunked\r\n");
+    }
+    if let Some(id) = exchange_id {
+        out.push_str(EXCHANGE_ID_HEADER);
+        out.push_str(": ");
+        out.push_str(id);
+        out.push_str("\r\n");
     }
     out.push_str(if keep_alive {
         "Connection: keep-alive\r\n\r\n"
@@ -2536,6 +2604,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn relay_normal_h1<S, U>(
     client: &mut S,
     upstream: &mut U,
@@ -2547,18 +2616,26 @@ async fn relay_normal_h1<S, U>(
     rebuilt: bool,
     keep_alive: bool,
     config: &ProxyConfig,
+    meta_id: &str,
+    return_exchange_id: bool,
     sse: Option<&mut SseCapture>,
 ) -> Result<(usize, Vec<u8>, Vec<(String, String)>)>
 where
     S: AsyncWrite + Unpin,
     U: AsyncRead + Unpin,
 {
-    let head = if rebuilt {
+    let mut head = if rebuilt {
         // Rebuild so rule header edits reach the wire, not just the capture.
         build_response_head(status, response_headers, keep_alive)
     } else {
         rewrite_connection_header(original_head, keep_alive)
     };
+    if return_exchange_id {
+        head.push_str(EXCHANGE_ID_HEADER);
+        head.push_str(": ");
+        head.push_str(meta_id);
+        head.push_str("\r\n");
+    }
     client.write_all(head.as_bytes()).await?;
     // Both builders finish after the last CRLF, so one more closes the head.
     client.write_all(b"\r\n").await?;
@@ -2600,6 +2677,7 @@ async fn relay_body_buffered<S, U>(
     pause_rule: Option<&str>,
     keep_alive: bool,
     config: &ProxyConfig,
+    return_exchange_id: bool,
     mut sse: Option<&mut SseCapture>,
 ) -> Result<OverrideRelay>
 where
@@ -2655,7 +2733,13 @@ where
             if !overflow && payload.len() + data.len() > MAX_OVERRIDE_BODY {
                 overflow = true;
                 warn!("response body exceeds the override cap; streaming it untouched");
-                let head = h2_client_head(*status, headers, Framing::Chunked, keep_alive);
+                let head = h2_client_head_with_exchange(
+                    *status,
+                    headers,
+                    Framing::Chunked,
+                    keep_alive,
+                    return_exchange_id.then_some(meta.id.as_str()),
+                );
                 client.write_all(head.as_bytes()).await?;
                 // The buffered prefix is relayed now; feed it so events already
                 // complete in the prefix are not lost.
@@ -2678,7 +2762,13 @@ where
             if !overflow && payload.len() + chunk.len() > MAX_OVERRIDE_BODY {
                 overflow = true;
                 warn!("response body exceeds the override cap; streaming it untouched");
-                let head = h2_client_head(*status, headers, Framing::Chunked, keep_alive);
+                let head = h2_client_head_with_exchange(
+                    *status,
+                    headers,
+                    Framing::Chunked,
+                    keep_alive,
+                    return_exchange_id.then_some(meta.id.as_str()),
+                );
                 client.write_all(head.as_bytes()).await?;
                 feed_sse(&mut sse, &payload);
             }
@@ -2761,7 +2851,13 @@ where
     // Re-frame the body with an exact Content-Length.
     let no_body_status = *status == 204 || *status == 304 || (100..200).contains(status);
     let head_only = meta.method.eq_ignore_ascii_case("HEAD");
-    let head = build_response_head(*status, headers, keep_alive);
+    let mut head = build_response_head(*status, headers, keep_alive);
+    if return_exchange_id {
+        head.push_str(EXCHANGE_ID_HEADER);
+        head.push_str(": ");
+        head.push_str(&meta.id);
+        head.push_str("\r\n");
+    }
     client.write_all(head.as_bytes()).await?;
     client.write_all(b"\r\n").await?;
     if !head_only && !no_body_status && !body.is_empty() {

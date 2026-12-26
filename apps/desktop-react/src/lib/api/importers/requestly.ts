@@ -40,7 +40,10 @@ import {
   makeImportedRequest,
 } from './common';
 import { parseWebSocketSubprotocols } from '../websocket';
-import { normalizeSocketIoVersion } from '@shared/socketio-protocol';
+import {
+  normalizeSocketIoTransportMode,
+  normalizeSocketIoVersion,
+} from '@shared/socketio-protocol';
 import {
   newApiVariable,
   newEnvironment,
@@ -883,6 +886,11 @@ function parseSocketIoApi(
   const auth = parseRequestlyAuth(data['auth'] ?? request['auth'], warnings);
   const scripts = readRequestlyScripts(data, record);
   const id = stringify(record['id']).trim();
+  const reconnectAttemptsRaw = Number(
+    request['reconnectMaxAttempts'] ??
+      request['reconnect_max_attempts'] ??
+      data['reconnectMaxAttempts'],
+  );
   return makeImportedRequest({
     id: id || undefined,
     name: requestName(stringify(record['name']), url),
@@ -894,6 +902,20 @@ function parseSocketIoApi(
       version: normalizeSocketIoVersion(
         request['version'] ?? data['version'] ?? request['socketioVersion'],
       ),
+      transport: normalizeSocketIoTransportMode(
+        request['transport'] ??
+          request['transportMode'] ??
+          data['transport'],
+      ),
+      reconnect: asBool(
+        request['reconnect'] ??
+          request['autoReconnect'] ??
+          data['reconnect'],
+        false,
+      ),
+      reconnectMaxAttempts: Number.isFinite(reconnectAttemptsRaw)
+        ? Math.min(100, Math.max(1, Math.trunc(reconnectAttemptsRaw)))
+        : 5,
       namespaces,
       auth: authText,
       eventNamespace:
@@ -2356,6 +2378,9 @@ function encodeRequestlyRequest(
         headers,
         queryParams,
         version: body.socketioVersion,
+        transport: body.socketioTransport,
+        reconnect: body.socketioReconnect,
+        reconnectMaxAttempts: body.socketioReconnectMaxAttempts,
         namespaces: body.socketioNamespaces
           .split(/[,\n]+/)
           .map((entry) => entry.trim())
