@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BODY_JSON_TREE_DEFAULT_NODE_LIMIT,
+  collectJsonTreeExpansion,
   decodeGrpcBody,
   decodeProtobuf,
   detectBodyKind,
@@ -69,6 +71,41 @@ describe('JSON helpers', () => {
       'root/b/0',
       'root/b/1',
     ]);
+  });
+
+  it('collects expandable JSON ids and caps default expansion for large trees', () => {
+    const value = { a: { b: { c: 1 } }, list: [{ d: 2 }] };
+    const all = collectJsonTreeExpansion(value);
+    expect(all.total).toBe(5);
+    expect(all.truncated).toBe(false);
+    const rows = flattenJsonTree(value, all.ids);
+    expect(rows.filter((row) => row.kind === 'node').map((row) => row.path)).toContain(
+      'root/list/0/d',
+    );
+
+    const capped = collectJsonTreeExpansion(value, { maxNodes: 2 });
+    expect(capped.ids.size).toBe(2);
+    expect(capped.total).toBe(5);
+    expect(capped.truncated).toBe(true);
+
+    const leafOnly = collectJsonTreeExpansion({ x: 1 });
+    expect(leafOnly.ids).toEqual(new Set(['root']));
+    expect(leafOnly.total).toBe(1);
+    expect(leafOnly.truncated).toBe(false);
+
+    // 1 root array + 200 nested arrays + 1200 nested object nodes > default cap.
+    const large = Array.from({ length: 200 }, () =>
+      Array.from({ length: 6 }, () => ({ v: 1 })),
+    );
+    const limited = collectJsonTreeExpansion(large, {
+      maxNodes: BODY_JSON_TREE_DEFAULT_NODE_LIMIT,
+    });
+    expect(limited.ids.size).toBe(BODY_JSON_TREE_DEFAULT_NODE_LIMIT);
+    expect(limited.total).toBe(1401);
+    expect(limited.truncated).toBe(true);
+    const expandedAll = collectJsonTreeExpansion(large);
+    expect(expandedAll.ids.size).toBe(1401);
+    expect(expandedAll.truncated).toBe(false);
   });
 });
 
