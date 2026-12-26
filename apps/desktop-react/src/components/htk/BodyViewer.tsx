@@ -15,7 +15,6 @@ import { SelectMenu } from '@/components/htk/SelectMenu';
 import { MarkdownPreview } from '@/components/htk/MarkdownPreview';
 import {
   BODY_HEX_RENDER_LIMIT,
-  BODY_JSON_TREE_DEFAULT_NODE_LIMIT,
   BODY_JSON_TREE_LIMIT,
   BODY_MAX_GRPC_MESSAGES,
   BODY_MAX_JSON_CHILDREN,
@@ -62,9 +61,11 @@ import { cn } from '@/lib/utils';
 import {
   RESPONSE_TEXT_FORMATS,
   RESPONSE_TEXT_FORMAT_LABELS,
+  RESPONSE_TEXT_SAFETY_MAX_CHARS,
   SYNTAX_TOKEN_COLORS,
-  buildResponseTextLines,
+  computeVirtualLineWindow,
   countSearchMatches,
+  createResponseTextLineSource,
   detectResponseTextFormat,
   filterTextLines,
   formatResponseText,
@@ -158,59 +159,117 @@ function ResponseTextBlock({
   filter: boolean;
   wrapClass: string;
 }) {
-  const lines = useMemo(
-    () => (format ? buildResponseTextLines(text, format, query, filter) : null),
+  const source = useMemo(
+    () =>
+      format
+        ? createResponseTextLineSource(text, format, query, filter)
+        : null,
     [text, format, query, filter],
   );
-  const lineDigits = lines ? Math.max(2, String(lines.length).length) : 2;
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const lineCount = source?.lineCount ?? 0;
+  const virtualizer = useVirtualizer({
+    count: lineCount,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 20,
+    overscan: 20,
+  });
+  // Warm the visible window using the pure windowing helper so even the first
+  // paint tokenizes a bounded set of lines around the viewport.
+  useEffect(() => {
+    if (!source || source.lineCount === 0) return;
+    const element = scrollRef.current;
+    const window = computeVirtualLineWindow({
+      lineCount: source.lineCount,
+      scrollTop: element?.scrollTop ?? 0,
+      viewportHeight: element?.clientHeight || 600,
+      estimatedLineHeight: 20,
+      overscan: 20,
+    });
+    for (let index = window.startIndex; index < window.endIndex; index += 1) {
+      source.lineTokens(index);
+    }
+  }, [source]);
+  const lineDigits = Math.max(2, String(Math.max(1, lineCount)).length);
   return (
     <div className="flex h-full min-h-0 flex-col">
       {leading ? <div className="shrink-0 p-3 pb-0">{leading}</div> : null}
-      {lines ? (
+      {format && source ? (
         <div
+          ref={scrollRef}
           className="min-h-0 flex-1 overflow-auto py-3"
           aria-label={`${format ?? 'text'} text`}
         >
-          {lines.map((line, index) => (
-            <div
-              key={index}
-              className="group flex min-w-full items-start hover:bg-[var(--htk-raised)]"
-            >
-              <span
-                className="sticky left-0 z-[1] shrink-0 select-none bg-[var(--htk-canvas)] pr-2 text-right font-mono text-[11px] leading-[19.5px] tabular-nums text-[var(--htk-text-tertiary)] group-hover:bg-[var(--htk-raised)]"
-                style={{ width: `calc(${lineDigits}ch + 14px)` }}
-              >
-                {index + 1}
-              </span>
-              <div
-                className={cn(
-                  'htk-data min-h-[19.5px] min-w-0 flex-1 pl-2 pr-3 leading-[1.5] text-[var(--htk-text-primary)]',
-                  wrapClass,
-                )}
-              >
-                {line.tokens.map((token, tokenIndex) => {
-                  const className = syntaxTokenClassName(token.kind);
-                  const style = { color: SYNTAX_TOKEN_COLORS[token.kind] };
-                  if (token.matched) {
-                    return (
-                      <mark
-                        key={tokenIndex}
-                        className="rounded-[2px] bg-[color-mix(in_srgb,var(--htk-signal)_38%,transparent)] px-0"
-                        style={style}
-                      >
-                        {token.text}
-                      </mark>
-                    );
-                  }
-                  return (
-                    <span key={tokenIndex} className={className} style={style}>
-                      {token.text}
-                    </span>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
+          <div
+            style={{
+              height: `${virtualizer.getTotalSize()}px`,
+              position: 'relative',
+              minWidth: '100%',
+            }}
+          >
+            {virtualizer.getVirtualItems().map((virtualLine) => {
+              const index = virtualLine.index;
+              const tokens = source.lineTokens(index);
+              return (
+                <div
+                  key={virtualLine.key}
+                  data-index={virtualLine.index}
+                  ref={virtualizer.measureElement}
+                  className="group flex min-w-full items-start hover:bg-[var(--htk-raised)]"
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    transform: `translateY(${virtualLine.start}px)`,
+                  }}
+                >
+                  <span
+                    className="sticky left-0 z-[1] shrink-0 select-none bg-[var(--htk-canvas)] pr-2 text-right font-mono text-[11px] leading-[19.5px] tabular-nums text-[var(--htk-text-tertiary)] group-hover:bg-[var(--htk-raised)]"
+                    style={{ width: `calc(${lineDigits}ch + 14px)` }}
+                  >
+                    {index + 1}
+                  </span>
+                  <div
+                    className={cn(
+                      'htk-data min-h-[19.5px] min-w-0 flex-1 pl-2 pr-3 leading-[1.5] text-[var(--htk-text-primary)]',
+                      wrapClass,
+                    )}
+                  >
+                    {tokens.map((token, tokenIndex) => {
+                      const className = syntaxTokenClassName(token.kind);
+                      const style = { color: SYNTAX_TOKEN_COLORS[token.kind] };
+                      if (token.matched) {
+                        return (
+                          <mark
+                            key={tokenIndex}
+                            className="rounded-[2px] bg-[color-mix(in_srgb,var(--htk-signal)_38%,transparent)] px-0"
+                            style={style}
+                          >
+                            {token.text}
+                          </mark>
+                        );
+                      }
+                      return (
+                        <span key={tokenIndex} className={className} style={style}>
+                          {token.text}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : format ? (
+        <div className="min-h-0 flex-1 overflow-auto p-3">
+          <Note tone="warn">
+            This text is too large to highlight interactively (
+            {describeBytes(text.length)} exceeds the{' '}
+            {describeBytes(RESPONSE_TEXT_SAFETY_MAX_CHARS)} safety limit).
+            Copy and Save still include the full body.
+          </Note>
         </div>
       ) : (
         <pre
@@ -326,20 +385,12 @@ function jsonScalarTone(value: unknown): string {
 }
 
 function JsonTree({ value }: { value: unknown }) {
-  const initialExpansion = useMemo(
-    () =>
-      collectJsonTreeExpansion(value, {
-        maxNodes: BODY_JSON_TREE_DEFAULT_NODE_LIMIT,
-      }),
-    [value],
-  );
+  const initialExpansion = useMemo(() => collectJsonTreeExpansion(value), [value]);
   const [expanded, setExpanded] = useState<Set<string>>(
     () => new Set(initialExpansion.ids),
   );
-  const [limited, setLimited] = useState(initialExpansion.truncated);
   useEffect(() => {
     setExpanded(new Set(initialExpansion.ids));
-    setLimited(initialExpansion.truncated);
   }, [initialExpansion]);
   const rows = useMemo(() => flattenJsonTree(value, expanded), [value, expanded]);
   const visibleNodes = useMemo(
@@ -363,11 +414,9 @@ function JsonTree({ value }: { value: unknown }) {
   };
   const expandAll = () => {
     setExpanded(collectJsonTreeExpansion(value).ids);
-    setLimited(false);
   };
   const collapseAll = () => {
     setExpanded(new Set());
-    setLimited(false);
   };
   const lineDigits = Math.max(2, String(rows.length).length);
   const gutterWidth = `calc(${lineDigits + 1}ch + 22px)`;
@@ -380,25 +429,12 @@ function JsonTree({ value }: { value: unknown }) {
         <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
           {visibleNodes} visible node{visibleNodes === 1 ? '' : 's'}
         </span>
-        {limited ? (
-          <span
-            className="font-mono text-[10px] text-[var(--htk-warn)]"
-            title="Large JSON: only the first nodes are expanded by default"
-          >
-            expanded {expanded.size} of {initialExpansion.total}
-          </span>
-        ) : null}
         <div className="flex-1" />
         <button
           type="button"
           onClick={expandAll}
           title={`Expand all JSON nodes (${initialExpansion.total})`}
-          className={cn(
-            'rounded px-1.5 py-0.5 font-mono text-[10px] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]',
-            limited
-              ? 'text-[var(--htk-signal)]'
-              : 'text-[var(--htk-text-tertiary)]',
-          )}
+          className="rounded px-1.5 py-0.5 font-mono text-[10px] text-[var(--htk-text-tertiary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]"
         >
           Expand all
         </button>

@@ -456,10 +456,19 @@ export const SYNTAX_TOKEN_COLORS: Record<SyntaxTokenKind, string> = {
   code: 'var(--htk-signal)',
 };
 
-/** Guard rails so huge payloads fall back to the plain text block. */
-export const RESPONSE_TEXT_HIGHLIGHT_MAX_CHARS = 192 * 1024;
-export const RESPONSE_TEXT_HIGHLIGHT_MAX_TOKENS = 16_000;
-export const RESPONSE_TEXT_MAX_NUMBERED_LINES = 3_000;
+/**
+ * Hard safety ceiling for the interactive text renderer. Normal large
+ * responses (1 MB+, 20k+ numbered lines) stay highlighted and virtualized;
+ * only truly pathological bodies (hundreds of MB) are refused with a clear
+ * message instead of freezing the UI.
+ */
+export const RESPONSE_TEXT_SAFETY_MAX_CHARS = 128 * 1024 * 1024;
+/** @deprecated Highlighting no longer has a low character cap. */
+export const RESPONSE_TEXT_HIGHLIGHT_MAX_CHARS = RESPONSE_TEXT_SAFETY_MAX_CHARS;
+/** @deprecated Tokenization is lazy per visible line and has no token cap. */
+export const RESPONSE_TEXT_HIGHLIGHT_MAX_TOKENS = Number.POSITIVE_INFINITY;
+/** @deprecated Numbered lines are virtualized and have no line-count cap. */
+export const RESPONSE_TEXT_MAX_NUMBERED_LINES = Number.POSITIVE_INFINITY;
 
 function pushToken(tokens: SyntaxToken[], kind: SyntaxTokenKind, text: string): void {
   if (!text) return;
@@ -1220,6 +1229,781 @@ export function tokenizeResponseText(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Lazy per-line tokenizers for virtualized large responses
+// ---------------------------------------------------------------------------
+
+export type ResponseLineSyntaxState =
+  | { format: 'text' }
+  | { format: 'json'; quote: string | null }
+  | {
+      format: 'markup';
+      mode: 'text' | 'comment' | 'cdata' | 'decl' | 'pi' | 'tag';
+      quote: string | null;
+    }
+  | {
+      format: 'css';
+      blocks: boolean[];
+      inValue: boolean;
+      preludeAtRule: string | null;
+      inComment: boolean;
+    }
+  | {
+      format: 'javascript';
+      lastSignificant: string;
+      blockComment: boolean;
+      templateQuote: string | null;
+    }
+  | { format: 'yaml' }
+  | { format: 'markdown'; fenceMarker: string | null };
+
+export function initialResponseLineSyntaxState(
+  format: ResponseTextFormat,
+): ResponseLineSyntaxState {
+  switch (format) {
+    case 'json':
+      return { format: 'json', quote: null };
+    case 'html':
+    case 'xml':
+      return { format: 'markup', mode: 'text', quote: null };
+    case 'css':
+      return {
+        format: 'css',
+        blocks: [],
+        inValue: false,
+        preludeAtRule: null,
+        inComment: false,
+      };
+    case 'javascript':
+      return {
+        format: 'javascript',
+        lastSignificant: '',
+        blockComment: false,
+        templateQuote: null,
+      };
+    case 'yaml':
+      return { format: 'yaml' };
+    case 'markdown':
+      return { format: 'markdown', fenceMarker: null };
+    case 'text':
+    default:
+      return { format: 'text' };
+  }
+}
+
+/** Scan a single line from just after an opening quote (or a continuation). */
+function scanToClosingQuote(
+  line: string,
+  start: number,
+  quote: string,
+): { end: number; closed: boolean } {
+  let index = start;
+  while (index < line.length) {
+    const char = line[index];
+    if (char === '\\') {
+      index += 2;
+      continue;
+    }
+    if (char === quote) return { end: index + 1, closed: true };
+    index += 1;
+  }
+  return { end: line.length, closed: false };
+}
+
+function nextLineStartsWithColon(nextLine: string | null | undefined): boolean {
+  if (!nextLine) return false;
+  let index = 0;
+  while (index < nextLine.length && /\s/.test(nextLine[index])) index += 1;
+  return nextLine[index] === ':';
+}
+
+function tokenizeJsonLine(
+  line: string,
+  state: Extract<ResponseLineSyntaxState, { format: 'json' }>,
+  nextLine?: string | null,
+): { tokens: SyntaxToken[]; state: ResponseLineSyntaxState } {
+  const tokens: SyntaxToken[] = [];
+  const numberPattern = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+  let quote = state.quote;
+  let index = 0;
+  const classifyString = (end: number): SyntaxTokenKind => {
+    let lookahead = end;
+    while (lookahead < line.length && /\s/.test(line[lookahead])) lookahead += 1;
+    if (lookahead < line.length) return line[lookahead] === ':' ? 'key' : 'string';
+    return nextLineStartsWithColon(nextLine) ? 'key' : 'string';
+  };
+  if (quote) {
+    const scanned = scanToClosingQuote(line, 0, quote);
+    pushToken(tokens, 'string', line.slice(0, scanned.end));
+    index = scanned.end;
+    if (!scanned.closed) return { tokens, state: { format: 'json', quote } };
+    quote = null;
+  }
+  while (index < line.length) {
+    const char = line[index];
+    if (/\s/.test(char)) {
+      let end = index + 1;
+      while (end < line.length && /\s/.test(line[end])) end += 1;
+      pushToken(tokens, 'plain', line.slice(index, end));
+      index = end;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      const scanned = scanToClosingQuote(line, index + 1, char);
+      pushToken(
+        tokens,
+        scanned.closed ? classifyString(scanned.end) : 'string',
+        line.slice(index, scanned.end),
+      );
+      index = scanned.end;
+      if (!scanned.closed) {
+        quote = char;
+        break;
+      }
+      continue;
+    }
+    if (char === '-' || (char >= '0' && char <= '9')) {
+      const number = stickyMatch(numberPattern, line, index);
+      if (number) {
+        pushToken(tokens, 'number', number);
+        index += number.length;
+        continue;
+      }
+    }
+    const rest = line.slice(index, index + 5);
+    if (/^(?:true|false)(?![A-Za-z0-9_$])/.test(rest)) {
+      const value = rest.startsWith('true') ? 'true' : 'false';
+      pushToken(tokens, 'boolean', value);
+      index += value.length;
+      continue;
+    }
+    if (/^null(?![A-Za-z0-9_$])/.test(rest)) {
+      pushToken(tokens, 'null', 'null');
+      index += 4;
+      continue;
+    }
+    if ('{}[],:'.includes(char)) {
+      pushToken(tokens, 'punctuation', char);
+      index += 1;
+      continue;
+    }
+    pushToken(tokens, 'plain', char);
+    index += 1;
+  }
+  return { tokens, state: { format: 'json', quote } };
+}
+
+function tokenizeMarkupLine(
+  line: string,
+  state: Extract<ResponseLineSyntaxState, { format: 'markup' }>,
+): { tokens: SyntaxToken[]; state: ResponseLineSyntaxState } {
+  const tokens: SyntaxToken[] = [];
+  let mode = state.mode;
+  let quote = state.quote;
+  let index = 0;
+  const push = (kind: SyntaxTokenKind, text: string) => pushToken(tokens, kind, text);
+  const scanToTerminator = (terminator: string, kind: SyntaxTokenKind) => {
+    const close = line.indexOf(terminator, index);
+    if (close < 0) {
+      push(kind, line.slice(index));
+      index = line.length;
+      return false;
+    }
+    const end = close + terminator.length;
+    push(kind, line.slice(index, end));
+    index = end;
+    return true;
+  };
+  const scanTag = () => {
+    while (index < line.length) {
+      const char = line[index];
+      if (char === '>') {
+        push('punctuation', '>');
+        index += 1;
+        mode = 'text';
+        quote = null;
+        return;
+      }
+      if (char === '/' && line[index + 1] === '>') {
+        push('punctuation', '/>');
+        index += 2;
+        mode = 'text';
+        quote = null;
+        return;
+      }
+      if (/\s/.test(char)) {
+        let end = index + 1;
+        while (end < line.length && /\s/.test(line[end])) end += 1;
+        push('plain', line.slice(index, end));
+        index = end;
+        continue;
+      }
+      if (char === '=') {
+        push('punctuation', '=');
+        index += 1;
+        continue;
+      }
+      if (char === '"' || char === "'") {
+        const scanned = scanToClosingQuote(line, index + 1, char);
+        push('string', line.slice(index, scanned.end));
+        index = scanned.end;
+        if (!scanned.closed) {
+          mode = 'tag';
+          quote = char;
+          return;
+        }
+        continue;
+      }
+      if (char === '<') {
+        mode = 'text';
+        quote = null;
+        return;
+      }
+      const attrStart = index;
+      while (index < line.length && !/[\s=/>]/.test(line[index])) index += 1;
+      if (index === attrStart) index += 1;
+      push('attr', line.slice(attrStart, index));
+    }
+    mode = 'tag';
+    quote = null;
+  };
+  while (index < line.length) {
+    if (mode === 'comment') {
+      if (scanToTerminator('-->', 'comment')) mode = 'text';
+      continue;
+    }
+    if (mode === 'cdata') {
+      if (scanToTerminator(']]>', 'meta')) mode = 'text';
+      continue;
+    }
+    if (mode === 'decl') {
+      if (scanToTerminator('>', 'meta')) mode = 'text';
+      continue;
+    }
+    if (mode === 'pi') {
+      if (scanToTerminator('?>', 'meta')) mode = 'text';
+      continue;
+    }
+    if (mode === 'tag') {
+      if (quote) {
+        const scanned = scanToClosingQuote(line, index, quote);
+        push('string', line.slice(index, scanned.end));
+        index = scanned.end;
+        if (!scanned.closed) {
+          return { tokens, state: { format: 'markup', mode, quote } };
+        }
+        quote = null;
+        continue;
+      }
+      scanTag();
+      continue;
+    }
+    if (line.startsWith('<!--', index)) {
+      const close = line.indexOf('-->', index + 4);
+      if (close < 0) {
+        push('comment', line.slice(index));
+        index = line.length;
+        mode = 'comment';
+      } else {
+        const end = close + 3;
+        push('comment', line.slice(index, end));
+        index = end;
+      }
+      continue;
+    }
+    if (line.startsWith('<![CDATA[', index)) {
+      const close = line.indexOf(']]>', index + 9);
+      if (close < 0) {
+        push('meta', line.slice(index));
+        index = line.length;
+        mode = 'cdata';
+      } else {
+        const end = close + 3;
+        push('meta', line.slice(index, end));
+        index = end;
+      }
+      continue;
+    }
+    if (line.startsWith('<!', index)) {
+      const close = line.indexOf('>', index + 2);
+      if (close < 0) {
+        push('meta', line.slice(index));
+        index = line.length;
+        mode = 'decl';
+      } else {
+        const end = close + 1;
+        push('meta', line.slice(index, end));
+        index = end;
+      }
+      continue;
+    }
+    if (line.startsWith('<?', index)) {
+      const close = line.indexOf('?>', index + 2);
+      if (close < 0) {
+        push('meta', line.slice(index));
+        index = line.length;
+        mode = 'pi';
+      } else {
+        const end = close + 2;
+        push('meta', line.slice(index, end));
+        index = end;
+      }
+      continue;
+    }
+    const next = line[index + 1] ?? '';
+    if (line[index] === '<' && (next === '/' || /[A-Za-z]/.test(next))) {
+      if (next === '/') {
+        push('punctuation', '</');
+        index += 2;
+      } else {
+        push('punctuation', '<');
+        index += 1;
+      }
+      const nameStart = index;
+      while (index < line.length && /[A-Za-z0-9:_-]/.test(line[index])) index += 1;
+      if (index > nameStart) push('tag', line.slice(nameStart, index));
+      mode = 'tag';
+      quote = null;
+      continue;
+    }
+    let end = line.indexOf('<', index);
+    if (end < 0) end = line.length;
+    if (end === index) end += 1;
+    push('plain', line.slice(index, end));
+    index = end;
+  }
+  return { tokens, state: { format: 'markup', mode, quote } };
+}
+
+function tokenizeCssLine(
+  line: string,
+  state: Extract<ResponseLineSyntaxState, { format: 'css' }>,
+): { tokens: SyntaxToken[]; state: ResponseLineSyntaxState } {
+  const tokens: SyntaxToken[] = [];
+  const blocks = state.blocks.slice();
+  let inValue = state.inValue;
+  let preludeAtRule = state.preludeAtRule;
+  let inComment = state.inComment;
+  const numberPattern = /#[0-9a-fA-F]{3,8}\b|(?:\d+\.?\d*|\.\d+)(?:[a-z%]+)?/iy;
+  const inDeclarations = () => blocks.length > 0 && blocks[blocks.length - 1];
+  let index = 0;
+  while (index < line.length) {
+    const char = line[index];
+    const next = line[index + 1] ?? '';
+    if (inComment) {
+      const close = line.indexOf('*/', index);
+      if (close < 0) {
+        pushToken(tokens, 'comment', line.slice(index));
+        index = line.length;
+      } else {
+        const end = close + 2;
+        pushToken(tokens, 'comment', line.slice(index, end));
+        index = end;
+        inComment = false;
+      }
+      continue;
+    }
+    if (/\s/.test(char)) {
+      let end = index + 1;
+      while (end < line.length && /\s/.test(line[end])) end += 1;
+      pushToken(tokens, 'plain', line.slice(index, end));
+      index = end;
+      continue;
+    }
+    if (char === '/' && next === '*') {
+      const close = line.indexOf('*/', index + 2);
+      if (close < 0) {
+        pushToken(tokens, 'comment', line.slice(index));
+        index = line.length;
+        inComment = true;
+      } else {
+        const end = close + 2;
+        pushToken(tokens, 'comment', line.slice(index, end));
+        index = end;
+      }
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      const scanned = scanToClosingQuote(line, index + 1, char);
+      pushToken(tokens, 'string', line.slice(index, scanned.end));
+      index = scanned.end;
+      continue;
+    }
+    if (char === '{') {
+      const blockIsDeclarations = !(
+        preludeAtRule !== null && CSS_RULE_LIST_AT_RULES.has(preludeAtRule)
+      );
+      blocks.push(blockIsDeclarations);
+      preludeAtRule = null;
+      inValue = false;
+      pushToken(tokens, 'punctuation', char);
+      index += 1;
+      continue;
+    }
+    if (char === '}') {
+      blocks.pop();
+      preludeAtRule = null;
+      inValue = false;
+      pushToken(tokens, 'punctuation', char);
+      index += 1;
+      continue;
+    }
+    if (!inDeclarations()) {
+      if (char === '@') {
+        let end = index + 1;
+        while (end < line.length && /[A-Za-z0-9_-]/.test(line[end])) end += 1;
+        const name = line.slice(index + 1, end).toLowerCase();
+        if (name) preludeAtRule = name;
+        pushToken(tokens, 'keyword', line.slice(index, end));
+        index = end;
+        continue;
+      }
+      if (char === '#' || char === '.' || char === ':') {
+        pushToken(tokens, 'punctuation', char);
+        index += 1;
+        continue;
+      }
+      if (/[A-Za-z_-]/.test(char)) {
+        let end = index + 1;
+        while (end < line.length && /[A-Za-z0-9_-]/.test(line[end])) end += 1;
+        pushToken(tokens, 'selector', line.slice(index, end));
+        index = end;
+        continue;
+      }
+      if (/[0-9]/.test(char)) {
+        const number = stickyMatch(numberPattern, line, index);
+        if (number) {
+          pushToken(tokens, 'number', number);
+          index += number.length;
+          continue;
+        }
+      }
+      pushToken(tokens, 'punctuation', char);
+      index += 1;
+      continue;
+    }
+    if (char === ';') {
+      inValue = false;
+      pushToken(tokens, 'punctuation', char);
+      index += 1;
+      continue;
+    }
+    if (!inValue) {
+      if (char === ':') {
+        inValue = true;
+        pushToken(tokens, 'punctuation', char);
+        index += 1;
+        continue;
+      }
+      if (/[A-Za-z_-]/.test(char)) {
+        let end = index + 1;
+        while (end < line.length && /[A-Za-z0-9_-]/.test(line[end])) end += 1;
+        pushToken(tokens, 'property', line.slice(index, end));
+        index = end;
+        continue;
+      }
+      pushToken(tokens, 'punctuation', char);
+      index += 1;
+      continue;
+    }
+    if (char === '!' && /^important\b/i.test(line.slice(index + 1))) {
+      const match = /^!important\b/i.exec(line.slice(index))![0];
+      pushToken(tokens, 'keyword', match);
+      index += match.length;
+      continue;
+    }
+    if (/[0-9#.]/.test(char)) {
+      const number = stickyMatch(numberPattern, line, index);
+      if (number) {
+        pushToken(tokens, 'number', number);
+        index += number.length;
+        continue;
+      }
+    }
+    if (/[A-Za-z_-]/.test(char)) {
+      let end = index + 1;
+      while (end < line.length && /[A-Za-z0-9_-]/.test(line[end])) end += 1;
+      pushToken(tokens, 'keyword', line.slice(index, end));
+      index = end;
+      continue;
+    }
+    pushToken(tokens, 'punctuation', char);
+    index += 1;
+  }
+  return {
+    tokens,
+    state: { format: 'css', blocks, inValue, preludeAtRule, inComment },
+  };
+}
+
+function tokenizeJavascriptLine(
+  line: string,
+  state: Extract<ResponseLineSyntaxState, { format: 'javascript' }>,
+  nextLine?: string | null,
+): { tokens: SyntaxToken[]; state: ResponseLineSyntaxState } {
+  const tokens: SyntaxToken[] = [];
+  let lastSignificant = state.lastSignificant;
+  let blockComment = state.blockComment;
+  let templateQuote = state.templateQuote;
+  const numberPattern =
+    /0[xX][0-9a-fA-F_]+n?|0[bB][01_]+n?|0[oO][0-7_]+n?|(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:[eE][+-]?[\d_]+)?n?/y;
+  const append = (kind: SyntaxTokenKind, value: string) => {
+    pushToken(tokens, kind, value);
+    const trimmed = value.trimEnd();
+    if (trimmed) lastSignificant = trimmed[trimmed.length - 1];
+  };
+  let index = 0;
+  while (index < line.length) {
+    const char = line[index];
+    const next = line[index + 1] ?? '';
+    if (blockComment) {
+      const close = line.indexOf('*/', index);
+      if (close < 0) {
+        append('comment', line.slice(index));
+        index = line.length;
+      } else {
+        const end = close + 2;
+        append('comment', line.slice(index, end));
+        index = end;
+        blockComment = false;
+      }
+      continue;
+    }
+    if (templateQuote === '`') {
+      const scanned = scanToClosingQuote(line, index, '`');
+      append('string', line.slice(index, scanned.end));
+      index = scanned.end;
+      if (scanned.closed) templateQuote = null;
+      continue;
+    }
+    if (/\s/.test(char)) {
+      let end = index + 1;
+      while (end < line.length && /\s/.test(line[end])) end += 1;
+      pushToken(tokens, 'plain', line.slice(index, end));
+      index = end;
+      continue;
+    }
+    if (char === '/' && next === '/') {
+      append('comment', line.slice(index));
+      index = line.length;
+      continue;
+    }
+    if (char === '/' && next === '*') {
+      const close = line.indexOf('*/', index + 2);
+      if (close < 0) {
+        append('comment', line.slice(index));
+        index = line.length;
+        blockComment = true;
+      } else {
+        const end = close + 2;
+        append('comment', line.slice(index, end));
+        index = end;
+      }
+      continue;
+    }
+    if (char === '"' || char === "'" || char === '`') {
+      const scanned = scanToClosingQuote(line, index + 1, char);
+      append('string', line.slice(index, scanned.end));
+      index = scanned.end;
+      if (char === '`' && !scanned.closed) templateQuote = '`';
+      continue;
+    }
+    if (
+      char === '/' &&
+      (lastSignificant === '' || '=(:,![&|?{};+-*%<>'.includes(lastSignificant))
+    ) {
+      let end = index + 1;
+      let inClass = false;
+      while (end < line.length) {
+        const regexChar = line[end];
+        end += 1;
+        if (regexChar === '\\' && end < line.length) end += 1;
+        else if (regexChar === '[') inClass = true;
+        else if (regexChar === ']') inClass = false;
+        else if (regexChar === '/' && !inClass) break;
+      }
+      append('keyword', line.slice(index, end));
+      index = end;
+      continue;
+    }
+    if (/[0-9]/.test(char) || (char === '.' && /[0-9]/.test(next))) {
+      const number = stickyMatch(numberPattern, line, index);
+      if (number) {
+        append('number', number);
+        index += number.length;
+        continue;
+      }
+    }
+    if (/[A-Za-z_$]/.test(char)) {
+      let end = index + 1;
+      while (end < line.length && /[A-Za-z0-9_$]/.test(line[end])) end += 1;
+      const word = line.slice(index, end);
+      let lookahead = end;
+      while (lookahead < line.length && /\s/.test(line[lookahead])) lookahead += 1;
+      let kind: SyntaxTokenKind = 'plain';
+      if (word === 'true' || word === 'false') kind = 'boolean';
+      else if (word === 'null' || word === 'undefined') kind = 'null';
+      else if (JS_KEYWORDS.has(word)) kind = 'keyword';
+      else if (
+        (line[lookahead] === ':' ||
+          (lookahead >= line.length && nextLineStartsWithColon(nextLine))) &&
+        (lastSignificant === '{' || lastSignificant === ',')
+      ) {
+        kind = 'key';
+      }
+      append(kind, word);
+      index = end;
+      continue;
+    }
+    append('punctuation', char);
+    index += 1;
+  }
+  return {
+    tokens,
+    state: {
+      format: 'javascript',
+      lastSignificant,
+      blockComment,
+      templateQuote,
+    },
+  };
+}
+
+export function tokenizeResponseTextLine(
+  line: string,
+  state: ResponseLineSyntaxState,
+  nextLine?: string | null,
+): { tokens: SyntaxToken[]; state: ResponseLineSyntaxState } {
+  switch (state.format) {
+    case 'json':
+      return tokenizeJsonLine(line, state, nextLine);
+    case 'markup':
+      return tokenizeMarkupLine(line, state);
+    case 'css':
+      return tokenizeCssLine(line, state);
+    case 'javascript':
+      return tokenizeJavascriptLine(line, state, nextLine);
+    case 'yaml': {
+      const tokens: SyntaxToken[] = [];
+      tokenizeYamlLine(line, tokens);
+      return { tokens, state };
+    }
+    case 'markdown': {
+      const tokens: SyntaxToken[] = [];
+      const fence = tokenizeMarkdownLine(
+        line,
+        tokens,
+        state.fenceMarker ? { marker: state.fenceMarker } : null,
+      );
+      return {
+        tokens,
+        state: { format: 'markdown', fenceMarker: fence?.marker ?? null },
+      };
+    }
+    case 'text':
+    default: {
+      const tokens: SyntaxToken[] = [];
+      pushToken(tokens, 'plain', line);
+      return { tokens, state };
+    }
+  }
+}
+
+export interface ResponseTextLineSource {
+  readonly lineCount: number;
+  lineText(index: number): string;
+  lineTokens(index: number): HighlightedSyntaxToken[];
+}
+
+export interface ResponseTextLineSourceOptions {
+  maxChars?: number;
+}
+
+export function createResponseTextLineSource(
+  text: string,
+  format: ResponseTextFormat,
+  query = '',
+  filter = false,
+  options: ResponseTextLineSourceOptions = {},
+): ResponseTextLineSource | null {
+  const maxChars = options.maxChars ?? RESPONSE_TEXT_SAFETY_MAX_CHARS;
+  if (text.length > maxChars) return null;
+  const needle = query.trim();
+  const display = filter && needle ? filterTextLines(text, needle) : text;
+  if (display.length > maxChars) return null;
+  if (display.length === 0) {
+    return { lineCount: 0, lineText: () => '', lineTokens: () => [] };
+  }
+  const starts: number[] = [0];
+  let cursor = 0;
+  while (cursor < display.length) {
+    const newline = display.indexOf('\n', cursor);
+    if (newline < 0) break;
+    starts.push(newline + 1);
+    cursor = newline + 1;
+  }
+  const lineCount = starts.length;
+  const lineText = (index: number): string => {
+    if (index < 0 || index >= lineCount) return '';
+    const start = starts[index];
+    let end = index + 1 < lineCount ? starts[index + 1] - 1 : display.length;
+    if (end > start && display.charCodeAt(end - 1) === 13) end -= 1;
+    return display.slice(start, end);
+  };
+  const cache: Array<HighlightedSyntaxToken[] | undefined> = new Array(lineCount);
+  let processed = 0;
+  let state = initialResponseLineSyntaxState(format);
+  const lineTokens = (index: number): HighlightedSyntaxToken[] => {
+    if (index < 0 || index >= lineCount) return [];
+    const cached = cache[index];
+    if (cached) return cached;
+    while (processed <= index) {
+      const currentLine = lineText(processed);
+      const nextLine = processed + 1 < lineCount ? lineText(processed + 1) : null;
+      const result = tokenizeResponseTextLine(currentLine, state, nextLine);
+      state = result.state;
+      cache[processed] = highlightLineTokens(result.tokens, needle);
+      processed += 1;
+    }
+    return cache[index] ?? [];
+  };
+  return { lineCount, lineText, lineTokens };
+}
+
+export interface VirtualLineWindow {
+  /** First rendered line index. */
+  startIndex: number;
+  /** Exclusive end line index. */
+  endIndex: number;
+}
+
+/**
+ * Pure windowing math for a uniform-height virtualized line list. Used to
+ * warm the visible window and easy to test independently of DOM measurement.
+ */
+export function computeVirtualLineWindow(params: {
+  lineCount: number;
+  scrollTop: number;
+  viewportHeight: number;
+  estimatedLineHeight: number;
+  overscan?: number;
+}): VirtualLineWindow {
+  const { lineCount, scrollTop, viewportHeight, estimatedLineHeight } = params;
+  if (!Number.isFinite(lineCount) || lineCount <= 0) {
+    return { startIndex: 0, endIndex: 0 };
+  }
+  const count = Math.floor(lineCount);
+  const rowHeight = Math.max(1, estimatedLineHeight);
+  const viewport = Math.max(0, viewportHeight);
+  const top = Math.max(0, scrollTop);
+  const overscan = Math.max(0, Math.floor(params.overscan ?? 4));
+  const firstVisible = Math.min(count - 1, Math.max(0, Math.floor(top / rowHeight)));
+  const visibleCount = Math.max(1, Math.ceil(viewport / rowHeight));
+  const startIndex = Math.max(0, firstVisible - overscan);
+  const endIndex = Math.min(count, firstVisible + visibleCount + overscan);
+  return { startIndex, endIndex: Math.max(startIndex, endIndex) };
+}
+
 export function splitSyntaxLines(tokens: SyntaxToken[]): SyntaxToken[][] {
   const lines: SyntaxToken[][] = [[]];
   for (const token of tokens) {
@@ -1332,31 +2116,28 @@ export function highlightLineTokens(
 
 /**
  * Build line-numbered, syntax-highlighted lines for a text response.
- * Returns null when the body exceeds the lightweight viewer limits so the
- * caller can fall back to the plain preformatted view.
+ * Kept for callers that need a materialized array; the BodyViewer uses the
+ * lazy line source directly so large responses only tokenize visible lines.
+ * Returns null only when the pathological safety ceiling is exceeded.
  */
 export function buildResponseTextLines(
   text: string,
   format: ResponseTextFormat,
   query = '',
   filter = false,
+  options: ResponseTextLineSourceOptions = {},
 ): HighlightedTextLine[] | null {
-  const needle = query.trim();
-  const display = filter && needle ? filterTextLines(text, needle) : text;
-  if (display.length === 0) return [];
-  if (display.length > RESPONSE_TEXT_HIGHLIGHT_MAX_CHARS) return null;
-  let lineCount = 1;
-  for (let index = 0; index < display.length; index += 1) {
-    if (display.charCodeAt(index) === 10) {
-      lineCount += 1;
-      if (lineCount > RESPONSE_TEXT_MAX_NUMBERED_LINES) return null;
-    }
+  const source = createResponseTextLineSource(
+    text,
+    format,
+    query,
+    filter,
+    options,
+  );
+  if (!source) return null;
+  const lines: HighlightedTextLine[] = new Array(source.lineCount);
+  for (let index = 0; index < source.lineCount; index += 1) {
+    lines[index] = { tokens: source.lineTokens(index) };
   }
-  let tokens = tokenizeResponseText(display, format);
-  if (tokens.length > RESPONSE_TEXT_HIGHLIGHT_MAX_TOKENS) {
-    tokens = [{ kind: 'plain', text: display }];
-  }
-  return splitSyntaxLines(tokens).map((lineTokens) => ({
-    tokens: highlightLineTokens(lineTokens, needle),
-  }));
+  return lines;
 }
