@@ -13,6 +13,7 @@ import {
   type RequestBodyModel,
   type RequestModel,
   type RequestSettingsModel,
+  type WebSocketMessageModel,
 } from '../../api-model';
 
 export function asMap(value: unknown): Record<string, any> {
@@ -138,6 +139,24 @@ export function bodyNone(): RequestBodyModel {
     grpcMetadata: '',
     grpcCompression: 'identity',
     grpcTransport: 'auto',
+    websocketSubprotocols: '',
+    websocketMessages: [],
+  };
+}
+
+export function bodyWebsocket(init?: {
+  subprotocols?: string;
+  messages?: WebSocketMessageModel[];
+  text?: string;
+  base64?: string;
+}): RequestBodyModel {
+  return {
+    ...bodyNone(),
+    mode: 'websocket',
+    text: init?.text ?? '',
+    base64: init?.base64 ?? '',
+    websocketSubprotocols: init?.subprotocols ?? '',
+    websocketMessages: init?.messages ?? [],
   };
 }
 

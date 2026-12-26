@@ -581,6 +581,17 @@ export default function App() {
         },
       },
       {
+        id: 'api-new-websocket-request',
+        label: 'New WebSocket request',
+        group: 'API',
+        keywords: ['websocket', 'ws', 'wss', 'socket'],
+        icon: Plus,
+        onSelect: () => {
+          setSection('api');
+          api.newWebSocketRequest();
+        },
+      },
+      {
         id: 'api-save',
         label: 'Save API collection',
         group: 'API',

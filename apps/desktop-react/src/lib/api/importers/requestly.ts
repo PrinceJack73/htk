@@ -3,6 +3,7 @@ import {
   normalizeKeyValueDataType,
   normalizeRawBodyType,
   parseAuth,
+  parseWebSocketMessages,
   type ApiAuthModel,
   type ApiItemModel,
   type CollectionModel,
@@ -22,12 +23,14 @@ import {
   bodyMultipart,
   bodyNone,
   bodyRaw,
+  bodyWebsocket,
   emptyMultipartField,
   ensureHeader,
   makeAuth,
   makeImportedCollection,
   makeImportedRequest,
 } from './common';
+import { parseWebSocketSubprotocols } from '../websocket';
 
 export const DEFAULT_REQUESTLY_COLLECTION_NAME = 'Imported Requestly collections';
 const MAX_RECORDS = 5000;
@@ -711,6 +714,78 @@ function parseHttpApi(
   });
 }
 
+function parseWebsocketApi(
+  record: Record<string, any>,
+  data: Record<string, any>,
+  legacy: boolean,
+  warnings: string[],
+): RequestModel {
+  const requestRaw = data['request'];
+  const request =
+    requestRaw && typeof requestRaw === 'object' && !Array.isArray(requestRaw)
+      ? asMap(requestRaw)
+      : data;
+  const headers = mappedPairs(request['headers'], true);
+  let subprotocols = '';
+  const extension = asMap(data['websocket'] ?? request['websocket']);
+  const rawSubs = request['subprotocols'] ?? data['subprotocols'] ?? extension['subprotocols'];
+  if (Array.isArray(rawSubs)) {
+    subprotocols = rawSubs.map((entry) => stringify(entry).trim()).filter(Boolean).join(', ');
+  } else {
+    subprotocols = stringify(rawSubs).trim();
+  }
+  for (let index = headers.length - 1; index >= 0; index -= 1) {
+    const key = (headers[index].key ?? '').trim();
+    if (key.toLowerCase() === 'sec-websocket-protocol') {
+      if (!subprotocols) subprotocols = headers[index].value;
+      headers.splice(index, 1);
+    }
+  }
+  let url = applyPathVariables(
+    stringify(request['url']),
+    request['pathVariables'] ?? request['path_variables'],
+  );
+  const queryParams = mappedPairs(request['queryParams'] ?? request['query_params'], false);
+  for (const param of queryParams) {
+    if (!param.enabled || !param.key.trim()) continue;
+    const separator = url.includes('?') ? '&' : '?';
+    url += `${separator}${encodeURIComponent(param.key)}=${encodeURIComponent(param.value)}`;
+  }
+  let text = '';
+  let base64 = '';
+  const rawBody = request['body'] ?? data['body'];
+  if (typeof rawBody === 'string') {
+    text = rawBody;
+  } else if (rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)) {
+    const bodyMap = asMap(rawBody);
+    const binary = stringify(bodyMap['base64'] ?? bodyMap['binary']).trim();
+    if (binary) base64 = binary;
+    else text = stringify(bodyMap['raw'] ?? bodyMap['text'] ?? bodyMap['data'] ?? bodyMap['message']);
+  } else if (rawBody != null) {
+    text = stringify(rawBody);
+  }
+  const messages = parseWebSocketMessages(
+    request['messages'] ??
+      data['messages'] ??
+      data['websocketMessages'] ??
+      extension['messages'],
+  );
+  const auth = parseRequestlyAuth(data['auth'] ?? request['auth'], warnings);
+  const scripts = readRequestlyScripts(data, record);
+  const id = stringify(record['id']).trim();
+  return makeImportedRequest({
+    id: id || undefined,
+    name: requestName(stringify(record['name']), url),
+    method: httpMethod(request['method'], 'GET'),
+    url,
+    headers,
+    params: [],
+    body: bodyWebsocket({ subprotocols, messages, text, base64 }),
+    auth,
+    scripts,
+  });
+}
+
 function parseGraphqlApi(
   record: Record<string, any>,
   data: Record<string, any>,
@@ -1034,7 +1109,8 @@ export function importRequestly(
     const dataType = dataTypeRaw.toLowerCase();
     const isHttp = dataType === 'http' || (legacy && !dataType);
     const isGraphql = dataType === 'graphql';
-    if (!isHttp && !isGraphql) {
+    const isWebsocket = dataType === 'websocket';
+    if (!isHttp && !isGraphql && !isWebsocket) {
       if (!dataType) malformedRecords++;
       else {
         const label = unsupportedTypeLabel(dataType);
@@ -1047,9 +1123,11 @@ export function importRequestly(
       continue;
     }
     try {
-      const request = isGraphql
-        ? parseGraphqlApi(record, data, legacy, warnings)
-        : parseHttpApi(record, data, legacy, warnings);
+      const request = isWebsocket
+        ? parseWebsocketApi(record, data, legacy, warnings)
+        : isGraphql
+          ? parseGraphqlApi(record, data, legacy, warnings)
+          : parseHttpApi(record, data, legacy, warnings);
       acceptedRequests++;
       const targetKey = targetForRecord(record);
       if (targetKey) nodesByKey[targetKey].children.push(request);
@@ -1117,7 +1195,7 @@ export function importRequestly(
   }
   for (const [label, count] of Object.entries(unsupportedTypes)) {
     warnings.push(
-      `${count} Requestly ${label} ${count === 1 ? 'request was' : 'requests were'} skipped: only HTTP and GraphQL requests are supported.`,
+      `${count} Requestly ${label} ${count === 1 ? 'request was' : 'requests were'} skipped: only HTTP, GraphQL and WebSocket requests are supported.`,
     );
   }
   const environments = root['environments'];
@@ -1150,8 +1228,214 @@ export function importRequestly(
   for (const collection of collections) countItems(collection.items);
   if (collections.length === 0 || requestCount === 0) {
     throw new Error(
-      'The Requestly export contains no importable HTTP or GraphQL requests.',
+      'The Requestly export contains no importable HTTP, GraphQL or WebSocket requests.',
     );
   }
   return { collections, warnings, requestCount };
+}
+
+function requestlyAuth(auth: ApiAuthModel, warnings: string[]): Record<string, unknown> {
+  switch (auth.type) {
+    case 'none':
+      return { type: 'no_auth' };
+    case 'inherit':
+    case 'session':
+      return { type: 'inherit' };
+    case 'bearer':
+      return { type: 'bearer_token', token: auth.token, headerPrefix: 'Bearer' };
+    case 'basic':
+      return { type: 'basic_auth', username: auth.username, password: auth.password };
+    case 'apikey':
+      return {
+        type: 'api_key',
+        key: auth.apiKeyName,
+        value: auth.apiKeyValue,
+        addTo: auth.apiKeyInHeader ? 'HEADER' : 'QUERY',
+      };
+    default:
+      warnings.push(
+        `Requestly export does not preserve ${auth.type} auth; exported as inherited auth.`,
+      );
+      return { type: 'inherit' };
+  }
+}
+
+function requestlyScripts(scripts: ApiScriptsModel): Record<string, unknown> | null {
+  if (!scripts.preRequest && !scripts.postResponse) return null;
+  return {
+    preRequest: scripts.preRequest,
+    postResponse: scripts.postResponse,
+  };
+}
+
+function encodeRequestlyBody(body: RequestBodyModel, warnings: string[]): Record<string, unknown> | null {
+  if (body.mode === 'none') return null;
+  if (body.mode === 'graphql') return null;
+  if (body.mode === 'multipart') {
+    return {
+      contentType: 'multipart/form-data',
+      formData: body.multipart
+        .filter((field) => field.name)
+        .map((field) => ({
+          key: field.name,
+          value: field.isFile ? field.path : field.value,
+          isEnabled: field.enabled,
+        })),
+    };
+  }
+  if (body.mode === 'base64') {
+    return { contentType: 'binary', binary: body.base64 };
+  }
+  if (body.mode === 'json') {
+    return { contentType: 'application/json', raw: body.text };
+  }
+  if (body.mode === 'raw') {
+    return {
+      contentType: 'text/plain',
+      raw: body.text,
+      options: { raw: { language: body.rawType } },
+    };
+  }
+  if (body.mode === 'websocket') {
+    return { raw: body.text, base64: body.base64 };
+  }
+  warnings.push(`Requestly export skipped an unsupported ${body.mode} body.`);
+  return null;
+}
+
+function encodeRequestlyRequest(
+  request: RequestModel,
+  warnings: string[],
+): Record<string, unknown> {
+  const headers = request.headers.map((header) => ({
+    key: header.key,
+    value: header.value,
+    isEnabled: header.enabled,
+  }));
+  const queryParams = request.params.map((param) => ({
+    key: param.key,
+    value: param.value,
+    isEnabled: param.enabled,
+  }));
+  const scripts = requestlyScripts(request.scripts);
+  if (request.body.mode === 'websocket') {
+    const body = request.body;
+    return {
+      type: 'websocket',
+      request: {
+        url: request.url,
+        method: request.method || 'GET',
+        headers,
+        queryParams,
+        subprotocols: parseWebSocketSubprotocols(body.websocketSubprotocols),
+        body: { raw: body.text, base64: body.base64 },
+        messages: body.websocketMessages.map((message) => ({
+          id: message.id,
+          name: message.name,
+          kind: message.kind,
+          payload: message.payload,
+        })),
+      },
+      auth: requestlyAuth(request.auth, warnings),
+      ...(scripts ? { scripts } : {}),
+    };
+  }
+  if (request.body.mode === 'graphql') {
+    return {
+      type: 'graphql',
+      request: {
+        url: request.url,
+        method: request.method || 'POST',
+        headers,
+        queryParams,
+        query: request.body.text,
+        variables: request.body.graphqlVariables,
+        ...(request.body.operationName
+          ? { operationName: request.body.operationName }
+          : {}),
+        ...(request.graphqlSchemaUrl
+          ? { schemaSource: { kind: 'url', documentUrl: request.graphqlSchemaUrl } }
+          : {}),
+      },
+      auth: requestlyAuth(request.auth, warnings),
+      ...(scripts ? { scripts } : {}),
+    };
+  }
+  const body = encodeRequestlyBody(request.body, warnings);
+  return {
+    type: 'http',
+    request: {
+      url: request.url,
+      method: request.method,
+      headers,
+      queryParams,
+      ...(body ? { body } : {}),
+    },
+    auth: requestlyAuth(request.auth, warnings),
+    ...(scripts ? { scripts } : {}),
+  };
+}
+
+export function encodeRequestlyCollection(
+  collection: CollectionModel,
+  warnings: string[] = [],
+): string {
+  const rootId = collection.docId || stringify(collection.raw.id) || 'collection_root';
+  const records: Record<string, unknown>[] = [];
+  const variables: Record<string, unknown> = {};
+  for (const variable of collection.variables) {
+    if (!variable.key.trim()) continue;
+    variables[variable.key] = {
+      ...(variable.id ? { id: variable.id } : {}),
+      syncValue: variable.value,
+      localValue: variable.value,
+      isEnabled: variable.enabled,
+    };
+  }
+  const collectionScripts = requestlyScripts(collection.scripts);
+  records.push({
+    id: rootId,
+    type: 'collection',
+    name: collection.name,
+    data: {
+      ...(Object.keys(variables).length ? { variables } : {}),
+      auth: requestlyAuth(collection.auth, warnings),
+      ...(collectionScripts ? { scripts: collectionScripts } : {}),
+    },
+  });
+  const walk = (items: ApiItemModel[], parentId: string) => {
+    for (const item of items) {
+      if (item.kind === 'folder') {
+        const folderId = item.id || `folder_${records.length}`;
+        const scripts = requestlyScripts(item.scripts);
+        records.push({
+          id: folderId,
+          type: 'collection',
+          parentId,
+          name: item.name,
+          data: {
+            ...(scripts ? { scripts } : {}),
+          },
+        });
+        walk(item.items, folderId);
+      } else {
+        records.push({
+          id: item.id,
+          type: 'api',
+          parentId,
+          name: item.name,
+          data: encodeRequestlyRequest(item, warnings),
+        });
+      }
+    }
+  };
+  walk(collection.items, rootId);
+  return JSON.stringify(
+    {
+      meta: { version: '1.1.0' },
+      records,
+    },
+    null,
+    2,
+  );
 }

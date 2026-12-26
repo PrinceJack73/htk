@@ -204,6 +204,7 @@ export function ApiSidebar({
     const isDirty = workspace.dirtyRequests.has(request.id);
     const graphql = request.body.mode === 'graphql';
     const grpc = request.body.mode === 'grpc';
+    const websocket = request.body.mode === 'websocket';
     const renaming = rename?.kind === 'item' && rename.itemId === request.id;
     return (
       <div
@@ -224,6 +225,10 @@ export function ApiSidebar({
         ) : grpc ? (
           <span className="inline-flex h-[18px] w-[42px] shrink-0 items-center justify-center rounded-[3px] border border-[color-mix(in_srgb,var(--htk-info)_35%,transparent)] bg-[color-mix(in_srgb,var(--htk-info)_10%,transparent)] font-mono text-[9px] font-medium text-[var(--htk-info)]">
             gRPC
+          </span>
+        ) : websocket ? (
+          <span className="inline-flex h-[18px] w-[42px] shrink-0 items-center justify-center rounded-[3px] border border-[color-mix(in_srgb,var(--htk-warn)_35%,transparent)] bg-[color-mix(in_srgb,var(--htk-warn)_10%,transparent)] font-mono text-[9px] font-medium text-[var(--htk-warn)]">
+            WS
           </span>
         ) : (
           <span className="shrink-0">
@@ -543,6 +548,15 @@ export function ApiSidebar({
                       label: 'gRPC request',
                       icon: <Send size={12} />,
                       action: () => workspace.newGrpcRequest(),
+                    },
+                    {
+                      label: 'WebSocket request',
+                      icon: (
+                        <span className="font-mono text-[9px] text-[var(--htk-warn)]">
+                          WS
+                        </span>
+                      ),
+                      action: () => workspace.newWebSocketRequest(),
                     },
                     {
                       label: 'Folder',

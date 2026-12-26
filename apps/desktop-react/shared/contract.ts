@@ -451,6 +451,52 @@ export interface SendWsFramesParams {
   frames: { opcode: number; payloadBase64: string; fin: boolean }[];
 }
 
+export interface WebSocketConnectParams {
+  url: string;
+  headers?: Header[];
+  subprotocols?: string[];
+  timeoutMs?: number;
+  verifyTls?: boolean;
+}
+
+export interface WebSocketConnectResult {
+  connectionId: string;
+  url: string;
+  status: number;
+  responseHeaders: Header[];
+  subprotocol: string;
+}
+
+export interface WebSocketSendParams {
+  connectionId: string;
+  kind: 'text' | 'binary';
+  /** UTF-8 text for `text`, base64 bytes for `binary`. */
+  payload: string;
+}
+
+export type WebSocketEventKind =
+  | 'message'
+  | 'sent'
+  | 'control'
+  | 'close'
+  | 'error';
+
+export interface WebSocketEventRow {
+  connectionId: string;
+  kind: WebSocketEventKind;
+  timestampMs: number;
+  direction?: 'in' | 'out';
+  opcode?: number;
+  /** Present for text data messages and UTF-8 control payloads. */
+  text?: string;
+  /** Present for binary data messages and control payloads. */
+  payloadBase64?: string;
+  size?: number;
+  code?: number;
+  reason?: string;
+  error?: string;
+}
+
 /** The object exposed as `window.htk` by `electron/preload.ts`. */
 export interface AwsCredentials {
   accessKeyId: string;
@@ -550,6 +596,12 @@ export interface HtkBridge {
   };
   http: {
     request(params: HttpRequestParams): Promise<HttpResponseData>;
+  };
+  websocket: {
+    connect(params: WebSocketConnectParams): Promise<WebSocketConnectResult>;
+    send(params: WebSocketSendParams): Promise<void>;
+    close(connectionId: string): Promise<void>;
+    onEvent(callback: (event: WebSocketEventRow) => void): () => void;
   };
   aws: {
     credentials(profile: string): Promise<AwsCredentials | null>;

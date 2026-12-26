@@ -7,6 +7,7 @@ import { ApiDetailsDialog } from '@/components/api/ApiDetailsDialog';
 import { ApiSidebar } from '@/components/api/ApiSidebar';
 import { EnvironmentPanel } from '@/components/api/EnvironmentPanel';
 import { GrpcRequestWorkspace } from '@/components/api/GrpcRequestWorkspace';
+import { WebSocketWorkspace } from '@/components/api/WebSocketWorkspace';
 import { ImportDialog } from '@/components/api/ImportDialog';
 import { RequestBuilderPane } from '@/components/api/RequestBuilder';
 import { ResponsePane } from '@/components/api/ResponsePane';
@@ -35,12 +36,15 @@ function ExportDialog({
     return count(collection.items);
   })();
 
-  const runExport = async () => {
+  const runExport = async (format: 'postman' | 'requestly') => {
     if (!collection || busy) return;
     setBusy(true);
     setError(null);
     try {
-      const path = await workspace.exportPostman(collection);
+      const path =
+        format === 'postman'
+          ? await workspace.exportPostman(collection)
+          : await workspace.exportRequestly(collection);
       if (path) onClose();
       else setBusy(false);
     } catch (err) {
@@ -52,7 +56,7 @@ function ExportDialog({
   return (
     <Modal
       title="Export collection"
-      subtitle="Write a Postman Collection v2.1 JSON document."
+      subtitle="Write a Postman Collection v2.1 or Requestly v1.1 JSON document."
       icon={<Download size={16} />}
       onClose={() => !busy && onClose()}
       width={560}
@@ -66,15 +70,17 @@ function ExportDialog({
             </div>
             <div className="mt-0.5 text-[11px] text-[var(--htk-text-tertiary)]">
               {collection
-                ? `${requestCount} request${requestCount === 1 ? '' : 's'} · Postman v2.1 JSON`
+                ? `${requestCount} request${requestCount === 1 ? '' : 's'} · Postman v2.1 or Requestly v1.1 JSON`
                 : 'Select a collection in the sidebar first.'}
             </div>
           </div>
         </div>
         <div className="text-[12px] leading-[1.45] text-[var(--htk-text-secondary)]">
-          Postman export keeps requests, folders, headers, params, bodies, auth, scripts, comments and
-          collection variables. Declarative tests and Extract rules are omitted and reported as
-          warnings.
+          Postman export keeps requests, folders, headers, params, bodies, auth, scripts, comments
+          and collection variables. WebSocket requests keep their URL, headers, subprotocols,
+          saved messages and initial body. Declarative tests and Extract rules are omitted and
+          reported as warnings. Requestly export maps URL, headers, query params, basic bodies,
+          WebSocket URL/body/messages, simple auth and scripts.
         </div>
         {error ? <Notice tone="danger">{error}</Notice> : null}
         <div className="flex items-center justify-end gap-2">
@@ -83,12 +89,20 @@ function ExportDialog({
           </Button>
           <Button
             size="sm"
-            variant="signal"
             disabled={!collection || busy}
-            onClick={() => void runExport()}
+            onClick={() => void runExport('requestly')}
           >
             <Download size={12} />
-            {busy ? 'Exporting…' : 'Export'}
+            {busy ? 'Exporting…' : 'Export Requestly'}
+          </Button>
+          <Button
+            size="sm"
+            variant="signal"
+            disabled={!collection || busy}
+            onClick={() => void runExport('postman')}
+          >
+            <Download size={12} />
+            {busy ? 'Exporting…' : 'Export Postman'}
           </Button>
         </div>
       </div>
@@ -137,7 +151,14 @@ export function ApiPage({
         onOpenExport={() => setExportOpen(true)}
       />
       <Hairline vertical />
-      {workspace.selectedRequest?.body.mode === 'grpc' ? (
+      {workspace.selectedRequest?.body.mode === 'websocket' ? (
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <WebSocketWorkspace
+            key={workspace.selectedRequest.id}
+            workspace={workspace}
+          />
+        </div>
+      ) : workspace.selectedRequest?.body.mode === 'grpc' ? (
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <GrpcRequestWorkspace
             key={workspace.selectedRequest.id}

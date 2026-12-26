@@ -113,7 +113,7 @@ import { importCurlCommands } from './api/importers/curl';
 import { importHarCollection } from './api/importers/har';
 import { importInsomniaExport } from './api/importers/insomnia';
 import { importBrunoRequest } from './api/importers/bruno';
-import { importRequestly } from './api/importers/requestly';
+import { importRequestly, encodeRequestlyCollection } from './api/importers/requestly';
 import { detectApiImportFormat, type ApiImportFormat } from './api/importers/detect';
 import {
   encodePostmanEnvironment,
@@ -1308,6 +1308,51 @@ export function useApiWorkspace(connected: boolean) {
     ],
   );
 
+  const newWebSocketRequest = useCallback(
+    (folderId?: string | null) => {
+      let target = currentSelectedCollection();
+      let key: string;
+      if (!target) {
+        target = newCollectionModel('New collection');
+        key = collectionKey(target);
+        commitCollections((current) => [...current, target as CollectionModel]);
+      } else {
+        key = collectionKey(target);
+      }
+      const { collection: updated, request } = addRequestToCollection(
+        target,
+        'WebSocket request',
+        false,
+        folderId ?? null,
+        false,
+        true,
+      );
+      commitCollections((current) =>
+        current.map((item) => (collectionKey(item) === key ? updated : item)),
+      );
+      setSelectedCollectionKey(key);
+      setSelectedRequestId(request.id);
+      commitExpanded((current) => {
+        const next = new Set(current);
+        next.add(key);
+        if (folderId) next.add(folderId);
+        return next;
+      });
+      markDirty(key, request.id);
+      setResponse(null);
+      setSendError(null);
+      return request;
+    },
+    [
+      commitCollections,
+      commitExpanded,
+      currentSelectedCollection,
+      markDirty,
+      setSelectedCollectionKey,
+      setSelectedRequestId,
+    ],
+  );
+
   const addCapturedRequest = useCallback(
     (draft: { method: string; url: string; headers: Header[]; bodyBase64: string }) => {
       let target = currentSelectedCollection();
@@ -1897,6 +1942,11 @@ export function useApiWorkspace(connected: boolean) {
       if (requestInput.body.mode === 'grpc') {
         throw new Error(
           'gRPC requests are sent from the gRPC request workspace, not the HTTP runner.',
+        );
+      }
+      if (requestInput.body.mode === 'websocket') {
+        throw new Error(
+          'WebSocket requests connect and send from the WebSocket request workspace, not the HTTP runner.',
         );
       }
       const report = options?.reportWarnings ?? true;
@@ -2527,6 +2577,29 @@ export function useApiWorkspace(connected: boolean) {
         .replace(/^[-.]+|[-.]+$/g, '') || 'collection';
       const path = await window.htk.dialogs.saveText(
         `htk-${safe}.postman.json`,
+        document,
+      );
+      if (path) setExportStatus(`Exported to ${path}`);
+      return path;
+    },
+    [],
+  );
+
+  const exportRequestly = useCallback(
+    async (collection?: CollectionModel | null): Promise<string | null> => {
+      const target = collection ?? selectedCollectionRef.current;
+      if (!target) throw new Error('Select a collection to export.');
+      const warnings: string[] = [];
+      const document = encodeRequestlyCollection(target, warnings);
+      setLastExportWarnings(warnings);
+      const safe = target.name
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, '-')
+        .replace(/-{2,}/g, '-')
+        .replace(/^[-.]+|[-.]+$/g, '') || 'collection';
+      const path = await window.htk.dialogs.saveText(
+        `htk-${safe}.requestly.json`,
         document,
       );
       if (path) setExportStatus(`Exported to ${path}`);
@@ -3497,6 +3570,10 @@ export function useApiWorkspace(connected: boolean) {
     }
     check(selectedRequest.body.text);
     check(selectedRequest.body.graphqlVariables);
+    check(selectedRequest.body.websocketSubprotocols);
+    for (const message of selectedRequest.body.websocketMessages) {
+      check(message.payload);
+    }
     return [...scope.unresolved].sort();
   }, [selectedRequest, selectedCollection, activeEnvironment, globalsState]);
 
@@ -3545,6 +3622,7 @@ export function useApiWorkspace(connected: boolean) {
     newCollection,
     newRequest,
     newGrpcRequest,
+    newWebSocketRequest,
     addCapturedRequest,
     newFolder,
     saveSelectedCollection,
@@ -3603,6 +3681,7 @@ export function useApiWorkspace(connected: boolean) {
     importAuto,
     saveImportedOpenApi,
     exportPostman,
+    exportRequestly,
     setExportStatus,
 
     // Team bundle
