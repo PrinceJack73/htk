@@ -9,6 +9,7 @@ import type {
   MqttConnectParams,
   MqttPublishParams,
   MqttSubscribeParams,
+  MqttUnsubscribeParams,
   OAuthLoopbackParams,
   ReplayParams,
   ResolvePausedParams,
@@ -41,7 +42,7 @@ import {
   runOAuthLoopbackFlow,
 } from './oauth-loopback';
 import { analyzeOAuthCallbackUrl } from '../shared/oauth-callback';
-import { MqttManager } from './mqtt';
+import { MqttManager, type MqttConnectOptions } from './mqtt';
 import { SocketIoManager } from './socketio';
 import { WebSocketManager, type WebSocketConnectOptions } from './websocket';
 import { awsCredentials } from './aws';
@@ -79,9 +80,9 @@ function proxyConnectHost(host: string): string {
   return trimmed;
 }
 
-async function resolveWebSocketRoute(
+async function resolveProxyRoute(
   ctx: IpcContext,
-): Promise<WebSocketConnectOptions> {
+): Promise<WebSocketConnectOptions & MqttConnectOptions> {
   try {
     const daemon = await ctx.buildDaemonState();
     const host = proxyConnectHost(daemon.status?.proxyHost ?? '');
@@ -383,7 +384,7 @@ export function registerIpc(ctx: IpcContext): void {
     'ws:connect',
     async (event, params: WebSocketConnectParams) => {
       trackWsSender(event.sender);
-      const options = await resolveWebSocketRoute(ctx);
+      const options = await resolveProxyRoute(ctx);
       return websocketManager.connect(event.sender, params, options);
     },
   );
@@ -409,12 +410,20 @@ export function registerIpc(ctx: IpcContext): void {
   ipcMain.handle('socketio:close', (_event, connectionId: string) => {
     socketIoManager.close(connectionId);
   });
-  ipcMain.handle('mqtt:connect', (event, params: MqttConnectParams) => {
-    trackMqttSender(event.sender);
-    return mqttManager.connect(event.sender, params);
-  });
+  ipcMain.handle(
+    'mqtt:connect',
+    async (event, params: MqttConnectParams) => {
+      trackMqttSender(event.sender);
+      const options = await resolveProxyRoute(ctx);
+      return mqttManager.connect(event.sender, params, options);
+    },
+  );
   ipcMain.handle('mqtt:subscribe', (_event, params: MqttSubscribeParams) =>
     mqttManager.subscribe(params),
+  );
+  ipcMain.handle(
+    'mqtt:unsubscribe',
+    (_event, params: MqttUnsubscribeParams) => mqttManager.unsubscribe(params),
   );
   ipcMain.handle('mqtt:publish', (_event, params: MqttPublishParams) =>
     mqttManager.publish(params),

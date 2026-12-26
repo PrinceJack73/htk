@@ -8,6 +8,7 @@ import {
   type ApiItemModel,
   type CollectionModel,
   type KeyValue,
+  type MqttMessageModel,
   type MqttSubscriptionModel,
   type MultipartFieldModel,
   type RawBodyType,
@@ -155,12 +156,38 @@ export function bodyNone(): RequestBodyModel {
     mqttUsername: '',
     mqttPassword: '',
     mqttKeepalive: 60,
+    mqttProtocolVersion: 4,
     mqttCleanSession: true,
+    mqttSessionExpiryInterval: 0,
+    mqttReceiveMaximum: 65535,
+    mqttMaximumPacketSize: 0,
+    mqttTopicAliasMaximum: 0,
+    mqttWillEnabled: false,
+    mqttWillTopic: '',
+    mqttWillPayload: '',
+    mqttWillPayloadEncoding: 'text',
+    mqttWillQos: 0,
+    mqttWillRetain: false,
+    mqttWillDelayInterval: 0,
+    mqttWillMessageExpiryInterval: 0,
+    mqttWillContentType: '',
+    mqttWillResponseTopic: '',
+    mqttWillCorrelationData: '',
+    mqttWillUserProperties: [],
     mqttSubscriptions: [],
     mqttPublishTopic: '',
     mqttPublishPayload: '',
+    mqttPublishPayloadEncoding: 'text',
     mqttPublishQos: 0,
     mqttPublishRetain: false,
+    mqttPublishContentType: '',
+    mqttPublishResponseTopic: '',
+    mqttPublishCorrelationData: '',
+    mqttPublishMessageExpiryInterval: 0,
+    mqttPublishTopicAlias: 0,
+    mqttPublishPayloadFormatIndicator: false,
+    mqttPublishUserProperties: [],
+    mqttMessages: [],
   };
 }
 
@@ -207,12 +234,38 @@ export function bodyMqtt(init?: {
   username?: string;
   password?: string;
   keepalive?: number;
+  protocolVersion?: RequestBodyModel['mqttProtocolVersion'];
   cleanSession?: boolean;
+  sessionExpiryInterval?: number;
+  receiveMaximum?: number;
+  maximumPacketSize?: number;
+  topicAliasMaximum?: number;
+  willEnabled?: boolean;
+  willTopic?: string;
+  willPayload?: string;
+  willPayloadEncoding?: RequestBodyModel['mqttWillPayloadEncoding'];
+  willQos?: RequestBodyModel['mqttWillQos'];
+  willRetain?: boolean;
+  willDelayInterval?: number;
+  willMessageExpiryInterval?: number;
+  willContentType?: string;
+  willResponseTopic?: string;
+  willCorrelationData?: string;
+  willUserProperties?: RequestBodyModel['mqttWillUserProperties'];
   subscriptions?: MqttSubscriptionModel[];
+  messages?: MqttMessageModel[];
   publishTopic?: string;
   publishPayload?: string;
+  publishPayloadEncoding?: RequestBodyModel['mqttPublishPayloadEncoding'];
   publishQos?: RequestBodyModel['mqttPublishQos'];
   publishRetain?: boolean;
+  publishContentType?: string;
+  publishResponseTopic?: string;
+  publishCorrelationData?: string;
+  publishMessageExpiryInterval?: number;
+  publishTopicAlias?: number;
+  publishPayloadFormatIndicator?: boolean;
+  publishUserProperties?: RequestBodyModel['mqttPublishUserProperties'];
 }): RequestBodyModel {
   return {
     ...bodyNone(),
@@ -221,12 +274,39 @@ export function bodyMqtt(init?: {
     mqttUsername: init?.username ?? '',
     mqttPassword: init?.password ?? '',
     mqttKeepalive: init?.keepalive ?? 60,
+    mqttProtocolVersion: init?.protocolVersion ?? 4,
     mqttCleanSession: init?.cleanSession ?? true,
+    mqttSessionExpiryInterval: init?.sessionExpiryInterval ?? 0,
+    mqttReceiveMaximum: init?.receiveMaximum ?? 65535,
+    mqttMaximumPacketSize: init?.maximumPacketSize ?? 0,
+    mqttTopicAliasMaximum: init?.topicAliasMaximum ?? 0,
+    mqttWillEnabled: init?.willEnabled ?? false,
+    mqttWillTopic: init?.willTopic ?? '',
+    mqttWillPayload: init?.willPayload ?? '',
+    mqttWillPayloadEncoding: init?.willPayloadEncoding ?? 'text',
+    mqttWillQos: init?.willQos ?? 0,
+    mqttWillRetain: init?.willRetain ?? false,
+    mqttWillDelayInterval: init?.willDelayInterval ?? 0,
+    mqttWillMessageExpiryInterval: init?.willMessageExpiryInterval ?? 0,
+    mqttWillContentType: init?.willContentType ?? '',
+    mqttWillResponseTopic: init?.willResponseTopic ?? '',
+    mqttWillCorrelationData: init?.willCorrelationData ?? '',
+    mqttWillUserProperties: init?.willUserProperties ?? [],
     mqttSubscriptions: init?.subscriptions ?? [],
+    mqttMessages: init?.messages ?? [],
     mqttPublishTopic: init?.publishTopic ?? '',
     mqttPublishPayload: init?.publishPayload ?? '',
+    mqttPublishPayloadEncoding: init?.publishPayloadEncoding ?? 'text',
     mqttPublishQos: init?.publishQos ?? 0,
     mqttPublishRetain: init?.publishRetain ?? false,
+    mqttPublishContentType: init?.publishContentType ?? '',
+    mqttPublishResponseTopic: init?.publishResponseTopic ?? '',
+    mqttPublishCorrelationData: init?.publishCorrelationData ?? '',
+    mqttPublishMessageExpiryInterval: init?.publishMessageExpiryInterval ?? 0,
+    mqttPublishTopicAlias: init?.publishTopicAlias ?? 0,
+    mqttPublishPayloadFormatIndicator:
+      init?.publishPayloadFormatIndicator ?? false,
+    mqttPublishUserProperties: init?.publishUserProperties ?? [],
   };
 }
 

@@ -22,10 +22,15 @@ import {
   buildMqttConnectParams,
   buildMqttPublishParams,
   buildMqttSubscribeParams,
+  buildMqttUnsubscribeParams,
   formatMqttEventForCopy,
+  makeMqttMessage,
   makeMqttSubscription,
+  mqttBinaryPreview,
   mqttEventPreview,
+  mqttRouteLabel,
   summarizeMqttSubacks,
+  summarizeMqttUnsubacks,
 } from './api/mqtt';
 import {
   encodePostmanCollection,
@@ -669,5 +674,396 @@ describe('Requestly Socket.IO and MQTT import/export', () => {
     expect(importedMqtt.body.mqttPublishTopic).toBe('cmd/{{room}}');
     expect(importedMqtt.body.mqttPublishQos).toBe(2);
     expect(importedMqtt.body.mqttPublishRetain).toBe(true);
+  });
+});
+
+
+function collectionWithMqtt5Fields() {
+  let collection = baseCollection('col_mqtt5');
+  const added = addRequestToCollection(
+    collection,
+    'MQTT 5 advanced',
+    false,
+    null,
+    false,
+    false,
+    false,
+    true,
+  );
+  collection = added.collection;
+  const request = added.request;
+  collection = updateRequest(collection, request.id, (current) => ({
+    ...current,
+    url: 'mqtts://{{host}}:8883',
+    body: {
+      ...current.body,
+      mqttClientId: 'client-{{id}}',
+      mqttProtocolVersion: 5,
+      mqttCleanSession: false,
+      mqttSessionExpiryInterval: 3600,
+      mqttReceiveMaximum: 12,
+      mqttMaximumPacketSize: 1048576,
+      mqttTopicAliasMaximum: 8,
+      mqttWillEnabled: true,
+      mqttWillTopic: 'clients/{{id}}/status',
+      mqttWillPayload: 'offline-{{id}}',
+      mqttWillPayloadEncoding: 'text',
+      mqttWillQos: 1,
+      mqttWillRetain: true,
+      mqttWillDelayInterval: 5,
+      mqttWillMessageExpiryInterval: 60,
+      mqttWillContentType: 'text/plain',
+      mqttWillResponseTopic: 'will/{{id}}/reply',
+      mqttWillCorrelationData: 'will-{{id}}',
+      mqttWillUserProperties: [
+        { key: 'env', value: '{{env}}', enabled: true },
+        { key: 'ignored', value: 'x', enabled: false },
+      ],
+      mqttSubscriptions: [
+        { id: 's1', topic: 'sensors/+/{{id}}', qos: 1, enabled: true },
+        { id: 's2', topic: 'ignored/#', qos: 2, enabled: false },
+      ],
+      mqttPublishTopic: 'cmd/{{id}}',
+      mqttPublishPayload: 'AQIDBA==',
+      mqttPublishPayloadEncoding: 'base64',
+      mqttPublishQos: 2,
+      mqttPublishRetain: true,
+      mqttPublishContentType: 'application/octet-stream',
+      mqttPublishResponseTopic: 'reply/{{id}}',
+      mqttPublishCorrelationData: 'corr-{{id}}',
+      mqttPublishMessageExpiryInterval: 120,
+      mqttPublishTopicAlias: 3,
+      mqttPublishPayloadFormatIndicator: true,
+      mqttPublishUserProperties: [
+        { key: 'trace', value: '{{trace}}', enabled: true },
+      ],
+      mqttMessages: [
+        makeMqttMessage('Binary preset', {
+          topic: 'cmd/{{id}}',
+          payload: 'AQIDBA==',
+          payloadEncoding: 'base64',
+          qos: 1,
+          retain: true,
+        }),
+      ],
+    },
+    settings: { ...current.settings, timeoutMs: 2500 },
+  }));
+  return { collection, requestId: request.id };
+}
+
+describe('MQTT 5, will, binary payload and unsubscribe model support', () => {
+  it('persists, resolves and builds MQTT 5 connect, will, publish and unsubscribe params', () => {
+    const { collection, requestId } = collectionWithMqtt5Fields();
+    const request = findRequest(collection, requestId)!;
+    expect(request.body).toMatchObject({
+      mqttProtocolVersion: 5,
+      mqttSessionExpiryInterval: 3600,
+      mqttReceiveMaximum: 12,
+      mqttMaximumPacketSize: 1048576,
+      mqttTopicAliasMaximum: 8,
+      mqttWillEnabled: true,
+      mqttWillPayloadEncoding: 'text',
+      mqttPublishPayloadEncoding: 'base64',
+      mqttPublishPayloadFormatIndicator: true,
+      mqttPublishMessageExpiryInterval: 120,
+      mqttPublishTopicAlias: 3,
+    });
+
+    const document = collectionToDocument(collection);
+    const raw = JSON.parse(document.document);
+    expect(raw.items[0].body).toMatchObject({
+      mqtt_protocol_version: 5,
+      mqtt_session_expiry_interval: 3600,
+      mqtt_receive_maximum: 12,
+      mqtt_maximum_packet_size: 1048576,
+      mqtt_topic_alias_maximum: 8,
+      mqtt_will_enabled: true,
+      mqtt_will_topic: 'clients/{{id}}/status',
+      mqtt_will_payload_encoding: 'text',
+      mqtt_will_delay_interval: 5,
+      mqtt_will_message_expiry_interval: 60,
+      mqtt_will_content_type: 'text/plain',
+      mqtt_will_response_topic: 'will/{{id}}/reply',
+      mqtt_will_correlation_data: 'will-{{id}}',
+      mqtt_publish_payload_encoding: 'base64',
+      mqtt_publish_content_type: 'application/octet-stream',
+      mqtt_publish_response_topic: 'reply/{{id}}',
+      mqtt_publish_correlation_data: 'corr-{{id}}',
+      mqtt_publish_message_expiry_interval: 120,
+      mqtt_publish_topic_alias: 3,
+      mqtt_publish_payload_format_indicator: true,
+    });
+    expect(raw.items[0].body.mqtt_messages[0]).toMatchObject({
+      name: 'Binary preset',
+      topic: 'cmd/{{id}}',
+      payload: 'AQIDBA==',
+      payload_encoding: 'base64',
+      qos: 1,
+      retain: true,
+    });
+    const reloaded = parseCollection(document);
+    expect(findRequest(reloaded, requestId)!.body).toEqual(request.body);
+
+    const values: Record<string, string> = {
+      host: 'mqtt.example',
+      id: '42',
+      env: 'prod',
+      trace: 't-1',
+    };
+    const resolve = (value: string) =>
+      value.replace(/\{\{([^}]+)\}\}/g, (match, key: string) => values[key] ?? match);
+    const resolved = resolveRequestStrings(request, resolve);
+    expect(resolved.body.mqttWillTopic).toBe('clients/42/status');
+    expect(resolved.body.mqttWillPayload).toBe('offline-42');
+    expect(resolved.body.mqttWillResponseTopic).toBe('will/42/reply');
+    expect(resolved.body.mqttPublishPayload).toBe('AQIDBA==');
+    expect(resolved.body.mqttPublishResponseTopic).toBe('reply/42');
+    expect(resolved.body.mqttPublishUserProperties[0].value).toBe('t-1');
+    expect(resolved.body.mqttMessages[0].topic).toBe('cmd/42');
+
+    const connect = buildMqttConnectParams(resolved, resolve);
+    expect(connect.error).toBeNull();
+    expect(connect.params).toMatchObject({
+      url: 'mqtts://mqtt.example:8883',
+      protocolVersion: 5,
+      cleanSession: false,
+      sessionExpiryInterval: 3600,
+      receiveMaximum: 12,
+      maximumPacketSize: 1048576,
+      topicAliasMaximum: 8,
+      will: {
+        topic: 'clients/42/status',
+        payload: 'offline-42',
+        payloadEncoding: 'text',
+        qos: 1,
+        retain: true,
+        properties: {
+          willDelayInterval: 5,
+          messageExpiryInterval: 60,
+          contentType: 'text/plain',
+          responseTopic: 'will/42/reply',
+          correlationData: 'will-42',
+          userProperties: [{ key: 'env', value: 'prod' }],
+        },
+      },
+    });
+
+    const publish = buildMqttPublishParams(resolved, 'conn-1', resolve);
+    expect(publish.error).toBeNull();
+    expect(publish.params).toEqual({
+      connectionId: 'conn-1',
+      topic: 'cmd/42',
+      payload: 'AQIDBA==',
+      payloadEncoding: 'base64',
+      qos: 2,
+      retain: true,
+      payloadFormatIndicator: 1,
+      messageExpiryInterval: 120,
+      contentType: 'application/octet-stream',
+      responseTopic: 'reply/42',
+      correlationData: 'corr-42',
+      topicAlias: 3,
+      userProperties: [{ key: 'trace', value: 't-1' }],
+    });
+
+    const unsubscribeAll = buildMqttUnsubscribeParams(
+      resolved,
+      'conn-1',
+      undefined,
+      resolve,
+    );
+    expect(unsubscribeAll.error).toBeNull();
+    expect(unsubscribeAll.params).toEqual({
+      connectionId: 'conn-1',
+      topics: ['sensors/+/42'],
+    });
+    const unsubscribeExplicit = buildMqttUnsubscribeParams(
+      resolved,
+      'conn-1',
+      ['bad/#/topic'],
+      resolve,
+    );
+    expect(unsubscribeExplicit.params).toBeNull();
+    expect(unsubscribeExplicit.error).toMatch(/final/i);
+
+    const v4Request = makeNewRequest('MQTT 3.1.1', { mqtt: true });
+    expect(v4Request.body).toMatchObject({
+      mqttProtocolVersion: 4,
+      mqttSessionExpiryInterval: 0,
+      mqttReceiveMaximum: 65535,
+      mqttWillEnabled: false,
+      mqttPublishPayloadEncoding: 'text',
+      mqttMessages: [],
+    });
+    const v4Publish = buildMqttPublishParams(
+      { ...v4Request, body: { ...v4Request.body, mqttPublishTopic: 'a/b' } },
+      'c',
+      resolve,
+    );
+    expect(v4Publish.params).toEqual({
+      connectionId: 'c',
+      topic: 'a/b',
+      payload: '',
+      qos: 0,
+      retain: false,
+    });
+  });
+
+  it('validates will and binary payload inputs and formats binary previews', () => {
+    const { collection, requestId } = collectionWithMqtt5Fields();
+    const request = findRequest(collection, requestId)!;
+    const resolve = (value: string) => value;
+
+    const badBase64 = {
+      ...request,
+      body: { ...request.body, mqttPublishPayload: 'not base64!' },
+    };
+    expect(buildMqttPublishParams(badBase64, 'c', resolve).error).toMatch(/base64/i);
+    const badHexWill = {
+      ...request,
+      body: {
+        ...request.body,
+        mqttWillEnabled: true,
+        mqttWillPayload: 'abc',
+        mqttWillPayloadEncoding: 'hex' as const,
+      },
+    };
+    expect(buildMqttConnectParams(badHexWill, resolve).error).toMatch(/hex/i);
+    const missingWillTopic = {
+      ...request,
+      body: {
+        ...request.body,
+        mqttWillEnabled: true,
+        mqttWillTopic: '',
+      },
+    };
+    expect(buildMqttConnectParams(missingWillTopic, resolve).error).toMatch(/will topic/i);
+
+    const preview = mqttBinaryPreview('AQIDBA==', 2);
+    expect(preview).toEqual({
+      size: 4,
+      base64: 'AQI=',
+      hex: '0102',
+      truncated: true,
+    });
+    expect(mqttBinaryPreview('AQIDBA==', 0)).toMatchObject({
+      size: 4,
+      base64: '',
+      hex: '',
+      truncated: true,
+    });
+    expect(mqttBinaryPreview('AQIDBA==', 64)).toMatchObject({
+      base64: 'AQIDBA==',
+      hex: '01020304',
+      truncated: false,
+    });
+
+    const preset = makeMqttMessage('  Replay  ', {
+      payload: '00ff',
+      payloadEncoding: 'hex',
+      qos: 2,
+    });
+    expect(preset).toMatchObject({
+      name: 'Replay',
+      payload: '00ff',
+      payloadEncoding: 'hex',
+      qos: 2,
+      retain: false,
+      topic: '',
+    });
+
+    expect(
+      summarizeMqttUnsubacks([
+        { topic: 'a/#', success: true, code: 0 },
+        { topic: 'b/#', success: false, code: 0x87, reason: 'Not authorized' },
+      ]),
+    ).toBe('Unsubscribed from a/# · Failed: b/# (Not authorized)');
+    expect(
+      mqttRouteLabel({
+        route: 'proxy',
+        proxyHost: '127.0.0.1',
+        proxyPort: 8080,
+      }),
+    ).toBe('daemon proxy 127.0.0.1:8080');
+    expect(mqttRouteLabel({ route: 'direct' })).toBe('direct');
+  });
+
+  it('round-trips MQTT 5 fields through Postman and Requestly import/export', () => {
+    const { collection, requestId } = collectionWithMqtt5Fields();
+    const request = findRequest(collection, requestId)!;
+
+    const postman = exportPostmanCollection(collection) as any;
+    expect(postman.item[0].request._htk_mqtt).toMatchObject({
+      protocolVersion: 5,
+      sessionExpiryInterval: 3600,
+      receiveMaximum: 12,
+      maximumPacketSize: 1048576,
+      topicAliasMaximum: 8,
+      will: {
+        enabled: true,
+        topic: 'clients/{{id}}/status',
+        payload: 'offline-{{id}}',
+        payloadEncoding: 'text',
+        qos: 1,
+        retain: true,
+        delayInterval: 5,
+        messageExpiryInterval: 60,
+        contentType: 'text/plain',
+        responseTopic: 'will/{{id}}/reply',
+        correlationData: 'will-{{id}}',
+      },
+      publishPayloadEncoding: 'base64',
+      publishContentType: 'application/octet-stream',
+      publishResponseTopic: 'reply/{{id}}',
+      publishCorrelationData: 'corr-{{id}}',
+      publishMessageExpiryInterval: 120,
+      publishTopicAlias: 3,
+      publishPayloadFormatIndicator: true,
+    });
+    const reimportedPostman = importPostmanCollection(
+      encodePostmanCollection(collection),
+    );
+    const pm = reimportedPostman.collection.items[0];
+    if (pm.kind !== 'request') throw new Error('expected MQTT request');
+    expect(pm.body).toEqual(request.body);
+
+    const encodedRequestly = encodeRequestlyCollection(collection, []);
+    const requestlyRecord = JSON.parse(encodedRequestly).records.find(
+      (record: any) => record.type === 'api' && record.data.type === 'mqtt',
+    );
+    expect(requestlyRecord.data.request).toMatchObject({
+      protocolVersion: 5,
+      sessionExpiryInterval: 3600,
+      will: {
+        enabled: true,
+        topic: 'clients/{{id}}/status',
+        payloadEncoding: 'text',
+        delayInterval: 5,
+        messageExpiryInterval: 60,
+      },
+      messages: [
+        {
+          name: 'Binary preset',
+          payload: 'AQIDBA==',
+          payloadEncoding: 'base64',
+          qos: 1,
+          retain: true,
+        },
+      ],
+      publish: {
+        payloadEncoding: 'base64',
+        contentType: 'application/octet-stream',
+        responseTopic: 'reply/{{id}}',
+        correlationData: 'corr-{{id}}',
+        messageExpiryInterval: 120,
+        topicAlias: 3,
+        payloadFormatIndicator: true,
+      },
+    });
+    const reimportedRequestly = importRequestly(encodedRequestly);
+    const rl = reimportedRequestly.collections[0].items[0];
+    if (rl.kind !== 'request') throw new Error('expected MQTT request');
+    expect(rl.body).toEqual(request.body);
   });
 });
