@@ -88,18 +88,26 @@ import { applyAuthSigning, COMPUTED_AUTH_TYPES } from './api/auth-signing';
 import {
   applyScriptRuntimeOps,
   applyScriptVariableOps,
+  collectionHasScripts,
+  collectionScriptGuardMessage,
+  collectionScriptsUntrusted,
   collectScriptSources,
+  initialScriptRunRequestChain,
   requestAncestorFolders,
-  runApiScripts,
   scriptRequestFromDocument,
   scriptRuntimeStringMap,
+  withCollectionScriptsTrust,
   type ApiScriptLogEntry,
   type ApiScriptRunResult,
   type ApiScriptSource,
   type ApiScriptVariableOp,
+  type ApiScriptVisualizerState,
   type ScriptHttpResponseData,
+  type ScriptRunRequestChain,
   type ScriptSendRequest,
 } from './api/scripts';
+import { runApiScriptsIsolated } from './api/script-runner';
+import { executeScriptSavedRequest } from './api/script-run-request';
 import { base64ToBytes, bytesToUtf8, utf8ToBase64, utf8ToBytes } from './api/encoding';
 import {
   PluginStore,
@@ -435,7 +443,18 @@ export function useApiWorkspace(connected: boolean) {
   const [sessionWarnings, setSessionWarnings] = useState<string[]>([]);
   const [scriptLogs, setScriptLogs] = useState<ApiScriptLogEntry[]>([]);
   const [scriptError, setScriptError] = useState<string | null>(null);
+  const [scriptVisualizer, setScriptVisualizer] = useState<ApiScriptVisualizerState | null>(null);
   const runtimeVariablesRef = useRef<Record<string, unknown>>({});
+  const runScriptRequestRef = useRef<
+    (
+      collection: CollectionModel,
+      requestId: string,
+      variables: Record<string, unknown> | undefined,
+      chain: ScriptRunRequestChain,
+    ) => Promise<ScriptHttpResponseData>
+  >(async () => {
+    throw new Error('Saved request execution is not ready.');
+  });
 
   const connectedRef = useRef(connected);
   connectedRef.current = connected;
@@ -1462,6 +1481,23 @@ export function useApiWorkspace(connected: boolean) {
     }
   }, [clearDirtyForCollection, currentSelectedCollection, persistCollectionInternal]);
 
+  const setSelectedCollectionScriptsTrusted = useCallback(
+    (trusted: boolean) => {
+      const collection = currentSelectedCollection();
+      if (!collection) return;
+      const updated = withCollectionScriptsTrust(collection, trusted);
+      const key = collectionKey(collection);
+      commitCollections((current) =>
+        current.map((item) => (collectionKey(item) === key ? updated : item)),
+      );
+      markDirty(key);
+      if (updated.docId && connectedRef.current) {
+        void persistCollectionIfPossible(updated);
+      }
+    },
+    [commitCollections, currentSelectedCollection, markDirty, persistCollectionIfPossible],
+  );
+
   const renameCollection = useCallback(
     async (key: string, name: string) => {
       const trimmed = name.trim();
@@ -1777,6 +1813,7 @@ export function useApiWorkspace(connected: boolean) {
         iterationCount?: number;
         secrets?: Record<string, string>;
         persist?: boolean;
+        scriptRunRequestChain?: ScriptRunRequestChain;
       },
     ): Promise<{
       ran: boolean;
@@ -1790,6 +1827,7 @@ export function useApiWorkspace(connected: boolean) {
       error: string | null;
       skipped: boolean;
       nextRequest: { set: boolean; value: string | null };
+      visualizer: ApiScriptVisualizerState | null;
     }> => {
       const sources: ApiScriptSource[] = collectScriptSources(collection, request, phase);
       const environment =
@@ -1817,13 +1855,40 @@ export function useApiWorkspace(connected: boolean) {
           error: null,
           skipped: false,
           nextRequest: { set: false, value: null },
+          visualizer: null,
+        };
+      }
+      if (collectionScriptsUntrusted(collection)) {
+        const first = sources[0];
+        return {
+          ran: true,
+          collection,
+          request,
+          environment,
+          globals,
+          secrets,
+          logs: [
+            {
+              level: 'warn',
+              phase,
+              scope: first.scope,
+              scopeName: first.name,
+              message: collectionScriptGuardMessage(collection),
+            },
+          ],
+          tests: [],
+          error: null,
+          skipped: false,
+          nextRequest: { set: false, value: null },
+          visualizer: null,
         };
       }
       const scriptRequest =
         phase === 'post-response' && options?.requestDocument
           ? scriptRequestFromDocument(options.requestDocument, request)
           : request;
-      const result = await runApiScripts({
+      const runChain = options?.scriptRunRequestChain ?? initialScriptRunRequestChain(request.id);
+      const result = await runApiScriptsIsolated({
         phase,
         scripts: sources,
         request: scriptRequest,
@@ -1850,6 +1915,8 @@ export function useApiWorkspace(connected: boolean) {
           location: scriptLocationNames(collection, request),
         },
         sendRequest: executeScriptHttpRequest,
+        runRequest: (id, variables) =>
+          runScriptRequestRef.current(collection, id, variables, runChain),
         timeoutMs: 15_000,
       });
       const applied = await applyScriptVariableEffects(collection, result, {
@@ -1878,6 +1945,7 @@ export function useApiWorkspace(connected: boolean) {
         error: result.error,
         skipped: result.skipped,
         nextRequest: result.nextRequest,
+        visualizer: result.visualizer,
       };
     },
     [applyScriptVariableEffects, executeScriptHttpRequest],
@@ -1892,6 +1960,7 @@ export function useApiWorkspace(connected: boolean) {
         reportWarnings?: boolean;
         iteration?: number;
         iterationCount?: number;
+        scriptRunRequestChain?: ScriptRunRequestChain;
       },
     ) => {
       if (requestInput.body.mode === 'grpc') {
@@ -1905,6 +1974,7 @@ export function useApiWorkspace(connected: boolean) {
       let scriptLogs: ApiScriptLogEntry[] = [];
       let scriptTests: ApiTestResult[] = [];
       let scriptError: string | null = null;
+      let scriptVisualizer: ApiScriptVisualizerState | null = null;
       let nextRequest = { set: false, value: null as string | null };
 
       const pre = await runScriptPhase('pre-request', collection, request, {
@@ -1912,10 +1982,12 @@ export function useApiWorkspace(connected: boolean) {
         iteration: options?.iteration,
         iterationCount: options?.iterationCount,
         persist: true,
+        scriptRunRequestChain: options?.scriptRunRequestChain,
       });
       if (pre.ran) {
         scriptLogs = pre.logs;
         scriptTests = pre.tests;
+        scriptVisualizer = pre.visualizer;
         nextRequest = pre.nextRequest;
         collection = pre.collection;
         request = pre.request;
@@ -1931,6 +2003,7 @@ export function useApiWorkspace(connected: boolean) {
           if (report) {
             setScriptLogs(pre.logs);
             setScriptError(null);
+            setScriptVisualizer(scriptVisualizer);
           }
           return {
             skipped: true,
@@ -1941,6 +2014,7 @@ export function useApiWorkspace(connected: boolean) {
             scriptLogs,
             scriptTests,
             scriptError,
+            scriptVisualizer,
             nextRequest,
             collection,
             request,
@@ -2080,6 +2154,7 @@ export function useApiWorkspace(connected: boolean) {
         setSessionWarnings(sessionMessages.map((message) => redactSecret(message)));
         setScriptLogs(scriptLogs);
         setScriptError(scriptError);
+        setScriptVisualizer(scriptVisualizer);
       }
       return {
         skipped: false,
@@ -2090,6 +2165,7 @@ export function useApiWorkspace(connected: boolean) {
         scriptLogs,
         scriptTests,
         scriptError,
+        scriptVisualizer,
         nextRequest,
         collection,
         request,
@@ -2097,6 +2173,38 @@ export function useApiWorkspace(connected: boolean) {
     },
     [persistOAuthMetadata, redactSecret, rememberSecrets, runScriptPhase],
   );
+
+  const runScriptRequest = useCallback(
+    async (
+      collection: CollectionModel,
+      requestId: string,
+      variables: Record<string, unknown> | undefined,
+      chain: ScriptRunRequestChain,
+    ): Promise<ScriptHttpResponseData> =>
+      executeScriptSavedRequest(collection, requestId, variables, chain, {
+        build: (sourceCollection, target, nextChain, runVariables) =>
+          buildDocumentForRequest(sourceCollection, target, {
+            runVariables,
+            reportWarnings: false,
+            iteration: 1,
+            iterationCount: 1,
+            scriptRunRequestChain: nextChain,
+          }),
+        send: (document) => window.htk.api.sendRequest(JSON.stringify(document)),
+        runPost: ({ collection: postCollection, request: postRequest, response, document, runVariables, chain: postChain }) =>
+          runScriptPhase('post-response', postCollection, postRequest, {
+            response,
+            requestDocument: document,
+            runVariables,
+            iteration: 1,
+            iterationCount: 1,
+            persist: true,
+            scriptRunRequestChain: postChain,
+          }),
+      }),
+    [buildDocumentForRequest, runScriptPhase],
+  );
+  runScriptRequestRef.current = runScriptRequest;
 
   const send = useCallback(async () => {
     const collection = currentSelectedCollection();
@@ -2122,6 +2230,7 @@ export function useApiWorkspace(connected: boolean) {
     setSessionWarnings([]);
     setScriptLogs([]);
     setScriptError(null);
+    setScriptVisualizer(null);
     setNotice(null);
     try {
       const built = await buildDocumentForRequest(collection, request);
@@ -2195,6 +2304,9 @@ export function useApiWorkspace(connected: boolean) {
       if (postScripts.ran) {
         setScriptLogs([...built.scriptLogs, ...postLogs]);
         setScriptError(postError);
+        setScriptVisualizer(postScripts.visualizer ?? built.scriptVisualizer);
+      } else {
+        setScriptVisualizer(built.scriptVisualizer);
       }
       setResponse(result);
       const contentType = headerValueFrom(result.headers, 'content-type');
@@ -2312,19 +2424,27 @@ export function useApiWorkspace(connected: boolean) {
         let rawId = String(collection.raw.id ?? '') || newId('col');
         while (existingKeys.has(rawId)) rawId = newId('col');
         existingKeys.add(rawId);
-        return {
+        const next = {
           ...collection,
           docId: '',
           raw: { ...collection.raw, id: rawId },
         };
+        // Imported collections with scripts stay disabled until the user reviews them.
+        return collectionHasScripts(next) ? withCollectionScriptsTrust(next, false) : next;
       });
+      const scriptGuardWarnings = normalized
+        .filter((collection) => collectionScriptsUntrusted(collection))
+        .map(
+          (collection) =>
+            `Imported scripts in "${collection.name}" are disabled until you review them and choose "Enable scripts" in the Scripts tab.`,
+        );
       const firstKey = collectionKey(normalized[0]);
       commitCollections((current) => [...current, ...normalized]);
       setSelectedCollectionKey(firstKey);
       setSelectedRequestId(null);
       commitExpanded((current) => new Set(current).add(firstKey));
       markDirty(firstKey);
-      let allWarnings = [...warnings];
+      let allWarnings = [...warnings, ...scriptGuardWarnings];
       setImportWarnings(allWarnings);
       if (connectedRef.current && typeof window.htk.api.saveCollection === 'function') {
         for (const collection of normalized) {
@@ -3531,9 +3651,18 @@ export function useApiWorkspace(connected: boolean) {
     sessionWarnings,
     scriptLogs,
     scriptError,
+    scriptVisualizer,
+    selectedCollectionHasScripts: selectedCollection ? collectionHasScripts(selectedCollection) : false,
+    selectedCollectionScriptsUntrusted: Boolean(
+      selectedCollection &&
+        collectionScriptsUntrusted(selectedCollection) &&
+        collectionHasScripts(selectedCollection),
+    ),
+    setSelectedCollectionScriptsTrusted,
     clearScriptLogs: () => {
       setScriptLogs([]);
       setScriptError(null);
+      setScriptVisualizer(null);
     },
     updateFolderScripts,
     selectCollection,

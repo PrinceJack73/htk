@@ -11,13 +11,21 @@ import {
 import { encodePostmanCollection, exportPostmanCollection, importPostmanCollection } from './importers/postman';
 import { importRequestly } from './importers/requestly';
 import {
+  COLLECTION_SCRIPTS_UNTRUSTED_KEY,
+  SCRIPT_RUN_REQUEST_MAX_DEPTH,
   applyScriptRuntimeOps,
   applyScriptVariableOps,
+  collectionHasScripts,
+  collectionScriptGuardMessage,
+  collectionScriptsUntrusted,
   collectScriptSources,
+  initialScriptRunRequestChain,
+  nextScriptRunRequestTarget,
   replaceScriptTemplate,
   requestAncestorFolders,
   runApiScripts,
   scriptRequestFromDocument,
+  withCollectionScriptsTrust,
   type ApiScriptRunInput,
   type ScriptSendRequest,
 } from './scripts';
@@ -592,4 +600,136 @@ describe('API scripts runtime', () => {
     expect(rRequest.scripts).toEqual({ preRequest: 'r-pre', postResponse: 'r-post' });
     expect(requestly.warnings.some((warning) => /scripts were not imported/i.test(warning))).toBe(false);
   });
+
+  it('records rq/pm.visualizer template and data and supports clear', async () => {
+    const result = await runApiScripts(
+      input({
+        phase: 'post-response',
+        response: baseResponse(),
+        scripts: [
+          {
+            scope: 'request',
+            name: 'Visual',
+            source: `
+              rq.visualizer.set('<h2>{{name}}</h2>', { name: rq.response.json().name, count: 2 });
+              console.log('has visualizer', rq.visualizer.get().data.name);
+            `,
+          },
+        ],
+      }),
+    );
+    expect(result.error).toBeNull();
+    expect(result.visualizer).toMatchObject({
+      template: '<h2>{{name}}</h2>',
+      data: { name: 'Ada', count: 2 },
+      phase: 'post-response',
+      scope: 'request',
+      scopeName: 'Visual',
+    });
+    expect(result.logs[0].message).toBe('has visualizer Ada');
+
+    const cleared = await runApiScripts(
+      input({
+        scripts: [
+          {
+            scope: 'request',
+            name: 'Visual',
+            source: `
+              pm.visualizer.set('template', { ok: true });
+              pm.visualizer.clear();
+              console.log('cleared', rq.visualizer.get());
+            `,
+          },
+        ],
+      }),
+    );
+    expect(cleared.error).toBeNull();
+    expect(cleared.visualizer).toBeNull();
+    expect(cleared.logs[0].message).toBe('cleared undefined');
+
+    const sanitized = await runApiScripts(
+      input({
+        scripts: [
+          {
+            scope: 'request',
+            name: 'Visual',
+            source: `rq.visualizer.set('t', { fn: () => 1, missing: undefined });`,
+          },
+        ],
+      }),
+    );
+    expect(sanitized.error).toBeNull();
+    expect(sanitized.visualizer?.data).toEqual({});
+  });
+
+  it('guards imported collection scripts until trusted and limits runRequest chains', () => {
+    const collection = parseCollection({
+      id: 'col_trust',
+      name: 'Trusted?',
+      updatedAtUnixMs: 1,
+      document: JSON.stringify({
+        version: 3,
+        id: 'col_trust',
+        name: 'Trusted?',
+        items: [
+          {
+            type: 'request',
+            id: 'req_a',
+            name: 'A',
+            url: 'https://api.test/a',
+            scripts: { preRequest: 'console.log("a");' },
+          },
+          {
+            type: 'request',
+            id: 'req_b',
+            name: 'B',
+            url: 'https://api.test/b',
+          },
+          {
+            type: 'request',
+            id: 'req_c',
+            name: 'C',
+            url: 'https://api.test/c',
+          },
+        ],
+      }),
+    });
+    expect(collectionHasScripts(collection)).toBe(true);
+    {
+      const empty = parseCollection({
+        id: 'col_empty',
+        name: 'Empty',
+        updatedAtUnixMs: 1,
+        document: JSON.stringify({ version: 3, id: 'col_empty', name: 'Empty', items: [] }),
+      });
+      expect(collectionHasScripts(empty)).toBe(false);
+    }
+    expect(collectionScriptsUntrusted(collection)).toBe(false);
+    const untrusted = withCollectionScriptsTrust(collection, false);
+    expect(untrusted.raw[COLLECTION_SCRIPTS_UNTRUSTED_KEY]).toBe(true);
+    expect(collectionScriptsUntrusted(untrusted)).toBe(true);
+    expect(collection.raw[COLLECTION_SCRIPTS_UNTRUSTED_KEY]).toBeUndefined();
+    expect(collectionScriptGuardMessage(untrusted)).toContain('Enable scripts');
+    const persisted = parseCollection(collectionToDocument(untrusted));
+    expect(collectionScriptsUntrusted(persisted)).toBe(true);
+    const trusted = withCollectionScriptsTrust(untrusted, true);
+    expect(collectionScriptsUntrusted(trusted)).toBe(false);
+    expect(trusted.raw[COLLECTION_SCRIPTS_UNTRUSTED_KEY]).toBeUndefined();
+
+    const initial = initialScriptRunRequestChain('req_a');
+    expect(initial).toEqual({ depth: 0, requestIds: ['req_a'] });
+    const next = nextScriptRunRequestTarget(collection, 'req_b', initial);
+    expect(next.request.id).toBe('req_b');
+    expect(next.chain).toEqual({ depth: 1, requestIds: ['req_a', 'req_b'] });
+    expect(() => nextScriptRunRequestTarget(collection, 'req_a', next.chain)).toThrow(/recursively/i);
+    expect(() => nextScriptRunRequestTarget(collection, 'req_b', next.chain)).toThrow(/recursively/i);
+    expect(() => nextScriptRunRequestTarget(collection, 'missing', initial)).toThrow(/not found/i);
+    expect(() => nextScriptRunRequestTarget(collection, '   ', initial)).toThrow(/requires/i);
+    const deepest = {
+      depth: SCRIPT_RUN_REQUEST_MAX_DEPTH,
+      requestIds: ['req_a', 'req_b'],
+    };
+    expect(() => nextScriptRunRequestTarget(collection, 'req_c', deepest)).toThrow(/at most 3/i);
+  });
+
 });
