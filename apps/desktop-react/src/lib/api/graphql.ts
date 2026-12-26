@@ -1886,18 +1886,132 @@ function summarizeResponseFindings(
 const countLabel = (count: number, noun: string) =>
   `${count} ${noun}${count === 1 ? '' : 's'}`;
 
-function describeGraphqlError(raw: unknown): string {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return String(raw);
+export interface GraphqlResponseErrorInfo {
+  message: string;
+  code: string;
+  path: Array<string | number>;
+  locations: Array<{ line: number; column: number }>;
+  extensions: Record<string, unknown> | null;
+}
+
+export interface GraphqlResponseEnvelope {
+  hasData: boolean;
+  hasErrors: boolean;
+  data: unknown;
+  rawErrors: unknown[] | null;
+  errors: GraphqlResponseErrorInfo[];
+  extensions: Record<string, unknown> | null;
+}
+
+function graphqlErrorInfo(raw: unknown): GraphqlResponseErrorInfo {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      message: String(raw),
+      code: '',
+      path: [],
+      locations: [],
+      extensions: null,
+    };
+  }
   const record = raw as Record<string, unknown>;
-  const messageText =
+  const message =
     typeof record['message'] === 'string' && record['message']
       ? record['message']
       : 'Unknown GraphQL error';
-  const path = record['path'];
-  if (Array.isArray(path) && path.length > 0) {
-    return `${messageText} (path: ${path.map((part) => `${part}`).join('.')})`;
+  const path = Array.isArray(record['path'])
+    ? record['path'].filter(
+        (part): part is string | number =>
+          typeof part === 'string' || typeof part === 'number',
+      )
+    : [];
+  const locations = Array.isArray(record['locations'])
+    ? record['locations']
+        .map((location) => {
+          const map = asMap(location);
+          const line = map['line'];
+          const column = map['column'];
+          return typeof line === 'number' && typeof column === 'number'
+            ? { line, column }
+            : null;
+        })
+        .filter((location): location is { line: number; column: number } => !!location)
+    : [];
+  const extensions = asMap(record['extensions']);
+  const extensionMap = Object.keys(extensions).length > 0 ? extensions : null;
+  const code =
+    extensionMap && typeof extensionMap['code'] === 'string'
+      ? extensionMap['code']
+      : '';
+  return { message, code, path, locations, extensions: extensionMap };
+}
+
+function describeGraphqlError(raw: unknown): string {
+  const info = graphqlErrorInfo(raw);
+  const details: string[] = [];
+  if (info.code) details.push(info.code);
+  if (info.path.length > 0) {
+    details.push(`path: ${info.path.map((part) => `${part}`).join('.')}`);
   }
-  return messageText;
+  if (info.locations.length > 0) {
+    details.push(
+      `location: ${info.locations
+        .map((location) => `${location.line}:${location.column}`)
+        .join(', ')}`,
+    );
+  }
+  if (info.extensions) {
+    const extra = Object.fromEntries(
+      Object.entries(info.extensions).filter(([key]) => key !== 'code'),
+    );
+    if (Object.keys(extra).length > 0) {
+      details.push(`extensions: ${JSON.stringify(extra)}`);
+    }
+  }
+  return details.length > 0
+    ? `${info.message} (${details.join('; ')})`
+    : info.message;
+}
+
+function decodeGraphqlResponseText(body: string | Uint8Array): string {
+  if (typeof body === 'string') return body;
+  try {
+    return new TextDecoder('utf-8', { fatal: false }).decode(body);
+  } catch {
+    return '';
+  }
+}
+
+export function parseGraphqlResponseEnvelope(body: string | Uint8Array): {
+  envelope: GraphqlResponseEnvelope | null;
+  error: 'invalid_json' | 'not_object' | null;
+} {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(decodeGraphqlResponseText(body));
+  } catch {
+    return { envelope: null, error: 'invalid_json' };
+  }
+  if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+    return { envelope: null, error: 'not_object' };
+  }
+  const map = decoded as Record<string, unknown>;
+  const hasData = Object.prototype.hasOwnProperty.call(map, 'data');
+  const hasErrors = Object.prototype.hasOwnProperty.call(map, 'errors');
+  const rawErrors = Array.isArray(map['errors']) ? (map['errors'] as unknown[]) : null;
+  const extensionsMap = asMap(map['extensions']);
+  const extensions =
+    Object.keys(extensionsMap).length > 0 ? extensionsMap : null;
+  return {
+    error: null,
+    envelope: {
+      hasData,
+      hasErrors,
+      data: map['data'],
+      rawErrors,
+      errors: (rawErrors ?? []).map(graphqlErrorInfo),
+      extensions,
+    },
+  };
 }
 
 export function validateGraphqlResponse({
@@ -1926,31 +2040,17 @@ export function validateGraphqlResponse({
   if (status < 200 || status >= 300) {
     add('http_status', 'error', `HTTP ${status} is not a successful status.`);
   }
-  let text: string;
-  if (typeof body === 'string') text = body;
-  else {
-    try {
-      text = new TextDecoder('utf-8', { fatal: false }).decode(body);
-    } catch {
-      text = '';
-    }
-  }
-  let decoded: unknown;
-  try {
-    decoded = JSON.parse(text);
-  } catch {
+  const parsed = parseGraphqlResponseEnvelope(body);
+  if (parsed.error === 'invalid_json') {
     add('invalid_json', 'error', 'The response body is not valid JSON.');
     return summarizeResponseFindings(findings);
   }
-  if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+  if (parsed.error === 'not_object' || !parsed.envelope) {
     add('not_object', 'error', 'A GraphQL response must be a JSON object.');
     return summarizeResponseFindings(findings);
   }
-  const map = decoded as Record<string, unknown>;
-  const hasData = Object.prototype.hasOwnProperty.call(map, 'data');
-  const hasErrors = Object.prototype.hasOwnProperty.call(map, 'errors');
-  const data = map['data'];
-  const rawErrors = map['errors'];
+  const envelope = parsed.envelope;
+  const { hasData, hasErrors, data } = envelope;
   if (!hasData && !hasErrors) {
     add(
       'missing_data_and_errors',
@@ -1958,10 +2058,10 @@ export function validateGraphqlResponse({
       'The response contains neither data nor errors.',
     );
   }
-  if (hasErrors && !Array.isArray(rawErrors)) {
+  if (hasErrors && envelope.rawErrors === null) {
     add('invalid_errors', 'error', 'The errors field is not an array.');
   }
-  const errors = Array.isArray(rawErrors) ? rawErrors : [];
+  const errors = envelope.rawErrors ?? [];
   if (errors.length > 0) {
     const details = errors.map(describeGraphqlError);
     if (data != null) {
@@ -1986,7 +2086,9 @@ export function validateGraphqlResponse({
         details,
       );
     }
-  } else if (hasData && data == null) {
+  } else if (!hasData) {
+    add('missing_data', 'error', 'The response contains no data field.');
+  } else if (data == null) {
     add('null_data', 'error', 'GraphQL returned null data without errors.');
   }
 
@@ -2202,11 +2304,140 @@ export function effectiveGraphqlOperationName(
       // Fall through.
     }
   }
-  for (const operation of parseGraphqlOperations(query)) {
-    const name = operation.name?.trim() ?? '';
-    if (name) return name;
+  const operations = parseGraphqlOperations(query);
+  // GraphQL requires an explicit operationName whenever a document declares
+  // more than one operation; do not silently pick one on send.
+  if (operations.length === 1) {
+    return operations[0].name?.trim() ?? '';
   }
   return '';
+}
+
+export interface GraphqlOperationSelection {
+  operations: GraphqlOperationInfo[];
+  operation: GraphqlOperationInfo | null;
+  /** operationName to send/validate; empty for none, anonymous or ambiguous. */
+  operationName: string;
+  /** True when multiple operations exist and none was explicitly selected. */
+  ambiguous: boolean;
+  /** True when an explicit operationName does not match any operation. */
+  missing: boolean;
+}
+
+export function resolveGraphqlOperationSelection(
+  query: string,
+  explicitOperationName?: string | null,
+): GraphqlOperationSelection {
+  const operations = parseGraphqlOperations(query);
+  const explicit = explicitOperationName?.trim() ?? '';
+  if (explicit) {
+    const operation = operations.find((item) => item.name === explicit) ?? null;
+    return {
+      operations,
+      operation,
+      operationName: explicit,
+      ambiguous: false,
+      missing: operation === null,
+    };
+  }
+  if (operations.length === 1) {
+    const operation = operations[0];
+    return {
+      operations,
+      operation,
+      operationName: operation.name?.trim() ?? '',
+      ambiguous: false,
+      missing: false,
+    };
+  }
+  if (operations.length === 0) {
+    return {
+      operations,
+      operation: null,
+      operationName: '',
+      ambiguous: false,
+      missing: false,
+    };
+  }
+  return {
+    operations,
+    operation: null,
+    operationName: '',
+    ambiguous: true,
+    missing: false,
+  };
+}
+
+/** Validate GraphQL variables JSON and require a top-level object. */
+export function graphqlVariablesError(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return 'GraphQL variables must be a JSON object.';
+  }
+  return null;
+}
+
+export function formatGraphqlVariables(text: string): {
+  formatted: string;
+  error: string | null;
+} {
+  const trimmed = text.trim();
+  if (!trimmed) return { formatted: '{}', error: null };
+  const error = graphqlVariablesError(trimmed);
+  if (error) return { formatted: text, error };
+  return {
+    formatted: JSON.stringify(JSON.parse(trimmed), null, 2),
+    error: null,
+  };
+}
+
+export interface GraphqlWireBodyInput {
+  text: string;
+  graphqlVariables: string;
+  operationName: string;
+  persistedQueryId: string;
+}
+
+/** Build the HTTP JSON payload sent for a GraphQL request body. */
+export function buildGraphqlWirePayload(
+  body: GraphqlWireBodyInput,
+  resolve: (value: string) => string = (value) => value,
+): Record<string, unknown> {
+  const query = resolve(body.text);
+  const variablesText = resolve(body.graphqlVariables);
+  let variables: unknown = {};
+  const trimmed = variablesText.trim();
+  if (trimmed) {
+    try {
+      variables = JSON.parse(trimmed);
+    } catch {
+      variables = {};
+    }
+  }
+  const persistedId = resolve(body.persistedQueryId).trim();
+  const persistedError = persistedQueryIdError(persistedId);
+  const usesPersisted = persistedError == null && persistedId !== '';
+  const operationName = effectiveGraphqlOperationName(
+    query,
+    resolve(body.operationName),
+  );
+  const payload: Record<string, unknown> = usesPersisted
+    ? {
+        extensions: {
+          persistedQuery: { version: 1, sha256Hash: persistedId },
+        },
+        variables,
+      }
+    : { query, variables };
+  if (operationName) payload.operationName = operationName;
+  return payload;
 }
 
 export function persistedQueryIdError(raw: string): string | null {

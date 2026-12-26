@@ -136,9 +136,13 @@ deferred items.
   streaming with saved frames and `.proto` schemas), full builder (typed params
   with bulk edit, headers with bulk edit/auto headers, body modes/multipart/raw
   content types, auth, OAuth 2, pre-request/post-response scripts, tests,
-  comments, settings, plugins), GraphQL operations/schema explorer/validation/
-  auto-introspection/Monaco completion, response pane with GraphQL
-  summary/headers/trailers/body editing/JSON response tree/diff/snippets,
+  comments, settings, plugins), GraphQL operation selection, variables
+  validation/formatting, persisted queries, schema explorer/validation/
+  auto-introspection/Monaco completion (schema URL and file loading use the
+  request's headers and auth), WebSocket subscriptions (graphql-transport-ws
+  and legacy graphql-ws), response pane with GraphQL
+  summary/structured errors/extensions/headers/trailers/body editing/JSON
+  response tree/diff/snippets,
   assertions/extractions runner with CSV/JSON data files and JUnit/SARIF
   reports, history paging/reopen/clear, Postman/OpenAPI/cURL/Bruno/Insomnia/
   Requestly/HAR/.http import/export, encrypted team bundles.
@@ -180,8 +184,10 @@ deferred items.
   hooks run in a short-lived Blob Worker with network APIs disabled and a 5 s
   timeout where available (tests/browser fallback is best-effort, not a hard
   security boundary).
-- OpenAPI YAML in the capture contract dialog uses a compact YAML subset
-  parser; API import/export uses the full `yaml` package.
+- GraphQL subscriptions run over the WebSocket transport (graphql-transport-ws
+  with legacy graphql-ws fallback); GraphQL-over-SSE subscriptions are not
+  implemented, and interactive OAuth2 tokens are not auto-refreshed for
+  WebSocket upgrades.
 - Installers are unsigned by default: no paid code signing, notarization or
   publishing is performed by the packaging scripts. Auto-update is not wired
   (no `electron-updater`); updates are manual installs for now. macOS universal

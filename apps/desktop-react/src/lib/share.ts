@@ -6,6 +6,7 @@
  * All helpers in this file are pure (apart from optional WebCrypto signature
  * verification) and are shared by the dialogs and unit tests.
  */
+import { parseDocument } from 'yaml';
 import type { Header } from '@shared/contract';
 import { APP_VERSION } from './app-version';
 
@@ -1768,196 +1769,43 @@ function asText(value: unknown): string {
   return value === null || value === undefined ? '' : String(value);
 }
 
-// --- Minimal YAML 1.2 subset parser (maps, sequences, scalars, flow) --------
-
-interface YamlLine {
-  indent: number;
-  text: string;
-}
-
-function stripYamlComment(line: string): string {
-  let quote: string | null = null;
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i];
-    if (quote) {
-      if (ch === '\\' && quote === '"') i += 1;
-      else if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") quote = ch;
-    else if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
-      return line.slice(0, i).trimEnd();
-    }
-  }
-  return line.trimEnd();
-}
-
-function parseYamlScalar(raw: string): unknown {
-  const value = raw.trim();
-  if (value === '' || value === '~' || /^null$/i.test(value)) return null;
-  if (/^(true|false)$/i.test(value)) return value.toLowerCase() === 'true';
-  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(value)) {
-    const num = Number(value);
-    if (Number.isFinite(num)) return num;
-  }
-  if (value.startsWith('"') && value.endsWith('"')) {
-    try {
-      return JSON.parse(value);
-    } catch {
-      return value.slice(1, -1);
-    }
-  }
-  if (value.startsWith("'") && value.endsWith("'")) {
-    return value.slice(1, -1).replace(/''/g, "'");
-  }
-  if (value.startsWith('[') && value.endsWith(']')) {
-    return splitFlow(value.slice(1, -1)).map(parseYamlScalar);
-  }
-  if (value.startsWith('{') && value.endsWith('}')) {
-    const result: JsonMap = {};
-    for (const part of splitFlow(value.slice(1, -1))) {
-      const colon = findFlowColon(part);
-      if (colon < 0) continue;
-      const key = asText(parseYamlScalar(part.slice(0, colon)));
-      result[key] = parseYamlScalar(part.slice(colon + 1));
-    }
-    return result;
-  }
-  return value;
-}
-
-function splitFlow(text: string): string[] {
-  const parts: string[] = [];
-  let current = '';
-  let depth = 0;
-  let quote: string | null = null;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (quote) {
-      current += ch;
-      if (ch === '\\' && quote === '"') {
-        current += text[i + 1] ?? '';
-        i += 1;
-      } else if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      current += ch;
-    } else if (ch === '[' || ch === '{') {
-      depth += 1;
-      current += ch;
-    } else if (ch === ']' || ch === '}') {
-      depth -= 1;
-      current += ch;
-    } else if (ch === ',' && depth === 0) {
-      if (current.trim()) parts.push(current.trim());
-      current = '';
-    } else {
-      current += ch;
-    }
-  }
-  if (current.trim()) parts.push(current.trim());
-  return parts;
-}
-
-function findFlowColon(text: string): number {
-  let quote: string | null = null;
-  let depth = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (quote) {
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") quote = ch;
-    else if (ch === '[' || ch === '{') depth += 1;
-    else if (ch === ']' || ch === '}') depth -= 1;
-    else if (ch === ':' && depth === 0) return i;
-  }
-  return -1;
-}
-
+/** Decode a YAML document with the full `yaml` parser, including merge keys. */
 export function parseYamlSubset(source: string): unknown {
-  const lines: YamlLine[] = [];
-  for (const raw of source.replace(/\r\n/g, '\n').split('\n')) {
-    const cleaned = stripYamlComment(raw);
-    if (!cleaned.trim()) continue;
-    if (cleaned.trim() === '---' || cleaned.trim() === '...') continue;
-    const indent = cleaned.length - cleaned.trimStart().length;
-    lines.push({ indent, text: cleaned.trim() });
+  const document = parseDocument(source, {
+    merge: true,
+    prettyErrors: true,
+    strict: false,
+  });
+  if (document.errors.length > 0) {
+    const message = document.errors[0].message.trim();
+    throw new Error(message || 'Invalid YAML document.');
   }
-  if (lines.length === 0) return null;
-  let index = 0;
-
-  const parseBlock = (minIndent: number): unknown => {
-    if (index >= lines.length) return null;
-    const first = lines[index];
-    if (first.indent < minIndent) return null;
-    if (first.text.startsWith('- ') || first.text === '-') {
-      const arr: unknown[] = [];
-      const baseIndent = first.indent;
-      while (index < lines.length && lines[index].indent === baseIndent) {
-        const line = lines[index];
-        if (!line.text.startsWith('-')) break;
-        const rest = line.text.slice(1).trim();
-        index += 1;
-        if (!rest) {
-          arr.push(index < lines.length && lines[index].indent > baseIndent ? parseBlock(lines[index].indent) : null);
-        } else {
-          const colon = findFlowColon(rest);
-          if (colon > 0 && !rest.startsWith('{') && !rest.startsWith('[') && !rest.startsWith('"') && !rest.startsWith("'")) {
-            const key = asText(parseYamlScalar(rest.slice(0, colon)));
-            const valueText = rest.slice(colon + 1).trim();
-            const obj: JsonMap = {};
-            if (valueText) obj[key] = parseYamlScalar(valueText);
-            else if (index < lines.length && lines[index].indent > baseIndent) obj[key] = parseBlock(lines[index].indent);
-            else obj[key] = null;
-            while (index < lines.length && lines[index].indent > baseIndent) {
-              const subIndent = lines[index].indent;
-              const subLine = lines[index];
-              const subColon = findFlowColon(subLine.text);
-              if (subColon <= 0 || subLine.text.startsWith('-')) break;
-              index += 1;
-              const subKey = asText(parseYamlScalar(subLine.text.slice(0, subColon)));
-              const subValue = subLine.text.slice(subColon + 1).trim();
-              if (subValue) obj[subKey] = parseYamlScalar(subValue);
-              else if (index < lines.length && lines[index].indent > subIndent) {
-                obj[subKey] = parseBlock(lines[index].indent);
-              } else obj[subKey] = null;
-            }
-            arr.push(obj);
-          } else {
-            arr.push(parseYamlScalar(rest));
-          }
+  let decoded: unknown;
+  try {
+    decoded = document.toJS({ maxAliasCount: 500 });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(message || 'Could not decode the YAML document.');
+  }
+  const stack = new Set<object>();
+  const assertAcyclic = (value: unknown): void => {
+    if (!value || typeof value !== 'object') return;
+    if (stack.has(value)) throw new Error('Recursive YAML alias detected.');
+    stack.add(value);
+    try {
+      if (Array.isArray(value)) {
+        for (const item of value) assertAcyclic(item);
+      } else {
+        for (const item of Object.values(value as Record<string, unknown>)) {
+          assertAcyclic(item);
         }
       }
-      return arr;
+    } finally {
+      stack.delete(value);
     }
-    const obj: JsonMap = {};
-    const baseIndent = first.indent;
-    while (index < lines.length && lines[index].indent === baseIndent) {
-      const line = lines[index];
-      if (line.text.startsWith('-')) break;
-      const colon = findFlowColon(line.text);
-      if (colon < 0) break;
-      const key = asText(parseYamlScalar(line.text.slice(0, colon)));
-      const valueText = line.text.slice(colon + 1).trim();
-      index += 1;
-      if (valueText) {
-        obj[key] = parseYamlScalar(valueText);
-      } else if (index < lines.length && lines[index].indent > baseIndent) {
-        obj[key] = parseBlock(lines[index].indent);
-      } else if (index < lines.length && lines[index].indent === baseIndent && lines[index].text.startsWith('-')) {
-        obj[key] = parseBlock(baseIndent);
-      } else {
-        obj[key] = null;
-      }
-    }
-    return obj;
   };
-
-  return parseBlock(lines[0].indent);
+  assertAcyclic(decoded);
+  return decoded;
 }
 
 export interface OpenApiOperationSummary {

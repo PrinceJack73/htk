@@ -84,7 +84,7 @@ export function OpenApiDialog({
   return (
     <CaptureDialog
       title="OpenAPI contract"
-      subtitle="Lightweight OpenAPI 3 checks for the selected exchange (paths, required parameters and a practical JSON-Schema subset). This is a technical validator, not a security audit."
+      subtitle="Lightweight OpenAPI 3 checks for the selected exchange (paths, required parameters and a practical JSON-Schema subset). JSON and full YAML 1.2 (anchors, merge keys, block scalars) are supported. This is a technical validator, not a security audit."
       icon={<FileJson size={16} />}
       onClose={onClose}
       className="w-[900px]"

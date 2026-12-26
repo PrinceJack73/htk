@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 import {
   effectiveGraphqlOperationName,
+  parseGraphqlResponseEnvelope,
   validateGraphqlResponse,
   type GraphqlResponseSeverity,
 } from '@/lib/api/graphql';
@@ -22,25 +23,37 @@ export function GraphqlResponseSummary({
   operationName: string;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const bodyBytes = useMemo(() => base64ToBytes(bodyBase64), [bodyBase64]);
   const validation = useMemo(() => {
-    const body = base64ToBytes(bodyBase64);
     const effectiveOp =
       operationName.trim() || effectiveGraphqlOperationName(query, operationName);
     return validateGraphqlResponse({
       status,
-      body,
+      body: bodyBytes,
       schema,
       query,
       operationName: effectiveOp || null,
     });
-  }, [status, bodyBase64, schema, query, operationName]);
+  }, [status, bodyBytes, schema, query, operationName]);
+  const envelope = useMemo(
+    () => parseGraphqlResponseEnvelope(bodyBytes).envelope,
+    [bodyBytes],
+  );
+  const extensionsText = useMemo(() => {
+    if (!envelope?.extensions) return '';
+    try {
+      return JSON.stringify(envelope.extensions, null, 2);
+    } catch {
+      return '';
+    }
+  }, [envelope]);
   const color =
     validation.severity === 'pass'
       ? 'var(--htk-signal)'
       : validation.severity === 'warning'
         ? 'var(--htk-warn)'
         : 'var(--htk-danger)';
-  const canExpand = validation.hasFindings;
+  const canExpand = validation.hasFindings || !!extensionsText;
   return (
     <div className="shrink-0 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)]">
       <button
@@ -64,6 +77,7 @@ export function GraphqlResponseSummary({
         </span>
         <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--htk-text-secondary)]">
           {validation.summary}
+          {extensionsText ? ' Extensions included.' : ''}
         </span>
         {canExpand ? (
           <ChevronRight
@@ -76,7 +90,7 @@ export function GraphqlResponseSummary({
         ) : null}
       </button>
       {canExpand && expanded ? (
-        <div className="max-h-[180px] overflow-auto border-t border-[var(--htk-hairline)] px-3 py-2">
+        <div className="max-h-[240px] overflow-auto border-t border-[var(--htk-hairline)] px-3 py-2">
           <div className="space-y-2">
             {validation.findings.map((finding, index) => {
               const findingColor =
@@ -113,6 +127,16 @@ export function GraphqlResponseSummary({
               );
             })}
           </div>
+          {extensionsText ? (
+            <div className="mt-2 border-t border-[var(--htk-hairline)] pt-2">
+              <div className="text-[11px] font-medium text-[var(--htk-text-secondary)]">
+                Response extensions
+              </div>
+              <pre className="m-0 mt-1 whitespace-pre-wrap break-words font-mono text-[10px] leading-[1.45] text-[var(--htk-text-secondary)]">
+                {extensionsText}
+              </pre>
+            </div>
+          ) : null}
         </div>
       ) : null}
     </div>

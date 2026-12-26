@@ -13,7 +13,9 @@ import {
   type ApiExtractionModel,
 } from './api/assertions';
 import {
+  buildGraphqlWirePayload,
   effectiveGraphqlOperationName,
+  graphqlVariablesError,
   persistedQueryIdError,
   validateGraphqlQuery,
 } from './api/graphql';
@@ -3014,32 +3016,10 @@ function bodyWireJson(body: RequestBodyModel): JsonMap {
     };
   }
   if (body.mode === 'graphql') {
-    let variables: unknown = {};
-    const trimmed = body.graphqlVariables.trim();
-    if (trimmed) {
-      try {
-        variables = JSON.parse(trimmed);
-      } catch {
-        variables = {};
-      }
-    }
-    const persistedError = persistedQueryIdError(body.persistedQueryId);
-    const persistedId = body.persistedQueryId.trim();
-    const usesPersisted = persistedError == null && persistedId !== '';
-    const operationName = effectiveGraphqlOperationName(
-      body.text,
-      body.operationName,
-    );
-    const payload: JsonMap = usesPersisted
-      ? {
-          extensions: {
-            persistedQuery: { version: 1, sha256Hash: persistedId },
-          },
-          variables,
-        }
-      : { query: body.text, variables };
-    if (operationName) payload.operationName = operationName;
-    return { mode: 'graphql', text: JSON.stringify(payload) };
+    return {
+      mode: 'graphql',
+      text: JSON.stringify(buildGraphqlWirePayload(body)),
+    };
   }
   if (body.mode === 'none') {
     return { mode: 'none', text: '', base64: '' };
@@ -3184,14 +3164,7 @@ export function requestAutoHeaders(
 }
 
 export function hasInvalidGraphqlVariables(body: RequestBodyModel): boolean {
-  const trimmed = body.graphqlVariables.trim();
-  if (!trimmed) return false;
-  try {
-    JSON.parse(trimmed);
-    return false;
-  } catch {
-    return true;
-  }
+  return graphqlVariablesError(body.graphqlVariables) !== null;
 }
 
 export function validateRequestForSend(request: RequestModel): string | null {
@@ -3219,8 +3192,11 @@ export function validateRequestForSend(request: RequestModel): string | null {
     return null;
   }
   if (body.mode === 'graphql') {
-    if (hasInvalidGraphqlVariables(body)) {
-      return 'GraphQL variables are not valid JSON.';
+    const variablesError = graphqlVariablesError(body.graphqlVariables);
+    if (variablesError) {
+      return variablesError.includes('JSON object')
+        ? variablesError
+        : `GraphQL variables are not valid JSON: ${variablesError}`;
     }
     if (!body.text.trim()) {
       if (persistedQueryIdError(body.persistedQueryId) != null || !body.persistedQueryId.trim()) {
@@ -3252,6 +3228,7 @@ export function resolveRequestStrings(
     base64: resolve(body.base64),
     graphqlVariables: resolve(body.graphqlVariables),
     persistedQueryId: resolve(body.persistedQueryId),
+    operationName: resolve(body.operationName),
     websocketSubprotocols: resolve(body.websocketSubprotocols),
     websocketMessages: body.websocketMessages.map((message) => ({
       ...message,
