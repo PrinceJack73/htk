@@ -52,6 +52,7 @@ import { parseWebSocketSubprotocols } from '../websocket';
 export const POSTMAN_COLLECTION_SCHEMA =
   'https://schema.getpostman.com/json/collection/v2.1.0/collection.json';
 const POSTMAN_TEST_MARKER = '// htk:postman-tests';
+const POSTMAN_DISABLED_ASSERTION_MARKER = '// htk:disabled-assertion ';
 
 export interface PostmanImportResult {
   collection: CollectionModel;
@@ -916,6 +917,24 @@ function postmanEventSource(
   return exec.map((source) => asString(source)).join('\n');
 }
 
+function parseDisabledAssertionMarker(line: string): ApiAssertionModel | null {
+  if (!line.startsWith(POSTMAN_DISABLED_ASSERTION_MARKER)) return null;
+  const payload = line.slice(POSTMAN_DISABLED_ASSERTION_MARKER.length).trim();
+  if (!payload) return null;
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(payload);
+  } catch {
+    return null;
+  }
+  const map = asMap(decoded);
+  if (!map['type'] || !map['operator']) return null;
+  const markerWarnings: string[] = [];
+  const assertion = parseApiAssertion({ ...map, enabled: false }, markerWarnings);
+  if (markerWarnings.length > 0) return null;
+  return { ...assertion, enabled: false };
+}
+
 function inspectPostmanTestSource(source: string): {
   assertions: ApiAssertionModel[];
   extractions: ApiExtractionModel[];
@@ -926,6 +945,15 @@ function inspectPostmanTestSource(source: string): {
   let unsupported = 0;
   for (const rawLine of source.split('\n')) {
     const line = rawLine.trim();
+    if (line.startsWith(POSTMAN_DISABLED_ASSERTION_MARKER)) {
+      const disabled = parseDisabledAssertionMarker(line);
+      if (disabled) {
+        assertions.push(disabled);
+        continue;
+      }
+      unsupported++;
+      continue;
+    }
     if (!line || line.startsWith('//')) continue;
     try {
       const extraction = mapExtractionLine(line);
@@ -1586,10 +1614,18 @@ function buildPostmanDeclarativeSource(
   warnings?: string[],
 ): string {
   const lines: string[] = [];
-  let disabled = 0;
   for (const assertion of request.tests) {
     if (!assertion.enabled) {
-      disabled++;
+      const payload = {
+        id: assertion.id,
+        name: assertion.name,
+        type: assertion.type,
+        target: assertion.target,
+        operator: assertion.operator,
+        expected: assertion.expected,
+        enabled: false,
+      };
+      lines.push(`${POSTMAN_DISABLED_ASSERTION_MARKER}${JSON.stringify(payload)}`);
       continue;
     }
     const expression = exportAssertionExpression(assertion);
@@ -1614,11 +1650,6 @@ function buildPostmanDeclarativeSource(
       continue;
     }
     lines.push(line);
-  }
-  if (disabled > 0) {
-    warnings?.push(
-      `${disabled} disabled assertion${disabled === 1 ? '' : 's'} on "${request.name}" ${disabled === 1 ? 'was' : 'were'} not exported to Postman because Postman has no disabled test state.`,
-    );
   }
   return lines.join('\n');
 }

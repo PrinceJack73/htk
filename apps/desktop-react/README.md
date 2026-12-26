@@ -154,7 +154,9 @@ deferred items.
   request/response mutation, tests/expectations, `sendRequest`, dynamic
   variables, console capture), a 15 s timeout, `nextRequest` and skip support.
   Scripts run in the renderer with `require()` unavailable and are not a
-  security boundary for untrusted code.
+  security boundary for untrusted code. Imported Requestly custom packages are
+  inlined into scripts that require them; other `require()` calls are reported
+  and remain unavailable.
 - **Rules / Paused / Mocks**: structured rules editor + raw JSON mode +
   import/export + match tester + pause conditions, breakpoints with
   edit-before-continue and auto-resume when conditions do not match, mock
