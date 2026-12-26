@@ -21,12 +21,17 @@ export type BodyKind =
 
 export const BODY_HEX_RENDER_LIMIT = 256 * 1024;
 export const BODY_JSON_TREE_LIMIT = 256 * 1024;
-export const BODY_RAW_RENDER_LIMIT = 1024 * 1024;
+/** Only truly pathological raw bodies are clipped; 1 MB+ bodies render interactively. */
+export const BODY_RAW_RENDER_LIMIT = 128 * 1024 * 1024;
 export const BODY_MAX_PARTS = 50;
 export const BODY_MAX_GRPC_MESSAGES = 50;
 export const BODY_MAX_JSON_CHILDREN = 200;
-export const BODY_MAX_JSON_DEPTH = 64;
-export const BODY_JSON_TREE_DEFAULT_NODE_LIMIT = 1000;
+export const BODY_MAX_JSON_DEPTH = 512;
+/**
+ * JSON trees expand all nodes by default. Kept for compatibility with callers
+ * that referenced the old 1,000-node default cap.
+ */
+export const BODY_JSON_TREE_DEFAULT_NODE_LIMIT = Number.POSITIVE_INFINITY;
 export const BODY_MAX_SCALAR_CHARS = 400;
 export const BODY_MAX_PROTOBUF_DEPTH = 8;
 export const BODY_MAX_PROTOBUF_FIELDS = 512;
@@ -1092,7 +1097,7 @@ export function flattenJsonTree(
   expanded: Set<string>,
   options: { maxChildren?: number; maxDepth?: number } = {},
 ): JsonTreeRow[] {
-  const maxChildren = options.maxChildren ?? BODY_MAX_JSON_CHILDREN;
+  const maxChildren = options.maxChildren ?? Number.POSITIVE_INFINITY;
   const maxDepth = options.maxDepth ?? BODY_MAX_JSON_DEPTH;
   const rows: JsonTreeRow[] = [];
   const visit = (
@@ -1160,7 +1165,7 @@ export function collectJsonTreeExpansion(
   value: unknown,
   options: { maxNodes?: number; maxChildren?: number; maxDepth?: number } = {},
 ): JsonTreeExpansion {
-  const maxChildren = options.maxChildren ?? BODY_MAX_JSON_CHILDREN;
+  const maxChildren = options.maxChildren ?? Number.POSITIVE_INFINITY;
   const maxDepth = options.maxDepth ?? BODY_MAX_JSON_DEPTH;
   const maxNodes = options.maxNodes ?? Number.POSITIVE_INFINITY;
   const ids = new Set<string>();

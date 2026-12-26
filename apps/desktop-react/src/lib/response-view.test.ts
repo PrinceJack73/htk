@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
-  RESPONSE_TEXT_HIGHLIGHT_MAX_CHARS,
-  RESPONSE_TEXT_MAX_NUMBERED_LINES,
+  RESPONSE_TEXT_SAFETY_MAX_CHARS,
   SYNTAX_TOKEN_COLORS,
   buildResponseTextLines,
+  computeVirtualLineWindow,
   countSearchMatches,
+  createResponseTextLineSource,
   detectResponseTextFormat,
   filterTextLines,
   formatCss,
@@ -158,7 +159,7 @@ describe('response syntax highlighting', () => {
     expect(highlighted[0].kind).toBe('key');
   });
 
-  it('builds numbered lines with filtering and caps huge text', () => {
+  it('builds numbered lines with filtering and highlights large bodies', () => {
     const filtered = buildResponseTextLines(
       '{"a": 1}\n{"b": 2}',
       'json',
@@ -169,13 +170,118 @@ describe('response syntax highlighting', () => {
     expect(filtered![0].tokens.map((token) => token.text).join('')).toBe('{"b": 2}');
     expect(filtered![0].tokens.some((token) => token.matched && token.text === 'b')).toBe(true);
 
-    const huge = 'x'.repeat(RESPONSE_TEXT_HIGHLIGHT_MAX_CHARS + 1);
-    expect(buildResponseTextLines(huge, 'text')).toBeNull();
-    const tooManyLines = Array.from(
-      { length: RESPONSE_TEXT_MAX_NUMBERED_LINES + 1 },
-      () => 'a',
-    ).join('\n');
-    expect(buildResponseTextLines(tooManyLines, 'text')).toBeNull();
     expect(buildResponseTextLines('', 'json')).toEqual([]);
+
+    // > 192 KB and > 3,000 numbered lines stay highlighted instead of falling
+    // back to plain text.
+    const row = '{"key":"value-value-value-value-value"}';
+    const large = Array.from({ length: 5_500 }, () => row).join('\n');
+    expect(large.length).toBeGreaterThan(192 * 1024);
+    const largeLines = buildResponseTextLines(large, 'json');
+    expect(largeLines).not.toBeNull();
+    expect(largeLines).toHaveLength(5_500);
+    const lineTokens = largeLines![4_000].tokens;
+    expect(lineTokens.some((token) => token.kind === 'key' && token.text === '"key"')).toBe(true);
+    expect(lineTokens.some((token) => token.kind === 'string')).toBe(true);
+
+    // 20k+ lines are numbered and tokenized lazily through the line source.
+    const manyLines = Array.from({ length: 20_500 }, (_, index) => `line ${index}`).join('\n');
+    const source = createResponseTextLineSource(manyLines, 'text');
+    expect(source).not.toBeNull();
+    expect(source!.lineCount).toBe(20_500);
+    expect(source!.lineText(20_499)).toBe('line 20499');
+    expect(source!.lineTokens(20_499)).toEqual([
+      { kind: 'plain', text: 'line 20499', matched: false },
+    ]);
+    const numbered = buildResponseTextLines(manyLines, 'text');
+    expect(numbered).toHaveLength(20_500);
+    expect(numbered![20_499].tokens.map((token) => token.text).join('')).toBe('line 20499');
+
+    // Search highlighting works through the lazy source on later lines.
+    const searched = createResponseTextLineSource('a\nneedle here\nb', 'text', 'needle')!;
+    expect(searched.lineTokens(1).some((token) => token.matched && token.text === 'needle')).toBe(true);
+    expect(searched.lineTokens(2)).toEqual([
+      { kind: 'plain', text: 'b', matched: false },
+    ]);
+
+    // Guard rails only refuse pathological inputs, with an overridable ceiling.
+    expect(RESPONSE_TEXT_SAFETY_MAX_CHARS).toBeGreaterThan(1024 * 1024);
+    expect(buildResponseTextLines('0123456789', 'text', '', false, { maxChars: 5 })).toBeNull();
+  });
+
+  it('carries cross-line syntax state in the lazy line tokenizers', () => {
+    const markdown = createResponseTextLineSource('```\nconst x = 1\n```\nafter', 'markdown')!;
+    expect(markdown.lineTokens(1).every((token) => token.kind === 'code')).toBe(true);
+    expect(markdown.lineTokens(3).some((token) => token.kind === 'plain')).toBe(true);
+
+    const js = createResponseTextLineSource('/* start\nstill comment\nend */ const x = 1;', 'javascript')!;
+    expect(js.lineTokens(1).every((token) => token.kind === 'comment')).toBe(true);
+    expect(js.lineTokens(2).some((token) => token.kind === 'keyword' && token.text === 'const')).toBe(true);
+
+    const css = createResponseTextLineSource('/* multi\nline */\n.card { color: red; }', 'css')!;
+    expect(css.lineTokens(1).every((token) => token.kind === 'comment')).toBe(true);
+    expect(css.lineTokens(2).some((token) => token.kind === 'selector' && token.text === 'card')).toBe(true);
+
+    const markup = createResponseTextLineSource(
+      '<!-- multi\nline -->\n<div\n  id="x">hi</div>',
+      'html',
+    )!;
+    expect(markup.lineTokens(1).every((token) => token.kind === 'comment')).toBe(true);
+    expect(markup.lineTokens(3).some((token) => token.kind === 'attr' && token.text === 'id')).toBe(true);
+    expect(markup.lineTokens(3).some((token) => token.kind === 'plain' && token.text === 'hi')).toBe(true);
+
+    const crlf = createResponseTextLineSource('a\r\nb', 'text')!;
+    expect(crlf.lineCount).toBe(2);
+    expect(crlf.lineText(0)).toBe('a');
+    expect(crlf.lineText(1)).toBe('b');
+  });
+});
+
+describe('response text virtualization helpers', () => {
+  it('computes clamped virtual line windows with overscan', () => {
+    expect(
+      computeVirtualLineWindow({
+        lineCount: 10_000,
+        scrollTop: 0,
+        viewportHeight: 400,
+        estimatedLineHeight: 20,
+        overscan: 4,
+      }),
+    ).toEqual({ startIndex: 0, endIndex: 24 });
+    expect(
+      computeVirtualLineWindow({
+        lineCount: 10_000,
+        scrollTop: 50_000,
+        viewportHeight: 400,
+        estimatedLineHeight: 20,
+        overscan: 4,
+      }),
+    ).toEqual({ startIndex: 2_496, endIndex: 2_524 });
+    expect(
+      computeVirtualLineWindow({
+        lineCount: 10,
+        scrollTop: 100_000,
+        viewportHeight: 400,
+        estimatedLineHeight: 20,
+        overscan: 3,
+      }),
+    ).toEqual({ startIndex: 6, endIndex: 10 });
+    expect(
+      computeVirtualLineWindow({
+        lineCount: 0,
+        scrollTop: 0,
+        viewportHeight: 400,
+        estimatedLineHeight: 20,
+      }),
+    ).toEqual({ startIndex: 0, endIndex: 0 });
+    expect(
+      computeVirtualLineWindow({
+        lineCount: 100,
+        scrollTop: -50,
+        viewportHeight: 0,
+        estimatedLineHeight: 20,
+        overscan: 0,
+      }),
+    ).toEqual({ startIndex: 0, endIndex: 1 });
   });
 });

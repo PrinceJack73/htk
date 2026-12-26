@@ -73,10 +73,11 @@ describe('JSON helpers', () => {
     ]);
   });
 
-  it('collects expandable JSON ids and caps default expansion for large trees', () => {
+  it('expands all JSON nodes by default, including large and wide trees', () => {
     const value = { a: { b: { c: 1 } }, list: [{ d: 2 }] };
     const all = collectJsonTreeExpansion(value);
     expect(all.total).toBe(5);
+    expect(all.ids.size).toBe(5);
     expect(all.truncated).toBe(false);
     const rows = flattenJsonTree(value, all.ids);
     expect(rows.filter((row) => row.kind === 'node').map((row) => row.path)).toContain(
@@ -93,19 +94,45 @@ describe('JSON helpers', () => {
     expect(leafOnly.total).toBe(1);
     expect(leafOnly.truncated).toBe(false);
 
-    // 1 root array + 200 nested arrays + 1200 nested object nodes > default cap.
+    // 1 root array + 200 nested arrays + 1200 nested object nodes > old cap.
     const large = Array.from({ length: 200 }, () =>
       Array.from({ length: 6 }, () => ({ v: 1 })),
     );
-    const limited = collectJsonTreeExpansion(large, {
-      maxNodes: BODY_JSON_TREE_DEFAULT_NODE_LIMIT,
-    });
-    expect(limited.ids.size).toBe(BODY_JSON_TREE_DEFAULT_NODE_LIMIT);
-    expect(limited.total).toBe(1401);
-    expect(limited.truncated).toBe(true);
     const expandedAll = collectJsonTreeExpansion(large);
     expect(expandedAll.ids.size).toBe(1401);
+    expect(expandedAll.total).toBe(1401);
     expect(expandedAll.truncated).toBe(false);
+    expect(BODY_JSON_TREE_DEFAULT_NODE_LIMIT).toBeGreaterThan(1401);
+    const withLegacyOption = collectJsonTreeExpansion(large, {
+      maxNodes: BODY_JSON_TREE_DEFAULT_NODE_LIMIT,
+    });
+    expect(withLegacyOption.ids.size).toBe(1401);
+    expect(withLegacyOption.truncated).toBe(false);
+
+    // Wide payloads (>1000 nodes and >200 children in one collection) expand
+    // completely by default instead of stopping at child/node caps.
+    const wide = {
+      rows: Array.from({ length: 1_500 }, (_, index) => ({ index })),
+    };
+    const wideExpansion = collectJsonTreeExpansion(wide);
+    expect(wideExpansion.total).toBeGreaterThan(1_000);
+    expect(wideExpansion.ids.size).toBe(wideExpansion.total);
+    expect(wideExpansion.truncated).toBe(false);
+    const wideRows = flattenJsonTree(wide, wideExpansion.ids);
+    expect(wideRows.some((row) => row.kind === 'more')).toBe(false);
+    expect(
+      wideRows.some((row) => row.kind === 'node' && row.path === 'root/rows/1499/index'),
+    ).toBe(true);
+
+    // Deep trees beyond the old depth guard also stay expandable.
+    let deep: unknown = { leaf: true };
+    for (let depth = 0; depth < 100; depth += 1) {
+      deep = { next: deep };
+    }
+    const deepExpansion = collectJsonTreeExpansion(deep);
+    expect(deepExpansion.total).toBe(101);
+    expect(deepExpansion.ids.size).toBe(101);
+    expect(deepExpansion.truncated).toBe(false);
   });
 });
 
