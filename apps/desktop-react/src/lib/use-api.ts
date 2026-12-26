@@ -168,6 +168,11 @@ import {
   type GraphqlSchema,
 } from './api/graphql';
 import {
+  GraphqlIncrementalResponseProcessor,
+  graphqlIncrementalEnvelope,
+  type GraphqlIncrementalUiState,
+} from './api/graphql-incremental';
+import {
   forgetRecentSchemaLocation,
   loadGraphqlSchemaDocs,
   loadGraphqlSchemaStore,
@@ -201,6 +206,20 @@ export function collectionKey(collection: CollectionModel): string {
 
 export function collectionContextId(collection: CollectionModel): string {
   return collection.docId || String(collection.raw.id ?? '');
+}
+
+function documentStreamingBodyBase64(document: Record<string, unknown>): string {
+  const body = document['body'];
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return '';
+  const map = body as Record<string, unknown>;
+  const mode = String(map['mode'] ?? '');
+  if (mode === 'none') return '';
+  if (mode === 'base64') return String(map['base64'] ?? '');
+  if (mode === 'json' || mode === 'raw' || mode === 'graphql') {
+    const text = map['text'];
+    return typeof text === 'string' ? utf8ToBase64(text) : '';
+  }
+  return '';
 }
 
 function oauth2StorageScopeId(
@@ -467,6 +486,8 @@ export function useApiWorkspace(connected: boolean) {
 
   const [builderTab, setBuilderTab] = useState<BuilderTab>('params');
   const [response, setResponse] = useState<ApiSendResponse | null>(null);
+  const [graphqlIncremental, setGraphqlIncremental] =
+    useState<GraphqlIncrementalUiState | null>(null);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const [cancelling, setCancelling] = useState(false);
@@ -614,6 +635,9 @@ export function useApiWorkspace(connected: boolean) {
     collectionsState[0] ??
     undefined;
   const selectedRequest = findRequest(selectedCollection, selectedRequestIdState);
+  useEffect(() => {
+    setGraphqlIncremental(null);
+  }, [selectedRequestIdState]);
   const selectedKey = selectedCollection ? collectionKey(selectedCollection) : null;
   const activeEnvironment =
     environments.find((environment) => environment.id === activeEnvironmentId) ?? null;
@@ -2084,6 +2108,300 @@ export function useApiWorkspace(connected: boolean) {
     [],
   );
 
+  const sendIncrementalGraphqlDocument = useCallback(
+    async (
+      document: Record<string, unknown>,
+      requestSettings: RequestModel['settings'],
+      signal: AbortSignal | undefined,
+      onPartial: (response: ApiSendResponse, state: GraphqlIncrementalUiState) => void,
+    ): Promise<ApiSendResponse> => {
+      throwIfAborted(signal);
+      const bridge =
+        typeof window !== 'undefined' ? window.htk?.httpStream : undefined;
+      if (!bridge || typeof bridge.start !== 'function') {
+        throw new Error(
+          'Incremental GraphQL streaming is unavailable in this build (Electron httpStream bridge missing).',
+        );
+      }
+      const url = String(document['url'] ?? '').trim();
+      const method = String(document['method'] ?? 'POST').toUpperCase() || 'POST';
+      const headers: Header[] = [];
+      if (Array.isArray(document['headers'])) {
+        for (const raw of document['headers']) {
+          if (!raw || typeof raw !== 'object') continue;
+          const map = raw as Record<string, unknown>;
+          const name = String(map['name'] ?? '').trim();
+          if (!name) continue;
+          headers.push({ name, value: String(map['value'] ?? '') });
+        }
+      }
+      const settings =
+        document['settings'] &&
+        typeof document['settings'] === 'object' &&
+        !Array.isArray(document['settings'])
+          ? (document['settings'] as Record<string, unknown>)
+          : {};
+      const rawTimeout = Number(settings['timeout_ms'] ?? requestSettings.timeoutMs);
+      const timeoutMs =
+        Number.isFinite(rawTimeout) && rawTimeout > 0
+          ? rawTimeout
+          : requestSettings.timeoutMs;
+      const verifyTls =
+        typeof settings['verify_tls'] === 'boolean'
+          ? settings['verify_tls']
+          : requestSettings.verifyTls;
+      const bodyBase64 = documentStreamingBodyBase64(document);
+      const startedAt = Date.now();
+      const processor = new GraphqlIncrementalResponseProcessor();
+      let responseStatus = 0;
+      let responseHeaders: Header[] = [];
+      let responseTrailers: Header[] = [];
+      let finalUrl = url;
+      let route: 'proxy' | 'direct' | undefined;
+      let fallbackReason: string | undefined;
+      let exchangeId: string | undefined;
+      let receivedBytes = 0;
+      let processorReady = false;
+      let settled = false;
+      let streamId = '';
+      let requestedCancel = false;
+
+      const pendingEvents: import('@shared/contract').StreamHttpEventRow[] = [];
+
+      const snapshotResponse = (bodyBase64Text: string, error = ''): ApiSendResponse => ({
+        status: responseStatus,
+        headers: responseHeaders,
+        bodyBase64: bodyBase64Text,
+        trailers: responseTrailers,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        finalUrl,
+        redirectCount: 0,
+        protocol: 'HTTP/1.1',
+        error,
+        redirectSetCookies: [],
+      });
+
+      const currentUi = (
+        active: boolean,
+        completed: boolean,
+        cancelled: boolean,
+        lastWarning?: string,
+      ): GraphqlIncrementalUiState => ({
+        active,
+        completed,
+        cancelled,
+        hasNext: active ? processor.mergeState.hasNext : false,
+        patchCount: processor.mergeState.patchCount,
+        errorCount: processor.mergeState.errors.length,
+        transport: processor.transport,
+        labels: processor.mergeState.labels,
+        malformedCount: processor.malformedEvents.length,
+        receivedBytes,
+        ...(route ? { route } : {}),
+        ...(fallbackReason ? { fallbackReason } : {}),
+        ...(exchangeId ? { exchangeId } : {}),
+        ...(lastWarning ? { lastWarning } : {}),
+      });
+
+      const emitUpdates = (
+        updates: ReturnType<GraphqlIncrementalResponseProcessor['finish']>,
+      ) => {
+        if (settled) return;
+        if (!processorReady) return;
+        for (const update of updates) {
+          const bodyText = JSON.stringify(
+            graphqlIncrementalEnvelope(update.state),
+            null,
+            2,
+          );
+          const warning =
+            update.warnings.length > 0
+              ? update.warnings[update.warnings.length - 1]
+              : undefined;
+          onPartial(
+            snapshotResponse(utf8ToBase64(bodyText)),
+            currentUi(true, false, false, warning),
+          );
+        }
+      };
+
+      const finalizeBodyText = (): string => {
+        const state = processor.mergeState;
+        const hasMerged =
+          state.hasData ||
+          state.errors.length > 0 ||
+          state.extensions !== null ||
+          state.patchCount > 0;
+        return hasMerged
+          ? JSON.stringify(graphqlIncrementalEnvelope(state), null, 2)
+          : processor.rawResponseText;
+      };
+
+      let resolveTerminal!: (response: ApiSendResponse) => void;
+      let rejectTerminal!: (error: unknown) => void;
+      const terminal = new Promise<ApiSendResponse>((resolve, reject) => {
+        resolveTerminal = resolve;
+        rejectTerminal = reject;
+      });
+
+      const settleWithResponse = (
+        response: ApiSendResponse,
+        active: boolean,
+        completed: boolean,
+        cancelled: boolean,
+        warning?: string,
+      ) => {
+        if (settled) return;
+        settled = true;
+        onPartial(response, currentUi(active, completed, cancelled, warning));
+        resolveTerminal(response);
+      };
+
+      const processEvent = (
+        event: import('@shared/contract').StreamHttpEventRow,
+      ) => {
+        if (settled) return;
+        switch (event.kind) {
+          case 'headers': {
+            responseStatus = event.status ?? 0;
+            responseHeaders = event.headers ?? [];
+            finalUrl = url;
+            route = event.route ?? route;
+            fallbackReason = event.fallbackReason ?? fallbackReason;
+            exchangeId = event.exchangeId ?? exchangeId;
+            const contentType = headerValueFrom(responseHeaders, 'content-type');
+            processor.setContentType(contentType);
+            processorReady = true;
+            onPartial(
+              snapshotResponse(utf8ToBase64('')),
+              currentUi(true, false, false),
+            );
+            break;
+          }
+          case 'data': {
+            const bytes = base64ToBytes(event.dataBase64 ?? '');
+            receivedBytes += bytes.length;
+            if (!processorReady) break;
+            emitUpdates(processor.pushBytes(bytes));
+            break;
+          }
+          case 'trailers':
+            responseTrailers = event.trailers ?? responseTrailers;
+            break;
+          case 'end': {
+            if (processorReady) emitUpdates(processor.finish());
+            const bodyText = finalizeBodyText();
+            const malformed = processor.malformedEvents;
+            const warning =
+              malformed.length > 0
+                ? malformed[malformed.length - 1].error
+                : undefined;
+            settleWithResponse(
+              snapshotResponse(utf8ToBase64(bodyText)),
+              false,
+              true,
+              false,
+              warning,
+            );
+            break;
+          }
+          case 'error': {
+            const message = event.error || 'Streaming HTTP request failed.';
+            if (requestedCancel) {
+              settled = true;
+              onPartial(
+                snapshotResponse('', message),
+                currentUi(false, false, true, message),
+              );
+              rejectTerminal(new RequestCancelledError());
+              break;
+            }
+            const bodyText = finalizeBodyText();
+            settleWithResponse(
+              snapshotResponse(utf8ToBase64(bodyText), message),
+              false,
+              false,
+              false,
+              message,
+            );
+            break;
+          }
+          case 'cancelled': {
+            const message = event.error || 'Request cancelled.';
+            settled = true;
+            onPartial(
+              snapshotResponse('', message),
+              currentUi(false, false, true, message),
+            );
+            rejectTerminal(new RequestCancelledError());
+            break;
+          }
+          default:
+            break;
+        }
+      };
+
+      const handler = (
+        event: import('@shared/contract').StreamHttpEventRow,
+      ) => {
+        if (!streamId) {
+          pendingEvents.push(event);
+          if (pendingEvents.length > 500) pendingEvents.shift();
+          return;
+        }
+        if (event.streamId !== streamId) return;
+        processEvent(event);
+      };
+      const off = bridge.onEvent(handler);
+      const onAbort = () => {
+        requestedCancel = true;
+        if (streamId) {
+          void bridge.cancel(streamId).catch(() => undefined);
+        }
+        if (!settled) {
+          settled = true;
+          rejectTerminal(new RequestCancelledError());
+        }
+      };
+      if (signal?.aborted) {
+        off();
+        throw new RequestCancelledError();
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+      try {
+        const started = await bridge.start({
+          url,
+          method,
+          headers,
+          bodyBase64,
+          timeoutMs,
+          verifyTls,
+          label: 'GraphQL incremental request',
+        });
+        if (!started || started.error || !started.streamId) {
+          throw new Error(started?.error || 'Could not start the streaming request.');
+        }
+        if (signal?.aborted) {
+          requestedCancel = true;
+          void bridge.cancel(started.streamId).catch(() => undefined);
+          throw new RequestCancelledError();
+        }
+        streamId = started.streamId;
+        route = started.route ?? route;
+        fallbackReason = started.fallbackReason ?? fallbackReason;
+        const queued = pendingEvents.splice(0);
+        for (const event of queued) {
+          if (event.streamId === streamId) processEvent(event);
+        }
+        return await terminal;
+      } finally {
+        signal?.removeEventListener('abort', onAbort);
+        off();
+      }
+    },
+    [],
+  );
+
   const executeScriptHttpRequest = useCallback(
     async (
       request: ScriptSendRequest,
@@ -2414,6 +2732,7 @@ export function useApiWorkspace(connected: boolean) {
         iterationCount?: number;
         scriptRunRequestChain?: ScriptRunRequestChain;
         signal?: AbortSignal;
+        skipScripts?: boolean;
       },
     ) => {
       const signal = options?.signal;
@@ -2448,14 +2767,45 @@ export function useApiWorkspace(connected: boolean) {
       let scriptNestedRuns: ApiScriptNestedRunSummary[] = [];
       let nextRequest = { set: false, value: null as string | null };
 
-      const pre = await runScriptPhase('pre-request', collection, request, {
-        runVariables: options?.runVariables,
-        iteration: options?.iteration,
-        iterationCount: options?.iterationCount,
-        persist: true,
-        scriptRunRequestChain: options?.scriptRunRequestChain,
-        signal,
-      });
+      const pre = options?.skipScripts
+        ? await (async () => {
+            const environment =
+              environmentsRef.current.find(
+                (item) => item.id === activeEnvironmentIdRef.current,
+              ) ?? null;
+            const globals = globalsRef.current;
+            const read = await readSecretsForScope({
+              requestId: request.id,
+              globals,
+              environment,
+              requestVariables: request.variables,
+            });
+            const secrets = { ...read.values };
+            throwIfAborted(signal);
+            return {
+              ran: false,
+              collection,
+              request,
+              environment,
+              globals,
+              secrets,
+              logs: [] as ApiScriptLogEntry[],
+              tests: [] as ApiTestResult[],
+              error: null as string | null,
+              skipped: false,
+              nextRequest: { set: false, value: null as string | null },
+              visualizer: null as ApiScriptVisualizerState | null,
+              nestedRuns: [] as ApiScriptNestedRunSummary[],
+            };
+          })()
+        : await runScriptPhase('pre-request', collection, request, {
+            runVariables: options?.runVariables,
+            iteration: options?.iteration,
+            iterationCount: options?.iterationCount,
+            persist: true,
+            scriptRunRequestChain: options?.scriptRunRequestChain,
+            signal,
+          });
       throwIfAborted(signal);
       if (pre.ran) {
         scriptLogs = pre.logs;
@@ -2681,6 +3031,63 @@ export function useApiWorkspace(connected: boolean) {
     ],
   );
 
+  const buildGraphqlSubscriptionDocument = useCallback(
+    async (
+      requestInput: RequestModel,
+    ): Promise<{
+      document: import('./api/graphql-subscription').ResolvedGraphqlSubscriptionDocument | null;
+      error: string | null;
+    }> => {
+      const collection = currentSelectedCollection();
+      if (!collection) {
+        return { document: null, error: 'Select a collection before subscribing.' };
+      }
+      try {
+        const built = await buildDocumentForRequest(collection, requestInput, {
+          reportWarnings: false,
+          skipScripts: true,
+        });
+        if (built.skipped) {
+          return { document: null, error: 'The subscription request was skipped.' };
+        }
+        const document = built.document;
+        const url = typeof document['url'] === 'string' ? document['url'] : '';
+        const headers: Header[] = [];
+        if (Array.isArray(document['headers'])) {
+          for (const raw of document['headers']) {
+            if (!raw || typeof raw !== 'object') continue;
+            const map = raw as Record<string, unknown>;
+            const name = String(map['name'] ?? '').trim();
+            if (!name) continue;
+            headers.push({ name, value: String(map['value'] ?? '') });
+          }
+        }
+        let payload: Record<string, unknown> | null = null;
+        const body = document['body'];
+        if (body && typeof body === 'object' && !Array.isArray(body)) {
+          const text = String((body as Record<string, unknown>)['text'] ?? '');
+          if (text.trim()) {
+            try {
+              const decoded = JSON.parse(text);
+              if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
+                payload = decoded as Record<string, unknown>;
+              }
+            } catch {
+              payload = null;
+            }
+          }
+        }
+        if (!url || !payload) {
+          return { document: null, error: null };
+        }
+        return { document: { url, headers, payload }, error: null };
+      } catch (err) {
+        return { document: null, error: redactSecret(describe(err)) };
+      }
+    },
+    [buildDocumentForRequest, currentSelectedCollection, redactSecret],
+  );
+
   const runScriptRequest = useCallback(
     async (
       collection: CollectionModel,
@@ -2740,6 +3147,7 @@ export function useApiWorkspace(connected: boolean) {
     setSendCancelled(false);
     setSendError(null);
     setResponse(null);
+    setGraphqlIncremental(null);
     setTestResults([]);
     setExtractionResults([]);
     setVariableWarnings([]);
@@ -2775,7 +3183,20 @@ export function useApiWorkspace(connected: boolean) {
         document = await transformRequestWithPlugins(document, requestPlugins);
       }
       throwIfAborted(signal);
-      let result = await sendCancellableDocument(document, signal);
+      const incrementalGraphql =
+        built.request.body.mode === 'graphql' &&
+        built.request.body.graphqlIncremental;
+      let result = incrementalGraphql
+        ? await sendIncrementalGraphqlDocument(
+            document,
+            built.request.settings,
+            signal,
+            (partialResponse, incrementalState) => {
+              setResponse(partialResponse);
+              setGraphqlIncremental(incrementalState);
+            },
+          )
+        : await sendCancellableDocument(document, signal);
       const responsePlugins = plugins.filter(
         (plugin) =>
           plugin.enabled &&
@@ -2868,8 +3289,16 @@ export function useApiWorkspace(connected: boolean) {
         setSendCancelled(true);
         setSendError(null);
         setNotice('Request cancelled.');
+        setGraphqlIncremental((current) =>
+          current
+            ? { ...current, active: false, cancelled: true }
+            : null,
+        );
       } else {
         setSendError(redactSecret(describe(err)));
+        setGraphqlIncremental((current) =>
+          current ? { ...current, active: false } : null,
+        );
       }
     } finally {
       cancellation.end(controller);
@@ -2885,6 +3314,7 @@ export function useApiWorkspace(connected: boolean) {
     refreshCollectionSession,
     runScriptPhase,
     sendCancellableDocument,
+    sendIncrementalGraphqlDocument,
   ]);
 
   const cancelSend = useCallback(() => {
@@ -4379,6 +4809,7 @@ export function useApiWorkspace(connected: boolean) {
     historyError,
     builderTab,
     response,
+    graphqlIncremental,
     sending,
     cancelling,
     sendCancelled,
@@ -4521,6 +4952,7 @@ export function useApiWorkspace(connected: boolean) {
     attachGraphqlSchemaUrl,
     useGraphqlIntrospection,
     refreshGraphqlSchema,
+    buildGraphqlSubscriptionDocument,
     forgetRecentSchema,
     locationDisplayName,
 

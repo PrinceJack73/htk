@@ -22,6 +22,7 @@ import {
   type GraphqlSchema,
   type GraphqlType,
 } from '@/lib/api/graphql';
+import { GRAPHQL_INCREMENTAL_ACCEPT } from '@/lib/api/graphql-incremental';
 import { CodeEditor } from '@/components/htk/CodeEditor';
 import { configureMonaco } from '@/lib/monaco-env';
 import { cn } from '@/lib/utils';
@@ -674,6 +675,34 @@ export function GraphqlWorkspace({ workspace }: { workspace: ApiWorkspace }) {
         {persistedError ? (
           <div className="mt-1 shrink-0 text-[11px] text-[var(--htk-danger)]">
             {persistedError}
+          </div>
+        ) : null}
+        <div className="mt-2 flex shrink-0 items-center gap-2">
+          <Label>Incremental delivery</Label>
+          <Switch
+            size="sm"
+            checked={!!request.body.graphqlIncremental}
+            onCheckedChange={(checked) =>
+              updateBody({ graphqlIncremental: checked })
+            }
+            ariaLabel="Enable GraphQL incremental delivery"
+          />
+          <span
+            className="ml-auto truncate font-mono text-[9px] text-[var(--htk-text-tertiary)]"
+            title={
+              request.body.graphqlIncremental
+                ? `Sends Accept: ${GRAPHQL_INCREMENTAL_ACCEPT}`
+                : 'Enable to stream @defer / @stream multipart or SSE patches'
+            }
+          >
+            {request.body.graphqlIncremental
+              ? '@defer / @stream · multipart'
+              : '@defer / @stream'}
+          </span>
+        </div>
+        {request.body.graphqlIncremental ? (
+          <div className="mt-0.5 shrink-0 truncate font-mono text-[9px] text-[var(--htk-text-tertiary)]">
+            Accept: {GRAPHQL_INCREMENTAL_ACCEPT}
           </div>
         ) : null}
         {displayed?.type === 'subscription' ? (

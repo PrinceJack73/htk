@@ -373,6 +373,39 @@ export interface ApiStreamEnvelope {
   event: ApiStreamEventRow;
 }
 
+export interface StreamHttpStartParams {
+  url: string;
+  method: string;
+  headers: Header[];
+  bodyBase64?: string;
+  timeoutMs?: number;
+  verifyTls?: boolean;
+  label?: string;
+}
+
+export type StreamHttpRoute = 'proxy' | 'direct';
+
+export interface StreamHttpStartResult {
+  streamId: string;
+  route: StreamHttpRoute;
+  fallbackReason?: string;
+  error?: string;
+}
+
+export interface StreamHttpEventRow {
+  streamId: string;
+  kind: 'headers' | 'data' | 'trailers' | 'end' | 'error' | 'cancelled';
+  status?: number;
+  headers?: Header[];
+  dataBase64?: string;
+  trailers?: Header[];
+  error?: string;
+  exchangeId?: string;
+  route?: StreamHttpRoute;
+  fallbackReason?: string;
+  timestampMs: number;
+}
+
 export interface GrpcReflectionParams {
   /** `https://host:port/pkg.Service/Method` or a bare `host:port` target. */
   target: string;
@@ -973,6 +1006,11 @@ export interface HtkBridge {
   http: {
     request(params: HttpRequestParams): Promise<HttpResponseData>;
     cancel?(requestId: string): Promise<void>;
+  };
+  httpStream: {
+    start(params: StreamHttpStartParams): Promise<StreamHttpStartResult>;
+    cancel(streamId: string): Promise<void>;
+    onEvent(callback: (event: StreamHttpEventRow) => void): () => void;
   };
   oauth: {
     /**

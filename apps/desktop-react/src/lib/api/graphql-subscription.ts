@@ -15,9 +15,16 @@ import {
 import {
   buildGraphqlWirePayload,
   graphqlVariablesError,
+  normalizeGraphqlSseMethod,
   resolveGraphqlOperationSelection,
   type GraphqlOperationType,
+  type GraphqlSseMethod,
 } from './graphql';
+import {
+  interpretGraphqlIncrementalSseEvent,
+  type IncrementalSseGraphqlAction,
+} from './graphql-incremental';
+import type { SseEvent } from './sse';
 import {
   parseWebSocketSubprotocols,
   validateWebSocketSubprotocols,
@@ -122,11 +129,18 @@ export function graphqlSubscriptionHeaders(
   return headers;
 }
 
+export interface ResolvedGraphqlSubscriptionDocument {
+  url: string;
+  headers: Header[];
+  payload: Record<string, unknown>;
+}
+
 /** Resolve variables and build the WebSocket connect + subscribe payload. */
 export function buildGraphqlSubscriptionParams(
   request: RequestModel,
   resolve: (value: string) => string,
   collectionAuth?: ApiAuthModel | null,
+  resolved?: ResolvedGraphqlSubscriptionDocument | null,
 ): GraphqlSubscriptionBuild {
   const fail = (error: string): GraphqlSubscriptionBuild => ({
     params: null,
@@ -136,7 +150,7 @@ export function buildGraphqlSubscriptionParams(
     error,
   });
   const { url: wsUrl, error: urlError } = graphqlSubscriptionWebSocketUrl(
-    resolve(request.url),
+    resolved?.url ?? resolve(request.url),
   );
   if (urlError || !wsUrl) {
     return fail(urlError ?? 'Enter a GraphQL endpoint URL before subscribing.');
@@ -174,16 +188,20 @@ export function buildGraphqlSubscriptionParams(
       `Selected operation is a ${selection.operation.type}, not a subscription.`,
     );
   }
-  const payload = buildGraphqlWirePayload(
-    {
-      text: request.body.text,
-      graphqlVariables: request.body.graphqlVariables,
-      operationName: request.body.operationName,
-      persistedQueryId: request.body.persistedQueryId,
-    },
-    resolve,
-  );
-  const headers = graphqlSubscriptionHeaders(request, resolve, collectionAuth);
+  const payload =
+    resolved?.payload ??
+    buildGraphqlWirePayload(
+      {
+        text: request.body.text,
+        graphqlVariables: request.body.graphqlVariables,
+        operationName: request.body.operationName,
+        persistedQueryId: request.body.persistedQueryId,
+      },
+      resolve,
+    );
+  const headers =
+    resolved?.headers ??
+    graphqlSubscriptionHeaders(request, resolve, collectionAuth);
   const custom = parseWebSocketSubprotocols(
     resolve(request.body.websocketSubprotocols),
   );
@@ -211,6 +229,268 @@ export function buildGraphqlSubscriptionParams(
     operationType: selection.operation.type,
     error: null,
   };
+}
+
+export function graphqlSubscriptionHttpUrl(rawUrl: string): {
+  url: string;
+  error: string | null;
+} {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return {
+      url: '',
+      error: 'Enter a GraphQL endpoint URL before subscribing.',
+    };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { url: '', error: `Invalid GraphQL endpoint URL: ${trimmed}` };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      url: '',
+      error: `Unsupported GraphQL SSE URL scheme: ${parsed.protocol} (use http or https).`,
+    };
+  }
+  if (!parsed.hostname) {
+    return { url: '', error: 'GraphQL endpoint URL needs a host.' };
+  }
+  return { url: parsed.toString(), error: null };
+}
+
+function setHeaderCaseInsensitive(
+  headers: Header[],
+  name: string,
+  value: string,
+): void {
+  const lower = name.toLowerCase();
+  const index = headers.findIndex(
+    (header) => header.name.trim().toLowerCase() === lower,
+  );
+  if (index >= 0) {
+    headers[index] = { ...headers[index], name, value };
+  } else {
+    headers.push({ name, value });
+  }
+}
+
+function deleteHeaderCaseInsensitive(headers: Header[], name: string): void {
+  const lower = name.toLowerCase();
+  for (let index = headers.length - 1; index >= 0; index -= 1) {
+    if (headers[index].name.trim().toLowerCase() === lower) {
+      headers.splice(index, 1);
+    }
+  }
+}
+
+export interface GraphqlSseSubscriptionParams {
+  url: string;
+  method: 'POST' | 'GET';
+  headers: Header[];
+  body?: string;
+  timeoutMs: number;
+  verifyTls: boolean;
+}
+
+export interface GraphqlSseSubscriptionBuild {
+  params: GraphqlSseSubscriptionParams | null;
+  payload: Record<string, unknown> | null;
+  operationName: string;
+  operationType: GraphqlOperationType | null;
+  error: string | null;
+}
+
+function appendPayloadQueryParams(
+  url: URL,
+  payload: Record<string, unknown>,
+): void {
+  const query = payload['query'];
+  if (typeof query === 'string') url.searchParams.set('query', query);
+  const variables = payload['variables'];
+  if (variables !== undefined && variables !== null) {
+    url.searchParams.set(
+      'variables',
+      typeof variables === 'string' ? variables : JSON.stringify(variables),
+    );
+  }
+  const operationName = payload['operationName'];
+  if (typeof operationName === 'string' && operationName) {
+    url.searchParams.set('operationName', operationName);
+  }
+  const extensions = payload['extensions'];
+  if (extensions && typeof extensions === 'object') {
+    url.searchParams.set('extensions', JSON.stringify(extensions));
+  }
+}
+
+/**
+ * Build a GraphQL-over-SSE request (distinct-connections protocol). `auto`
+ * starts with POST + JSON body; the subscription panel retries with GET query
+ * parameters when the server rejects POST with 405/501.
+ */
+export function buildGraphqlSseSubscriptionRequest(
+  request: RequestModel,
+  resolve: (value: string) => string,
+  collectionAuth?: ApiAuthModel | null,
+  options?: {
+    method?: GraphqlSseMethod;
+    resolved?: ResolvedGraphqlSubscriptionDocument | null;
+  },
+): GraphqlSseSubscriptionBuild {
+  const fail = (error: string): GraphqlSseSubscriptionBuild => ({
+    params: null,
+    payload: null,
+    operationName: '',
+    operationType: null,
+    error,
+  });
+  const { url: httpUrl, error: urlError } = graphqlSubscriptionHttpUrl(
+    options?.resolved?.url ?? resolve(request.url),
+  );
+  if (urlError || !httpUrl) {
+    return fail(urlError ?? 'Enter a GraphQL endpoint URL before subscribing.');
+  }
+  const query = resolve(request.body.text);
+  const persistedId = resolve(request.body.persistedQueryId).trim();
+  if (!query.trim() && !persistedId) {
+    return fail('The GraphQL subscription query is empty.');
+  }
+  const variablesError = graphqlVariablesError(
+    resolve(request.body.graphqlVariables),
+  );
+  if (variablesError) {
+    return fail(`GraphQL variables are not valid JSON: ${variablesError}`);
+  }
+  const selection = resolveGraphqlOperationSelection(
+    query,
+    resolve(request.body.operationName),
+  );
+  if (selection.missing) {
+    return fail(
+      `The document has no operation named '${selection.operationName}'.`,
+    );
+  }
+  if (selection.ambiguous) {
+    return fail(
+      'The document declares multiple operations; choose an operation to subscribe.',
+    );
+  }
+  if (!selection.operation) {
+    return fail('The query does not contain a subscription operation.');
+  }
+  if (selection.operation.type !== 'subscription') {
+    return fail(
+      `Selected operation is a ${selection.operation.type}, not a subscription.`,
+    );
+  }
+  const payload =
+    options?.resolved?.payload ??
+    buildGraphqlWirePayload(
+      {
+        text: request.body.text,
+        graphqlVariables: request.body.graphqlVariables,
+        operationName: request.body.operationName,
+        persistedQueryId: request.body.persistedQueryId,
+      },
+      resolve,
+    );
+  const headers = [
+    ...(options?.resolved?.headers ??
+      graphqlSubscriptionHeaders(request, resolve, collectionAuth)),
+  ].map((header) => ({ ...header }));
+  setHeaderCaseInsensitive(headers, 'Accept', 'text/event-stream');
+  const requestedMethod = options?.method
+    ? normalizeGraphqlSseMethod(options.method)
+    : 'post';
+  if (requestedMethod === 'get') {
+    deleteHeaderCaseInsensitive(headers, 'Content-Type');
+    const url = new URL(httpUrl);
+    appendPayloadQueryParams(url, payload);
+    return {
+      params: {
+        url: url.toString(),
+        method: 'GET',
+        headers,
+        timeoutMs: request.settings.timeoutMs,
+        verifyTls: request.settings.verifyTls,
+      },
+      payload,
+      operationName: selection.operationName,
+      operationType: selection.operation.type,
+      error: null,
+    };
+  }
+  setHeaderCaseInsensitive(headers, 'Content-Type', 'application/json');
+  return {
+    params: {
+      url: httpUrl,
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      timeoutMs: request.settings.timeoutMs,
+      verifyTls: request.settings.verifyTls,
+    },
+    payload,
+    operationName: selection.operationName,
+    operationType: selection.operation.type,
+    error: null,
+  };
+}
+
+export function graphqlSseShouldFallbackToGet(status: number | undefined): boolean {
+  return status === 405 || status === 501;
+}
+
+export type GraphqlSseAction =
+  | {
+      kind: 'next';
+      payload: unknown;
+      raw: string;
+      incremental: boolean;
+    }
+  | { kind: 'complete'; payload?: unknown }
+  | { kind: 'error'; payload: unknown; error: string }
+  | { kind: 'malformed'; raw: string; error: string }
+  | { kind: 'ignored' };
+
+/** Interpret one GraphQL-over-SSE event (`next`/`complete`/`error` or default `data`). */
+export function interpretGraphqlSseEvent(
+  event: Pick<SseEvent, 'event' | 'data'>,
+): GraphqlSseAction {
+  const action: IncrementalSseGraphqlAction =
+    interpretGraphqlIncrementalSseEvent(event);
+  switch (action.kind) {
+    case 'ignored':
+      return { kind: 'ignored' };
+    case 'complete':
+      return { kind: 'complete', payload: action.payload };
+    case 'error':
+      return {
+        kind: 'error',
+        payload: action.payload,
+        error: action.error ?? 'GraphQL SSE error event',
+      };
+    case 'malformed':
+      return {
+        kind: 'malformed',
+        raw: action.raw ?? '',
+        error: action.error ?? 'Malformed GraphQL SSE event',
+      };
+    case 'next':
+    case 'incremental':
+      return {
+        kind: 'next',
+        payload: action.payload,
+        raw: action.raw ?? '',
+        incremental: action.kind === 'incremental',
+      };
+  }
+}
+
+export function formatGraphqlSsePayload(payload: unknown): string {
+  return formatGraphqlWsPayload(payload);
 }
 
 export function graphqlWsConnectionInitMessage(

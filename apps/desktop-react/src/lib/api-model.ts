@@ -26,9 +26,14 @@ import {
   buildGraphqlWirePayload,
   effectiveGraphqlOperationName,
   graphqlVariablesError,
+  normalizeGraphqlSseMethod,
+  normalizeGraphqlSubscriptionTransport,
   persistedQueryIdError,
   validateGraphqlQuery,
+  type GraphqlSseMethod,
+  type GraphqlSubscriptionTransport,
 } from './api/graphql';
+import { GRAPHQL_INCREMENTAL_ACCEPT } from './api/graphql-incremental';
 import { normalizeApiBearerToken } from './api/session';
 import { bytesToBase64, utf8ToBytes } from './api/encoding';
 
@@ -136,6 +141,12 @@ export interface RequestBodyModel {
   graphqlVariables: string;
   persistedQueryId: string;
   operationName: string;
+  /** Request incremental delivery (`@defer`/`@stream`) via multipart/SSE. */
+  graphqlIncremental: boolean;
+  /** Subscription transport preference: Auto (WS then SSE), WebSocket or SSE. */
+  graphqlSubscriptionTransport: GraphqlSubscriptionTransport;
+  /** SSE request method preference: Auto (POST then GET), POST or GET. */
+  graphqlSseMethod: GraphqlSseMethod;
   grpcMode: GrpcCallMode;
   grpcSchemaName: string;
   grpcSchemaText: string;
@@ -2077,6 +2088,16 @@ export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyMo
     graphqlVariables,
     persistedQueryId,
     operationName,
+    graphqlIncremental: bool(
+      raw.graphql_incremental ?? raw.graphqlIncremental,
+      false,
+    ),
+    graphqlSubscriptionTransport: normalizeGraphqlSubscriptionTransport(
+      raw.graphql_subscription_transport ?? raw.graphqlSubscriptionTransport,
+    ),
+    graphqlSseMethod: normalizeGraphqlSseMethod(
+      raw.graphql_sse_method ?? raw.graphqlSseMethod,
+    ),
     grpcMode,
     grpcSchemaName: str(raw.grpc_schema_name),
     grpcSchemaText: str(raw.grpc_schema),
@@ -2271,6 +2292,9 @@ function bodyToRaw(body: RequestBodyModel, previous: unknown): JsonMap {
   delete prev['graphql_variables'];
   delete prev['persisted_query_id'];
   delete prev['operation_name'];
+  delete prev['graphql_incremental'];
+  delete prev['graphql_subscription_transport'];
+  delete prev['graphql_sse_method'];
   delete prev['raw_type'];
   delete prev['grpc_mode'];
   delete prev['grpc_schema_name'];
@@ -2446,6 +2470,13 @@ function bodyToRaw(body: RequestBodyModel, previous: unknown): JsonMap {
         : {}),
       ...(body.operationName.trim()
         ? { operation_name: body.operationName }
+        : {}),
+      ...(body.graphqlIncremental ? { graphql_incremental: true } : {}),
+      ...(body.graphqlSubscriptionTransport !== 'auto'
+        ? { graphql_subscription_transport: body.graphqlSubscriptionTransport }
+        : {}),
+      ...(body.graphqlSseMethod !== 'auto'
+        ? { graphql_sse_method: body.graphqlSseMethod }
         : {}),
     };
   }
@@ -3151,6 +3182,9 @@ export function makeNewRequest(
       graphqlVariables: graphql ? '{}' : '',
       persistedQueryId: '',
       operationName: graphql ? 'MyQuery' : '',
+      graphqlIncremental: false,
+      graphqlSubscriptionTransport: 'auto',
+      graphqlSseMethod: 'auto',
       grpcMode: 'unary',
       grpcSchemaName: '',
       grpcSchemaText: '',
@@ -3476,7 +3510,13 @@ export function requestAutoHeaders(
   );
   const auth = effectiveAuth(request.auth, collectionAuth ?? null);
   const candidates: { name: string; value: string; pending?: boolean }[] = [
-    { name: 'Accept', value: DEFAULT_ACCEPT_HEADER },
+    {
+      name: 'Accept',
+      value:
+        request.body.mode === 'graphql' && request.body.graphqlIncremental
+          ? GRAPHQL_INCREMENTAL_ACCEPT
+          : DEFAULT_ACCEPT_HEADER,
+    },
     { name: 'Accept-Encoding', value: DEFAULT_ACCEPT_ENCODING_HEADER },
   ];
   const implied = bodyImpliedContentType(request.body);
@@ -3758,6 +3798,22 @@ export function buildSendDocumentWithContext(
   )) {
     if (header.enabled && !header.overridden && !header.pending) {
       ensureHeader(header.name, header.value);
+    }
+  }
+  if (resolved.body.mode === 'graphql' && resolved.body.graphqlIncremental) {
+    const acceptIndex = headers.findIndex(
+      (header) => String(header.name).trim().toLowerCase() === 'accept',
+    );
+    if (acceptIndex >= 0) {
+      const acceptValue = String(headers[acceptIndex].value ?? '');
+      if (!acceptValue.toLowerCase().includes('multipart/mixed')) {
+        headers[acceptIndex] = {
+          name: String(headers[acceptIndex].name),
+          value: GRAPHQL_INCREMENTAL_ACCEPT,
+        };
+      }
+    } else {
+      headers.push({ name: 'Accept', value: GRAPHQL_INCREMENTAL_ACCEPT });
     }
   }
 

@@ -13,6 +13,25 @@ export function graphqlOperationTypeName(type: GraphqlOperationType): string {
   return type;
 }
 
+export type GraphqlSubscriptionTransport = 'auto' | 'websocket' | 'sse';
+export type GraphqlSseMethod = 'auto' | 'post' | 'get';
+
+export function normalizeGraphqlSubscriptionTransport(
+  raw: unknown,
+): GraphqlSubscriptionTransport {
+  const value = String(raw ?? '').trim().toLowerCase();
+  if (value === 'websocket' || value === 'ws') return 'websocket';
+  if (value === 'sse' || value === 'eventsource' || value === 'http-sse') return 'sse';
+  return 'auto';
+}
+
+export function normalizeGraphqlSseMethod(raw: unknown): GraphqlSseMethod {
+  const value = String(raw ?? '').trim().toLowerCase();
+  if (value === 'get') return 'get';
+  if (value === 'post') return 'post';
+  return 'auto';
+}
+
 export interface GraphqlOperationInfo {
   type: GraphqlOperationType;
   name: string | null;
