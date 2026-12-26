@@ -486,6 +486,15 @@ export interface WebSocketConnectResult {
   status: number;
   responseHeaders: Header[];
   subprotocol: string;
+  /** Whether the upgrade went through the daemon proxy or connected directly. */
+  route: 'proxy' | 'direct';
+  /** Daemon proxy address when route is `proxy`. */
+  proxyHost?: string;
+  proxyPort?: number;
+  /** Captured handshake exchange id when routed through the daemon proxy. */
+  exchangeId?: string;
+  /** Why a direct connection was used instead of the daemon proxy. */
+  fallbackReason?: string;
 }
 
 export interface WebSocketSendParams {

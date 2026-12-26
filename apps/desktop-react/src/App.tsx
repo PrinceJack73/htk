@@ -212,6 +212,7 @@ export default function App() {
   const [sessionsSignal, setSessionsSignal] = useState(0);
   const [mocksOpen, setMocksOpen] = useState(false);
   const [selectedCaptureRow, setSelectedCaptureRow] = useState<ExchangeRow | null>(null);
+  const [focusCaptureExchangeId, setFocusCaptureExchangeId] = useState<string | null>(null);
   const [shellNotice, setShellNotice] = useState<string | null>(null);
   const shellNoticeTimer = useRef<number | null>(null);
   const sectionRef = useRef<Section>(section);
@@ -859,6 +860,8 @@ export default function App() {
             daemon={daemon}
             openSessionsSignal={sessionsSignal}
             onSelectionChange={setSelectedCaptureRow}
+            focusExchangeId={focusCaptureExchangeId}
+            onFocusExchangeConsumed={() => setFocusCaptureExchangeId(null)}
             onSendToApi={(draft) => {
               api.addCapturedRequest(draft);
               setSection('api');
@@ -867,7 +870,26 @@ export default function App() {
           />
         );
       case 'api':
-        return <ApiPage workspace={api} daemon={daemon} />;
+        return (
+          <ApiPage
+            workspace={api}
+            daemon={daemon}
+            onOpenExchange={(exchangeId) => {
+              const recordingId = capture.recordingSessionId;
+              if (
+                recordingId &&
+                capture.activeSession?.id !== recordingId
+              ) {
+                const session = capture.sessions.find(
+                  (item) => item.id === recordingId,
+                );
+                if (session) void capture.selectSession(session);
+              }
+              setFocusCaptureExchangeId(exchangeId);
+              setSection('capture');
+            }}
+          />
+        );
       case 'rules':
         return <RulesPage daemon={daemon} />;
       case 'paused':

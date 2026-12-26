@@ -114,9 +114,11 @@ function ExportDialog({
 export function ApiPage({
   workspace,
   daemon,
+  onOpenExchange,
 }: {
   workspace: ApiWorkspace;
   daemon: DaemonState | null;
+  onOpenExchange?: (exchangeId: string) => void;
 }) {
   const connected = daemon?.phase === 'connected';
   const { notice, setNotice } = workspace;
@@ -157,6 +159,8 @@ export function ApiPage({
           <WebSocketWorkspace
             key={workspace.selectedRequest.id}
             workspace={workspace}
+            daemon={daemon}
+            onOpenExchange={onOpenExchange}
           />
         </div>
       ) : workspace.selectedRequest?.body.mode === 'grpc' ? (

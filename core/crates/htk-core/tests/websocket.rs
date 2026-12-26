@@ -10,11 +10,13 @@ use htk_core::{
     init_crypto, Ca, CaptureBus, CapturedFrame, FrameLimits, ProxyConfig, RuleStore, Store,
     UpstreamPool, WsDirection,
 };
+use base64::Engine as _;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::mpsc,
 };
+use tokio_rustls::TlsConnector;
 
 #[tokio::test]
 async fn websocket_upgrade_tunnels_frames_and_captures_them() {
@@ -39,6 +41,10 @@ async fn websocket_upgrade_tunnels_frames_and_captures_them() {
 
     let head = read_head(&mut client).await;
     assert!(head.starts_with("HTTP/1.1 101"), "expected 101:\n{head}");
+    assert!(
+        !head.to_ascii_lowercase().contains("x-htk-exchange-id"),
+        "exchange id must only be returned on opt-in:\n{head}"
+    );
 
     // Server -> client frame arrives through the tunnel.
     let mut header = [0u8; 2];
@@ -126,6 +132,163 @@ async fn websocket_upgrade_tunnels_frames_and_captures_them() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test]
+async fn websocket_upgrade_returns_opted_in_exchange_id_without_capturing_marker() {
+    init_crypto();
+    let (origin_addr, _origin) = start_origin().await;
+    let (proxy_addr, store_dir) = start_proxy().await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    let request = format!(
+        "GET http://{origin_addr}/socket HTTP/1.1\r\n\
+         Host: {origin_addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         X-Htk-Return-Exchange-Id: 1\r\n\
+         X-Custom: yes\r\n\r\n"
+    );
+    client
+        .write_all(request.as_bytes())
+        .await
+        .expect("handshake");
+    client.flush().await.expect("flush");
+
+    let head = read_head(&mut client).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "expected 101:\n{head}");
+    let exchange_id = exchange_id_from_head(&head).expect("returned exchange id");
+    assert!(exchange_id.starts_with("ex_"), "unexpected exchange id: {exchange_id}");
+    assert_eq!(read_server_frame(&mut client).await.1, b"hello");
+    drop(client);
+
+    let store = Store::open(&store_dir).expect("open store");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exchange = loop {
+        if let Some(exchange) = store
+            .recent(5)
+            .expect("recent")
+            .into_iter()
+            .find(|exchange| exchange.id == exchange_id)
+        {
+            break exchange;
+        }
+        assert!(Instant::now() < deadline, "returned exchange was not captured");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(exchange.status, 101);
+    assert!(
+        exchange
+            .request_headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("x-custom") && value == "yes"),
+        "custom headers must reach the captured request"
+    );
+    assert!(
+        exchange
+            .request_headers
+            .iter()
+            .all(|(name, _)| !name.eq_ignore_ascii_case("x-htk-return-exchange-id")),
+        "the opt-in marker must be stripped before capture: {:?}",
+        exchange.request_headers
+    );
+    assert!(
+        exchange
+            .response_headers
+            .iter()
+            .all(|(name, _)| !name.eq_ignore_ascii_case("x-htk-exchange-id")),
+        "the internal response header must not be captured: {:?}",
+        exchange.response_headers
+    );
+}
+
+/// WSS through a CONNECT tunnel is MITMed by the proxy CA, captured and can
+/// return its exchange id to the desktop client.
+#[tokio::test]
+async fn websocket_connect_tunnel_returns_exchange_id_and_captures_tls_upgrade() {
+    init_crypto();
+    let dir = temp_dir("ws-connect-exchange");
+    let origin_ca = Arc::new(Ca::load_or_create(&dir.join("origin-ca")).expect("origin CA"));
+    let origin_addr = start_tls_ws_origin(Arc::clone(&origin_ca)).await;
+    let proxy_ca = Arc::new(Ca::load_or_create(&dir.join("proxy-ca")).expect("proxy CA"));
+    let upstream_tls = client_trusting(origin_ca.ca_pem());
+    let (proxy_addr, store_dir) =
+        start_proxy_with_upstream_tls(&dir, Arc::clone(&proxy_ca), upstream_tls).await;
+
+    let authority = format!("127.0.0.1:{}", origin_addr.port());
+    let mut raw = TcpStream::connect(proxy_addr).await.expect("connect proxy");
+    raw.write_all(
+        format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes(),
+    )
+    .await
+    .expect("CONNECT");
+    raw.flush().await.expect("flush");
+    let connect_head = read_head(&mut raw).await;
+    assert!(
+        connect_head.starts_with("HTTP/1.1 200"),
+        "CONNECT failed:\n{connect_head}"
+    );
+
+    let name = rustls::pki_types::ServerName::try_from("127.0.0.1").expect("server name");
+    let mut tls = TlsConnector::from(client_trusting(proxy_ca.ca_pem()))
+        .connect(name, raw)
+        .await
+        .expect("TLS to proxy");
+    let request = format!(
+        "GET /socket?x=1 HTTP/1.1\r\n\
+         Host: {authority}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         X-Htk-Return-Exchange-Id: 1\r\n\
+         X-Custom: tls\r\n\r\n"
+    );
+    tls.write_all(request.as_bytes())
+        .await
+        .expect("upgrade request");
+    tls.flush().await.expect("flush");
+    let head = read_head(&mut tls).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "expected 101:\n{head}");
+    let exchange_id = exchange_id_from_head(&head).expect("returned exchange id");
+    assert_eq!(read_server_frame(&mut tls).await.1, b"hello");
+    drop(tls);
+
+    let store = Store::open(&store_dir).expect("open store");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exchange = loop {
+        if let Some(exchange) = store
+            .recent(5)
+            .expect("recent")
+            .into_iter()
+            .find(|exchange| exchange.id == exchange_id)
+        {
+            break exchange;
+        }
+        assert!(Instant::now() < deadline, "TLS exchange was not captured");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(exchange.status, 101);
+    assert!(
+        exchange
+            .url
+            .starts_with(&format!("https://{authority}/socket?x=1")),
+        "unexpected captured url: {}",
+        exchange.url
+    );
+    assert!(exchange.request_headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("x-custom") && value == "tls"
+    }));
+    assert!(exchange
+        .request_headers
+        .iter()
+        .all(|(name, _)| !name.eq_ignore_ascii_case("x-htk-return-exchange-id")));
+    assert!(exchange
+        .response_headers
+        .iter()
+        .all(|(name, _)| !name.eq_ignore_ascii_case("x-htk-exchange-id")));
 }
 
 /// A custom payload budget truncates frame payloads without affecting the
@@ -940,7 +1103,8 @@ async fn websocket_mock_handshakes_plays_frames_and_is_captured() {
               Upgrade: websocket\r\n\
               Connection: Upgrade\r\n\
               Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-              Sec-WebSocket-Version: 13\r\n\r\n",
+              Sec-WebSocket-Version: 13\r\n\
+              X-Htk-Return-Exchange-Id: 1\r\n\r\n",
         )
         .await
         .expect("handshake");
@@ -949,6 +1113,7 @@ async fn websocket_mock_handshakes_plays_frames_and_is_captured() {
     let head = read_head(&mut client).await;
     let lower = head.to_ascii_lowercase();
     assert!(head.starts_with("HTTP/1.1 101"), "expected 101:\n{head}");
+    let returned_id = exchange_id_from_head(&head).expect("mock exchange id");
     assert!(lower.contains("upgrade: websocket"), "{head}");
     assert!(lower.contains("connection: upgrade"), "{head}");
     assert!(
@@ -980,6 +1145,15 @@ async fn websocket_mock_handshakes_plays_frames_and_is_captured() {
             .find(|exchange| exchange.url.contains("mockws.test"))
         {
             assert_eq!(exchange.status, 101);
+            assert_eq!(exchange.id, returned_id);
+            assert!(exchange
+                .request_headers
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case("x-htk-return-exchange-id")));
+            assert!(exchange
+                .response_headers
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case("x-htk-exchange-id")));
             assert!(
                 exchange
                     .response_headers
@@ -1077,7 +1251,7 @@ async fn websocket_mock_can_stay_open_after_frames() {
     );
 }
 
-async fn read_server_frame(client: &mut TcpStream) -> (u8, Vec<u8>) {
+async fn read_server_frame<S: AsyncRead + Unpin>(client: &mut S) -> (u8, Vec<u8>) {
     let mut header = [0u8; 2];
     client.read_exact(&mut header).await.expect("frame header");
     assert_eq!(header[1] & 0x80, 0, "server frames are unmasked");
@@ -1253,6 +1427,116 @@ async fn start_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     (addr, handle)
 }
 
+fn exchange_id_from_head(head: &str) -> Option<String> {
+    head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("x-htk-exchange-id")
+            .then(|| value.trim().to_string())
+    })
+}
+
+fn client_trusting(pem: &str) -> Arc<rustls::ClientConfig> {
+    let body: String = pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .expect("decode CA PEM");
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(der))
+        .expect("trust CA");
+    let mut config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(config)
+}
+
+async fn start_tls_ws_origin(ca: Arc<Ca>) -> SocketAddr {
+    let acceptor = ca
+        .acceptor_for_alpn(Some("127.0.0.1"), &[b"http/1.1"])
+        .expect("TLS origin acceptor");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind TLS origin");
+    let addr = listener.local_addr().expect("TLS origin addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(socket).await else {
+                    return;
+                };
+                let head = read_head(&mut stream).await;
+                let lower = head.to_ascii_lowercase();
+                if !lower.contains("upgrade: websocket") || !lower.contains("connection: upgrade") {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return;
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\n\
+                          Upgrade: websocket\r\n\
+                          Connection: Upgrade\r\n\
+                          Sec-WebSocket-Accept: test-accept\r\n\r\n",
+                    )
+                    .await;
+                let _ = stream.write_all(&server_text_frame(b"hello")).await;
+                let _ = stream.flush().await;
+                let mut buffer = [0u8; 1024];
+                while let Ok(read) = stream.read(&mut buffer).await {
+                    if read == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+async fn start_proxy_with_upstream_tls(
+    dir: &std::path::Path,
+    ca: Arc<Ca>,
+    upstream_tls: Arc<rustls::ClientConfig>,
+) -> (SocketAddr, std::path::PathBuf) {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve proxy port");
+    let addr = probe.local_addr().expect("proxy addr");
+    drop(probe);
+    let store_dir = dir.join("store");
+    let capture =
+        CaptureBus::open_with_store(&dir.join("capture.jsonl"), &store_dir).expect("capture");
+    let proxy_capture = capture.clone();
+    tokio::spawn(async move {
+        let _ = htk_core::run(ProxyConfig {
+            listen: addr,
+            ca,
+            capture: proxy_capture,
+            timeout: Duration::from_secs(10),
+            max_body_bytes: 0,
+            pool: Arc::new(UpstreamPool::default()),
+            upstream_tls: Some(upstream_tls),
+            rules: None,
+            pause: None,
+        })
+        .await;
+    });
+    for _ in 0..200 {
+        if TcpStream::connect(addr).await.is_ok() {
+            return (addr, store_dir);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("proxy did not start");
+}
+
 async fn start_proxy() -> (SocketAddr, std::path::PathBuf) {
     start_proxy_with_rules(None).await
 }
@@ -1313,7 +1597,7 @@ async fn start_proxy_capture(
 }
 
 /// Read one byte at a time so tunnel payload is not consumed as headers.
-async fn read_head(stream: &mut TcpStream) -> String {
+async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> String {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     loop {
