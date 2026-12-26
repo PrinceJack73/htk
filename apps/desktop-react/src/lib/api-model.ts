@@ -1,5 +1,13 @@
-import type { ApiCollectionDocument, MqttQos, SocketIoVersion } from '@shared/contract';
-import { normalizeSocketIoVersion } from '@shared/socketio-protocol';
+import type {
+  ApiCollectionDocument,
+  MqttQos,
+  SocketIoTransportMode,
+  SocketIoVersion,
+} from '@shared/contract';
+import {
+  normalizeSocketIoTransportMode,
+  normalizeSocketIoVersion,
+} from '@shared/socketio-protocol';
 import {
   apiBuildVariableScope,
   type ApiVariableScope,
@@ -126,6 +134,11 @@ export interface RequestBodyModel {
   /** Saved outgoing WebSocket message presets persisted with the request. */
   websocketMessages: WebSocketMessageModel[];
   socketioVersion: SocketIoVersion;
+  /** Transport selection: auto (WS then polling + upgrade), websocket or polling. */
+  socketioTransport: SocketIoTransportMode;
+  /** Retry unexpected disconnects with exponential backoff. */
+  socketioReconnect: boolean;
+  socketioReconnectMaxAttempts: number;
   /** Comma or newline separated Socket.IO namespaces (default `/`). */
   socketioNamespaces: string;
   /** JSON object text sent as the Socket.IO auth payload. */
@@ -1942,6 +1955,24 @@ export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyMo
     socketioVersion: normalizeSocketIoVersion(
       raw.socketio_version ?? raw.socketioVersion,
     ),
+    socketioTransport: normalizeSocketIoTransportMode(
+      raw.socketio_transport ?? raw.socketioTransport,
+    ),
+    socketioReconnect: bool(
+      raw.socketio_reconnect ?? raw.socketioReconnect,
+      false,
+    ),
+    socketioReconnectMaxAttempts: Math.min(
+      100,
+      Math.max(
+        1,
+        int(
+          raw.socketio_reconnect_max_attempts ??
+            raw.socketioReconnectMaxAttempts,
+          5,
+        ),
+      ),
+    ),
     socketioNamespaces: parseSocketIoNamespacesValue(
       raw.socketio_namespaces ?? raw.socketioNamespaces,
     ),
@@ -2013,6 +2044,9 @@ function bodyToRaw(body: RequestBodyModel, previous: unknown): JsonMap {
   delete prev['websocket_subprotocols'];
   delete prev['websocket_messages'];
   delete prev['socketio_version'];
+  delete prev['socketio_transport'];
+  delete prev['socketio_reconnect'];
+  delete prev['socketio_reconnect_max_attempts'];
   delete prev['socketio_namespaces'];
   delete prev['socketio_auth'];
   delete prev['socketio_event_namespace'];
@@ -2036,6 +2070,9 @@ function bodyToRaw(body: RequestBodyModel, previous: unknown): JsonMap {
       text: body.text,
       base64: body.base64,
       socketio_version: body.socketioVersion,
+      socketio_transport: body.socketioTransport,
+      socketio_reconnect: body.socketioReconnect,
+      socketio_reconnect_max_attempts: body.socketioReconnectMaxAttempts,
       socketio_namespaces: body.socketioNamespaces,
       socketio_auth: body.socketioAuth,
       socketio_event_namespace: body.socketioEventNamespace,
@@ -2825,6 +2862,9 @@ export function makeNewRequest(
       websocketSubprotocols: '',
       websocketMessages: [],
       socketioVersion: 'v4',
+      socketioTransport: 'auto',
+      socketioReconnect: false,
+      socketioReconnectMaxAttempts: 5,
       socketioNamespaces: '/',
       socketioAuth: '',
       socketioEventNamespace: '/',
@@ -2977,6 +3017,9 @@ function bodyWireJson(body: RequestBodyModel): JsonMap {
     return {
       mode: 'socketio',
       socketio_version: body.socketioVersion,
+      socketio_transport: body.socketioTransport,
+      socketio_reconnect: body.socketioReconnect,
+      socketio_reconnect_max_attempts: body.socketioReconnectMaxAttempts,
       socketio_namespaces: body.socketioNamespaces,
       socketio_auth: body.socketioAuth,
       socketio_event_namespace: body.socketioEventNamespace,

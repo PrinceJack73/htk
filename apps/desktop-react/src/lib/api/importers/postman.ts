@@ -53,7 +53,10 @@ import {
 } from './common';
 import { parseWebSocketSubprotocols } from '../websocket';
 import { applyImportedCollectionScriptTrust } from '../scripts';
-import { normalizeSocketIoVersion } from '@shared/socketio-protocol';
+import {
+  normalizeSocketIoTransportMode,
+  normalizeSocketIoVersion,
+} from '@shared/socketio-protocol';
 
 export const POSTMAN_COLLECTION_SCHEMA =
   'https://schema.getpostman.com/json/collection/v2.1.0/collection.json';
@@ -432,6 +435,10 @@ function parsePostmanRequest(
     if (typeof socketioExtension['verifyTls'] === 'boolean') {
       settings.verifyTls = socketioExtension['verifyTls'];
     }
+    const reconnectAttemptsRaw = Number(
+      socketioExtension['reconnectMaxAttempts'] ??
+        socketioExtension['reconnect_max_attempts'],
+    );
     return makeImportedRequest({
       name: name || fallbackRequestName(url),
       method,
@@ -440,6 +447,16 @@ function parsePostmanRequest(
       params,
       body: bodySocketIo({
         version: normalizeSocketIoVersion(socketioExtension['version']),
+        transport: normalizeSocketIoTransportMode(
+          socketioExtension['transport'] ?? socketioExtension['transportMode'],
+        ),
+        reconnect: asBool(
+          socketioExtension['reconnect'] ?? socketioExtension['autoReconnect'],
+          false,
+        ),
+        reconnectMaxAttempts: Number.isFinite(reconnectAttemptsRaw)
+          ? Math.min(100, Math.max(1, Math.trunc(reconnectAttemptsRaw)))
+          : 5,
         namespaces,
         auth: authText,
         eventNamespace:
@@ -1568,6 +1585,9 @@ function exportRequest(request: RequestModel) {
     result['protocol'] = 'socketio';
     result['_htk_socketio'] = {
       version: body.socketioVersion,
+      transport: body.socketioTransport,
+      reconnect: body.socketioReconnect,
+      reconnectMaxAttempts: body.socketioReconnectMaxAttempts,
       namespaces: body.socketioNamespaces,
       auth: body.socketioAuth,
       eventNamespace: body.socketioEventNamespace,

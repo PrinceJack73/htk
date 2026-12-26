@@ -1,10 +1,12 @@
 import type {
   SocketIoConnectParams,
+  SocketIoConnectResult,
   SocketIoEventRow,
   SocketIoVersion,
 } from '@shared/contract';
 import {
   SOCKETIO_MAX_NAMESPACES,
+  normalizeSocketIoTransportMode,
   parseSocketIoAuth,
   parseSocketIoNamespaces,
   validateSocketIoNamespace,
@@ -31,6 +33,12 @@ export function buildSocketIoConnectParams(
   const urlError = validateSocketIoUrl(url);
   if (urlError) return { params: null, error: urlError };
   const version = request.body.socketioVersion as SocketIoVersion;
+  const transport = normalizeSocketIoTransportMode(request.body.socketioTransport);
+  const reconnect = request.body.socketioReconnect === true;
+  const reconnectMaxAttempts = Math.min(
+    100,
+    Math.max(1, Math.round(Number(request.body.socketioReconnectMaxAttempts) || 5)),
+  );
   const namespaces = parseSocketIoNamespaces(
     resolve(request.body.socketioNamespaces),
   );
@@ -62,6 +70,9 @@ export function buildSocketIoConnectParams(
       namespaces,
       ...(authText ? { auth: authText } : {}),
       version,
+      transport,
+      reconnect,
+      reconnectMaxAttempts,
       timeoutMs: request.settings.timeoutMs,
       verifyTls: request.settings.verifyTls,
     },
@@ -124,8 +135,35 @@ export function socketIoEventRowTitle(row: SocketIoEventRow): string {
   if (row.kind === 'connect') return 'connect';
   if (row.kind === 'disconnect') return 'disconnect';
   if (row.kind === 'ping' || row.kind === 'pong') return row.kind;
+  if (row.kind === 'transport') return 'transport';
+  if (row.kind === 'reconnecting') return 'reconnecting';
   if (row.kind === 'close') return 'close';
   return 'error';
+}
+
+export function socketIoRouteLabel(
+  result: Pick<
+    SocketIoConnectResult,
+    'route' | 'proxyHost' | 'proxyPort' | 'fallbackReason'
+  >,
+): string {
+  if (result.route === 'proxy') {
+    const host = result.proxyHost || '127.0.0.1';
+    return result.proxyPort
+      ? `daemon proxy ${host}:${result.proxyPort}`
+      : `daemon proxy ${host}`;
+  }
+  return result.fallbackReason
+    ? `direct (${result.fallbackReason})`
+    : 'direct';
+}
+
+export function socketIoTransportLabel(
+  mode: SocketIoConnectResult['requestedTransport'],
+): string {
+  if (mode === 'websocket') return 'WebSocket only';
+  if (mode === 'polling') return 'HTTP polling only';
+  return 'Auto (WebSocket → polling)';
 }
 
 export function socketIoEventPreview(row: SocketIoEventRow): string {
@@ -138,6 +176,9 @@ export function socketIoEventPreview(row: SocketIoEventRow): string {
   if (row.kind === 'error') return row.error || 'Socket.IO error';
   if (row.kind === 'close') {
     return `Closed${row.code ? ` (${row.code})` : ''}${row.reason ? `: ${row.reason}` : ''}`;
+  }
+  if (row.kind === 'reconnecting') {
+    return row.text || `Reconnecting attempt ${row.attempt ?? '?'}`;
   }
   return row.text || row.reason || '';
 }
@@ -162,5 +203,7 @@ export function formatSocketIoEventForCopy(row: SocketIoEventRow): string {
           : row.kind === 'close'
             ? `${row.code ?? ''} ${row.reason ?? ''}`.trim()
             : row.text ?? row.reason ?? '';
-  return `[${time}] ${arrow} ${row.kind}${ack} ${ns}${payload}`.trim();
+  const bin = row.binary ? ` [binary${row.attachments ? ` ×${row.attachments}` : ''}]` : '';
+  const route = row.transport ? ` (${row.transport})` : '';
+  return `[${time}] ${arrow} ${row.kind}${bin}${ack}${route} ${ns}${payload}`.trim();
 }

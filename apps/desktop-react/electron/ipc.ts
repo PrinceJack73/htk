@@ -77,7 +77,7 @@ function proxyConnectHost(host: string): string {
   return trimmed;
 }
 
-async function resolveWebSocketRoute(
+async function resolveProxyRoute(
   ctx: IpcContext,
 ): Promise<WebSocketConnectOptions> {
   try {
@@ -377,7 +377,7 @@ export function registerIpc(ctx: IpcContext): void {
     'ws:connect',
     async (event, params: WebSocketConnectParams) => {
       trackWsSender(event.sender);
-      const options = await resolveWebSocketRoute(ctx);
+      const options = await resolveProxyRoute(ctx);
       return websocketManager.connect(event.sender, params, options);
     },
   );
@@ -389,9 +389,10 @@ export function registerIpc(ctx: IpcContext): void {
   });
   ipcMain.handle(
     'socketio:connect',
-    (event, params: SocketIoConnectParams) => {
+    async (event, params: SocketIoConnectParams) => {
       trackSocketIoSender(event.sender);
-      return socketIoManager.connect(event.sender, params);
+      const options = await resolveProxyRoute(ctx);
+      return socketIoManager.connect(event.sender, params, options);
     },
   );
   ipcMain.handle('socketio:emit', (_event, params: SocketIoEmitParams) =>

@@ -1,9 +1,7 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
-import net, { type Socket, isIP } from 'node:net';
-import tls from 'node:tls';
+import { type Socket, isIP } from 'node:net';
 import type {
   Header,
   WebSocketConnectParams,
@@ -25,6 +23,26 @@ import {
   encodeWsFrame,
   parseWsClosePayload,
 } from '../shared/ws-protocol';
+import {
+  HEADER_SEPARATOR,
+  MAX_HANDSHAKE_HEAD_BYTES,
+  INTERNAL_EXCHANGE_HEADER,
+  REQUEST_EXCHANGE_HEADER,
+  type ProxyRouteConfig,
+  type RawHttpResponseHead,
+  buildRawRequestHead,
+  connectTlsSocket,
+  describeError,
+  filterInternalResponseHeaders,
+  formatAuthority,
+  formatHost,
+  headerListValue,
+  openTcpSocket,
+  readProxyCaPem,
+  readRawHttpHead,
+} from './proxy-route';
+
+export type WebSocketProxyConfig = ProxyRouteConfig;
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 30_000;
@@ -38,17 +56,6 @@ const RESERVED_HANDSHAKE_HEADERS = new Set([
   'sec-websocket-extensions',
 ]);
 const PROTOCOL_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const MAX_HANDSHAKE_HEAD_BYTES = 64 * 1024;
-const HEADER_SEPARATOR = Buffer.from('\r\n\r\n');
-const INTERNAL_EXCHANGE_HEADER = 'x-htk-exchange-id';
-const REQUEST_EXCHANGE_HEADER = 'X-Htk-Return-Exchange-Id';
-
-export interface WebSocketProxyConfig {
-  host: string;
-  port: number;
-  /** PEM path to the daemon CA used to verify the proxy's leaf for wss. */
-  caPath?: string;
-}
 
 export interface WebSocketConnectOptions {
   /** Route the upgrade through the daemon's local HTTP proxy. */
@@ -66,21 +73,11 @@ interface HandshakeResult {
   exchangeId?: string;
 }
 
-interface RawHttpResponseHead {
-  status: number;
-  headers: Header[];
-  rest: Buffer;
-}
-
 export function websocketAcceptKey(key: string): string {
   return crypto
     .createHash('sha1')
     .update(`${key}${WS_GUID}`)
     .digest('base64');
-}
-
-function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function flattenResponseHeaders(headers: http.IncomingHttpHeaders): Header[] {
@@ -103,27 +100,6 @@ function headerValue(
   const value = headers[name.toLowerCase()];
   if (Array.isArray(value)) return String(value[0] ?? '');
   return value == null ? '' : String(value);
-}
-
-function headerListValue(headers: Header[], name: string): string {
-  const lower = name.toLowerCase();
-  const found = headers.find((header) => header.name.toLowerCase() === lower);
-  return found ? found.value : '';
-}
-
-function formatHost(hostname: string): string {
-  return hostname.includes(':') && !hostname.startsWith('[')
-    ? `[${hostname}]`
-    : hostname;
-}
-
-function formatAuthority(
-  hostname: string,
-  port: number,
-  defaultPort: number,
-): string {
-  const host = formatHost(hostname);
-  return port === defaultPort ? host : `${host}:${port}`;
 }
 
 function validateUpgradeResponse(
@@ -153,155 +129,6 @@ function validateUpgradeResponse(
     };
   }
   return { ok: true, subprotocol: negotiated };
-}
-
-function buildRawRequestHead(
-  method: string,
-  target: string,
-  headers: Record<string, string>,
-  hostHeader: string,
-): string {
-  const lines = [`${method} ${target} HTTP/1.1`];
-  let hasHost = false;
-  for (const [name, value] of Object.entries(headers)) {
-    if (!name) continue;
-    if (!PROTOCOL_TOKEN.test(name)) {
-      throw new Error(`Invalid WebSocket handshake header name "${name}".`);
-    }
-    const text = String(value ?? '');
-    if (/[\r\n]/.test(text)) {
-      throw new Error(`Invalid WebSocket handshake header value for "${name}".`);
-    }
-    if (name.toLowerCase() === 'host') hasHost = true;
-    lines.push(`${name}: ${text}`);
-  }
-  if (!hasHost) lines.push(`Host: ${hostHeader}`);
-  lines.push('', '');
-  return lines.join('\r\n');
-}
-
-function parseRawHttpResponseHead(buffer: Buffer): RawHttpResponseHead | null {
-  const index = buffer.indexOf(HEADER_SEPARATOR);
-  if (index < 0) return null;
-  const text = buffer.subarray(0, index).toString('utf8');
-  const lines = text.split('\r\n');
-  const statusLine = lines.shift() ?? '';
-  const match = /^HTTP\/\d(?:\.\d)?\s+(\d{3})\b/.exec(statusLine);
-  if (!match) {
-    throw new Error(
-      `Malformed HTTP response status line: ${statusLine || '(empty)'}`,
-    );
-  }
-  const headers: Header[] = [];
-  for (const line of lines) {
-    const colon = line.indexOf(':');
-    if (colon <= 0) continue;
-    headers.push({
-      name: line.slice(0, colon).trim().toLowerCase(),
-      value: line.slice(colon + 1).trim(),
-    });
-  }
-  return {
-    status: Number(match[1]),
-    headers,
-    rest: buffer.subarray(index + HEADER_SEPARATOR.length),
-  };
-}
-
-function readRawHttpHead(
-  socket: Socket,
-  label: string,
-): Promise<RawHttpResponseHead> {
-  return new Promise((resolve, reject) => {
-    let buffer: Buffer = Buffer.alloc(0);
-    let settled = false;
-    const cleanup = () => {
-      socket.off('data', onData);
-      socket.off('error', onError);
-      socket.off('close', onClose);
-    };
-    const fail = (error: Error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(error);
-    };
-    const onData = (chunk: Buffer) => {
-      if (settled) return;
-      buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
-      let parsed: RawHttpResponseHead | null;
-      try {
-        parsed = parseRawHttpResponseHead(buffer);
-      } catch (error) {
-        fail(new Error(`${label}: ${describeError(error)}`));
-        return;
-      }
-      if (!parsed) {
-        if (buffer.length > MAX_HANDSHAKE_HEAD_BYTES) {
-          fail(
-            new Error(`${label} headers exceeded ${MAX_HANDSHAKE_HEAD_BYTES} bytes.`),
-          );
-        }
-        return;
-      }
-      settled = true;
-      cleanup();
-      socket.pause();
-      resolve(parsed);
-    };
-    const onError = (error: Error) =>
-      fail(new Error(`${label} failed: ${describeError(error)}`));
-    const onClose = () =>
-      fail(new Error(`${label} failed: connection closed before headers completed.`));
-    socket.on('data', onData);
-    socket.once('error', onError);
-    socket.once('close', onClose);
-  });
-}
-
-function openTcpSocket(host: string, port: number): Promise<Socket> {
-  return new Promise((resolve, reject) => {
-    const socket = net.connect({ host, port });
-    let settled = false;
-    const cleanup = () => {
-      socket.off('error', onError);
-      socket.off('close', onClose);
-      socket.off('connect', onConnect);
-    };
-    const onError = (error: Error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      socket.destroy();
-      reject(
-        new Error(`WebSocket proxy connection failed: ${describeError(error)}`),
-      );
-    };
-    const onClose = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(
-        new Error('WebSocket proxy connection failed: connection closed before connect.'),
-      );
-    };
-    const onConnect = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      socket.setNoDelay?.(true);
-      resolve(socket);
-    };
-    socket.once('error', onError);
-    socket.once('close', onClose);
-    socket.once('connect', onConnect);
-  });
-}
-
-function filterInternalResponseHeaders(headers: Header[]): Header[] {
-  return headers.filter(
-    (header) => header.name.toLowerCase() !== INTERNAL_EXCHANGE_HEADER,
-  );
 }
 
 function normalizeSubprotocols(raw: string[] | undefined): string[] {
@@ -777,16 +604,12 @@ function connectThroughProxy(
     [REQUEST_EXCHANGE_HEADER]: '1',
   };
   let caPem: string | undefined;
-  if (secure && verifyTls && proxy.caPath?.trim()) {
-    try {
-      caPem = fs.readFileSync(proxy.caPath, 'utf8');
-    } catch (error) {
-      return Promise.reject(
-        new Error(
-          `Could not read daemon CA certificate at ${proxy.caPath}: ${describeError(error)}`,
-        ),
-      );
-    }
+  try {
+    caPem = readProxyCaPem(proxy, secure, verifyTls);
+  } catch (error) {
+    return Promise.reject(
+      error instanceof Error ? error : new Error(String(error)),
+    );
   }
 
   return new Promise<HandshakeResult>((resolve, reject) => {
@@ -861,7 +684,7 @@ function connectThroughProxy(
 
     void (async () => {
       try {
-        raw = await openTcpSocket(proxy.host, proxy.port);
+        raw = await openTcpSocket(proxy.host, proxy.port, 'WebSocket proxy');
         if (settled) {
           raw.destroy();
           return;
@@ -899,46 +722,12 @@ function connectThroughProxy(
           );
         }
 
-        const tlsSocket = tls.connect({
-          socket: raw,
-          host: hostname,
-          ...(isIP(hostname) === 0 ? { servername: hostname } : {}),
-          ALPNProtocols: ['http/1.1'],
-          rejectUnauthorized: verifyTls,
-          ...(caPem ? { ca: caPem } : {}),
+        const tlsSocket = await connectTlsSocket(raw, hostname, {
+          caPem,
+          verifyTls,
+          label: 'WebSocket proxy TLS',
         });
         active = tlsSocket;
-        await new Promise<void>((resolveTls, rejectTls) => {
-          const cleanup = () => {
-            tlsSocket.off('secureConnect', onSecure);
-            tlsSocket.off('error', onError);
-            tlsSocket.off('close', onClose);
-          };
-          const onSecure = () => {
-            cleanup();
-            resolveTls();
-          };
-          const onError = (error: Error) => {
-            cleanup();
-            rejectTls(
-              new Error(
-                `WebSocket proxy TLS handshake failed: ${describeError(error)}`,
-              ),
-            );
-          };
-          const onClose = () => {
-            cleanup();
-            rejectTls(
-              new Error(
-                'WebSocket proxy TLS handshake failed: connection closed.',
-              ),
-            );
-          };
-          tlsSocket.once('secureConnect', onSecure);
-          tlsSocket.once('error', onError);
-          tlsSocket.once('close', onClose);
-          raw?.resume();
-        });
         if (settled) return;
         tlsSocket.write(buildRawRequestHead('GET', path, rawHeaders, authority));
         const parsed = await readRawHttpHead(tlsSocket, 'WebSocket handshake');

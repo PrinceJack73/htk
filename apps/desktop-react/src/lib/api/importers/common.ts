@@ -144,6 +144,9 @@ export function bodyNone(): RequestBodyModel {
     websocketSubprotocols: '',
     websocketMessages: [],
     socketioVersion: 'v4',
+    socketioTransport: 'auto',
+    socketioReconnect: false,
+    socketioReconnectMaxAttempts: 5,
     socketioNamespaces: '/',
     socketioAuth: '',
     socketioEventNamespace: '/',
@@ -181,6 +184,9 @@ export function bodyWebsocket(init?: {
 
 export function bodySocketIo(init?: {
   version?: RequestBodyModel['socketioVersion'];
+  transport?: RequestBodyModel['socketioTransport'];
+  reconnect?: boolean;
+  reconnectMaxAttempts?: number;
   namespaces?: string;
   auth?: string;
   eventNamespace?: string;
@@ -192,6 +198,9 @@ export function bodySocketIo(init?: {
     ...bodyNone(),
     mode: 'socketio',
     socketioVersion: init?.version ?? 'v4',
+    socketioTransport: init?.transport ?? 'auto',
+    socketioReconnect: init?.reconnect ?? false,
+    socketioReconnectMaxAttempts: init?.reconnectMaxAttempts ?? 5,
     socketioNamespaces: init?.namespaces ?? '/',
     socketioAuth: init?.auth ?? '',
     socketioEventNamespace: init?.eventNamespace ?? '/',

@@ -4,10 +4,18 @@
  * compile it.
  */
 
-import type { SocketIoVersion } from './socketio-protocol';
+import type {
+  SocketIoTransport,
+  SocketIoTransportMode,
+  SocketIoVersion,
+} from './socketio-protocol';
 import type { MqttQos } from './mqtt-protocol';
 
-export type { SocketIoVersion } from './socketio-protocol';
+export type {
+  SocketIoTransport,
+  SocketIoTransportMode,
+  SocketIoVersion,
+} from './socketio-protocol';
 export type { MqttQos } from './mqtt-protocol';
 
 export type ThemePreference = 'system' | 'dark' | 'light';
@@ -548,6 +556,11 @@ export interface SocketIoConnectParams {
   /** JSON object sent as the Socket.IO CONNECT auth payload. */
   auth?: string;
   version?: SocketIoVersion;
+  /** `auto` tries WebSocket then falls back to HTTP polling and upgrades when available. */
+  transport?: SocketIoTransportMode;
+  /** Retry unexpected disconnects with exponential backoff. */
+  reconnect?: boolean;
+  reconnectMaxAttempts?: number;
   timeoutMs?: number;
   verifyTls?: boolean;
 }
@@ -564,6 +577,21 @@ export interface SocketIoConnectResult {
   maxPayload: number | null;
   upgrades: string[];
   responseHeaders: Header[];
+  requestedTransport: SocketIoTransportMode;
+  transport: SocketIoTransport;
+  /** Whether the connection went through the daemon proxy or connected directly. */
+  route: 'proxy' | 'direct';
+  proxyHost?: string;
+  proxyPort?: number;
+  /** Captured handshake/current exchange id when routed through the daemon proxy. */
+  exchangeId?: string;
+  fallbackReason?: string;
+  /** True once a polling connection upgraded to WebSocket. */
+  upgraded?: boolean;
+  /** Last upgrade failure while polling remains active. */
+  upgradeError?: string;
+  reconnect: boolean;
+  reconnectMaxAttempts: number;
 }
 
 export interface SocketIoEmitParams {
@@ -572,6 +600,8 @@ export interface SocketIoEmitParams {
   event: string;
   /** JSON array of event arguments, e.g. `["hello", {"n": 1}]`. */
   argsJson: string;
+  /** Base64 encoded binary arguments; appended unless argsJson uses placeholders. */
+  binaryAttachments?: string[];
   /** Assign and send an ack id; the matching ACK arrives as an event row. */
   ack?: boolean;
 }
@@ -582,6 +612,8 @@ export interface SocketIoAckParams {
   ackId: number;
   /** JSON array of ack arguments. */
   argsJson: string;
+  /** Base64 encoded binary arguments; appended unless argsJson uses placeholders. */
+  binaryAttachments?: string[];
 }
 
 export type SocketIoEventKind =
@@ -591,6 +623,8 @@ export type SocketIoEventKind =
   | 'disconnect'
   | 'ping'
   | 'pong'
+  | 'transport'
+  | 'reconnecting'
   | 'error'
   | 'close';
 
@@ -608,6 +642,19 @@ export interface SocketIoEventRow {
   code?: number;
   reason?: string;
   error?: string;
+  /** True when the event/ack carried Socket.IO binary attachments. */
+  binary?: boolean;
+  /** Number of binary attachments carried by the event/ack. */
+  attachments?: number;
+  transport?: SocketIoTransport;
+  exchangeId?: string;
+  /** Latest handshake snapshot, attached to connect/transport rows. */
+  handshake?: SocketIoConnectResult;
+  /** Reconnect metadata for `reconnecting` rows. */
+  attempt?: number;
+  maxAttempts?: number;
+  delayMs?: number;
+  nextRetryAtMs?: number;
 }
 
 export interface MqttConnectParams {
