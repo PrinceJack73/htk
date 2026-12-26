@@ -78,9 +78,10 @@ function ExportDialog({
         <div className="text-[12px] leading-[1.45] text-[var(--htk-text-secondary)]">
           Postman export keeps requests, folders, headers, params, bodies, auth, scripts, comments
           and collection variables. WebSocket requests keep their URL, headers, subprotocols,
-          saved messages and initial body. Declarative tests and Extract rules are omitted and
-          reported as warnings. Requestly export maps URL, headers, query params, basic bodies,
-          WebSocket URL/body/messages, simple auth and scripts.
+          saved messages and initial body. Declarative assertions are exported as pm.test/pm.expect
+          checks and Extract rules as variable assignments in the Postman test script; disabled
+          assertions are reported as warnings. Requestly export maps URL, headers, query params,
+          basic bodies, WebSocket URL/body/messages, simple auth and scripts.
         </div>
         {error ? <Notice tone="danger">{error}</Notice> : null}
         <div className="flex items-center justify-end gap-2">

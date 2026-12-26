@@ -429,12 +429,20 @@ describe('importers', () => {
 
     const warnings: string[] = [];
     const exported = exportPostmanCollection(collection, warnings);
-    expect(warnings.some((warning) => warning.includes('tests'))).toBe(true);
+    expect(warnings).toEqual([]);
     expect((exported.item as unknown[]).length).toBe(2);
     const reimported = importPostmanCollection(encodePostmanCollection(collection));
     const folder2 = reimported.collection.items[0];
     if (folder2.kind !== 'folder') throw new Error('expected folder');
-    expect(folder2.items[0].kind === 'request' && folder2.items[0].comments[0].text).toBe('Note');
+    const recreate = folder2.items[0];
+    if (recreate.kind !== 'request') throw new Error('expected request');
+    expect(recreate.comments[0].text).toBe('Note');
+    expect(recreate.tests).toHaveLength(3);
+    expect(recreate.tests.map((test) => [test.type, test.operator, test.target])).toEqual([
+      ['status', 'equals', ''],
+      ['body', 'jsonPathEquals', 'id'],
+      ['header', 'exists', 'X-Id'],
+    ]);
   });
 
   it('imports environments and Postman environment exports while masking secrets', () => {

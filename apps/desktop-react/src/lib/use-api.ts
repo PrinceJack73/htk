@@ -2636,6 +2636,71 @@ export function useApiWorkspace(connected: boolean) {
     ],
   );
 
+  const saveImportedEnvironments = useCallback(
+    async (
+      incoming: ApiEnvironmentModel[],
+      initialWarnings: string[] = [],
+    ): Promise<string[]> => {
+      if (incoming.length === 0) return initialWarnings;
+      const warnings = [...initialWarnings];
+      const existingIds = new Set(environmentsRef.current.map((item) => item.id));
+      for (const environment of incoming) existingIds.add(environment.id);
+      let activeCandidate: string | null = null;
+      for (const incomingEnvironment of incoming) {
+        let candidate = incomingEnvironment;
+        if (environmentsRef.current.some((item) => item.id === candidate.id)) {
+          let replacement = newEnvironment(candidate.name);
+          while (existingIds.has(replacement.id)) {
+            replacement = newEnvironment(candidate.name);
+          }
+          candidate = { ...candidate, id: replacement.id };
+        }
+        existingIds.add(candidate.id);
+        rememberSecrets(
+          candidate.variables
+            .filter((variable) => variable.secret && variable.value)
+            .map((variable) => variable.value),
+        );
+        let stored = candidate;
+        try {
+          const saved = await saveEnvironmentStore(candidate);
+          warnings.push(...saved.warnings);
+          if (saved.ok) {
+            stored = {
+              ...candidate,
+              variables: candidate.variables.map((variable) => ({
+                ...variable,
+                value: variable.secret ? '' : variable.value,
+              })),
+            };
+            if (!activeCandidate) activeCandidate = candidate.id;
+          }
+        } catch (error) {
+          warnings.push(
+            `Could not save Requestly environment "${candidate.name}": ${describe(error)}.`,
+          );
+        }
+        setEnvironments((prev) => {
+          const index = prev.findIndex((item) => item.id === stored.id);
+          if (index < 0) return [...prev, stored];
+          const next = [...prev];
+          next[index] = stored;
+          return next;
+        });
+      }
+      if (!activeEnvironmentIdRef.current && activeCandidate) {
+        setActiveEnvironmentId(activeCandidate);
+        void saveActiveEnvironmentId(activeCandidate);
+      }
+      return warnings;
+    },
+    [
+      rememberSecrets,
+      setActiveEnvironmentId,
+      setEnvironments,
+    ],
+  );
+
   const saveImportedOpenApi = useCallback(
     async (result: OpenApiImportResult): Promise<string[]> => {
       const collection = result.collection;
@@ -2769,11 +2834,19 @@ export function useApiWorkspace(connected: boolean) {
               );
             }
           }
-          return addImportedCollections(result.collections, warnings);
+          let allWarnings = await addImportedCollections(result.collections, warnings);
+          if (result.environments.length) {
+            allWarnings = await saveImportedEnvironments(
+              result.environments,
+              allWarnings,
+            );
+            setImportWarnings(allWarnings);
+          }
+          return allWarnings;
         }
       }
     },
-    [addImportedCollections, saveImportedOpenApi],
+    [addImportedCollections, saveImportedEnvironments, saveImportedOpenApi],
   );
 
   const importAuto = useCallback(

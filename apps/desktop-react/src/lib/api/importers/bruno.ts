@@ -550,9 +550,10 @@ function importBruDocument(document: string, collectionName: string): BrunoImpor
     'meta', 'headers', 'params:query', 'params:path', 'graphql',
     'body:json', 'body:text', 'body:xml', 'body:form-urlencoded',
     'body:multipart-form', 'body:graphql', 'body:graphql:vars',
+    'script:pre-request', 'script:post-response',
   ]);
   const harmless = new Set([
-    'script:pre-request', 'script:post-response', 'tests', 'test', 'assert',
+    'tests', 'test', 'assert',
     'assertions', 'vars', 'vars:pre-request', 'vars:post-response', 'docs',
     'doc', 'examples', 'example',
   ]);
@@ -590,6 +591,14 @@ function importBruDocument(document: string, collectionName: string): BrunoImpor
     warnings,
   );
   const auth = parseBruAuth(blocks, firstKeyValue(methodEntries, 'auth'), warnings);
+  const scriptLines = (name: string): string => {
+    const lines = blocksByName[name];
+    return lines ? blockText(lines) : '';
+  };
+  const scripts = {
+    preRequest: scriptLines('script:pre-request'),
+    postResponse: scriptLines('script:post-response'),
+  };
   let name = '';
   for (const [key, value] of keyValues(blocksByName['meta'] ?? [])) {
     if (key.toLowerCase() === 'name' && value.trim()) {
@@ -606,6 +615,7 @@ function importBruDocument(document: string, collectionName: string): BrunoImpor
     params,
     body,
     auth,
+    scripts,
   });
   return {
     collection: makeImportedCollection(collectionName, [request]),
@@ -978,6 +988,96 @@ function convertYamlToPlain(value: unknown, counter: { value: number }, depth = 
   return String(value);
 }
 
+const OPEN_COLLECTION_PRE_SCRIPT_TYPES = new Set([
+  'before-request',
+  'before_request',
+  'before-request-script',
+  'pre-request',
+  'pre_request',
+  'pre-request-script',
+  'prerequest',
+]);
+const OPEN_COLLECTION_POST_SCRIPT_TYPES = new Set([
+  'after-response',
+  'after_response',
+  'after-response-script',
+  'post-response',
+  'post_response',
+  'post-response-script',
+  'postresponse',
+  'tests',
+  'test',
+]);
+
+function openCollectionScriptPhase(rawType: unknown): 'pre' | 'post' | null {
+  const normalized = asString(rawType)
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, '-');
+  if (OPEN_COLLECTION_PRE_SCRIPT_TYPES.has(normalized)) return 'pre';
+  if (OPEN_COLLECTION_POST_SCRIPT_TYPES.has(normalized)) return 'post';
+  return null;
+}
+
+function collectOpenCollectionScripts(
+  rawScripts: unknown,
+  target: { pre: string[]; post: string[] },
+): void {
+  if (Array.isArray(rawScripts)) {
+    for (const entry of rawScripts) {
+      const map = asMap(entry);
+      if (Object.keys(map).length === 0) continue;
+      const phase = openCollectionScriptPhase(
+        map['type'] ?? map['phase'] ?? map['event'] ?? map['listen'],
+      );
+      if (!phase) continue;
+      const code = asString(map['code'] ?? map['script'] ?? map['source'] ?? map['exec']);
+      if (code.trim() === '') continue;
+      if (phase === 'pre') target.pre.push(code);
+      else target.post.push(code);
+    }
+    return;
+  }
+  if (rawScripts && typeof rawScripts === 'object') {
+    for (const [rawKey, value] of Object.entries(rawScripts as Record<string, unknown>)) {
+      const phase = openCollectionScriptPhase(rawKey);
+      if (!phase) continue;
+      if (typeof value === 'string') {
+        if (value.trim() !== '') {
+          if (phase === 'pre') target.pre.push(value);
+          else target.post.push(value);
+        }
+      } else if (Array.isArray(value)) {
+        for (const entry of value) {
+          if (typeof entry === 'string' && entry.trim() !== '') {
+            if (phase === 'pre') target.pre.push(entry);
+            else target.post.push(entry);
+          }
+        }
+      }
+    }
+  }
+}
+
+function readOpenCollectionScripts(
+  root: Record<string, any>,
+  http: Record<string, any>,
+): { preRequest: string; postResponse: string } {
+  const collected = { pre: [] as string[], post: [] as string[] };
+  for (const container of [
+    root,
+    asMap(root['runtime']),
+    http,
+    asMap(http['runtime']),
+  ]) {
+    collectOpenCollectionScripts(container['scripts'], collected);
+  }
+  return {
+    preRequest: collected.pre.join('\n\n'),
+    postResponse: collected.post.join('\n\n'),
+  };
+}
+
 function importOpenCollectionYaml(
   document: string,
   collectionName: string,
@@ -1053,6 +1153,7 @@ function importOpenCollectionYaml(
     warnings,
   });
   const auth = parseYamlAuth(http['auth'], warnings);
+  const scripts = readOpenCollectionScripts(root, http);
   const settings = parseYamlSettings(root['settings']);
   let method = asString(http['method']).trim().toUpperCase();
   if (!method) method = infoType === 'graphql' ? 'POST' : 'GET';
@@ -1067,6 +1168,7 @@ function importOpenCollectionYaml(
     body,
     auth,
     settings,
+    scripts,
   });
   return {
     collection: makeImportedCollection(collectionName, [request]),

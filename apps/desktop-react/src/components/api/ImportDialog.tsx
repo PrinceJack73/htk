@@ -75,7 +75,7 @@ const CHOICES: {
   {
     value: 'requestly',
     label: 'Requestly export',
-    description: 'Requestly API Client .requestly.json export',
+    description: 'Requestly API Client .requestly.json export (collections and environments)',
     extensions: ['json'],
   },
 ];
