@@ -257,9 +257,11 @@ function jsonScalarTone(value: unknown): string {
 }
 
 function JsonTree({ value }: { value: unknown }) {
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(['root']));
+  const [expanded, setExpanded] = useState<Set<string>>(() =>
+    collectExpandableJsonIds(value),
+  );
   useEffect(() => {
-    setExpanded(new Set(['root']));
+    setExpanded(collectExpandableJsonIds(value));
   }, [value]);
   const rows = useMemo(() => flattenJsonTree(value, expanded), [value, expanded]);
   const toggle = (id: string) => {
@@ -271,7 +273,7 @@ function JsonTree({ value }: { value: unknown }) {
     });
   };
   const lineDigits = Math.max(2, String(rows.length).length);
-  const gutterWidth = `${lineDigits + 2}ch`;
+  const gutterWidth = `calc(${lineDigits + 1}ch + 22px)`;
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 items-center gap-2 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3 py-1">
@@ -304,19 +306,41 @@ function JsonTree({ value }: { value: unknown }) {
         {rows.map((row, index) => {
           const lineNumber = (
             <span
-              className="sticky left-0 z-[1] shrink-0 select-none bg-[var(--htk-canvas)] pr-3 text-right font-mono text-[11px] leading-[20px] text-[var(--htk-text-tertiary)]"
+              className="sticky left-0 z-[1] flex shrink-0 items-center gap-0.5 self-start bg-[var(--htk-canvas)] pr-1 font-mono text-[11px] leading-[20px] text-[var(--htk-text-tertiary)] group-hover:bg-[var(--htk-raised)]"
               style={{ width: gutterWidth }}
             >
-              {index + 1}
+              <span
+                className="min-w-0 flex-1 select-none text-right tabular-nums"
+                style={{ width: `${lineDigits}ch` }}
+              >
+                {index + 1}
+              </span>
+              {row.kind === 'node' && row.canExpand ? (
+                <button
+                  type="button"
+                  aria-label={row.expanded ? 'Collapse node' : 'Expand node'}
+                  aria-expanded={row.expanded}
+                  title={row.expanded ? 'Collapse' : 'Expand'}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    toggle(row.id);
+                  }}
+                  className="flex h-5 w-4 shrink-0 items-center justify-center rounded text-[var(--htk-text-tertiary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)] focus-visible:ring-1 focus-visible:ring-[var(--htk-signal)]"
+                >
+                  {row.expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                </button>
+              ) : (
+                <span className="h-5 w-4 shrink-0" aria-hidden="true" />
+              )}
             </span>
           );
           if (row.kind === 'more') {
             return (
-              <div key={`more-${index}`} className="flex min-w-0 items-start">
+              <div key={`more-${index}`} className="group flex min-w-0 items-start">
                 {lineNumber}
                 <div
-                  className="htk-data min-w-0 flex-1 py-0 text-[var(--htk-text-tertiary)] leading-[20px]"
-                  style={{ paddingLeft: row.depth * 14 }}
+                  className="htk-data min-w-0 flex-1 pr-3 text-[var(--htk-text-tertiary)] leading-[20px]"
+                  style={{ paddingLeft: row.depth * 14 + 4 }}
                 >
                   … {row.hidden} more
                 </div>
@@ -325,11 +349,11 @@ function JsonTree({ value }: { value: unknown }) {
           }
           if (row.kind === 'close') {
             return (
-              <div key={`close-${index}`} className="flex min-w-0 items-start">
+              <div key={`close-${index}`} className="group flex min-w-0 items-start">
                 {lineNumber}
                 <div
-                  className="htk-data min-w-0 flex-1 py-0 font-medium text-[var(--htk-text-secondary)] leading-[20px]"
-                  style={{ paddingLeft: row.depth * 14 }}
+                  className="htk-data min-w-0 flex-1 pr-3 font-medium text-[var(--htk-text-secondary)] leading-[20px]"
+                  style={{ paddingLeft: row.depth * 14 + 4 }}
                 >
                   {row.text}
                 </div>
@@ -343,44 +367,13 @@ function JsonTree({ value }: { value: unknown }) {
               key={`${row.id}-${index}`}
               role="treeitem"
               aria-expanded={row.canExpand ? row.expanded : undefined}
-              tabIndex={row.canExpand ? 0 : undefined}
-              className={cn(
-                'group flex min-w-0 items-start outline-none',
-                row.canExpand &&
-                  'cursor-pointer hover:bg-[var(--htk-raised)] focus-visible:bg-[var(--htk-raised)]',
-              )}
-              onClick={row.canExpand ? () => toggle(row.id) : undefined}
-              onKeyDown={
-                row.canExpand
-                  ? (event) => {
-                      if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault();
-                        toggle(row.id);
-                      } else if (event.key === 'ArrowRight' && !row.expanded) {
-                        event.preventDefault();
-                        toggle(row.id);
-                      } else if (event.key === 'ArrowLeft' && row.expanded) {
-                        event.preventDefault();
-                        toggle(row.id);
-                      }
-                    }
-                  : undefined
-              }
+              className="group flex min-w-0 items-start hover:bg-[var(--htk-raised)]"
             >
               {lineNumber}
               <div
-                className="flex min-w-0 flex-1 items-start py-0 leading-[20px]"
-                style={{ paddingLeft: row.depth * 14 }}
+                className="flex min-w-0 flex-1 items-start pr-3 leading-[20px]"
+                style={{ paddingLeft: row.depth * 14 + 4 }}
               >
-                <span className="flex h-[20px] w-[14px] shrink-0 items-center justify-center text-[var(--htk-text-tertiary)]">
-                  {row.canExpand ? (
-                    row.expanded ? (
-                      <ChevronDown size={11} />
-                    ) : (
-                      <ChevronRight size={11} />
-                    )
-                  ) : null}
-                </span>
                 {row.label !== null ? (
                   <span className="htk-data shrink-0 font-medium text-[var(--htk-info)]">
                     {JSON.stringify(row.label)}
