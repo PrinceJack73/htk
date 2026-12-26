@@ -348,6 +348,7 @@ export function ResponsePane({ workspace }: { workspace: ApiWorkspace }) {
                       base64={response.bodyBase64}
                       contentType={contentType}
                       emptyLabel="Response body is empty"
+                      jsonTree
                     />
                   </div>
                 </div>

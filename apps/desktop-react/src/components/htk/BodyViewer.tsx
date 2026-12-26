@@ -17,6 +17,7 @@ import {
   BODY_JSON_TREE_LIMIT,
   BODY_MAX_GRPC_MESSAGES,
   BODY_MAX_JSON_CHILDREN,
+  BODY_MAX_JSON_DEPTH,
   BODY_MAX_PARTS,
   BODY_MAX_PROTOBUF_DEPTH,
   BODY_MAX_PROTOBUF_FIELDS,
@@ -214,6 +215,47 @@ function HexPreview({ bytes, limit = 512 }: { bytes: Uint8Array; limit?: number 
   );
 }
 
+function collectExpandableJsonIds(
+  value: unknown,
+  id = 'root',
+  depth = 0,
+  ids = new Set<string>(),
+): Set<string> {
+  const isMap = value !== null && typeof value === 'object' && !Array.isArray(value);
+  const isList = Array.isArray(value);
+  const length = isMap
+    ? Object.keys(value as Record<string, unknown>).length
+    : isList
+      ? (value as unknown[]).length
+      : 0;
+  if (!(isMap || isList) || length === 0 || depth >= BODY_MAX_JSON_DEPTH) return ids;
+  ids.add(id);
+  const shown = Math.min(length, BODY_MAX_JSON_CHILDREN);
+  if (isMap) {
+    let index = 0;
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      if (index >= shown) break;
+      collectExpandableJsonIds(child, `${id}|k${key.length}:${key}`, depth + 1, ids);
+      index += 1;
+    }
+  } else if (isList) {
+    const list = value as unknown[];
+    for (let index = 0; index < shown; index += 1) {
+      const key = String(index);
+      collectExpandableJsonIds(list[index], `${id}|i${key.length}:${key}`, depth + 1, ids);
+    }
+  }
+  return ids;
+}
+
+function jsonScalarTone(value: unknown): string {
+  if (value === null) return 'var(--htk-text-tertiary)';
+  if (typeof value === 'string') return 'var(--htk-signal)';
+  if (typeof value === 'number' || typeof value === 'bigint') return 'var(--htk-warn)';
+  if (typeof value === 'boolean') return 'var(--htk-method-patch)';
+  return 'var(--htk-text-primary)';
+}
+
 function JsonTree({ value }: { value: unknown }) {
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(['root']));
   useEffect(() => {
@@ -228,73 +270,140 @@ function JsonTree({ value }: { value: unknown }) {
       return next;
     });
   };
+  const lineDigits = Math.max(2, String(rows.length).length);
+  const gutterWidth = `${lineDigits + 2}ch`;
   return (
-    <div className="min-h-0 flex-1 overflow-auto p-3" role="tree" aria-label="JSON tree">
-      {rows.map((row, index) => {
-        if (row.kind === 'more') {
-          return (
-            <div
-              key={`more-${index}`}
-              className="htk-data py-0.5 text-[var(--htk-text-tertiary)]"
-              style={{ paddingLeft: row.depth * 14 }}
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="flex shrink-0 items-center gap-2 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3 py-1">
+        <span className="font-mono text-[10px] uppercase tracking-[0.4px] text-[var(--htk-text-tertiary)]">
+          JSON tree
+        </span>
+        <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+          {rows.filter((row) => row.kind === 'node').length} visible node
+          {rows.filter((row) => row.kind === 'node').length === 1 ? '' : 's'}
+        </span>
+        <div className="flex-1" />
+        <button
+          type="button"
+          onClick={() => setExpanded(collectExpandableJsonIds(value))}
+          title="Expand all JSON nodes"
+          className="rounded px-1.5 py-0.5 font-mono text-[10px] text-[var(--htk-text-tertiary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]"
+        >
+          Expand all
+        </button>
+        <button
+          type="button"
+          onClick={() => setExpanded(new Set())}
+          title="Collapse all JSON nodes"
+          className="rounded px-1.5 py-0.5 font-mono text-[10px] text-[var(--htk-text-tertiary)] outline-none hover:bg-[var(--htk-raised)] hover:text-[var(--htk-text-primary)]"
+        >
+          Collapse all
+        </button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto py-1.5" role="tree" aria-label="JSON tree">
+        {rows.map((row, index) => {
+          const lineNumber = (
+            <span
+              className="sticky left-0 z-[1] shrink-0 select-none bg-[var(--htk-canvas)] pr-3 text-right font-mono text-[11px] leading-[20px] text-[var(--htk-text-tertiary)]"
+              style={{ width: gutterWidth }}
             >
-              … {row.hidden} more
-            </div>
-          );
-        }
-        if (row.kind === 'close') {
-          return (
-            <div
-              key={`close-${index}`}
-              className="htk-data py-0.5 text-[var(--htk-text-tertiary)]"
-              style={{ paddingLeft: row.depth * 14 }}
-            >
-              {row.text}
-            </div>
-          );
-        }
-        const nodeValue = row.value;
-        const isCollection = nodeValue !== null && typeof nodeValue === 'object';
-        return (
-          <div
-            key={`${row.id}-${index}`}
-            role="treeitem"
-            aria-expanded={row.canExpand ? row.expanded : undefined}
-            className={cn(
-              'flex items-start gap-0 py-0.5',
-              row.canExpand && 'cursor-pointer rounded hover:bg-[var(--htk-raised)]',
-            )}
-            style={{ paddingLeft: row.depth * 14 }}
-            onClick={row.canExpand ? () => toggle(row.id) : undefined}
-          >
-            <span className="flex h-[18px] w-[14px] shrink-0 items-center justify-center text-[var(--htk-text-tertiary)]">
-              {row.canExpand ? (
-                row.expanded ? (
-                  <ChevronDown size={11} />
-                ) : (
-                  <ChevronRight size={11} />
-                )
-              ) : null}
+              {index + 1}
             </span>
-            {row.label !== null ? (
-              <span className="htk-data shrink-0 font-medium text-[var(--htk-info)]">
-                {JSON.stringify(row.label)}
-                <span className="text-[var(--htk-text-tertiary)]">: </span>
-              </span>
-            ) : null}
-            {isCollection ? (
-              <span className="htk-data min-w-0 flex-1 break-words text-[var(--htk-text-secondary)]">
-                {jsonCollectionSummary(nodeValue, row.length, row.expanded)}
-              </span>
-            ) : (
-              <span className="htk-data flex min-w-0 flex-1 flex-wrap items-baseline gap-x-1 break-words">
-                <span className="text-[var(--htk-text-primary)]">{jsonScalarValue(nodeValue)}</span>
-                <span className="text-[var(--htk-text-tertiary)]">{jsonTypeName(nodeValue)}</span>
-              </span>
-            )}
-          </div>
-        );
-      })}
+          );
+          if (row.kind === 'more') {
+            return (
+              <div key={`more-${index}`} className="flex min-w-0 items-start">
+                {lineNumber}
+                <div
+                  className="htk-data min-w-0 flex-1 py-0 text-[var(--htk-text-tertiary)] leading-[20px]"
+                  style={{ paddingLeft: row.depth * 14 }}
+                >
+                  … {row.hidden} more
+                </div>
+              </div>
+            );
+          }
+          if (row.kind === 'close') {
+            return (
+              <div key={`close-${index}`} className="flex min-w-0 items-start">
+                {lineNumber}
+                <div
+                  className="htk-data min-w-0 flex-1 py-0 font-medium text-[var(--htk-text-secondary)] leading-[20px]"
+                  style={{ paddingLeft: row.depth * 14 }}
+                >
+                  {row.text}
+                </div>
+              </div>
+            );
+          }
+          const nodeValue = row.value;
+          const isCollection = nodeValue !== null && typeof nodeValue === 'object';
+          return (
+            <div
+              key={`${row.id}-${index}`}
+              role="treeitem"
+              aria-expanded={row.canExpand ? row.expanded : undefined}
+              tabIndex={row.canExpand ? 0 : undefined}
+              className={cn(
+                'group flex min-w-0 items-start outline-none',
+                row.canExpand &&
+                  'cursor-pointer hover:bg-[var(--htk-raised)] focus-visible:bg-[var(--htk-raised)]',
+              )}
+              onClick={row.canExpand ? () => toggle(row.id) : undefined}
+              onKeyDown={
+                row.canExpand
+                  ? (event) => {
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault();
+                        toggle(row.id);
+                      } else if (event.key === 'ArrowRight' && !row.expanded) {
+                        event.preventDefault();
+                        toggle(row.id);
+                      } else if (event.key === 'ArrowLeft' && row.expanded) {
+                        event.preventDefault();
+                        toggle(row.id);
+                      }
+                    }
+                  : undefined
+              }
+            >
+              {lineNumber}
+              <div
+                className="flex min-w-0 flex-1 items-start py-0 leading-[20px]"
+                style={{ paddingLeft: row.depth * 14 }}
+              >
+                <span className="flex h-[20px] w-[14px] shrink-0 items-center justify-center text-[var(--htk-text-tertiary)]">
+                  {row.canExpand ? (
+                    row.expanded ? (
+                      <ChevronDown size={11} />
+                    ) : (
+                      <ChevronRight size={11} />
+                    )
+                  ) : null}
+                </span>
+                {row.label !== null ? (
+                  <span className="htk-data shrink-0 font-medium text-[var(--htk-info)]">
+                    {JSON.stringify(row.label)}
+                    <span className="text-[var(--htk-text-tertiary)]">: </span>
+                  </span>
+                ) : null}
+                {isCollection ? (
+                  <span className="htk-data min-w-0 flex-1 break-words text-[var(--htk-text-secondary)]">
+                    {jsonCollectionSummary(nodeValue, row.length, row.expanded)}
+                  </span>
+                ) : (
+                  <span className="htk-data flex min-w-0 flex-1 flex-wrap items-baseline gap-x-1 break-words">
+                    <span style={{ color: jsonScalarTone(nodeValue) }}>
+                      {jsonScalarValue(nodeValue)}
+                    </span>
+                    <span className="text-[var(--htk-text-tertiary)]">{jsonTypeName(nodeValue)}</span>
+                  </span>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -791,7 +900,9 @@ export function BodyViewer({
 
   const jsonParsed = useMemo(
     () =>
-      kind === 'json' && decoded && decoded.bytes.length <= BODY_JSON_TREE_LIMIT
+      decoded &&
+      (kind === 'json' || kind === 'text') &&
+      decoded.bytes.length <= BODY_JSON_TREE_LIMIT
         ? tryDecodeJson(decoded.text)
         : null,
     [decoded, kind],
@@ -958,7 +1069,6 @@ export function BodyViewer({
       if (
         effectiveFormat === 'json' &&
         jsonTree &&
-        kind === 'json' &&
         jsonParsed?.valid &&
         !queryActive &&
         !jsonLimited
