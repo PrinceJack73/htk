@@ -3124,6 +3124,19 @@ export function collectionScriptsUntrusted(collection: CollectionModel): boolean
   return collection.raw?.[COLLECTION_SCRIPTS_UNTRUSTED_KEY] === true;
 }
 
+/**
+ * Apply trust for an imported collection. Collections without scripts are
+ * returned unchanged; collections with scripts are marked untrusted unless the
+ * importer was given explicit consent.
+ */
+export function applyImportedCollectionScriptTrust(
+  collection: CollectionModel,
+  trusted: boolean,
+): CollectionModel {
+  if (!collectionHasScripts(collection)) return collection;
+  return withCollectionScriptsTrust(collection, trusted);
+}
+
 export function withCollectionScriptsTrust(
   collection: CollectionModel,
   trusted: boolean,

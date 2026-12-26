@@ -37,6 +37,7 @@ import {
   type ApiEnvironmentModel,
   type ApiVariableModel as ApiEnvironmentVariableModel,
 } from '../environments';
+import { applyImportedCollectionScriptTrust } from '../scripts';
 
 export const DEFAULT_REQUESTLY_COLLECTION_NAME = 'Imported Requestly collections';
 const MAX_RECORDS = 5000;
@@ -1047,7 +1048,7 @@ function parseRequestlyEnvironment(
 
 export function importRequestly(
   document: string,
-  options?: { fallbackName?: string },
+  options?: { fallbackName?: string; trustScripts?: boolean },
 ): RequestlyImportResult {
   const normalized = document.replace(/^\uFEFF/, '');
   if (!normalized.trim()) throw new Error('The Requestly export is empty.');
@@ -1396,7 +1397,14 @@ export function importRequestly(
       'The Requestly export contains no importable HTTP, GraphQL or WebSocket requests.',
     );
   }
-  return { collections, environments, warnings, requestCount };
+  return {
+    collections: collections.map((collection) =>
+      applyImportedCollectionScriptTrust(collection, options?.trustScripts === true),
+    ),
+    environments,
+    warnings,
+    requestCount,
+  };
 }
 
 function requestlyAuth(auth: ApiAuthModel, warnings: string[]): Record<string, unknown> {

@@ -48,6 +48,7 @@ import {
   makeNewIdSafe,
 } from './common';
 import { parseWebSocketSubprotocols } from '../websocket';
+import { applyImportedCollectionScriptTrust } from '../scripts';
 
 export const POSTMAN_COLLECTION_SCHEMA =
   'https://schema.getpostman.com/json/collection/v2.1.0/collection.json';
@@ -398,7 +399,7 @@ function parseItems(
 
 export function importPostmanCollection(
   document: string,
-  options?: { fallbackName?: string },
+  options?: { fallbackName?: string; trustScripts?: boolean },
 ): PostmanImportResult {
   const warnings: string[] = [];
   let decoded: unknown;
@@ -439,7 +440,13 @@ export function importPostmanCollection(
       scripts: collectionEvents.scripts,
     },
   );
-  return { collection, warnings };
+  return {
+    collection: applyImportedCollectionScriptTrust(
+      collection,
+      options?.trustScripts === true,
+    ),
+    warnings,
+  };
 }
 
 // ---------------------------------------------------------------------------

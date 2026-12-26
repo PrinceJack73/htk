@@ -27,6 +27,7 @@ import {
   optionalInt,
 } from './common';
 import type { ApiAuthModel } from '../../api-model';
+import { applyImportedCollectionScriptTrust } from '../scripts';
 
 export const DEFAULT_BRUNO_COLLECTION_NAME = 'Imported Bruno requests';
 
@@ -1179,7 +1180,7 @@ function importOpenCollectionYaml(
 
 export function importBrunoRequest(
   document: string,
-  options?: { fallbackName?: string },
+  options?: { fallbackName?: string; trustScripts?: boolean },
 ): BrunoImportResult {
   const normalized = document.replace(/^\uFEFF/, '');
   if (!normalized.trim()) {
@@ -1189,10 +1190,16 @@ export function importBrunoRequest(
   }
   const collectionName =
     (options?.fallbackName ?? '').trim() || DEFAULT_BRUNO_COLLECTION_NAME;
-  if (hasBruBlockHeader(normalized)) {
-    return importBruDocument(normalized, collectionName);
-  }
-  return importOpenCollectionYaml(normalized, collectionName);
+  const result = hasBruBlockHeader(normalized)
+    ? importBruDocument(normalized, collectionName)
+    : importOpenCollectionYaml(normalized, collectionName);
+  return {
+    ...result,
+    collection: applyImportedCollectionScriptTrust(
+      result.collection,
+      options?.trustScripts === true,
+    ),
+  };
 }
 
 export type { ApiItemModel };

@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { ChevronDown, FolderOpen, Upload } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { ChevronDown, FolderOpen, ShieldCheck, Upload } from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -14,6 +14,10 @@ import {
   type ApiImportFormat,
 } from '@/lib/api/importers/detect';
 import { base64ToBytes, bytesToUtf8 } from '@/lib/api/encoding';
+import {
+  loadApiImportPreferences,
+  saveApiImportPreferences,
+} from '@/lib/api/import-preferences';
 import { Button, Input, Label, Modal, Notice } from './ui';
 
 type Choice = 'auto' | ApiImportFormat;
@@ -109,8 +113,26 @@ export function ImportDialog({
   const [choosing, setChoosing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
+  const [trustScripts, setTrustScripts] = useState(false);
+  const [trustPreferenceLoaded, setTrustPreferenceLoaded] = useState(false);
 
   const selectedChoice = CHOICES.find((item) => item.value === choice) ?? CHOICES[0];
+
+  useEffect(() => {
+    let active = true;
+    void loadApiImportPreferences()
+      .then((preferences) => {
+        if (!active) return;
+        if (preferences.trustImportedScripts) setTrustScripts(true);
+        setTrustPreferenceLoaded(true);
+      })
+      .catch(() => {
+        if (active) setTrustPreferenceLoaded(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const runImport = async (sourceValue = source) => {
     if (busy) return;
@@ -122,6 +144,19 @@ export function ImportDialog({
     setBusy(true);
     setError(null);
     try {
+      let trust = trustScripts;
+      if (!trustPreferenceLoaded) {
+        try {
+          const preferences = await loadApiImportPreferences();
+          if (preferences.trustImportedScripts) {
+            trust = true;
+            setTrustScripts(true);
+          }
+          setTrustPreferenceLoaded(true);
+        } catch {
+          // Use the current checkbox value if preferences are unavailable.
+        }
+      }
       const detected = detectApiImportFormat(raw);
       let target: ApiImportFormat;
       if (choice === 'auto') {
@@ -140,7 +175,13 @@ export function ImportDialog({
         target = choice;
       }
       const override = name.trim() || undefined;
-      await workspace.importByFormat(target, raw, override);
+      try {
+        await saveApiImportPreferences({ trustImportedScripts: trust });
+      } catch {
+        // Preference persistence is best-effort; the collection itself still
+        // records the chosen trust state.
+      }
+      await workspace.importByFormat(target, raw, override, { trustScripts: trust });
       onClose();
     } catch (err) {
       setBusy(false);
@@ -288,6 +329,28 @@ export function ImportDialog({
             className="mt-1"
           />
         </div>
+
+        <label className="flex cursor-pointer items-start gap-2 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-2.5">
+          <input
+            type="checkbox"
+            checked={trustScripts}
+            onChange={(event) => setTrustScripts(event.target.checked)}
+            disabled={busy}
+            aria-label="Enable scripts from imported collections"
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--htk-signal)]"
+          />
+          <span className="min-w-0 flex-1">
+            <span className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--htk-text-primary)]">
+              <ShieldCheck size={12} className="text-[var(--htk-text-secondary)]" />
+              Enable scripts from imported collections
+            </span>
+            <span className="mt-0.5 block text-[11px] leading-4 text-[var(--htk-text-tertiary)]">
+              {trustScripts
+                ? 'Pre-request and post-response scripts in Postman, Requestly, Bruno and OpenCollection imports run immediately. This consent is remembered for future imports.'
+                : 'Imported scripts stay disabled until you review them and choose Enable scripts in the Scripts tab. Leave this off unless you trust the source.'}
+            </span>
+          </span>
+        </label>
 
         <div className="flex items-center gap-2 pt-1">
           <Button variant="signal" onClick={() => void runImport()} disabled={busy}>

@@ -3,9 +3,11 @@
  *
  * In the browser/Electron renderer scripts run inside a dedicated Web Worker
  * with a hard timeout and cancellation via worker termination. In Node
- * (vitest) or environments without Worker/Blob support we fall back to the
- * in-process runtime, which keeps cooperative timeouts (async hangs) but
- * cannot interrupt a synchronous infinite loop.
+ * (vitest) or environments without Worker/Blob support we run the same worker
+ * protocol inside a Node worker_thread, which can also be hard-terminated when
+ * a synchronous infinite loop (or an async hang) exceeds its deadline. Only
+ * `forceInProcess` opts into the cooperative in-process runtime, which cannot
+ * interrupt a synchronous infinite loop.
  */
 import type { ApiTestResult } from './assertions';
 import {
@@ -17,6 +19,7 @@ import {
   type ScriptHttpResponseData,
   type ScriptSendRequest,
 } from './scripts';
+import { createNodeScriptWorkerTransport } from './script-node-runner';
 
 export interface RunApiScriptsOptions {
   timeoutMs?: number;
@@ -26,6 +29,13 @@ export interface RunApiScriptsOptions {
   forceInProcess?: boolean;
   /** Test seam for supplying a fake Worker implementation. */
   createWorker?: () => Worker;
+}
+
+export interface ScriptWorkerTransport {
+  postMessage: (message: unknown) => void;
+  terminate: () => void;
+  onMessage: (handler: (data: unknown) => void) => void;
+  onError: (handler: (message: string) => void) => void;
 }
 
 const MAX_STREAMED_LOGS = 250;
@@ -41,6 +51,14 @@ function canUseWorker(): boolean {
     typeof Blob !== 'undefined' &&
     typeof URL !== 'undefined' &&
     typeof URL.createObjectURL === 'function'
+  );
+}
+
+function isNodeRuntime(): boolean {
+  return (
+    typeof process !== 'undefined' &&
+    Boolean((process as unknown as { versions?: { node?: string } }).versions?.node) &&
+    typeof window === 'undefined'
   );
 }
 
@@ -122,14 +140,39 @@ async function runInProcess(
   });
 }
 
-function runInWorker(
+function createBrowserTransport(options: RunApiScriptsOptions): ScriptWorkerTransport {
+  const factory = options.createWorker ?? createDefaultWorker;
+  const worker = factory();
+  return {
+    postMessage: (message) => worker.postMessage(message),
+    terminate: () => {
+      try {
+        worker.onmessage = null;
+        worker.onerror = null;
+        worker.terminate();
+      } catch {
+        // Ignore terminate errors.
+      }
+    },
+    onMessage: (handler) => {
+      worker.onmessage = (event: MessageEvent) => handler(event.data);
+    },
+    onError: (handler) => {
+      worker.onerror = (event: ErrorEvent) =>
+        handler(event.message || 'Script worker failed.');
+    },
+  };
+}
+
+function runInScriptWorker(
   input: ApiScriptRunInput,
   timeoutMs: number,
   options: RunApiScriptsOptions,
+  createTransport: () => ScriptWorkerTransport | Promise<ScriptWorkerTransport>,
 ): Promise<ApiScriptRunResult> {
   return new Promise<ApiScriptRunResult>((resolve) => {
     let settled = false;
-    let worker: Worker | null = null;
+    let transport: ScriptWorkerTransport | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let onAbort: (() => void) | null = null;
     const streamedLogs: ApiScriptLogEntry[] = [];
@@ -138,14 +181,9 @@ function runInWorker(
     const cleanup = () => {
       if (timer !== null) clearTimeout(timer);
       if (onAbort) options.signal?.removeEventListener('abort', onAbort);
-      if (worker) {
-        worker.onmessage = null;
-        worker.onerror = null;
-        try {
-          worker.terminate();
-        } catch {
-          // Ignore terminate errors.
-        }
+      if (transport) {
+        transport.terminate();
+        transport = null;
       }
     };
     const finish = (result: ApiScriptRunResult) => {
@@ -162,98 +200,106 @@ function runInWorker(
       return;
     }
 
-    try {
-      const factory = options.createWorker ?? createDefaultWorker;
-      worker = factory();
-      const runId = `script_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-      const { sendRequest: _sendRequest, runRequest: _runRequest, evaluate: _evaluate, ...rest } = input;
-      const serializable = {
-        ...rest,
-        hasRunRequest: typeof input.runRequest === 'function',
-      };
+    const runId = `script_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const { sendRequest: _sendRequest, runRequest: _runRequest, evaluate: _evaluate, ...rest } = input;
+    const serializable = {
+      ...rest,
+      hasRunRequest: typeof input.runRequest === 'function',
+    };
 
-      worker.onmessage = (event: MessageEvent) => {
-        if (settled) return;
-        const data = event.data as Record<string, unknown> | null;
-        if (!data || typeof data !== 'object') return;
-        if (data['runId'] !== runId) return;
-        switch (data['type']) {
-          case 'log': {
-            const entry = data['entry'] as ApiScriptLogEntry | undefined;
-            if (entry && streamedLogs.length < MAX_STREAMED_LOGS) streamedLogs.push(entry);
-            return;
-          }
-          case 'test': {
-            const testResult = data['result'] as ApiTestResult | undefined;
-            if (testResult && typeof testResult === 'object') streamedTests.push(testResult);
-            return;
-          }
-          case 'rpc': {
-            const rpcId = Number(data['id']);
-            const method = String(data['method'] ?? '');
-            const args = Array.isArray(data['args']) ? (data['args'] as unknown[]) : [];
-            const respond = (
-              ok: boolean,
-              payload: { result?: ScriptHttpResponseData; error?: string },
-            ) => {
-              if (settled || !worker) return;
-              try {
-                worker.postMessage({
-                  type: 'rpc-response',
-                  runId,
-                  id: rpcId,
-                  ok,
-                  ...payload,
-                });
-              } catch {
-                // Worker may already have been terminated.
-              }
-            };
-            let operation: Promise<ScriptHttpResponseData>;
-            if (method === 'sendRequest') {
-              operation = Promise.resolve().then(() =>
-                input.sendRequest(args[0] as ScriptSendRequest),
-              );
-            } else if (method === 'runRequest') {
-              if (!input.runRequest) {
-                respond(false, { error: 'runRequest() is not available here.' });
-                return;
-              }
-              operation = Promise.resolve().then(() =>
-                input.runRequest!(
-                  String(args[0] ?? ''),
-                  args[1] && typeof args[1] === 'object'
-                    ? (args[1] as Record<string, unknown>)
-                    : undefined,
-                ),
-              );
-            } else {
-              respond(false, { error: `Unknown script RPC method "${method}".` });
+    const handleMessage = (data: unknown) => {
+      if (settled) return;
+      const message = data as Record<string, unknown> | null;
+      if (!message || typeof message !== 'object') return;
+      if (message['runId'] !== runId) return;
+      switch (message['type']) {
+        case 'log': {
+          const entry = message['entry'] as ApiScriptLogEntry | undefined;
+          if (entry && streamedLogs.length < MAX_STREAMED_LOGS) streamedLogs.push(entry);
+          return;
+        }
+        case 'test': {
+          const testResult = message['result'] as ApiTestResult | undefined;
+          if (testResult && typeof testResult === 'object') streamedTests.push(testResult);
+          return;
+        }
+        case 'rpc': {
+          const rpcId = Number(message['id']);
+          const method = String(message['method'] ?? '');
+          const args = Array.isArray(message['args']) ? (message['args'] as unknown[]) : [];
+          const respond = (
+            ok: boolean,
+            payload: { result?: ScriptHttpResponseData; error?: string },
+          ) => {
+            if (settled || !transport) return;
+            try {
+              transport.postMessage({
+                type: 'rpc-response',
+                runId,
+                id: rpcId,
+                ok,
+                ...payload,
+              });
+            } catch {
+              // Worker may already have been terminated.
+            }
+          };
+          let operation: Promise<ScriptHttpResponseData>;
+          if (method === 'sendRequest') {
+            operation = Promise.resolve().then(() =>
+              input.sendRequest(args[0] as ScriptSendRequest),
+            );
+          } else if (method === 'runRequest') {
+            if (!input.runRequest) {
+              respond(false, { error: 'runRequest() is not available here.' });
               return;
             }
-            operation.then(
-              (result) => respond(true, { result }),
-              (error) => respond(false, { error: describeError(error) }),
+            operation = Promise.resolve().then(() =>
+              input.runRequest!(
+                String(args[0] ?? ''),
+                args[1] && typeof args[1] === 'object'
+                  ? (args[1] as Record<string, unknown>)
+                  : undefined,
+              ),
             );
+          } else {
+            respond(false, { error: `Unknown script RPC method "${method}".` });
             return;
           }
-          case 'done': {
-            const result = data['result'] as ApiScriptRunResult | undefined;
-            if (result && typeof result === 'object') finish(result);
-            else fail('The script worker returned an invalid result.');
-            return;
-          }
-          case 'fatal': {
-            fail(String(data['error'] ?? 'Script worker failed.'));
-            return;
-          }
-          default:
-            return;
+          operation.then(
+            (result) => respond(true, { result }),
+            (error) => respond(false, { error: describeError(error) }),
+          );
+          return;
         }
-      };
-      worker.onerror = (event: ErrorEvent) => {
-        fail(event.message || 'Script worker failed.');
-      };
+        case 'done': {
+          const result = message['result'] as ApiScriptRunResult | undefined;
+          if (result && typeof result === 'object') finish(result);
+          else fail('The script worker returned an invalid result.');
+          return;
+        }
+        case 'fatal': {
+          fail(String(message['error'] ?? 'Script worker failed.'));
+          return;
+        }
+        default:
+          return;
+      }
+    };
+
+    const start = (nextTransport: ScriptWorkerTransport) => {
+      if (settled) {
+        nextTransport.terminate();
+        return;
+      }
+      if (options.signal?.aborted) {
+        nextTransport.terminate();
+        resolve(errorResult(input, 'Script was cancelled.'));
+        return;
+      }
+      transport = nextTransport;
+      transport.onMessage(handleMessage);
+      transport.onError((message) => fail(message));
       onAbort = () => fail('Script was cancelled.');
       options.signal?.addEventListener('abort', onAbort, { once: true });
       const hardTimeoutMs = Math.max(
@@ -263,11 +309,48 @@ function runInWorker(
       timer = setTimeout(() => {
         fail(`Script timed out after ${timeoutMs} ms and was stopped.`);
       }, hardTimeoutMs);
-      worker.postMessage({ type: 'run', runId, timeoutMs, input: serializable });
+      try {
+        transport.postMessage({ type: 'run', runId, timeoutMs, input: serializable });
+      } catch (error) {
+        fail(describeError(error));
+      }
+    };
+
+    let pending: ScriptWorkerTransport | Promise<ScriptWorkerTransport>;
+    try {
+      pending = createTransport();
     } catch (error) {
       fail(describeError(error));
+      return;
+    }
+    if (pending && typeof (pending as Promise<ScriptWorkerTransport>).then === 'function') {
+      (pending as Promise<ScriptWorkerTransport>).then(start, (error) =>
+        fail(describeError(error)),
+      );
+    } else {
+      start(pending as ScriptWorkerTransport);
     }
   });
+}
+
+function runInWorker(
+  input: ApiScriptRunInput,
+  timeoutMs: number,
+  options: RunApiScriptsOptions,
+): Promise<ApiScriptRunResult> {
+  return runInScriptWorker(input, timeoutMs, options, () =>
+    createBrowserTransport(options),
+  );
+}
+
+function runInNodeWorker(
+  input: ApiScriptRunInput,
+  timeoutMs: number,
+  options: RunApiScriptsOptions,
+): Promise<ApiScriptRunResult> {
+  return runInScriptWorker(input, timeoutMs, options, () =>
+    createNodeScriptWorkerTransport(),
+  );
 }
 
 export async function runApiScriptsIsolated(
@@ -278,7 +361,11 @@ export async function runApiScriptsIsolated(
     1,
     Math.trunc(options.timeoutMs ?? input.timeoutMs ?? API_SCRIPT_DEFAULT_TIMEOUT_MS),
   );
-  const useWorker = !options.forceInProcess && (Boolean(options.createWorker) || canUseWorker());
-  if (!useWorker) return runInProcess(input, timeoutMs, options.signal);
-  return runInWorker(input, timeoutMs, options);
+  const useBrowserWorker =
+    !options.forceInProcess && (Boolean(options.createWorker) || canUseWorker());
+  if (useBrowserWorker) return runInWorker(input, timeoutMs, options);
+  if (!options.forceInProcess && isNodeRuntime()) {
+    return runInNodeWorker(input, timeoutMs, options);
+  }
+  return runInProcess(input, timeoutMs, options.signal);
 }
