@@ -165,6 +165,8 @@ export function bodyNone(): RequestBodyModel {
     mqttClientId: '',
     mqttUsername: '',
     mqttPassword: '',
+    mqttAuthenticationMethod: '',
+    mqttAuthenticationData: '',
     mqttKeepalive: 60,
     mqttProtocolVersion: 4,
     mqttCleanSession: true,
@@ -249,6 +251,8 @@ export function bodyMqtt(init?: {
   clientId?: string;
   username?: string;
   password?: string;
+  authenticationMethod?: string;
+  authenticationData?: string;
   keepalive?: number;
   protocolVersion?: RequestBodyModel['mqttProtocolVersion'];
   cleanSession?: boolean;
@@ -289,6 +293,8 @@ export function bodyMqtt(init?: {
     mqttClientId: init?.clientId ?? '',
     mqttUsername: init?.username ?? '',
     mqttPassword: init?.password ?? '',
+    mqttAuthenticationMethod: init?.authenticationMethod ?? '',
+    mqttAuthenticationData: init?.authenticationData ?? '',
     mqttKeepalive: init?.keepalive ?? 60,
     mqttProtocolVersion: init?.protocolVersion ?? 4,
     mqttCleanSession: init?.cleanSession ?? true,

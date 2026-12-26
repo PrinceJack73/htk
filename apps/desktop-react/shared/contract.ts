@@ -828,7 +828,7 @@ export interface MqttConnectResult {
   /** Daemon proxy address when route is `proxy`. */
   proxyHost?: string;
   proxyPort?: number;
-  /** Captured exchange id when the proxy captured the connection (WebSocket upgrade). */
+  /** Captured exchange id when the proxy captured the connection (WebSocket upgrade or raw MQTT/MQTTS tunnel). */
   exchangeId?: string;
   /** True when an exchange id is available for "View in session". */
   captured?: boolean;
@@ -836,6 +836,8 @@ export interface MqttConnectResult {
   fallbackReason?: string;
   /** Whether a will was configured for this connection. */
   willConfigured?: boolean;
+  /** MQTT 5 enhanced authentication method negotiated on this connection. */
+  authenticationMethod?: string;
 }
 
 export interface MqttSubscriptionRequest {
@@ -932,6 +934,27 @@ export interface MqttEventRow {
   propertiesText?: string;
   /** Whether this publish was replayed from a persisted session after reconnect. */
   replayed?: boolean;
+  /** MQTT 5 enhanced authentication challenge id, when the server must be answered. */
+  authChallengeId?: string;
+  authState?: 'challenge' | 'response' | 'success' | 'reauthenticate' | 'error';
+  authPhase?: 'connect' | 'reauthenticate';
+  authStep?: number;
+  authMethod?: string;
+  /** Base64-encoded MQTT Authentication Data (challenge or response). */
+  authDataBase64?: string;
+}
+
+export interface MqttAuthResponseParams {
+  connectionId: string;
+  challengeId: string;
+  /** Base64-encoded response Authentication Data. Omit when cancelling. */
+  dataBase64?: string;
+  /** Decline the challenge and fail the pending connection/authentication. */
+  cancel?: boolean;
+}
+
+export interface MqttReauthenticateParams {
+  connectionId: string;
 }
 
 /** The object exposed as `window.htk` by `electron/preload.ts`. */
@@ -1071,6 +1094,8 @@ export interface HtkBridge {
     publish(params: MqttPublishParams): Promise<MqttPublishResult>;
     ping(connectionId: string): Promise<void>;
     close(connectionId: string): Promise<void>;
+    respondAuth(params: MqttAuthResponseParams): Promise<void>;
+    reauthenticate(params: MqttReauthenticateParams): Promise<void>;
     onEvent(callback: (event: MqttEventRow) => void): () => void;
   };
   aws: {

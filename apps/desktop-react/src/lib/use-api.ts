@@ -4907,6 +4907,8 @@ export function useApiWorkspace(connected: boolean) {
     check(selectedRequest.body.mqttClientId);
     check(selectedRequest.body.mqttUsername);
     check(selectedRequest.body.mqttPassword);
+    check(selectedRequest.body.mqttAuthenticationMethod);
+    check(selectedRequest.body.mqttAuthenticationData);
     for (const subscription of selectedRequest.body.mqttSubscriptions) {
       check(subscription.topic);
     }

@@ -4,10 +4,12 @@ import type { Socket } from 'node:net';
 import { isIP } from 'node:net';
 import tls from 'node:tls';
 import type {
+  MqttAuthResponseParams,
   MqttConnectParams,
   MqttConnectResult,
   MqttEventRow,
   MqttPublishParams,
+  MqttReauthenticateParams,
   MqttPublishResult,
   MqttSubackRow,
   MqttSubscribeParams,
@@ -29,6 +31,7 @@ import {
   parseMqttBrokerUrl,
   validateMqttTopicFilter,
   validateMqttTopicName,
+  type MqttAuthPacket,
   type MqttConnectPacket,
   type MqttPacket,
   type MqttProperties,
@@ -47,11 +50,58 @@ const MAX_CONNECT_TIMEOUT_MS = 5 * 60_000;
 const MAX_SUBSCRIPTIONS_PER_REQUEST = 100;
 const MAX_PENDING_OPERATIONS = 1024;
 
+export type MqttAuthPhase = 'connect' | 'reauthenticate';
+
+export interface MqttAuthChallenge {
+  connectionId: string;
+  challengeId: string;
+  phase: MqttAuthPhase;
+  step: number;
+  method: string;
+  /** Server AUTH Authentication Data (may be empty). */
+  data: Uint8Array;
+  dataBase64: string;
+  reasonCode: number;
+  /** Aborted when the connection closes, times out or the challenge is cancelled. */
+  signal: AbortSignal;
+}
+
+export type MqttAuthHandlerResult =
+  | Uint8Array
+  | string
+  | { data?: string; dataBase64?: string; encoding?: 'text' | 'base64' | 'hex'; cancel?: boolean }
+  | null
+  | undefined;
+
+export type MqttAuthHandler = (
+  challenge: MqttAuthChallenge,
+) => Promise<MqttAuthHandlerResult> | MqttAuthHandlerResult;
+
 export interface MqttConnectOptions {
   /** Route the MQTT connection through the daemon's local HTTP proxy. */
   proxy?: ProxyRouteConfig;
   /** Set when the caller had to fall back to a direct connection. */
   directReason?: string;
+  /**
+   * Optional programmatic response hook for MQTT 5 enhanced authentication
+   * challenges (SCRAM, Kerberos, custom SASL, ...). When omitted, the manager
+   * emits an auth challenge event and waits for `respondAuth(...)`.
+   */
+  authHandler?: MqttAuthHandler;
+}
+
+interface PendingAuthWait {
+  challengeId: string;
+  controller: AbortController;
+  resolve: (result: MqttAuthHandlerResult) => void;
+  reject: (error: Error) => void;
+  external: boolean;
+}
+
+interface PendingReauth {
+  resolve: () => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
 }
 
 interface PendingConnect {
@@ -143,6 +193,14 @@ interface ManagedMqtt<TSender> {
   exchangeId?: string;
   fallbackReason?: string;
   willConfigured: boolean;
+  authMethod?: string;
+  authHandler?: MqttAuthHandler;
+  authPhase: MqttAuthPhase | null;
+  authState: 'idle' | 'awaiting-server' | 'awaiting-client' | 'success';
+  authSuccessSeen: boolean;
+  authStep: number;
+  pendingAuth: PendingAuthWait | null;
+  pendingReauth: PendingReauth | null;
 }
 
 function describeError(error: unknown): string {
@@ -347,6 +405,12 @@ function summarizeMqttProperties(properties: MqttProperties | undefined): string
   if (properties.reasonString === undefined && properties.responseInformation) {
     parts.push(`responseInfo=${properties.responseInformation}`);
   }
+  if (properties.authenticationMethod) {
+    parts.push(`authMethod=${properties.authenticationMethod}`);
+  }
+  if (properties.authenticationData) {
+    parts.push(`authData=${properties.authenticationData.length}B`);
+  }
   return parts.join(' · ');
 }
 
@@ -362,6 +426,26 @@ function payloadEventFields(bytes: Uint8Array): Pick<
     payloadFormat: format,
     size: bytes.length,
   };
+}
+
+function normalizeAuthResponse(
+  value: MqttAuthHandlerResult,
+): Uint8Array | null {
+  if (value == null) return null;
+  if (value instanceof Uint8Array) return value;
+  if (typeof value === 'string') {
+    return decodeMqttPayloadInput(value, 'text');
+  }
+  if (typeof value === 'object') {
+    if (value.cancel === true) return null;
+    if (typeof value.dataBase64 === 'string') {
+      return decodeMqttPayloadInput(value.dataBase64, 'base64');
+    }
+    if (typeof value.data === 'string') {
+      return decodeMqttPayloadInput(value.data, value.encoding ?? 'text');
+    }
+  }
+  throw new Error('MQTT authentication handler returned an unsupported response.');
 }
 
 function sessionKeyFor(
@@ -596,6 +680,15 @@ export class MqttManager<TSender = unknown> {
     }
   }
 
+  private abortPendingAuth(managed: ManagedMqtt<TSender>, reason: string): void {
+    const pending = managed.pendingAuth;
+    if (!pending) return;
+    managed.pendingAuth = null;
+    managed.authState = 'idle';
+    pending.controller.abort();
+    pending.reject(new Error(reason));
+  }
+
   private finish(managed: ManagedMqtt<TSender>, reason: string, code: number): void {
     if (managed.closedFinal) return;
     managed.closedFinal = true;
@@ -603,6 +696,13 @@ export class MqttManager<TSender = unknown> {
     if (managed.keepaliveTimer) {
       clearTimeout(managed.keepaliveTimer);
       managed.keepaliveTimer = null;
+    }
+    this.abortPendingAuth(managed, reason);
+    if (managed.pendingReauth) {
+      const pending = managed.pendingReauth;
+      managed.pendingReauth = null;
+      clearTimeout(pending.timer);
+      pending.reject(new Error(reason));
     }
     this.persistPendingSession(managed);
     if (managed.pendingConnect) {
@@ -851,10 +951,364 @@ export class MqttManager<TSender = unknown> {
     }
   }
 
+  private failAuthProtocol(managed: ManagedMqtt<TSender>, message: string): void {
+    this.emitFor(managed, {
+      kind: 'error',
+      authState: 'error',
+      error: message,
+    });
+    this.failConnection(managed, message);
+  }
+
+  private handleAuthPacket(
+    managed: ManagedMqtt<TSender>,
+    packet: MqttAuthPacket,
+  ): void {
+    const code = packet.reasonCode ?? 0x00;
+    const props = summarizeMqttProperties(packet.properties);
+    const method = packet.properties?.authenticationMethod;
+    const data = packet.properties?.authenticationData ?? new Uint8Array();
+    const dataBase64 = mqttBytesToBase64(data);
+    if (managed.protocolVersion !== 5 || !managed.authMethod) {
+      this.failAuthProtocol(
+        managed,
+        'Received an unexpected MQTT AUTH packet: MQTT 5 enhanced authentication was not negotiated on CONNECT.',
+      );
+      return;
+    }
+    if (method != null && method !== managed.authMethod) {
+      this.failAuthProtocol(
+        managed,
+        `MQTT AUTH authentication method mismatch: expected "${managed.authMethod}", received "${method}".`,
+      );
+      return;
+    }
+    if (code === 0x19) {
+      this.failAuthProtocol(
+        managed,
+        'MQTT broker sent AUTH Re-authenticate (0x19); only clients may initiate re-authentication.',
+      );
+      return;
+    }
+    if (code === 0x18) {
+      if (managed.authState !== 'awaiting-server' || managed.authSuccessSeen) {
+        this.failAuthProtocol(
+          managed,
+          `Unexpected MQTT AUTH challenge (state ${managed.authState}).`,
+        );
+        return;
+      }
+      if (managed.connected && managed.authPhase !== 'reauthenticate') {
+        this.failAuthProtocol(
+          managed,
+          'MQTT broker sent an unsolicited AUTH challenge on an established connection.',
+        );
+        return;
+      }
+      if (!managed.connected && managed.authPhase !== 'connect') {
+        this.failAuthProtocol(
+          managed,
+          'MQTT broker sent an AUTH challenge outside the CONNECT handshake.',
+        );
+        return;
+      }
+      managed.authState = 'awaiting-client';
+      this.startAuthChallenge(managed, method ?? managed.authMethod, data, managed.authPhase ?? 'connect');
+      return;
+    }
+    if (code === 0x00) {
+      if (managed.authState !== 'awaiting-server' || managed.authSuccessSeen) {
+        this.failAuthProtocol(
+          managed,
+          `Unexpected MQTT AUTH Success (0x00) in state ${managed.authState}.`,
+        );
+        return;
+      }
+      if (managed.connected) {
+        if (managed.authPhase !== 'reauthenticate' || !managed.pendingReauth) {
+          this.failAuthProtocol(
+            managed,
+            'MQTT broker sent an unsolicited AUTH Success (0x00) on an established connection.',
+          );
+          return;
+        }
+        const pending = managed.pendingReauth;
+        managed.pendingReauth = null;
+        clearTimeout(pending.timer);
+        managed.authState = 'idle';
+        managed.authPhase = null;
+        managed.authSuccessSeen = false;
+        managed.authStep = 0;
+        this.emitFor(managed, {
+          kind: 'control',
+          direction: 'in',
+          code: 0x00,
+          authState: 'success',
+          authPhase: 'reauthenticate',
+          authMethod: managed.authMethod,
+          authDataBase64: dataBase64,
+          ...(props ? { propertiesText: props } : {}),
+          text: `AUTH Success (0)${props ? ` · ${props}` : ''} · method=${managed.authMethod}`,
+        });
+        pending.resolve();
+        return;
+      }
+      if (managed.authPhase !== 'connect') {
+        this.failAuthProtocol(
+          managed,
+          'MQTT broker sent AUTH Success outside the CONNECT handshake.',
+        );
+        return;
+      }
+      managed.authSuccessSeen = true;
+      managed.authState = 'success';
+      this.emitFor(managed, {
+        kind: 'control',
+        direction: 'in',
+        code: 0x00,
+        authState: 'success',
+        authPhase: 'connect',
+        authMethod: managed.authMethod,
+        authDataBase64: dataBase64,
+        ...(props ? { propertiesText: props } : {}),
+        text: `AUTH Success (0)${props ? ` · ${props}` : ''} · method=${managed.authMethod}`,
+      });
+      return;
+    }
+    this.failAuthProtocol(
+      managed,
+      `Unexpected MQTT AUTH reason code: ${code} (${mqttReasonName(code)}).`,
+    );
+  }
+
+  private startAuthChallenge(
+    managed: ManagedMqtt<TSender>,
+    method: string,
+    data: Uint8Array,
+    phase: MqttAuthPhase,
+  ): void {
+    const step = managed.authStep + 1;
+    managed.authStep = step;
+    const challengeId = crypto.randomUUID();
+    const controller = new AbortController();
+    const dataBase64 = mqttBytesToBase64(data);
+    const challenge: MqttAuthChallenge = {
+      connectionId: managed.id,
+      challengeId,
+      phase,
+      step,
+      method,
+      data: Uint8Array.from(data),
+      dataBase64,
+      reasonCode: 0x18,
+      signal: controller.signal,
+    };
+    this.emitFor(managed, {
+      kind: 'control',
+      direction: 'in',
+      code: 0x18,
+      authChallengeId: challengeId,
+      authState: 'challenge',
+      authPhase: phase,
+      authStep: step,
+      authMethod: method,
+      authDataBase64: dataBase64,
+      text: `AUTH Continue authentication (24) · method=${method} · challenge ${data.length}B`,
+    });
+    const handler = managed.authHandler;
+    const wait = new Promise<MqttAuthHandlerResult>((resolve, reject) => {
+      const pending: PendingAuthWait = {
+        challengeId,
+        controller,
+        resolve,
+        reject,
+        external: Boolean(handler),
+      };
+      managed.pendingAuth = pending;
+      if (handler) {
+        Promise.resolve()
+          .then(() => handler(challenge))
+          .then(resolve, reject);
+      }
+    });
+    wait
+      .then((result) => {
+        if (managed.closedFinal) return;
+        const pending = managed.pendingAuth;
+        if (!pending || pending.challengeId !== challengeId) return;
+        managed.pendingAuth = null;
+        let responseBytes: Uint8Array | null;
+        try {
+          responseBytes = normalizeAuthResponse(result);
+        } catch (error) {
+          this.failConnection(managed, describeError(error));
+          return;
+        }
+        if (responseBytes == null) {
+          this.failConnection(
+            managed,
+            phase === 'connect'
+              ? 'MQTT enhanced authentication challenge was cancelled.'
+              : 'MQTT re-authentication challenge was cancelled.',
+          );
+          return;
+        }
+        void this.sendAuthResponse(managed, method, responseBytes, phase, step).catch(
+          (error) => {
+            if (!managed.closedFinal) {
+              this.failConnection(managed, describeError(error));
+            }
+          },
+        );
+      })
+      .catch((error) => {
+        if (managed.closedFinal) return;
+        const pending = managed.pendingAuth;
+        if (!pending || pending.challengeId !== challengeId) return;
+        managed.pendingAuth = null;
+        this.failConnection(managed, describeError(error));
+      });
+  }
+
+  private async sendAuthResponse(
+    managed: ManagedMqtt<TSender>,
+    method: string,
+    responseBytes: Uint8Array,
+    phase: MqttAuthPhase,
+    step: number,
+  ): Promise<void> {
+    if (responseBytes.length > 0xffff) {
+      throw new Error('MQTT authentication response data exceeds 65535 bytes.');
+    }
+    managed.authState = 'awaiting-server';
+    const packet: MqttAuthPacket = {
+      type: 'AUTH',
+      reasonCode: 0x18,
+      properties: {
+        authenticationMethod: method,
+        authenticationData: responseBytes,
+      },
+    };
+    encodeMqttPacket(packet, managed.maxPacketBytes, {
+      protocolVersion: managed.protocolVersion,
+    });
+    await this.writePacket(managed, packet);
+    if (managed.closedFinal) return;
+    this.emitFor(managed, {
+      kind: 'control',
+      direction: 'out',
+      code: 0x18,
+      authState: 'response',
+      authPhase: phase,
+      authStep: step,
+      authMethod: method,
+      authDataBase64: mqttBytesToBase64(responseBytes),
+      text: `AUTH Continue authentication (24) · method=${method} · response ${responseBytes.length}B`,
+    });
+  }
+
+  async respondAuth(params: MqttAuthResponseParams): Promise<void> {
+    const managed = this.connections.get(params?.connectionId);
+    if (!managed || managed.closedFinal) {
+      throw new Error('MQTT connection is not open.');
+    }
+    const pending = managed.pendingAuth;
+    if (!pending || pending.challengeId !== params.challengeId || pending.external) {
+      throw new Error('No matching MQTT authentication challenge is pending.');
+    }
+    if (params.cancel === true) {
+      pending.controller.abort();
+      pending.resolve({ cancel: true });
+      return;
+    }
+    const raw = typeof params.dataBase64 === 'string' ? params.dataBase64.trim() : '';
+    let bytes: Uint8Array;
+    try {
+      bytes = decodeMqttPayloadInput(raw, 'base64');
+    } catch (error) {
+      throw new Error(
+        `MQTT authentication response data is not valid base64: ${describeError(error)}`,
+      );
+    }
+    if (bytes.length > 0xffff) {
+      throw new Error('MQTT authentication response data exceeds 65535 bytes.');
+    }
+    pending.resolve({ dataBase64: raw });
+  }
+
+  reauthenticate(params: MqttReauthenticateParams): Promise<void> {
+    const managed = this.connections.get(params?.connectionId);
+    if (!managed || managed.closedFinal || !managed.connected) {
+      return Promise.reject(new Error('MQTT connection is not open.'));
+    }
+    if (managed.protocolVersion !== 5 || !managed.authMethod) {
+      return Promise.reject(
+        new Error('MQTT 5 enhanced authentication is not configured for this connection.'),
+      );
+    }
+    if (managed.pendingReauth) {
+      return Promise.reject(new Error('MQTT re-authentication is already in progress.'));
+    }
+    if (managed.pendingAuth || managed.authState !== 'idle') {
+      return Promise.reject(
+        new Error('MQTT enhanced authentication is already in progress.'),
+      );
+    }
+    let resolveReauth!: () => void;
+    let rejectReauth!: (error: Error) => void;
+    const promise = new Promise<void>((resolve, reject) => {
+      resolveReauth = resolve;
+      rejectReauth = reject;
+    });
+    void promise.catch(() => undefined);
+    const timer = setTimeout(() => {
+      if (!managed.pendingReauth) return;
+      this.failConnection(managed, 'MQTT re-authentication timed out.');
+    }, managed.timeoutMs);
+    timer.unref?.();
+    managed.pendingReauth = {
+      resolve: resolveReauth,
+      reject: rejectReauth,
+      timer,
+    };
+    managed.authState = 'awaiting-server';
+    managed.authPhase = 'reauthenticate';
+    managed.authSuccessSeen = false;
+    managed.authStep = 0;
+    this.emitFor(managed, {
+      kind: 'control',
+      direction: 'out',
+      code: 0x19,
+      authState: 'reauthenticate',
+      authPhase: 'reauthenticate',
+      authStep: 0,
+      authMethod: managed.authMethod,
+      text: `AUTH Re-authenticate (25) · method=${managed.authMethod}`,
+    });
+    void this.writePacket(managed, {
+      type: 'AUTH',
+      reasonCode: 0x19,
+      properties: { authenticationMethod: managed.authMethod },
+    }).catch((error) => {
+      if (!managed.closedFinal) {
+        this.failConnection(managed, describeError(error));
+      }
+    });
+    return promise;
+  }
+
   private handlePacket(managed: ManagedMqtt<TSender>, packet: MqttPacket): void {
     switch (packet.type) {
       case 'CONNACK': {
         const code = packet.reasonCode ?? packet.returnCode;
+        if (managed.authMethod && managed.pendingConnect && managed.authState === 'awaiting-client') {
+          const message =
+            'MQTT broker sent CONNACK before the enhanced authentication challenge was answered.';
+          this.emitFor(managed, { kind: 'error', error: message });
+          this.rejectPendingConnect(managed, new Error(message));
+          this.finish(managed, message, 1006);
+          return;
+        }
         if (code !== 0) {
           const message =
             managed.protocolVersion === 5
@@ -870,6 +1324,53 @@ export class MqttManager<TSender = unknown> {
           this.rejectPendingConnect(managed, error);
           this.finish(managed, message, 1006);
           return;
+        }
+        const connackAuthMethod = packet.properties?.authenticationMethod;
+        if (
+          managed.authMethod &&
+          connackAuthMethod != null &&
+          connackAuthMethod !== managed.authMethod
+        ) {
+          const message = `MQTT broker acknowledged unexpected authentication method "${connackAuthMethod}" (expected "${managed.authMethod}").`;
+          this.emitFor(managed, { kind: 'error', error: message });
+          this.rejectPendingConnect(managed, new Error(message));
+          this.finish(managed, message, 1006);
+          return;
+        }
+        if (
+          !managed.authMethod &&
+          (connackAuthMethod != null || packet.properties?.authenticationData != null)
+        ) {
+          const message =
+            'MQTT broker sent enhanced authentication properties but no authentication method was configured.';
+          this.emitFor(managed, { kind: 'error', error: message });
+          this.rejectPendingConnect(managed, new Error(message));
+          this.finish(managed, message, 1006);
+          return;
+        }
+        if (managed.authMethod) {
+          if (!managed.authSuccessSeen) {
+            this.emitFor(managed, {
+              kind: 'control',
+              direction: 'in',
+              code: 0x00,
+              authState: 'success',
+              authPhase: 'connect',
+              authMethod: managed.authMethod,
+              ...(packet.properties?.authenticationData
+                ? {
+                    authDataBase64: mqttBytesToBase64(
+                      packet.properties.authenticationData,
+                    ),
+                  }
+                : {}),
+              text: `AUTH Success (0) · method=${managed.authMethod} · CONNACK accepted`,
+            });
+          }
+          managed.authState = 'idle';
+          managed.authPhase = null;
+          managed.authSuccessSeen = false;
+          managed.authStep = 0;
         }
         managed.connected = true;
         managed.sessionPresent = packet.sessionPresent;
@@ -913,14 +1414,16 @@ export class MqttManager<TSender = unknown> {
             ? { fallbackReason: managed.fallbackReason }
             : {}),
           willConfigured: managed.willConfigured,
+          ...(managed.authMethod ? { authenticationMethod: managed.authMethod } : {}),
         };
         const connackProps = summarizeMqttProperties(packet.properties);
         this.emitFor(managed, {
           kind: 'connect',
           direction: 'in',
           sessionPresent: packet.sessionPresent,
+          ...(managed.authMethod ? { authMethod: managed.authMethod } : {}),
           ...(connackProps ? { propertiesText: connackProps } : {}),
-          text: `Connected to ${managed.url} as ${managed.clientId}${packet.sessionPresent ? ' · session present' : ''} · MQTT ${managed.protocolVersion === 5 ? '5.0' : '3.1.1'}${managed.route === 'proxy' ? ' · via daemon proxy' : ''}`,
+          text: `Connected to ${managed.url} as ${managed.clientId}${packet.sessionPresent ? ' · session present' : ''} · MQTT ${managed.protocolVersion === 5 ? '5.0' : '3.1.1'}${managed.authMethod ? ` · enhanced auth ${managed.authMethod}` : ''}${managed.route === 'proxy' ? ' · via daemon proxy' : ''}`,
         });
         this.resetKeepalive(managed);
         if (pending) {
@@ -934,24 +1437,7 @@ export class MqttManager<TSender = unknown> {
         return;
       }
       case 'AUTH': {
-        const reason = mqttReasonName(packet.reasonCode);
-        const props = summarizeMqttProperties(packet.properties);
-        this.emitFor(managed, {
-          kind: 'control',
-          direction: 'in',
-          code: packet.reasonCode,
-          text: `AUTH${packet.reasonCode != null ? ` ${reason} (${packet.reasonCode})` : ''}${props ? ` · ${props}` : ''}`,
-        });
-        if (
-          packet.reasonCode === 0x18 ||
-          packet.reasonCode === 0x19 ||
-          packet.properties?.authenticationMethod
-        ) {
-          this.failConnection(
-            managed,
-            'MQTT enhanced authentication (AUTH) is not supported by this client.',
-          );
-        }
+        this.handleAuthPacket(managed, packet);
         return;
       }
       case 'PUBLISH': {
@@ -1438,6 +1924,43 @@ export class MqttManager<TSender = unknown> {
             'MQTT topic alias maximum',
           )
         : 0;
+    const authMethodRaw =
+      typeof params.authenticationMethod === 'string'
+        ? params.authenticationMethod
+        : '';
+    const authMethod = authMethodRaw.length > 0 ? authMethodRaw : undefined;
+    if (authMethod != null && authMethod.trim().length === 0) {
+      throw new Error('MQTT authentication method cannot be blank.');
+    }
+    if (authMethod != null && authMethod.includes('\u0000')) {
+      throw new Error('MQTT authentication method cannot contain a null character.');
+    }
+    if (authMethod != null && Buffer.byteLength(authMethod, 'utf8') > 0xffff) {
+      throw new Error('MQTT authentication method exceeds 65535 bytes.');
+    }
+    const authDataRaw =
+      typeof params.authenticationData === 'string'
+        ? params.authenticationData.trim()
+        : '';
+    if (protocolVersion !== 5 && (authMethod != null || authDataRaw.length > 0)) {
+      throw new Error(
+        'MQTT enhanced authentication (authentication method/data) requires MQTT 5.0.',
+      );
+    }
+    if (authDataRaw.length > 0 && authMethod == null) {
+      throw new Error('MQTT authentication data requires an authentication method.');
+    }
+    let authDataBytes: Uint8Array | undefined;
+    if (authDataRaw.length > 0) {
+      try {
+        authDataBytes = decodeMqttPayloadInput(authDataRaw, 'base64');
+      } catch (error) {
+        throw new Error(`MQTT authentication data is invalid base64: ${describeError(error)}`);
+      }
+      if (authDataBytes.length > 0xffff) {
+        throw new Error('MQTT authentication data exceeds 65535 bytes.');
+      }
+    }
     const userProperties = normalizeUserProperties(
       params.userProperties,
       'MQTT CONNECT user properties',
@@ -1459,14 +1982,11 @@ export class MqttManager<TSender = unknown> {
         properties.requestProblemInformation = params.requestProblemInformation;
       }
       if (userProperties) properties.userProperties = userProperties;
-      if (params.authenticationMethod) {
-        properties.authenticationMethod = params.authenticationMethod;
+      if (authMethod != null) {
+        properties.authenticationMethod = authMethod;
       }
-      if (params.authenticationData) {
-        properties.authenticationData = decodeMqttPayloadInput(
-          params.authenticationData,
-          'base64',
-        );
+      if (authDataBytes != null) {
+        properties.authenticationData = authDataBytes;
       }
     }
     const will = buildWill(params.will, protocolVersion);
@@ -1544,6 +2064,14 @@ export class MqttManager<TSender = unknown> {
       inboundTopicAliases: new Map(),
       route: 'direct',
       willConfigured: will != null,
+      authMethod,
+      authHandler: options?.authHandler,
+      authPhase: authMethod ? 'connect' : null,
+      authState: authMethod ? 'awaiting-server' : 'idle',
+      authSuccessSeen: false,
+      authStep: 0,
+      pendingAuth: null,
+      pendingReauth: null,
     };
     this.connections.set(managed.id, managed);
     try {

@@ -8,7 +8,13 @@ import { exchangeSizes, exchangeTiming } from '@/lib/response-insights';
 import { headerValueOf } from '@/lib/capture-request';
 import { cn } from '@/lib/utils';
 
+function mqttLike(row: ExchangeRow): boolean {
+  const protocol = row.httpVersion.toLowerCase();
+  return protocol === 'mqtt' || protocol === 'mqtts';
+}
+
 function wsLike(row: ExchangeRow): boolean {
+  if (mqttLike(row)) return false;
   return (
     row.status === 101 ||
     headerValueOf(row.responseHeaders, 'upgrade')?.toLowerCase() === 'websocket'
@@ -16,6 +22,12 @@ function wsLike(row: ExchangeRow): boolean {
 }
 
 function protocolHint(row: ExchangeRow): { label: string; color: string } | null {
+  if (mqttLike(row)) {
+    return {
+      label: row.httpVersion.toLowerCase() === 'mqtts' ? 'MQTTS' : 'MQTT',
+      color: 'var(--htk-info)',
+    };
+  }
   if (wsLike(row)) return { label: 'WS', color: 'var(--htk-info)' };
   const protocol = row.httpVersion.toLowerCase();
   if (protocol === 'h2' || protocol.startsWith('http/2')) return { label: 'H2', color: 'var(--htk-signal)' };

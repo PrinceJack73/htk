@@ -186,6 +186,10 @@ export interface RequestBodyModel {
   mqttClientId: string;
   mqttUsername: string;
   mqttPassword: string;
+  /** MQTT 5 enhanced authentication method (for example SCRAM-SHA-256). */
+  mqttAuthenticationMethod: string;
+  /** Base64-encoded MQTT 5 initial Authentication Data (sensitive like password). */
+  mqttAuthenticationData: string;
   mqttKeepalive: number;
   mqttProtocolVersion: MqttProtocolVersion;
   mqttCleanSession: boolean;
@@ -2173,6 +2177,12 @@ export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyMo
     mqttClientId: str(raw.mqtt_client_id ?? raw.mqttClientId),
     mqttUsername: str(raw.mqtt_username ?? raw.mqttUsername),
     mqttPassword: str(raw.mqtt_password ?? raw.mqttPassword),
+    mqttAuthenticationMethod: str(
+      raw.mqtt_authentication_method ?? raw.mqttAuthenticationMethod,
+    ),
+    mqttAuthenticationData: str(
+      raw.mqtt_authentication_data ?? raw.mqttAuthenticationData,
+    ),
     mqttKeepalive: Math.min(
       65535,
       Math.max(0, int(raw.mqtt_keepalive ?? raw.mqttKeepalive, 60)),
@@ -2335,6 +2345,8 @@ function bodyToRaw(body: RequestBodyModel, previous: unknown): JsonMap {
   delete prev['mqtt_client_id'];
   delete prev['mqtt_username'];
   delete prev['mqtt_password'];
+  delete prev['mqtt_authentication_method'];
+  delete prev['mqtt_authentication_data'];
   delete prev['mqtt_keepalive'];
   delete prev['mqtt_protocol_version'];
   delete prev['mqtt_clean_session'];
@@ -2396,6 +2408,8 @@ function bodyToRaw(body: RequestBodyModel, previous: unknown): JsonMap {
       mqtt_client_id: body.mqttClientId,
       mqtt_username: body.mqttUsername,
       mqtt_password: body.mqttPassword,
+      mqtt_authentication_method: body.mqttAuthenticationMethod,
+      mqtt_authentication_data: body.mqttAuthenticationData,
       mqtt_keepalive: body.mqttKeepalive,
       mqtt_protocol_version: body.mqttProtocolVersion,
       mqtt_clean_session: body.mqttCleanSession,
@@ -3232,6 +3246,8 @@ export function makeNewRequest(
       mqttClientId: '',
       mqttUsername: '',
       mqttPassword: '',
+      mqttAuthenticationMethod: '',
+      mqttAuthenticationData: '',
       mqttKeepalive: 60,
       mqttProtocolVersion: 4,
       mqttCleanSession: true,
@@ -3419,6 +3435,8 @@ function bodyWireJson(body: RequestBodyModel): JsonMap {
       mqtt_client_id: body.mqttClientId,
       mqtt_username: body.mqttUsername,
       mqtt_password: body.mqttPassword,
+      mqtt_authentication_method: body.mqttAuthenticationMethod,
+      mqtt_authentication_data: body.mqttAuthenticationData,
       mqtt_keepalive: body.mqttKeepalive,
       mqtt_clean_session: body.mqttCleanSession,
       mqtt_session_expiry_interval: body.mqttSessionExpiryInterval,
@@ -3713,6 +3731,8 @@ export function resolveRequestStrings(
     mqttClientId: resolve(body.mqttClientId),
     mqttUsername: resolve(body.mqttUsername),
     mqttPassword: resolve(body.mqttPassword),
+    mqttAuthenticationMethod: resolve(body.mqttAuthenticationMethod),
+    mqttAuthenticationData: resolve(body.mqttAuthenticationData),
     mqttWillTopic: resolve(body.mqttWillTopic),
     mqttWillPayload: resolve(body.mqttWillPayload),
     mqttWillContentType: resolve(body.mqttWillContentType),

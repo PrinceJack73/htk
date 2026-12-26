@@ -95,7 +95,17 @@ function describeError(error: unknown): string {
   return String(error);
 }
 
+function isMqtt(row: ExchangeRow): boolean {
+  const protocol = row.httpVersion.toLowerCase();
+  return protocol === 'mqtt' || protocol === 'mqtts';
+}
+
+function isMqttTls(row: ExchangeRow): boolean {
+  return row.httpVersion.toLowerCase() === 'mqtts';
+}
+
 function isWebSocket(row: ExchangeRow): boolean {
+  if (isMqtt(row)) return false;
   return (
     row.status === 101 ||
     headerValueOf(row.responseHeaders, 'upgrade')?.toLowerCase() === 'websocket'
@@ -402,6 +412,8 @@ export function CaptureInspector({
   const parts = splitUrl(row.url);
   const statusColor = statusTone(row.status);
   const ws = isWebSocket(row);
+  const mqtt = isMqtt(row);
+  const mqttTls = isMqttTls(row);
   const sse = isEventStream(row);
   const responseBodyTextForOverview =
     row.responseBody?.blobId && blobCache.entryFor(row.responseBody.blobId)?.base64
@@ -417,6 +429,12 @@ export function CaptureInspector({
           {isHttp2(row) ? <ProtoBadge label="H2" color="var(--htk-signal)" /> : null}
           {isHttp3(row) ? <ProtoBadge label="H3" color="var(--htk-info)" /> : null}
           {ws ? <ProtoBadge label="WS" color="var(--htk-info)" /> : null}
+          {mqtt ? (
+            <ProtoBadge
+              label={mqttTls ? 'MQTT·TLS' : 'MQTT'}
+              color="var(--htk-info)"
+            />
+          ) : null}
           {sse ? <ProtoBadge label="SSE" color="var(--htk-info)" /> : null}
           <h2
             className="htk-data min-w-0 flex-1 truncate text-[var(--htk-text-primary)]"
@@ -465,6 +483,13 @@ export function CaptureInspector({
         </div>
       </div>
 
+      {mqttTls ? (
+        <div className="flex shrink-0 items-center gap-2 border-b border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-3 py-1.5 font-mono text-[10px] leading-4 text-[var(--htk-text-secondary)]">
+          Opaque MQTT over TLS tunnel: end-to-end TLS stays between the MQTT client
+          and broker, so packets are not decrypted. Host, timing and directional byte
+          counts are captured; payload bytes are not stored.
+        </div>
+      ) : null}
       <div className="flex min-h-9 shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2 py-1 scrollbar-hide">
         <ActionButton kind="outline" disabled={replayBusy} onClick={() => void handleReplay({})}>
           <Play size={11} /> {replayBusy ? 'Replaying…' : 'Replay'}
@@ -574,9 +599,9 @@ export function CaptureInspector({
           <TabsTrigger value="body" className="min-h-9 px-2.5 text-[12px]">
             Body
           </TabsTrigger>
-          {ws ? (
+          {ws || (mqtt && !mqttTls) ? (
             <TabsTrigger value="frames" className="min-h-9 px-2.5 text-[12px]">
-              Frames
+              {mqtt ? 'Packets' : 'Frames'}
             </TabsTrigger>
           ) : null}
           {sse ? (
@@ -631,7 +656,11 @@ export function CaptureInspector({
             />
           </div>
           {currentTab === 'frames' ? (
-            <FramesTab exchangeId={row.id} blobCache={blobCache} />
+            <FramesTab
+              exchangeId={row.id}
+              blobCache={blobCache}
+              protocol={row.httpVersion}
+            />
           ) : null}
           {currentTab === 'events' ? (
             <SseTab

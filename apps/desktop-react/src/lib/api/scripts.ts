@@ -1823,6 +1823,8 @@ class RequestState {
           mqttClientId: '',
           mqttUsername: '',
           mqttPassword: '',
+          mqttAuthenticationMethod: '',
+          mqttAuthenticationData: '',
           mqttKeepalive: 60,
           mqttProtocolVersion: 4,
           mqttCleanSession: true,

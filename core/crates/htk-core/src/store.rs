@@ -924,6 +924,87 @@ impl Store {
         self.insert_batch(std::slice::from_ref(exchange))
     }
 
+    /// Replace an already stored exchange in place (for example a live raw
+    /// tunnel that records final byte counts when it closes) without
+    /// incrementing the session request count again. Adjusts the session's
+    /// captured-byte counter by the byte delta. Returns `false` when the row
+    /// does not exist yet (for example capture was paused when it started).
+    pub fn update_exchange(&self, exchange: &Exchange) -> Result<bool> {
+        let mut connection = self.db.lock().expect("store mutex");
+        let transaction = connection.transaction()?;
+        let existing = transaction
+            .query_row(
+                "SELECT session_id, request_body_bytes, response_body_bytes
+                 FROM exchanges WHERE id = ?1",
+                params![exchange.id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((existing_session, old_request_bytes, old_response_bytes)) = existing else {
+            return Ok(false);
+        };
+        let session_id = existing_session.or_else(|| exchange.session_id.clone());
+        let host = host_of(&exchange.url);
+        let request_headers = serde_json::to_string(&exchange.request_headers)?;
+        let response_headers = serde_json::to_string(&exchange.response_headers)?;
+        let request_trailers = serde_json::to_string(&exchange.request_trailers)?;
+        let trailers = serde_json::to_string(&exchange.trailers)?;
+        transaction.execute(
+            "UPDATE exchanges SET
+                started_at = ?2, duration_ms = ?3, tls = ?4, method = ?5, url = ?6,
+                host = ?7, status = ?8, protocol = ?9, request_body_bytes = ?10,
+                response_body_bytes = ?11, client = ?12, request_headers = ?13,
+                response_headers = ?14, request_trailers = ?15, trailers = ?16,
+                request_blob = ?17, response_blob = ?18, session_id = ?19,
+                parent_exchange_id = ?20
+             WHERE id = ?1",
+            params![
+                exchange.id,
+                exchange.started_at,
+                exchange.duration_ms as i64,
+                exchange.tls as i64,
+                exchange.method,
+                exchange.url,
+                host,
+                exchange.status as i64,
+                exchange.protocol,
+                exchange.request_body_bytes as i64,
+                exchange.response_body_bytes as i64,
+                exchange.client,
+                request_headers,
+                response_headers,
+                request_trailers,
+                trailers,
+                exchange.request_body.as_ref().map(|blob| blob.id.clone()),
+                exchange.response_body.as_ref().map(|blob| blob.id.clone()),
+                session_id,
+                exchange.parent_exchange_id,
+            ],
+        )?;
+        if let Some(session_id) = session_id {
+            let old_total = old_request_bytes.saturating_add(old_response_bytes);
+            let new_total = (exchange.request_body_bytes as i64)
+                .saturating_add(exchange.response_body_bytes as i64);
+            let delta = new_total.saturating_sub(old_total);
+            if delta != 0 {
+                transaction.execute(
+                    "UPDATE sessions
+                     SET bytes_captured = MAX(0, bytes_captured + ?2)
+                     WHERE id = ?1",
+                    params![session_id, delta],
+                )?;
+            }
+        }
+        transaction.commit()?;
+        Ok(true)
+    }
+
     /// Insert exchanges in one transaction and fold their session counters
     /// into the same commit.
     pub fn insert_batch(&self, exchanges: &[Exchange]) -> Result<()> {

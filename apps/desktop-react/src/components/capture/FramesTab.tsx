@@ -12,6 +12,12 @@ import type { WebSocketFrameRow, WsFramePageResult } from '@shared/contract';
 import { bytesToText, hexDump, prettyJsonText } from '@/lib/body-content';
 import { decodeBase64, formatBytes, formatTime } from '@/lib/format';
 import {
+  mqttFrameDirectionLabel,
+  mqttFrameInfo,
+  mqttFrameMatchesSearch,
+  mqttFramePreview,
+} from '@/lib/capture-mqtt';
+import {
   MAX_COMPOSER_FRAGMENTS,
   MAX_CONTROL_PAYLOAD_BYTES,
   bytesToBase64Local,
@@ -56,11 +62,13 @@ function describeError(error: unknown): string {
 function FrameDetail({
   frame,
   live,
+  mqtt = false,
   blobCache,
   onEditAndSend,
 }: {
   frame: WebSocketFrameRow;
   live: boolean;
+  mqtt?: boolean;
   blobCache: BlobCache;
   onEditAndSend?: () => void;
 }) {
@@ -103,6 +111,9 @@ function FrameDetail({
   const text = payloadBytes ? bytesToText(payloadBytes) : '';
   const pretty = payloadBytes ? prettyJsonText(text) : null;
   const hex = payloadBytes ? hexDump(payloadBytes, DISPLAY_CAP) : '';
+  const mqttInfo = mqtt
+    ? mqttFrameInfo(frame, payloadBytes ?? previewBytes)
+    : null;
 
   const currentCopyText = () => {
     if (mode === 'hex') {
@@ -141,9 +152,11 @@ function FrameDetail({
         className="font-mono text-[11px] font-medium"
         style={{ color: frame.clientToServer ? 'var(--htk-signal)' : 'var(--htk-info)' }}
       >
-        {frameDirectionLabel(frame)}
+        {mqtt ? mqttFrameDirectionLabel(frame.clientToServer) : frameDirectionLabel(frame)}
       </span>
-      <span className="htk-numeric text-[var(--htk-text-primary)]">{frameOpcodeLongLabel(frame.opcode)}</span>
+      <span className="htk-numeric text-[var(--htk-text-primary)]">
+        {mqttInfo ? mqttInfo.label : frameOpcodeLongLabel(frame.opcode)}
+      </span>
       <span className="htk-numeric text-[var(--htk-text-secondary)]">{frame.length} B</span>
       {frame.reassembled ? (
         <span className="htk-numeric text-[var(--htk-text-tertiary)]">
@@ -542,10 +555,13 @@ function FrameComposer({
 export function FramesTab({
   exchangeId,
   blobCache,
+  protocol,
 }: {
   exchangeId: string;
   blobCache: BlobCache;
+  protocol?: string;
 }) {
+  const mqtt = (protocol ?? '').toLowerCase().startsWith('mqtt');
   const [page, setPage] = useState<WsFramePageResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -702,11 +718,16 @@ export function FramesTab({
     const needle = serverSearchActive ? '' : query.trim();
     return sourceFrames.filter((frame) => {
       if (!frameMatchesDirection(frame, direction)) return false;
-      if (!frameMatchesKind(frame, kind)) return false;
-      if (needle && !frameMatchesSearch(frame, needle)) return false;
+      if (!mqtt && !frameMatchesKind(frame, kind)) return false;
+      if (
+        needle &&
+        !(mqtt ? mqttFrameMatchesSearch(frame, needle) : frameMatchesSearch(frame, needle))
+      ) {
+        return false;
+      }
       return true;
     });
-  }, [sourceFrames, filtersActive, direction, kind, query, serverSearchActive]);
+  }, [sourceFrames, filtersActive, direction, kind, query, serverSearchActive, mqtt]);
 
   const selectedFrame = useMemo(() => {
     if (selectedSequence === null) return null;
@@ -789,7 +810,7 @@ export function FramesTab({
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-8 shrink-0 items-center gap-2 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3">
         <span className="font-mono text-[11px] text-[var(--htk-text-secondary)]">
-          {page?.frames.length ?? 0} frames
+          {page?.frames.length ?? 0} {mqtt ? 'packets' : 'frames'}
         </span>
         {serverSearchActive ? (
           <span className="min-w-0 truncate font-mono text-[10px] text-[var(--htk-text-tertiary)]">
@@ -811,15 +832,17 @@ export function FramesTab({
           <IconAction label="Refresh frames" onClick={refresh} disabled={loading}>
             <RefreshCw size={12} />
           </IconAction>
-          <ActionButton
-            kind={composerOpen ? 'signal' : 'quiet'}
-            onClick={() => {
-              setComposerOpen((open) => !open);
-              if (composerOpen) setComposerSeed(null);
-            }}
-          >
-            <MessageSquarePlus size={11} /> Compose
-          </ActionButton>
+          {!mqtt ? (
+            <ActionButton
+              kind={composerOpen ? 'signal' : 'quiet'}
+              onClick={() => {
+                setComposerOpen((open) => !open);
+                if (composerOpen) setComposerSeed(null);
+              }}
+            >
+              <MessageSquarePlus size={11} /> Compose
+            </ActionButton>
+          ) : null}
         </div>
       </div>
 
@@ -833,16 +856,18 @@ export function FramesTab({
             { value: 'serverToClient', label: 'S→C' },
           ]}
         />
-        <Segmented<FrameKindFilter>
-          value={kind}
-          onChange={setKind}
-          options={[
-            { value: 'all', label: 'All' },
-            { value: 'text', label: 'Text' },
-            { value: 'binary', label: 'Binary' },
-            { value: 'control', label: 'Control' },
-          ]}
-        />
+        {!mqtt ? (
+          <Segmented<FrameKindFilter>
+            value={kind}
+            onChange={setKind}
+            options={[
+              { value: 'all', label: 'All' },
+              { value: 'text', label: 'Text' },
+              { value: 'binary', label: 'Binary' },
+              { value: 'control', label: 'Control' },
+            ]}
+          />
+        ) : null}
         <Segmented<'preview' | 'payload'>
           value={scope}
           onChange={setScope}
@@ -855,7 +880,15 @@ export function FramesTab({
           <input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder={scope === 'payload' ? 'Search full payloads…' : 'Search previews…'}
+            placeholder={
+              scope === 'payload'
+                ? mqtt
+                  ? 'Search full packet hex…'
+                  : 'Search full payloads…'
+                : mqtt
+                  ? 'Search packet previews…'
+                  : 'Search previews…'
+            }
             spellCheck={false}
             className="h-6 w-full rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] px-2 pr-6 font-mono text-[11px] text-[var(--htk-text-primary)] outline-none placeholder:text-[var(--htk-text-tertiary)] focus:border-[var(--htk-border-strong)]"
           />
@@ -891,7 +924,7 @@ export function FramesTab({
       <div className="grid h-6 shrink-0 grid-cols-[40px_34px_54px_64px_82px_1fr] items-center gap-2 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3 text-[10px] font-medium uppercase tracking-[0.4px] text-[var(--htk-text-tertiary)]">
         <span>#</span>
         <span>Dir</span>
-        <span>Opcode</span>
+        <span>{mqtt ? 'Packet' : 'Opcode'}</span>
         <span>Len</span>
         <span>Time</span>
         <span>Preview</span>
@@ -899,10 +932,10 @@ export function FramesTab({
 
       <div ref={listRef} className="min-h-0 flex-1 overflow-auto">
         {loading && !page ? (
-          <EmptyState title="Loading frames" detail="" />
+          <EmptyState title={mqtt ? 'Loading MQTT packets' : 'Loading frames'} detail="" />
         ) : error && !page ? (
           <EmptyState
-            title="Could not load frames"
+            title={mqtt ? 'Could not load MQTT packets' : 'Could not load frames'}
             detail={error}
             action={
               <ActionButton kind="outline" onClick={refresh}>
@@ -912,10 +945,20 @@ export function FramesTab({
           />
         ) : visible.length === 0 ? (
           <EmptyState
-            title={localFrames.length === 0 ? 'No WebSocket frames captured yet' : 'No frames match these filters'}
+            title={
+              localFrames.length === 0
+                ? mqtt
+                  ? 'No MQTT packets captured yet'
+                  : 'No WebSocket frames captured yet'
+                : mqtt
+                  ? 'No MQTT packets match these filters'
+                  : 'No frames match these filters'
+            }
             detail={
               localFrames.length === 0
-                ? 'Frames appear here as the socket sends and receives them.'
+                ? mqtt
+                  ? 'MQTT control packets and PUBLISH packets appear here as the broker exchanges them.'
+                  : 'Frames appear here as the socket sends and receives them.'
                 : 'Adjust the direction, kind or search filters.'
             }
             action={
@@ -955,16 +998,22 @@ export function FramesTab({
                     <span className="htk-numeric text-[var(--htk-text-tertiary)]">{frame.sequence}</span>
                     <span
                       className="font-mono text-[11px] font-medium"
-                      title={frameDirectionLabel(frame)}
+                      title={
+                        mqtt
+                          ? mqttFrameDirectionLabel(frame.clientToServer)
+                          : frameDirectionLabel(frame)
+                      }
                       style={{ color: frame.clientToServer ? 'var(--htk-signal)' : 'var(--htk-info)' }}
                     >
-                      {frame.clientToServer ? 'C→S' : 'S→C'}
+                      {frame.clientToServer ? (mqtt ? 'C→B' : 'C→S') : mqtt ? 'B→C' : 'S→C'}
                     </span>
                     <span className="htk-data truncate text-[var(--htk-text-secondary)]">
-                      {frameOpcodeLabel(frame.opcode)}
+                      {mqtt
+                        ? mqttFrameInfo(frame).typeName
+                        : frameOpcodeLabel(frame.opcode)}
                     </span>
                     <span className="htk-numeric truncate text-[var(--htk-text-tertiary)]">
-                      {frameSizeLabel(frame)}
+                      {mqtt ? `${frame.length} B` : frameSizeLabel(frame)}
                     </span>
                     <span className="htk-numeric truncate text-[var(--htk-text-tertiary)]">
                       {formatTime(frame.timestampMs)}
@@ -981,7 +1030,7 @@ export function FramesTab({
                           selected ? 'text-[var(--htk-text-primary)]' : 'text-[var(--htk-text-secondary)]',
                         )}
                       >
-                        {framePreview(frame)}
+                        {mqtt ? mqttFramePreview(frame) : framePreview(frame)}
                       </span>
                     </span>
                   </button>
@@ -1013,6 +1062,7 @@ export function FramesTab({
             key={`${selectedFrame.sequence}-${selectedFrame.payloadBlobId}`}
             frame={selectedFrame}
             live={live}
+            mqtt={mqtt}
             blobCache={blobCache}
             onEditAndSend={() => {
               setComposerSeed(selectedFrame);
@@ -1021,7 +1071,7 @@ export function FramesTab({
           />
         ) : (
           <div className="flex flex-1 items-center justify-center font-mono text-[11px] text-[var(--htk-text-tertiary)]">
-            Select a frame to inspect its payload
+            {mqtt ? 'Select a packet to inspect its bytes' : 'Select a frame to inspect its payload'}
           </div>
         )}
       </div>

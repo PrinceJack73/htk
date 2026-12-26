@@ -194,7 +194,9 @@ deferred items.
   v1/v1alpha with Fetch/Refresh schema, status details/deadlines/TLS toggles),
   Socket.IO (WebSocket and HTTP long-polling with upgrade, binary events/acks,
   auto-reconnect), MQTT (3.1.1 and 5.0, wills, session replay, unsubscribe,
-  binary payloads), full builder (typed params
+  binary payloads, MQTT 5 enhanced authentication with interactive AUTH
+  challenge responses and re-authentication, raw MQTT/MQTTS tunnel capture),
+  full builder (typed params
   with bulk edit, headers with bulk edit/auto headers, body modes/multipart/raw
   content types, auth, OAuth 2, pre-request/post-response scripts, tests,
   comments, settings, plugins), GraphQL operation selection, variables
@@ -293,9 +295,15 @@ deferred items.
   to metadata (API history still records the redacted request spec). Capture
   protobuf decoding still uses pasted/opened `.proto` files.
 - **Protocols**: Socket.IO supports WebSocket and HTTP long-polling (binary
-  polling always uses base64 framing); MQTT raw TCP/TLS proxy tunnels are byte
-  relays without a synthesized capture exchange (MQTT over `ws://`/`wss://` is
-  captured). MQTT 5 enhanced AUTH challenge/response is not implemented.
+  polling always uses base64 framing). MQTT over `ws://`/`wss://` captures the
+  upgrade and binary frames; raw `mqtt://` tunnels capture bounded MQTT
+  packets as frames (per-exchange parsed frame and payload budgets apply).
+  Raw `mqtts://` stays end-to-end TLS with the broker, so it records only an
+  opaque tunnel exchange with host, timing and directional byte counts (no
+  decrypted packets). MQTT 5 enhanced authentication supports interactive
+  AUTH challenge/response prompts, a programmatic callback hook on the
+  transport, and client-initiated re-authentication; MQTT 3.1.1 and
+  unnegotiated AUTH packets are rejected.
 - **API scripts** run in a dedicated Web Worker with a hard timeout and
   disabled ambient network APIs; scripts from third-party collections are
   still code you chose to run. Requestly npm packages are installed only on

@@ -815,6 +815,8 @@ function collectionWithMqtt5Fields() {
       ...current.body,
       mqttClientId: 'client-{{id}}',
       mqttProtocolVersion: 5,
+      mqttAuthenticationMethod: 'SCRAM-SHA-256',
+      mqttAuthenticationData: '{{authData}}',
       mqttCleanSession: false,
       mqttSessionExpiryInterval: 3600,
       mqttReceiveMaximum: 12,
@@ -874,6 +876,8 @@ describe('MQTT 5, will, binary payload and unsubscribe model support', () => {
     const request = findRequest(collection, requestId)!;
     expect(request.body).toMatchObject({
       mqttProtocolVersion: 5,
+      mqttAuthenticationMethod: 'SCRAM-SHA-256',
+      mqttAuthenticationData: '{{authData}}',
       mqttSessionExpiryInterval: 3600,
       mqttReceiveMaximum: 12,
       mqttMaximumPacketSize: 1048576,
@@ -890,6 +894,8 @@ describe('MQTT 5, will, binary payload and unsubscribe model support', () => {
     const raw = JSON.parse(document.document);
     expect(raw.items[0].body).toMatchObject({
       mqtt_protocol_version: 5,
+      mqtt_authentication_method: 'SCRAM-SHA-256',
+      mqtt_authentication_data: '{{authData}}',
       mqtt_session_expiry_interval: 3600,
       mqtt_receive_maximum: 12,
       mqtt_maximum_packet_size: 1048576,
@@ -926,10 +932,13 @@ describe('MQTT 5, will, binary payload and unsubscribe model support', () => {
       id: '42',
       env: 'prod',
       trace: 't-1',
+      authData: 'Y2hhbGxlbmdl',
     };
     const resolve = (value: string) =>
       value.replace(/\{\{([^}]+)\}\}/g, (match, key: string) => values[key] ?? match);
     const resolved = resolveRequestStrings(request, resolve);
+    expect(resolved.body.mqttAuthenticationMethod).toBe('SCRAM-SHA-256');
+    expect(resolved.body.mqttAuthenticationData).toBe('Y2hhbGxlbmdl');
     expect(resolved.body.mqttWillTopic).toBe('clients/42/status');
     expect(resolved.body.mqttWillPayload).toBe('offline-42');
     expect(resolved.body.mqttWillResponseTopic).toBe('will/42/reply');
@@ -943,6 +952,8 @@ describe('MQTT 5, will, binary payload and unsubscribe model support', () => {
     expect(connect.params).toMatchObject({
       url: 'mqtts://mqtt.example:8883',
       protocolVersion: 5,
+      authenticationMethod: 'SCRAM-SHA-256',
+      authenticationData: 'Y2hhbGxlbmdl',
       cleanSession: false,
       sessionExpiryInterval: 3600,
       receiveMaximum: 12,
@@ -1029,7 +1040,8 @@ describe('MQTT 5, will, binary payload and unsubscribe model support', () => {
   it('validates will and binary payload inputs and formats binary previews', () => {
     const { collection, requestId } = collectionWithMqtt5Fields();
     const request = findRequest(collection, requestId)!;
-    const resolve = (value: string) => value;
+    const resolve = (value: string) =>
+      value.replace('{{authData}}', 'Y2hhbGxlbmdl');
 
     const badBase64 = {
       ...request,
@@ -1112,6 +1124,8 @@ describe('MQTT 5, will, binary payload and unsubscribe model support', () => {
     const postman = exportPostmanCollection(collection) as any;
     expect(postman.item[0].request._htk_mqtt).toMatchObject({
       protocolVersion: 5,
+      authenticationMethod: 'SCRAM-SHA-256',
+      authenticationData: '{{authData}}',
       sessionExpiryInterval: 3600,
       receiveMaximum: 12,
       maximumPacketSize: 1048576,
@@ -1150,6 +1164,8 @@ describe('MQTT 5, will, binary payload and unsubscribe model support', () => {
     );
     expect(requestlyRecord.data.request).toMatchObject({
       protocolVersion: 5,
+      authenticationMethod: 'SCRAM-SHA-256',
+      authenticationData: '{{authData}}',
       sessionExpiryInterval: 3600,
       will: {
         enabled: true,
@@ -1181,5 +1197,39 @@ describe('MQTT 5, will, binary payload and unsubscribe model support', () => {
     const rl = reimportedRequestly.collections[0].items[0];
     if (rl.kind !== 'request') throw new Error('expected MQTT request');
     expect(rl.body).toEqual(request.body);
+  });
+
+  it('validates MQTT enhanced authentication fields when building connect parameters', () => {
+    const { collection, requestId } = collectionWithMqtt5Fields();
+    const request = findRequest(collection, requestId)!;
+    const resolve = (value: string) =>
+      value.replace('{{authData}}', 'Y2hhbGxlbmdl');
+    expect(buildMqttConnectParams(request, resolve).error).toBeNull();
+
+    const v4 = {
+      ...request,
+      body: { ...request.body, mqttProtocolVersion: 4 as const },
+    };
+    expect(buildMqttConnectParams(v4, resolve).error).toMatch(/requires MQTT 5/i);
+
+    const noMethod = {
+      ...request,
+      body: { ...request.body, mqttAuthenticationMethod: '' },
+    };
+    expect(buildMqttConnectParams(noMethod, resolve).error).toMatch(
+      /requires an authentication method/i,
+    );
+
+    const badData = {
+      ...request,
+      body: { ...request.body, mqttAuthenticationData: '***' },
+    };
+    expect(buildMqttConnectParams(badData, resolve).error).toMatch(/invalid base64/i);
+
+    const blankMethod = {
+      ...request,
+      body: { ...request.body, mqttAuthenticationMethod: '   ', mqttAuthenticationData: '' },
+    };
+    expect(buildMqttConnectParams(blankMethod, resolve).error).toBeNull();
   });
 });

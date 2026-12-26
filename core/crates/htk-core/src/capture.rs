@@ -172,6 +172,9 @@ impl CaptureSink {
 /// earlier event has been committed to both sinks.
 enum Command {
     Event(Box<Exchange>),
+    /// Replace a previously recorded exchange (live raw tunnel totals) without
+    /// counting as a second request.
+    Update(Box<Exchange>),
     Flush(FlushAck),
 }
 
@@ -242,6 +245,14 @@ struct WriterHandle {
 impl WriterHandle {
     fn enqueue(&self, exchange: Exchange) {
         match self.sender.try_send(Command::Event(Box::new(exchange))) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => self.drops.note("capture queue full"),
+            Err(mpsc::error::TrySendError::Closed(_)) => self.drops.note("capture writer stopped"),
+        }
+    }
+
+    fn enqueue_update(&self, exchange: Exchange) {
+        match self.sender.try_send(Command::Update(Box::new(exchange))) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => self.drops.note("capture queue full"),
             Err(mpsc::error::TrySendError::Closed(_)) => self.drops.note("capture writer stopped"),
@@ -1113,6 +1124,33 @@ impl CaptureBus {
         // No subscribers is fine: capture still lands in the sink.
         let _ = self.sender.send(exchange);
     }
+
+    /// Amend a previously recorded exchange (a raw tunnel updating its final
+    /// byte counts and duration when it closes). Session request counters are
+    /// not incremented again; subscribers receive the updated row.
+    pub fn record_update(&self, exchange: &Exchange) {
+        if !self.is_recording() {
+            return;
+        }
+        let mut exchange = exchange.clone();
+        if exchange.session_id.is_none() {
+            if let Some(session) = self.active_session() {
+                exchange.session_id = Some(session.id);
+            }
+        }
+        match &self.writer {
+            Some(writer) => writer.enqueue_update(exchange.clone()),
+            None => {
+                self.sink.record(&exchange);
+                if let Some(store) = &self.store {
+                    if let Err(error) = store.update_exchange(&exchange) {
+                        tracing::warn!(%error, id = %exchange.id, "store capture update failed");
+                    }
+                }
+            }
+        }
+        let _ = self.sender.send(exchange);
+    }
 }
 
 /// Live SSE capture for one exchange: feeds relayed response bytes through the
@@ -1217,6 +1255,11 @@ async fn writer_loop(
 
         match first {
             Command::Event(exchange) => batch.push(*exchange),
+            Command::Update(exchange) => {
+                commit(&mut batch, &sink, store.clone()).await;
+                apply_update(*exchange, &sink, store.clone()).await;
+                continue;
+            }
             Command::Flush(ack) => {
                 commit(&mut batch, &sink, store.clone()).await;
                 ack.complete();
@@ -1228,6 +1271,11 @@ async fn writer_loop(
         while batch.len() < BATCH_MAX {
             match tokio::time::timeout_at(deadline, queue.recv()).await {
                 Ok(Some(Command::Event(exchange))) => batch.push(*exchange),
+                Ok(Some(Command::Update(exchange))) => {
+                    commit(&mut batch, &sink, store.clone()).await;
+                    apply_update(*exchange, &sink, store.clone()).await;
+                    break;
+                }
                 Ok(Some(Command::Flush(ack))) => {
                     commit(&mut batch, &sink, store.clone()).await;
                     ack.complete();
@@ -1241,6 +1289,30 @@ async fn writer_loop(
     }
 
     commit(&mut batch, &sink, store).await;
+}
+
+async fn apply_update(exchange: Exchange, sink: &CaptureSink, store: Option<Arc<Store>>) {
+    let sink = sink.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        if let Err(error) = sink.write_batch(std::slice::from_ref(&exchange)) {
+            tracing::warn!(%error, "write capture update failed");
+        }
+        if let Some(store) = store {
+            match store.update_exchange(&exchange) {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::debug!(id = %exchange.id, "capture update skipped; row is absent");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, id = %exchange.id, "store capture update failed");
+                }
+            }
+        }
+    })
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, "capture update task failed");
+    }
 }
 
 async fn commit(batch: &mut Vec<Exchange>, sink: &CaptureSink, store: Option<Arc<Store>>) {
