@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Eraser, FileCode2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, Eraser, Eye, FileCode2, ShieldAlert } from 'lucide-react';
 import type { ApiWorkspace } from '@/lib/use-api';
 import type { ApiScriptsModel } from '@/lib/api-model';
 import { requestAncestorFolders } from '@/lib/api/scripts';
@@ -177,6 +177,7 @@ export function ScriptsTab({ workspace }: { workspace: ApiWorkspace }) {
   const collection = workspace.selectedCollection;
   const [phase, setPhase] = useState<Phase>('pre');
   const [scopesOpen, setScopesOpen] = useState(false);
+  const [visualizerTab, setVisualizerTab] = useState<'template' | 'data'>('template');
   const folders = useMemo(
     () => (collection && request ? requestAncestorFolders(collection, request.id) : []),
     [collection, request],
@@ -201,9 +202,38 @@ export function ScriptsTab({ workspace }: { workspace: ApiWorkspace }) {
   );
   const scriptTestsPassed = scriptTests.filter((test) => test.passed).length;
   const scriptTestsFailed = scriptTests.filter((test) => test.failed).length;
+  const visualizer = workspace.scriptVisualizer;
+  const visualizerDataText = visualizer
+    ? typeof visualizer.data === 'string'
+      ? visualizer.data
+      : (() => {
+          try {
+            return JSON.stringify(visualizer.data, null, 2) ?? String(visualizer.data);
+          } catch {
+            return String(visualizer.data);
+          }
+        })()
+    : '';
 
   return (
     <div className="space-y-3 p-3">
+      {workspace.selectedCollectionScriptsUntrusted && workspace.selectedCollectionHasScripts ? (
+        <Notice tone="warn">
+          <div className="flex flex-wrap items-center gap-2">
+            <ShieldAlert size={13} className="shrink-0" />
+            <span className="min-w-0 flex-1">
+              Scripts in this imported collection are disabled until you review them.
+            </span>
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => workspace.setSelectedCollectionScriptsTrusted(true)}
+            >
+              Enable scripts
+            </Button>
+          </div>
+        </Notice>
+      ) : null}
       <div className="flex flex-wrap items-center gap-2">
         <div className="min-w-0 flex-1">
           <UnderlineTabs
@@ -266,12 +296,17 @@ export function ScriptsTab({ workspace }: { workspace: ApiWorkspace }) {
           <span className="font-mono">test</span>,{' '}
           <span className="font-mono">expect</span>,{' '}
           <span className="font-mono">sendRequest</span>,{' '}
-          <span className="font-mono">execution</span>.
+          <span className="font-mono">execution</span>,{' '}
+          <span className="font-mono">visualizer</span>.
         </div>
         <div>
           Scripts support top-level <span className="font-mono">await</span>, timers and{' '}
           <span className="font-mono">console.log()</span>. Values written to environment, collection
           or global variables are saved; runtime variables last for the current session.
+        </div>
+        <div>
+          Scripts run in an isolated Web Worker with a 15 s hard timeout. Scripts in imported
+          collections stay disabled until enabled here.
         </div>
       </div>
 
@@ -323,6 +358,46 @@ export function ScriptsTab({ workspace }: { workspace: ApiWorkspace }) {
           </div>
         ) : null}
       </div>
+
+      {visualizer ? (
+        <div className="space-y-2 border-t border-[var(--htk-hairline)] pt-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Label>Visualizer</Label>
+            <span className="truncate text-[10px] text-[var(--htk-text-tertiary)]">
+              {visualizer.phase === 'pre-request' ? 'pre' : 'post'} · {visualizer.scopeName}
+            </span>
+            <div className="flex-1" />
+            <UnderlineTabs
+              value={visualizerTab}
+              onChange={(value) => setVisualizerTab(value as 'template' | 'data')}
+              options={[
+                { value: 'template', label: 'Template' },
+                { value: 'data', label: 'Data' },
+              ]}
+              className="border-b-0"
+            />
+          </div>
+          <div className="max-h-[220px] overflow-auto whitespace-pre-wrap break-words rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-2 font-mono text-[11px] leading-[1.5] text-[var(--htk-text-secondary)]">
+            {visualizerTab === 'template' ? (
+              visualizer.template || (
+                <span className="text-[var(--htk-text-tertiary)]">(empty template)</span>
+              )
+            ) : (
+              visualizerDataText || (
+                <span className="text-[var(--htk-text-tertiary)]">(no data)</span>
+              )
+            )}
+          </div>
+          <div className="text-[10px] leading-[1.45] text-[var(--htk-text-tertiary)]">
+            <span className="inline-flex items-center gap-1">
+              <Eye size={10} /> Raw visualizer template and data from{' '}
+              <span className="font-mono">rq.visualizer.set()</span> /{' '}
+              <span className="font-mono">pm.visualizer.set()</span>. Inline HTML rendering is not
+              executed in the desktop client.
+            </span>
+          </div>
+        </div>
+      ) : null}
 
       <div className="space-y-2 border-t border-[var(--htk-hairline)] pt-3">
         <div className="flex items-center gap-2">

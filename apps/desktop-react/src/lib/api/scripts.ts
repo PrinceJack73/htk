@@ -72,6 +72,25 @@ export interface ApiScriptVariablesInput {
   iteration: Record<string, unknown>;
 }
 
+export interface ApiScriptVisualizerState {
+  template: string;
+  data: unknown;
+  phase: ApiScriptPhase;
+  scope: 'collection' | 'folder' | 'request';
+  scopeName: string;
+}
+
+export type ScriptEvaluator = (
+  source: string,
+  paramNames: string[],
+  args: unknown[],
+) => Promise<void>;
+
+export interface ApiScriptRunHooks {
+  onLog?: (entry: ApiScriptLogEntry) => void;
+  onTest?: (result: ApiTestResult) => void;
+}
+
 export interface ApiScriptRunInput {
   phase: ApiScriptPhase;
   scripts: ApiScriptSource[];
@@ -88,6 +107,8 @@ export interface ApiScriptRunInput {
   sendRequest: (request: ScriptSendRequest) => Promise<ScriptHttpResponseData>;
   runRequest?: (id: string, variables?: Record<string, unknown>) => Promise<ScriptHttpResponseData>;
   timeoutMs?: number;
+  /** Optional sandbox-specific script compiler. The default uses AsyncFunction (Node fallback). */
+  evaluate?: ScriptEvaluator;
 }
 
 export interface ApiScriptRunResult {
@@ -104,6 +125,8 @@ export interface ApiScriptRunResult {
     iteration: ApiScriptVariableOp[];
   };
   nextRequest: { set: boolean; value: string | null };
+  /** Last template/data passed to rq.visualizer.set() or pm.visualizer.set(). */
+  visualizer: ApiScriptVisualizerState | null;
 }
 
 export class ScriptAssertionError extends Error {
@@ -119,9 +142,56 @@ export class ScriptAssertionError extends Error {
 
 class ScriptSkipSignal extends Error {}
 
-const SCRIPT_TIMEOUT_MS = 15_000;
+export const API_SCRIPT_DEFAULT_TIMEOUT_MS = 15_000;
+export const SCRIPT_PARAM_NAMES = [
+  'rq',
+  'pm',
+  'console',
+  'postman',
+  'tests',
+  'setTimeout',
+  'clearTimeout',
+  'setInterval',
+  'clearInterval',
+  'setImmediate',
+  'clearImmediate',
+  'fetch',
+] as const;
 const MAX_SCRIPT_LOGS = 250;
 const MAX_LOG_CHARS = 4_000;
+const MAX_VISUALIZER_TEMPLATE_CHARS = 100_000;
+const MAX_VISUALIZER_DATA_CHARS = 250_000;
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (...args: string[]) => (...values: unknown[]) => Promise<unknown>;
+
+async function evaluateScriptInProcess(
+  source: string,
+  paramNames: string[],
+  args: unknown[],
+): Promise<void> {
+  const fn = new AsyncFunction(...paramNames, source);
+  await fn(...args);
+}
+
+function normalizeVisualizerData(value: unknown): unknown {
+  if (value === undefined) return null;
+  let json: string | undefined;
+  try {
+    json = JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+  if (json === undefined) return String(value);
+  if (json.length > MAX_VISUALIZER_DATA_CHARS) {
+    throw new Error(
+      `Visualizer data is too large (${json.length} characters; limit ${MAX_VISUALIZER_DATA_CHARS}).`,
+    );
+  }
+  try {
+    return JSON.parse(json);
+  } catch {
+    return String(value);
+  }
+}
 const nativeSetTimeout = globalThis.setTimeout.bind(globalThis);
 const nativeClearTimeout = globalThis.clearTimeout.bind(globalThis);
 const nativeSetInterval = globalThis.setInterval.bind(globalThis);
@@ -2481,12 +2551,25 @@ export function scriptRequestFromDocument(
   };
 }
 
-export async function runApiScripts(input: ApiScriptRunInput): Promise<ApiScriptRunResult> {
+export async function runApiScripts(
+  input: ApiScriptRunInput,
+  hooks?: ApiScriptRunHooks,
+): Promise<ApiScriptRunResult> {
   const logs: ApiScriptLogEntry[] = [];
   const tests: ApiTestResult[] = [];
   const nextRequest = { set: false, value: null as string | null };
   let skipped = false;
   let error: string | null = null;
+  let visualizer: ApiScriptVisualizerState | null = null;
+  const pushLogEntry = (entry: ApiScriptLogEntry) => {
+    if (logs.length >= MAX_SCRIPT_LOGS) return;
+    logs.push(entry);
+    try {
+      hooks?.onLog?.(entry);
+    } catch {
+      // Progress callbacks must not break script execution.
+    }
+  };
 
   const environment = new Scope(input.variables.environment?.values ?? null, Boolean(input.variables.environment), 'environment');
   if (input.variables.environment) {
@@ -2505,15 +2588,13 @@ export async function runApiScripts(input: ApiScriptRunInput): Promise<ApiScript
     runtimeScope,
   );
   const requestState = new RequestState(input.request, (level, message) => {
-    if (logs.length < MAX_SCRIPT_LOGS) {
-      logs.push({
-        level,
-        phase: input.phase,
-        scope: input.scripts[0]?.scope ?? 'request',
-        scopeName: input.scripts[0]?.name ?? input.request.name,
-        message,
-      });
-    }
+    pushLogEntry({
+      level,
+      phase: input.phase,
+      scope: input.scripts[0]?.scope ?? 'request',
+      scopeName: input.scripts[0]?.name ?? input.request.name,
+      message,
+    });
   });
 
   for (let scriptIndex = 0; scriptIndex < input.scripts.length; scriptIndex++) {
@@ -2523,25 +2604,22 @@ export async function runApiScripts(input: ApiScriptRunInput): Promise<ApiScript
     const collectedTests: { index: number; result: ApiTestResult }[] = [];
     const addTestResult = (index: number, name: string, passed: boolean, err?: unknown) => {
       const id = `script:${input.phase}:${scriptIndex}:${index}`;
-      if (passed) {
-        collectedTests.push({
-          index,
-          result: { assertionId: id, name, passed: true, expected: '', actual: '', description: name, failed: false },
-        });
-      } else {
-        const message = err instanceof Error ? err.message : String(err);
-        collectedTests.push({
-          index,
-          result: {
+      const result: ApiTestResult = passed
+        ? { assertionId: id, name, passed: true, expected: '', actual: '', description: name, failed: false }
+        : {
             assertionId: id,
             name,
             passed: false,
             expected: err instanceof ScriptAssertionError ? err.expected : '',
             actual: err instanceof ScriptAssertionError ? err.actual : '',
-            description: message,
+            description: err instanceof Error ? err.message : String(err),
             failed: true,
-          },
-        });
+          };
+      collectedTests.push({ index, result });
+      try {
+        hooks?.onTest?.(result);
+      } catch {
+        // Ignore progress callback failures.
       }
     };
     const scriptTest = ((name: unknown, fn?: unknown) => {
@@ -2588,9 +2666,13 @@ export async function runApiScripts(input: ApiScriptRunInput): Promise<ApiScript
 
     const counters = { pendingRequests: 0, activeTimers: new Set<unknown>(), uncaught: null as unknown };
     const pushLog = (level: ApiScriptLogLevel, message: string) => {
-      if (logs.length < MAX_SCRIPT_LOGS) {
-        logs.push({ level, phase: input.phase, scope: script.scope, scopeName: script.name, message: message.length > MAX_LOG_CHARS ? `${message.slice(0, MAX_LOG_CHARS)}…` : message });
-      }
+      pushLogEntry({
+        level,
+        phase: input.phase,
+        scope: script.scope,
+        scopeName: script.name,
+        message: message.length > MAX_LOG_CHARS ? `${message.slice(0, MAX_LOG_CHARS)}…` : message,
+      });
     };
     const scriptConsole = {
       log: (...args: unknown[]) => pushLog('log', formatLogArgs(args)),
@@ -2768,6 +2850,30 @@ export async function runApiScripts(input: ApiScriptRunInput): Promise<ApiScript
           error: input.response.error,
         })
       : undefined;
+    const visualizerApi = {
+      set: (template: unknown, data?: unknown) => {
+        const text = String(template ?? '');
+        if (text.length > MAX_VISUALIZER_TEMPLATE_CHARS) {
+          throw new Error(
+            `Visualizer template is too large (${text.length} characters; limit ${MAX_VISUALIZER_TEMPLATE_CHARS}).`,
+          );
+        }
+        visualizer = {
+          template: text,
+          data: normalizeVisualizerData(data),
+          phase: input.phase,
+          scope: script.scope,
+          scopeName: script.name,
+        };
+      },
+      get: () =>
+        visualizer
+          ? { template: visualizer.template, data: visualizer.data }
+          : undefined,
+      clear: () => {
+        visualizer = null;
+      },
+    };
     const pm: Record<string, unknown> = {
       environment,
       collectionVariables: collectionScope,
@@ -2782,6 +2888,7 @@ export async function runApiScripts(input: ApiScriptRunInput): Promise<ApiScript
       info,
       execution,
       postman: legacyPostman,
+      visualizer: visualizerApi,
       require: () => { throw new Error('require() is not available in API scripts.'); },
     };
     const rq: Record<string, unknown> = {
@@ -2798,7 +2905,7 @@ export async function runApiScripts(input: ApiScriptRunInput): Promise<ApiScript
       info,
       execution,
       postman: legacyPostman,
-      visualizer: { set: () => undefined, clear: () => undefined },
+      visualizer: visualizerApi,
       $guid: () => dynamicVariable('$guid', []),
       $randomUUID: () => dynamicVariable('$randomUUID', []),
       $timestamp: () => dynamicVariable('$timestamp', []),
@@ -2813,28 +2920,24 @@ export async function runApiScripts(input: ApiScriptRunInput): Promise<ApiScript
       $randomCompanyName: () => dynamicVariable('$randomCompanyName', []),
     };
 
-    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (...args: string[]) => (...values: unknown[]) => Promise<unknown>;
+    const evaluate = input.evaluate ?? evaluateScriptInProcess;
+    const timeoutMs = input.timeoutMs ?? API_SCRIPT_DEFAULT_TIMEOUT_MS;
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
-      timeoutHandle = nativeSetTimeout(() => reject(new Error(`Script timed out after ${input.timeoutMs ?? SCRIPT_TIMEOUT_MS} ms.`)), input.timeoutMs ?? SCRIPT_TIMEOUT_MS);
+      timeoutHandle = nativeSetTimeout(() => reject(new Error(`Script timed out after ${timeoutMs} ms.`)), timeoutMs);
     });
     try {
       await Promise.race([
         (async () => {
-          const fn = new AsyncFunction(
-            'rq', 'pm', 'console', 'postman', 'tests',
-            'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate', 'fetch',
-            script.source,
-          );
-          await fn(
+          await evaluate(script.source, [...SCRIPT_PARAM_NAMES], [
             rq, pm, scriptConsole, legacyPostman, legacyTests,
             wrappedSetTimeout, wrappedClear, wrappedSetInterval, wrappedClear, wrappedSetTimeout, wrappedClear, fetchShim,
-          );
+          ]);
           const drainStart = Date.now();
           while (counters.activeTimers.size > 0 || counters.pendingRequests > 0) {
             if (counters.uncaught) throw counters.uncaught;
-            if (Date.now() - drainStart > (input.timeoutMs ?? SCRIPT_TIMEOUT_MS)) {
-              throw new Error(`Script timed out after ${input.timeoutMs ?? SCRIPT_TIMEOUT_MS} ms.`);
+            if (Date.now() - drainStart > timeoutMs) {
+              throw new Error(`Script timed out after ${timeoutMs} ms.`);
             }
             await new Promise<void>((resolve) => nativeSetTimeout(resolve, 10));
           }
@@ -2877,6 +2980,7 @@ export async function runApiScripts(input: ApiScriptRunInput): Promise<ApiScript
       iteration: iterationScope.ops,
     },
     nextRequest,
+    visualizer,
   };
 }
 
@@ -2992,4 +3096,98 @@ export function scriptRuntimeStringMap(values: Record<string, unknown>): Record<
     out[key] = typeof value === 'string' ? value : typeof value === 'number' || typeof value === 'boolean' ? String(value) : value == null ? '' : JSON.stringify(value);
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Trust guard and runRequest helpers
+// ---------------------------------------------------------------------------
+
+export const COLLECTION_SCRIPTS_UNTRUSTED_KEY = '__htk_scripts_untrusted';
+
+function scriptsHaveContent(scripts: { preRequest?: string; postResponse?: string } | undefined): boolean {
+  return Boolean(scripts && ((scripts.preRequest ?? '').trim() || (scripts.postResponse ?? '').trim()));
+}
+
+export function collectionHasScripts(collection: CollectionModel): boolean {
+  if (scriptsHaveContent(collection.scripts)) return true;
+  const walk = (items: CollectionModel['items']): boolean => {
+    for (const item of items) {
+      if (scriptsHaveContent(item.scripts)) return true;
+      if (item.kind === 'folder' && walk(item.items)) return true;
+    }
+    return false;
+  };
+  return walk(collection.items);
+}
+
+export function collectionScriptsUntrusted(collection: CollectionModel): boolean {
+  return collection.raw?.[COLLECTION_SCRIPTS_UNTRUSTED_KEY] === true;
+}
+
+export function withCollectionScriptsTrust(
+  collection: CollectionModel,
+  trusted: boolean,
+): CollectionModel {
+  const raw = { ...(collection.raw ?? {}) };
+  if (trusted) delete raw[COLLECTION_SCRIPTS_UNTRUSTED_KEY];
+  else raw[COLLECTION_SCRIPTS_UNTRUSTED_KEY] = true;
+  return { ...collection, raw };
+}
+
+export function collectionScriptGuardMessage(collection: CollectionModel): string {
+  return `Scripts in the imported collection "${collection.name}" are disabled until you review them and choose "Enable scripts" in the Scripts tab.`;
+}
+
+export const SCRIPT_RUN_REQUEST_MAX_DEPTH = 3;
+
+export interface ScriptRunRequestChain {
+  depth: number;
+  requestIds: string[];
+}
+
+export function initialScriptRunRequestChain(requestId: string): ScriptRunRequestChain {
+  return { depth: 0, requestIds: requestId ? [requestId] : [] };
+}
+
+function findRequestForScript(collection: CollectionModel, requestId: string): RequestModel | null {
+  let found: RequestModel | null = null;
+  const walk = (items: CollectionModel['items']) => {
+    for (const item of items) {
+      if (found) return;
+      if (item.kind === 'request') {
+        if (item.id === requestId) found = item;
+      } else {
+        walk(item.items);
+      }
+    }
+  };
+  walk(collection.items);
+  return found;
+}
+
+export function nextScriptRunRequestTarget(
+  collection: CollectionModel,
+  id: unknown,
+  chain: ScriptRunRequestChain,
+): { request: RequestModel; chain: ScriptRunRequestChain } {
+  const requestId = String(id ?? '').trim();
+  if (!requestId) throw new Error('rq.execution.runRequest() requires a saved request ID.');
+  if (chain.depth >= SCRIPT_RUN_REQUEST_MAX_DEPTH) {
+    throw new Error(
+      `rq.execution.runRequest() can run at most ${SCRIPT_RUN_REQUEST_MAX_DEPTH} nested saved requests.`,
+    );
+  }
+  const request = findRequestForScript(collection, requestId);
+  if (!request) {
+    throw new Error(`Saved request "${requestId}" was not found in this collection.`);
+  }
+  if (chain.requestIds.includes(request.id)) {
+    throw new Error(
+      `rq.execution.runRequest() cannot run saved request "${request.name}" recursively.`,
+    );
+  }
+  return {
+    request,
+    chain: { depth: chain.depth + 1, requestIds: [...chain.requestIds, request.id] },
+  };
 }
