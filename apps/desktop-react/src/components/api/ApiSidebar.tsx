@@ -205,6 +205,8 @@ export function ApiSidebar({
     const graphql = request.body.mode === 'graphql';
     const grpc = request.body.mode === 'grpc';
     const websocket = request.body.mode === 'websocket';
+    const socketio = request.body.mode === 'socketio';
+    const mqtt = request.body.mode === 'mqtt';
     const renaming = rename?.kind === 'item' && rename.itemId === request.id;
     return (
       <div
@@ -229,6 +231,14 @@ export function ApiSidebar({
         ) : websocket ? (
           <span className="inline-flex h-[18px] w-[42px] shrink-0 items-center justify-center rounded-[3px] border border-[color-mix(in_srgb,var(--htk-warn)_35%,transparent)] bg-[color-mix(in_srgb,var(--htk-warn)_10%,transparent)] font-mono text-[9px] font-medium text-[var(--htk-warn)]">
             WS
+          </span>
+        ) : socketio ? (
+          <span className="inline-flex h-[18px] w-[42px] shrink-0 items-center justify-center rounded-[3px] border border-[color-mix(in_srgb,var(--htk-info)_35%,transparent)] bg-[color-mix(in_srgb,var(--htk-info)_10%,transparent)] font-mono text-[9px] font-medium text-[var(--htk-info)]">
+            SIO
+          </span>
+        ) : mqtt ? (
+          <span className="inline-flex h-[18px] w-[42px] shrink-0 items-center justify-center rounded-[3px] border border-[color-mix(in_srgb,var(--htk-signal)_35%,transparent)] bg-[color-mix(in_srgb,var(--htk-signal)_10%,transparent)] font-mono text-[9px] font-medium text-[var(--htk-signal)]">
+            MQTT
           </span>
         ) : (
           <span className="shrink-0">
@@ -557,6 +567,24 @@ export function ApiSidebar({
                         </span>
                       ),
                       action: () => workspace.newWebSocketRequest(),
+                    },
+                    {
+                      label: 'Socket.IO request',
+                      icon: (
+                        <span className="font-mono text-[9px] text-[var(--htk-info)]">
+                          SIO
+                        </span>
+                      ),
+                      action: () => workspace.newSocketIoRequest(),
+                    },
+                    {
+                      label: 'MQTT request',
+                      icon: (
+                        <span className="font-mono text-[9px] text-[var(--htk-signal)]">
+                          MQTT
+                        </span>
+                      ),
+                      action: () => workspace.newMqttRequest(),
                     },
                     {
                       label: 'Folder',

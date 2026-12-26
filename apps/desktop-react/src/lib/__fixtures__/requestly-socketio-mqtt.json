@@ -1,0 +1,72 @@
+{
+  "meta": { "version": "1.1.0" },
+  "records": [
+    {
+      "id": "col_realtime",
+      "type": "collection",
+      "name": "Realtime APIs"
+    },
+    {
+      "id": "sio_req",
+      "type": "api",
+      "parentId": "col_realtime",
+      "name": "Socket.IO refresh",
+      "data": {
+        "type": "socketio",
+        "request": {
+          "url": "https://socket.test",
+          "method": "GET",
+          "headers": [{ "key": "X-Trace", "value": "req" }],
+          "queryParams": [{ "key": "env", "value": "prod" }],
+          "version": "v3",
+          "namespaces": ["/", "/admin"],
+          "authPayload": { "token": "{{token}}" },
+          "eventNamespace": "/admin",
+          "eventName": "refresh",
+          "eventArgs": "[1]",
+          "events": [
+            {
+              "id": "evt_1",
+              "name": "Refresh",
+              "event": "refresh",
+              "args": "[1]",
+              "namespace": "/admin",
+              "ack": false
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "mqtt_req",
+      "type": "api",
+      "parentId": "col_realtime",
+      "name": "MQTT telemetry",
+      "data": {
+        "type": "mqtt",
+        "request": {
+          "url": "mqtt://broker.test:1883",
+          "method": "GET",
+          "headers": [{ "key": "X-Client", "value": "req" }],
+          "clientId": "cid-{{client}}",
+          "username": "u",
+          "password": "p",
+          "keepalive": 30,
+          "cleanSession": false,
+          "subscriptions": [
+            { "topic": "telemetry/#", "qos": 1, "isEnabled": true },
+            { "topic": "muted/#", "qos": 2, "isEnabled": false }
+          ],
+          "publish": {
+            "topic": "commands/reset",
+            "payload": "now",
+            "qos": 2,
+            "retain": false
+          },
+          "timeoutMs": 4000,
+          "verifyTls": false
+        }
+      }
+    }
+  ]
+}

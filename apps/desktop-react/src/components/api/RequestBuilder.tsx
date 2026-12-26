@@ -91,8 +91,8 @@ function RequestBuilder({
           No request open
         </div>
         <div className="max-w-[320px] text-[12px] leading-[1.45] text-[var(--htk-text-tertiary)]">
-          Pick a request in the collection tree, or create a new HTTP, GraphQL, gRPC, or
-          WebSocket request.
+          Pick a request in the collection tree, or create a new HTTP, GraphQL, gRPC,
+          WebSocket, Socket.IO, or MQTT request.
         </div>
         <div className="flex flex-wrap items-center justify-center gap-2">
           <Button variant="signal" onClick={() => workspace.newRequest(false)}>
@@ -101,6 +101,8 @@ function RequestBuilder({
           <Button onClick={() => workspace.newRequest(true)}>GraphQL request</Button>
           <Button onClick={() => workspace.newGrpcRequest()}>gRPC request</Button>
           <Button onClick={() => workspace.newWebSocketRequest()}>WebSocket request</Button>
+          <Button onClick={() => workspace.newSocketIoRequest()}>Socket.IO request</Button>
+          <Button onClick={() => workspace.newMqttRequest()}>MQTT request</Button>
         </div>
       </div>
     );

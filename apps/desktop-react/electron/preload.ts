@@ -8,6 +8,9 @@ import type {
   FileFilter,
   HtkBridge,
   HttpRequestParams,
+  MqttConnectParams,
+  MqttPublishParams,
+  MqttSubscribeParams,
   OAuthLoopbackParams,
   ReplayParams,
   ResolvePausedParams,
@@ -16,8 +19,13 @@ import type {
   SendWsFramesParams,
   SessionExchangesParams,
   ShellAction,
+  SocketIoAckParams,
+  SocketIoConnectParams,
+  SocketIoEmitParams,
   StreamEventsParams,
   TrayStatus,
+  MqttEventRow,
+  SocketIoEventRow,
   WebSocketConnectParams,
   WebSocketEventRow,
   WebSocketSendParams,
@@ -170,6 +178,32 @@ const bridge: HtkBridge = {
       ipcRenderer.invoke('ws:close', connectionId),
     onEvent: (callback: (event: WebSocketEventRow) => void) =>
       subscription('ws:event', callback),
+  },
+  socketio: {
+    connect: (params: SocketIoConnectParams) =>
+      ipcRenderer.invoke('socketio:connect', params),
+    emit: (params: SocketIoEmitParams) =>
+      ipcRenderer.invoke('socketio:emit', params),
+    ack: (params: SocketIoAckParams) =>
+      ipcRenderer.invoke('socketio:ack', params),
+    close: (connectionId: string) =>
+      ipcRenderer.invoke('socketio:close', connectionId),
+    onEvent: (callback: (event: SocketIoEventRow) => void) =>
+      subscription('socketio:event', callback),
+  },
+  mqtt: {
+    connect: (params: MqttConnectParams) =>
+      ipcRenderer.invoke('mqtt:connect', params),
+    subscribe: (params: MqttSubscribeParams) =>
+      ipcRenderer.invoke('mqtt:subscribe', params),
+    publish: (params: MqttPublishParams) =>
+      ipcRenderer.invoke('mqtt:publish', params),
+    ping: (connectionId: string) =>
+      ipcRenderer.invoke('mqtt:ping', connectionId),
+    close: (connectionId: string) =>
+      ipcRenderer.invoke('mqtt:close', connectionId),
+    onEvent: (callback: (event: MqttEventRow) => void) =>
+      subscription('mqtt:event', callback),
   },
   aws: {
     credentials: (profile: string) =>

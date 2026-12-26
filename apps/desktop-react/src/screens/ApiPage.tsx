@@ -8,6 +8,8 @@ import { ApiSidebar } from '@/components/api/ApiSidebar';
 import { EnvironmentPanel } from '@/components/api/EnvironmentPanel';
 import { GrpcRequestWorkspace } from '@/components/api/GrpcRequestWorkspace';
 import { WebSocketWorkspace } from '@/components/api/WebSocketWorkspace';
+import { SocketIoWorkspace } from '@/components/api/SocketIoWorkspace';
+import { MqttWorkspace } from '@/components/api/MqttWorkspace';
 import { ImportDialog } from '@/components/api/ImportDialog';
 import { RequestBuilderPane } from '@/components/api/RequestBuilder';
 import { ResponsePane } from '@/components/api/ResponsePane';
@@ -78,11 +80,12 @@ function ExportDialog({
         <div className="text-[12px] leading-[1.45] text-[var(--htk-text-secondary)]">
           Postman export keeps requests, folders, headers, params, bodies, auth, scripts, comments
           and collection variables. WebSocket requests keep their URL, headers, subprotocols,
-          saved messages and initial body. Declarative assertions are exported as pm.test/pm.expect
-          checks, Extract rules as variable assignments, and disabled assertions as inert
-          // htk:disabled-assertion markers that do not run in Postman and are restored on HTK
-          import. Requestly export maps URL, headers, query params, basic bodies, WebSocket
-          URL/body/messages, simple auth and scripts.
+          saved messages and initial body; Socket.IO and MQTT requests keep their URL, headers,
+          protocol settings, saved messages/events and connection options. Declarative assertions
+          are exported as pm.test/pm.expect checks, Extract rules as variable assignments, and
+          disabled assertions as inert // htk:disabled-assertion markers that do not run in
+          Postman and are restored on HTK import. Requestly export maps URL, headers, query params,
+          basic bodies, WebSocket, Socket.IO and MQTT settings, simple auth and scripts.
         </div>
         {error ? <Notice tone="danger">{error}</Notice> : null}
         <div className="flex items-center justify-end gap-2">
@@ -162,6 +165,20 @@ export function ApiPage({
             workspace={workspace}
             daemon={daemon}
             onOpenExchange={onOpenExchange}
+          />
+        </div>
+      ) : workspace.selectedRequest?.body.mode === 'socketio' ? (
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <SocketIoWorkspace
+            key={workspace.selectedRequest.id}
+            workspace={workspace}
+          />
+        </div>
+      ) : workspace.selectedRequest?.body.mode === 'mqtt' ? (
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <MqttWorkspace
+            key={workspace.selectedRequest.id}
+            workspace={workspace}
           />
         </div>
       ) : workspace.selectedRequest?.body.mode === 'grpc' ? (

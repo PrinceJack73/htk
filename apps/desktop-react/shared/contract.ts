@@ -4,6 +4,12 @@
  * compile it.
  */
 
+import type { SocketIoVersion } from './socketio-protocol';
+import type { MqttQos } from './mqtt-protocol';
+
+export type { SocketIoVersion } from './socketio-protocol';
+export type { MqttQos } from './mqtt-protocol';
+
 export type ThemePreference = 'system' | 'dark' | 'light';
 
 export interface Header {
@@ -533,6 +539,161 @@ export interface WebSocketEventRow {
   error?: string;
 }
 
+export interface SocketIoConnectParams {
+  /** http(s):// or ws(s):// server URL. `/socket.io/` is appended when the path is empty. */
+  url: string;
+  headers?: Header[];
+  /** Namespaces to connect to. Defaults to the root namespace `/`. */
+  namespaces?: string[];
+  /** JSON object sent as the Socket.IO CONNECT auth payload. */
+  auth?: string;
+  version?: SocketIoVersion;
+  timeoutMs?: number;
+  verifyTls?: boolean;
+}
+
+export interface SocketIoConnectResult {
+  connectionId: string;
+  url: string;
+  version: SocketIoVersion;
+  engineVersion: 3 | 4;
+  sid: string;
+  namespaces: string[];
+  pingInterval: number;
+  pingTimeout: number;
+  maxPayload: number | null;
+  upgrades: string[];
+  responseHeaders: Header[];
+}
+
+export interface SocketIoEmitParams {
+  connectionId: string;
+  namespace?: string;
+  event: string;
+  /** JSON array of event arguments, e.g. `["hello", {"n": 1}]`. */
+  argsJson: string;
+  /** Assign and send an ack id; the matching ACK arrives as an event row. */
+  ack?: boolean;
+}
+
+export interface SocketIoAckParams {
+  connectionId: string;
+  namespace?: string;
+  ackId: number;
+  /** JSON array of ack arguments. */
+  argsJson: string;
+}
+
+export type SocketIoEventKind =
+  | 'event'
+  | 'ack'
+  | 'connect'
+  | 'disconnect'
+  | 'ping'
+  | 'pong'
+  | 'error'
+  | 'close';
+
+export interface SocketIoEventRow {
+  connectionId: string;
+  kind: SocketIoEventKind;
+  timestampMs: number;
+  direction?: 'in' | 'out';
+  namespace?: string;
+  event?: string;
+  argsJson?: string;
+  ackId?: number;
+  text?: string;
+  size?: number;
+  code?: number;
+  reason?: string;
+  error?: string;
+}
+
+export interface MqttConnectParams {
+  /** mqtt://, mqtts://, ws:// or wss:// broker URL. */
+  url: string;
+  /** Optional HTTP upgrade headers for ws:// and wss:// broker URLs. */
+  headers?: Header[];
+  clientId?: string;
+  username?: string;
+  password?: string;
+  /** Keepalive in seconds (0 disables PINGREQ). */
+  keepalive?: number;
+  cleanSession?: boolean;
+  timeoutMs?: number;
+  verifyTls?: boolean;
+}
+
+export type MqttTransportScheme = 'mqtt' | 'mqtts' | 'ws' | 'wss';
+
+export interface MqttConnectResult {
+  connectionId: string;
+  url: string;
+  scheme: MqttTransportScheme;
+  clientId: string;
+  sessionPresent: boolean;
+  keepalive: number;
+}
+
+export interface MqttSubscriptionRequest {
+  topic: string;
+  qos: MqttQos;
+}
+
+export interface MqttSubscribeParams {
+  connectionId: string;
+  subscriptions: MqttSubscriptionRequest[];
+}
+
+export interface MqttSubackRow {
+  topic: string;
+  qos: MqttQos;
+  granted: boolean;
+  code: number;
+  reason?: string;
+}
+
+export interface MqttPublishParams {
+  connectionId: string;
+  topic: string;
+  /** UTF-8 payload text. */
+  payload: string;
+  qos: MqttQos;
+  retain: boolean;
+}
+
+export interface MqttPublishResult {
+  packetId?: number;
+}
+
+export type MqttEventKind =
+  | 'message'
+  | 'sent'
+  | 'control'
+  | 'connect'
+  | 'close'
+  | 'error';
+
+export interface MqttEventRow {
+  connectionId: string;
+  kind: MqttEventKind;
+  timestampMs: number;
+  direction?: 'in' | 'out';
+  topic?: string;
+  /** UTF-8 text payload for publish/sent/received messages. */
+  payload?: string;
+  qos?: number;
+  retain?: boolean;
+  packetId?: number;
+  text?: string;
+  size?: number;
+  code?: number;
+  reason?: string;
+  error?: string;
+  sessionPresent?: boolean;
+}
+
 /** The object exposed as `window.htk` by `electron/preload.ts`. */
 export interface AwsCredentials {
   accessKeyId: string;
@@ -647,6 +808,21 @@ export interface HtkBridge {
     send(params: WebSocketSendParams): Promise<void>;
     close(connectionId: string): Promise<void>;
     onEvent(callback: (event: WebSocketEventRow) => void): () => void;
+  };
+  socketio: {
+    connect(params: SocketIoConnectParams): Promise<SocketIoConnectResult>;
+    emit(params: SocketIoEmitParams): Promise<void>;
+    ack(params: SocketIoAckParams): Promise<void>;
+    close(connectionId: string): Promise<void>;
+    onEvent(callback: (event: SocketIoEventRow) => void): () => void;
+  };
+  mqtt: {
+    connect(params: MqttConnectParams): Promise<MqttConnectResult>;
+    subscribe(params: MqttSubscribeParams): Promise<MqttSubackRow[]>;
+    publish(params: MqttPublishParams): Promise<MqttPublishResult>;
+    ping(connectionId: string): Promise<void>;
+    close(connectionId: string): Promise<void>;
+    onEvent(callback: (event: MqttEventRow) => void): () => void;
   };
   aws: {
     credentials(profile: string): Promise<AwsCredentials | null>;
