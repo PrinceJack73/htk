@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import * as grpc from '@grpc/grpc-js';
 import {
   buildProtoSourceFromDescriptors,
@@ -12,6 +15,8 @@ import {
 } from '@shared/grpc-reflection';
 import { reflectGrpcServer } from '../../../electron/grpc-reflection';
 import { decodeMessage, encodeMessage, parseProtoSchema } from './grpc';
+import { authToRaw, emptyAuth, findRequest, parseCollection, type ApiAuthModel } from '../api-model';
+import { resolveGrpcRequest } from './grpc-auth';
 
 // ---------------------------------------------------------------------------
 // Minimal protobuf writer + descriptor fixtures
@@ -883,6 +888,218 @@ describe('gRPC reflection client integration', () => {
       server.forceShutdown();
     }
   });
+
+  it('supports custom CA files, verifyTls=false, mTLS client cert/key paths and server name override', async () => {
+    const state = { calls: 0 };
+    const makeServer = async (requireClientCert: boolean) => {
+      const server = new grpc.Server();
+      server.addService(
+        reflectionServiceDefinition(
+          '/grpc.reflection.v1.ServerReflection/ServerReflectionInfo',
+        ),
+        {
+          ServerReflectionInfo(call: grpc.ServerDuplexStream<Buffer, Buffer>) {
+            call.on('error', () => undefined);
+            call.on('data', (raw: Buffer) => {
+              state.calls += 1;
+              const request = parseReflectionRequest(raw);
+              if (request.kind === 'listServices') {
+                call.write(encodeListServicesResponse(['demo.Pinger']));
+              } else if (request.kind === 'fileContainingSymbol') {
+                call.write(encodeDescriptorResponse([demoDescriptor()]));
+              } else if (request.kind === 'fileByFilename') {
+                const files = baseFiles();
+                const file = files.get(request.filename);
+                call.write(
+                  file
+                    ? encodeDescriptorResponse([file])
+                    : encodeErrorResponse(grpc.status.NOT_FOUND, 'not found'),
+                );
+              }
+            });
+            call.on('end', () => call.end());
+          },
+        },
+      );
+      const port = await new Promise<number>((resolve, reject) => {
+        server.bindAsync(
+          '127.0.0.1:0',
+          grpc.ServerCredentials.createSsl(
+            Buffer.from(MTLS_CA_PEM),
+            [
+              {
+                private_key: Buffer.from(MTLS_SERVER_KEY),
+                cert_chain: Buffer.from(MTLS_SERVER_CERT),
+              },
+            ],
+            requireClientCert,
+          ),
+          (error, boundPort) => {
+            if (error) reject(error);
+            else resolve(boundPort);
+          },
+        );
+      });
+      return { server, port };
+    };
+
+    const mtls = await makeServer(true);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'htk-grpc-mtls-'));
+    try {
+      const caPath = path.join(dir, 'ca.pem');
+      const certPath = path.join(dir, 'client.pem');
+      const keyPath = path.join(dir, 'client.key');
+      fs.writeFileSync(caPath, MTLS_CA_PEM);
+      fs.writeFileSync(certPath, MTLS_CLIENT_CERT);
+      fs.writeFileSync(keyPath, MTLS_CLIENT_KEY);
+
+      // Missing client certificate is rejected by the mTLS server.
+      await expect(
+        reflectGrpcServer({
+          target: `https://localhost:${mtls.port}`,
+          rootCertPem: MTLS_CA_PEM,
+          timeoutMs: 4000,
+        }),
+      ).rejects.toThrow(/Could not connect|UNAVAILABLE|TLS|handshake|socket/i);
+
+      // File paths for CA, client cert and private key + server name override.
+      const viaPaths = await reflectGrpcServer({
+        target: `https://127.0.0.1:${mtls.port}`,
+        verifyTls: true,
+        serverName: 'localhost',
+        rootCertPath: caPath,
+        clientCertPath: certPath,
+        clientKeyPath: keyPath,
+        timeoutMs: 5000,
+      });
+      expect(viaPaths.secure).toBe(true);
+      expect(viaPaths.services[0].name).toBe('demo.Pinger');
+
+      // Inline PEM values (for example resolved from secret variables) work too.
+      const viaPem = await reflectGrpcServer({
+        target: `https://localhost:${mtls.port}`,
+        rootCertPem: MTLS_CA_PEM,
+        clientCertPem: MTLS_CLIENT_CERT,
+        clientKeyPem: MTLS_CLIENT_KEY,
+        timeoutMs: 5000,
+      });
+      expect(viaPem.services[0].name).toBe('demo.Pinger');
+
+      // A key file that is not PEM is rejected without echoing its contents.
+      const badKey = path.join(dir, 'bad.key');
+      const secretMarker = 'SUPER-SECRET-KEY-MATERIAL-12345';
+      fs.writeFileSync(badKey, secretMarker);
+      let keyError = '';
+      try {
+        await reflectGrpcServer({
+          target: `https://localhost:${mtls.port}`,
+          rootCertPem: MTLS_CA_PEM,
+          clientCertPath: certPath,
+          clientKeyPath: badKey,
+          timeoutMs: 3000,
+        });
+      } catch (error) {
+        keyError = error instanceof Error ? error.message : String(error);
+      }
+      expect(keyError).toMatch(/Client private key/);
+      expect(keyError).not.toContain(secretMarker);
+      expect(keyError).not.toContain('MIIE');
+    } finally {
+      mtls.server.forceShutdown();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    // verifyTls=false connects to a TLS reflection server without the CA.
+    const insecureTls = await makeServer(false);
+    try {
+      await expect(
+        reflectGrpcServer({
+          target: `https://localhost:${insecureTls.port}`,
+          timeoutMs: 3000,
+        }),
+      ).rejects.toThrow(/Could not connect|UNAVAILABLE/i);
+      const ok = await reflectGrpcServer({
+        target: `https://localhost:${insecureTls.port}`,
+        verifyTls: false,
+        timeoutMs: 5000,
+      });
+      expect(ok.secure).toBe(true);
+      expect(ok.services[0].name).toBe('demo.Pinger');
+    } finally {
+      insecureTls.server.forceShutdown();
+    }
+  });
+
+  it('resolves computed auth and sends it as reflection metadata', async () => {
+    const raw = {
+      version: 3,
+      id: 'col_reflect_auth',
+      name: 'Reflect auth',
+      items: [
+        {
+          type: 'request',
+          id: 'req_reflect',
+          name: 'Reflect',
+          method: 'POST',
+          url: 'https://localhost:1/demo.Pinger/Send',
+          headers: [{ key: 'x-tenant', value: 'acme' }],
+          body: { mode: 'grpc', text: '{}' },
+          settings: { timeout_ms: 5000 },
+          auth: authToRaw({
+            ...emptyAuth(),
+            type: 'jwtBearer',
+            jwtAlgorithm: 'HS256',
+            jwtSecret: 'reflect-secret',
+            jwtPayload: '{"sub":"reflector"}',
+            jwtHeaderName: 'Authorization',
+            jwtPrefix: 'Bearer',
+          } as ApiAuthModel),
+        },
+      ],
+    };
+    const collection = parseCollection({
+      id: 'col_reflect_auth',
+      name: 'Reflect auth',
+      document: JSON.stringify(raw),
+      updatedAtUnixMs: 0,
+    });
+    const request = findRequest(collection, 'req_reflect')!;
+    const resolved = await resolveGrpcRequest({
+      collection,
+      request,
+      url: 'http://127.0.0.1:1/demo.Pinger/Send',
+    });
+    expect(resolved.metadata['authorization']).toMatch(/^Bearer eyJ/);
+
+    const server = await startFakeReflectionServer({
+      version: 'v1',
+      files: baseFiles(),
+      requiredMetadata: {
+        key: 'authorization',
+        value: resolved.metadata['authorization'],
+      },
+    });
+    try {
+      await expect(
+        reflectGrpcServer({
+          target: `127.0.0.1:${server.port}`,
+          tls: false,
+          metadata: { 'x-tenant': 'acme' },
+          timeoutMs: 3000,
+        }),
+      ).rejects.toThrow(/authentication|UNAUTHENTICATED/i);
+      const result = await reflectGrpcServer({
+        target: `127.0.0.1:${server.port}`,
+        tls: false,
+        metadata: resolved.metadata,
+        timeoutMs: 5000,
+      });
+      expect(result.services[0].name).toBe('demo.Pinger');
+    } finally {
+      server.close();
+    }
+  });
+
 });
 
 const TEST_CA_PEM = `-----BEGIN CERTIFICATE-----
@@ -952,4 +1169,120 @@ aDJRU4s80HZZ/UHcUYV6PxS1tRWvIsMzAQIGN8ECgYEA0E0bBASLvWj9NCEz979c
 rlUTLW2qQswXK6FUyB1WL9Q5OJtSpfVdKlVT27+gFZ2sBi3Rz8RjDAr3RJfpsBDR
 UbK+viN6DVuK/GF68jk33vQqg/ID9VkWkJ06rQS0sJ0lbEbBjWa4Lvi+beqXjC69
 W9ySuOResIhKfhjUFGhGpdw=
+-----END PRIVATE KEY-----`;
+
+const MTLS_CA_PEM = `-----BEGIN CERTIFICATE-----
+MIIC8TCCAdmgAwIBAgIUWiaAHhRo24KN8aHszr8cL2sfPKYwDQYJKoZIhvcNAQEL
+BQAwIDEeMBwGA1UEAwwVSFRLIGdSUEMgbVRMUyBUZXN0IENBMB4XDTI2MTIyNjIw
+MTMyOFoXDTM2MTIyMzIwMTMyOFowIDEeMBwGA1UEAwwVSFRLIGdSUEMgbVRMUyBU
+ZXN0IENBMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlKt00KJMTT8y
+FaT1/qU8R5ysCHFx2jj5y/h4FID5t4RxoQ+akecG3ZBr8+dxjRyl80QLh/LLcuCs
+8XqlUMTEMig1cUBpFJ8HYBXPWqIyqxtYI3hK9hHH9/5Ft2vWnkzdtNAmR0DPMgWB
+f9WJl2sD7dc6cSFSRErOPgwAiKfkiAMKZ1X4FzKZAK8iTgH7rduNHVOOzjggWyK7
+Z+qm2JkSpGbMKifMJTOvMJu76wp1cDyR1/ZQ1WyD0ihf/j/Xczn5ucTqGftlfV4L
+RCYuHJhYL5lFLkMtIs06UIzdB0/mzTKeJ+xzajaLuCoiuhdZ5jSvbKQU3mF7JM44
+duDILnCF7QIDAQABoyMwITAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIB
+BjANBgkqhkiG9w0BAQsFAAOCAQEAiCz3y96lV78Wh9BXokNF/9uUBbkXpbTbIWe/
+nNiaZKbtjJGDKlT+tVrvMe1qqydTwG45EFKxS09w5GNF/s8awAR1KittP8JMeJqx
+g2WgQHrNWW5BIrORS4g9/Px6MtgPk3eG9dqZHlTbcwHP71Coe+3uCUB0IrTVXysg
+MG8uLnvoD/XLWGI/ErI1wedctP51knCQr7nVbe0sc9kasbApNv1MiGaM3W87rTSA
+JREGXSyg7ltQ/remXWzFdN6thxxcFr6I1OCVlumyDIayBW+3n85350hWzQT4Z2zV
+zrHyumLlTL6GhJdQT2HqtxdeYUHQN5HFasRyWXhlpnaeDQGREA==
+-----END CERTIFICATE-----`;
+
+const MTLS_SERVER_CERT = `-----BEGIN CERTIFICATE-----
+MIIC/zCCAeegAwIBAgIUPKDGqSjaQvX3z4rWelh4sKTwxNYwDQYJKoZIhvcNAQEL
+BQAwIDEeMBwGA1UEAwwVSFRLIGdSUEMgbVRMUyBUZXN0IENBMB4XDTI2MTIyNjIw
+MTMyOFoXDTM2MTIyMzIwMTMyOFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjAN
+BgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2DhMafB6ba8AtXR9oCYCKZKSBJIm
+ZAzLddmJr6DIN6xWdcLzG1DwUhW5uxNriIBcVbAUytK75H0qlYPvLf5oY6HuNvNc
+E6aa3rGXB17rbiJb4hWZMiWE0bL4CkQj1HChyoF4ZNtSIevZYKFTRoQ5Q1CuFntm
+IVnAOY4hWcTTVGFdRMhx6jE0KsNlUTvqBLHu51MK9g25dK0I6qm8ek/lv3DweqOO
+HpPrtjNvqtQ5hvQ+NgVbdWCmqfSz1OWOm2QAGmbWLeEK+mKnKOSk8Adpdf2yuwaq
+m3/zlbkejh5CjfXbr53IkFopv/svdCFd338FBPjVNJkL1tA3Y+sMJSUuNQIDAQAB
+oz0wOzAUBgNVHREEDTALgglsb2NhbGhvc3QwDgYDVR0PAQH/BAQDAgWgMBMGA1Ud
+JQQMMAoGCCsGAQUFBwMBMA0GCSqGSIb3DQEBCwUAA4IBAQA/lIr8QxUfK0dWm3vt
+1hLaL9QjmQ/m2o2QMQcUIYGUtzur6AL3FcVOjtwW/CL4jzRFNm4vErIIfl4DTuk+
+YI/hTZEVjnhIUf7HkG7xjNMZMkwSf3nsCO54nnZuPT1XaG/qnHzEtEN2KEMCK9xK
+U2g5kDIkJRAKFA50ZxPF2mgojpaFJGR81Pf9d0ayHWkqRmlKJJMkZKknj/Vk41jL
+KfIJk3djTEKBE2JhypxwYQC0ubxSjCCpvJ1ShmvGXFTmvoCGF6ow4KVtdtQNqFyV
+M90/hh5rW1UKVCqb4snx16SpRvC1r03qQL2OVJEv1AJ5iG2kROct3ZJG80Bj8lcM
+GsN1
+-----END CERTIFICATE-----`;
+
+const MTLS_SERVER_KEY = `-----BEGIN PRIVATE KEY-----
+MIIEuwIBADANBgkqhkiG9w0BAQEFAASCBKUwggShAgEAAoIBAQDYOExp8HptrwC1
+dH2gJgIpkpIEkiZkDMt12YmvoMg3rFZ1wvMbUPBSFbm7E2uIgFxVsBTK0rvkfSqV
+g+8t/mhjoe4281wTppresZcHXutuIlviFZkyJYTRsvgKRCPUcKHKgXhk21Ih69lg
+oVNGhDlDUK4We2YhWcA5jiFZxNNUYV1EyHHqMTQqw2VRO+oEse7nUwr2Dbl0rQjq
+qbx6T+W/cPB6o44ek+u2M2+q1DmG9D42BVt1YKap9LPU5Y6bZAAaZtYt4Qr6Yqco
+5KTwB2l1/bK7Bqqbf/OVuR6OHkKN9duvnciQWim/+y90IV3ffwUE+NU0mQvW0Ddj
+6wwlJS41AgMBAAECgf9kVY0gEFqRC1jaT4uH1tWSxoKTBSeol0dehby2AxqIuzA1
+UmqJMQvIUVg15hjAXBYfxHjKSJc5pJW7TAO3Qq5/u/CDPerIBRlYvadpVaiBp00e
+6E+dNZGsvZ/zr0JOQSR1znvEIwIuUslMqwRoRhY1N/szxQPT9hIJAFn5jigOeUWa
+Iz/2xzwil1uASPAB/evgtMy9XzN2oD/DW2dtAW5fTaI6ssnyRIzFlOyrwYitnIS4
+Prbiyrd6YSvMd68oBrAz7iA51qqAOVjIHS+hIvZX5QvXU2DqJpR7Xd7QJAAZEtlY
+f8Lw9NIWtj7rTyTiUlgCcWH/ESVX0om81Q/cPJkCgYEA7bxJGYojeRjRpWopY1s9
+T4W1RTNAXbKMmbTJ3IU3Be+B4/LWrQGAYb1jaTBdLvUlZn2Pvy+5ddxNrgm7P+e6
+7L+skAm7QykhEkNYtFALhP7n1r/u7l6SbtyXemLeEjeePI94k02yMAKXsCY8eyEZ
+Zlp5VIU3OWf6Y+dEUdWzggkCgYEA6NTZx+uf/JdjV5RjIGevcvJcTNtDa+I8exsZ
+v2pL+JzWAlJ74dSEojpac1jrQwjNMc80Xm02a+yLhPG0dTlnGKPjV65jCb4ySVBN
+RUU4kpIifP884DUgXha+DDMQM73EnE/VPk2AFUP0brZwPADVexS/NUtVXo13BN9s
+JJ105c0CgYBF5fdEOBZn84EododGvDvRlsmOWBxTsDygsMQtP0nHR/1TzUGLSoa5
+thp1gg/Tz6Y4dTB/kQOhgK2iPyA8EOEn3M9a5lGV1JDxsrVxBpvsdZoqzPHuSgYZ
+7GfpRwpuJsYynihgfxamAQ0icIuV1EyIiI9l52kuSsEXAJdYzFFkKQKBgBb6itPU
+SWHgfwlxt6bHFOW/TaS4LxtCpL1xm0Ts9LqAoA5ynY9YLg7ku3CO4gknoTi9Pmnj
+VW+pVMu2Hx1CoQ4pfpJ0v4mCn+vkZPvlLQQqMAUuG4/1LlCa5f7GO18f53uV1XHk
+rDNtFX6nusPxQSB4l7ZmzPIb/BcbBc1HTPYxAoGBAL+rfqH4jpB3arWsU2ct25Io
+l7sXmny90RnKNPihBBFF0hyq7d0jbj4ULIHX3K+n2TLT447hbBphEU+68bn9Tah4
+yXOV1BFEitaUyVRM9oXZ2499HgDd0lWW2FY21Owjr3NCn6f36ndrcT3uIIWSRi4K
+TGupx2/EVSFbW7w5fWgO
+-----END PRIVATE KEY-----`;
+
+const MTLS_CLIENT_CERT = `-----BEGIN CERTIFICATE-----
+MIIC7zCCAdegAwIBAgIUPKDGqSjaQvX3z4rWelh4sKTwxNcwDQYJKoZIhvcNAQEL
+BQAwIDEeMBwGA1UEAwwVSFRLIGdSUEMgbVRMUyBUZXN0IENBMB4XDTI2MTIyNjIw
+MTMyOFoXDTM2MTIyMzIwMTMyOFowGjEYMBYGA1UEAwwPaHRrLWdycGMtY2xpZW50
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjDSFymwyFVpinrfvyjc7
+fafCgRZd1byAQ6Kv2DoRYRSUM5mZaTjLBe4+dc5H80SjWgLbRn+gcjUsVZVJiuys
+49PddVRhVwvVtqLx2+Ht3JRqBJMpyUvuO7uehrIJROkJfNet+UaBKM7qeo8fEYeG
+3uSUOiY4uJMDnl3HnJlznJ/GL134JzuDKnHvIY74eWum1VqBvW3Nr05GQMgWSdZG
+5YFMm1/q9eFVkPzgviKB6AZEYIQPxqO3rLTTPTQFNSH6gCrnvVHKg5ZzmxOIJAvZ
+uBSD7iVYD2CXFMmhAuDKKRU13x1V4PW7gqBMPHQtCESFJmIp9t2GHBvZ1YGYF1wr
+SwIDAQABoycwJTAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwIw
+DQYJKoZIhvcNAQELBQADggEBACCsepqM39/gS85YXRv0REcEusu7VWW3U95232v9
+BQRSS5vJEDGFWfMpjHM7kj8CF2gwnckekgHxbqYHZdEpohopSQOOFGpqAKl7nQLx
+ACs6e6aNpddZD3086G1F5C4CeTPBhWwA1pFrQ0WTjcKJA75a4nlBcIUqbom3Fhqf
+jzhLIYWinZM0WcPmU8CFqr8Hzn9e5V1RTNBBpuY+e4WRjVBQb9pzvw3WosneAF9+
+rBAnxpdaaBAKRwL8sTv0IzAOQHLixClYSiWBpPDZdlrPjf4XuxPHmQRdM7gJO+Aj
+K2UxhgjhbDXI1Xu71KIemIcCLn04qTZAmSol9haYojXF870=
+-----END CERTIFICATE-----`;
+
+const MTLS_CLIENT_KEY = `-----BEGIN PRIVATE KEY-----
+MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQCMNIXKbDIVWmKe
+t+/KNzt9p8KBFl3VvIBDoq/YOhFhFJQzmZlpOMsF7j51zkfzRKNaAttGf6ByNSxV
+lUmK7Kzj0911VGFXC9W2ovHb4e3clGoEkynJS+47u56GsglE6Ql81635RoEozup6
+jx8Rh4be5JQ6Jji4kwOeXcecmXOcn8YvXfgnO4Mqce8hjvh5a6bVWoG9bc2vTkZA
+yBZJ1kblgUybX+r14VWQ/OC+IoHoBkRghA/Go7estNM9NAU1IfqAKue9UcqDlnOb
+E4gkC9m4FIPuJVgPYJcUyaEC4MopFTXfHVXg9buCoEw8dC0IRIUmYin23YYcG9nV
+gZgXXCtLAgMBAAECggEABBbeFh7cwRmvSbDUuiGtRwd3GVvFJeBHH3Hlzhk3e4zl
+m7Gts094QHaH9Nis6ZAFcbEmoyJC1EHvxplBmV841bZOvcbVxfuu4pJTGpY24Vmk
+0/hU3i2sR6q7v3L+6Tcg0zbZOK2RQ9bxKNz2y4SX7vVcy2tk+SE0mFBk65DgOd+2
+EVlztNRjY2Gc+2pLAvbYaS4EhRwqAETJQF01s7Zs1rTwZLNhxGAA0YpIFJaV0hMU
+pZWp0uAjPH60/QoHqNJgT9Ba2T9IkDiRjqdMi2WLTpfoLt21mEAH4/etmMFW6CP7
+SkKAvdTNuIQIyDt/C9VuLcSjjzS/hPxEGlMRoy78HQKBgQDExBZ5GE+cQdebsvMT
+HgiZ1bXlGGZ1ctSUNmZUHLd2NyAx0J9VE7T6RNnC9ELildFMEYCyhhdWpHwP3KCe
+nsObJGgDWWOF/9Kji7C0yfUoM/aY9cPPmRQyzGwMRFt9ZnTpfzc08G6aBzRYNp4j
+AV9Md1jpUCPKVJFHFOoeegRzlwKBgQC2aYkc2kabmyBWX+g+YitarCZK7rr96Xg4
+Nurj3n0XpPef1DlkKZYzC/kdRTKI7x1eigh3OobfgffgztyQl9ZJGeoLNx1eOlsL
+j4F32qVdUzSDrTIg4CZ4xgvPetRckPRYqdqcX/LM7pBogL463aY1G6y7jKK8JmPK
+L4bObE8sbQKBgQCqgRjQOmbSCqQhAYJtMHtXgr8qFGjEoYrgG/u0K2Y3BDHbuOI4
+wOj0bbEdpLhIzHYfKpORH20d4U64GAD/MqhhybxwGoeJWFNY8PVg1Biii9TGW0Eg
+pY/BLS77ukhlc+EfbOOT9jyBMHkFb968irXf9xOOqak57Oou5EqzuhwdZQKBgQCB
+aWgUJytWs/yCKvKaZ404e8+C89GH2D4pK5UDatI2lxvysV6yF+rudj0bLf+HNJUS
+gD03UTdklFFmlXvXvVESdacco9JbCm2TSxFgFaeiCSjFjnd06XGB14eDgDHvJguk
+Z4Sn0k5wY4PiEAxluOB05xhpyoGdmGLNi2BJTH/zFQKBgQCDlusk1Z94cTwfkTSa
+nsWtAQiN+zICPik4ZVOzcOQZQwS4gBvY0tdsDR+wcWqOqNcQFOVvAECeaA2yP8q6
+n3pAMKig8JWr7NcAllBE4jTM2MBfKEFLAU9YWeU2lRccUB/HN4Eu6D0xBkvPPQpu
+lCyHk6m7cQyxOeHceO9Ej+oIYg==
 -----END PRIVATE KEY-----`;

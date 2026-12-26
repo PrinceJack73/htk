@@ -1656,6 +1656,7 @@ async fn fetch(
                 &sender,
                 h2_upstream::H2Request {
                     method,
+                    tls,
                     host,
                     port,
                     path,
@@ -1698,6 +1699,7 @@ async fn fetch(
                     &sender,
                     h2_upstream::H2Request {
                         method,
+                        tls,
                         host,
                         port,
                         path,

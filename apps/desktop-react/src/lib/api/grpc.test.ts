@@ -209,4 +209,134 @@ describe('gRPC parity helpers', () => {
       },
     ]);
   });
+
+  it('builds h2c, grpc-web and grpc-web-text request documents with TLS verification', async () => {
+    const schema = parseProtoSchema(
+      'syntax = "proto3"; package demo; message Ping { string text = 1; }',
+    );
+    const h2c = JSON.parse(
+      await buildGrpcStreamDocument({
+        schema,
+        messageName: 'demo.Ping',
+        url: 'http://localhost:50051/demo.Pinger/Send',
+        messageJson: '{"text":"hi"}',
+        metadata: { authorization: 'Bearer token' },
+        transport: 'h2c',
+        verifyTls: false,
+      }),
+    );
+    expect(h2c.headers).toContainEqual({
+      name: 'content-type',
+      value: 'application/grpc+proto',
+    });
+    expect(h2c.headers).toContainEqual({ name: 'te', value: 'trailers' });
+    expect(h2c.headers.some((header: any) => header.name === 'x-grpc-web')).toBe(false);
+    expect(h2c.settings).toMatchObject({
+      http_version: 'h2c',
+      verify_tls: false,
+      grpc_protocol: 'grpc',
+      follow_redirects: false,
+    });
+
+    const web = JSON.parse(
+      await buildGrpcStreamDocument({
+        schema,
+        messageName: 'demo.Ping',
+        url: 'https://grpc.test/demo.Pinger/Watch',
+        messageJson: '{"text":"stream"}',
+        metadata: { 'x-trace': '1' },
+        transport: 'grpc-web',
+        verifyTls: true,
+      }),
+    );
+    expect(web.headers).toContainEqual({
+      name: 'content-type',
+      value: 'application/grpc-web+proto',
+    });
+    expect(web.headers).toContainEqual({ name: 'x-grpc-web', value: '1' });
+    expect(web.headers.some((header: any) => header.name === 'te')).toBe(false);
+    expect(web.settings).toMatchObject({
+      http_version: 'h1',
+      verify_tls: true,
+      grpc_protocol: 'grpc-web',
+    });
+    const webFrame = Buffer.from(web.body.base64, 'base64');
+    expect(webFrame[0]).toBe(0);
+    expect(webFrame.length).toBeGreaterThan(5);
+
+    const webText = JSON.parse(
+      await buildGrpcStreamDocument({
+        schema,
+        messageName: 'demo.Ping',
+        url: 'http://grpc.test/demo.Pinger/Watch',
+        messageJson: '{"text":"stream"}',
+        transport: 'grpc-web-text',
+      }),
+    );
+    expect(webText.headers).toContainEqual({
+      name: 'content-type',
+      value: 'application/grpc-web-text+proto',
+    });
+    expect(webText.settings).toMatchObject({
+      http_version: 'h1',
+      grpc_protocol: 'grpc-web-text',
+    });
+    // The document body stays binary-base64; the daemon owns wire base64 text.
+    expect(Buffer.from(webText.body.base64, 'base64')[0]).toBe(0);
+
+    await expect(
+      buildGrpcStreamDocument({
+        schema,
+        messageName: 'demo.Ping',
+        url: 'http://localhost:50051/demo.Pinger/Send',
+        messageJson: '{}',
+        transport: 'auto',
+      }),
+    ).rejects.toThrow(/Native gRPC requires an https/);
+
+    await expect(
+      buildGrpcStreamDocument({
+        schema,
+        messageName: 'demo.Ping',
+        url: 'https://localhost:50051/demo.Pinger/Send',
+        messageJson: '{}',
+        transport: 'h2c',
+      }),
+    ).rejects.toThrow(/h2c requires an http/);
+    await expect(
+      buildGrpcStreamDocument({
+        schema,
+        messageName: 'demo.Ping',
+        url: 'http://localhost:50051/demo.Pinger/Send',
+        messageJson: '{}',
+        transport: 'h3',
+      }),
+    ).rejects.toThrow(/HTTP\/3 requires an https/);
+
+    const bidiH2c = JSON.parse(
+      buildGrpcBidiOpenDocument({
+        url: 'http://localhost:50051/demo.Pinger/Chat',
+        transport: 'h2c',
+        verifyTls: false,
+      }),
+    );
+    expect(bidiH2c.settings).toMatchObject({
+      http_version: 'h2c',
+      verify_tls: false,
+      grpc_protocol: 'grpc',
+    });
+    expect(() =>
+      buildGrpcBidiOpenDocument({
+        url: 'http://localhost:50051/demo.Pinger/Chat',
+        transport: 'grpc-web',
+      }),
+    ).toThrow(/gRPC-Web supports unary/);
+    expect(() =>
+      buildGrpcBidiOpenDocument({
+        url: 'http://localhost:50051/demo.Pinger/Chat',
+        transport: 'grpc-web-text',
+      }),
+    ).toThrow(/gRPC-Web supports unary/);
+  });
+
 });

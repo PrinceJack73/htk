@@ -14,7 +14,7 @@
 //! toggle is future work.)
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     io::Read as _,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -231,20 +231,40 @@ impl ApiClient {
                     }
                 }
             } else {
+                let effective_version = if spec.settings.grpc_protocol.is_grpc_web() {
+                    "h1"
+                } else {
+                    spec.settings.http_version.as_str()
+                };
                 match tokio::time::timeout(
                     remaining,
                     self.send_once(
                         &hop,
                         &headers,
                         spec.settings.timeout(),
-                        &spec.settings.http_version,
+                        effective_version,
                         spec.settings.verify_tls,
                         &mut timings,
                     ),
                 )
                 .await
                 {
-                    Ok(Ok(sent)) => sent,
+                    Ok(Ok(sent)) => match decode_grpc_web_sent(
+                        sent,
+                        spec.settings.grpc_protocol,
+                    ) {
+                        Ok(decoded) => decoded,
+                        Err(error) => {
+                            return self.failure(
+                                hop.url,
+                                redirects,
+                                started,
+                                redirect_set_cookies,
+                                timings,
+                                error,
+                            );
+                        }
+                    },
                     Ok(Err(error)) => {
                         return self.failure(
                             hop.url,
@@ -513,14 +533,8 @@ impl ApiClient {
             }
 
             let target = split_target(&hop.url)?;
-            if !target.tls {
-                bail!(
-                    "streaming responses require an https:// URL (got {})",
-                    hop.url
-                );
-            }
             let headers = self.hop_headers(spec, &hop);
-            let pending = self
+            let mut pending = self
                 .open_stream_hop(
                     &hop,
                     &headers,
@@ -530,6 +544,18 @@ impl ApiClient {
                     mode,
                 )
                 .await?;
+            if spec.settings.grpc_protocol.is_grpc_web()
+                && redirect_location_for(pending.status, &pending.headers).is_none()
+            {
+                let response_text = proxy::header(&pending.headers, "content-type")
+                    .is_some_and(|value| value.to_ascii_lowercase().contains("grpc-web-text"));
+                let text = spec.settings.grpc_protocol == GrpcProtocol::GrpcWebText
+                    || response_text;
+                pending.body = ApiStreamBody::GrpcWeb(Box::new(GrpcWebBody::new(
+                    pending.body,
+                    text,
+                )));
+            }
 
             // Record cookies from every response head, including redirects, so
             // the next hop sees the new origin's cookie scope.
@@ -606,6 +632,12 @@ impl ApiClient {
     /// [`Self::follow_bidi_redirect`], which only replays when
     /// [`ApiBidiHead::request_data_sent`] is false.
     pub async fn send_bidi(&self, spec: &RequestSpec) -> Result<ApiBidiHead> {
+        if spec.settings.grpc_protocol.is_grpc_web() {
+            bail!(
+                "gRPC-Web supports unary and server-streaming calls over HTTP/1.1; \
+                 client-streaming and bidirectional calls require native gRPC"
+            );
+        }
         let target = split_target(&spec.url)?;
         let mode = streaming_preconditions(spec, &target, "bidirectional streaming requests")?;
         self.open_bidi_hop(spec, Hop::from_spec(spec), 0, mode)
@@ -663,7 +695,8 @@ impl ApiClient {
         if hop.follow(status, location).is_none() {
             bail!("cannot follow redirect to {location:?} from {current}: not a usable HTTP URL");
         }
-        let mode = streaming_mode(spec)?;
+        let target = split_target(&hop.url)?;
+        let mode = streaming_mode(spec, &target)?;
         let next = self
             .open_bidi_hop(spec, hop, redirect_count.saturating_add(1), mode)
             .await?;
@@ -713,6 +746,10 @@ impl ApiClient {
         mode: StreamingMode,
     ) -> Result<ApiStreamResponseHead> {
         match mode {
+            StreamingMode::H1 => {
+                self.open_h1_stream_hop(hop, headers, target, timeout, verify_tls)
+                    .await
+            }
             StreamingMode::H2 => {
                 self.open_h2_stream_hop(hop, headers, target, timeout, verify_tls)
                     .await
@@ -774,18 +811,28 @@ impl ApiClient {
         let pending = match pending {
             Some(response) => response,
             None => {
-                let negotiated = tokio::time::timeout(
-                    timeout,
-                    proxy::connect_negotiated(
-                        &target.host,
-                        target.port,
-                        target.tls,
-                        true,
-                        &tls_config,
-                    ),
-                )
-                .await
-                .map_err(|_| anyhow!("upstream connect timed out"))??;
+                let negotiated = if target.tls {
+                    tokio::time::timeout(
+                        timeout,
+                        proxy::connect_negotiated(
+                            &target.host,
+                            target.port,
+                            target.tls,
+                            true,
+                            &tls_config,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| anyhow!("upstream connect timed out"))??
+                } else {
+                    let (sender, _timings) = tokio::time::timeout(
+                        timeout,
+                        proxy::connect_h2c_timed(&target.host, target.port),
+                    )
+                    .await
+                    .map_err(|_| anyhow!("upstream connect timed out"))??;
+                    Negotiated::H2(sender)
+                };
                 match negotiated {
                     Negotiated::H2(sender) => {
                         self.pool.put_h2(key, sender.clone());
@@ -877,6 +924,60 @@ impl ApiClient {
         Ok(None)
     }
 
+    /// Open one server-streaming request hop over HTTP/1.1 (gRPC-Web).
+    async fn open_h1_stream_hop(
+        &self,
+        hop: &Hop,
+        headers: &[(String, String)],
+        target: &Target,
+        timeout: Duration,
+        verify_tls: bool,
+    ) -> Result<ApiStreamResponseHead> {
+        let tls_config = Arc::new(self.tls_config(&[b"http/1.1"], verify_tls)?);
+        let (negotiated, _timings) = tokio::time::timeout(
+            timeout,
+            proxy::connect_negotiated_timed(
+                &target.host,
+                target.port,
+                target.tls,
+                false,
+                &tls_config,
+            ),
+        )
+        .await
+        .map_err(|_| anyhow!("upstream connect timed out"))??;
+        let Negotiated::H1(mut upstream) = negotiated else {
+            bail!(
+                "origin {}:{} did not negotiate HTTP/1.1",
+                target.host,
+                target.port
+            );
+        };
+        let head = build_h1_head(hop, headers, target);
+        tokio::time::timeout(timeout, async {
+            upstream.write_all(head.as_bytes()).await?;
+            if !hop.body.is_empty() {
+                upstream.write_all(&hop.body).await?;
+            }
+            upstream.flush().await
+        })
+        .await
+        .map_err(|_| anyhow!("upstream write timed out"))?
+        .context("write upstream request")?;
+
+        let mut reader = FramedReader::new(upstream, Vec::new());
+        let (status, response_headers) = tokio::time::timeout(timeout, read_h1_head(&mut reader))
+            .await
+            .map_err(|_| anyhow!("upstream response timed out"))??;
+        let body = H1Body::new(reader, &hop.method, status, &response_headers);
+        Ok(ApiStreamResponseHead {
+            status,
+            headers: response_headers,
+            body: ApiStreamBody::H1(Box::new(body)),
+            protocol: StreamProtocol::H1,
+        })
+    }
+
     /// Open one bidi request hop on the selected transport.
     async fn open_bidi_hop(
         &self,
@@ -886,12 +987,6 @@ impl ApiClient {
         mode: StreamingMode,
     ) -> Result<ApiBidiHead> {
         let target = split_target(&hop.url)?;
-        if !target.tls {
-            bail!(
-                "bidirectional streaming requests require an https:// URL (got {})",
-                hop.url
-            );
-        }
         match mode {
             StreamingMode::H2 => self.open_h2_bidi_hop(spec, &hop, redirect_count).await,
             StreamingMode::H3 => self
@@ -909,6 +1004,7 @@ impl ApiClient {
                 Some(head) => Ok(head),
                 None => self.open_h2_bidi_hop(spec, &hop, redirect_count).await,
             },
+            StreamingMode::H1 => bail!("bidirectional streaming requires HTTP/2 or HTTP/3"),
         }
     }
 
@@ -944,18 +1040,28 @@ impl ApiClient {
         let mut request = match request {
             Some(request) => request,
             None => {
-                let negotiated = tokio::time::timeout(
-                    timeout,
-                    proxy::connect_negotiated(
-                        &target.host,
-                        target.port,
-                        target.tls,
-                        true,
-                        &tls_config,
-                    ),
-                )
-                .await
-                .map_err(|_| anyhow!("upstream connect timed out"))??;
+                let negotiated = if target.tls {
+                    tokio::time::timeout(
+                        timeout,
+                        proxy::connect_negotiated(
+                            &target.host,
+                            target.port,
+                            target.tls,
+                            true,
+                            &tls_config,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| anyhow!("upstream connect timed out"))??
+                } else {
+                    let (sender, _timings) = tokio::time::timeout(
+                        timeout,
+                        proxy::connect_h2c_timed(&target.host, target.port),
+                    )
+                    .await
+                    .map_err(|_| anyhow!("upstream connect timed out"))??;
+                    Negotiated::H2(sender)
+                };
                 match negotiated {
                     Negotiated::H2(sender) => {
                         self.pool.put_h2(key, sender.clone());
@@ -1071,6 +1177,7 @@ impl ApiClient {
         h2_upstream::send_request_streaming(
             sender,
             &hop.method,
+            target.tls,
             &target.host,
             target.port,
             &target.path,
@@ -1091,9 +1198,6 @@ impl ApiClient {
         timings: &mut ApiTimings,
     ) -> Result<SentResponse> {
         let target = split_target(&hop.url)?;
-        if !target.tls && matches!(http_version, "h2" | "h3") {
-            bail!("{http_version} requires an https:// URL");
-        }
 
         match http_version {
             "h1" => {
@@ -1109,6 +1213,22 @@ impl ApiClient {
                 .await
             }
             "h2" => {
+                // HTTPS negotiates h2 via ALPN; plaintext uses prior-knowledge h2c.
+                self.send_tcp(
+                    hop,
+                    headers,
+                    &target,
+                    timeout,
+                    TimeoutTarget::H2,
+                    verify_tls,
+                    timings,
+                )
+                .await
+            }
+            "h2c" => {
+                if target.tls {
+                    bail!("http_version \"h2c\" requires an http:// URL");
+                }
                 self.send_tcp(
                     hop,
                     headers,
@@ -1121,6 +1241,9 @@ impl ApiClient {
                 .await
             }
             "h3" => {
+                if !target.tls {
+                    bail!("http_version \"h3\" requires an https:// URL");
+                }
                 let Some(response) = self
                     .try_h3(hop, headers, &target, timeout, verify_tls, timings)
                     .await?
@@ -1174,7 +1297,13 @@ impl ApiClient {
             host: target.host.clone(),
             port: target.port,
         };
-        let allow_h2 = matches!(mode, TimeoutTarget::Auto | TimeoutTarget::H2);
+        // Plaintext HTTP only uses h2 for explicit h2/h2c; `auto` keeps h1
+        // unless TLS ALPN offers h2. HTTPS negotiates h2 via ALPN.
+        let allow_h2 = match mode {
+            TimeoutTarget::H1 => false,
+            TimeoutTarget::H2 => true,
+            TimeoutTarget::Auto => target.tls,
+        };
         let alpn: &[&[u8]] = if allow_h2 {
             &[b"h2", b"http/1.1"]
         } else {
@@ -1184,7 +1313,7 @@ impl ApiClient {
         let tls_config = Arc::new(self.tls_config(alpn, verify_tls)?);
         timings.socket_ms += elapsed_ms(setup_started);
 
-        if target.tls && allow_h2 {
+        if allow_h2 {
             let pool_started = Instant::now();
             let pooled = self.pool.h2(&key);
             timings.socket_ms += elapsed_ms(pool_started);
@@ -1202,18 +1331,28 @@ impl ApiClient {
             }
         }
 
-        let (negotiated, connect_timings) = tokio::time::timeout(
-            timeout,
-            proxy::connect_negotiated_timed(
-                &target.host,
-                target.port,
-                target.tls,
-                allow_h2,
-                &tls_config,
-            ),
-        )
-        .await
-        .map_err(|_| anyhow!("upstream connect timed out"))??;
+        let (negotiated, connect_timings) = if allow_h2 && !target.tls {
+            let (sender, connect_timings) = tokio::time::timeout(
+                timeout,
+                proxy::connect_h2c_timed(&target.host, target.port),
+            )
+            .await
+            .map_err(|_| anyhow!("upstream connect timed out"))??;
+            (Negotiated::H2(sender), connect_timings)
+        } else {
+            tokio::time::timeout(
+                timeout,
+                proxy::connect_negotiated_timed(
+                    &target.host,
+                    target.port,
+                    target.tls,
+                    allow_h2,
+                    &tls_config,
+                ),
+            )
+            .await
+            .map_err(|_| anyhow!("upstream connect timed out"))??
+        };
         timings.add_connect(&connect_timings);
         self.remember_certificate(&key, &connect_timings);
 
@@ -1370,6 +1509,7 @@ impl ApiClient {
             sender,
             h2_upstream::H2Request {
                 method: &hop.method,
+                tls: target.tls,
                 host: &target.host,
                 port: target.port,
                 path: &target.path,
@@ -1735,6 +1875,51 @@ impl std::fmt::Debug for RequestAuth {
     }
 }
 
+/// Wire protocol used for gRPC calls sent through the generic API client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GrpcProtocol {
+    /// Native gRPC framing over HTTP/2 or HTTP/3.
+    #[default]
+    Grpc,
+    /// gRPC-Web binary framing over HTTP/1.1.
+    GrpcWeb,
+    /// gRPC-Web with base64-encoded body chunks over HTTP/1.1.
+    GrpcWebText,
+}
+
+impl GrpcProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Grpc => "grpc",
+            Self::GrpcWeb => "grpc-web",
+            Self::GrpcWebText => "grpc-web-text",
+        }
+    }
+
+    pub fn is_grpc_web(self) -> bool {
+        !matches!(self, Self::Grpc)
+    }
+
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Self::Grpc => "application/grpc+proto",
+            Self::GrpcWeb => "application/grpc-web+proto",
+            Self::GrpcWebText => "application/grpc-web-text+proto",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "grpc" => Ok(Self::Grpc),
+            "grpc-web" | "grpcweb" => Ok(Self::GrpcWeb),
+            "grpc-web-text" | "grpcwebtext" => Ok(Self::GrpcWebText),
+            other => bail!(
+                "grpc_protocol must be grpc, grpc-web or grpc-web-text (got {other:?})"
+            ),
+        }
+    }
+}
+
 /// Per-request execution settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestSettings {
@@ -1750,6 +1935,8 @@ pub struct RequestSettings {
     /// response `Set-Cookie` headers are still stored for a later applied
     /// session, but existing jar cookies are not attached.
     pub send_cookies: bool,
+    /// Native gRPC, gRPC-Web binary or gRPC-Web base64 text framing.
+    pub grpc_protocol: GrpcProtocol,
 }
 
 impl Default for RequestSettings {
@@ -1762,6 +1949,7 @@ impl Default for RequestSettings {
             verify_tls: true,
             cookies: true,
             send_cookies: true,
+            grpc_protocol: GrpcProtocol::Grpc,
         }
     }
 }
@@ -1833,6 +2021,7 @@ impl ApiResponse {
 /// Transport protocol used by a streaming API exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamProtocol {
+    H1,
     H2,
     H3,
 }
@@ -1840,6 +2029,7 @@ pub enum StreamProtocol {
 impl StreamProtocol {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::H1 => "http/1.1",
             Self::H2 => "h2",
             Self::H3 => "h3",
         }
@@ -1857,21 +2047,26 @@ impl std::fmt::Display for StreamProtocol {
 /// The daemon drives either variant without knowing which transport produced
 /// it: h2 flow-control capacity is released as each chunk is read.
 pub enum ApiStreamBody {
+    H1(Box<H1Body>),
     H2(Box<h2::RecvStream>),
     H3(Box<h3_upstream::H3ResponseBody>),
+    GrpcWeb(Box<GrpcWebBody>),
 }
 
 impl ApiStreamBody {
     pub fn protocol(&self) -> StreamProtocol {
         match self {
+            Self::H1(_) => StreamProtocol::H1,
             Self::H2(_) => StreamProtocol::H2,
             Self::H3(_) => StreamProtocol::H3,
+            Self::GrpcWeb(body) => body.inner.protocol(),
         }
     }
 
     /// Read the next DATA chunk. Returns `None` once the body ends.
     pub async fn next_chunk(&mut self, timeout: Duration) -> Result<Option<Bytes>> {
         match self {
+            Self::H1(body) => body.next_chunk(timeout).await,
             Self::H2(stream) => {
                 let frame = tokio::time::timeout(timeout, stream.data())
                     .await
@@ -1889,18 +2084,21 @@ impl ApiStreamBody {
             Self::H3(stream) => tokio::time::timeout(timeout, stream.recv_data())
                 .await
                 .map_err(|_| anyhow!("h3 response body timed out"))?,
+            Self::GrpcWeb(body) => body.next_chunk(timeout).await,
         }
     }
 
     /// Read the response trailer HEADERS block, if any.
     pub async fn trailers(&mut self, timeout: Duration) -> Result<Vec<(String, String)>> {
         match self {
+            Self::H1(body) => Ok(body.trailers()),
             Self::H2(stream) => tokio::time::timeout(timeout, h2_upstream::read_trailers(stream))
                 .await
                 .map_err(|_| anyhow!("h2 response trailers timed out"))?,
             Self::H3(stream) => tokio::time::timeout(timeout, stream.recv_trailers())
                 .await
                 .map_err(|_| anyhow!("h3 response trailers timed out"))?,
+            Self::GrpcWeb(body) => body.trailers(timeout).await,
         }
     }
 }
@@ -2051,6 +2249,8 @@ enum StreamingMode {
     Auto,
     H2,
     H3,
+    /// HTTP/1.1 streaming, used by gRPC-Web (binary or base64 text).
+    H1,
 }
 
 /// Shared transport restrictions for streaming requests.
@@ -2059,27 +2259,44 @@ fn streaming_preconditions(
     target: &Target,
     what: &str,
 ) -> Result<StreamingMode> {
-    if !target.tls {
-        bail!("{what} require an https:// URL (got {})", spec.url);
-    }
-    let mode = streaming_mode(spec)?;
     if matches!(spec.auth, RequestAuth::Digest { .. }) {
         bail!("digest authentication is not supported for {what}");
     }
     if matches!(spec.auth, RequestAuth::Ntlm { .. }) {
         bail!("NTLM authentication is not supported for {what}");
     }
+    if spec.settings.grpc_protocol.is_grpc_web() {
+        return Ok(StreamingMode::H1);
+    }
+    if !target.tls && spec.settings.http_version == "h3" {
+        bail!("{what} require an https:// URL for HTTP/3 (got {})", spec.url);
+    }
+    let mode = streaming_mode(spec, target)?;
+    if !target.tls && !matches!(mode, StreamingMode::H2) && spec.settings.http_version != "auto"
+    {
+        bail!("{what} require an https:// URL (got {})", spec.url);
+    }
     Ok(mode)
 }
 
-fn streaming_mode(spec: &RequestSpec) -> Result<StreamingMode> {
+fn streaming_mode(spec: &RequestSpec, target: &Target) -> Result<StreamingMode> {
     match spec.settings.http_version.as_str() {
-        "auto" => Ok(StreamingMode::Auto),
+        "auto" => Ok(if target.tls {
+            StreamingMode::Auto
+        } else {
+            StreamingMode::H2
+        }),
         "h2" => Ok(StreamingMode::H2),
+        "h2c" => {
+            if target.tls {
+                bail!("http_version \"h2c\" requires an http:// URL");
+            }
+            Ok(StreamingMode::H2)
+        }
         "h3" => Ok(StreamingMode::H3),
         other => bail!(
             "streaming requests require HTTP/2 or HTTP/3 (http_version is {other:?}); \
-             use \"h2\", \"h3\" or \"auto\""
+             use \"h2\", \"h2c\", \"h3\" or \"auto\""
         ),
     }
 }
@@ -2171,6 +2388,8 @@ struct RawSettings {
     cookies: Option<bool>,
     #[serde(alias = "sendCookies")]
     send_cookies: Option<bool>,
+    #[serde(alias = "grpcProtocol")]
+    grpc_protocol: Option<String>,
 }
 
 impl RequestSpec {
@@ -2338,8 +2557,31 @@ impl RequestSpec {
             .unwrap_or_else(|| "auto".to_string())
             .trim()
             .to_ascii_lowercase();
-        if !matches!(http_version.as_str(), "auto" | "h1" | "h2" | "h3") {
-            bail!("http_version must be auto, h1, h2 or h3 (got {http_version:?})");
+        if !matches!(http_version.as_str(), "auto" | "h1" | "h2" | "h2c" | "h3") {
+            bail!("http_version must be auto, h1, h2, h2c or h3 (got {http_version:?})");
+        }
+        let grpc_protocol = GrpcProtocol::parse(
+            settings.grpc_protocol.as_deref().unwrap_or("grpc"),
+        )?;
+        let mut headers = headers;
+        let mut body_bytes = body_bytes;
+        if grpc_protocol.is_grpc_web() {
+            set_header(
+                &mut headers,
+                "content-type",
+                grpc_protocol.content_type().to_string(),
+            );
+            if !has_header(&headers, "x-grpc-web") {
+                headers.push(("x-grpc-web".to_string(), "1".to_string()));
+            }
+            if !has_header(&headers, "x-user-agent") {
+                headers.push(("x-user-agent".to_string(), "grpc-web/htk".to_string()));
+            }
+            if grpc_protocol == GrpcProtocol::GrpcWebText {
+                body_bytes = base64::engine::general_purpose::STANDARD
+                    .encode(&body_bytes)
+                    .into_bytes();
+            }
         }
         Ok(Self {
             method,
@@ -2359,6 +2601,7 @@ impl RequestSpec {
                 verify_tls: settings.verify_tls.unwrap_or(true),
                 cookies: settings.cookies.unwrap_or(true),
                 send_cookies: settings.send_cookies.unwrap_or(true),
+                grpc_protocol,
             },
         })
     }
@@ -2956,14 +3199,10 @@ fn build_h1_head(hop: &Hop, headers: &[(String, String)], target: &Target) -> St
     out
 }
 
-async fn read_h1_response<U: AsyncRead + Unpin>(
+async fn read_h1_head<U: AsyncRead + Unpin>(
     reader: &mut FramedReader<U>,
-    method: &str,
-    cap: usize,
-    timings: &mut ApiTimings,
-    ttfb_started: Instant,
-) -> Result<SentResponse> {
-    let (status, headers) = loop {
+) -> Result<(u16, Vec<(String, String)>)> {
+    loop {
         let mut lines = Vec::new();
         loop {
             let line = reader
@@ -2996,8 +3235,18 @@ async fn read_h1_response<U: AsyncRead + Unpin>(
             .filter_map(|line| line.split_once(':'))
             .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
             .collect();
-        break (status, headers);
-    };
+        return Ok((status, headers));
+    }
+}
+
+async fn read_h1_response<U: AsyncRead + Unpin>(
+    reader: &mut FramedReader<U>,
+    method: &str,
+    cap: usize,
+    timings: &mut ApiTimings,
+    ttfb_started: Instant,
+) -> Result<SentResponse> {
+    let (status, headers) = read_h1_head(reader).await?;
 
     timings.ttfb_ms += elapsed_ms(ttfb_started);
     let download_started = Instant::now();
@@ -3134,6 +3383,419 @@ async fn read_h1_trailers<U: AsyncRead + Unpin>(
             trailers.push((name.trim().to_string(), value.trim().to_string()));
         }
     }
+}
+
+/// Streaming HTTP/1.1 response body, preserving chunk/close framing and
+/// reading trailers only after the final chunk.
+pub struct H1Body {
+    reader: FramedReader<Upstream>,
+    mode: H1BodyMode,
+    trailers: Option<Vec<(String, String)>>,
+    finished: bool,
+}
+
+enum H1BodyMode {
+    Empty,
+    Chunked {
+        remaining: usize,
+        need_crlf: bool,
+    },
+    ContentLength {
+        remaining: usize,
+    },
+    Close,
+}
+
+impl H1Body {
+    fn new(
+        reader: FramedReader<Upstream>,
+        method: &str,
+        status: u16,
+        headers: &[(String, String)],
+    ) -> Self {
+        let no_body = method.eq_ignore_ascii_case("HEAD")
+            || (100..200).contains(&status)
+            || status == 204
+            || status == 304;
+        let chunked = proxy::header(headers, "transfer-encoding")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+        let mode = if no_body {
+            H1BodyMode::Empty
+        } else if chunked {
+            H1BodyMode::Chunked {
+                remaining: 0,
+                need_crlf: false,
+            }
+        } else if let Some(length) =
+            proxy::header(headers, "content-length").and_then(|value| value.parse::<usize>().ok())
+        {
+            H1BodyMode::ContentLength { remaining: length }
+        } else {
+            H1BodyMode::Close
+        };
+        let finished = matches!(mode, H1BodyMode::Empty);
+        Self {
+            reader,
+            mode,
+            trailers: None,
+            finished,
+        }
+    }
+
+    async fn next_chunk(&mut self, timeout: Duration) -> Result<Option<Bytes>> {
+        if self.finished {
+            return Ok(None);
+        }
+        tokio::time::timeout(timeout, self.next_chunk_inner())
+            .await
+            .map_err(|_| anyhow!("http/1.1 response body timed out"))?
+    }
+
+    async fn next_chunk_inner(&mut self) -> Result<Option<Bytes>> {
+        loop {
+            match &mut self.mode {
+                H1BodyMode::Empty => {
+                    self.finished = true;
+                    return Ok(None);
+                }
+                H1BodyMode::ContentLength { remaining } => {
+                    if *remaining == 0 {
+                        self.finished = true;
+                        return Ok(None);
+                    }
+                    let take = (*remaining).min(16 * 1024);
+                    let chunk = self
+                        .reader
+                        .read_some(take)
+                        .await
+                        .context("read response body")?;
+                    if chunk.is_empty() {
+                        bail!("upstream closed before Content-Length was satisfied");
+                    }
+                    *remaining -= chunk.len();
+                    return Ok(Some(Bytes::from(chunk)));
+                }
+                H1BodyMode::Close => {
+                    let chunk = self
+                        .reader
+                        .read_some(16 * 1024)
+                        .await
+                        .context("read response body")?;
+                    if chunk.is_empty() {
+                        self.finished = true;
+                        return Ok(None);
+                    }
+                    return Ok(Some(Bytes::from(chunk)));
+                }
+                H1BodyMode::Chunked {
+                    remaining,
+                    need_crlf,
+                } => {
+                    if *remaining > 0 {
+                        let take = (*remaining).min(16 * 1024);
+                        let chunk = self
+                            .reader
+                            .read_some(take)
+                            .await
+                            .context("read chunked response body")?;
+                        if chunk.is_empty() {
+                            bail!("upstream closed inside a chunked response body");
+                        }
+                        *remaining -= chunk.len();
+                        if *remaining == 0 {
+                            *need_crlf = true;
+                        }
+                        return Ok(Some(Bytes::from(chunk)));
+                    }
+                    if *need_crlf {
+                        let terminator = self
+                            .reader
+                            .read_exact_vec(2)
+                            .await
+                            .context("read chunk terminator")?;
+                        if terminator != b"\r\n" {
+                            bail!("malformed chunk terminator");
+                        }
+                        *need_crlf = false;
+                    }
+                    let line = self
+                        .reader
+                        .read_line()
+                        .await
+                        .context("read chunked response size")?;
+                    let line = String::from_utf8_lossy(&line);
+                    let size_text = line.trim().split(';').next().unwrap_or("").trim();
+                    let size = usize::from_str_radix(size_text, 16)
+                        .with_context(|| format!("invalid chunk size {size_text:?}"))?;
+                    if size == 0 {
+                        self.trailers = Some(read_h1_trailers(&mut self.reader).await?);
+                        self.finished = true;
+                        return Ok(None);
+                    }
+                    *remaining = size;
+                }
+            }
+        }
+    }
+
+    fn trailers(&mut self) -> Vec<(String, String)> {
+        self.trailers.take().unwrap_or_default()
+    }
+}
+
+struct Base64StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Base64StreamDecoder {
+    fn new() -> Self {
+        Self { pending: Vec::new() }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<u8>> {
+        for &byte in bytes {
+            if byte.is_ascii_whitespace() {
+                continue;
+            }
+            if byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/' || byte == b'=' {
+                self.pending.push(byte);
+            } else {
+                bail!("invalid base64 character 0x{byte:02x} in grpc-web-text response");
+            }
+        }
+        let mut out = Vec::new();
+        while self.pending.len() >= 4 {
+            let group: Vec<u8> = self.pending.drain(..4).collect();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&group)
+                .map_err(|error| anyhow!("invalid grpc-web-text base64: {error}"))?;
+            out.extend_from_slice(&decoded);
+        }
+        Ok(out)
+    }
+
+    fn finish(&mut self) -> Result<Vec<u8>> {
+        if self.pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.pending.len() == 1 || self.pending.len() > 3 {
+            bail!("truncated base64 data in grpc-web-text response");
+        }
+        while self.pending.len() % 4 != 0 {
+            self.pending.push(b'=');
+        }
+        let group = std::mem::take(&mut self.pending);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&group)
+            .map_err(|error| anyhow!("invalid grpc-web-text base64: {error}"))?;
+        Ok(decoded)
+    }
+}
+
+fn parse_grpc_web_trailer_block(payload: &[u8]) -> Vec<(String, String)> {
+    String::from_utf8_lossy(payload)
+        .split(['\r', '\n'])
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        .filter(|(name, _)| !name.is_empty())
+        .collect()
+}
+
+fn merge_trailers(
+    mut base: Vec<(String, String)>,
+    extra: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    base.extend(extra);
+    base
+}
+
+/// Streaming gRPC-Web body decoder. Converts base64 text (when enabled) and
+/// gRPC-Web frames into ordinary gRPC DATA chunks plus a merged trailers list,
+/// so the workspace renders gRPC-Web and native gRPC identically.
+pub struct GrpcWebBody {
+    inner: Box<ApiStreamBody>,
+    text: bool,
+    decoder: Base64StreamDecoder,
+    buffer: Vec<u8>,
+    queued: VecDeque<Bytes>,
+    trailer_headers: Vec<(String, String)>,
+    transport_trailers: Option<Vec<(String, String)>>,
+    eof: bool,
+    finished: bool,
+}
+
+impl GrpcWebBody {
+    pub fn new(inner: ApiStreamBody, text: bool) -> Self {
+        Self {
+            inner: Box::new(inner),
+            text,
+            decoder: Base64StreamDecoder::new(),
+            buffer: Vec::new(),
+            queued: VecDeque::new(),
+            trailer_headers: Vec::new(),
+            transport_trailers: None,
+            eof: false,
+            finished: false,
+        }
+    }
+
+    fn parse_frames(&mut self) -> Result<()> {
+        while self.buffer.len() >= 5 {
+            let flag = self.buffer[0];
+            let length = u32::from_be_bytes([
+                self.buffer[1],
+                self.buffer[2],
+                self.buffer[3],
+                self.buffer[4],
+            ]) as usize;
+            if length > MAX_RESPONSE_BYTES {
+                bail!("grpc-web frame length {length} exceeds the response limit");
+            }
+            let total = 5 + length;
+            if self.buffer.len() < total {
+                break;
+            }
+            let frame: Vec<u8> = self.buffer.drain(..total).collect();
+            if flag & 0x80 != 0 {
+                if flag != 0x80 {
+                    bail!("unsupported grpc-web trailer frame flags 0x{flag:02x}");
+                }
+                self.trailer_headers
+                    .extend(parse_grpc_web_trailer_block(&frame[5..]));
+            } else if flag == 0 || flag == 1 {
+                self.queued.push_back(Bytes::from(frame));
+            } else {
+                bail!("invalid grpc-web frame flag 0x{flag:02x}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn next_chunk(&mut self, timeout: Duration) -> Result<Option<Bytes>> {
+        if let Some(chunk) = self.queued.pop_front() {
+            return Ok(Some(chunk));
+        }
+        if self.finished {
+            return Ok(None);
+        }
+        loop {
+            self.parse_frames()?;
+            if let Some(chunk) = self.queued.pop_front() {
+                return Ok(Some(chunk));
+            }
+            if self.eof {
+                if self.text {
+                    let tail = self.decoder.finish()?;
+                    if !tail.is_empty() {
+                        self.buffer.extend_from_slice(&tail);
+                        self.parse_frames()?;
+                        if let Some(chunk) = self.queued.pop_front() {
+                            return Ok(Some(chunk));
+                        }
+                    }
+                }
+                if !self.buffer.is_empty() {
+                    bail!(
+                        "grpc-web response ended with {} bytes of an incomplete frame",
+                        self.buffer.len()
+                    );
+                }
+                self.finished = true;
+                return Ok(None);
+            }
+            match Box::pin(self.inner.next_chunk(timeout)).await? {
+                Some(chunk) => {
+                    let decoded = if self.text {
+                        self.decoder.push(&chunk)?
+                    } else {
+                        chunk.to_vec()
+                    };
+                    if !decoded.is_empty() {
+                        self.buffer.extend_from_slice(&decoded);
+                    }
+                }
+                None => self.eof = true,
+            }
+        }
+    }
+
+    async fn trailers(&mut self, timeout: Duration) -> Result<Vec<(String, String)>> {
+        if self.transport_trailers.is_none() {
+            self.transport_trailers =
+                Some(Box::pin(self.inner.trailers(timeout)).await?);
+        }
+        Ok(merge_trailers(
+            self.transport_trailers.take().unwrap_or_default(),
+            std::mem::take(&mut self.trailer_headers),
+        ))
+    }
+}
+
+/// Decode a buffered gRPC-Web unary response into native gRPC wire frames and
+/// merged trailers. Non-gRPC-Web response bodies are left untouched.
+fn decode_grpc_web_sent(
+    sent: SentResponse,
+    protocol: GrpcProtocol,
+) -> Result<SentResponse> {
+    if !protocol.is_grpc_web() {
+        return Ok(sent);
+    }
+    let content_type = proxy::header(&sent.headers, "content-type")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !sent.body.is_empty() && !content_type.contains("application/grpc-web") {
+        // A non-gRPC-Web response (for example an HTTP error page) stays as-is
+        // so the UI can display its status and body.
+        return Ok(sent);
+    }
+    let text = protocol == GrpcProtocol::GrpcWebText
+        || content_type.contains("grpc-web-text");
+    let mut decoder = Base64StreamDecoder::new();
+    let decoded = if text {
+        let mut bytes = decoder.push(&sent.body)?;
+        bytes.extend_from_slice(&decoder.finish()?);
+        bytes
+    } else {
+        sent.body
+    };
+    let mut offset = 0usize;
+    let mut body = Vec::new();
+    let mut frame_trailers = Vec::new();
+    while offset < decoded.len() {
+        if decoded.len() - offset < 5 {
+            bail!("grpc-web response ended with an incomplete frame header");
+        }
+        let flag = decoded[offset];
+        let length = u32::from_be_bytes([
+            decoded[offset + 1],
+            decoded[offset + 2],
+            decoded[offset + 3],
+            decoded[offset + 4],
+        ]) as usize;
+        if length > MAX_RESPONSE_BYTES {
+            bail!("grpc-web frame length {length} exceeds the response limit");
+        }
+        let end = offset + 5 + length;
+        if end > decoded.len() {
+            bail!("grpc-web response ended with an incomplete frame payload");
+        }
+        if flag & 0x80 != 0 {
+            if flag != 0x80 {
+                bail!("unsupported grpc-web trailer frame flags 0x{flag:02x}");
+            }
+            frame_trailers.extend(parse_grpc_web_trailer_block(&decoded[offset + 5..end]));
+        } else if flag == 0 || flag == 1 {
+            body.extend_from_slice(&decoded[offset..end]);
+        } else {
+            bail!("invalid grpc-web frame flag 0x{flag:02x}");
+        }
+        offset = end;
+    }
+    Ok(SentResponse {
+        trailers: merge_trailers(sent.trailers, frame_trailers),
+        body,
+        ..sent
+    })
 }
 
 /// Decode `Content-Encoding` (gzip/deflate/br/zstd, stacked) and clamp the

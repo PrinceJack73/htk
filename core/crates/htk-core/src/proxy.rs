@@ -730,6 +730,7 @@ where
                     &sender,
                     h2_upstream::H2Request {
                         method: &meta.method,
+                        tls: true,
                         host: &host,
                         port,
                         path: &path,
@@ -807,6 +808,7 @@ where
                         &sender,
                         h2_upstream::H2Request {
                             method: &meta.method,
+                            tls: true,
                             host: &host,
                             port,
                             path: &path,
@@ -3397,6 +3399,7 @@ pub(crate) async fn open_streaming(
             match h2_upstream::send_request_streaming(
                 &sender,
                 method,
+                true,
                 host,
                 port,
                 path,
@@ -3444,6 +3447,7 @@ pub(crate) async fn open_streaming(
                 match h2_upstream::send_request_streaming(
                     &sender,
                     method,
+                    true,
                     host,
                     port,
                     path,
@@ -3671,6 +3675,33 @@ pub(crate) async fn connect_negotiated_timed(
         }
     });
     Ok((Negotiated::H2(sender), timings))
+}
+
+/// Open a plaintext h2c (HTTP/2 prior-knowledge) connection without ALPN.
+/// Used by the API client for explicit h2c / plaintext gRPC targets; ordinary
+/// proxy traffic still negotiates HTTP/1.1 when `tls` is false.
+pub(crate) async fn connect_h2c_timed(
+    host: &str,
+    port: u16,
+) -> Result<(h2::client::SendRequest<bytes::Bytes>, ConnectTimings)> {
+    let (tcp, mut timings) = connect_upstream_timed(host, port).await?;
+    let _ = tcp.set_nodelay(true);
+    let mut builder = h2::client::Builder::new();
+    builder.enable_push(false);
+    builder.initial_window_size(1024 * 1024);
+    builder.initial_connection_window_size(4 * 1024 * 1024);
+    let h2_started = Instant::now();
+    let (sender, connection) = builder
+        .handshake(tcp)
+        .await
+        .context("h2c upstream handshake")?;
+    timings.socket_ms += elapsed_ms(h2_started);
+    tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            debug!(%error, "h2c upstream connection closed");
+        }
+    });
+    Ok((sender, timings))
 }
 
 async fn connect_stream_timed(

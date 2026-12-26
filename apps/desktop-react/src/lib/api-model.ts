@@ -145,6 +145,14 @@ export interface RequestBodyModel {
   grpcTransport: string;
   /** TLS toggle for gRPC targets (reflection; bare host:port targets). */
   grpcTls: boolean;
+  /** Custom root CA PEM or file path for gRPC reflection/sends. */
+  grpcRootCa: string;
+  /** Client certificate PEM or file path for mTLS. */
+  grpcClientCert: string;
+  /** Client private key PEM, secret reference or file path (never logged). */
+  grpcClientKey: string;
+  /** TLS server-name override (SNI/hostname verification). */
+  grpcServerName: string;
   /** Comma or newline separated Sec-WebSocket-Protocol offers. */
   websocketSubprotocols: string;
   /** Saved outgoing WebSocket message presets persisted with the request. */
@@ -2085,6 +2093,10 @@ export function parseBody(rawValue: unknown, warnings?: string[]): RequestBodyMo
     grpcCompression: str(raw.grpc_compression, 'identity') || 'identity',
     grpcTransport: str(raw.grpc_transport, 'auto') || 'auto',
     grpcTls: bool(raw.grpc_tls ?? raw.grpcTls, true),
+    grpcRootCa: str(raw.grpc_root_ca ?? raw.grpcRootCa),
+    grpcClientCert: str(raw.grpc_client_cert ?? raw.grpcClientCert),
+    grpcClientKey: str(raw.grpc_client_key ?? raw.grpcClientKey),
+    grpcServerName: str(raw.grpc_server_name ?? raw.grpcServerName),
     websocketSubprotocols: parseWebSocketSubprotocols(
       raw.websocket_subprotocols ?? raw.websocketSubprotocols,
     ),
@@ -2280,6 +2292,10 @@ function bodyToRaw(body: RequestBodyModel, previous: unknown): JsonMap {
   delete prev['grpc_compression'];
   delete prev['grpc_transport'];
   delete prev['grpc_tls'];
+  delete prev['grpc_root_ca'];
+  delete prev['grpc_client_cert'];
+  delete prev['grpc_client_key'];
+  delete prev['grpc_server_name'];
   delete prev['websocket_subprotocols'];
   delete prev['websocket_messages'];
   delete prev['socketio_version'];
@@ -2421,6 +2437,10 @@ function bodyToRaw(body: RequestBodyModel, previous: unknown): JsonMap {
       grpc_compression: body.grpcCompression,
       grpc_transport: body.grpcTransport,
       grpc_tls: body.grpcTls,
+      grpc_root_ca: body.grpcRootCa,
+      grpc_client_cert: body.grpcClientCert,
+      grpc_client_key: body.grpcClientKey,
+      grpc_server_name: body.grpcServerName,
     };
   }
   if (body.mode === 'multipart') {
@@ -3159,6 +3179,10 @@ export function makeNewRequest(
       grpcCompression: 'identity',
       grpcTransport: 'auto',
       grpcTls: true,
+      grpcRootCa: '',
+      grpcClientCert: '',
+      grpcClientKey: '',
+      grpcServerName: '',
       websocketSubprotocols: '',
       websocketMessages: [],
       socketioVersion: 'v4',

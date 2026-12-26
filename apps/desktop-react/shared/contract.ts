@@ -380,6 +380,19 @@ export interface GrpcReflectionParams {
   tls?: boolean;
   metadata?: Record<string, string>;
   timeoutMs?: number;
+  /** Verify the server certificate chain/hostname (default true). */
+  verifyTls?: boolean;
+  /** Override the TLS SNI/hostname used for verification (e.g. localhost). */
+  serverName?: string;
+  /** Custom root CA as PEM text or as a local file path. */
+  rootCertPem?: string;
+  rootCertPath?: string;
+  /** Client certificate (mTLS) as PEM text or local file path. */
+  clientCertPem?: string;
+  clientCertPath?: string;
+  /** Client private key (mTLS) as PEM text or local file path. */
+  clientKeyPem?: string;
+  clientKeyPath?: string;
 }
 
 export interface GrpcReflectionResult {
