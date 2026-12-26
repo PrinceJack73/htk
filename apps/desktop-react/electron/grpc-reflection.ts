@@ -6,6 +6,9 @@
  * system grpcurl are needed.
  */
 import * as grpc from '@grpc/grpc-js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type {
   GrpcReflectedService,
   GrpcReflectionParams,
@@ -287,9 +290,95 @@ async function openReflectionSession(
   }
 }
 
-export interface ReflectGrpcOptions extends GrpcReflectionParams {
+export type ReflectGrpcOptions = Omit<
+  GrpcReflectionParams,
+  'rootCertPem' | 'clientKeyPem' | 'clientCertPem'
+> & {
   /** Optional PEM roots for tests or private CAs; defaults to system roots. */
   rootCertPem?: string | Buffer;
+  /** Optional PEM client key/cert overrides for tests. */
+  clientKeyPem?: string | Buffer;
+  clientCertPem?: string | Buffer;
+  clientKeyPath?: string;
+  clientCertPath?: string;
+};
+
+const MAX_REFLECTION_CERT_BYTES = 1024 * 1024;
+
+function expandHomePath(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed === '~') return os.homedir();
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+function looksLikePem(value: string): boolean {
+  return /-----BEGIN [A-Z0-9 ]+-----/.test(value);
+}
+
+async function readPemFile(filePath: string, label: string): Promise<Buffer> {
+  const resolved = expandHomePath(filePath);
+  if (!resolved) {
+    throw new GrpcReflectionException(`${label} path is empty.`);
+  }
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(resolved);
+  } catch {
+    throw new GrpcReflectionException(
+      `Could not read ${label} file "${resolved}". Check that the path exists and is readable.`,
+    );
+  }
+  if (!stat.isFile()) {
+    throw new GrpcReflectionException(`${label} path "${resolved}" is not a file.`);
+  }
+  if (stat.size > MAX_REFLECTION_CERT_BYTES) {
+    throw new GrpcReflectionException(
+      `${label} file "${resolved}" is larger than 1 MiB.`,
+    );
+  }
+  try {
+    return await fs.promises.readFile(resolved);
+  } catch {
+    throw new GrpcReflectionException(
+      `Could not read ${label} file "${resolved}". Check file permissions.`,
+    );
+  }
+}
+
+async function resolvePemOption(
+  inline: string | Buffer | undefined,
+  filePath: string | undefined,
+  label: string,
+  marker: string,
+): Promise<Buffer | undefined> {
+  if (Buffer.isBuffer(inline)) return inline;
+  if (typeof inline === 'string' && inline.trim()) {
+    const text = inline.trim();
+    if (looksLikePem(text)) {
+      if (!text.includes(marker)) {
+        throw new GrpcReflectionException(
+          `${label} does not contain a ${marker} PEM block.`,
+        );
+      }
+      return Buffer.from(`${text}\n`, 'utf8');
+    }
+    // A single-line value without PEM markers is treated as a file path too,
+    // so resolved {{variables}} can point at files.
+    return readPemFile(text, label);
+  }
+  if (typeof filePath === 'string' && filePath.trim()) {
+    const data = await readPemFile(filePath, label);
+    if (!data.toString('utf8').includes(marker)) {
+      throw new GrpcReflectionException(
+        `${label} file does not contain a ${marker} PEM block.`,
+      );
+    }
+    return data;
+  }
+  return undefined;
 }
 
 /**
@@ -306,15 +395,50 @@ export async function reflectGrpcServer(
     : DEFAULT_REFLECTION_TIMEOUT_MS;
   const deadlineMs = Date.now() + timeoutMs;
   const metadata = buildMetadata(options.metadata);
-
+  const rootCerts = await resolvePemOption(
+    options.rootCertPem,
+    options.rootCertPath,
+    'Custom root CA',
+    'CERTIFICATE',
+  );
+  const clientCert = await resolvePemOption(
+    options.clientCertPem,
+    options.clientCertPath,
+    'Client certificate',
+    'CERTIFICATE',
+  );
+  const clientKey = await resolvePemOption(
+    options.clientKeyPem,
+    options.clientKeyPath,
+    'Client private key',
+    'PRIVATE KEY',
+  );
+  if (Boolean(clientCert) !== Boolean(clientKey)) {
+    throw new GrpcReflectionException(
+      'mTLS requires both a client certificate and its private key.',
+    );
+  }
+  if (!target.secure && (rootCerts || clientCert || clientKey)) {
+    throw new GrpcReflectionException(
+      'TLS certificates require an https:// or grpcs:// target (or enable TLS for a bare host:port).',
+    );
+  }
+  const serverName = options.serverName?.trim() ?? '';
+  if (/[\r\n\0]/.test(serverName)) {
+    throw new GrpcReflectionException('Invalid TLS server name override.');
+  }
   const credentials = target.secure
-    ? options.rootCertPem
-      ? grpc.credentials.createSsl(Buffer.from(options.rootCertPem))
-      : grpc.credentials.createSsl()
+    ? grpc.credentials.createSsl(
+        rootCerts ?? null,
+        clientKey ?? null,
+        clientCert ?? null,
+        options.verifyTls === false ? { rejectUnauthorized: false } : undefined,
+      )
     : grpc.credentials.createInsecure();
   const client = new grpc.Client(target.address, credentials, {
     'grpc.max_receive_message_length': 64 * 1024 * 1024,
     'grpc.max_send_message_length': 16 * 1024 * 1024,
+    ...(serverName ? { 'grpc.ssl_target_name_override': serverName } : {}),
   });
 
   let session: ReflectionSession | null = null;

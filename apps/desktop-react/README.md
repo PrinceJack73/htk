@@ -269,12 +269,29 @@ deferred items.
 
 ## Known limitations
 
-- **gRPC reflection**: live reflection v1/v1alpha is implemented for API
-  requests; outgoing gRPC sends still require `https://`/TLS through the
-  daemon (no h2c/grpc-web), reflection uses system roots (no custom CA or mTLS
-  UI), and computed auth (OAuth/JWT/AWS/etc.) must be supplied as metadata
-  rather than auto-applied. Capture protobuf decoding still uses pasted/opened
-  `.proto` files.
+- **gRPC / gRPC-Web / reflection**: outgoing gRPC sends support native gRPC
+  over h2/TLS (`auto`/`h2`/`h3`), plaintext prior-knowledge h2c (`http://`
+  targets, explicit `h2c`), and gRPC-Web binary or base64 text over HTTP/1.1
+  for unary and server-streaming calls (request/response framing, trailer
+  frames, `grpc-status`/`grpc-message`/details). gRPC-Web client-streaming and
+  bidirectional calls are rejected with a clear error (native gRPC or h2c
+  required). TLS verification can be disabled per request. Server reflection
+  v1/v1alpha supports custom root CA, mTLS client certificate + private key
+  (PEM text, local file path or `{{secret}}` variable; paths are persisted and
+  Electron main reads them at connect time), TLS verify toggle and TLS server
+  name override. Computed auth (Bearer/Basic/API key/OAuth2 tokens, collection
+  session bearer tokens, JWT, OAuth1, Hawk, AWS SigV4 incl. profile
+  credentials, Akamai EdgeGrid, ASAP and custom headers) is auto-applied to
+  both gRPC sends and reflection metadata; explicit metadata lines override
+  resolved request/computed headers (last duplicate wins). Challenge-based
+  Digest/NTLM are not prefetched into reflection metadata, and body-binding
+  signatures (AWS SigV4/OAuth1/Hawk) are computed over the composer document
+  rather than the final gRPC frame. API-client sends and reflection connect
+  directly from the daemon/Electron main, outside the capture proxy: they are
+  not recorded in the capture store, do not pass through interception
+  rules/mocks, and certificate/private-key material is never logged or added
+  to metadata (API history still records the redacted request spec). Capture
+  protobuf decoding still uses pasted/opened `.proto` files.
 - **Protocols**: Socket.IO supports WebSocket and HTTP long-polling (binary
   polling always uses base64 framing); MQTT raw TCP/TLS proxy tunnels are byte
   relays without a synthesized capture exchange (MQTT over `ws://`/`wss://` is

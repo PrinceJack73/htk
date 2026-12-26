@@ -214,6 +214,32 @@ impl<U: AsyncRead + Unpin> FramedReader<U> {
         Ok(out)
     }
 
+    /// Whatever is available right now (buffered bytes, else a single read),
+    /// capped at `count`; `Ok(empty)` means EOF. Used by streaming bodies that
+    /// must not wait for a full chunk to arrive.
+    pub async fn read_some(&mut self, count: usize) -> io::Result<Vec<u8>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(count.min(16 * 1024));
+        while out.len() < count {
+            let Some(byte) = self.buffered.pop_front() else {
+                break;
+            };
+            out.push(byte);
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+        let mut chunk = vec![0u8; count.min(16 * 1024)];
+        let read = self.inner.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(Vec::new());
+        }
+        out.extend_from_slice(&chunk[..read]);
+        Ok(out)
+    }
+
     /// Up to `count` bytes; `Ok(empty)` means EOF.
     pub async fn read_upto(&mut self, count: usize) -> io::Result<Vec<u8>> {
         let mut out = Vec::with_capacity(count.min(16 * 1024));

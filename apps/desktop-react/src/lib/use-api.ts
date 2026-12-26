@@ -97,6 +97,7 @@ import {
   type OAuth2Token,
 } from './api/oauth';
 import { applyAuthSigning, COMPUTED_AUTH_TYPES } from './api/auth-signing';
+import { resolveGrpcRequest } from './api/grpc-auth';
 import {
   applyScriptRuntimeOps,
   applyScriptVariableOps,
@@ -3097,6 +3098,115 @@ export function useApiWorkspace(connected: boolean) {
     [buildDocumentForRequest, currentSelectedCollection, redactSecret],
   );
 
+  const resolveGrpcRequestContext = useCallback(
+    async (
+      collectionInput: CollectionModel,
+      requestInput: RequestModel,
+      options?: { url?: string; metadataText?: string },
+    ) => {
+      const environment =
+        environmentsRef.current.find(
+          (item) => item.id === activeEnvironmentIdRef.current,
+        ) ?? null;
+      const globals = globalsRef.current;
+      const read = await readSecretsForScope({
+        requestId: requestInput.id,
+        globals,
+        environment,
+        requestVariables: requestInput.variables,
+      });
+      const secrets = read.values;
+      const warnings: string[] = [];
+      const sessionEnabled =
+        requestInput.auth.type === 'session' ||
+        collectionInput.auth.type === 'session';
+      let session: { kind: string; token: string; allowedOrigins: string[] } | null =
+        null;
+      if (sessionEnabled) {
+        const contextId = collectionContextId(collectionInput);
+        if (contextId) {
+          const sessionWarnings: string[] = [];
+          const loaded = await loadCollectionSession(contextId, {
+            warnings: sessionWarnings,
+          });
+          warnings.push(...sessionWarnings);
+          if (loaded) {
+            rememberSecrets([loaded.token]);
+            session = {
+              kind: loaded.kind,
+              token: loaded.token,
+              allowedOrigins: loaded.allowedOrigins,
+            };
+          }
+        }
+      }
+      const resolved = await resolveGrpcRequest({
+        collection: collectionInput,
+        request: requestInput,
+        url: options?.url,
+        metadataText: options?.metadataText,
+        environment: environmentKeyValues(environment),
+        globals: globalsKeyValues(globals),
+        resolvedSecrets: secrets,
+        secretNames: read.names,
+        runtimeVariables: scriptRuntimeStringMap(runtimeVariablesRef.current),
+        session,
+        oauthTokenResolver: async (auth: ApiAuthModel) => {
+          const requestOwnsAuth = requestInput.auth.type === 'oauth2';
+          const oauthStorageScopeIdValue = oauth2StorageScopeId(
+            collectionInput,
+            requestInput.id,
+            requestOwnsAuth,
+          );
+          const interactiveGrant = isInteractiveOAuth2Grant(auth.oauthGrant);
+          if (interactiveGrant) {
+            await loadStoredInteractiveToken(auth, oauthStorageScopeIdValue);
+          }
+          const token = await oauthProviderRef.current!.obtainToken({
+            type: auth.type,
+            username: auth.username,
+            password: auth.password,
+            token: auth.token,
+            oauthTokenUrl: auth.oauthTokenUrl,
+            oauthClientId: auth.oauthClientId,
+            oauthClientSecret: auth.oauthClientSecret,
+            oauthScope: auth.oauthScope,
+            oauthGrant: auth.oauthGrant,
+            oauthRefreshToken: auth.oauthRefreshToken,
+            oauthHeaderPrefix: auth.oauthHeaderPrefix,
+            oauthTokenType: auth.oauthTokenType,
+            oauthCustomTokenParams: auth.oauthCustomTokenParams,
+            oauthCustomTokenHeaders: auth.oauthCustomTokenHeaders,
+          });
+          rememberSecrets([token.accessToken, token.headerValue]);
+          persistOAuthMetadata(
+            collectionKey(collectionInput),
+            requestInput.id,
+            requestOwnsAuth,
+            token,
+            {
+              storeAccessToken: interactiveGrant,
+              storageScopeId: oauthStorageScopeIdValue,
+            },
+          );
+          return token.headerValue;
+        },
+        loadAwsCredentials: async (auth: ApiAuthModel) => {
+          if (typeof window === 'undefined' || typeof window.htk?.aws?.credentials !== 'function') {
+            return null;
+          }
+          return window.htk.aws.credentials(auth.awsProfile);
+        },
+      });
+      rememberSecrets(Object.values(secrets));
+      return {
+        ...resolved,
+        warnings: [...warnings, ...resolved.warnings],
+      };
+    },
+    [loadStoredInteractiveToken, persistOAuthMetadata, rememberSecrets],
+  );
+
   const runScriptRequest = useCallback(
     async (
       collection: CollectionModel,
@@ -4865,6 +4975,7 @@ export function useApiWorkspace(connected: boolean) {
     newCollection,
     newRequest,
     newGrpcRequest,
+    resolveGrpcRequestContext,
     newWebSocketRequest,
     newSocketIoRequest,
     newMqttRequest,

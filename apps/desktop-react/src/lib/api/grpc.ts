@@ -1155,7 +1155,13 @@ export class GrpcFrameCodec {
 }
 
 export type GrpcCompression = 'identity' | 'gzip' | 'deflate';
-export type GrpcTransport = 'auto' | 'h2' | 'h3';
+export type GrpcTransport =
+  | 'auto'
+  | 'h2'
+  | 'h3'
+  | 'h2c'
+  | 'grpc-web'
+  | 'grpc-web-text';
 
 export const GRPC_ACCEPTED_ENCODINGS = 'identity, gzip, deflate';
 
@@ -1489,35 +1495,19 @@ export function decodeGrpcStatusDetail(
   }
 }
 
-function grpcBaseHeaders(
-  compression: GrpcCompression,
-  timeoutMs: number,
-  metadata: Record<string, string>,
-  transport: GrpcTransport,
-): Record<string, unknown> {
-  return {
-    headers: [
-      { name: 'content-type', value: 'application/grpc+proto' },
-      { name: 'te', value: 'trailers' },
-      { name: 'grpc-encoding', value: compression },
-      { name: 'grpc-accept-encoding', value: GRPC_ACCEPTED_ENCODINGS },
-      { name: 'grpc-timeout', value: formatGrpcTimeout(timeoutMs) },
-      ...Object.entries(metadata)
-        .filter(([key]) => key.trim())
-        .map(([key, value]) => ({ name: key.trim(), value: value.trim() })),
-    ],
-    settings: {
-      timeout_ms: timeoutMs,
-      follow_redirects: false,
-      max_redirects: 0,
-      http_version: transport,
-      verify_tls: true,
-      cookies: true,
-    },
-  };
+export function isGrpcWebTransport(transport: GrpcTransport | string): boolean {
+  return transport === 'grpc-web' || transport === 'grpc-web-text';
 }
 
-function validateGrpcUrl(url: string) {
+export function grpcProtocolForTransport(
+  transport: GrpcTransport | string,
+): 'grpc' | 'grpc-web' | 'grpc-web-text' {
+  if (transport === 'grpc-web') return 'grpc-web';
+  if (transport === 'grpc-web-text') return 'grpc-web-text';
+  return 'grpc';
+}
+
+function parseGrpcUrl(url: string): URL {
   let parsed: URL;
   try {
     parsed = new URL(url.trim());
@@ -1525,9 +1515,85 @@ function validateGrpcUrl(url: string) {
     throw new Error('Enter a valid gRPC URL.');
   }
   if (!parsed.hostname) throw new Error('Enter a valid gRPC URL.');
-  if (parsed.protocol !== 'https:') {
-    throw new Error('Streaming requires an https:// URL (h2 or h3).');
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Enter a valid gRPC URL.');
   }
+  return parsed;
+}
+
+function grpcHttpVersion(url: URL, transport: GrpcTransport): string {
+  if (isGrpcWebTransport(transport)) return 'h1';
+  if (transport === 'h2c') return 'h2c';
+  if (transport === 'h3') return 'h3';
+  if (transport === 'h2') return 'h2';
+  return 'auto';
+}
+
+function grpcBaseHeaders(
+  compression: GrpcCompression,
+  timeoutMs: number,
+  metadata: Record<string, string>,
+  transport: GrpcTransport,
+  verifyTls: boolean,
+  url: URL,
+): Record<string, unknown> {
+  const protocol = grpcProtocolForTransport(transport);
+  const web = protocol !== 'grpc';
+  const contentType = web
+    ? protocol === 'grpc-web-text'
+      ? 'application/grpc-web-text+proto'
+      : 'application/grpc-web+proto'
+    : 'application/grpc+proto';
+  const headers: { name: string; value: string }[] = [
+    { name: 'content-type', value: contentType },
+  ];
+  if (!web) headers.push({ name: 'te', value: 'trailers' });
+  headers.push(
+    { name: 'grpc-encoding', value: compression },
+    { name: 'grpc-accept-encoding', value: GRPC_ACCEPTED_ENCODINGS },
+    { name: 'grpc-timeout', value: formatGrpcTimeout(timeoutMs) },
+  );
+  if (web) {
+    headers.push(
+      { name: 'x-grpc-web', value: '1' },
+      { name: 'x-user-agent', value: 'grpc-web/htk' },
+    );
+  }
+  for (const [key, value] of Object.entries(metadata)) {
+    if (key.trim()) headers.push({ name: key.trim(), value: value.trim() });
+  }
+  return {
+    headers,
+    settings: {
+      timeout_ms: timeoutMs,
+      follow_redirects: false,
+      max_redirects: 0,
+      http_version: grpcHttpVersion(url, transport),
+      verify_tls: verifyTls,
+      cookies: true,
+      grpc_protocol: protocol,
+    },
+  };
+}
+
+function validateGrpcUrl(url: string, transport: GrpcTransport): URL {
+  const parsed = parseGrpcUrl(url);
+  if (transport === 'h2c') {
+    if (parsed.protocol !== 'http:') {
+      throw new Error('h2c requires an http:// URL (prior-knowledge plaintext HTTP/2).');
+    }
+    return parsed;
+  }
+  if (transport === 'grpc-web' || transport === 'grpc-web-text') return parsed;
+  if (transport === 'h3' && parsed.protocol !== 'https:') {
+    throw new Error('HTTP/3 requires an https:// URL.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(
+      'Native gRPC requires an https:// URL; use h2c for plaintext prior-knowledge HTTP/2 or grpc-web for HTTP/1.1.',
+    );
+  }
+  return parsed;
 }
 
 export async function buildGrpcStreamDocument(input: {
@@ -1539,8 +1605,10 @@ export async function buildGrpcStreamDocument(input: {
   timeoutMs?: number;
   compression?: GrpcCompression;
   transport?: GrpcTransport;
+  verifyTls?: boolean;
 }): Promise<string> {
-  validateGrpcUrl(input.url);
+  const transport = input.transport ?? 'auto';
+  const parsedUrl = validateGrpcUrl(input.url, transport);
   let value: unknown;
   try {
     value = JSON.parse(input.messageJson);
@@ -1558,7 +1626,9 @@ export async function buildGrpcStreamDocument(input: {
     compression,
     timeoutMs,
     input.metadata ?? {},
-    input.transport ?? 'auto',
+    transport,
+    input.verifyTls ?? true,
+    parsedUrl,
   );
   return JSON.stringify({
     method: 'POST',
@@ -1575,15 +1645,24 @@ export function buildGrpcBidiOpenDocument(input: {
   timeoutMs?: number;
   compression?: GrpcCompression;
   transport?: GrpcTransport;
+  verifyTls?: boolean;
 }): string {
-  validateGrpcUrl(input.url);
+  const transport = input.transport ?? 'auto';
+  if (isGrpcWebTransport(transport)) {
+    throw new Error(
+      'gRPC-Web supports unary and server-streaming calls only; choose native gRPC or h2c for client/bidirectional streaming.',
+    );
+  }
+  const parsedUrl = validateGrpcUrl(input.url, transport);
   const compression = input.compression ?? 'identity';
   const timeoutMs = input.timeoutMs ?? 60000;
   const base = grpcBaseHeaders(
     compression,
     timeoutMs,
     input.metadata ?? {},
-    input.transport ?? 'auto',
+    transport,
+    input.verifyTls ?? true,
+    parsedUrl,
   );
   return JSON.stringify({
     method: 'POST',

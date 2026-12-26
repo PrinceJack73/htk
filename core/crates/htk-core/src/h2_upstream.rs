@@ -36,6 +36,9 @@ const REQUEST_SKIP: &[&str] = &[
 /// Everything needed to send one upstream request.
 pub struct H2Request<'a> {
     pub method: &'a str,
+    /// `true` for TLS h2 (scheme https, default port 443); `false` for
+    /// prior-knowledge h2c (scheme http, default port 80).
+    pub tls: bool,
     pub host: &'a str,
     pub port: u16,
     pub path: &'a str,
@@ -60,15 +63,18 @@ pub struct PendingResponse {
 /// length the client declared, or `None` when only DATA frames will follow.
 fn build_request(
     method: &str,
+    tls: bool,
     host: &str,
     port: u16,
     path: &str,
     headers: &[(String, String)],
     content_length: Option<usize>,
 ) -> Result<Request<()>> {
-    let authority = crate::proxy::host_authority(host, port, 443);
+    let default_port = if tls { 443 } else { 80 };
+    let scheme = if tls { "https" } else { "http" };
+    let authority = crate::proxy::host_authority(host, port, default_port);
     // An absolute URI lets h2 derive :scheme, :authority and :path.
-    let uri = format!("https://{authority}{path}")
+    let uri = format!("{scheme}://{authority}{path}")
         .parse::<http::Uri>()
         .with_context(|| format!("build h2 URI for {host}{path}"))?;
     let method = Method::from_bytes(method.as_bytes()).context("invalid request method")?;
@@ -110,6 +116,7 @@ pub async fn send_request(
 ) -> Result<Option<PendingResponse>> {
     let H2Request {
         method,
+        tls,
         host,
         port,
         path,
@@ -119,7 +126,7 @@ pub async fn send_request(
         timeout,
     } = request;
     let content_length = (!body.is_empty()).then_some(body.len());
-    let request = build_request(method, host, port, path, headers, content_length)?;
+    let request = build_request(method, tls, host, port, path, headers, content_length)?;
 
     // `ready` consumes the sender and hands it back; clone the pooled handle so
     // the pool keeps its copy.
@@ -197,6 +204,7 @@ pub struct PendingResponseFuture {
 pub async fn send_request_streaming(
     sender: &SendRequest<Bytes>,
     method: &str,
+    tls: bool,
     host: &str,
     port: u16,
     path: &str,
@@ -204,7 +212,7 @@ pub async fn send_request_streaming(
     content_length: Option<usize>,
     timeout: Duration,
 ) -> Result<Option<StreamingRequest>> {
-    let request = build_request(method, host, port, path, headers, content_length)?;
+    let request = build_request(method, tls, host, port, path, headers, content_length)?;
 
     let mut sender = match tokio::time::timeout(timeout, sender.clone().ready()).await {
         Ok(Ok(sender)) => sender,
@@ -564,6 +572,7 @@ mod tests {
             &sender,
             H2Request {
                 method: "POST",
+                tls: true,
                 host: "origin.test",
                 port: 8443,
                 path: "/items?q=1",
@@ -633,6 +642,7 @@ mod tests {
             &sender,
             H2Request {
                 method: "POST",
+                tls: true,
                 host: "origin.test",
                 port: 443,
                 path: "/upload",
@@ -708,6 +718,7 @@ mod tests {
             &sender,
             H2Request {
                 method: "POST",
+                tls: true,
                 host: "origin.test",
                 port: 443,
                 path: "/rpc",
@@ -772,6 +783,7 @@ mod tests {
             &sender,
             H2Request {
                 method: "GET",
+                tls: true,
                 host: "origin.test",
                 port: 443,
                 path: "/rpc",
@@ -820,6 +832,7 @@ mod tests {
             &sender,
             H2Request {
                 method: "GET",
+                tls: true,
                 host: "origin.test",
                 port: 443,
                 path: "/stream",

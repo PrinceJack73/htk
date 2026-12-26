@@ -315,6 +315,10 @@ describe('api model', () => {
     expect(request.body.grpcMode).toBe('unary');
     expect(request.body.grpcCompression).toBe('identity');
     expect(request.body.grpcTls).toBe(true);
+    expect(request.body.grpcRootCa).toBe('');
+    expect(request.body.grpcClientCert).toBe('');
+    expect(request.body.grpcClientKey).toBe('');
+    expect(request.body.grpcServerName).toBe('');
 
     const edited = updateRequest(added.collection, request.id, (current) => ({
       ...current,
@@ -328,8 +332,12 @@ describe('api model', () => {
         grpcMessageName: 'HelloRequest',
         grpcMetadata: 'x-tenant: demo',
         grpcCompression: 'gzip',
-        grpcTransport: 'h2',
+        grpcTransport: 'grpc-web-text',
         grpcTls: false,
+        grpcRootCa: '/certs/ca.pem',
+        grpcClientCert: '/certs/client.pem',
+        grpcClientKey: '{{clientKey}}',
+        grpcServerName: 'grpc.internal',
       },
     }));
     const doc = collectionToDocument(edited);
@@ -342,8 +350,12 @@ describe('api model', () => {
       grpc_message: 'HelloRequest',
       grpc_metadata: 'x-tenant: demo',
       grpc_compression: 'gzip',
-      grpc_transport: 'h2',
+      grpc_transport: 'grpc-web-text',
       grpc_tls: false,
+      grpc_root_ca: '/certs/ca.pem',
+      grpc_client_cert: '/certs/client.pem',
+      grpc_client_key: '{{clientKey}}',
+      grpc_server_name: 'grpc.internal',
     });
     const rebuilt = parseCollection(doc);
     const stored = findRequest(rebuilt, request.id)!;
@@ -355,8 +367,12 @@ describe('api model', () => {
       grpcMessageName: 'HelloRequest',
       grpcMetadata: 'x-tenant: demo',
       grpcCompression: 'gzip',
-      grpcTransport: 'h2',
+      grpcTransport: 'grpc-web-text',
       grpcTls: false,
+      grpcRootCa: '/certs/ca.pem',
+      grpcClientCert: '/certs/client.pem',
+      grpcClientKey: '{{clientKey}}',
+      grpcServerName: 'grpc.internal',
     });
     expect(stored.body.grpcSchemaText).toContain('message HelloRequest');
   });

@@ -18,11 +18,7 @@ import type {
   GrpcReflectedService,
 } from '@shared/grpc-reflection';
 import type { ApiWorkspace } from '@/lib/use-api';
-import {
-  requestAutoHeaders,
-  type GrpcCallMode,
-  type RequestBodyModel,
-} from '@/lib/api-model';
+import { type GrpcCallMode, type RequestBodyModel } from '@/lib/api-model';
 import {
   GrpcFrameCodec,
   ProtoDecodeException,
@@ -38,7 +34,6 @@ import {
   grpcModeForMethod,
   grpcStatusName,
   messageTemplate,
-  parseGrpcMetadata,
   parseGrpcStatus,
   parseProtoSchema,
   type GrpcCompression,
@@ -311,6 +306,10 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
     (initialBody?.grpcMode as GrpcCallMode) || 'unary',
   );
   const [tls, setTlsState] = useState<boolean>(initialBody?.grpcTls ?? true);
+  const [rootCa, setRootCaState] = useState(initialBody?.grpcRootCa ?? '');
+  const [clientCert, setClientCertState] = useState(initialBody?.grpcClientCert ?? '');
+  const [clientKey, setClientKeyState] = useState(initialBody?.grpcClientKey ?? '');
+  const [serverName, setServerNameState] = useState(initialBody?.grpcServerName ?? '');
   const [timeoutText, setTimeoutText] = useState(
     String(request?.settings.timeoutMs ?? 60000),
   );
@@ -386,6 +385,43 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
     setTlsState(value);
     patchBody({ grpcTls: value });
   };
+  const setRootCa = (value: string) => {
+    setRootCaState(value);
+    patchBody({ grpcRootCa: value });
+  };
+  const setClientCert = (value: string) => {
+    setClientCertState(value);
+    patchBody({ grpcClientCert: value });
+  };
+  const setClientKey = (value: string) => {
+    setClientKeyState(value);
+    patchBody({ grpcClientKey: value });
+  };
+  const setServerName = (value: string) => {
+    setServerNameState(value);
+    patchBody({ grpcServerName: value });
+  };
+  const verifyTls = request?.settings.verifyTls ?? true;
+  const setVerifyTls = (value: boolean) => {
+    workspace.updateSelectedRequest((current) => ({
+      ...current,
+      settings: { ...current.settings, verifyTls: value },
+    }));
+  };
+  const chooseTlsFile = async (
+    setValue: (value: string) => void,
+    filters: { name: string; extensions: string[] }[],
+  ) => {
+    try {
+      const picked = await window.htk.dialogs.openFile(filters);
+      if (!picked) return;
+      // Persist only the path; Electron main reads it at connect time and the
+      // key material never enters metadata, logs or capture history.
+      setValue(picked.path);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
   const timeoutMs = request?.settings.timeoutMs ?? 60000;
   const commitTimeout = (raw: string) => {
     const parsed = Number.parseInt(raw.trim(), 10);
@@ -450,35 +486,6 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
     if (!activeSchema || !activeSchema.message(message)) return;
     setBody(messageTemplate(activeSchema, message));
     setError(null);
-  };
-
-  const collectGrpcMetadata = (): Record<string, string> => {
-    if (!request || !collection) return {};
-    const out: Record<string, string> = {};
-    for (const header of request.headers) {
-      if (!header.enabled) continue;
-      const key = header.key.trim().toLowerCase();
-      if (key) out[key] = header.value;
-    }
-    for (const auto of requestAutoHeaders(request, collection.auth)) {
-      if (!auto.enabled || auto.overridden || auto.pending) continue;
-      const lower = auto.name.trim().toLowerCase();
-      if (
-        !lower ||
-        lower === 'accept' ||
-        lower === 'accept-encoding' ||
-        lower === 'content-type'
-      ) {
-        continue;
-      }
-      if (!(lower in out)) out[lower] = auto.value;
-    }
-    const explicit = parseGrpcMetadata(metadata);
-    for (const [key, value] of Object.entries(explicit)) {
-      const lower = key.trim().toLowerCase();
-      if (lower) out[lower] = value;
-    }
-    return out;
   };
 
   const applyReflectedSchema = (
@@ -575,21 +582,41 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
       setReflectionError('gRPC server reflection is only available in the desktop app.');
       return;
     }
-    let reflectionMetadata: Record<string, string>;
+    if (!collection || !request) {
+      setReflectionError('Select a gRPC request before fetching a schema.');
+      return;
+    }
+    let resolved;
     try {
-      reflectionMetadata = collectGrpcMetadata();
+      resolved = await workspace.resolveGrpcRequestContext(collection, request, {
+        url: target,
+        metadataText: metadata,
+      });
     } catch (err) {
       setReflectionError(err instanceof Error ? err.message : String(err));
       return;
     }
+    const certParams: Record<string, string> = {};
+    const addPemOrPath = (value: string, pemKey: string, pathKey: string) => {
+      const trimmed = value.trim();
+      if (!trimmed) return;
+      if (/-----BEGIN [A-Z0-9 ]+-----/.test(trimmed)) certParams[pemKey] = trimmed;
+      else certParams[pathKey] = trimmed;
+    };
+    addPemOrPath(resolved.rootCa, 'rootCertPem', 'rootCertPath');
+    addPemOrPath(resolved.clientCert, 'clientCertPem', 'clientCertPath');
+    addPemOrPath(resolved.clientKey, 'clientKeyPem', 'clientKeyPath');
     setReflecting(true);
     setReflectionError(null);
     try {
       const result = await window.htk.api.reflectGrpcSchema({
-        target,
+        target: resolved.url || target,
         tls,
-        metadata: reflectionMetadata,
-        timeoutMs,
+        metadata: resolved.metadata,
+        timeoutMs: resolved.timeoutMs,
+        verifyTls: request.settings.verifyTls,
+        ...(resolved.serverName ? { serverName: resolved.serverName } : {}),
+        ...certParams,
       });
       applyReflectionResult(result);
     } catch (err) {
@@ -834,9 +861,13 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
       setError(`Unknown message "${message}".`);
       return;
     }
-    let parsedMetadata: Record<string, string>;
+    if (!collection || !request) return;
+    let resolved;
     try {
-      parsedMetadata = collectGrpcMetadata();
+      resolved = await workspace.resolveGrpcRequestContext(collection, request, {
+        url,
+        metadataText: metadata,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       return;
@@ -848,12 +879,13 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
       const document = await buildGrpcStreamDocument({
         schema: activeSchema,
         messageName: message,
-        url,
+        url: resolved.url || url,
         messageJson: body,
-        metadata: parsedMetadata,
-        timeoutMs,
+        metadata: resolved.metadata,
+        timeoutMs: resolved.timeoutMs,
         compression: compressionRef.current,
         transport,
+        verifyTls: request.settings.verifyTls,
       });
       const result = await window.htk.api.streamApiRequest(document);
       if (result.error || !result.streamId) {
@@ -879,9 +911,13 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
       setError(`Unknown message "${message}".`);
       return;
     }
-    let parsedMetadata: Record<string, string>;
+    if (!collection || !request) return;
+    let resolved;
     try {
-      parsedMetadata = collectGrpcMetadata();
+      resolved = await workspace.resolveGrpcRequestContext(collection, request, {
+        url,
+        metadataText: metadata,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       return;
@@ -908,11 +944,12 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
       if (!streamId || !callRef.current || callRef.current.done) {
         resetForNewCall();
         const document = buildGrpcBidiOpenDocument({
-          url,
-          metadata: parsedMetadata,
-          timeoutMs,
+          url: resolved.url || url,
+          metadata: resolved.metadata,
+          timeoutMs: resolved.timeoutMs,
           compression: compressionRef.current,
           transport,
+          verifyTls: request.settings.verifyTls,
         });
         const result = await window.htk.api.bidiApiRequest(document);
         if (result.error || !result.streamId) {
@@ -1037,6 +1074,12 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
           checked={tls}
           onChange={setTls}
           label="TLS"
+          disabled={!!call?.running}
+        />
+        <Toggle
+          checked={verifyTls}
+          onChange={setVerifyTls}
+          label="Verify TLS"
           disabled={!!call?.running}
         />
         <Button
@@ -1202,8 +1245,9 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
               className="htk-data mt-1 w-full resize-y rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-canvas)] p-1.5 text-[11px] text-[var(--htk-text-primary)] outline-none"
             />
             <div className="mt-1 text-[10px] text-[var(--htk-text-tertiary)]">
-              Request headers and Auth are also sent; metadata lines here override them.
-              Used for calls and reflection.
+              Resolved request headers and computed Auth (Bearer/Basic/API key/OAuth/
+              JWT/AWS/…) are also sent to calls and reflection; metadata lines here
+              override them (last duplicate wins).
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -1227,7 +1271,16 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             <Label>Transport</Label>
-            {(['auto', 'h2', 'h3'] as GrpcTransport[]).map((item) => (
+            {(
+              [
+                'auto',
+                'h2',
+                'h3',
+                'h2c',
+                'grpc-web',
+                'grpc-web-text',
+              ] as GrpcTransport[]
+            ).map((item) => (
               <button
                 key={item}
                 type="button"
@@ -1243,6 +1296,100 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
                 {item}
               </button>
             ))}
+          </div>
+          <div className="space-y-1.5 rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-2">
+            <div className="flex items-center gap-2">
+              <Label className="flex-1">Reflection TLS / mTLS</Label>
+              <span className="font-mono text-[9px] uppercase text-[var(--htk-text-tertiary)]">
+                PEM, path or {'{{secret}}'}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="w-[78px] shrink-0 text-[10px] text-[var(--htk-text-tertiary)]">
+                Root CA
+              </span>
+              <Input
+                value={rootCa}
+                onChange={setRootCa}
+                placeholder="/path/ca.pem or -----BEGIN CERTIFICATE-----"
+                className="h-6 flex-1 text-[10px]"
+              />
+              <Button
+                size="xs"
+                variant="quiet"
+                onClick={() =>
+                  void chooseTlsFile(setRootCa, [
+                    { name: 'CA certificate', extensions: ['pem', 'crt', 'cer', 'txt'] },
+                  ])
+                }
+                title="Choose root CA file (stores the path)"
+              >
+                <FolderOpen size={10} />
+              </Button>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="w-[78px] shrink-0 text-[10px] text-[var(--htk-text-tertiary)]">
+                Client cert
+              </span>
+              <Input
+                value={clientCert}
+                onChange={setClientCert}
+                placeholder="/path/client.pem or PEM"
+                className="h-6 flex-1 text-[10px]"
+              />
+              <Button
+                size="xs"
+                variant="quiet"
+                onClick={() =>
+                  void chooseTlsFile(setClientCert, [
+                    { name: 'Client certificate', extensions: ['pem', 'crt', 'cer', 'txt'] },
+                  ])
+                }
+                title="Choose client certificate file (stores the path)"
+              >
+                <FolderOpen size={10} />
+              </Button>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="w-[78px] shrink-0 text-[10px] text-[var(--htk-text-tertiary)]">
+                Client key
+              </span>
+              <Input
+                type="password"
+                value={clientKey}
+                onChange={setClientKey}
+                placeholder="/path/client.key or {{secret}}"
+                className="h-6 flex-1 text-[10px]"
+              />
+              <Button
+                size="xs"
+                variant="quiet"
+                onClick={() =>
+                  void chooseTlsFile(setClientKey, [
+                    { name: 'Client private key', extensions: ['pem', 'key', 'txt'] },
+                  ])
+                }
+                title="Choose client private key file (stores only the path)"
+              >
+                <FolderOpen size={10} />
+              </Button>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="w-[78px] shrink-0 text-[10px] text-[var(--htk-text-tertiary)]">
+                Server name
+              </span>
+              <Input
+                value={serverName}
+                onChange={setServerName}
+                placeholder="TLS SNI / hostname override"
+                className="h-6 flex-1 text-[10px]"
+              />
+            </div>
+            <div className="text-[10px] text-[var(--htk-text-tertiary)]">
+              Used for server reflection and mTLS checks; the private key is never
+              logged, captured or sent as metadata. Prefer a file path or secret
+              variable over pasting key material.
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             <Label>Mode</Label>
@@ -1337,8 +1484,9 @@ export function GrpcRequestWorkspace({ workspace }: { workspace: ApiWorkspace })
             ) : null}
           </div>
           <div className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
-            https required to send · TLS toggle applies to reflection and bare
-            host:port targets · auto prefers h3
+            auto prefers h3 then h2 over TLS · h2c is plaintext prior-knowledge ·
+            grpc-web / grpc-web-text use HTTP/1.1 (unary + server streaming) · TLS
+            toggle applies to reflection and bare host:port targets
           </div>
         </div>
 
