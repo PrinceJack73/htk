@@ -20,6 +20,8 @@ All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.
   desktop every few seconds and stops the VPN when it no longer answers.
 - **Certificate status:** the Capture tab shows when Android already trusts the
   paired desktop's CA.
+- **The HTK icon returns to HTK** after installing the certificate; it used to
+  reopen the Android Settings page.
 - **Fewer dropped connections while capturing:** the desktop accepted only 32
   tunnels per device while the phone opened up to 64. Both limits are now 64,
   and a refused tunnel answers `502` instead of closing without a response.

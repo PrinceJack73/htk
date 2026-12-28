@@ -318,7 +318,8 @@ class MainActivity : FlutterActivity() {
         )
         for (intent in candidates) {
             try {
-                startActivity(intent)
+                // Its own task: otherwise the HTK icon reopens Settings, not HTK.
+                startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 return
             } catch (_: Exception) {
                 // Try the next, more generic page.
