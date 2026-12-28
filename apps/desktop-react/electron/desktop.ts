@@ -13,6 +13,7 @@ import type {
   ShellAction,
   TrayStatus,
 } from '../shared/contract';
+import { appIconPath } from './app-icon';
 import {
   asRecord,
   dataDirectory,
@@ -189,12 +190,26 @@ export class DesktopShell {
   private createTray(): void {
     if (this.tray) return;
     try {
-      const image = nativeImage.createFromBuffer(
+      const fallback = nativeImage.createFromBuffer(
         Buffer.from(TRAY_ICON_BASE64, 'base64'),
         { scaleFactor: 2 },
       );
-      if (process.platform === 'darwin') image.setTemplateImage(true);
-      const tray = new Tray(image);
+      const iconPath = appIconPath();
+      let trayIcon: string | ReturnType<typeof nativeImage.createFromBuffer> =
+        fallback;
+      if (process.platform === 'win32' && iconPath) {
+        // Windows accepts the multi-size .ico directly for a crisp tray icon.
+        trayIcon = iconPath;
+      } else if (process.platform !== 'darwin' && iconPath) {
+        const loaded = nativeImage.createFromPath(iconPath);
+        if (!loaded.isEmpty()) {
+          trayIcon = loaded.resize({ width: 22, height: 22, quality: 'best' });
+        }
+      }
+      if (process.platform === 'darwin' && typeof trayIcon !== 'string') {
+        trayIcon.setTemplateImage(true);
+      }
+      const tray = new Tray(trayIcon);
       tray.setToolTip('HTK');
       if (process.platform !== 'darwin') {
         tray.on('click', () => {

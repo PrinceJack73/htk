@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, screen } from 'electron';
 import path from 'node:path';
+import { appIconPath } from './app-icon';
 import {
   asFiniteNumber,
   asRecord,
@@ -146,6 +147,7 @@ export class WindowController {
       show: false,
       backgroundColor: '#0A0B0D',
       title: 'HTK',
+      icon: appIconPath(),
       webPreferences: {
         preload: path.join(__dirname, 'preload.js'),
         contextIsolation: true,

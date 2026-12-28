@@ -1,5 +1,6 @@
 import { app, BrowserWindow } from 'electron';
 import type { DaemonState, ShellAction } from '../shared/contract';
+import { appIconPath } from './app-icon';
 import { DaemonSupervisor } from './daemon';
 import { DesktopShell } from './desktop';
 import { HtkGrpcClient } from './grpc';
@@ -165,6 +166,16 @@ if (!gotSingleInstanceLock) {
     .then(() => {
       if (process.platform === 'win32') {
         app.setAppUserModelId('tools.htk.desktop');
+      }
+      if (process.platform === 'darwin' && app.dock) {
+        const icon = appIconPath();
+        if (icon) {
+          try {
+            app.dock.setIcon(icon);
+          } catch {
+            // Dock icon update is cosmetic; keep starting the app.
+          }
+        }
       }
 
       const shell = new DesktopShell({
