@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ChevronDown, FolderOpen, ShieldCheck, Upload } from 'lucide-react';
+import { ChevronDown, FolderOpen, Link, ShieldCheck, Upload } from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -14,6 +14,10 @@ import {
   type ApiImportFormat,
 } from '@/lib/api/importers/detect';
 import { base64ToBytes, bytesToUtf8 } from '@/lib/api/encoding';
+import {
+  loadImportDocumentFromUrl,
+  type ImportUrlResponse,
+} from '@/lib/api/import-url';
 import {
   loadApiImportPreferences,
   saveApiImportPreferences,
@@ -98,6 +102,27 @@ const CHOICES: {
   },
 ];
 
+async function fetchImportUrl(url: string): Promise<ImportUrlResponse> {
+  if (typeof window === 'undefined' || !window.htk?.http?.request) {
+    throw new Error('Import from URL requires the desktop app.');
+  }
+  const response = await window.htk.http.request({
+    url,
+    method: 'GET',
+    headers: {
+      Accept:
+        'application/json, application/yaml, application/x-yaml, text/yaml, text/plain, text/html;q=0.9, */*;q=0.8',
+    },
+    timeoutMs: 30_000,
+  });
+  return {
+    status: response.status,
+    headers: response.headers,
+    bytes: base64ToBytes(response.bodyBase64),
+    ...(response.error ? { error: response.error } : {}),
+  };
+}
+
 function looksLikeDocument(source: string): boolean {
   const trimmed = source.trimStart();
   if (!trimmed) return false;
@@ -124,8 +149,10 @@ export function ImportDialog({
 }) {
   const [choice, setChoice] = useState<Choice>('auto');
   const [source, setSource] = useState('');
+  const [urlInput, setUrlInput] = useState('');
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
+  const [fetchingUrl, setFetchingUrl] = useState(false);
   const [choosing, setChoosing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
@@ -133,6 +160,7 @@ export function ImportDialog({
   const [trustPreferenceLoaded, setTrustPreferenceLoaded] = useState(false);
 
   const selectedChoice = CHOICES.find((item) => item.value === choice) ?? CHOICES[0];
+  const working = busy || fetchingUrl;
 
   useEffect(() => {
     let active = true;
@@ -205,8 +233,29 @@ export function ImportDialog({
     }
   };
 
+  const importFromUrl = async () => {
+    if (busy || fetchingUrl) return;
+    const raw = urlInput.trim();
+    if (!raw) {
+      setError('Enter a document URL to import.');
+      return;
+    }
+    setFetchingUrl(true);
+    setError(null);
+    try {
+      const loaded = await loadImportDocumentFromUrl(raw, fetchImportUrl);
+      setSource(loaded.content);
+      setUrlInput(loaded.sourceUrl);
+      setFetchingUrl(false);
+      await runImport(loaded.content);
+    } catch (err) {
+      setFetchingUrl(false);
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const chooseFile = async () => {
-    if (busy || choosing) return;
+    if (working || choosing) return;
     setChoosing(true);
     setError(null);
     try {
@@ -229,19 +278,20 @@ export function ImportDialog({
       title="Import API collection"
       subtitle="Import a Postman collection, OpenAPI 3 spec, .http file, Insomnia export, cURL command, gRPCurl command, SoapUI project / WSDL, HAR export, Bruno request or Requestly export (including custom packages and safe require() shims)."
       icon={<FolderOpen size={18} />}
-      onClose={() => !busy && onClose()}
+      onClose={() => !working && onClose()}
       width={720}
     >
       <div
         className="space-y-3 p-4"
         onDragOver={(event) => {
           event.preventDefault();
-          setDragActive(true);
+          if (!working) setDragActive(true);
         }}
         onDragLeave={() => setDragActive(false)}
         onDrop={(event) => {
           event.preventDefault();
           setDragActive(false);
+          if (working) return;
           const file = event.dataTransfer.files?.[0];
           if (!file) return;
           void file.text().then((text) => {
@@ -254,10 +304,10 @@ export function ImportDialog({
           <Label>Format</Label>
           <div className="mt-1">
             <DropdownMenu>
-              <DropdownMenuTrigger disabled={busy}>
+              <DropdownMenuTrigger disabled={working}>
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={working}
                   className="group flex h-8 w-full items-center gap-2 rounded-md border border-[var(--htk-border-strong)] bg-[var(--htk-canvas)] px-2 text-left text-[12px] text-[var(--htk-text-primary)] outline-none transition-colors hover:bg-[var(--htk-raised)] disabled:opacity-50"
                 >
                   <span className="min-w-0 flex-1 truncate">{selectedChoice.label}</span>
@@ -305,9 +355,43 @@ export function ImportDialog({
           </div>
         </div>
 
+        <div className="rounded-md border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-2.5">
+          <Label>Import from URL</Label>
+          <div className="mt-1.5 flex items-center gap-2">
+            <Input
+              value={urlInput}
+              onChange={(value) => {
+                setUrlInput(value);
+                if (error) setError(null);
+              }}
+              placeholder="https://apiv2.grabandgo.pk/scalar or https://example.com/openapi/v1.json"
+              disabled={working}
+              className="flex-1"
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  void importFromUrl();
+                }
+              }}
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => void importFromUrl()}
+              disabled={working || !urlInput.trim()}
+            >
+              <Link size={12} />
+              {fetchingUrl ? 'Fetching…' : 'Import from URL'}
+            </Button>
+          </div>
+          <div className="mt-1 text-[11px] leading-4 text-[var(--htk-text-tertiary)]">
+            Fetches through the desktop network stack. Direct spec URLs and Scalar API docs pages are supported.
+          </div>
+        </div>
+
         <div className="flex items-center gap-2">
           <Label className="flex-1">Document, path, or file</Label>
-          <Button size="sm" onClick={() => void chooseFile()} disabled={busy || choosing}>
+          <Button size="sm" onClick={() => void chooseFile()} disabled={working || choosing}>
             <FolderOpen size={12} />
             {choosing ? 'Choosing…' : 'Choose file'}
           </Button>
@@ -351,7 +435,7 @@ export function ImportDialog({
             type="checkbox"
             checked={trustScripts}
             onChange={(event) => setTrustScripts(event.target.checked)}
-            disabled={busy}
+            disabled={working}
             aria-label="Enable scripts from imported collections"
             className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--htk-signal)]"
           />
@@ -369,14 +453,14 @@ export function ImportDialog({
         </label>
 
         <div className="flex items-center gap-2 pt-1">
-          <Button variant="signal" onClick={() => void runImport()} disabled={busy}>
+          <Button variant="signal" onClick={() => void runImport()} disabled={working}>
             <Upload size={13} />
             {busy ? 'Importing…' : 'Import'}
           </Button>
         </div>
 
         {error ? <Notice tone="danger">{error}</Notice> : null}
-        {workspace.importWarnings.length > 0 && !busy ? (
+        {workspace.importWarnings.length > 0 && !working ? (
           <Notice tone="warn">
             {workspace.importWarnings.join('\n')}
           </Notice>
