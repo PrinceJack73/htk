@@ -18,6 +18,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.IOException
+import java.security.KeyStore
 
 /**
  * Bridges the companion to Android:
@@ -76,7 +77,7 @@ class MainActivity : FlutterActivity() {
                     startVpn(port, result)
                 }
                 "stopVpn" -> {
-                    stopService(Intent(this, HtkVpnService::class.java))
+                    HtkVpnService.stop(this)
                     result.success(null)
                 }
                 "cacheDirectory" -> result.success(cacheDir.absolutePath)
@@ -88,6 +89,10 @@ class MainActivity : FlutterActivity() {
                         installCaCertificate(path, result)
                     }
                 }
+                "isCaInstalled" -> {
+                    val pem = call.argument<String>("pem").orEmpty()
+                    result.success(isCaInstalled(pem))
+                }
                 "openCaSettings" -> {
                     openCertificateSettings()
                     result.success(null)
@@ -95,6 +100,21 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    /**
+     * The local proxy runs in this engine's Dart isolate. Once the engine goes
+     * away the VPN would keep sending every app to a closed port, so stop it.
+     */
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        HtkVpnService.stop(this)
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    /** Back must not finish the activity (and its proxy) while capturing. */
+    override fun popSystemNavigator(): Boolean {
+        if (HtkVpnService.isRunning && moveTaskToBack(true)) return true
+        return super.popSystemNavigator()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -164,6 +184,9 @@ class MainActivity : FlutterActivity() {
         val intent = Intent(this, HtkVpnService::class.java)
             .setAction(HtkVpnService.ACTION_START)
             .putExtra(HtkVpnService.EXTRA_PORT, port)
+        // The service starts asynchronously. Clear any earlier error first so
+        // Dart's status poll cannot mistake it for the result of this start.
+        HtkVpnService.markStarting(port)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(intent)
@@ -172,6 +195,7 @@ class MainActivity : FlutterActivity() {
             }
             result.success(null)
         } catch (failure: Exception) {
+            HtkVpnService.markStopped()
             result.error(
                 "start_failed",
                 failure.message ?: "Android could not start the capture service.",
@@ -222,11 +246,7 @@ class MainActivity : FlutterActivity() {
      * in Settings. Returns the user-visible path.
      */
     private fun exportCaToDownloads(pem: String): String {
-        val base64 = pem
-            .replace("-----BEGIN CERTIFICATE-----", "")
-            .replace("-----END CERTIFICATE-----", "")
-            .replace(Regex("\\s"), "")
-        val der = Base64.decode(base64, Base64.DEFAULT)
+        val der = pemToDer(pem)
         if (der.isEmpty()) throw IOException("The CA file is not a certificate.")
 
         val name = "htk-companion-ca.crt"
@@ -267,6 +287,26 @@ class MainActivity : FlutterActivity() {
             throw failure
         }
         return "${Environment.DIRECTORY_DOWNLOADS}/$name"
+    }
+
+    private fun pemToDer(pem: String): ByteArray {
+        val base64 = pem
+            .replace("-----BEGIN CERTIFICATE-----", "")
+            .replace("-----END CERTIFICATE-----", "")
+            .replace(Regex("\\s"), "")
+        return Base64.decode(base64, Base64.DEFAULT)
+    }
+
+    /** True when exactly this CA is in Android's user trust store. */
+    private fun isCaInstalled(pem: String): Boolean = try {
+        val der = pemToDer(pem)
+        val store = KeyStore.getInstance("AndroidCAStore").apply { load(null) }
+        der.isNotEmpty() && store.aliases().asSequence()
+            .filter { it.startsWith("user:") }
+            .any { store.getCertificate(it)?.encoded?.contentEquals(der) == true }
+    } catch (failure: Exception) {
+        Log.w("HTK", "Could not read the user CA store", failure)
+        false
     }
 
     /** Opens the closest Settings page available for user CA installation. */

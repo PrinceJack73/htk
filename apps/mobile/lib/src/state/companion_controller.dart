@@ -986,6 +986,31 @@ class CompanionController extends ChangeNotifier {
     }
   }
 
+  static const _linkCheckTimeout = Duration(seconds: 5);
+  int _linkFailures = 0;
+
+  /// Verifies the desktop still answers. Two failures in a row mark the link as
+  /// lost, so one slow reply does not interrupt phone capture.
+  Future<void> checkLink() async {
+    final client = _client;
+    if (client == null || _status != CompanionStatus.connected) return;
+    try {
+      await client.listSessions(limit: 1).timeout(_linkCheckTimeout);
+      _linkFailures = 0;
+    } on Object catch (error) {
+      if (_disposed ||
+          !identical(client, _client) ||
+          _status != CompanionStatus.connected) {
+        return;
+      }
+      final failure = classifyError(error);
+      final fatal = failure.isUnauthorized || failure.isPinMismatch;
+      if (!fatal && ++_linkFailures < 2) return;
+      _linkFailures = 0;
+      await _handleFailure(failure, autoReconnect: true);
+    }
+  }
+
   /// Fetches the desktop CA certificate used for on-device HTTPS capture.
   Future<String> fetchCaCertificatePem() async {
     final client = _client;

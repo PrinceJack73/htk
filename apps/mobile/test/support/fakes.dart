@@ -319,6 +319,10 @@ class FakeCaptureTunnelSource implements CaptureTunnelSource {
   Object? tunnelError;
   Object? caError;
   ProxyTunnel Function()? tunnelFactory;
+  void Function()? onCheckLink;
+
+  @override
+  Future<void> checkLink() async => onCheckLink?.call();
 
   int openCalls = 0;
   int caCalls = 0;
@@ -419,6 +423,10 @@ class FakeCapturePlatform implements CapturePlatform {
   void Function(int port)? onStartVpn;
   void Function()? onStopVpn;
   final List<String> calls = [];
+  bool caInstalled = false;
+
+  @override
+  Future<bool> isCaInstalled(String pem) async => caInstalled;
 
   @override
   Future<CaptureCapabilities> capabilities() async {

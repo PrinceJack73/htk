@@ -15,5 +15,8 @@ class CompanionCaptureSource implements CaptureTunnelSource {
   Future<ProxyTunnel> openTunnel() => controller.openCaptureTunnel();
 
   @override
+  Future<void> checkLink() => controller.checkLink();
+
+  @override
   Future<String> fetchCaCertificatePem() => controller.fetchCaCertificatePem();
 }

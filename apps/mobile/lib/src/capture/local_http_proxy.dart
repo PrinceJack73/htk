@@ -14,6 +14,10 @@ abstract class CaptureTunnelSource {
   /// Opens one tunnel over the paired TLS gRPC connection.
   Future<ProxyTunnel> openTunnel();
 
+  /// Asks the desktop for a reply. After repeated failures [isConnected] turns
+  /// false. Without this a dead link is only noticed while a session is open.
+  Future<void> checkLink();
+
   /// Fetches the desktop CA certificate as PEM.
   Future<String> fetchCaCertificatePem();
 }
@@ -260,6 +264,7 @@ class _Relay {
   final Completer<void> _finished = Completer<void>();
   Timer? _idle;
   bool _closed = false;
+  bool _responded = false;
 
   Future<void> get finished => _finished.future;
 
@@ -293,11 +298,25 @@ class _Relay {
       await for (final chunk in tunnel.incoming) {
         if (_closed) break;
         _touch();
+        _responded = true;
         socket.add(chunk);
         await socket.flush();
       }
     } on Object {
-      // A tunnel error closes the client socket below.
+      // The desktop can refuse a tunnel after it opened (limit reached, proxy
+      // down). Say so instead of dropping the client without a response.
+      if (!_closed && !_responded) {
+        try {
+          socket.write(
+            'HTTP/1.1 ${HttpStatus.badGateway} Tunnel refused\r\n'
+            'Content-Length: 0\r\n'
+            'Connection: close\r\n\r\n',
+          );
+          await socket.flush();
+        } on Object {
+          // The client may already be gone.
+        }
+      }
     } finally {
       await close();
     }

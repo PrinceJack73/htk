@@ -6,15 +6,24 @@ import '../design/tokens.dart';
 import '../design/widgets.dart';
 import '../pairing/pairing_link.dart';
 import '../state/companion_controller.dart';
+import 'scan_screen.dart';
 
 class PairScreen extends StatefulWidget {
-  const PairScreen({super.key, required this.controller, this.initialLink});
+  const PairScreen({
+    super.key,
+    required this.controller,
+    this.initialLink,
+    this.scanLink = scanPairingLink,
+  });
 
   final CompanionController controller;
 
   /// A `htk://pair?...` link opened from outside the app. Prefills the paste
   /// form but never submits automatically: the user still confirms.
   final String? initialLink;
+
+  /// Opens the QR scanner. Replaced in tests, which have no camera.
+  final Future<String?> Function(BuildContext context) scanLink;
 
   @override
   State<PairScreen> createState() => _PairScreenState();
@@ -77,6 +86,18 @@ class _PairScreenState extends State<PairScreen> {
       _link.text = text;
       _localError = null;
     });
+  }
+
+  /// Scanning is a deliberate action, so a valid code pairs right away.
+  Future<void> _scan() async {
+    FocusScope.of(context).unfocus();
+    final link = await widget.scanLink(context);
+    if (link == null || !mounted) return;
+    setState(() {
+      _mode = 0;
+      _link.text = link;
+    });
+    await _submit();
   }
 
   Future<void> _submit() async {
@@ -163,6 +184,13 @@ class _PairScreenState extends State<PairScreen> {
               ),
               const SizedBox(height: HtkSpace.x4),
             ],
+            HtkButton(
+              label: 'Scan QR code',
+              icon: Icons.qr_code_scanner_rounded,
+              expand: true,
+              onPressed: busy ? null : _scan,
+            ),
+            const SizedBox(height: HtkSpace.x4),
             HtkSegmented(
               values: const ['Paste link', 'Manual'],
               selected: _mode,
@@ -326,7 +354,7 @@ class _DesktopHelp extends StatelessWidget {
           _step(
             c,
             '3',
-            'Choose Pair a phone, then share the link or the four fields. '
+            'Choose Pair a phone, then scan the QR code with this phone. '
                 'The code expires quickly.',
           ),
           const SizedBox(height: HtkSpace.x2),

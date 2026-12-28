@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.net.ProxyInfo
 import android.net.VpnService
@@ -26,6 +27,7 @@ class HtkVpnService : VpnService() {
         private const val CHANNEL_ID = "htk.capture.vpn"
         private const val NOTIFICATION_ID = 4107
 
+        @Volatile private var instance: HtkVpnService? = null
         @Volatile private var state: String = "disabled"
         @Volatile private var error: String? = null
         @Volatile private var port: Int? = null
@@ -39,6 +41,26 @@ class HtkVpnService : VpnService() {
             "port" to port,
         )
 
+        val isRunning: Boolean
+            get() = state == "active" || state == "starting"
+
+        /**
+         * Ends the VPN. `stopService` alone is not enough: Android stays bound
+         * to the service while the VPN is up, so the service is not destroyed
+         * until the tun descriptor is closed.
+         */
+        fun stop(context: Context) {
+            instance?.let {
+                it.stopVpn()
+                it.stopSelf()
+            }
+            context.stopService(Intent(context, HtkVpnService::class.java))
+        }
+
+        fun markStarting(nextPort: Int) = setState("starting", null, nextPort)
+
+        fun markStopped() = setState("disabled", null, null)
+
         private fun setState(next: String, message: String? = null, nextPort: Int? = port) {
             state = next
             error = message
@@ -48,6 +70,11 @@ class HtkVpnService : VpnService() {
 
     private var tun: ParcelFileDescriptor? = null
     private var establishedPort: Int? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -185,6 +212,13 @@ class HtkVpnService : VpnService() {
         )
     }
 
+    /** Swiping the app away ends the Dart proxy, so the VPN must end too. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        stopVpn()
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onRevoke() {
         closeTun()
         establishedPort = null
@@ -194,6 +228,7 @@ class HtkVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        if (instance === this) instance = null
         closeTun()
         establishedPort = null
         if (state == "active" || state == "starting") {

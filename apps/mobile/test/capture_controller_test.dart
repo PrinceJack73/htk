@@ -234,6 +234,54 @@ void main() {
     });
   });
 
+  test('capture stops when the link check finds the desktop gone', () async {
+    final link = ValueNotifier(0);
+    final source = FakeCaptureTunnelSource();
+    source.onCheckLink = () {
+      source.connected = false;
+      link.value++;
+    };
+    final platform = FakeCapturePlatform();
+    final controller = PhoneCaptureController(
+      source: source,
+      platform: platform,
+      connectionState: link,
+      linkCheckInterval: const Duration(milliseconds: 10),
+      proxyFactory: FakeCaptureProxy.new,
+    );
+    addTearDown(controller.dispose);
+    await controller.enable();
+    expect(controller.isActive, isTrue);
+
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+
+    expect(controller.phase, CapturePhase.idle);
+    expect(controller.notice, contains('desktop connection'));
+    expect(platform.calls, contains('stopVpn'));
+  });
+
+  test('shows the CA as installed once Android trusts it', () async {
+    final platform = FakeCapturePlatform();
+    final controller = PhoneCaptureController(
+      source: FakeCaptureTunnelSource(),
+      platform: platform,
+      statusPollInterval: null,
+      proxyFactory: FakeCaptureProxy.new,
+    );
+    addTearDown(controller.dispose);
+    await controller.initialize();
+    await controller.refreshCaStatus();
+    expect(controller.caState, CaptureCaState.unknown);
+
+    platform.caInstalled = true;
+    await controller.refreshCaStatus();
+    expect(controller.caState, CaptureCaState.installed);
+
+    platform.caInstalled = false;
+    await controller.refreshCaStatus();
+    expect(controller.caState, CaptureCaState.unknown);
+  });
+
   group('PhoneCaptureController CA install', () {
     test('writes the CA to cache and opens the Android installer', () async {
       final directory = await Directory.systemTemp.createTemp('htk-ca-test');

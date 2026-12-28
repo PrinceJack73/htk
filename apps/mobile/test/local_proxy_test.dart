@@ -55,6 +55,23 @@ Future<Uint8List> readAll(Socket socket) async {
 }
 
 void main() {
+  test('answers 502 when the desktop refuses an opened tunnel', () async {
+    final tunnel = FakeProxyTunnel();
+    final source = FakeCaptureTunnelSource()..tunnelFactory = () => tunnel;
+    final proxy = LocalHttpProxy(source: source);
+    addTearDown(proxy.stop);
+    final port = await proxy.start();
+    final client = await Socket.connect(InternetAddress.loopbackIPv4, port);
+    addTearDown(client.destroy);
+
+    client.write('CONNECT example.com:443 HTTP/1.1\r\n\r\n');
+    await client.flush();
+    tunnel.fail(const ProxyTunnelException('too many active proxy tunnels'));
+
+    final response = utf8.decode(await readAll(client));
+    expect(response, startsWith('HTTP/1.1 502 '));
+  });
+
   test('relays an absolute-form HTTP proxy request byte-exactly', () async {
     final source = FakeCaptureTunnelSource();
     final proxy = LocalHttpProxy(source: source);
@@ -176,9 +193,12 @@ void main() {
     await client.flush();
     await Future<void>.delayed(const Duration(milliseconds: 20));
 
+    // Once bytes were relayed, no error response may be injected.
+    tunnel.addToClient([1, 2, 3]);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
     tunnel.fail(const ProxyTunnelException('desktop closed'));
-    final remaining = await readAll(client);
-    expect(remaining, isEmpty);
+    final received = await readAll(client);
+    expect(received, [1, 2, 3]);
     expect(proxy.activeTunnels, 0);
   });
 

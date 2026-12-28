@@ -29,7 +29,8 @@ authenticated link.
    listen address (default `0.0.0.0:8091`).
 2. Choose **Pair a phone** to get a one-time code, a QR code and a
    `htk://pair?...` link.
-3. In this app paste the link (or enter host, port, pairing ID, code and
+3. In this app tap **Scan QR code** and point the camera at the desktop; a valid
+   code pairs right away. Or paste the link (or enter host, port, pairing ID, code and
    fingerprint manually) and tap **Pair with desktop**. The link can also be
    opened directly: iOS registers the `htk` scheme (the system asks
    *Open in HTK Companion?* once) and Android matches `htk://pair`, which
@@ -249,8 +250,8 @@ behaves the same way.
   still work.
 - Pinned apps, apps that ignore user CAs, and non-proxy-aware or QUIC traffic
   are not decrypted; see **Android on-device capture → CA limits**.
-- QR display is on the desktop; the app accepts the copied/opened link or manual
-  fields (no camera scanner yet).
+- The QR scanner needs camera permission. Without it, paste or open the link or
+  use the manual fields.
 - No rules, replay or breakpoint controls on mobile yet.
 - Pairing codes still expire after five minutes and the remote listener must be
   enabled on the desktop for the whole session.

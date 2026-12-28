@@ -260,7 +260,8 @@ class CaptureScreen extends StatelessWidget {
               const SizedBox(height: HtkSpace.x3),
               HtkButton(
                 label: switch (capture.caState) {
-                  CaptureCaState.promptOpened => 'Install again',
+                  CaptureCaState.promptOpened ||
+                  CaptureCaState.installed => 'Install again',
                   CaptureCaState.manualInstall =>
                     'Save CA & open Settings again',
                   _ =>
@@ -401,8 +402,12 @@ class CaptureScreen extends StatelessWidget {
   Widget _caStatus(HtkPalette c) {
     final (text, color) = switch (capture.caState) {
       CaptureCaState.unknown => (
-        'Not installed from this app.',
+        'Not installed on this phone yet.',
         c.textTertiary,
+      ),
+      CaptureCaState.installed => (
+        'Installed. Android trusts this desktop CA.',
+        c.signal,
       ),
       CaptureCaState.fetching => ('Fetching the desktop CA…', c.info),
       CaptureCaState.promptOpened => (

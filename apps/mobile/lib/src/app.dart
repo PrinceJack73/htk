@@ -132,6 +132,7 @@ class _HtkCompanionAppState extends State<HtkCompanionApp>
     if (state == AppLifecycleState.resumed) {
       _controller.onAppResumed();
       unawaited(_capture.refreshStatus());
+      unawaited(_capture.refreshCaStatus());
     }
   }
 

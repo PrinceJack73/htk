@@ -71,7 +71,7 @@ The companions must eventually capture traffic on-device. Both platforms restric
   - The same device Bearer token as every other remote RPC guards the stream;
     unauthenticated and revoked tokens are rejected before a local connection
     is opened.
-  - At most 32 concurrent tunnels per device; a device over the cap receives
+  - At most 64 concurrent tunnels per device; a device over the cap receives
     `RESOURCE_EXHAUSTED` instead of growing tasks and sockets without bound.
     Reads are 16 KiB into a bounded outgoing queue, and a stream closes after
     five minutes without traffic.
@@ -126,7 +126,7 @@ On Android 10 the app opens `KeyChain.createInstallIntent()` with
 CA installs, so the app exports `htk-companion-ca.crt` to Downloads through
 `MediaStore` and opens Settings; the user finishes under Settings → Security →
 Encryption & credentials → Install a certificate. Android installs it as a
-**user CA**; the app cannot verify the manual step. Apps that pin certificates
+**user CA**; the app reads `AndroidCAStore` to show whether this exact CA is installed. Apps that pin certificates
 or ignore user CAs are not decryptable, and proxy-only capture does not cover
 QUIC/non-proxy-aware stacks.
 
@@ -137,7 +137,9 @@ required” state instead of starting the VPN or showing a permission error.
 Supporting older releases would require a userspace TCP/IP stack (Option C).
 
 **Lifecycle.** Enable order is proxy first, then VPN, so the listener exists
-before Android routes to it. Disable order is VPN first, then proxy. Capture
+before Android routes to it. Disable order is VPN first, then proxy. The proxy
+lives in the Flutter engine, so Back keeps the app in the background while
+capturing, and swiping the app away stops the VPN with it. Capture
 stops automatically when the desktop link closes (disconnect, revoke, stream
 loss), Android disables/revokes the VPN, or another VPN takes over. Remote
 session viewing continues to work while capture is off. iOS shows “Android only

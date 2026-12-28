@@ -80,6 +80,9 @@ abstract class CapturePlatform {
   Future<String> cacheDirectory();
   Future<CaInstallResult> installCaCertificate(String path);
 
+  /// Whether exactly this CA is in Android's user trust store.
+  Future<bool> isCaInstalled(String pem);
+
   /// Opens the Android Settings page used to install a user CA.
   Future<void> openCaSettings();
 }
@@ -225,6 +228,16 @@ class MethodChannelCapturePlatform implements CapturePlatform {
         manual: raw?['manual'] == true,
         file: raw?['file'] is String ? raw!['file'] as String : null,
       );
+    } on Object catch (error) {
+      throw CapturePlatformException(_messageFor(error), cause: error);
+    }
+  }
+
+  @override
+  Future<bool> isCaInstalled(String pem) async {
+    try {
+      return await _channel.invokeMethod<bool>('isCaInstalled', {'pem': pem}) ??
+          false;
     } on Object catch (error) {
       throw CapturePlatformException(_messageFor(error), cause: error);
     }

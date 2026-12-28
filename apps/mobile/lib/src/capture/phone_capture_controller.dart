@@ -20,7 +20,14 @@ enum CapturePhase {
   error,
 }
 
-enum CaptureCaState { unknown, fetching, promptOpened, manualInstall, error }
+enum CaptureCaState {
+  unknown,
+  fetching,
+  promptOpened,
+  manualInstall,
+  installed,
+  error,
+}
 
 /// Writes the fetched PEM to the app cache before the Android installer opens.
 typedef CaFileWriter = Future<void> Function(String path, String pem);
@@ -37,6 +44,7 @@ class PhoneCaptureController extends ChangeNotifier {
     Listenable? connectionState,
     this.maxConcurrentTunnels = 64,
     Duration? statusPollInterval = const Duration(seconds: 2),
+    Duration linkCheckInterval = const Duration(seconds: 5),
     Duration vpnStartTimeout = const Duration(seconds: 8),
     Duration vpnPollInterval = const Duration(milliseconds: 120),
     CaFileWriter? writeCaFile,
@@ -45,6 +53,7 @@ class PhoneCaptureController extends ChangeNotifier {
        _platform = platform,
        _connectionState = connectionState,
        _statusPollInterval = statusPollInterval,
+       _linkCheckInterval = linkCheckInterval,
        _vpnStartTimeout = vpnStartTimeout,
        _vpnPollInterval = vpnPollInterval,
        _writeCaFile = writeCaFile ?? _writeCaFileDefault,
@@ -54,6 +63,7 @@ class PhoneCaptureController extends ChangeNotifier {
              source: source,
              maxConcurrentTunnels: maxConcurrentTunnels,
            )) {
+    _wasConnected = source.isConnected;
     _connectionState?.addListener(_onConnectionChanged);
   }
 
@@ -62,6 +72,7 @@ class PhoneCaptureController extends ChangeNotifier {
   final Listenable? _connectionState;
   final int maxConcurrentTunnels;
   final Duration? _statusPollInterval;
+  final Duration _linkCheckInterval;
   final Duration _vpnStartTimeout;
   final Duration _vpnPollInterval;
   final CaFileWriter _writeCaFile;
@@ -81,6 +92,9 @@ class PhoneCaptureController extends ChangeNotifier {
   bool _disposed = false;
   int _generation = 0;
   Timer? _poll;
+  Timer? _linkCheck;
+  bool _checkingLink = false;
+  bool _wasConnected = false;
 
   bool get isAndroid => _platform.isAndroid;
   bool get isSupported => _capabilities?.supported == true;
@@ -124,6 +138,7 @@ class PhoneCaptureController extends ChangeNotifier {
       _notice = capabilities.message;
     }
     notifyListeners();
+    unawaited(refreshCaStatus());
   }
 
   /// Starts the local proxy, then the Android proxy-only VPN.
@@ -283,7 +298,7 @@ class PhoneCaptureController extends ChangeNotifier {
         );
       }
       final directory = await _platform.cacheDirectory();
-      final file = File('$directory${Platform.pathSeparator}htk-ca.pem');
+      final file = File('$directory/htk-ca.pem');
       await _writeCaFile(file.path, '$pem\n');
       _caPath = file.path;
       _caFingerprint = _pemFingerprint(pem);
@@ -306,6 +321,29 @@ class PhoneCaptureController extends ChangeNotifier {
       if (_disposed) return;
       _caState = CaptureCaState.error;
       _lastError = _describe(error);
+      notifyListeners();
+    }
+  }
+
+  /// Checks whether Android already trusts this desktop's CA. Runs on connect
+  /// and when the app resumes, because the user installs it from Settings.
+  Future<void> refreshCaStatus() async {
+    if (_disposed || !isSupported || !_source.isConnected) return;
+    final bool installed;
+    try {
+      final pem = (await _source.fetchCaCertificatePem()).trim();
+      installed = await _platform.isCaInstalled(pem);
+    } on Object {
+      return; // Unknown is not worth an error; the install button still works.
+    }
+    if (_disposed || _caState == CaptureCaState.fetching) return;
+    if (installed && _caState != CaptureCaState.installed) {
+      if (_caState == CaptureCaState.error) _lastError = null;
+      _caState = CaptureCaState.installed;
+      _notice = null;
+      notifyListeners();
+    } else if (!installed && _caState == CaptureCaState.installed) {
+      _caState = CaptureCaState.unknown;
       notifyListeners();
     }
   }
@@ -375,7 +413,11 @@ class PhoneCaptureController extends ChangeNotifier {
   }
 
   void _onConnectionChanged() {
-    if (_disposed || _source.isConnected) return;
+    if (_disposed) return;
+    final connected = _source.isConnected;
+    if (connected && !_wasConnected) unawaited(refreshCaStatus());
+    _wasConnected = connected;
+    if (connected) return;
     if (_phase != CapturePhase.active && _phase != CapturePhase.starting) {
       return;
     }
@@ -402,11 +444,27 @@ class PhoneCaptureController extends ChangeNotifier {
     final interval = _statusPollInterval;
     if (interval == null) return;
     _poll = Timer.periodic(interval, (_) => unawaited(refreshStatus()));
+    _linkCheck = Timer.periodic(
+      _linkCheckInterval,
+      (_) => unawaited(_checkLink()),
+    );
   }
 
   void _stopPolling() {
     _poll?.cancel();
     _poll = null;
+    _linkCheck?.cancel();
+    _linkCheck = null;
+  }
+
+  Future<void> _checkLink() async {
+    if (_checkingLink) return;
+    _checkingLink = true;
+    try {
+      await _source.checkLink();
+    } finally {
+      _checkingLink = false;
+    }
   }
 
   String _describe(Object error) {
