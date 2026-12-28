@@ -1125,5 +1125,7 @@ export interface HtkBridge {
     minimize(): void;
     toggleMaximize(): void;
     close(): void;
+    /** Names of collections with unsaved edits, for the warning before closing. */
+    setUnsaved?(names: string[]): void;
   };
 }

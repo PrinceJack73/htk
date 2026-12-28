@@ -745,7 +745,8 @@ function parseCommand(
     grpcMessageName: '',
     grpcMetadata: metadataText,
     grpcCompression: 'identity',
-    grpcTransport: 'auto',
+    // "auto" is TLS only, so plaintext targets need prior-knowledge HTTP/2.
+    grpcTransport: target.secure ? 'auto' : 'h2c',
     grpcTls: target.secure,
   };
   const request = makeImportedRequest({
@@ -773,11 +774,6 @@ function parseCommand(
       ...(verbose ? { verbose: true } : {}),
     },
   };
-  if (!target.secure) {
-    warnings.add(
-      `gRPCurl -plaintext target "${target.authority}" imported with TLS disabled (http:// URL, grpcTls=false); the gRPC stream composer currently only sends over HTTPS/h2.`,
-    );
-  }
   requests.push(request);
 }
 

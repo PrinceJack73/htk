@@ -16,6 +16,7 @@ import {
   type ScriptHttpResponseData,
   type ScriptRunRequestChain,
 } from './scripts';
+import { applyRequestPlugins, applyResponsePlugins, loadRequestPlugins } from './request-plugins';
 
 export interface ScriptSavedRequestBuildResult {
   skipped: boolean;
@@ -82,14 +83,17 @@ export async function executeScriptSavedRequest(
   }
   const now = deps.now ?? Date.now;
   const started = now();
-  const response = await deps.send(built.document);
+  const plugins = await loadRequestPlugins(target);
+  const document = await applyRequestPlugins(built.document, plugins.request);
+  throwIfAborted(signal);
+  const response = await applyResponsePlugins(await deps.send(document), plugins.response);
   throwIfAborted(signal);
   if (response.error) throw new Error(response.error);
   const postResult = (await deps.runPost({
     collection: built.collection,
     request: built.request,
     response,
-    document: built.document,
+    document,
     runVariables,
     chain: nextChain,
   })) as ScriptSavedRequestPostResult | undefined | null;

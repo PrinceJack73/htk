@@ -327,31 +327,52 @@ function htkMakeHook(source) {
   );
   return factory(sandbox, sandbox, sandbox, deny, undefined, undefined, undefined, deny);
 }
-function htkNormalize(value) {
-  if (typeof value === 'string') return value;
-  if (value === undefined) return 'null';
-  var json = JSON.stringify(value, null, 2);
-  return typeof json === 'string' ? json : String(value);
-}
 `;
 }
 
-const WORKER_SOURCE = `${makeHookFactoryScript()}
-self.onmessage = async function (event) {
-  var data = event.data || {};
-  try {
-    var fn = htkMakeHook(data.source);
-    if (typeof fn !== 'function') {
-      throw new Error('Plugin source must define async function hook(input) { ... } or assign window.hook.');
+/**
+ * Worker script with the plugin written into it. The app's content security
+ * policy allows blob scripts but not evaluating strings, so `new Function`
+ * cannot be used here. Network APIs are removed from the worker itself first.
+ */
+export function pluginWorkerScript(source: string): string {
+  return `(function () {
+  var deny = function () { throw new Error('Network access is disabled in the plugin sandbox.'); };
+  var lock = function (target, name, value) {
+    Object.defineProperty(target, name, { value: value, writable: false, configurable: false });
+  };
+  lock(self, 'fetch', deny);
+  lock(self, 'importScripts', deny);
+  ['XMLHttpRequest', 'WebSocket', 'EventSource', 'WebTransport', 'Worker'].forEach(function (name) {
+    lock(self, name, undefined);
+  });
+  if (self.navigator) lock(self.navigator, 'sendBeacon', deny);
+  var post = self.postMessage.bind(self);
+  self.onmessage = async function (event) {
+    var data = event.data || {};
+    try {
+      var sandbox = { fetch: deny, importScripts: deny, navigator: { sendBeacon: deny }, postMessage: function () {} };
+      sandbox.window = sandbox.self = sandbox.globalThis = sandbox;
+      var fn = self.htkPlugin(sandbox, sandbox, sandbox, sandbox.postMessage);
+      if (typeof fn !== 'function') {
+        throw new Error('Plugin source must define async function hook(input) { ... } or assign window.hook.');
+      }
+      var value = await fn(data.input);
+      if (typeof value !== 'string') value = JSON.stringify(value === undefined ? null : value, null, 2);
+      post({ id: data.id, ok: true, output: String(value) });
+    } catch (error) {
+      post({ id: data.id, ok: false, error: error && error.message ? error.message : String(error) });
     }
-    var value = await fn(data.input);
-    self.postMessage({ id: data.id, ok: true, output: htkNormalize(value) });
-  } catch (error) {
-    var message = error && error.message ? error.message : String(error);
-    self.postMessage({ id: data.id, ok: false, error: message });
-  }
+  };
+})();
+self.htkPlugin = function (window, self, globalThis, postMessage) {
+"use strict";
+${source}
+; if (typeof hook === "function") return hook;
+return typeof window.hook === "function" ? window.hook : null;
 };
 `;
+}
 
 function canUseWorker(): boolean {
   return (
@@ -391,7 +412,7 @@ function runInWorker(
       resolve(result);
     };
     try {
-      const blob = new Blob([WORKER_SOURCE], { type: 'text/javascript' });
+      const blob = new Blob([pluginWorkerScript(source)], { type: 'text/javascript' });
       url = URL.createObjectURL(blob);
       worker = new Worker(url);
       const id = Math.random().toString(36).slice(2);
@@ -426,7 +447,7 @@ function runInWorker(
           failure(`Plugin timed out after ${durationLabel(timeoutMs)}.`, true),
         );
       }, timeoutMs);
-      worker.postMessage({ id, source, input });
+      worker.postMessage({ id, input });
     } catch (error) {
       finish(failure(describeError(error)));
     }

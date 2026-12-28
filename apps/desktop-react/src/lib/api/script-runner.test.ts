@@ -532,6 +532,43 @@ describe('saved-request runRequest orchestration', () => {
     });
   });
 
+  it('applies the plugins selected on the saved request', async () => {
+    const collection = collectionWithSavedRequests();
+    const target = collection.items.find(
+      (item): item is RequestModel => item.kind === 'request' && item.id === 'req_b',
+    )!;
+    target.requestPluginIds = ['p'];
+    target.responsePluginIds = ['p'];
+    const plugin = {
+      id: 'p',
+      name: 'P',
+      enabled: true,
+      hooks: ['request', 'response'],
+      source:
+        'async function hook(input) { return input.request ? { url: input.request.url + "?p=1" } : { status: 207 }; }',
+    };
+    vi.stubGlobal('window', { htk: { storage: { read: async () => JSON.stringify([plugin]) } } });
+    try {
+      const send = vi.fn(async () => sendResponse({ status: 200 }));
+      const document = { url: 'https://api.test/b', method: 'GET', headers: [], body: { mode: 'none' } };
+      const result = await executeScriptSavedRequest(
+        collection,
+        'req_b',
+        undefined,
+        initialScriptRunRequestChain('req_a'),
+        {
+          build: async () => ({ skipped: false, document, collection, request: target }),
+          send,
+          runPost: async () => undefined,
+        },
+      );
+      expect(send).toHaveBeenCalledWith({ ...document, url: 'https://api.test/b?p=1' });
+      expect(result.status).toBe(207);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('merges nested pre/post logs, tests, visualizer and deeper run summaries', async () => {
     const collection = collectionWithSavedRequests();
     const chain = initialScriptRunRequestChain('req_a');

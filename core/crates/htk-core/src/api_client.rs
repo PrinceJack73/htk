@@ -34,6 +34,7 @@ use tokio::io::{AsyncRead, AsyncWriteExt};
 use crate::{
     api_cookie::CookieJar,
     api_digest, api_ntlm,
+    api_store::is_sensitive_name,
     api_timing::{elapsed_ms, ConnectTimings},
     ca, h2_upstream, h3_upstream,
     proxy::{self, Negotiated},
@@ -54,6 +55,8 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 /// Redirects followed before the request fails.
 pub const MAX_REDIRECTS: usize = 5;
+/// Highest redirect count a request may ask for (the desktop offers 0-50).
+pub const MAX_REDIRECT_LIMIT: usize = 50;
 
 /// Headers that describe a single hop or are recomputed from the URL/body.
 const HOP_BY_HOP: &[&str] = &[
@@ -71,6 +74,10 @@ const HOP_BY_HOP: &[&str] = &[
 #[derive(Clone)]
 pub struct ApiClient {
     pool: Arc<UpstreamPool>,
+    /// Connections opened with `verify_tls: false`. Kept apart from `pool` so
+    /// an unverified connection is never reused by a verifying request (or by
+    /// the capture proxy, which shares `pool`).
+    unverified_pool: Arc<UpstreamPool>,
     /// Upstream trust configuration (extra roots). `None` uses the built-in
     /// webpki roots. `verify_tls=false` overrides this per request.
     origin_tls: Option<Arc<rustls::ClientConfig>>,
@@ -87,12 +94,25 @@ impl ApiClient {
     pub fn new(pool: Arc<UpstreamPool>, origin_tls: Option<Arc<rustls::ClientConfig>>) -> Self {
         Self {
             pool,
+            unverified_pool: Arc::new(UpstreamPool::default()),
             origin_tls,
             max_response_bytes: MAX_RESPONSE_BYTES,
             max_body_bytes: MAX_MULTIPART_BODY_BYTES,
             cookie_jar: None,
             cert_cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// The connection pool for a request's trust level. Alt-Svc/SVCB discovery
+    /// is not trust-sensitive and always stays on the shared `pool`.
+    fn connections(&self, verify_tls: bool) -> &UpstreamPool {
+        if verify_tls {
+            return &self.pool;
+        }
+        self.unverified_pool
+            .h3()
+            .configure(self.pool.h3().options());
+        &self.unverified_pool
     }
 
     /// Replace the response-body cap. Values above [`MAX_RESPONSE_BYTES`] are
@@ -179,12 +199,18 @@ impl ApiClient {
             }
             timings.prepare_ms += elapsed_ms(prepare_started);
 
+            // Never answer another origin's challenge with the user's password.
+            let hop_auth = if hop.accepts_credentials() {
+                &spec.auth
+            } else {
+                &RequestAuth::None
+            };
             let sent = if let RequestAuth::Ntlm {
                 username,
                 password,
                 domain,
                 workstation,
-            } = &spec.auth
+            } = hop_auth
             {
                 let credentials = api_ntlm::NtlmCredentials {
                     username: username.clone(),
@@ -249,10 +275,7 @@ impl ApiClient {
                 )
                 .await
                 {
-                    Ok(Ok(sent)) => match decode_grpc_web_sent(
-                        sent,
-                        spec.settings.grpc_protocol,
-                    ) {
+                    Ok(Ok(sent)) => match decode_grpc_web_sent(sent, spec.settings.grpc_protocol) {
                         Ok(decoded) => decoded,
                         Err(error) => {
                             return self.failure(
@@ -303,7 +326,7 @@ impl ApiClient {
                     algorithm,
                     qop,
                     disable_retry,
-                } = &spec.auth
+                } = hop_auth
                 {
                     if !*disable_retry {
                         if digest_retried {
@@ -323,7 +346,12 @@ impl ApiClient {
                             return response;
                         }
                         match digest_retry_header(
-                            &hop, &sent.headers, username, password, algorithm, qop,
+                            &hop,
+                            &sent.headers,
+                            username,
+                            password,
+                            algorithm,
+                            qop,
                         ) {
                             Ok(Some(authorization)) => {
                                 digest_header = Some(authorization);
@@ -549,12 +577,10 @@ impl ApiClient {
             {
                 let response_text = proxy::header(&pending.headers, "content-type")
                     .is_some_and(|value| value.to_ascii_lowercase().contains("grpc-web-text"));
-                let text = spec.settings.grpc_protocol == GrpcProtocol::GrpcWebText
-                    || response_text;
-                pending.body = ApiStreamBody::GrpcWeb(Box::new(GrpcWebBody::new(
-                    pending.body,
-                    text,
-                )));
+                let text =
+                    spec.settings.grpc_protocol == GrpcProtocol::GrpcWebText || response_text;
+                pending.body =
+                    ApiStreamBody::GrpcWeb(Box::new(GrpcWebBody::new(pending.body, text)));
             }
 
             // Record cookies from every response head, including redirects, so
@@ -798,14 +824,14 @@ impl ApiClient {
         let tls_config = Arc::new(self.tls_config(&[b"h2"], verify_tls)?);
 
         let mut pending = None;
-        if let Some(sender) = self.pool.h2(&key) {
+        if let Some(sender) = self.connections(verify_tls).h2(&key) {
             match self
                 .send_h2_pending(&sender, hop, headers, target, timeout)
                 .await?
             {
                 Some(response) => pending = Some(response),
                 // Nothing was sent; the pooled connection died while idle.
-                None => self.pool.evict_h2(&key),
+                None => self.connections(verify_tls).evict_h2(&key),
             }
         }
         let pending = match pending {
@@ -835,7 +861,7 @@ impl ApiClient {
                 };
                 match negotiated {
                     Negotiated::H2(sender) => {
-                        self.pool.put_h2(key, sender.clone());
+                        self.connections(verify_tls).put_h2(key, sender.clone());
                         self.send_h2_pending(&sender, hop, headers, target, timeout)
                             .await?
                             .ok_or_else(|| anyhow!("h2 connection unavailable"))?
@@ -879,7 +905,7 @@ impl ApiClient {
 
         for candidate in candidates {
             let opened = self
-                .pool
+                .connections(verify_tls)
                 .h3()
                 .send_request_streaming(
                     &tls_config,
@@ -1027,14 +1053,14 @@ impl ApiClient {
             port: target.port,
         };
         let mut request = None;
-        if let Some(sender) = self.pool.h2(&key) {
+        if let Some(sender) = self.connections(spec.settings.verify_tls).h2(&key) {
             match self
                 .send_bidi_request(&sender, hop, &headers, &target, timeout)
                 .await?
             {
                 Some(sent) => request = Some(sent),
                 // Nothing was sent; the pooled connection died while idle.
-                None => self.pool.evict_h2(&key),
+                None => self.connections(spec.settings.verify_tls).evict_h2(&key),
             }
         }
         let mut request = match request {
@@ -1064,7 +1090,8 @@ impl ApiClient {
                 };
                 match negotiated {
                     Negotiated::H2(sender) => {
-                        self.pool.put_h2(key, sender.clone());
+                        self.connections(spec.settings.verify_tls)
+                            .put_h2(key, sender.clone());
                         self.send_bidi_request(&sender, hop, &headers, &target, timeout)
                             .await?
                             .ok_or_else(|| anyhow!("h2 connection unavailable"))?
@@ -1118,7 +1145,7 @@ impl ApiClient {
 
         for candidate in candidates {
             let opened = self
-                .pool
+                .connections(spec.settings.verify_tls)
                 .h3()
                 .send_request_streaming(
                     &tls_config,
@@ -1315,7 +1342,7 @@ impl ApiClient {
 
         if allow_h2 {
             let pool_started = Instant::now();
-            let pooled = self.pool.h2(&key);
+            let pooled = self.connections(verify_tls).h2(&key);
             timings.socket_ms += elapsed_ms(pool_started);
             if let Some(sender) = pooled {
                 let cached = self.cached_certificate(&key);
@@ -1326,18 +1353,16 @@ impl ApiClient {
                 {
                     Some(response) => return Ok(response),
                     // Nothing was sent; the pooled connection died while idle.
-                    None => self.pool.evict_h2(&key),
+                    None => self.connections(verify_tls).evict_h2(&key),
                 }
             }
         }
 
         let (negotiated, connect_timings) = if allow_h2 && !target.tls {
-            let (sender, connect_timings) = tokio::time::timeout(
-                timeout,
-                proxy::connect_h2c_timed(&target.host, target.port),
-            )
-            .await
-            .map_err(|_| anyhow!("upstream connect timed out"))??;
+            let (sender, connect_timings) =
+                tokio::time::timeout(timeout, proxy::connect_h2c_timed(&target.host, target.port))
+                    .await
+                    .map_err(|_| anyhow!("upstream connect timed out"))??;
             (Negotiated::H2(sender), connect_timings)
         } else {
             tokio::time::timeout(
@@ -1358,7 +1383,7 @@ impl ApiClient {
 
         match negotiated {
             Negotiated::H2(sender) => {
-                self.pool.put_h2(key, sender.clone());
+                self.connections(verify_tls).put_h2(key, sender.clone());
                 self.send_h2(&sender, hop, headers, target, timeout, timings)
                     .await?
                     .ok_or_else(|| anyhow!("h2 connection unavailable"))
@@ -1394,9 +1419,14 @@ impl ApiClient {
     ) -> Result<SentResponse> {
         let target = split_target(&hop.url)?;
         let tls_config = Arc::new(self.tls_config(&[b"http/1.1"], verify_tls)?);
-        let (negotiated, connect_timings) =
-            proxy::connect_negotiated_timed(&target.host, target.port, target.tls, false, &tls_config)
-                .await?;
+        let (negotiated, connect_timings) = proxy::connect_negotiated_timed(
+            &target.host,
+            target.port,
+            target.tls,
+            false,
+            &tls_config,
+        )
+        .await?;
         timings.add_connect(&connect_timings);
         let key = UpstreamKey {
             tls: target.tls,
@@ -1585,7 +1615,7 @@ impl ApiClient {
         for candidate in targets {
             let ttfb_started = Instant::now();
             let pending = self
-                .pool
+                .connections(verify_tls)
                 .h3()
                 .send_request(
                     &tls_config,
@@ -1913,9 +1943,7 @@ impl GrpcProtocol {
             "" | "grpc" => Ok(Self::Grpc),
             "grpc-web" | "grpcweb" => Ok(Self::GrpcWeb),
             "grpc-web-text" | "grpcwebtext" => Ok(Self::GrpcWebText),
-            other => bail!(
-                "grpc_protocol must be grpc, grpc-web or grpc-web-text (got {other:?})"
-            ),
+            other => bail!("grpc_protocol must be grpc, grpc-web or grpc-web-text (got {other:?})"),
         }
     }
 }
@@ -1937,6 +1965,9 @@ pub struct RequestSettings {
     pub send_cookies: bool,
     /// Native gRPC, gRPC-Web binary or gRPC-Web base64 text framing.
     pub grpc_protocol: GrpcProtocol,
+    /// Extra header names that carry credentials. Like `Authorization`, they
+    /// are dropped when a redirect leaves the origin.
+    pub credential_headers: Vec<String>,
 }
 
 impl Default for RequestSettings {
@@ -1950,6 +1981,7 @@ impl Default for RequestSettings {
             cookies: true,
             send_cookies: true,
             grpc_protocol: GrpcProtocol::Grpc,
+            credential_headers: Vec::new(),
         }
     }
 }
@@ -2269,11 +2301,13 @@ fn streaming_preconditions(
         return Ok(StreamingMode::H1);
     }
     if !target.tls && spec.settings.http_version == "h3" {
-        bail!("{what} require an https:// URL for HTTP/3 (got {})", spec.url);
+        bail!(
+            "{what} require an https:// URL for HTTP/3 (got {})",
+            spec.url
+        );
     }
     let mode = streaming_mode(spec, target)?;
-    if !target.tls && !matches!(mode, StreamingMode::H2) && spec.settings.http_version != "auto"
-    {
+    if !target.tls && !matches!(mode, StreamingMode::H2) && spec.settings.http_version != "auto" {
         bail!("{what} require an https:// URL (got {})", spec.url);
     }
     Ok(mode)
@@ -2390,6 +2424,9 @@ struct RawSettings {
     send_cookies: Option<bool>,
     #[serde(alias = "grpcProtocol")]
     grpc_protocol: Option<String>,
+    /// Extra header names holding credentials (e.g. a custom API-key header),
+    /// dropped when a redirect leaves the origin.
+    credential_headers: Vec<String>,
 }
 
 impl RequestSpec {
@@ -2560,9 +2597,8 @@ impl RequestSpec {
         if !matches!(http_version.as_str(), "auto" | "h1" | "h2" | "h2c" | "h3") {
             bail!("http_version must be auto, h1, h2, h2c or h3 (got {http_version:?})");
         }
-        let grpc_protocol = GrpcProtocol::parse(
-            settings.grpc_protocol.as_deref().unwrap_or("grpc"),
-        )?;
+        let grpc_protocol =
+            GrpcProtocol::parse(settings.grpc_protocol.as_deref().unwrap_or("grpc"))?;
         let mut headers = headers;
         let mut body_bytes = body_bytes;
         if grpc_protocol.is_grpc_web() {
@@ -2596,12 +2632,13 @@ impl RequestSpec {
                 max_redirects: settings
                     .max_redirects
                     .unwrap_or(MAX_REDIRECTS)
-                    .min(MAX_REDIRECTS),
+                    .min(MAX_REDIRECT_LIMIT),
                 http_version,
                 verify_tls: settings.verify_tls.unwrap_or(true),
                 cookies: settings.cookies.unwrap_or(true),
                 send_cookies: settings.send_cookies.unwrap_or(true),
                 grpc_protocol,
+                credential_headers: settings.credential_headers,
             },
         })
     }
@@ -3075,6 +3112,12 @@ pub(crate) fn split_target(url: &str) -> Result<Target> {
     if authority.contains('@') {
         bail!("URL userinfo is not supported");
     }
+    if authority
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        bail!("URL host contains a space or control character");
+    }
     let (host, port) = proxy::split_host_port(authority, if tls { 443 } else { 80 });
     if host.is_empty() {
         bail!("URL {url:?} has no host");
@@ -3086,12 +3129,35 @@ pub(crate) fn split_target(url: &str) -> Result<Target> {
     } else {
         path.to_string()
     };
+    let path = encode_request_target(&path);
     Ok(Target {
         tls,
         host,
         port,
         path,
     })
+}
+
+/// Percent-encode bytes that may not appear in a request target. Line breaks
+/// (often from a variable's value) would otherwise end the HTTP/1 request line
+/// and inject headers. Existing escapes are left alone.
+fn encode_request_target(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte > 0x20 && byte < 0x7f {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Same origin, or the same host upgrading from default-port http to https.
+fn keeps_credentials(from: &Target, to: &Target) -> bool {
+    from.host.eq_ignore_ascii_case(&to.host)
+        && ((from.tls == to.tls && from.port == to.port)
+            || (!from.tls && from.port == 80 && to.tls && to.port == 443))
 }
 
 /// The evolving request across redirects.
@@ -3101,6 +3167,10 @@ struct Hop {
     url: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    /// URL the user asked for: the only origin their credentials belong to.
+    initial_url: String,
+    /// Lower-case names of headers the client marked as carrying credentials.
+    credential_headers: Vec<String>,
 }
 
 impl Hop {
@@ -3110,6 +3180,16 @@ impl Hop {
             url: spec.url.clone(),
             headers: spec.headers.clone(),
             body: spec.body.clone(),
+            initial_url: spec.url.clone(),
+            credential_headers: spec.settings.credential_headers.clone(),
+        }
+    }
+
+    /// Whether challenge credentials (Digest/NTLM) may be used for this hop.
+    fn accepts_credentials(&self) -> bool {
+        match (split_target(&self.initial_url), split_target(&self.url)) {
+            (Ok(initial), Ok(current)) => keeps_credentials(&initial, &current),
+            _ => false,
         }
     }
 
@@ -3140,6 +3220,17 @@ impl Hop {
             self.headers.retain(|(name, _)| {
                 !name.eq_ignore_ascii_case("authorization")
                     && !name.eq_ignore_ascii_case("proxy-authorization")
+            });
+        }
+        if !keeps_credentials(&current_target, &next_target) {
+            // User-authored cookies and API keys belong to the origin they
+            // were written for. Jar cookies are re-evaluated for every hop.
+            let marked = std::mem::take(&mut self.credential_headers);
+            self.headers.retain(|(name, _)| {
+                !is_sensitive_name(name)
+                    && !marked
+                        .iter()
+                        .any(|header| header.eq_ignore_ascii_case(name))
             });
         }
         self.url = next;
@@ -3396,13 +3487,8 @@ pub struct H1Body {
 
 enum H1BodyMode {
     Empty,
-    Chunked {
-        remaining: usize,
-        need_crlf: bool,
-    },
-    ContentLength {
-        remaining: usize,
-    },
+    Chunked { remaining: usize, need_crlf: bool },
+    ContentLength { remaining: usize },
     Close,
 }
 
@@ -3549,7 +3635,9 @@ struct Base64StreamDecoder {
 
 impl Base64StreamDecoder {
     fn new() -> Self {
-        Self { pending: Vec::new() }
+        Self {
+            pending: Vec::new(),
+        }
     }
 
     fn push(&mut self, bytes: &[u8]) -> Result<Vec<u8>> {
@@ -3721,8 +3809,7 @@ impl GrpcWebBody {
 
     async fn trailers(&mut self, timeout: Duration) -> Result<Vec<(String, String)>> {
         if self.transport_trailers.is_none() {
-            self.transport_trailers =
-                Some(Box::pin(self.inner.trailers(timeout)).await?);
+            self.transport_trailers = Some(Box::pin(self.inner.trailers(timeout)).await?);
         }
         Ok(merge_trailers(
             self.transport_trailers.take().unwrap_or_default(),
@@ -3733,10 +3820,7 @@ impl GrpcWebBody {
 
 /// Decode a buffered gRPC-Web unary response into native gRPC wire frames and
 /// merged trailers. Non-gRPC-Web response bodies are left untouched.
-fn decode_grpc_web_sent(
-    sent: SentResponse,
-    protocol: GrpcProtocol,
-) -> Result<SentResponse> {
+fn decode_grpc_web_sent(sent: SentResponse, protocol: GrpcProtocol) -> Result<SentResponse> {
     if !protocol.is_grpc_web() {
         return Ok(sent);
     }
@@ -3748,8 +3832,7 @@ fn decode_grpc_web_sent(
         // so the UI can display its status and body.
         return Ok(sent);
     }
-    let text = protocol == GrpcProtocol::GrpcWebText
-        || content_type.contains("grpc-web-text");
+    let text = protocol == GrpcProtocol::GrpcWebText || content_type.contains("grpc-web-text");
     let mut decoder = Base64StreamDecoder::new();
     let decoded = if text {
         let mut bytes = decoder.push(&sent.body)?;
@@ -3802,14 +3885,54 @@ fn decode_grpc_web_sent(
 /// result to the response cap. Decoding is best-effort: unsupported or corrupt
 /// encodings leave the wire bytes intact, like capture. Returns the body plus
 /// whether the decoded result had to be truncated.
+///
+/// This deliberately does not use the capture path's decoder: that one gives up
+/// at a small preview limit, which would hand the user compressed bytes.
 fn decode_body(body: Vec<u8>, headers: &[(String, String)], cap: usize) -> (Vec<u8>, bool) {
-    let encoding = proxy::header(headers, "content-encoding");
-    let mut decoded = proxy::decode_content_encoding(body, encoding.as_deref());
-    let truncated = decoded.len() > cap;
-    if truncated {
-        decoded.truncate(cap);
+    let encoding = proxy::header(headers, "content-encoding").unwrap_or_default();
+    let mut decoded: Option<Vec<u8>> = None;
+    let mut truncated = false;
+    for encoding in encoding.split(',').map(str::trim).rev() {
+        if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
+            continue;
+        }
+        match decode_layer(decoded.as_deref().unwrap_or(&body), encoding, cap) {
+            Some((layer, layer_truncated)) => {
+                decoded = Some(layer);
+                truncated |= layer_truncated;
+            }
+            None => {
+                decoded = None;
+                break;
+            }
+        }
     }
-    (decoded, truncated)
+    let mut result = decoded.unwrap_or(body);
+    if result.len() > cap {
+        result.truncate(cap);
+        truncated = true;
+    }
+    (result, truncated)
+}
+
+/// Decode one encoding, stopping at `cap` bytes so a decompression bomb cannot
+/// exhaust memory. `None` means unsupported or corrupt input.
+fn decode_layer(body: &[u8], encoding: &str, cap: usize) -> Option<(Vec<u8>, bool)> {
+    fn read(reader: impl std::io::Read, cap: usize) -> Option<(Vec<u8>, bool)> {
+        let mut out = Vec::new();
+        reader.take(cap as u64 + 1).read_to_end(&mut out).ok()?;
+        let truncated = out.len() > cap;
+        out.truncate(cap);
+        Some((out, truncated))
+    }
+    match encoding.to_ascii_lowercase().as_str() {
+        "gzip" | "x-gzip" => read(flate2::read::GzDecoder::new(body), cap),
+        "deflate" => read(flate2::read::ZlibDecoder::new(body), cap)
+            .or_else(|| read(flate2::read::DeflateDecoder::new(body), cap)),
+        "br" => read(brotli_decompressor::Decompressor::new(body, 4096), cap),
+        "zstd" => read(zstd::stream::read::Decoder::new(body).ok()?, cap),
+        _ => None,
+    }
 }
 
 /// A rustls verifier that accepts every server certificate. Only used when a

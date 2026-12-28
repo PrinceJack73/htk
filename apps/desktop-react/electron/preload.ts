@@ -269,6 +269,7 @@ const bridge: HtkBridge = {
     minimize: () => ipcRenderer.send('window:minimize'),
     toggleMaximize: () => ipcRenderer.send('window:toggleMaximize'),
     close: () => ipcRenderer.send('window:close'),
+    setUnsaved: (names: string[]) => ipcRenderer.send('window:setUnsaved', names),
   },
 };
 

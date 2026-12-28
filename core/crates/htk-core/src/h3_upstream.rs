@@ -75,6 +75,10 @@ pub const H3_MAX_PUSH_ID: u64 = 16;
 
 /// Accepted push streams buffered per connection (and per exchange inbox).
 pub const H3_PUSH_QUEUE: usize = 16;
+/// Longest time spent on QUIC handshakes before HTTP/3 counts as unavailable.
+const MAX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Shortest useful wait per address when a host resolves to many.
+const MIN_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// The h3 request/response stream returned by `SendRequest::send_request`.
 pub type H3Stream = RequestStream<BidiStream<Bytes>, Bytes>;
@@ -697,7 +701,7 @@ impl H3Pool {
                         connect_port,
                         connect_addresses,
                         allow_0rtt,
-                        timeout,
+                        handshake_budget(timeout),
                     )
                     .await
                 {
@@ -727,7 +731,7 @@ impl H3Pool {
             Ok(Ok(stream)) => {
                 if let Some(accepted) = zero_rtt {
                     self.zero_rtt_attempts.fetch_add(1, Ordering::Relaxed);
-                    match tokio::time::timeout(timeout, accepted).await {
+                    match tokio::time::timeout(handshake_budget(timeout), accepted).await {
                         Ok(true) => {
                             self.zero_rtt_accepted.fetch_add(1, Ordering::Relaxed);
                             Ok(OpenStream::Sent(SentStream {
@@ -794,6 +798,8 @@ impl H3Pool {
             return Err(anyhow!("no addresses for h3 origin {host}:{port}"));
         }
 
+        // Share the budget so one dead address cannot use up all of it.
+        let timeout = (timeout / addresses.len() as u32).max(MIN_HANDSHAKE_TIMEOUT.min(timeout));
         let mut last_error = None;
         for address in addresses {
             let endpoint = self.endpoint_for(address)?;
@@ -1272,6 +1278,12 @@ where
 
 /// Translate the proxy's origin TLS config into a QUIC config: ALPN `h3`,
 /// TLS 1.3 only, no 0-RTT, same roots and verifier.
+/// Networks that drop UDP never answer a QUIC handshake. Give up well before the
+/// request's own timeout so there is time left to fall back to TCP.
+fn handshake_budget(timeout: Duration) -> Duration {
+    (timeout / 2).min(MAX_HANDSHAKE_TIMEOUT)
+}
+
 fn quic_client_config(origin: &rustls::ClientConfig) -> Result<quinn::ClientConfig> {
     crate::init_crypto();
     let mut config = origin.clone();

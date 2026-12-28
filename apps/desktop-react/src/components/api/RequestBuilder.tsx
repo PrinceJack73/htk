@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import {
   ChevronDown,
   Code2,
@@ -12,9 +12,11 @@ import {
   API_METHODS,
   RAW_BODY_TYPES,
   RAW_BODY_TYPE_LABELS,
+  applyRequestUrlText,
   normalizeRawBodyType,
   rawBodyLanguage,
   requestAutoHeaders,
+  requestUrlText,
   type BodyMode,
   type RequestModel,
 } from '@/lib/api-model';
@@ -62,7 +64,17 @@ function RequestBuilder({
   const request = workspace.selectedRequest;
   const collection = workspace.selectedCollection;
   const methodValue = request?.method ?? 'GET';
-  const urlValue = request?.url ?? '';
+  const [urlDraft, setUrlDraft] = useState<{
+    text: string;
+    url: string;
+    params: RequestModel['params'];
+  } | null>(null);
+  // Show the text exactly as typed until the URL or params change elsewhere.
+  const urlValue = !request
+    ? ''
+    : urlDraft && urlDraft.url === request.url && urlDraft.params === request.params
+      ? urlDraft.text
+      : requestUrlText(request);
   const methodOptions = useMemo(() => {
     const options = API_METHODS.map((method) => ({ value: method, label: method }));
     if (!options.some((option) => option.value === methodValue)) {
@@ -208,10 +220,13 @@ function RequestBuilder({
         )}
         <InputContextMenu>
           <input
-            value={request.url}
-            onChange={(event) =>
-              update((current) => ({ ...current, url: event.target.value }))
-            }
+            value={urlValue}
+            onChange={(event) => {
+              const text = event.target.value;
+              const next = applyRequestUrlText(request, text);
+              setUrlDraft({ text, url: next.url, params: next.params });
+              update((current) => ({ ...current, url: next.url, params: next.params }));
+            }}
             onKeyDown={(event) => {
               if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey) {
                 event.preventDefault();

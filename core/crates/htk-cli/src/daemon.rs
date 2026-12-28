@@ -192,8 +192,6 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
     )
     .context("open companion pairing state")?;
     let api_client = ApiClient::new(Arc::clone(&pool), upstream_tls.clone())
-        .with_max_response_bytes(config.max_body_bytes)
-        .with_max_body_bytes(config.max_body_bytes)
         .with_cookie_jar(Arc::new(htk_core::CookieJar::open(
             api_root.join("api-cookies.json"),
         )));
@@ -448,7 +446,9 @@ struct Retention {
 const TUNNEL_READ_BYTES: usize = 16 * 1024;
 /// Outgoing queue between the proxy reader and the gRPC response stream.
 const TUNNEL_OUTGOING_QUEUE: usize = 16;
-const TUNNEL_DEFAULT_MAX_PER_DEVICE: usize = 32;
+/// Matches the companion's own limit (`LocalHttpProxy.maxConcurrentTunnels`): a
+/// lower value here makes a busy phone lose connections it already accepted.
+const TUNNEL_DEFAULT_MAX_PER_DEVICE: usize = 64;
 const TUNNEL_DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Per-device proxy-tunnel concurrency and idle policy.

@@ -52,7 +52,7 @@ pub struct CollectionDocument {
 }
 
 /// Header/query/auth names whose values must never reach API history.
-fn is_sensitive_name(name: &str) -> bool {
+pub(crate) fn is_sensitive_name(name: &str) -> bool {
     let name = name.trim().to_ascii_lowercase();
     if matches!(
         name.as_str(),

@@ -375,39 +375,22 @@ fn default_cookie_path(request_path: &str) -> String {
     }
 }
 
+// Like browsers (RFC 6265 section 5), accept what servers really send rather than the
+// stricter grammar servers are asked to follow: spaces, commas, quotes and
+// names such as `cart[id]` are common. Control characters stay rejected.
 fn valid_cookie_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 256
-        && name.bytes().all(|byte| {
-            byte > 0x20
-                && byte < 0x7f
-                && !matches!(
-                    byte,
-                    b'(' | b')'
-                        | b'<'
-                        | b'>'
-                        | b'@'
-                        | b','
-                        | b';'
-                        | b':'
-                        | b'\\'
-                        | b'"'
-                        | b'/'
-                        | b'['
-                        | b']'
-                        | b'?'
-                        | b'='
-                        | b'{'
-                        | b'}'
-                )
-        })
+        && name
+            .bytes()
+            .all(|byte| (0x20..0x7f).contains(&byte) && byte != b';' && byte != b'=')
 }
 
 fn valid_cookie_value(value: &str) -> bool {
     value.len() <= MAX_COOKIE_BYTES
         && value
             .bytes()
-            .all(|byte| (0x21..0x7f).contains(&byte) && byte != b';' && byte != b',')
+            .all(|byte| (0x20..0x7f).contains(&byte) && byte != b';')
 }
 
 fn load(path: &Path) -> Option<JarFile> {
@@ -579,6 +562,24 @@ mod tests {
         let huge = format!("big={}", "x".repeat(MAX_COOKIE_BYTES));
         set(&jar, "c", "https://a.example.test/", &huge);
         assert!(jar.cookie_header("c", "https://a.example.test/").is_none());
+    }
+
+    #[test]
+    fn accepts_the_cookie_characters_browsers_accept() {
+        let jar = jar();
+        let url = "https://a.example.test/";
+        for value in ["a=one two", "b=1,2", "c[id]=3", "d=\"q\"", "e=x=y"] {
+            set(&jar, "c", url, value);
+        }
+        let header = jar.cookie_header("c", url).expect("cookies");
+        let mut pairs: Vec<&str> = header.split("; ").collect();
+        pairs.sort_unstable();
+        assert_eq!(pairs, ["a=one two", "b=1,2", "c[id]=3", "d=\"q\"", "e=x=y"]);
+        set(&jar, "c", url, "bad=a\r\nX-Evil: 1");
+        assert!(!jar
+            .cookie_header("c", url)
+            .expect("cookies")
+            .contains("bad"));
     }
 
     #[test]

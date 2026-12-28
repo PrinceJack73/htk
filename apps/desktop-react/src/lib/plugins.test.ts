@@ -5,6 +5,7 @@ import {
   buildPluginHookInput,
   newPluginId,
   parsePluginHooks,
+  pluginWorkerScript,
   pluginExportExtensionFor,
   pluginFromJson,
   runHookSource,
@@ -298,5 +299,31 @@ describe('plugin export helpers', () => {
         output: 'a,b\n1,2',
       }),
     ).toBe('export-csv-get-api-example-com-items.csv');
+  });
+});
+
+describe('pluginWorkerScript', () => {
+  async function run(source: string, input: unknown) {
+    const posted: { ok: boolean; output?: string; error?: string }[] = [];
+    const scope: Record<string, unknown> = {
+      fetch: () => 'network',
+      navigator: {},
+      postMessage: (value: (typeof posted)[number]) => posted.push(value),
+    };
+    const script = pluginWorkerScript(source);
+    // The app's content security policy rejects string evaluation.
+    expect(script).not.toMatch(/new Function|\beval\(/);
+    new Function('self', script)(scope);
+    await (scope.onmessage as (event: unknown) => Promise<void>)({ data: { id: '1', input } });
+    return { scope, result: posted[0] };
+  }
+
+  it('runs both hook styles and removes network access', async () => {
+    const named = await run('async function hook(input) { return { n: input.n + 1 }; } // end', { n: 1 });
+    expect(JSON.parse(named.result.output ?? '')).toEqual({ n: 2 });
+    expect((await run('window.hook = async () => "hi";', {})).result.output).toBe('hi');
+    expect(() => (named.scope.fetch as () => void)()).toThrow('disabled');
+    const missing = await run('const x = 1;', {});
+    expect(missing.result.error).toContain('must define');
   });
 });

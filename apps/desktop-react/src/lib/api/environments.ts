@@ -160,6 +160,51 @@ export function globalsKeyValues(
   return { variables: variableArrayToKeyValues(globals.variables) };
 }
 
+interface StoredFile {
+  raw: string;
+  decoded: unknown;
+  /** The file has content, but some or all of it could not be understood. */
+  damaged: boolean;
+}
+
+/** Throws when the file exists but cannot be read: never save over that. */
+async function readStored(
+  name: string,
+  isValid: (decoded: unknown) => boolean,
+): Promise<StoredFile> {
+  const raw = (await window.htk.storage.read(name)) ?? '';
+  if (!raw.trim()) return { raw, decoded: null, damaged: false };
+  const decoded = safeJsonParse<unknown>(raw);
+  return { raw, decoded, damaged: !isValid(decoded) };
+}
+
+function environmentEntries(decoded: unknown): unknown[] | null {
+  if (Array.isArray(decoded)) return decoded;
+  const entries = mapOf(decoded)['environments'];
+  return Array.isArray(entries) ? entries : null;
+}
+
+const readStoredEnvironments = () =>
+  readStored(ENVIRONMENTS_FILE, (decoded) => {
+    const entries = environmentEntries(decoded);
+    return entries !== null && entries.every((entry) => parseEnvironment(entry) !== null);
+  });
+
+const readStoredGlobals = () =>
+  readStored(GLOBALS_FILE, (decoded) => {
+    const map = mapOf(decoded);
+    return Array.isArray(map['variables'] ?? map['values']);
+  });
+
+/** Copy a damaged file aside before a save replaces it. Throws if it cannot. */
+async function backUpDamaged(name: string, stored: StoredFile, warnings: string[]) {
+  if (!stored.damaged) return;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const backup = name.replace(/\.json$/, `.damaged-${stamp}.json`);
+  await window.htk.storage.write(backup, stored.raw);
+  warnings.push(`${name} was damaged. A copy was kept as ${backup} in the .htk folder.`);
+}
+
 function safeJsonParse<T>(raw: string | null): T | null {
   if (!raw) return null;
   try {
@@ -181,20 +226,15 @@ export async function loadEnvironmentData(): Promise<LoadedEnvironmentData> {
   const warnings: string[] = [];
   const environments: ApiEnvironmentModel[] = [];
   try {
-    const raw = await window.htk.storage.read(ENVIRONMENTS_FILE);
-    const decoded = safeJsonParse<unknown>(raw);
-    if (decoded) {
-      const map = mapOf(decoded);
-      const entries = Array.isArray(map['environments'])
-        ? listOf(map['environments'])
-        : Array.isArray(decoded)
-          ? (decoded as unknown[])
-          : [];
-      for (const entry of entries) {
-        const env = parseEnvironment(entry);
-        if (env) environments.push(env);
-        else warnings.push('Skipped an unreadable environment.');
-      }
+    const stored = await readStoredEnvironments();
+    for (const entry of environmentEntries(stored.decoded) ?? []) {
+      const env = parseEnvironment(entry);
+      if (env) environments.push(env);
+    }
+    if (stored.damaged) {
+      warnings.push(
+        `${ENVIRONMENTS_FILE} is damaged, so some environments could not be loaded. The file is kept, and is copied before the next save.`,
+      );
     }
   } catch (error) {
     warnings.push(
@@ -205,9 +245,13 @@ export async function loadEnvironmentData(): Promise<LoadedEnvironmentData> {
 
   let globals: ApiGlobalsModel = { variables: [] };
   try {
-    const raw = await window.htk.storage.read(GLOBALS_FILE);
-    const decoded = safeJsonParse<unknown>(raw);
-    if (decoded) globals = parseGlobals(decoded);
+    const stored = await readStoredGlobals();
+    if (stored.decoded) globals = parseGlobals(stored.decoded);
+    if (stored.damaged) {
+      warnings.push(
+        `${GLOBALS_FILE} is damaged, so globals could not be loaded. The file is kept, and is copied before the next save.`,
+      );
+    }
   } catch (error) {
     warnings.push(
       `Could not read globals: ${error instanceof Error ? error.message : String(error)}`,
@@ -232,23 +276,14 @@ export async function loadEnvironmentData(): Promise<LoadedEnvironmentData> {
   return { environments, globals, activeEnvironmentId, hasActiveRecord, warnings };
 }
 
-async function loadEnvironmentsRaw(): Promise<ApiEnvironmentModel[]> {
-  try {
-    const raw = await window.htk.storage.read(ENVIRONMENTS_FILE);
-    const decoded = safeJsonParse<unknown>(raw);
-    if (!decoded) return [];
-    const map = mapOf(decoded);
-    const entries = Array.isArray(map['environments'])
-      ? listOf(map['environments'])
-      : Array.isArray(decoded)
-        ? (decoded as unknown[])
-        : [];
-    return entries
-      .map(parseEnvironment)
-      .filter((env): env is ApiEnvironmentModel => env !== null);
-  } catch {
-    return [];
-  }
+async function loadEnvironmentsForUpdate(
+  warnings: string[],
+): Promise<ApiEnvironmentModel[]> {
+  const stored = await readStoredEnvironments();
+  await backUpDamaged(ENVIRONMENTS_FILE, stored, warnings);
+  return (environmentEntries(stored.decoded) ?? [])
+    .map(parseEnvironment)
+    .filter((env): env is ApiEnvironmentModel => env !== null);
 }
 
 async function writeEnvironments(environments: ApiEnvironmentModel[]) {
@@ -267,11 +302,63 @@ async function writeEnvironments(environments: ApiEnvironmentModel[]) {
   );
 }
 
+/** A failed write must not cost the user the old copy of a renamed secret. */
+function keepRenamedSource(
+  previous: ApiVariableModel[] | undefined,
+  variable: ApiVariableModel,
+  unmoved: Set<string>,
+) {
+  const oldKey = previous?.find((item) => item.id === variable.id)?.key.trim();
+  if (oldKey) unmoved.add(oldKey);
+}
+
+/**
+ * Stored values of secrets whose variable was renamed. The editor never holds
+ * a stored secret, so the value has to follow the variable id to its new key.
+ * `unmoved` lists old keys that could not be read and must not be deleted.
+ */
+async function renamedSecretValues(
+  previous: ApiVariableModel[],
+  next: ApiVariableModel[],
+  account: (key: string) => string,
+  warnings: string[],
+): Promise<{ values: Map<string, string>; unmoved: Set<string> }> {
+  const values = new Map<string, string>();
+  const unmoved = new Set<string>();
+  for (const variable of next) {
+    const key = variable.key.trim();
+    if (!variable.secret || variable.value || !key) continue;
+    const old = previous.find((item) => item.id === variable.id && item.secret);
+    const oldKey = old?.key.trim();
+    if (!oldKey || oldKey === key) continue;
+    try {
+      const value = await window.htk.secrets.get(account(oldKey));
+      if (value) values.set(variable.id, value);
+    } catch (error) {
+      unmoved.add(oldKey);
+      warnings.push(
+        `Secret "${oldKey}" could not be moved to "${key}"; enter its value again (${error instanceof Error ? error.message : String(error)}).`,
+      );
+    }
+  }
+  return { values, unmoved };
+}
+
 export async function saveEnvironment(
   environment: ApiEnvironmentModel,
 ): Promise<{ ok: boolean; warnings: string[] }> {
   const warnings: string[] = [];
-  const environments = await loadEnvironmentsRaw();
+  let environments: ApiEnvironmentModel[];
+  try {
+    environments = await loadEnvironmentsForUpdate(warnings);
+  } catch (error) {
+    return {
+      ok: false,
+      warnings: [
+        `Environment "${environment.name}" was not saved, because the existing file could not be read or backed up: ${error instanceof Error ? error.message : String(error)}`,
+      ],
+    };
+  }
   const previous = environments.find((item) => item.id === environment.id);
   const previousSecrets = new Set(
     (previous?.variables ?? [])
@@ -280,17 +367,25 @@ export async function saveEnvironment(
   );
   const stillSecret = new Set<string>();
   const savedVariables: ApiVariableModel[] = [];
+  const { values: renamed, unmoved } = await renamedSecretValues(
+    previous?.variables ?? [],
+    environment.variables,
+    (key) => apiEnvironmentSecretAccount(environment.id, key),
+    warnings,
+  );
   for (const variable of environment.variables) {
+    const secretValue = variable.value || renamed.get(variable.id);
     const key = variable.key.trim();
     if (variable.secret && key) {
       stillSecret.add(key);
-      if (variable.value) {
+      if (secretValue) {
         try {
           await window.htk.secrets.set(
             apiEnvironmentSecretAccount(environment.id, key),
-            variable.value,
+            secretValue,
           );
         } catch (error) {
+          keepRenamedSource(previous?.variables, variable, unmoved);
           warnings.push(
             `Secret "${key}" could not be stored; it will not be available after this session (${error instanceof Error ? error.message : String(error)}).`,
           );
@@ -303,7 +398,7 @@ export async function saveEnvironment(
     });
   }
   for (const key of previousSecrets) {
-    if (!stillSecret.has(key)) {
+    if (!stillSecret.has(key) && !unmoved.has(key)) {
       try {
         await window.htk.secrets.delete(
           apiEnvironmentSecretAccount(environment.id, key),
@@ -338,6 +433,19 @@ export async function deleteEnvironment(
   environment: ApiEnvironmentModel,
 ): Promise<{ ok: boolean; warnings: string[] }> {
   const warnings: string[] = [];
+  try {
+    const environments = await loadEnvironmentsForUpdate(warnings);
+    await writeEnvironments(environments.filter((item) => item.id !== environment.id));
+  } catch (error) {
+    return {
+      ok: false,
+      warnings: [
+        ...warnings,
+        `Could not delete environment: ${error instanceof Error ? error.message : String(error)}`,
+      ],
+    };
+  }
+  // Only once the environment is gone: a failed delete must keep its secrets.
   for (const variable of environment.variables) {
     if (!variable.secret || !variable.key.trim()) continue;
     try {
@@ -348,21 +456,7 @@ export async function deleteEnvironment(
       // Best effort.
     }
   }
-  const environments = (await loadEnvironmentsRaw()).filter(
-    (item) => item.id !== environment.id,
-  );
-  try {
-    await writeEnvironments(environments);
-    return { ok: true, warnings };
-  } catch (error) {
-    return {
-      ok: false,
-      warnings: [
-        ...warnings,
-        `Could not delete environment: ${error instanceof Error ? error.message : String(error)}`,
-      ],
-    };
-  }
+  return { ok: true, warnings };
 }
 
 export async function saveGlobals(
@@ -371,11 +465,17 @@ export async function saveGlobals(
   const warnings: string[] = [];
   let previous: ApiGlobalsModel = { variables: [] };
   try {
-    const raw = await window.htk.storage.read(GLOBALS_FILE);
-    const decoded = safeJsonParse<unknown>(raw);
-    if (decoded) previous = parseGlobals(decoded);
-  } catch {
-    // Ignore unreadable previous globals.
+    const stored = await readStoredGlobals();
+    await backUpDamaged(GLOBALS_FILE, stored, warnings);
+    if (stored.decoded) previous = parseGlobals(stored.decoded);
+  } catch (error) {
+    return {
+      ok: false,
+      warnings: [
+        `Globals were not saved, because the existing file could not be read or backed up: ${error instanceof Error ? error.message : String(error)}`,
+      ],
+      saved: globals,
+    };
   }
   const previousSecrets = new Set(
     previous.variables
@@ -384,14 +484,22 @@ export async function saveGlobals(
   );
   const stillSecret = new Set<string>();
   const savedVariables: ApiVariableModel[] = [];
+  const { values: renamed, unmoved } = await renamedSecretValues(
+    previous.variables,
+    globals.variables,
+    apiGlobalsSecretAccount,
+    warnings,
+  );
   for (const variable of globals.variables) {
+    const secretValue = variable.value || renamed.get(variable.id);
     const key = variable.key.trim();
     if (variable.secret && key) {
       stillSecret.add(key);
-      if (variable.value) {
+      if (secretValue) {
         try {
-          await window.htk.secrets.set(apiGlobalsSecretAccount(key), variable.value);
+          await window.htk.secrets.set(apiGlobalsSecretAccount(key), secretValue);
         } catch (error) {
+          keepRenamedSource(previous.variables, variable, unmoved);
           warnings.push(
             `Secret "${key}" could not be stored (${error instanceof Error ? error.message : String(error)}).`,
           );
@@ -401,7 +509,7 @@ export async function saveGlobals(
     savedVariables.push({ ...variable, value: variable.secret ? '' : variable.value });
   }
   for (const key of previousSecrets) {
-    if (!stillSecret.has(key)) {
+    if (!stillSecret.has(key) && !unmoved.has(key)) {
       try {
         await window.htk.secrets.delete(apiGlobalsSecretAccount(key));
       } catch {

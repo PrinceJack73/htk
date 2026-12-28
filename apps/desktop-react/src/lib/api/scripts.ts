@@ -3384,6 +3384,35 @@ export function applyScriptRuntimeOps(
   return next;
 }
 
+/** `pm.variables` values, kept apart per collection for the app session. */
+export class ScriptRuntimeVariables {
+  private readonly values = new Map<string, Record<string, unknown>>();
+
+  get(collection: string): Record<string, unknown> {
+    return this.values.get(collection) ?? {};
+  }
+
+  apply(collection: string, ops: ApiScriptVariableOp[]): void {
+    this.values.set(collection, applyScriptRuntimeOps(this.get(collection), ops));
+  }
+
+  rename(from: string, to: string): void {
+    const values = this.values.get(from);
+    if (!values || from === to) return;
+    this.values.delete(from);
+    this.values.set(to, values);
+  }
+
+  /** Start with no values; the returned function restores the earlier ones. */
+  isolate(collection: string): () => void {
+    const before = this.get(collection);
+    this.values.set(collection, {});
+    return () => {
+      this.values.set(collection, before);
+    };
+  }
+}
+
 export function scriptRuntimeStringMap(values: Record<string, unknown>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(values)) {

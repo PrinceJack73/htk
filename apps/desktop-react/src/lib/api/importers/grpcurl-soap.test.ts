@@ -41,6 +41,7 @@ grpcurl -plaintext -d @payload.json -H 'x-trace: abc:def' localhost:6000 demo.Re
       mode: 'grpc',
       grpcMode: 'unary',
       grpcTls: false,
+      grpcTransport: 'h2c',
       grpcSchemaName: 'users.proto',
       grpcSchemaText: '',
       grpcMessageName: '',
@@ -49,9 +50,6 @@ grpcurl -plaintext -d @payload.json -H 'x-trace: abc:def' localhost:6000 demo.Re
     });
     expect(
       result.warnings.some((warning) => warning.includes('users.proto')),
-    ).toBe(true);
-    expect(
-      result.warnings.some((warning) => warning.includes('localhost:50051')),
     ).toBe(true);
 
     const second = result.collection.items[1];
@@ -62,6 +60,7 @@ grpcurl -plaintext -d @payload.json -H 'x-trace: abc:def' localhost:6000 demo.Re
     expect(second.body).toMatchObject({
       mode: 'grpc',
       grpcTls: true,
+      grpcTransport: 'auto',
       grpcSchemaName: 'reflection',
       grpcMetadata: '',
       text: '{"name":"Ada"}',

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, screen } from 'electron';
+import { app, BrowserWindow, dialog, screen } from 'electron';
 import path from 'node:path';
 import {
   asFiniteNumber,
@@ -122,6 +122,7 @@ function boundsDimension(value: number, fallback: number): number {
 export class WindowController {
   private window: BrowserWindow | null = null;
   private saveTimer: NodeJS.Timeout | null = null;
+  private unsaved: string[] = [];
 
   constructor(private readonly hooks: WindowControllerHooks) {}
 
@@ -167,7 +168,15 @@ export class WindowController {
         win.hide();
       }
     });
+    // The page blocks closing and reloading while it has unsaved API changes.
+    win.webContents.on('will-prevent-unload', (event) => {
+      if (this.hooks.isQuitting() || this.confirmDiscard()) event.preventDefault();
+    });
+    win.webContents.on('render-process-gone', () => {
+      this.unsaved = [];
+    });
     win.on('closed', () => {
+      this.unsaved = [];
       if (this.saveTimer) {
         clearTimeout(this.saveTimer);
         this.saveTimer = null;
@@ -191,6 +200,30 @@ export class WindowController {
       });
     }
     return win;
+  }
+
+  setUnsaved(names: string[]): void {
+    this.unsaved = names;
+  }
+
+  /** True when nothing would be lost, or the user agrees to lose it. */
+  confirmDiscard(): boolean {
+    const win = this.getWindow();
+    if (!win || this.unsaved.length === 0) return true;
+    this.show();
+    const shown = this.unsaved.slice(0, 5).join(', ');
+    const more = this.unsaved.length > 5 ? ` and ${this.unsaved.length - 5} more` : '';
+    const choice = dialog.showMessageBoxSync(win, {
+      type: 'warning',
+      title: 'HTK',
+      message: 'You have unsaved API changes',
+      detail: `Changes in ${shown}${more} will be lost.`,
+      buttons: ['Keep editing', 'Discard changes'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    });
+    return choice === 1;
   }
 
   show(): void {

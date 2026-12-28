@@ -223,6 +223,9 @@ export function registerIpc(ctx: IpcContext): void {
   ipcMain.on('window:minimize', () => windows.minimize());
   ipcMain.on('window:toggleMaximize', () => windows.toggleMaximize());
   ipcMain.on('window:close', () => windows.close());
+  ipcMain.on('window:setUnsaved', (_event, names: unknown) =>
+    windows.setUnsaved(Array.isArray(names) ? names.map(String) : []),
+  );
 
   // ---------------------------------------------------------------- capture
 

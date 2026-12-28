@@ -1217,3 +1217,49 @@ async fn send_accepts_a_bare_request_spec_headers_object() {
     let seen = seen.lock().expect("seen");
     assert_eq!(seen[0].header("x-session"), Some("plain"));
 }
+
+#[tokio::test]
+async fn auth_placeholders_resolve_from_env_and_missing_ones_are_named() {
+    const VALUE: &str = "auth-placeholder-value-2d8";
+    let _guard = EnvGuard::set("HTK_SECRET_HTK_AUTH_AB12_R1_TOKEN", VALUE);
+    let (addr, seen, _) = start_origin();
+    let root = temp_root("secrets-auth");
+    let path = root.join("collection.json");
+    let auth = |token: &str| json!({"auth": {"type": "bearer", "token": token}});
+    let url = format!("http://{addr}/echo/x");
+    write_json(
+        &path,
+        &collection(
+            json!([
+                request(
+                    "set",
+                    "GET",
+                    url.clone(),
+                    auth("{{htk_auth_ab12_r1_token}}")
+                ),
+                request("unset", "GET", url, auth("{{htk_auth_ab12_r2_token}}")),
+            ]),
+            json!([]),
+        ),
+    );
+    let mut opts = options(&path);
+    opts.secrets = SecretOptions {
+        mode: SecretMode::Env,
+        ..SecretOptions::default()
+    };
+    let report = run_collection(&client(), &opts).await.expect("run");
+    assert!(!report.is_success());
+    assert_eq!(seen.lock().expect("seen").len(), 1, "unset auth was sent");
+    let error = report.iterations[0].requests[1].error.clone();
+    assert!(error.unwrap().contains("HTK_SECRET_HTK_AUTH_AB12_R2_TOKEN"));
+    let sent = format!("{:?}", seen.lock().expect("seen")[0].headers);
+    assert!(sent.contains(VALUE), "{sent}");
+    assert!(!render_run_json_report(&report).contains(VALUE));
+    let warnings = report.warnings.join("\n");
+    assert!(
+        warnings.contains("HTK_SECRET_HTK_AUTH_AB12_R2_TOKEN"),
+        "{warnings}"
+    );
+    assert!(!warnings.contains("R1_TOKEN"), "{warnings}");
+    let _ = std::fs::remove_dir_all(root);
+}

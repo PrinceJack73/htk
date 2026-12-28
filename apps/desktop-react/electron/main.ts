@@ -231,10 +231,12 @@ if (!gotSingleInstanceLock) {
     if (process.platform !== 'darwin') app.quit();
   });
 
+  let signalHandling = false;
   app.on('before-quit', (event) => {
     if (readyToQuit) return;
     event.preventDefault();
     if (quitting) return;
+    if (!signalHandling && windowsController?.confirmDiscard() === false) return;
     quitting = true;
     oauthDeepLinks.dispose();
     try {
@@ -254,7 +256,6 @@ if (!gotSingleInstanceLock) {
       });
   });
 
-  let signalHandling = false;
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => {
       if (signalHandling) {

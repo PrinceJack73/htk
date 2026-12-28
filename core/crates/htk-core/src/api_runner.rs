@@ -397,6 +397,8 @@ pub async fn run_collection(
         None => None,
     };
 
+    add_auth_placeholders(&collection, &mut globals);
+
     // Resolve secrets once, before any request runs. The resolved values stay
     // in memory and are never written to a report or the collection document.
     let environment_id = environment
@@ -1799,6 +1801,61 @@ fn secret_env_name(key: &str) -> String {
     format!("HTK_SECRET_{}", upper_snake(key))
 }
 
+/// The desktop keeps auth values out of collection files and writes
+/// `{{htk_auth_…}}` instead. Declare those names as secret variables, so they
+/// resolve like any other secret and a missing one is reported by name.
+fn auth_placeholder(value: &str) -> Option<&str> {
+    value
+        .strip_prefix("{{")
+        .and_then(|rest| rest.strip_suffix("}}"))
+        .filter(|key| key.starts_with("htk_auth_"))
+}
+
+/// The error for a request whose auth still holds an unresolved placeholder in
+/// a field that its auth type sends.
+fn missing_auth_value(auth: &Auth) -> Option<String> {
+    let used: &[&String] = match auth.kind {
+        AuthType::Basic | AuthType::Digest => &[&auth.password],
+        AuthType::Bearer => &[&auth.token],
+        AuthType::ApiKey => &[&auth.api_key_value],
+        AuthType::OAuth2 => &[&auth.oauth_client_secret, &auth.password],
+        AuthType::None | AuthType::Inherit => &[],
+    };
+    let key = used.iter().find_map(|value| auth_placeholder(value))?;
+    Some(format!(
+        "Not sent: the saved auth value is missing. Set {} or add \"{key}\" to --secrets-file.",
+        secret_env_name(key)
+    ))
+}
+
+fn add_auth_placeholders(collection: &LoadedCollection, globals: &mut Vec<Variable>) {
+    let auths = collection
+        .requests
+        .iter()
+        .map(|request| &request.auth)
+        .chain(std::iter::once(&collection.auth));
+    for auth in auths {
+        for value in [
+            &auth.password,
+            &auth.token,
+            &auth.api_key_value,
+            &auth.oauth_client_secret,
+        ] {
+            let Some(key) = auth_placeholder(value) else {
+                continue;
+            };
+            if !globals.iter().any(|variable| variable.key == key) {
+                globals.push(Variable {
+                    key: key.to_string(),
+                    value: String::new(),
+                    enabled: true,
+                    secret: true,
+                });
+            }
+        }
+    }
+}
+
 fn secret_accounts(
     scope: SecretScope,
     key: &str,
@@ -2131,8 +2188,10 @@ async fn execute_request(
 
     // Authorization/API-key rows are added exactly like the desktop client.
     let mut authorization: Option<String> = None;
-    let mut oauth_error: Option<String> = None;
+    // Never send a placeholder as if it were the password or token.
+    let mut auth_error = missing_auth_value(&auth);
     match auth.kind {
+        _ if auth_error.is_some() => {}
         AuthType::Basic => {
             let encoded = base64::engine::general_purpose::STANDARD
                 .encode(format!("{}:{}", auth.username, auth.password));
@@ -2145,7 +2204,7 @@ async fn execute_request(
         }
         AuthType::OAuth2 => match oauth.authorization(client, &auth, redactor).await {
             Ok(value) => authorization = Some(value),
-            Err(error) => oauth_error = Some(error),
+            Err(error) => auth_error = Some(error),
         },
         _ => {}
     }
@@ -2170,8 +2229,9 @@ async fn execute_request(
 
     let mut warnings = scope.warnings();
     let report_url = redact_api_url(&url);
-    if let Some(error) = oauth_error {
+    if let Some(error) = auth_error {
         warnings.push(error.clone());
+        global_warnings.push(format!("{}: {error}", request.name));
         return RequestOutcome {
             report: RequestReport {
                 name: request.name.clone(),

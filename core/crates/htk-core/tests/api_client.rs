@@ -482,7 +482,7 @@ fn rejects_malformed_specs() {
     assert_eq!(parsed.body, b"hi");
     assert_eq!(parsed.settings.timeout_ms, 5000);
     assert!(!parsed.settings.follow_redirects);
-    assert_eq!(parsed.settings.max_redirects, 5);
+    assert_eq!(parsed.settings.max_redirects, 9);
     assert_eq!(parsed.settings.http_version, "h1");
     assert!(!parsed.settings.verify_tls);
 }
@@ -1893,4 +1893,221 @@ fn parses_phase_two_spec_fields_and_redacts_credentials() {
         RequestSpec::parse(r#"{"method":"GET","url":"https://example.test/"}"#).expect("defaults");
     assert_eq!(defaults.context_id, "default");
     assert!(defaults.settings.cookies);
+}
+
+// --- Regressions: trust, credentials and large compressed bodies ------------
+
+#[tokio::test]
+async fn unverified_connections_are_never_reused_by_verifying_requests() {
+    init_crypto();
+    let dir = temp_dir("trust-pool");
+    let ca = Arc::new(Ca::load_or_create(&dir).expect("CA"));
+    let (addr, _seen) = start_tls_origin(&ca, &[b"h2"], true).await;
+    let pool = Arc::new(UpstreamPool::default());
+    let client = ApiClient::new(Arc::clone(&pool), None);
+    let request = |verify: bool| {
+        format!(
+            r#"{{"method":"GET","url":"https://127.0.0.1:{}/","settings":{{"http_version":"h2","verify_tls":{verify}}}}}"#,
+            addr.port()
+        )
+    };
+
+    assert_eq!(send(&client, &request(false)).await.status, 200);
+    let verified = send(&client, &request(true)).await;
+    assert_eq!(verified.status, 0, "reused an unverified connection");
+    assert!(verified.error.expect("TLS error").contains("certificate"));
+
+    // The capture proxy shares this pool, so it must not see it either.
+    let key = htk_core::UpstreamKey {
+        tls: true,
+        host: "127.0.0.1".to_string(),
+        port: addr.port(),
+    };
+    assert!(pool.h2(&key).is_none());
+    // Unverified requests still work (and reuse their own connection).
+    assert_eq!(send(&client, &request(false)).await.status, 200);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn cross_origin_redirects_drop_user_credentials() {
+    let (other, seen) = start_h1_origin(|_| response("200 OK", &[], b"ok"));
+    let target = format!("http://{other}/landing");
+    let (first, _) =
+        start_h1_origin(move |_| response("302 Found", &[("Location", target.as_str())], b""));
+    let result = send(
+        &client(),
+        &format!(
+            r#"{{"method":"GET","url":"http://{first}/","headers":[
+                {{"name":"Authorization","value":"Bearer A"}},
+                {{"name":"Cookie","value":"sid=1"}},
+                {{"name":"X-Api-Key","value":"K"}},
+                {{"name":"X-Acme","value":"K2"}},
+                {{"name":"X-Trace","value":"keep"}}],
+                "settings":{{"credential_headers":["X-Acme"]}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(result.status, 200);
+    let seen = seen.lock().expect("seen");
+    for name in ["authorization", "cookie", "x-api-key", "x-acme"] {
+        assert_eq!(seen[0].header(name), None, "{name} leaked");
+    }
+    assert_eq!(seen[0].header("x-trace"), Some("keep"));
+}
+
+#[tokio::test]
+async fn same_origin_redirects_keep_user_credentials() {
+    let (addr, seen) = start_h1_origin(|request| {
+        if request.path == "/start" {
+            response("302 Found", &[("Location", "/end")], b"")
+        } else {
+            response("200 OK", &[], b"ok")
+        }
+    });
+    send(
+        &client(),
+        &format!(
+            r#"{{"method":"GET","url":"http://{addr}/start","headers":[
+                {{"name":"Cookie","value":"sid=1"}},{{"name":"X-Api-Key","value":"K"}}]}}"#
+        ),
+    )
+    .await;
+    let seen = seen.lock().expect("seen");
+    assert_eq!(seen[1].header("cookie"), Some("sid=1"));
+    assert_eq!(seen[1].header("x-api-key"), Some("K"));
+}
+
+#[tokio::test]
+async fn digest_and_ntlm_never_answer_another_origins_challenge() {
+    for (scheme, challenge) in [
+        ("digest", r#"Digest realm="evil", nonce="n", qop="auth""#),
+        ("ntlm", "NTLM"),
+    ] {
+        let (other, seen) = start_h1_origin(move |_| {
+            response("401 Unauthorized", &[("WWW-Authenticate", challenge)], b"")
+        });
+        let target = format!("http://{other}/landing");
+        let (first, _) =
+            start_h1_origin(move |_| response("302 Found", &[("Location", target.as_str())], b""));
+        let result = send(
+            &client(),
+            &format!(
+                r#"{{"method":"GET","url":"http://{first}/","auth":{{"type":"{scheme}","username":"u","password":"p"}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(result.status, 401, "{scheme}: {:?}", result.error);
+        let seen = seen.lock().expect("seen");
+        assert_eq!(seen.len(), 1, "{scheme} retried against another origin");
+        assert_eq!(seen[0].header("authorization"), None);
+    }
+}
+
+#[tokio::test]
+async fn compressed_bodies_decode_past_the_capture_preview_limit() {
+    let raw = vec![b'a'; 5 * 1024 * 1024];
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    std::io::Write::write_all(&mut encoder, &raw).expect("gzip");
+    let gzip = encoder.finish().expect("gzip");
+    let zstd = zstd::stream::encode_all(raw.as_slice(), 1).expect("zstd");
+    for (encoding, wire) in [("gzip", gzip), ("zstd", zstd)] {
+        let (addr, _) =
+            start_h1_origin(move |_| response("200 OK", &[("Content-Encoding", encoding)], &wire));
+        let json = format!(r#"{{"method":"GET","url":"http://{addr}/"}}"#);
+        let full = send(&client(), &json).await;
+        assert!(
+            full.body == raw,
+            "{encoding}: got {} bytes",
+            full.body.len()
+        );
+        assert_eq!(full.error, None);
+
+        // Past the response cap the decoded text is truncated and reported.
+        let capped = send(&client().with_max_response_bytes(1024), &json).await;
+        if encoding == "gzip" || encoding == "zstd" {
+            assert!(capped.error.expect("truncation").contains("truncated"));
+            assert!(capped.body.len() <= 1024);
+        }
+    }
+}
+
+#[tokio::test]
+async fn urls_cannot_inject_headers_or_break_the_request_line() {
+    let (addr, seen) = start_h1_origin(|_| response("200 OK", &[], b"ok"));
+    let result = send(
+        &client(),
+        &format!(r#"{{"method":"GET","url":"http://{addr}/a b?x=1\r\nX-Evil: 1&y=%20é"}}"#),
+    )
+    .await;
+    assert_eq!(result.status, 200, "{:?}", result.error);
+    {
+        let seen = seen.lock().expect("seen");
+        assert_eq!(seen[0].path, "/a%20b?x=1%0D%0AX-Evil:%201&y=%20%C3%A9");
+        assert_eq!(seen[0].header("x-evil"), None);
+    }
+    for url in ["http://a b/", "http://a\\r\\nX-Evil: 1/"] {
+        assert!(RequestSpec::parse(&format!(r#"{{"method":"GET","url":"{url}"}}"#)).is_err());
+    }
+}
+
+#[tokio::test]
+async fn follows_as_many_redirects_as_the_request_allows() {
+    let (addr, _) = start_h1_origin(|request| {
+        let step: usize = request.path.trim_start_matches('/').parse().unwrap_or(0);
+        if step < 7 {
+            let next = format!("/{}", step + 1);
+            response("302 Found", &[("Location", next.as_str())], b"")
+        } else {
+            response("200 OK", &[], b"done")
+        }
+    });
+    let request = |max: usize| {
+        format!(
+            r#"{{"method":"GET","url":"http://{addr}/0","settings":{{"max_redirects":{max}}}}}"#
+        )
+    };
+    assert_eq!(send(&client(), &request(20)).await.status, 200);
+    let stopped = send(&client(), &request(6)).await;
+    assert!(stopped
+        .error
+        .expect("limit")
+        .contains("exceeded 6 redirects"));
+}
+
+#[tokio::test]
+async fn auto_falls_back_to_tcp_when_the_network_drops_udp() {
+    init_crypto();
+    let dir = temp_dir("udp-blackhole");
+    let ca = Arc::new(Ca::load_or_create(&dir).expect("CA"));
+    let (addr, _seen) = start_tls_origin(&ca, &[b"h2"], true).await;
+    // Receives QUIC packets but never answers, like a firewall dropping UDP.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp");
+    let pool = Arc::new(UpstreamPool::default());
+    pool.h3().configure(H3Options {
+        svcb: false,
+        ..H3Options::default()
+    });
+    pool.h3().observe_alt_svc(
+        "127.0.0.1",
+        addr.port(),
+        &[(
+            "alt-svc".to_string(),
+            format!(
+                r#"h3=":{}"; ma=60"#,
+                silent.local_addr().expect("addr").port()
+            ),
+        )],
+    );
+    let client = ApiClient::new(pool, Some(trust_origin(&ca)));
+    let result = send(
+        &client,
+        &format!(
+            r#"{{"method":"GET","url":"https://127.0.0.1:{}/","settings":{{"timeout_ms":4000}}}}"#,
+            addr.port()
+        ),
+    )
+    .await;
+    assert_eq!(result.status, 200, "{:?}", result.error);
+    let _ = std::fs::remove_dir_all(dir);
 }

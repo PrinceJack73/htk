@@ -48,6 +48,8 @@ export const KEY_VALUE_DATA_TYPES: KeyValueDataType[] = [
 ];
 
 export type KeyValue = {
+  /** URL query entry written without `=` (`?wsdl`), kept that way when sent. */
+  bare?: boolean;
   id?: string;
   key: string;
   value: string;
@@ -662,6 +664,7 @@ export function parseKeyValues(value: unknown): KeyValue[] {
         enabled: !bool(entry.disabled, false) && bool(entry.enabled, true),
         ...(secret ? { secret: true } : {}),
         ...(dataType ? { dataType } : {}),
+        ...(bool(entry.bare, false) ? { bare: true } : {}),
       };
     });
 }
@@ -674,6 +677,7 @@ export function keyValueToRaw(row: KeyValue): JsonMap {
     enabled: row.enabled,
     ...(row.secret ? { secret: true } : {}),
     ...(row.dataType ? { data_type: row.dataType } : {}),
+    ...(row.bare ? { bare: true } : {}),
   };
 }
 
@@ -2558,6 +2562,7 @@ function settingsToRaw(settings: RequestSettingsModel): JsonMap {
     http_version: settings.httpVersion,
     verify_tls: settings.verifyTls,
     cookies: settings.cookies,
+    ...(settings.attachLocalCookieJar ? { attach_local_cookie_jar: true } : {}),
   };
 }
 
@@ -2649,6 +2654,7 @@ export function splitUrlQuery(url: string): [string, KeyValue[]] {
       key: decode(rawKey),
       value: decode(rawValue),
       enabled: true,
+      ...(equals < 0 ? { bare: true } : {}),
     });
   }
   return [base, params];
@@ -2683,20 +2689,66 @@ function setUrlQueryParameter(rawUrl: string, name: string, value: string): stri
   return `${base}?${kept.join('&')}${fragment}`;
 }
 
+/**
+ * Append the enabled params to a URL. A query already in the URL is kept
+ * verbatim (it can come from a variable such as `{{baseUrl}}` or a script);
+ * a param row replaces an inline entry with the same name.
+ */
 export function mergeUrlParams(url: string, params: KeyValue[]): string {
   const enabled = params.filter((param) => param.enabled && param.key !== '');
   if (enabled.length === 0) return url;
-  const [base] = splitUrlQuery(url);
-  const hash = base.indexOf('#');
-  const fragment = hash >= 0 ? base.slice(hash) : '';
-  const path = hash >= 0 ? base.slice(0, hash) : base;
-  const query = enabled
-    .map(
-      (param) =>
-        `${encodeQueryComponent(param.key)}=${encodeQueryComponent(param.value)}`,
-    )
-    .join('&');
+  const trimmed = url.trim();
+  const hash = trimmed.indexOf('#');
+  const fragment = hash >= 0 ? trimmed.slice(hash) : '';
+  const withoutFragment = hash >= 0 ? trimmed.slice(0, hash) : trimmed;
+  const question = withoutFragment.indexOf('?');
+  const path = question >= 0 ? withoutFragment.slice(0, question) : withoutFragment;
+  const keys = new Set(enabled.map((param) => param.key));
+  const inline = (question >= 0 ? withoutFragment.slice(question + 1) : '')
+    .split('&')
+    .filter((pair) => {
+      if (!pair) return false;
+      const [, [entry]] = splitUrlQuery(`?${pair}`);
+      return !keys.has(entry.key);
+    });
+  const query = [
+    ...inline,
+    ...enabled.map((param) =>
+      param.bare && param.value === ''
+        ? encodeQueryComponent(param.key)
+        : `${encodeQueryComponent(param.key)}=${encodeQueryComponent(param.value)}`,
+    ),
+  ].join('&');
   return `${path}?${query}${fragment}`;
+}
+
+/** The full URL shown in the URL bar: the stored URL plus the enabled params. */
+export function requestUrlText(request: Pick<RequestModel, 'url' | 'params'>): string {
+  return mergeUrlParams(request.url, request.params);
+}
+
+/**
+ * Apply text typed in the URL bar: its query becomes the enabled param rows.
+ * Disabled and still-unnamed rows are kept, since the URL cannot show them.
+ */
+export function applyRequestUrlText(request: RequestModel, text: string): RequestModel {
+  const [url, entries] = splitUrlQuery(text);
+  const parsed = entries.filter((entry) => entry.key !== '');
+  const shown = (param: KeyValue) => param.enabled && param.key !== '';
+  const previous = request.params.filter(shown);
+  return {
+    ...request,
+    url,
+    params: [
+      ...parsed.map((row, index) => {
+        const { bare: _bare, ...existing } = previous[index] ?? {};
+        return previous[index]?.key === row.key
+          ? { ...existing, ...row }
+          : { ...(previous[index]?.id ? { id: previous[index].id } : {}), ...row };
+      }),
+      ...request.params.filter((param) => !shown(param)),
+    ],
+  };
 }
 
 function defaultRequestName(url: string): string {
@@ -2740,6 +2792,13 @@ function parseItem(rawValue: unknown, warnings?: string[]): ApiItemModel | null 
     const rawUrl = str(raw.url ?? raw.raw);
     const [baseUrl, inlineQuery] = splitUrlQuery(rawUrl);
     const hasParams = Array.isArray(raw.params);
+    const savedParams = hasParams ? parseKeyValues(raw.params) : [];
+    const savedKeys = new Set(savedParams.map((param) => param.key));
+    const body = parseBody(raw.body, warnings);
+    // These workspaces connect to the URL exactly as typed and have no params
+    // table, so their query must stay in the URL.
+    const urlOnly =
+      body.mode === 'websocket' || body.mode === 'socketio' || body.mode === 'mqtt';
     const requestId = nullableString(raw.id) ?? newId('req');
     const headers = parseKeyValues(raw.headers ?? raw.header);
     const tests = list(raw.tests)
@@ -2756,10 +2815,12 @@ function parseItem(rawValue: unknown, warnings?: string[]): ApiItemModel | null 
       id: requestId,
       name: str(raw.name) || defaultRequestName(rawUrl),
       method: str(raw.method, 'GET').toUpperCase(),
-      url: baseUrl,
+      url: urlOnly ? rawUrl.trim() : baseUrl,
       headers,
-      params: hasParams ? parseKeyValues(raw.params) : inlineQuery,
-      body: parseBody(raw.body, warnings),
+      params: urlOnly
+        ? savedParams
+        : [...inlineQuery.filter((param) => !savedKeys.has(param.key)), ...savedParams],
+      body,
       settings: parseSettings(raw.settings, warnings),
       auth:
         raw.auth == null
@@ -2933,6 +2994,60 @@ export function collectionToDocument(collection: CollectionModel): ApiCollection
     document: JSON.stringify(collectionToRaw(collection)),
     updatedAtUnixMs: collection.updatedAtUnixMs,
   };
+}
+
+export function collectionKey(collection: CollectionModel): string {
+  return collection.docId || String(collection.raw.id ?? collection.name);
+}
+
+/**
+ * Give `item` the identity the daemon assigned when `submitted` was saved,
+ * keeping any edits made to `item` while that save was in flight.
+ */
+export function applySavedIdentity(
+  item: CollectionModel,
+  submitted: CollectionModel,
+  saved: Pick<ApiCollectionDocument, 'id' | 'name' | 'updatedAtUnixMs'>,
+): CollectionModel {
+  return {
+    ...item,
+    docId: saved.id,
+    name: item.name === submitted.name ? saved.name || item.name : item.name,
+    updatedAtUnixMs: saved.updatedAtUnixMs,
+    raw: { ...item.raw, id: saved.id || item.raw.id },
+  };
+}
+
+/**
+ * `collection` with the variable values stored right now. Runs and scripts hold
+ * an older copy, which would hide values that a script has set since.
+ */
+export function withLiveVariables(
+  collection: CollectionModel,
+  collections: CollectionModel[],
+): CollectionModel {
+  const key = collectionKey(collection);
+  const live = collections.find((item) => collectionKey(item) === key);
+  return live && live.variables !== collection.variables
+    ? { ...collection, variables: live.variables }
+    : collection;
+}
+
+/**
+ * Reloading (for example after a daemon restart) must not replace edits that
+ * have not been saved yet.
+ */
+export function preferUnsavedCollections(
+  remote: CollectionModel[],
+  local: CollectionModel[],
+  dirtyKeys: ReadonlySet<string>,
+): CollectionModel[] {
+  const unsaved = new Map(
+    local
+      .map((collection) => [collectionKey(collection), collection] as const)
+      .filter(([key]) => dirtyKeys.has(key)),
+  );
+  return remote.map((collection) => unsaved.get(collectionKey(collection)) ?? collection);
 }
 
 export function flattenRequests(collection: CollectionModel): RequestModel[] {
@@ -3366,6 +3481,39 @@ export function newCollectionModel(name = 'New collection'): CollectionModel {
   };
 }
 
+const REDACTED = '[redacted]';
+
+/**
+ * History never stores secret values, only a placeholder. Blank it (and turn
+ * off headers that need it) so reopening an entry cannot send the placeholder.
+ */
+function dropRedactedValues(document: JsonMap): { document: JsonMap; found: boolean } {
+  let found = false;
+  const clean = (value: unknown): unknown => {
+    if (typeof value === 'string') {
+      if (!value.includes(REDACTED)) return value;
+      found = true;
+      return value.split(REDACTED).join('');
+    }
+    if (Array.isArray(value)) return value.map(clean);
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(
+        Object.entries(value).map(([key, entry]) => [key, clean(entry)]),
+      );
+    }
+    return value;
+  };
+  const headers = Array.isArray(document.headers)
+    ? document.headers.map((header) =>
+        map(header).value === REDACTED ? { ...map(header), enabled: false } : header,
+      )
+    : document.headers;
+  return {
+    document: clean({ ...document, ...(headers === undefined ? {} : { headers }) }) as JsonMap,
+    found,
+  };
+}
+
 export function requestFromHistoryDocument(document: string): {
   request: RequestModel | null;
   warnings: string[];
@@ -3379,7 +3527,12 @@ export function requestFromHistoryDocument(document: string): {
     warnings.push('Ignored a history entry with invalid JSON.');
     return { request: null, warnings };
   }
-  const raw = map(decoded);
+  const { document: raw, found } = dropRedactedValues(map(decoded));
+  if (found) {
+    warnings.push(
+      'Secret values are not kept in history. Fill them in again before sending this request.',
+    );
+  }
   const promoted: JsonMap = {
     ...raw,
     type: 'request',
@@ -3803,6 +3956,25 @@ export function resolveRequestStrings(
   };
 }
 
+/**
+ * Names of auth headers the user named themselves. The engine drops them when
+ * a redirect leaves the origin; it already knows the standard ones.
+ */
+function credentialHeaderSettings(auth: ApiAuthModel): JsonMap {
+  const name = (
+    auth.type === 'apikey' && auth.apiKeyInHeader
+      ? auth.apiKeyName
+      : auth.type === 'custom'
+        ? auth.customHeaderName
+        : auth.type === 'jwtBearer' && auth.jwtAddTo !== 'query'
+          ? auth.jwtHeaderName
+          : ''
+  ).trim();
+  return name && name.toLowerCase() !== 'authorization'
+    ? { credential_headers: [name] }
+    : {};
+}
+
 export function buildSendDocumentWithContext(
   collection: CollectionModel,
   request: RequestModel,
@@ -3873,7 +4045,10 @@ export function buildSendDocumentWithContext(
     url,
     headers,
     body: bodyWireJson(resolved.body),
-    settings: settingsToRaw(resolved.settings),
+    settings: {
+      ...settingsToRaw(resolved.settings),
+      ...credentialHeaderSettings(auth),
+    },
   };
   if (auth.type === 'digest' || auth.type === 'ntlm') {
     const authAuto = requestAutoHeaders(

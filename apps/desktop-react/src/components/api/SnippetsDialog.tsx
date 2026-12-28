@@ -57,11 +57,7 @@ export function SnippetsDialog({
         key: resolve(param.key),
         value: resolve(param.value),
       }));
-    const hasQuery = url.includes('?');
-    for (const param of params) {
-      const separator = hasQuery || url.includes('?') ? '&' : '?';
-      url += `${separator}${encodeURIComponent(param.key)}=${encodeURIComponent(param.value)}`;
-    }
+    url = mergeUrlParams(url, params);
     if (resolvedAuth.type === 'apikey' && resolvedAuth.apiKeyName && !resolvedAuth.apiKeyInHeader) {
       const separator = url.includes('?') ? '&' : '?';
       url += `${separator}${encodeURIComponent(resolve(resolvedAuth.apiKeyName))}=${encodeURIComponent(resolve(resolvedAuth.apiKeyValue))}`;

@@ -381,7 +381,8 @@ export function ScriptsTab({ workspace }: { workspace: ApiWorkspace }) {
         <div>
           Scripts support top-level <span className="font-mono">await</span>, timers and{' '}
           <span className="font-mono">console.log()</span>. Values written to environment, collection
-          or global variables are saved; runtime variables last for the current session.
+          or global variables are saved; runtime variables belong to one collection and last for the
+          current session. Each collection run starts without them.
         </div>
         <div>
           Scripts run in an isolated Web Worker with a 15 s hard timeout. Scripts in imported

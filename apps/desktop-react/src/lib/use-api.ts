@@ -25,6 +25,11 @@ import {
   parseCollection,
   removeItemFromCollection,
   requestFromHistoryDocument,
+  splitUrlQuery,
+  applySavedIdentity,
+  collectionKey,
+  preferUnsavedCollections,
+  withLiveVariables,
   updateItemMeta,
   updateRequest,
   validateRequestForSend,
@@ -99,6 +104,7 @@ import {
 import { applyAuthSigning, COMPUTED_AUTH_TYPES } from './api/auth-signing';
 import { resolveGrpcRequest } from './api/grpc-auth';
 import {
+  ScriptRuntimeVariables,
   applyScriptRuntimeOps,
   applyScriptVariableOps,
   applyImportedCollectionScriptTrust,
@@ -133,10 +139,17 @@ import {
 } from './api/cancellation';
 import { base64ToBytes, bytesToUtf8, utf8ToBase64, utf8ToBytes } from './api/encoding';
 import {
-  PluginStore,
-  transformRequestWithPlugins,
-  transformResponseWithPlugins,
-} from './plugins';
+  deleteAuthSecrets,
+  protectAuthSecrets,
+  restoreAuthSecrets,
+  withAuthSecretsRef,
+  withoutAuthSecretsRef,
+} from './api/auth-secrets';
+import {
+  applyRequestPlugins,
+  applyResponsePlugins,
+  loadRequestPlugins,
+} from './api/request-plugins';
 import { importPostmanCollection, encodePostmanCollection } from './api/importers/postman';
 import { importOpenApi, type OpenApiImportResult } from './api/importers/openapi';
 import { parseHttpFile } from './api/importers/http-file';
@@ -208,9 +221,7 @@ function describe(error: unknown): string {
     .replace(/^TeamBundleException: /, '');
 }
 
-export function collectionKey(collection: CollectionModel): string {
-  return collection.docId || String(collection.raw.id ?? collection.name);
-}
+export { collectionKey } from './api-model';
 
 export function collectionContextId(collection: CollectionModel): string {
   return collection.docId || String(collection.raw.id ?? '');
@@ -251,6 +262,9 @@ function headerValueFrom(
   );
   return match?.value ?? '';
 }
+
+/** Shared so hidden results keep one identity between renders. */
+const NO_RESULTS: never[] = [];
 
 function makeRunDataLocal(content: string, fileName?: string) {
   return parseApiRunData(content, fileName);
@@ -517,7 +531,9 @@ export function useApiWorkspace(connected: boolean) {
   const [scriptError, setScriptError] = useState<string | null>(null);
   const [scriptVisualizer, setScriptVisualizer] = useState<ApiScriptVisualizerState | null>(null);
   const [scriptNestedRuns, setScriptNestedRuns] = useState<ApiScriptNestedRunSummary[]>([]);
-  const runtimeVariablesRef = useRef<Record<string, unknown>>({});
+  const runtimeVariablesRef = useRef(new ScriptRuntimeVariables());
+  // The request the response, tests and script output below belong to.
+  const [resultRequestId, setResultRequestId] = useState<string | null>(null);
   const runScriptRequestRef = useRef<
     (
       collection: CollectionModel,
@@ -827,14 +843,14 @@ export function useApiWorkspace(connected: boolean) {
     async (environment: ApiEnvironmentModel): Promise<boolean> => {
       const result = await deleteEnvironmentStore(environment);
       setEnvironmentWarnings(result.warnings);
+      if (!result.ok) {
+        setEnvironmentsError(result.warnings[result.warnings.length - 1] ?? 'Could not delete the environment.');
+        return false;
+      }
       setEnvironments((prev) => prev.filter((item) => item.id !== environment.id));
       if (activeEnvironmentIdRef.current === environment.id) {
         setActiveEnvironmentId(null);
         void saveActiveEnvironmentId(null);
-      }
-      if (!result.ok) {
-        setEnvironmentsError(result.warnings[result.warnings.length - 1] ?? 'Could not delete the environment.');
-        return false;
       }
       setEnvironmentsError(null);
       setEnvironmentStatus(`Deleted "${environment.name}"`);
@@ -950,7 +966,17 @@ export function useApiWorkspace(connected: boolean) {
     try {
       const docs = await window.htk.api.listCollections();
       const warnings: string[] = [];
-      const parsed = docs.map((doc) => parseCollection(doc, warnings));
+      const restored = await Promise.all(
+        docs.map(async (doc) => ({
+          ...doc,
+          document: await restoreAuthSecrets(doc.document, doc.name, warnings),
+        })),
+      );
+      const parsed = preferUnsavedCollections(
+        restored.map((doc) => parseCollection(doc, warnings)),
+        collectionsRef.current,
+        dirtyRef.current,
+      );
       const remoteKeys = new Set(parsed.map(collectionKey));
       savedCollectionKeysRef.current = new Set(remoteKeys);
       const localOnly = collectionsRef.current.filter(
@@ -986,6 +1012,21 @@ export function useApiWorkspace(connected: boolean) {
     if (!connected) return;
     void loadCollections();
   }, [connected, loadCollections]);
+
+  // Closing, quitting or reloading would lose these; the shell asks first.
+  useEffect(() => {
+    const unsaved = collectionsState
+      .filter((collection) => dirtyState.has(collectionKey(collection)))
+      .map((collection) => collection.name);
+    window.htk?.window?.setUnsaved?.(unsaved);
+    if (!unsaved.length) return;
+    const guard = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', guard);
+    return () => window.removeEventListener('beforeunload', guard);
+  }, [collectionsState, dirtyState]);
 
   useEffect(() => {
     if (!selectedCollection) {
@@ -1063,6 +1104,7 @@ export function useApiWorkspace(connected: boolean) {
   const remapCollectionKey = useCallback(
     (oldKey: string, newKey: string) => {
       if (oldKey === newKey) return;
+      runtimeVariablesRef.current.rename(oldKey, newKey);
       if (selectedCollectionKeyRef.current === oldKey) {
         setSelectedCollectionKey(newKey);
       }
@@ -1084,31 +1126,46 @@ export function useApiWorkspace(connected: boolean) {
     [commitDirty, commitExpanded, setSelectedCollectionKey],
   );
 
+  const saveQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const persistCollectionInternal = useCallback(
-    async (collection: CollectionModel): Promise<CollectionModel> => {
-      const document = collectionToDocument(collection);
-      const payload: ApiCollectionDocument = {
-        id: collection.docId,
-        name: document.name,
-        document: document.document,
-        updatedAtUnixMs: document.updatedAtUnixMs,
+    (collection: CollectionModel): Promise<CollectionModel> => {
+      const save = async () => {
+        const document = collectionToDocument(collection);
+        // Passwords, tokens and keys go to the secret store, not the file.
+        const secured = await protectAuthSecrets(document.document);
+        const payload: ApiCollectionDocument = {
+          id: collection.docId,
+          name: document.name,
+          document: secured.document,
+          updatedAtUnixMs: document.updatedAtUnixMs,
+        };
+        const saved = await window.htk.api.saveCollection(payload);
+        await secured.finish();
+        const identify = (item: CollectionModel) => {
+          const next = applySavedIdentity(item, collection, saved);
+          return {
+            ...next,
+            raw: withAuthSecretsRef(withoutAuthSecretsRef(next.raw), secured.ref),
+          };
+        };
+        const oldKey = collectionKey(collection);
+        const updated = identify(collection);
+        const newKey = collectionKey(updated);
+        savedCollectionKeysRef.current.add(newKey);
+        commitCollections((prev) =>
+          prev.map((item) => {
+            if (collectionKey(item) !== oldKey) return item;
+            // Keep anything edited while the save was in flight; it stays dirty.
+            return item === collection ? updated : identify(item);
+          }),
+        );
+        remapCollectionKey(oldKey, newKey);
+        return updated;
       };
-      const saved = await window.htk.api.saveCollection(payload);
-      const oldKey = collectionKey(collection);
-      const updated: CollectionModel = {
-        ...collection,
-        docId: saved.id,
-        name: saved.name || collection.name,
-        updatedAtUnixMs: saved.updatedAtUnixMs,
-        raw: { ...collection.raw, id: saved.id || collection.raw.id },
-      };
-      const newKey = collectionKey(updated);
-      savedCollectionKeysRef.current.add(newKey);
-      commitCollections((prev) =>
-        prev.map((item) => (collectionKey(item) === oldKey ? updated : item)),
-      );
-      remapCollectionKey(oldKey, newKey);
-      return updated;
+      // One at a time: overlapping saves could drop each other's auth values.
+      const run = saveQueueRef.current.then(save);
+      saveQueueRef.current = run.catch(() => undefined);
+      return run;
     },
     [commitCollections, remapCollectionKey],
   );
@@ -1214,6 +1271,9 @@ export function useApiWorkspace(connected: boolean) {
 
   const clearDirtyForCollection = useCallback(
     (key: string, collection: CollectionModel | undefined, requestIds?: Set<string>) => {
+      const current = collectionsRef.current.find((item) => collectionKey(item) === key);
+      // Edited since this version was saved: there is still something to save.
+      if (collection && current && current !== collection) return;
       commitDirty((prev) => {
         if (!prev.has(key)) return prev;
         const next = new Set(prev);
@@ -1593,10 +1653,12 @@ export function useApiWorkspace(connected: boolean) {
           base64 = draft.bodyBase64;
         }
       }
+      const [capturedUrl, capturedParams] = splitUrlQuery(draft.url);
       const nextRequest: RequestModel = {
         ...request,
         method: draft.method.toUpperCase(),
-        url: draft.url,
+        url: capturedUrl,
+        params: capturedParams,
         headers: draft.headers.map((header) => ({
           key: header.name,
           value: header.value,
@@ -1813,6 +1875,11 @@ export function useApiWorkspace(connected: boolean) {
         } catch {
           // Best effort cleanup.
         }
+      }
+      try {
+        await deleteAuthSecrets(collection.raw);
+      } catch {
+        // Best effort cleanup.
       }
       const requestIds = new Set(flattenRequests(collection).map((request) => request.id));
       commitCollections((current) => current.filter((item) => collectionKey(item) !== key));
@@ -2475,9 +2542,13 @@ export function useApiWorkspace(connected: boolean) {
       secrets: Record<string, string>;
     }> => {
       const secrets = options?.secrets ?? {};
-      let nextCollection = collection;
+      // Another request this script ran may have changed the variables too.
+      let nextCollection = withLiveVariables(collection, collectionsRef.current);
       if (result.variables.collection.length) {
-        const nextVars = applyOpsToScriptRows(collection.variables, result.variables.collection);
+        const nextVars = applyOpsToScriptRows(
+          nextCollection.variables,
+          result.variables.collection,
+        );
         nextCollection = { ...collection, variables: nextVars };
         const key = collectionKey(collection);
         commitCollections((current) =>
@@ -2552,8 +2623,8 @@ export function useApiWorkspace(connected: boolean) {
       }
 
       if (result.variables.runtime.length) {
-        runtimeVariablesRef.current = applyScriptRuntimeOps(
-          runtimeVariablesRef.current,
+        runtimeVariablesRef.current.apply(
+          collectionKey(collection),
           result.variables.runtime,
         );
       }
@@ -2684,7 +2755,7 @@ export function useApiWorkspace(connected: boolean) {
           collection: scriptVariableRecord(collection.variables, secrets),
           globals: scriptVariableRecord(globals.variables, secrets),
           request: scriptVariableRecord(request.variables, secrets),
-          runtime: runtimeVariablesRef.current,
+          runtime: runtimeVariablesRef.current.get(collectionKey(collection)),
           iteration: options?.runVariables ?? {},
         },
         info: {
@@ -2869,7 +2940,9 @@ export function useApiWorkspace(connected: boolean) {
         environment: environmentKeyValues(environment),
         globals: globalsKeyValues(globals),
         runVariables: options?.runVariables ?? {},
-        runtimeVariables: scriptRuntimeStringMap(runtimeVariablesRef.current),
+        runtimeVariables: scriptRuntimeStringMap(
+          runtimeVariablesRef.current.get(collectionKey(collection)),
+        ),
         resolvedSecrets: secrets,
         secretNames: new Set(Object.keys(secrets)),
       };
@@ -3152,7 +3225,9 @@ export function useApiWorkspace(connected: boolean) {
         globals: globalsKeyValues(globals),
         resolvedSecrets: secrets,
         secretNames: read.names,
-        runtimeVariables: scriptRuntimeStringMap(runtimeVariablesRef.current),
+        runtimeVariables: scriptRuntimeStringMap(
+          runtimeVariablesRef.current.get(collectionKey(collectionInput)),
+        ),
         session,
         oauthTokenResolver: async (auth: ApiAuthModel) => {
           const requestOwnsAuth = requestInput.auth.type === 'oauth2';
@@ -3251,6 +3326,19 @@ export function useApiWorkspace(connected: boolean) {
     const request =
       findRequest(collection, selectedRequestIdRef.current) ?? selectedRequestRef.current;
     if (!collection || !request || sendingRef.current) return;
+    setResultRequestId(request.id);
+    setSendCancelled(false);
+    setSendError(null);
+    setResponse(null);
+    setGraphqlIncremental(null);
+    setTestResults([]);
+    setExtractionResults([]);
+    setVariableWarnings([]);
+    setSessionWarnings([]);
+    setScriptLogs([]);
+    setScriptNestedRuns([]);
+    setScriptError(null);
+    setScriptVisualizer(null);
     if (!connectedRef.current) {
       setSendError('Connect to the daemon to send requests.');
       return;
@@ -3266,18 +3354,6 @@ export function useApiWorkspace(connected: boolean) {
     sendingRef.current = true;
     setSending(true);
     setCancelling(false);
-    setSendCancelled(false);
-    setSendError(null);
-    setResponse(null);
-    setGraphqlIncremental(null);
-    setTestResults([]);
-    setExtractionResults([]);
-    setVariableWarnings([]);
-    setSessionWarnings([]);
-    setScriptLogs([]);
-    setScriptNestedRuns([]);
-    setScriptError(null);
-    setScriptVisualizer(null);
     setNotice(null);
     try {
       const built = await buildDocumentForRequest(collection, request, { signal });
@@ -3288,22 +3364,9 @@ export function useApiWorkspace(connected: boolean) {
         return;
       }
       let document = built.document;
-      let plugins: Awaited<ReturnType<PluginStore['load']>> = [];
-      try {
-        plugins = await new PluginStore().load();
-      } catch {
-        plugins = [];
-      }
+      const plugins = await loadRequestPlugins(request);
       throwIfAborted(signal);
-      const requestPlugins = plugins.filter(
-        (plugin) =>
-          plugin.enabled &&
-          plugin.hooks.includes('request') &&
-          request.requestPluginIds.includes(plugin.id),
-      );
-      if (requestPlugins.length > 0) {
-        document = await transformRequestWithPlugins(document, requestPlugins);
-      }
+      document = await applyRequestPlugins(document, plugins.request);
       throwIfAborted(signal);
       const incrementalGraphql =
         built.request.body.mode === 'graphql' &&
@@ -3319,35 +3382,7 @@ export function useApiWorkspace(connected: boolean) {
             },
           )
         : await sendCancellableDocument(document, signal);
-      const responsePlugins = plugins.filter(
-        (plugin) =>
-          plugin.enabled &&
-          plugin.hooks.includes('response') &&
-          request.responsePluginIds.includes(plugin.id),
-      );
-      if (responsePlugins.length > 0 && !result.error) {
-        const transformed = await transformResponseWithPlugins(
-          {
-            status: result.status,
-            headers: result.headers.map((header) => ({
-              name: header.name,
-              value: header.value,
-            })),
-            bodyBase64: result.bodyBase64,
-            contentType: headerValueFrom(result.headers, 'content-type'),
-          },
-          responsePlugins,
-        );
-        result = {
-          ...result,
-          status: transformed.status,
-          headers: transformed.headers.map((header) => ({
-            name: header.name,
-            value: header.value,
-          })),
-          bodyBase64: transformed.bodyBase64,
-        };
-      }
+      result = await applyResponsePlugins(result, plugins.response);
       throwIfAborted(signal);
       const postScripts = await runScriptPhase(
         'post-response',
@@ -3533,7 +3568,7 @@ export function useApiWorkspace(connected: boolean) {
         const next = {
           ...collection,
           docId: '',
-          raw: { ...collection.raw, id: rawId },
+          raw: { ...withoutAuthSecretsRef(collection.raw), id: rawId },
         };
         // Imported collections with scripts stay disabled unless the import
         // explicitly consented to enabling them.
@@ -4253,7 +4288,12 @@ export function useApiWorkspace(connected: boolean) {
           row.nextRequestSet = true;
           row.nextRequest = built.nextRequest.value;
         }
-        const response = await window.htk.api.sendRequest(JSON.stringify(built.document));
+        const plugins = await loadRequestPlugins(request);
+        const document = await applyRequestPlugins(built.document, plugins.request);
+        const response = await applyResponsePlugins(
+          await window.htk.api.sendRequest(JSON.stringify(document)),
+          plugins.response,
+        );
         row.status = response.status;
         row.durationMs =
           response.durationMs > 0 ? response.durationMs : Date.now() - started;
@@ -4270,7 +4310,7 @@ export function useApiWorkspace(connected: boolean) {
           built.request,
           {
             response,
-            requestDocument: built.document,
+            requestDocument: document,
             runVariables,
             iteration: row.iteration,
             iterationCount,
@@ -4388,6 +4428,9 @@ export function useApiWorkspace(connected: boolean) {
     runningRef.current = true;
     setRunning(true);
     stopRunRef.current = false;
+    const restoreRuntimeVariables = runtimeVariablesRef.current.isolate(
+      collectionKey(collection),
+    );
     bumpRun();
     const iterationRows =
       data?.rows ??
@@ -4425,7 +4468,12 @@ export function useApiWorkspace(connected: boolean) {
           });
           next.rows.push(row);
           bumpRun();
-          await runOneRequest(row, entry.request, collection, runVariables);
+          await runOneRequest(
+            row,
+            entry.request,
+            withLiveVariables(collection, collectionsRef.current),
+            runVariables,
+          );
           if (runStopOnFailure && row.failed) {
             next.stopped = true;
             break outer;
@@ -4459,6 +4507,7 @@ export function useApiWorkspace(connected: boolean) {
         }
       }
     } finally {
+      restoreRuntimeVariables();
       next.finishedAt = new Date();
       next.finished = true;
       runningRef.current = false;
@@ -5006,6 +5055,10 @@ export function useApiWorkspace(connected: boolean) {
   // Public API
   // -------------------------------------------------------------------------
 
+  // Results stay with the request that was sent, even if another one is opened
+  // before the response arrives.
+  const showResults = resultRequestId !== null && resultRequestId === selectedRequest?.id;
+
   return {
     // Core collections / builder
     collections: collectionsState,
@@ -5024,21 +5077,21 @@ export function useApiWorkspace(connected: boolean) {
     historyLoading,
     historyError,
     builderTab,
-    response,
-    graphqlIncremental,
+    response: showResults ? response : null,
+    graphqlIncremental: showResults ? graphqlIncremental : null,
     sending,
     cancelling,
-    sendCancelled,
+    sendCancelled: showResults && sendCancelled,
     cancelSend,
-    sendError,
-    testResults,
-    extractionResults,
-    variableWarnings,
-    sessionWarnings,
-    scriptLogs,
-    scriptError,
-    scriptVisualizer,
-    scriptNestedRuns,
+    sendError: showResults ? sendError : null,
+    testResults: showResults ? testResults : NO_RESULTS,
+    extractionResults: showResults ? extractionResults : NO_RESULTS,
+    variableWarnings: showResults ? variableWarnings : NO_RESULTS,
+    sessionWarnings: showResults ? sessionWarnings : NO_RESULTS,
+    scriptLogs: showResults ? scriptLogs : NO_RESULTS,
+    scriptError: showResults ? scriptError : null,
+    scriptVisualizer: showResults ? scriptVisualizer : null,
+    scriptNestedRuns: showResults ? scriptNestedRuns : NO_RESULTS,
     selectedCollectionHasScripts: selectedCollection ? collectionHasScripts(selectedCollection) : false,
     selectedCollectionScriptsUntrusted: Boolean(
       selectedCollection &&

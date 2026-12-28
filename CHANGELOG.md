@@ -5,6 +5,73 @@ All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.
 
 ## [Unreleased] — 2026-12-27
 
+### Mobile companion
+
+- **QR pairing:** the pair screen has **Scan QR code**, which reads the desktop's
+  pairing code and connects.
+- **Android capture no longer breaks the phone's internet access:** pressing
+  Back or swiping the app away stopped the local proxy but left the VPN sending
+  traffic to it. Back now keeps capture running in the background, and swiping
+  the app away stops the VPN too.
+- **Disable phone capture really turns the VPN off:** the app said Off while
+  Android kept the VPN pointed at the stopped proxy, so browsers showed
+  "No internet".
+- **Lost desktop links are noticed:** while capturing, the companion checks the
+  desktop every few seconds and stops the VPN when it no longer answers.
+- **Certificate status:** the Capture tab shows when Android already trusts the
+  paired desktop's CA.
+- **Fewer dropped connections while capturing:** the desktop accepted only 32
+  tunnels per device while the phone opened up to 64. Both limits are now 64,
+  and a refused tunnel answers `502` instead of closing without a response.
+
+### API client fixes
+
+- **Query strings are no longer lost:** the URL bar and the Params table now show
+  the same query. Previously a query typed in the URL was dropped once a param
+  row was added, and again when the request was saved and reloaded.
+- **Unsaved edits are kept:** edits made while a save is running, or not yet
+  saved when the daemon reconnects, are no longer replaced by the older copy.
+- **Renaming a secret variable keeps its value** in environments and globals.
+- **Large compressed responses are readable:** bodies above 4 MiB decompressed
+  came back as raw compressed bytes. They now decode up to the response limit.
+- **TLS verification cannot be bypassed by an earlier request:** connections
+  opened with verification off are kept apart from verified ones and from the
+  capture proxy.
+- **Redirects to another origin drop credentials:** cookies and API-key headers
+  set on the request are no longer forwarded, and Digest/NTLM sign-in no longer
+  answers a challenge from a different origin.
+- **URLs cannot inject headers:** line breaks, spaces and non-ASCII characters in
+  a path or query are percent-encoded instead of being sent raw.
+- **Responses stay with their request:** opening another request while one is
+  sending no longer shows the first response, tests or logs under the second.
+- **Collection runs see variables set by scripts** earlier in the same run.
+  `pm.variables` no longer leak into other collections or out of a run.
+- **More cookies are stored:** values with spaces, commas or quotes and names
+  such as `cart[id]` were dropped.
+- **Faster HTTP/3 fallback:** when a network drops UDP, Auto switches to TCP
+  within about 3 seconds instead of using up the request timeout.
+- **Closing with unsaved API changes asks first:** closing the window, quitting
+  or reloading used to lose them without a word.
+- **Plugins run in the built app:** its security policy blocked every plugin with
+  an "unsafe-eval" error.
+- **Collection runs use plugins:** request and response plugins selected on a
+  request now run in the collection runner too, and for saved requests that a
+  script sends.
+- **Auth values are no longer plain text in collection files:** passwords, tokens
+  and keys from the Auth tab move to encrypted storage the next time a collection
+  is saved. `htk api run` names the `HTK_SECRET_…` variable to set for each one, and
+  fails a request whose value is missing instead of sending it.
+- **API requests are no longer capped at 1 MiB:** the "Max body bytes" setting for
+  rules and pauses also limited API client uploads and responses.
+- **`grpcurl -plaintext` imports can be sent:** they now use the H2C transport
+  instead of Auto, which only works over TLS.
+- **Damaged environment files are kept:** saving over an unreadable
+  `api-environments.json` or `api-globals.json` used to wipe its contents. A
+  copy is now made first, and nothing is saved if that is not possible.
+- **Settings and history:** the redirect limit works up to 50, the local cookie
+  jar setting is saved, and reopened history entries no longer send the
+  `[redacted]` placeholder.
+
 ### Desktop React
 
 - **gRPCurl command import:** the unified API Import dialog and auto-detect
