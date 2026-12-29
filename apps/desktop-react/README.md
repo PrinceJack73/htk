@@ -208,7 +208,8 @@ deferred items.
   response tree/diff/snippets,
   assertions/extractions runner with CSV/JSON data files and JUnit/SARIF
   reports, history paging/reopen/clear, Postman/OpenAPI/cURL/Bruno/Insomnia/
-  Requestly/HAR/.http import/export, encrypted team bundles, local and
+  Requestly/HAR/.http/gRPCurl/SoapUI/WSDL import/export, Import from URL
+  (including Scalar API-docs page discovery), encrypted team bundles, local and
   optional shared team comments (add/edit/delete with author/time, offline
   queue and conflict notices).
 - **Authorization**: `Inherit`, `None`, collection session, Basic, Bearer, JWT
