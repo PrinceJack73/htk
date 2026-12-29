@@ -13,7 +13,11 @@ use std::{
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose, SanType};
+use chrono::Datelike;
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose, SanType,
+};
 use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     server::{ClientHello, ResolvesServerCert},
@@ -22,11 +26,20 @@ use rustls::{
 };
 use tokio_rustls::TlsAcceptor;
 
+/// Chrome and Android apps built on its network stack refuse certificates of a
+/// system-trusted CA that are valid for longer than about a year.
+const LEAF_DAYS_AHEAD: i64 = 60;
+/// Room for a phone whose clock is behind this computer's.
+const LEAF_DAYS_BACK: i64 = 30;
+const REISSUE_AFTER_DAYS: i64 = 30;
+
+type Issued = (chrono::DateTime<chrono::Utc>, Arc<CertifiedKey>);
+
 pub struct Ca {
     pub cert_pem: String,
     issuer: rcgen::Certificate,
     issuer_key: KeyPair,
-    leaves: Mutex<HashMap<String, Arc<CertifiedKey>>>,
+    leaves: Mutex<HashMap<String, Issued>>,
 }
 
 impl Ca {
@@ -139,8 +152,11 @@ impl Ca {
     }
 
     fn leaf_for(&self, host: &str) -> Option<Arc<CertifiedKey>> {
-        if let Some(hit) = self.leaves.lock().ok()?.get(host) {
-            return Some(Arc::clone(hit));
+        if let Some((issued, hit)) = self.leaves.lock().ok()?.get(host) {
+            let age = chrono::Utc::now().signed_duration_since(*issued);
+            if (0..REISSUE_AFTER_DAYS).contains(&age.num_days()) {
+                return Some(Arc::clone(hit));
+            }
         }
 
         let (certificate, key_der) = self.sign_leaf(host)?;
@@ -149,7 +165,10 @@ impl Ca {
         let certified = Arc::new(CertifiedKey::new(vec![certificate], signing_key));
 
         if let Ok(mut cache) = self.leaves.lock() {
-            cache.insert(host.to_string(), Arc::clone(&certified));
+            cache.insert(
+                host.to_string(),
+                (chrono::Utc::now(), Arc::clone(&certified)),
+            );
         }
         Some(certified)
     }
@@ -181,8 +200,11 @@ impl Ca {
         params.distinguished_name.push(DnType::CommonName, host);
         params.is_ca = IsCa::NoCa;
         params.use_authority_key_identifier_extension = true;
-        params.not_before = rcgen::date_time_ymd(2024, 1, 1);
-        params.not_after = rcgen::date_time_ymd(2029, 1, 1);
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let (year, month, day) = days_from_now(-LEAF_DAYS_BACK);
+        params.not_before = rcgen::date_time_ymd(year, month, day);
+        let (year, month, day) = days_from_now(LEAF_DAYS_AHEAD);
+        params.not_after = rcgen::date_time_ymd(year, month, day);
 
         let key = KeyPair::generate().ok()?;
         let cert = params
@@ -194,6 +216,11 @@ impl Ca {
             PrivatePkcs8KeyDer::from(key.serialize_der()),
         ))
     }
+}
+
+fn days_from_now(days: i64) -> (i32, u8, u8) {
+    let date = chrono::Utc::now() + chrono::Duration::days(days);
+    (date.year(), date.month() as u8, date.day() as u8)
 }
 
 fn ca_params() -> Result<CertificateParams> {
@@ -318,6 +345,25 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn site_certificates_are_current_and_short_lived() {
+        let ca = Ca::load_or_create(&temp_dir("validity")).expect("CA");
+        let (certificate, _) = ca.issue_leaf("example.com").expect("leaf");
+        // The two UTCTime values of the validity field: YYMMDDHHMMSSZ.
+        let dates: Vec<_> = certificate
+            .windows(15)
+            .filter(|bytes| bytes.starts_with(&[0x17, 13]) && bytes[14] == b'Z')
+            .map(|bytes| {
+                let text = std::str::from_utf8(&bytes[2..14]).expect("date");
+                chrono::NaiveDateTime::parse_from_str(text, "%y%m%d%H%M%S").expect("date")
+            })
+            .collect();
+        let now = chrono::Utc::now().naive_utc();
+        assert_eq!(dates.len(), 2);
+        assert!(dates[0] < now && now < dates[1]);
+        assert!((dates[1] - dates[0]).num_days() < 100);
     }
 
     #[test]
