@@ -2,15 +2,26 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTheme } from 'next-themes';
 import {
   Check,
-  CircleDashed,
   Copy,
+  FolderTree,
   Monitor,
   Moon,
+  Puzzle,
   RefreshCw,
+  Server,
+  SlidersHorizontal,
+  Sparkles,
   Sun,
+  Users,
 } from 'lucide-react';
 import type { AppInfo, DaemonState, DesktopSettings } from '@shared/contract';
 import { Toggle } from '@/components/dialogs/DialogShell';
+import {
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from '@/components/motion/tabs';
 import { useThemeCircleTransition } from '@/components/motion/theme-toggle';
 import { Tooltip } from '@/components/motion/tooltip';
 import {
@@ -65,6 +76,8 @@ import {
 } from '@/lib/mcp-settings';
 
 export { DevicesPage, SystemPage };
+
+type SettingsTab = 'general' | 'daemon' | 'paths' | 'sharing' | 'ai' | 'plugins';
 
 function SectionCard({
   title,
@@ -375,6 +388,12 @@ export function SettingsPage({
   const [aiStatus, setAiStatus] = useState<string | null>(null);
 
   const [copied, setCopied] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<SettingsTab>('general');
+  const settingsScrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    settingsScrollRef.current?.scrollTo({ top: 0 });
+  }, [activeTab]);
 
   useEffect(() => {
     setMounted(true);
@@ -760,8 +779,63 @@ export function SettingsPage({
         </span>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto">
-        <div className="mx-auto w-full max-w-[860px] space-y-3 p-4">
+      <Tabs
+        value={activeTab}
+        onValueChange={(value) => setActiveTab(value as SettingsTab)}
+        variant="underline"
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        <TabsList
+          className="shrink-0 gap-0 border-b-0 px-3"
+          wrapperClassName="shrink-0 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)]"
+        >
+          <TabsTrigger
+            value="general"
+            icon={<SlidersHorizontal size={13} />}
+            className="min-h-9 px-2.5 text-[12px]"
+          >
+            General
+          </TabsTrigger>
+          <TabsTrigger
+            value="daemon"
+            icon={<Server size={13} />}
+            className="min-h-9 px-2.5 text-[12px]"
+          >
+            Daemon
+          </TabsTrigger>
+          <TabsTrigger
+            value="paths"
+            icon={<FolderTree size={13} />}
+            className="min-h-9 px-2.5 text-[12px]"
+          >
+            Paths
+          </TabsTrigger>
+          <TabsTrigger
+            value="sharing"
+            icon={<Users size={13} />}
+            className="min-h-9 px-2.5 text-[12px]"
+          >
+            Team sharing
+          </TabsTrigger>
+          <TabsTrigger
+            value="ai"
+            icon={<Sparkles size={13} />}
+            className="min-h-9 px-2.5 text-[12px]"
+          >
+            AI
+          </TabsTrigger>
+          <TabsTrigger
+            value="plugins"
+            icon={<Puzzle size={13} />}
+            className="min-h-9 px-2.5 text-[12px]"
+          >
+            Plugins
+          </TabsTrigger>
+        </TabsList>
+
+        <div ref={settingsScrollRef} className="min-h-0 flex-1 overflow-auto">
+          <div className="mx-auto w-full max-w-[860px] p-4">
+            <TabsContent value="general" className="mt-0 space-y-3">
           <SectionCard title="About">
             <Row
               label="App"
@@ -787,32 +861,6 @@ export function SettingsPage({
             <Row label="Chromium" value={info?.chrome ?? ''} />
             <Row label="Node" value={info?.node ?? ''} />
             <Row label="Data directory" value={info?.dataDirectory ?? ''} />
-          </SectionCard>
-
-          <SectionCard title="System paths">
-            <Row
-              label="Daemon proxy"
-              value={proxyEndpoint}
-              trailing={online ? 'Connected' : 'Offline'}
-              trailingColor={online ? 'var(--htk-signal)' : 'var(--htk-text-tertiary)'}
-            />
-            <Row
-              label="HTTP/3 (QUIC)"
-              value={h3Endpoint}
-              trailing={h3Endpoint === 'Disabled' ? undefined : 'Direct'}
-            />
-            <Row label="Store path" value={daemonStatus?.storePath ?? '~/.htk/store'} />
-            <Row label="CA certificate" value={daemonStatus?.caPath ?? ''} />
-            <Row label="Plugins" value="~/.htk/plugins.json" />
-            <Row label="Cookie jar" value="~/.htk/cookies.json" />
-            <Row label="Daemon config" value="~/.htk/config.json" />
-            <Row label="Appearance" value="~/.htk/ui.json" />
-            <Row label="Team sharing" value="~/.htk/team_share.json · token in secrets" mono={false} />
-            <Row label="AI assist" value="~/.htk/ai_assist.json · key in secrets" mono={false} />
-            <Row label="Requestly packages" value="~/.htk/requestly-modules/node_modules" />
-            <Row label="Control endpoint" value={daemon ? `${daemon.host}:${daemon.port}` : ''} />
-            <Row label="Daemon binary" value={daemon?.binaryPath ?? ''} />
-            <Row label="Managed log" value={daemon?.logPath ?? ''} />
           </SectionCard>
 
           <SectionCard title="Appearance">
@@ -960,23 +1008,9 @@ export function SettingsPage({
               ) : null}
             </div>
           </SectionCard>
+            </TabsContent>
 
-          <SectionCard
-            title="Daemon control"
-            description="Restart stops the daemon this app started, starts a fresh one and reconnects. A daemon started outside HTK is never stopped."
-          >
-            <div className="flex flex-wrap items-center gap-2 p-3">
-              <ActionButton onClick={onRestartDaemon}>
-                <RefreshCw size={12} /> Restart daemon
-              </ActionButton>
-              <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
-                {daemon
-                  ? `${daemon.owned ? 'managed' : 'external'} · ${daemon.phase} · ${daemon.host}:${daemon.port}`
-                  : 'no daemon state'}
-              </span>
-            </div>
-          </SectionCard>
-
+            <TabsContent value="sharing" className="mt-0 space-y-3">
           <SectionCard
             title="Team sharing (optional)"
             description={`Upload encrypted team bundles and optionally share capture annotations and API team comments through your own relay. Bundle passphrases never leave this machine; shared notes are sent to the relay as plain JSON (use an HTTPS relay) only when shared notes are enabled. Relay URL, workspace key and your local display name live in ~/.htk/team_share.json and ~/.htk/team_identity.json; the optional bearer token is stored in the secret store. Sharing is off by default.`}
@@ -1166,7 +1200,9 @@ export function SettingsPage({
               </div>
             </div>
           </SectionCard>
+            </TabsContent>
 
+            <TabsContent value="ai" className="mt-0 space-y-3">
           <SectionCard
             title="AI assist (optional)"
             description={`Local explain always works offline. Enabling a model provider sends only the redacted explanation, after a preview and explicit Send. The API key is stored in the secret store; the URL and model live in ~/.htk/ai_assist.json.`}
@@ -1257,10 +1293,30 @@ export function SettingsPage({
           </SectionCard>
 
           <AiAccessSection htkPath={info?.htkPath ?? null} />
+            </TabsContent>
 
+            <TabsContent value="plugins" className="mt-0 space-y-3">
           <PluginsSection />
 
           <RequestlyPackagesSection />
+            </TabsContent>
+
+            <TabsContent value="daemon" className="mt-0 space-y-3">
+          <SectionCard
+            title="Daemon control"
+            description="Restart stops the daemon this app started, starts a fresh one and reconnects. A daemon started outside HTK is never stopped."
+          >
+            <div className="flex flex-wrap items-center gap-2 p-3">
+              <ActionButton onClick={onRestartDaemon}>
+                <RefreshCw size={12} /> Restart daemon
+              </ActionButton>
+              <span className="font-mono text-[10px] text-[var(--htk-text-tertiary)]">
+                {daemon
+                  ? `${daemon.owned ? 'managed' : 'external'} · ${daemon.phase} · ${daemon.host}:${daemon.port}`
+                  : 'no daemon state'}
+              </span>
+            </div>
+          </SectionCard>
 
           <SectionCard
             title="Daemon settings"
@@ -1403,6 +1459,34 @@ export function SettingsPage({
               ) : null}
             </div>
           </SectionCard>
+            </TabsContent>
+
+            <TabsContent value="paths" className="mt-0 space-y-3">
+          <SectionCard title="System paths">
+            <Row
+              label="Daemon proxy"
+              value={proxyEndpoint}
+              trailing={online ? 'Connected' : 'Offline'}
+              trailingColor={online ? 'var(--htk-signal)' : 'var(--htk-text-tertiary)'}
+            />
+            <Row
+              label="HTTP/3 (QUIC)"
+              value={h3Endpoint}
+              trailing={h3Endpoint === 'Disabled' ? undefined : 'Direct'}
+            />
+            <Row label="Store path" value={daemonStatus?.storePath ?? '~/.htk/store'} />
+            <Row label="CA certificate" value={daemonStatus?.caPath ?? ''} />
+            <Row label="Plugins" value="~/.htk/plugins.json" />
+            <Row label="Cookie jar" value="~/.htk/cookies.json" />
+            <Row label="Daemon config" value="~/.htk/config.json" />
+            <Row label="Appearance" value="~/.htk/ui.json" />
+            <Row label="Team sharing" value="~/.htk/team_share.json · token in secrets" mono={false} />
+            <Row label="AI assist" value="~/.htk/ai_assist.json · key in secrets" mono={false} />
+            <Row label="Requestly packages" value="~/.htk/requestly-modules/node_modules" />
+            <Row label="Control endpoint" value={daemon ? `${daemon.host}:${daemon.port}` : ''} />
+            <Row label="Daemon binary" value={daemon?.binaryPath ?? ''} />
+            <Row label="Managed log" value={daemon?.logPath ?? ''} />
+          </SectionCard>
 
           <SectionCard title="Local data paths">
             <Row label="Data directory" value={info?.dataDirectory ?? ''} />
@@ -1431,10 +1515,10 @@ export function SettingsPage({
               </div>
             ) : null}
           </SectionCard>
-
-          <MigrationStatus />
+            </TabsContent>
+          </div>
         </div>
-      </div>
+      </Tabs>
     </div>
   );
 }
@@ -1572,72 +1656,6 @@ function AiAccessSection({ htkPath }: { htkPath: string | null }) {
             {error}
           </div>
         ) : null}
-      </div>
-    </SectionCard>
-  );
-}
-
-function MigrationStatus() {
-  const done = [
-    'Electron shell + preload IPC contract',
-    'Daemon supervisor (adopt/spawn/restart/stop) over gRPC',
-    'Obsidian & Signal tokens, Inter/JetBrains Mono fonts',
-    'BeUI command palette, tabs, tooltips, theme toggle',
-    'Live capture list, filters, body/header/overview inspector',
-    'API collections, request builder, send, response inspector',
-    'Rules document load/apply',
-    'Paused request list, continue/abort',
-    'System setup: daemon control, system proxy, CA trust/export, orphan-proxy recovery',
-    'Devices: remote access, QR pairing with expiry, paired device revoke',
-    'Settings: appearance, desktop integration, daemon settings, team relay, AI assist',
-    'Plugins: store, editor, hooks, sandboxed runner and run/view/export dialogs',
-    'Share report, cookie jar, JWT, code snippets, response diff, explainer, OpenAPI, proto and HAR dialogs',
-    'Encrypted team bundle export/import with WebCrypto PBKDF2 + AES-GCM and relay upload',
-    'Shared capture annotations and API team comments with offline queue/conflict notices via self-hosted relay',
-    'Monaco editors and structured JSON body tools',
-  ];
-  const next = [
-    'GraphQL schema explorer/validation and gRPC request call modes',
-    'API environments, secrets, history reopen, imports and runner',
-    'Structured rules editor, mocks, breakpoint edit-before-continue',
-    'WebSocket/SSE frames and replay with overrides',
-    'macOS/Windows packaging with bundled htk daemon',
-  ];
-  return (
-    <SectionCard title="React migration status">
-      <div className="grid gap-4 p-3 md:grid-cols-2">
-        <div>
-          <div className="mb-2 text-[11px] font-medium uppercase tracking-[0.4px] text-[var(--htk-signal)]">
-            Ported in this slice
-          </div>
-          <ul className="space-y-1.5">
-            {done.map((item) => (
-              <li
-                key={item}
-                className="flex items-start gap-2 text-[12px] leading-5 text-[var(--htk-text-secondary)]"
-              >
-                <Check size={13} className="mt-0.5 shrink-0 text-[var(--htk-signal)]" />
-                {item}
-              </li>
-            ))}
-          </ul>
-        </div>
-        <div>
-          <div className="mb-2 text-[11px] font-medium uppercase tracking-[0.4px] text-[var(--htk-text-tertiary)]">
-            Next slices
-          </div>
-          <ul className="space-y-1.5">
-            {next.map((item) => (
-              <li
-                key={item}
-                className="flex items-start gap-2 text-[12px] leading-5 text-[var(--htk-text-tertiary)]"
-              >
-                <CircleDashed size={13} className="mt-0.5 shrink-0" />
-                {item}
-              </li>
-            ))}
-          </ul>
-        </div>
       </div>
     </SectionCard>
   );
