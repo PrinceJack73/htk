@@ -13,6 +13,9 @@ All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.
   which also has the setup command to copy.
 - **Limited by default:** off until you turn it on, reaches only this computer
   and hosts you approve, cannot delete anything and hides secrets.
+- **AI tools can work from captured traffic:** they can look up what your app
+  really sent and turn it into a collection with tests. This needs its own
+  switch, **Share captured traffic**, and covers only the hosts you list.
 - **Open collections update by themselves** while AI access is on, and unsaved
   edits are merged instead of overwriting what the AI tool saved.
 

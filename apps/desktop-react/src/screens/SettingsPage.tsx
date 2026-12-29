@@ -1442,6 +1442,7 @@ export function SettingsPage({
 function AiAccessSection({ htkPath }: { htkPath: string | null }) {
   const [settings, setSettings] = useState<McpSettings | null>(null);
   const [hosts, setHosts] = useState('');
+  const [trafficHosts, setTrafficHosts] = useState('');
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -1449,6 +1450,7 @@ function AiAccessSection({ htkPath }: { htkPath: string | null }) {
     void loadMcpSettings().then((loaded) => {
       setSettings(loaded);
       setHosts(loaded.allowedHosts.join('\n'));
+      setTrafficHosts(loaded.trafficHosts.join('\n'));
     });
   }, []);
 
@@ -1468,14 +1470,20 @@ function AiAccessSection({ htkPath }: { htkPath: string | null }) {
       setSettings(next);
     }, done);
   const saveHosts = () => {
-    const parsed = parseAllowedHosts(hosts);
-    if (parsed.problem || !settings) {
+    const send = parseAllowedHosts(hosts);
+    const read = parseAllowedHosts(trafficHosts, false);
+    const problem = send.problem ?? read.problem;
+    if (problem || !settings) {
       setStatus(null);
-      setError(parsed.problem);
+      setError(problem);
       return;
     }
-    setHosts(parsed.hosts.join('\n'));
-    void save({ ...settings, allowedHosts: parsed.hosts }, 'Approved hosts saved.');
+    setHosts(send.hosts.join('\n'));
+    setTrafficHosts(read.hosts.join('\n'));
+    void save(
+      { ...settings, allowedHosts: send.hosts, trafficHosts: read.hosts },
+      'Hosts saved.',
+    );
   };
   const copy = (text: string) =>
     attempt(() => navigator.clipboard.writeText(text), 'Copied.');
@@ -1502,7 +1510,7 @@ function AiAccessSection({ htkPath }: { htkPath: string | null }) {
           disabled={!settings}
         />
         <Field
-          label="Approved hosts"
+          label="Hosts it may call"
           hint="One per line. This computer is always allowed; leave production out."
           value={hosts}
           onChange={(value) => {
@@ -1512,6 +1520,35 @@ function AiAccessSection({ htkPath }: { htkPath: string | null }) {
           }}
           placeholder="staging.example.com"
           disabled={!settings}
+          textarea
+        />
+        <ToggleRow
+          label="Share captured traffic"
+          hint="Lets AI tools read what your apps sent and turn it into requests"
+          checked={settings?.shareTraffic ?? false}
+          onChange={(shareTraffic) => {
+            if (settings) {
+              void save(
+                { ...settings, shareTraffic },
+                shareTraffic
+                  ? 'Captured traffic is shared for the listed hosts.'
+                  : 'Captured traffic is not shared.',
+              );
+            }
+          }}
+          disabled={!settings?.enabled}
+        />
+        <Field
+          label="Shared traffic hosts"
+          hint="One per line. AI tools never see traffic for other hosts, only for these and this computer."
+          value={trafficHosts}
+          onChange={(value) => {
+            setTrafficHosts(value);
+            setError(null);
+            setStatus(null);
+          }}
+          placeholder="api.example.com"
+          disabled={!settings?.enabled}
           textarea
         />
         <div className="mt-2 flex flex-wrap items-center gap-2">

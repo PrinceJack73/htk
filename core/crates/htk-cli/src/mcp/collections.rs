@@ -1,13 +1,13 @@
 //! Reading and editing collection documents. Edits touch only the fields they
 //! name, so anything the desktop stores that is unknown here survives.
 
-use htk_core::{is_sensitive_name, split_api_url};
+use htk_core::split_api_url;
 use rand::Rng;
 use serde_json::{json, Map, Value};
 
 pub const MASK: &str = "[redacted]";
 
-const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
 /// Valid operators per test type, matching the desktop editor.
 const TEST_OPERATORS: [(&str, &[&str]); 5] = [
@@ -172,6 +172,49 @@ fn route(url: &str, document: &Value) -> (Option<String>, Vec<String>) {
         })
         .collect();
     (host, segments)
+}
+
+fn is_id(segment: &str) -> bool {
+    let hex = segment.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    segment.chars().all(|c| c.is_ascii_digit()) || (hex && segment.len() >= 16)
+}
+
+/// Like [`route`], but `/users/42` and `/users/:id` are one endpoint.
+pub fn endpoint(url: &str, document: &Value) -> (Option<String>, Vec<String>) {
+    let (host, path) = route(url, document);
+    let path = path
+        .into_iter()
+        .map(|part| if is_id(&part) { "{}".into() } else { part })
+        .collect();
+    (host, path)
+}
+
+/// Whether a request for this endpoint is saved. A `name` (GraphQL sends every
+/// operation to one URL) must match as well.
+pub fn has_endpoint(document: &Value, method: &str, url: &str, name: Option<&str>) -> bool {
+    let (host, path) = endpoint(url, document);
+    requests(document).iter().any(|(_, request)| {
+        let (saved_host, saved_path) = endpoint(text(request, "url"), document);
+        text(request, "method").eq_ignore_ascii_case(method)
+            && saved_path == path
+            && (host.is_none() || saved_host.is_none() || host == saved_host)
+            && name.is_none_or(|name| text(request, "name").eq_ignore_ascii_case(name))
+    })
+}
+
+pub fn variable<'a>(document: &'a Value, name: &str) -> Option<&'a str> {
+    rows(document, "variables")
+        .iter()
+        .find(|row| row_name(row) == name)
+        .map(|row| text(row, "value"))
+}
+
+pub fn extracts(document: &Value, name: &str) -> bool {
+    requests(document).iter().any(|(_, request)| {
+        rows(request, "extract")
+            .iter()
+            .any(|rule| text(rule, "name") == name)
+    })
 }
 
 /// The saved request for the same endpoint, if there is exactly one.
@@ -563,7 +606,7 @@ pub fn add_variables(
 }
 
 /// `value` as the AI may see it: secrets masked, `{{variables}}` kept.
-fn shown(name: &str, value: &str) -> Value {
+pub fn shown(name: &str, value: &str) -> Value {
     let mut literal = String::new();
     let mut rest = value;
     while let Some((before, after)) = rest.split_once("{{") {
@@ -574,7 +617,7 @@ fn shown(name: &str, value: &str) -> Value {
     let literal = literal.trim();
     let harmless = literal.is_empty()
         || ["bearer", "basic", "token"].contains(&literal.to_ascii_lowercase().as_str());
-    if is_sensitive_name(name) && !harmless {
+    if super::tools::is_secret_name(name) && !harmless {
         json!(MASK)
     } else {
         json!(super::tools::mask_tokens(value))
@@ -608,7 +651,7 @@ pub fn outline(document: &Value) -> Value {
                 "name": text(request, "name"),
                 "folder": folder,
                 "method": text(request, "method"),
-                "url": super::tools::mask_tokens(&htk_core::redact_api_url(text(request, "url"))),
+                "url": super::tools::shown_url(text(request, "url")),
                 "tests": rows(request, "tests").len(),
             })
         })
@@ -630,7 +673,7 @@ pub fn details(document: &Value, id: &str) -> Value {
         "name": text(request, "name"),
         "folder": folder,
         "method": text(request, "method"),
-        "url": super::tools::mask_tokens(&htk_core::redact_api_url(text(request, "url"))),
+        "url": super::tools::shown_url(text(request, "url")),
         "headers": shown_rows(request, "headers"),
         "params": shown_rows(request, "params"),
         "body_type": match text(body, "mode") { "" => "none", mode => mode },

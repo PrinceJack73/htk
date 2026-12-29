@@ -255,6 +255,250 @@ async fn asks_when_an_endpoint_is_saved_twice() {
     assert!(unclear.unwrap_err().contains("more than once"));
 }
 
+struct Traffic(htk_core::Store, std::cell::Cell<u32>);
+
+impl Traffic {
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+        status: u16,
+        kind: &str,
+        reply: &str,
+    ) -> String {
+        let count = self.1.get() + 1;
+        self.1.set(count);
+        let own = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+            rows.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let blob =
+            |text: &str| (!text.is_empty()).then(|| self.0.put_blob(text.as_bytes()).unwrap());
+        let exchange = htk_core::Exchange {
+            id: format!("ex_{count}"),
+            started_at: format!("2026-12-29T10:00:{count:02}Z"),
+            duration_ms: 5,
+            tls: url.starts_with("https"),
+            method: method.into(),
+            url: url.into(),
+            status,
+            protocol: "h2".into(),
+            request_headers: own(headers),
+            response_headers: own(&[("content-type", kind)]),
+            request_trailers: Vec::new(),
+            trailers: Vec::new(),
+            request_body_bytes: body.len(),
+            response_body_bytes: reply.len(),
+            client: "phone".into(),
+            parent_exchange_id: None,
+            session_id: None,
+            request_body: blob(body),
+            response_body: blob(reply),
+        };
+        self.0.insert(&exchange).unwrap();
+        exchange.id
+    }
+}
+
+const JSON: &str = "application/json";
+
+#[tokio::test]
+async fn captured_traffic_is_shared_only_for_listed_hosts() {
+    let (dir, tools) = tools(true, &[]);
+    let refused = call(&tools, "search_traffic", json!({})).await;
+    assert!(refused.unwrap_err().contains("turned off"));
+    std::fs::write(
+        dir.path().join("mcp.json"),
+        r#"{"enabled":true,"traffic":true,"traffic_hosts":["API.shop.test"]}"#,
+    )
+    .unwrap();
+    let empty = call(&tools, "search_traffic", json!({})).await;
+    assert!(empty.unwrap_err().contains("Nothing has been captured"));
+
+    let store = htk_core::Store::open(&dir.path().join("store")).unwrap();
+    let traffic = Traffic(store, Default::default());
+    let bank = traffic.add("GET", "https://bank.test/balance", &[], "", 200, JSON, "{}");
+    traffic.add(
+        "GET",
+        "https://api.shop.test.evil.test/x",
+        &[],
+        "",
+        200,
+        JSON,
+        "{}",
+    );
+    let auth = [
+        ("Authorization", "Bearer abcdefgh12345"),
+        ("Cookie", "sid=9"),
+    ];
+    let mine = traffic.add(
+        "POST",
+        "https://api.shop.test/pay?api_key=k-1&page=2&signature=sg-5",
+        &auth,
+        r#"{"card":{"password":"hunter2"},"qty":1}"#,
+        500,
+        JSON,
+        r#"{"error":"boom","token":"zzz-yyy-xxx","sessionId":"s-77"}"#,
+    );
+    let found = call(&tools, "search_traffic", json!({})).await.unwrap();
+    assert_eq!(found["total"], 1, "{found}");
+    assert!(!found.to_string().contains("k-1"));
+    // Searching must not confirm guesses about hidden values.
+    for guess in ["abcdefgh", "k-1", "bank"] {
+        let none = json!({"url_contains": guess});
+        assert_eq!(
+            call(&tools, "search_traffic", none).await.unwrap()["total"],
+            0
+        );
+    }
+    let failed = json!({"status": "5xx", "url_contains": "/PAY", "method": "POST"});
+    assert_eq!(
+        call(&tools, "search_traffic", failed).await.unwrap()["total"],
+        1
+    );
+    let other = call(&tools, "search_traffic", json!({"host": "bank.test"})).await;
+    assert!(other.unwrap_err().contains("not shared"));
+    let hidden = call(&tools, "get_traffic", json!({"id": bank})).await;
+    assert!(hidden.unwrap_err().contains("No shared capture"));
+
+    let shown = call(&tools, "get_traffic", json!({"id": mine}))
+        .await
+        .unwrap();
+    let text = shown.to_string();
+    assert!(text.contains("boom") && text.contains("page=2"), "{text}");
+    for secret in [
+        "abcdefgh12345",
+        "sid=9",
+        "hunter2",
+        "zzz-yyy",
+        "k-1",
+        "s-77",
+        "sg-5",
+    ] {
+        assert!(!text.contains(secret), "{secret}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn imports_traffic_as_requests_without_copying_secrets() {
+    let (dir, tools) = tools(true, &[]);
+    std::fs::write(
+        dir.path().join("mcp.json"),
+        r#"{"enabled":true,"traffic":true,"traffic_hosts":["api.shop.test"]}"#,
+    )
+    .unwrap();
+    let store = htk_core::Store::open(&dir.path().join("store")).unwrap();
+    let traffic = Traffic(store, Default::default());
+    let api = "https://api.shop.test/v1";
+    // As the daemon stores credentials.
+    let token = ("authorization", "<redacted: 21 bytes>");
+    let key = ("x-api-key", "<redacted: 7 bytes>");
+    let json_type = ("content-type", JSON);
+    let form = ("content-type", "application/x-www-form-urlencoded");
+    traffic.add(
+        "POST",
+        &format!("{api}/login"),
+        &[json_type, ("user-agent", "App/1")],
+        r#"{"email":"a@b.test","password":"hunter2"}"#,
+        200,
+        JSON,
+        r#"{"data":{"refresh":"ref-1234567890","access":"tok-1234567890"}}"#,
+    );
+    for id in [1, 2, 3] {
+        traffic.add(
+            "GET",
+            &format!("{api}/users/{id}?full=1"),
+            &[token, key, ("cookie", "a=b")],
+            "",
+            200,
+            JSON,
+            r#"{"id":1,"name":"Ada"}"#,
+        );
+    }
+    traffic.add(
+        "POST",
+        &format!("{api}/form"),
+        &[form],
+        "a=1&password=p%40ss",
+        201,
+        "text/plain",
+        "ok",
+    );
+    traffic.add(
+        "GET",
+        &format!("{api}/logo.png"),
+        &[],
+        "",
+        200,
+        "image/png",
+        "x",
+    );
+    traffic.add("GET", &format!("{api}/broken"), &[], "", 500, JSON, "{}");
+    for query in ["query Cart { id }", "query Orders { id }"] {
+        traffic.add(
+            "POST",
+            "https://api.shop.test/graphql",
+            &[json_type],
+            &json!({"query": query}).to_string(),
+            200,
+            JSON,
+            "{}",
+        );
+    }
+
+    call(&tools, "create_collection", json!({"name": "Shop"}))
+        .await
+        .unwrap();
+    let import = json!({"collection": "Shop", "host": "api.shop.test"});
+    let done = call(&tools, "import_traffic", import.clone())
+        .await
+        .unwrap();
+    assert_eq!(done["added"].as_array().unwrap().len(), 5, "{done}");
+    assert_eq!(done["skipped"]["page or asset, not an API call"], 1);
+    assert_eq!(done["skipped"]["not successful"], 1);
+    assert_eq!(done["variables_to_fill"], json!(["password", "xApiKey"]));
+
+    let stored = &tools.store.list_collections().unwrap()[0].document;
+    for secret in [
+        "hunter2",
+        "tok-1234567890",
+        "redacted",
+        "p%40ss",
+        "a=b",
+        "App/1",
+    ] {
+        assert!(!stored.contains(secret), "{secret}");
+    }
+    let get = |name: &str| json!({"collection": "Shop", "request": name});
+    let login = call(&tools, "get_collection", get("POST /v1/login"))
+        .await
+        .unwrap();
+    assert_eq!(login["url"], "{{baseUrl}}/v1/login");
+    assert_eq!(login["extract"][0]["name"], "token");
+    assert_eq!(login["extract"][0]["path"], "$.data.access");
+    let user = call(&tools, "get_collection", get("GET /v1/users/3"))
+        .await
+        .unwrap();
+    assert_eq!(user["headers"]["authorization"], "Bearer {{token}}");
+    assert_eq!(user["params"]["full"], "1");
+    assert!(user["tests"].to_string().contains("$.name"));
+    let form = call(&tools, "get_collection", get("POST /v1/form"))
+        .await
+        .unwrap();
+    assert!(form["body"].as_str().unwrap().starts_with("a=1&password="));
+
+    // Again: nothing is duplicated or overwritten.
+    let again = call(&tools, "import_traffic", import).await.unwrap();
+    assert_eq!(again["added"], json!([]));
+    assert_eq!(again["already_saved"], 5);
+    let all = call(&tools, "import_traffic", json!({"collection": "Shop"})).await;
+    assert!(all.unwrap_err().contains("Pass ids"));
+}
+
 async fn exchange(tools: Arc<tools::Tools>, input: &str) -> Vec<Value> {
     let (writer, mut reader) = tokio::io::duplex(1 << 20);
     run(tools, BufReader::new(input.as_bytes()), writer)
@@ -293,7 +537,7 @@ async fn speaks_the_old_and_the_new_protocol() {
     assert_eq!(old.len(), 6, "{old:?}");
     assert_eq!(old[0]["error"]["code"], PARSE_ERROR);
     assert_eq!(old[1]["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(old[2]["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(old[2]["result"]["tools"].as_array().unwrap().len(), 10);
     assert!(old[2]["result"].get("resultType").is_none());
     assert_eq!(old[3]["result"]["isError"], false);
     assert_eq!(old[4]["error"]["code"], INVALID_PARAMS);

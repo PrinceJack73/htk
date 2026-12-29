@@ -3920,7 +3920,8 @@ fn decode_grpc_web_sent(sent: SentResponse, protocol: GrpcProtocol) -> Result<Se
 ///
 /// This deliberately does not use the capture path's decoder: that one gives up
 /// at a small preview limit, which would hand the user compressed bytes.
-fn decode_body(body: Vec<u8>, headers: &[(String, String)], cap: usize) -> (Vec<u8>, bool) {
+/// Undo `Content-Encoding`. Returns the body and whether `cap` cut it short.
+pub fn decode_body(body: Vec<u8>, headers: &[(String, String)], cap: usize) -> (Vec<u8>, bool) {
     let encoding = proxy::header(headers, "content-encoding").unwrap_or_default();
     let mut decoded: Option<Vec<u8>> = None;
     let mut truncated = false;

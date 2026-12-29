@@ -7,7 +7,14 @@ export interface McpSettings {
   enabled: boolean;
   /** `host` or `host:port` an AI tool may reach, besides this computer. */
   allowedHosts: string[];
+  /** Separate permission: captures can hold anything the user browsed. */
+  shareTraffic: boolean;
+  /** Hosts whose captured traffic may be read, besides this computer. */
+  trafficHosts: string[];
 }
+
+const textList = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 
 /** A missing or unreadable file means off, as it does for the service. */
 export async function loadMcpSettings(): Promise<McpSettings> {
@@ -19,30 +26,43 @@ export async function loadMcpSettings(): Promise<McpSettings> {
   }
   return {
     enabled: raw.enabled === true,
-    allowedHosts: Array.isArray(raw.allowed_hosts)
-      ? raw.allowed_hosts.filter((host): host is string => typeof host === 'string')
-      : [],
+    allowedHosts: textList(raw.allowed_hosts),
+    shareTraffic: raw.traffic === true,
+    trafficHosts: textList(raw.traffic_hosts),
   };
 }
 
 export async function saveMcpSettings(settings: McpSettings): Promise<void> {
   const text = JSON.stringify(
-    { enabled: settings.enabled, allowed_hosts: settings.allowedHosts },
+    {
+      enabled: settings.enabled,
+      allowed_hosts: settings.allowedHosts,
+      traffic: settings.shareTraffic,
+      traffic_hosts: settings.trafficHosts,
+    },
     null,
     2,
   );
   await bridgeStorage().write(FILE, `${text}\n`);
 }
 
-/** One host per line; a pasted URL is reduced to its host. */
-export function parseAllowedHosts(text: string): { hosts: string[]; problem: string | null } {
+/**
+ * One host per line; a pasted URL is reduced to its host. Captured traffic is
+ * matched by name only, so `keepPort` is off there.
+ */
+export function parseAllowedHosts(
+  text: string,
+  keepPort = true,
+): { hosts: string[]; problem: string | null } {
   const hosts = new Set<string>();
   for (const line of text.split(/[\n,]/)) {
     const entry = line.trim();
     if (!entry) continue;
     let host = '';
     try {
-      host = new URL(entry.includes('://') ? entry : `http://${entry}`).host;
+      host = new URL(entry.includes('://') ? entry : `http://${entry}`)[
+        keepPort ? 'host' : 'hostname'
+      ];
     } catch {
       // Reported below.
     }

@@ -193,6 +193,18 @@ pub struct SearchFilter {
     pub protocol: Option<String>,
 }
 
+/// Exchanges with exactly these hosts, for [`Store::host_traffic`].
+#[derive(Debug, Default, Clone)]
+pub struct HostTraffic {
+    /// Host names without a port.
+    pub hosts: Vec<String>,
+    /// Substring of the URL, not counting its query string. Headers and query
+    /// values are deliberately not searched: a match would reveal them.
+    pub url_contains: String,
+    pub method: Option<String>,
+    pub status_class: Option<u8>,
+}
+
 /// One page of search results plus the total number of matches.
 #[derive(Debug, Default, Clone)]
 pub struct SearchPage {
@@ -1278,6 +1290,74 @@ impl Store {
                 |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, String>(1)?)),
             )
             .optional()?)
+    }
+
+    /// Open an existing store for reading while another process may be writing
+    /// to it. `None` when nothing was ever captured.
+    pub fn open_read_only(dir: &Path) -> Result<Option<Self>> {
+        let path = dir.join("htk.db");
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("open {}", path.display()))?;
+        Ok(Some(Self {
+            db: Mutex::new(db),
+            blobs: dir.join("blobs"),
+            fts: false,
+            ws_fts: false,
+        }))
+    }
+
+    /// Newest-first exchanges of the given hosts only.
+    pub fn host_traffic(
+        &self,
+        wanted: &HostTraffic,
+        offset: usize,
+        limit: usize,
+    ) -> Result<SearchPage> {
+        use rusqlite::types::Value;
+        let marks = vec!["?"; wanted.hosts.len()].join(", ");
+        let mut clauses = vec![format!("lower(e.host) IN ({marks})")];
+        let mut values: Vec<Value> = wanted
+            .hosts
+            .iter()
+            .map(|host| Value::Text(host.to_lowercase()))
+            .collect();
+        if !wanted.url_contains.is_empty() {
+            clauses.push(
+                "instr(lower(substr(e.url, 1, instr(e.url || '?', '?') - 1)), lower(?)) > 0".into(),
+            );
+            values.push(Value::Text(wanted.url_contains.clone()));
+        }
+        if let Some(method) = &wanted.method {
+            clauses.push("e.method COLLATE NOCASE = ?".into());
+            values.push(Value::Text(method.clone()));
+        }
+        if let Some(class) = wanted.status_class {
+            clauses.push("e.status / 100 = ?".into());
+            values.push(Value::Integer(i64::from(class)));
+        }
+        let filter = clauses.join(" AND ");
+        let connection = self.db.lock().expect("store mutex");
+        let total: i64 = connection.query_row(
+            &format!("SELECT COUNT(*) FROM exchanges e WHERE {filter}"),
+            rusqlite::params_from_iter(values.iter()),
+            |row| row.get(0),
+        )?;
+        values.push(Value::Integer(limit as i64));
+        values.push(Value::Integer(offset as i64));
+        let mut statement = connection.prepare(&format!(
+            "SELECT {EXCHANGE_COLUMNS_ALIASED} FROM exchanges e WHERE {filter}
+             ORDER BY e.started_at DESC, e.rowid DESC LIMIT ? OFFSET ?"
+        ))?;
+        let exchanges = statement
+            .query_map(rusqlite::params_from_iter(values.iter()), row_to_exchange)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(SearchPage {
+            exchanges,
+            total: total as u64,
+        })
     }
 
     /// Most recent exchanges, newest first. Used by tests and the CLI.

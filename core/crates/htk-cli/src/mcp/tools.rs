@@ -9,7 +9,7 @@ use htk_core::{
 use serde_json::{json, Value};
 
 use super::{
-    access::{Access, OFF_MESSAGE},
+    access::{Access, OFF_MESSAGE, TRAFFIC_OFF_MESSAGE},
     collections::{self, text, MASK},
 };
 use crate::SecretsArg;
@@ -19,11 +19,11 @@ const SEND_BODY_CHARS: usize = 20_000;
 const RUN_BODY_CHARS: usize = 2_000;
 const MAX_REQUEST_TIMEOUT_MS: u64 = 60_000;
 
-type ToolResult = Result<Value, String>;
+pub type ToolResult = Result<Value, String>;
 
 pub struct Tools {
-    root: PathBuf,
-    store: ApiStore,
+    pub(super) root: PathBuf,
+    pub(super) store: ApiStore,
     pool: Arc<UpstreamPool>,
     /// Kept apart from the user's own cookies, so the AI is never signed in
     /// as them.
@@ -38,6 +38,8 @@ pub fn definitions() -> Value {
     let read = json!({"readOnlyHint": true, "openWorldHint": false});
     let write = json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false});
     let send = json!({"readOnlyHint": false, "destructiveHint": true, "openWorldHint": true});
+    let method = json!({"type": "string", "enum": collections::METHODS});
+    let status = json!({"type": "string", "enum": ["2xx", "3xx", "4xx", "5xx"]});
     let values = json!({"type": ["string", "number", "boolean", "null"]});
     json!([
         {
@@ -92,7 +94,7 @@ pub fn definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "collection": collection,
-                    "method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]},
+                    "method": method,
                     "url": {"type": "string", "description": "A path such as /users/{{userId}} (uses the baseUrl variable), or a full URL."},
                     "name": {"type": "string"},
                     "folder": {"type": "string", "description": "Folder for a new request, such as Users or Users/Admin. Created if missing."},
@@ -170,10 +172,59 @@ pub fn definitions() -> Value {
             },
             "annotations": send,
         },
+        {
+            "name": "search_traffic",
+            "title": "Search captured traffic",
+            "description": "List requests HTK captured from the user's apps, browser or phone, newest first. Covers only hosts the user shares. Use it to see what an app really sent, for example why a call failed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "Only this host."},
+                    "url_contains": {"type": "string", "description": "Part of the address, such as /login."},
+                    "method": method,
+                    "status": status,
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "offset": {"type": "integer", "minimum": 0},
+                },
+                "additionalProperties": false,
+            },
+            "annotations": read,
+        },
+        {
+            "name": "get_traffic",
+            "title": "Read one captured request",
+            "description": "Show a captured request and its response in full. Secrets are shown as [redacted].",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"id": {"type": "string", "description": "Id from search_traffic."}},
+                "required": ["id"],
+                "additionalProperties": false,
+            },
+            "annotations": read,
+        },
+        {
+            "name": "import_traffic",
+            "title": "Save captured traffic as requests",
+            "description": "Add captured requests to a collection, one per endpoint, with tests based on the captured response. Endpoints that are already saved are left alone. Secrets become {{variables}}; a token returned by a captured login is extracted automatically. Pass ids, or a host and/or url_contains to import every successful API call that matches.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "collection": collection,
+                    "ids": {"type": "array", "items": {"type": "string"}},
+                    "host": {"type": "string"},
+                    "url_contains": {"type": "string"},
+                    "method": method,
+                    "folder": {"type": "string", "description": "Folder for the new requests."},
+                },
+                "required": ["collection"],
+                "additionalProperties": false,
+            },
+            "annotations": write,
+        },
     ])
 }
 
-fn invalid(message: String) -> ApiStoreError {
+pub fn invalid(message: String) -> ApiStoreError {
     ApiStoreError::InvalidArgument(message)
 }
 
@@ -214,6 +265,12 @@ impl Tools {
             "list_environments" => self.list_environments(),
             "create_collection" => self.create_collection(arguments).await,
             "save_request" => self.save_request(arguments),
+            "search_traffic" | "get_traffic" | "import_traffic" if !access.traffic => {
+                Err(TRAFFIC_OFF_MESSAGE.to_string())
+            }
+            "search_traffic" => self.search_traffic(arguments, &access),
+            "get_traffic" => self.get_traffic(arguments, &access),
+            "import_traffic" => self.import_traffic(arguments, &access),
             "send_request" => self.run(arguments, access, true).await,
             "run_collection" => self.run(arguments, access, false).await,
             _ => return None,
@@ -226,7 +283,10 @@ impl Tools {
             .map_err(|error| error.to_string())
     }
 
-    fn collection(&self, arguments: &Value) -> Result<(CollectionDocument, Value), String> {
+    pub(super) fn collection(
+        &self,
+        arguments: &Value,
+    ) -> Result<(CollectionDocument, Value), String> {
         let wanted = text(arguments, "collection").trim();
         if wanted.is_empty() {
             return Err("collection is required".into());
@@ -520,7 +580,7 @@ fn request_result(request: &RequestReport, response: Option<&RunResponse>, singl
         .filter(|test| !test.passed)
         .map(|test| {
             // The text quotes the value that was found.
-            if is_sensitive_name(&test.description) || is_sensitive_name(&test.name) {
+            if is_secret_name(&test.description) || is_secret_name(&test.name) {
                 json!({"name": test.name, "result": "failed (value hidden)"})
             } else {
                 json!({"name": test.name, "result": mask_tokens(&test.description)})
@@ -551,7 +611,7 @@ fn request_result(request: &RequestReport, response: Option<&RunResponse>, singl
                 .headers
                 .iter()
                 .map(|(name, value)| {
-                    let value = if is_sensitive_name(name) {
+                    let value = if is_secret_name(name) {
                         MASK.to_string()
                     } else {
                         mask_tokens(value)
@@ -586,7 +646,7 @@ pub fn mask_body(body: &str) -> String {
                     let variable = entry
                         .as_str()
                         .is_some_and(|text| text.starts_with("{{") && text.ends_with("}}"));
-                    if is_sensitive_name(key) && !entry.is_object() && !entry.is_array() {
+                    if is_secret_name(key) && !entry.is_object() && !entry.is_array() {
                         if !variable && !entry.is_null() {
                             *entry = json!(MASK);
                         }
@@ -606,10 +666,75 @@ pub fn mask_body(body: &str) -> String {
         }
         // A form body reads like a query string.
         _ if body.contains('=') && !body.contains(char::is_whitespace) => {
-            mask_tokens(&htk_core::redact_api_url(&format!("?{body}"))[1..])
+            shown_url(&format!("?{body}"))[1..].to_string()
         }
         _ => mask_tokens(body),
     }
+}
+
+/// Wider than the names HTK hides from its own history, because this text leaves
+/// the computer.
+pub fn is_secret_name(name: &str) -> bool {
+    const WORDS: [&str; 20] = [
+        "access",
+        "auth",
+        "credentials",
+        "csrf",
+        "cvc",
+        "cvv",
+        "iban",
+        "jwt",
+        "otp",
+        "passcode",
+        "passphrase",
+        "pin",
+        "pwd",
+        "refresh",
+        "sess",
+        "session",
+        "sessionid",
+        "sid",
+        "signature",
+        "xsrf",
+    ];
+    // `sessionId`, `session_id` and `X-Session-ID` all hold the word session.
+    let mut words = String::new();
+    let mut lower = false;
+    for c in name.chars() {
+        if lower && c.is_ascii_uppercase() {
+            words.push(' ');
+        }
+        lower = c.is_ascii_lowercase();
+        words.push(if c.is_ascii_alphanumeric() {
+            c.to_ascii_lowercase()
+        } else {
+            ' '
+        });
+    }
+    is_sensitive_name(name)
+        || words.contains("card number")
+        || words.contains("cardnumber")
+        || words.split(' ').any(|word| WORDS.contains(&word))
+}
+
+/// An address as the AI may see it.
+pub fn shown_url(url: &str) -> String {
+    let url = htk_core::redact_api_url(url);
+    let Some((address, query)) = url.split_once('?') else {
+        return mask_tokens(&url);
+    };
+    let (_, names) = htk_core::split_api_url(&url);
+    let pairs: Vec<String> = query
+        .split('&')
+        .zip(names)
+        .map(|(pair, (name, value))| match pair.split_once('=') {
+            Some((raw, _)) if is_secret_name(&name) && !value.starts_with("{{") => {
+                format!("{raw}={MASK}")
+            }
+            _ => pair.to_string(),
+        })
+        .collect();
+    mask_tokens(&format!("{address}?{}", pairs.join("&")))
 }
 
 /// Hide JSON Web Tokens, whatever surrounds them.

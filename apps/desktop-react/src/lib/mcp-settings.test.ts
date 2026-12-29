@@ -22,11 +22,19 @@ describe('AI access settings', () => {
     expect((await loadMcpSettings()).enabled).toBe(false);
     files.set('mcp.json', 'not json');
     expect((await loadMcpSettings()).enabled).toBe(false);
-    const settings = { enabled: true, allowedHosts: ['staging.test'] };
+    const settings = {
+      enabled: true,
+      allowedHosts: ['staging.test'],
+      shareTraffic: true,
+      trafficHosts: ['api.test'],
+    };
+    expect((await loadMcpSettings()).shareTraffic).toBe(false);
     await saveMcpSettings(settings);
     expect(JSON.parse(files.get('mcp.json') ?? '')).toEqual({
       enabled: true,
       allowed_hosts: ['staging.test'],
+      traffic: true,
+      traffic_hosts: ['api.test'],
     });
     expect(await loadMcpSettings()).toEqual(settings);
   });
@@ -35,6 +43,7 @@ describe('AI access settings', () => {
     expect(
       parseAllowedHosts('Staging.test:8443\n https://api.test/v1 \n\napi.test').hosts,
     ).toEqual(['staging.test:8443', 'api.test']);
+    expect(parseAllowedHosts('http://10.0.0.2:3000/x', false).hosts).toEqual(['10.0.0.2']);
     for (const bad of ['*', '*.test', '{{host}}', 'http://']) {
       expect(parseAllowedHosts(bad).problem, bad).toBeTruthy();
     }
