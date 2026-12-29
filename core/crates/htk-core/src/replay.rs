@@ -24,7 +24,6 @@
 
 use std::{
     io::ErrorKind,
-    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -661,15 +660,7 @@ fn parse_trailers(raw: &[u8], mut cursor: usize) -> Vec<(String, String)> {
 /// Resolve and connect, preferring IPv4 so a broken IPv6 route cannot stall
 /// the whole replay.
 async fn connect(host: &str, port: u16) -> Result<TcpStream> {
-    let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .with_context(|| format!("resolve {host}"))?
-        .collect();
-    addrs.sort_by_key(|addr| !addr.is_ipv4());
-    if addrs.is_empty() {
-        bail!("no addresses for {host}");
-    }
-
+    let addrs = crate::proxy::resolve_addresses(host, port).await?;
     let mut last: Option<anyhow::Error> = None;
     for addr in addrs {
         match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {

@@ -527,6 +527,43 @@ export interface SystemActionResult {
   status?: SystemStatus;
 }
 
+export interface AndroidDevice {
+  serial: string;
+  name: string;
+  /** The virtual device's id; empty for phones. */
+  avd: string;
+  /** Android version, such as "14"; empty when unknown. */
+  release: string;
+  emulator: boolean;
+  /** `interrupted`: the proxy is still set but the device restarted. */
+  state: 'ready' | 'capturing' | 'interrupted' | 'unavailable';
+  detail: string;
+}
+
+/** A virtual device set up on this computer that isn't running. */
+export interface AndroidEmulator {
+  id: string;
+  name: string;
+  release: string;
+  /** Play Store images refuse the root access capture needs. */
+  playStore: boolean;
+  starting: boolean;
+}
+
+export interface AndroidDeviceList {
+  adbFound: boolean;
+  /** Whether Android's emulator is installed. */
+  emulatorFound: boolean;
+  devices: AndroidDevice[];
+  emulators: AndroidEmulator[];
+  error: string;
+}
+
+export interface AndroidActionResult {
+  ok: boolean;
+  message: string;
+}
+
 export interface FileFilter {
   name: string;
   extensions: string[];
@@ -1121,6 +1158,13 @@ export interface HtkBridge {
     status(caPath?: string): Promise<SystemStatus>;
     setProxy(enabled: boolean, host: string, port: number): Promise<SystemActionResult>;
     setCaTrust(trusted: boolean, caPath: string): Promise<SystemActionResult>;
+  };
+  /** Emulators and rooted devices, reached over adb. */
+  android: {
+    list(): Promise<AndroidDeviceList>;
+    start(serial: string, proxyPort: number, caPath: string): Promise<AndroidActionResult>;
+    stop(serial: string, caPath: string): Promise<AndroidActionResult>;
+    startEmulator(id: string): Promise<AndroidActionResult>;
   };
   window: {
     isMaximized(): Promise<boolean>;

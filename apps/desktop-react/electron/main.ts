@@ -2,6 +2,7 @@ import { app, BrowserWindow } from 'electron';
 import type { DaemonState, ShellAction } from '../shared/contract';
 import { appIconPath } from './app-icon';
 import { DaemonSupervisor } from './daemon';
+import { AndroidCapture } from './android';
 import { DesktopShell } from './desktop';
 import { HtkGrpcClient } from './grpc';
 import { registerIpc } from './ipc';
@@ -31,6 +32,7 @@ if (!gotSingleInstanceLock) {
 } else {
   const supervisor = new DaemonSupervisor();
   const grpcClient = new HtkGrpcClient();
+  const android = new AndroidCapture();
   let desktopShell: DesktopShell | null = null;
   let windowsController: WindowController | null = null;
   let quitting = false;
@@ -212,6 +214,7 @@ if (!gotSingleInstanceLock) {
         supervisor,
         grpcClient,
         desktop: shell,
+        android,
         windows,
         buildDaemonState,
         oauthDeepLinks,
@@ -256,8 +259,11 @@ if (!gotSingleInstanceLock) {
       // Closing the client is best effort during shutdown.
     }
     desktopShell?.dispose();
-    void supervisor
-      .stopOwned()
+    // Devices lose their internet if they keep pointing at a stopped daemon.
+    void android
+      .stopAll()
+      .catch(() => undefined)
+      .then(() => supervisor.stopOwned())
       .catch((error) => {
         console.error(`Daemon shutdown failed: ${describeError(error)}`);
       })

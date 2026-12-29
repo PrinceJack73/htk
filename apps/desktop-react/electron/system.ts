@@ -13,7 +13,7 @@ import { dataDirectory, describeError } from './paths';
 // timeout and output, and a result object instead of throwing.
 // --------------------------------------------------------------------------
 
-interface CommandResult {
+export interface CommandResult {
   code: number | null;
   ok: boolean;
   stdout: string;
@@ -24,7 +24,7 @@ interface CommandResult {
 const COMMAND_TIMEOUT_MS = 30_000;
 const PROMPT_TIMEOUT_MS = 180_000;
 
-function runCommand(
+export function runCommand(
   executable: string,
   args: string[],
   timeoutMs = COMMAND_TIMEOUT_MS,

@@ -30,6 +30,7 @@ import type {
 } from '../shared/contract';
 import type { WebContents } from 'electron';
 import { resolveDaemonBinary, type DaemonSupervisor } from './daemon';
+import type { AndroidCapture } from './android';
 import type { DesktopShell } from './desktop';
 import {
   openFileDialog,
@@ -72,6 +73,7 @@ export interface IpcContext {
   supervisor: DaemonSupervisor;
   grpcClient: HtkGrpcClient;
   desktop: DesktopShell;
+  android: AndroidCapture;
   windows: WindowController;
   buildDaemonState(): Promise<DaemonState>;
   oauthDeepLinks: OAuthDeepLinkDispatcher;
@@ -602,6 +604,19 @@ export function registerIpc(ctx: IpcContext): void {
   ipcMain.handle('desktop:updateTray', (_event, status: TrayStatus) => {
     desktop.updateTray(status);
   });
+
+  ipcMain.handle('android:list', () => ctx.android.list());
+  ipcMain.handle(
+    'android:start',
+    (_event, serial: string, proxyPort: number, caPath: string) =>
+      ctx.android.start(serial, proxyPort, caPath),
+  );
+  ipcMain.handle('android:stop', (_event, serial: string, caPath: string) =>
+    ctx.android.stop(serial, caPath),
+  );
+  ipcMain.handle('android:startEmulator', (_event, id: string) =>
+    ctx.android.startEmulator(id),
+  );
 
   ipcMain.handle('system:status', (_event, caPath?: string) =>
     getSystemStatus(caPath),

@@ -173,6 +173,24 @@ interception, iOS Network Extension, Play policy/signing.
 - S3: what is the extension's real memory ceiling on current iOS, and does a rustls-based MITM fit?
 - Store policy: does a debugging VPN pass review without an enterprise distribution fallback?
 
+## Emulators and rooted devices over adb (2026-12-29)
+
+The companion cannot make other apps trust HTK: since Android 7 they ignore
+user certificates unless they opt in. With root, the desktop can add a *system*
+certificate instead (`apps/desktop-react/electron/android.ts`):
+
+- A tmpfs copy of the system certificates plus HTK's is mounted over
+  `/system/etc/security/cacerts`. Android 14 and later read an APEX directory,
+  so it is also bind-mounted there inside zygote's and every running app's mount
+  namespace. A restart undoes all of it; the system partition is never written.
+- `adb reverse` tunnels device port 18581 to HTK, so HTK stays on loopback. The
+  port avoids 8081, which React Native's Metro also reverses.
+- The proxy to restore is stored in the device's own settings
+  (`htk_previous_proxy`), so a crash of the desktop app never strands a device.
+- Play Store emulator images refuse root. Apps that pin certificates still
+  refuse, and so do some apps on Android 17, which requires certificate
+  transparency for apps that target it.
+
 ## Consequences if rejected
 
 If both spikes fail, mobile remains remote-only and Phase 5 is replaced by desktop depth (HTTP/3, gRPC, plugins). This is an acceptable outcome and must not delay the desktop GA.

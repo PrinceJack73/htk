@@ -19,6 +19,18 @@ All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.
 - **Open collections update by themselves** while AI access is on, and unsaved
   edits are merged instead of overwriting what the AI tool saved.
 
+### Android emulators and rooted phones
+
+- **Capture Android emulator:** **Devices** lists running emulators and rooted
+  phones connected by USB. One click reads HTTPS from most of their apps,
+  including ones that refuse the certificate on a normal phone. Stopping or
+  quitting HTK puts the device back as it was. Needs Android Studio and an
+  emulator image without the Play Store.
+- **Start an emulator from HTK:** the same screen starts the emulators already set
+  up on your computer, and shows how to set one up if there are none.
+- **Local APIs keep working:** `10.0.2.2`, an emulator's name for your computer,
+  now reaches your computer when it goes through HTK.
+
 ### Mobile companion
 
 - **QR pairing:** the pair screen has **Scan QR code**, which reads the desktop's

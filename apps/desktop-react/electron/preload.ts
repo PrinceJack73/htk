@@ -264,6 +264,14 @@ const bridge: HtkBridge = {
     setCaTrust: (trusted: boolean, caPath: string) =>
       ipcRenderer.invoke('system:setCaTrust', trusted, caPath),
   },
+  android: {
+    list: () => ipcRenderer.invoke('android:list'),
+    start: (serial: string, proxyPort: number, caPath: string) =>
+      ipcRenderer.invoke('android:start', serial, proxyPort, caPath),
+    stop: (serial: string, caPath: string) =>
+      ipcRenderer.invoke('android:stop', serial, caPath),
+    startEmulator: (id: string) => ipcRenderer.invoke('android:startEmulator', id),
+  },
   window: {
     isMaximized: () => ipcRenderer.invoke('window:isMaximized'),
     minimize: () => ipcRenderer.send('window:minimize'),

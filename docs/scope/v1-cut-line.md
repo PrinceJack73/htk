@@ -28,7 +28,7 @@ Reference baseline: HTTP Toolkit 1.27.4 (Electron + Node + React) — inspected 
 | WASM plugins | ❌ (their model differs) | **Defer to v1.1** | Differentiator later |
 | CLI | ✅ | **Ship** | Core commands only |
 | MCP server for agents | ✅ | **Ship** | Cheap, high leverage, differentiator |
-| Remote device (ADB/Android proxy) | ✅ | **Defer to v1.1** | Companion app covers the main need |
+| Remote device (ADB/Android proxy) | ✅ | **Ship** (emulators, rooted phones) | Desktop adds a system certificate over adb; the companion covers normal phones |
 | Cert pinning bypass (Frida/root) | ✅ | **Cut** | Not in v1; document limitation |
 | Desktop platforms | macOS/Win/Linux | **Ship:** macOS, Windows. **v1.1:** Linux | Plan B risk control |
 | Mobile companion (remote) | ❌ | **Ship** (Stage 5) | Differentiator |

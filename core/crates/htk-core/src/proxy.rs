@@ -6,7 +6,7 @@
 use std::{
     collections::VecDeque,
     io::Read,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -4608,21 +4608,47 @@ pub(crate) fn host_authority(host: &str, port: u16, default_port: u16) -> String
     }
 }
 
-/// Connect with per-address timeouts so a black-holed IPv6 route cannot stall
-/// the whole exchange. Returns measured DNS and TCP durations.
-async fn connect_upstream_timed(host: &str, port: u16) -> Result<(TcpStream, ConnectTimings)> {
-    let dns_started = Instant::now();
+/// An Android emulator's name for the computer it runs on.
+const EMULATOR_HOST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+
+/// Addresses to try for `host`, in order.
+pub(crate) async fn resolve_addresses(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .with_context(|| format!("resolve {host}"))?
         .collect();
-    let dns_ms = elapsed_ms(dns_started);
     // Prefer IPv4: broken IPv6 routes are common and each failed attempt
     // costs a full connect timeout.
     addrs.sort_by_key(|addr| !addr.is_ipv4());
     if addrs.is_empty() {
         bail!("no addresses for {host}");
     }
+    if addrs[0].ip() == EMULATOR_HOST {
+        let here = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        // On a 10.x network the address may belong to a real machine.
+        let position = usize::from(on_ten_network());
+        addrs.insert(position, here);
+    }
+    Ok(addrs)
+}
+
+/// Whether this computer would reach `EMULATOR_HOST` from a 10.x address.
+/// Connecting a UDP socket only picks a route; nothing is sent.
+fn on_ten_network() -> bool {
+    std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .and_then(|socket| {
+            socket.connect((EMULATOR_HOST, 9))?;
+            socket.local_addr()
+        })
+        .is_ok_and(|addr| matches!(addr.ip(), IpAddr::V4(ip) if ip.octets()[0] == 10))
+}
+
+/// Connect with per-address timeouts so a black-holed IPv6 route cannot stall
+/// the whole exchange. Returns measured DNS and TCP durations.
+async fn connect_upstream_timed(host: &str, port: u16) -> Result<(TcpStream, ConnectTimings)> {
+    let dns_started = Instant::now();
+    let addrs = resolve_addresses(host, port).await?;
+    let dns_ms = elapsed_ms(dns_started);
     let tcp_started = Instant::now();
     let mut last: Option<anyhow::Error> = None;
     for addr in addrs {
@@ -4735,6 +4761,17 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::Store;
+
+    #[tokio::test]
+    async fn the_emulators_name_for_this_computer_reaches_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (stream, _) = connect_upstream_timed("10.0.2.2", port)
+            .await
+            .expect("connect");
+        assert!(stream.peer_addr().expect("peer").ip().is_loopback());
+        assert_eq!(resolve_addresses("10.0.2.3", port).await.unwrap().len(), 1);
+    }
 
     #[test]
     fn redacts_only_sensitive_headers() {

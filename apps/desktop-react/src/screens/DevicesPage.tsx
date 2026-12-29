@@ -17,6 +17,7 @@ import type {
 } from '@shared/contract';
 import { StatusDot } from '@/components/htk/StatusDot';
 import { SelectMenu } from '@/components/htk/SelectMenu';
+import { AndroidSection } from '@/screens/AndroidSection';
 import { describeError } from '@/lib/stores';
 import { cn } from '@/lib/utils';
 
@@ -441,7 +442,7 @@ export function DevicesPage({ connected: connectedProp, daemon, now }: DevicesPa
           Devices
         </span>
         <span className="truncate font-mono text-[10px] text-[var(--htk-text-tertiary)]">
-          Companion pairing and remote access
+          Emulators, phones and remote access
         </span>
         <button
           type="button"
@@ -482,6 +483,8 @@ export function DevicesPage({ connected: connectedProp, daemon, now }: DevicesPa
               </button>
             </div>
           ) : null}
+
+          <AndroidSection connected={connected} status={daemon?.status ?? null} />
 
           <section className="rounded-lg border border-[var(--htk-hairline)] bg-[var(--htk-surface)] p-4">
             <div className="flex items-start gap-3">
