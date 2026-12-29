@@ -486,3 +486,13 @@
     transform: scale(0.97);
   }
 }
+
+/* {{variables}} in code editors; beats the language's own token colours. */
+.monaco-editor .htk-variable-set {
+  color: var(--htk-signal) !important;
+  font-weight: 600;
+}
+.monaco-editor .htk-variable-unset {
+  color: var(--htk-warn) !important;
+  font-weight: 600;
+}

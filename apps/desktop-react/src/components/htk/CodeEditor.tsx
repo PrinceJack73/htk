@@ -1,7 +1,9 @@
-import { useEffect, useRef } from 'react';
+import { useContext, useEffect, useRef } from 'react';
 import { useTheme } from 'next-themes';
 import { configureMonaco, monaco } from '@/lib/monaco-env';
+import { variableTokens } from '@/lib/api/variables';
 import { cn } from '@/lib/utils';
+import { VariableContext } from './VariableInput';
 
 export interface CodeEditorProps {
   value: string;
@@ -32,6 +34,8 @@ export function CodeEditor({
   const onKeyDownRef = useRef(onKeyDown);
   onChangeRef.current = onChange;
   onKeyDownRef.current = onKeyDown;
+  const context = useContext(VariableContext);
+  const variables = readOnly ? null : context;
   const { resolvedTheme } = useTheme();
   const dark = resolvedTheme !== 'light';
 
@@ -107,6 +111,81 @@ export function CodeEditor({
     const editor = editorRef.current;
     if (editor) editor.updateOptions({ readOnly });
   }, [readOnly]);
+
+  // Colours `{{name}}` and shows the variable card on hover.
+  useEffect(() => {
+    const editor = editorRef.current;
+    const model = editor?.getModel();
+    if (!editor || !model || !variables) return;
+    const marks = editor.createDecorationsCollection();
+    const rangeOf = (token: { start: number; end: number }) =>
+      monaco.Range.fromPositions(model.getPositionAt(token.start), model.getPositionAt(token.end));
+    let found = { version: -1, tokens: variableTokens('') };
+    const tokens = () => {
+      const version = model.getVersionId();
+      if (found.version !== version) found = { version, tokens: variableTokens(model.getValue()) };
+      return found.tokens;
+    };
+    const paint = () =>
+      marks.set(
+        tokens().map((token) => ({
+          range: rangeOf(token),
+          options: {
+            inlineClassName: variables.isDefined(token.name)
+              ? 'htk-variable-set'
+              : 'htk-variable-unset',
+          },
+        })),
+      );
+    paint();
+    let hovered = '';
+    const leave = () => {
+      if (hovered) variables.leave();
+      hovered = '';
+    };
+    const disposables = [
+      editor.onDidChangeModelContent(paint),
+      editor.onMouseDown(() => {
+        hovered = '';
+        variables.hide();
+      }),
+      editor.onDidScrollChange(leave),
+      editor.onMouseLeave(leave),
+      editor.onMouseMove((event) => {
+        const position =
+          event.target.type === monaco.editor.MouseTargetType.CONTENT_TEXT
+            ? event.target.position
+            : null;
+        const offset = position ? model.getOffsetAt(position) : -1;
+        const token = tokens().find((item) => offset >= item.start && offset <= item.end);
+        const host = hostRef.current;
+        const start = token && editor.getScrolledVisiblePosition(rangeOf(token).getStartPosition());
+        if (!token || !host || !start) {
+          leave();
+          return;
+        }
+        const id = `${token.start}:${token.name}`;
+        if (hovered === id) return;
+        hovered = id;
+        const box = host.getBoundingClientRect();
+        const top = box.top + start.top;
+        variables.show({
+          name: token.name,
+          rect: { left: Math.max(box.left, box.left + start.left), top, bottom: top + start.height },
+          replace: (name) => {
+            editor.pushUndoStop();
+            editor.executeEdits('variable', [{ range: rangeOf(token), text: `{{${name}}}` }]);
+            editor.pushUndoStop();
+            editor.focus();
+          },
+        });
+      }),
+    ];
+    return () => {
+      for (const disposable of disposables) disposable.dispose();
+      marks.clear();
+    };
+  }, [variables]);
 
   return (
     <div

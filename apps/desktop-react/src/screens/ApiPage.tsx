@@ -15,6 +15,7 @@ import { RequestBuilderPane } from '@/components/api/RequestBuilder';
 import { ResponsePane } from '@/components/api/ResponsePane';
 import { SnippetsDialog } from '@/components/api/SnippetsDialog';
 import { TeamBundleDialog } from '@/components/api/TeamBundleDialog';
+import { VariableProvider } from '@/components/api/VariableCard';
 import { Button, Label, Modal, Notice } from '@/components/api/ui';
 
 function ExportDialog({
@@ -170,6 +171,7 @@ export function ApiPage({
         onOpenExport={() => setExportOpen(true)}
       />
       <Hairline vertical />
+      <VariableProvider workspace={workspace}>
       {workspace.selectedRequest?.body.mode === 'websocket' ? (
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <WebSocketWorkspace
@@ -219,6 +221,7 @@ export function ApiPage({
           </div>
         </>
       )}
+      </VariableProvider>
 
       {envOpen ? (
         <EnvironmentPanel workspace={workspace} onClose={() => setEnvOpen(false)} />

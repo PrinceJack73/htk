@@ -2,6 +2,7 @@ import { forwardRef, useEffect, type MouseEvent as ReactMouseEvent, type ReactNo
 import { X } from 'lucide-react';
 import { Switch } from '@/components/motion/switch';
 import { SelectMenu } from '@/components/htk/SelectMenu';
+import { VariableInput } from '@/components/htk/VariableInput';
 import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import { cn } from '@/lib/utils';
 
@@ -209,7 +210,7 @@ export const Input = forwardRef<
   ref,
 ) {
   return (
-    <input
+    <VariableInput
       ref={ref}
       type={type}
       value={value}

@@ -12,6 +12,7 @@ import {
 } from '@/lib/api-model';
 import { cn } from '@/lib/utils';
 import { SelectMenu } from '@/components/htk/SelectMenu';
+import { VariableInput } from '@/components/htk/VariableInput';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -194,7 +195,7 @@ export function KeyValueEditor({
                     ariaLabel={`Enable ${row.key || 'row'}`}
                   />
                 </span>
-                <input
+                <VariableInput
                   value={row.key}
                   onChange={(event) => update(index, { key: event.target.value })}
                   placeholder={keyPlaceholder}
@@ -205,7 +206,7 @@ export function KeyValueEditor({
                   )}
                 />
                 <div className="flex h-8 min-w-0 items-center border-l border-[var(--htk-hairline)] focus-within:bg-[var(--htk-raised)]">
-                  <input
+                  <VariableInput
                     value={row.value}
                     onChange={(event) => updateValue(index, event.target.value)}
                     placeholder={valuePlaceholder}

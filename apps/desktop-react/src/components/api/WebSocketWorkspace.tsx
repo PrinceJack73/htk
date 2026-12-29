@@ -36,6 +36,7 @@ import {
 import { decodeBase64Payload } from '@/lib/capture-streams';
 import { formatBytes, formatTime } from '@/lib/format';
 import { InputContextMenu } from '@/components/htk/InputContextMenu';
+import { VariableInput } from '@/components/htk/VariableInput';
 import { KeyValueEditor } from '@/components/htk/KeyValueEditor';
 import { cn } from '@/lib/utils';
 import {
@@ -633,7 +634,7 @@ export function WebSocketWorkspace({
           WS
         </span>
         <InputContextMenu>
-          <input
+          <VariableInput
             value={request.url}
             onChange={(event) =>
               updateRequest((current) => ({ ...current, url: event.target.value }))

@@ -323,3 +323,43 @@ export function resolvePreviewText(
     },
   );
 }
+
+export interface VariableToken {
+  name: string;
+  start: number;
+  end: number;
+}
+
+/** Every `{{name}}` in `text`, leaving out escaped `\{{name}}`. */
+export function variableTokens(text: string): VariableToken[] {
+  if (!text.includes('{{')) return [];
+  return [...text.matchAll(API_VARIABLE_PATTERN)]
+    .filter((match) => match[1] == null && match[2].trim())
+    .map((match) => ({
+      name: match[2].trim(),
+      start: match.index,
+      end: match.index + match[0].length,
+    }));
+}
+
+/** The row a name resolves to: the last enabled one, as when sending. */
+function variableRowIndex(variables: KeyValue[], name: string): number {
+  return variables.map((row) => row.enabled && row.key.trim() === name).lastIndexOf(true);
+}
+
+/** The value as stored, before any `{{name}}` inside it is resolved. */
+export function storedVariableValue(variables: KeyValue[], name: string): string {
+  return variables[variableRowIndex(variables, name)]?.value ?? '';
+}
+
+/** `variables` with `name` set to `value`, adding a row if there is none. */
+export function withVariableValue<T extends KeyValue>(
+  variables: T[],
+  name: string,
+  value: string,
+  create: (name: string, value: string) => T,
+): T[] {
+  const index = variableRowIndex(variables, name);
+  if (index < 0) return [...variables, create(name, value)];
+  return variables.map((row, position) => (position === index ? { ...row, value } : row));
+}

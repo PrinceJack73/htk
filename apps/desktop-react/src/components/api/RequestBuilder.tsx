@@ -30,6 +30,7 @@ import {
 import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import { CodeEditor } from '@/components/htk/CodeEditor';
 import { InputContextMenu } from '@/components/htk/InputContextMenu';
+import { VariableContext, VariableInput } from '@/components/htk/VariableInput';
 import { SelectMenu } from '@/components/htk/SelectMenu';
 import { KeyValueEditor } from '@/components/htk/KeyValueEditor';
 import { methodTone } from '@/lib/format';
@@ -219,7 +220,7 @@ function RequestBuilder({
           </DropdownMenu>
         )}
         <InputContextMenu>
-          <input
+          <VariableInput
             value={urlValue}
             onChange={(event) => {
               const text = event.target.value;
@@ -374,21 +375,25 @@ function RequestBuilder({
         ) : tab === 'auth' ? (
           <AuthTab workspace={workspace} />
         ) : tab === 'scripts' ? (
-          <ScriptsTab workspace={workspace} />
+          <VariableContext.Provider value={null}>
+            <ScriptsTab workspace={workspace} />
+          </VariableContext.Provider>
         ) : tab === 'tests' ? (
-          <TestsView
-            assertions={request.tests}
-            results={workspace.testResults}
-            enabled={!workspace.sending}
-            onChanged={(tests) =>
-              update((current) => ({ ...current, tests }))
-            }
-            extractions={request.extract}
-            extractionResults={workspace.extractionResults}
-            onExtractionsChanged={(extract) =>
-              update((current) => ({ ...current, extract }))
-            }
-          />
+          <VariableContext.Provider value={null}>
+            <TestsView
+              assertions={request.tests}
+              results={workspace.testResults}
+              enabled={!workspace.sending}
+              onChanged={(tests) =>
+                update((current) => ({ ...current, tests }))
+              }
+              extractions={request.extract}
+              extractionResults={workspace.extractionResults}
+              onExtractionsChanged={(extract) =>
+                update((current) => ({ ...current, extract }))
+              }
+            />
+          </VariableContext.Provider>
         ) : tab === 'comments' ? (
           <CommentsTab workspace={workspace} />
         ) : tab === 'settings' ? (

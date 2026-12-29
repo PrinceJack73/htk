@@ -19,6 +19,14 @@ All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.
 - **Open collections update by themselves** while AI access is on, and unsaved
   edits are merged instead of overwriting what the AI tool saved.
 
+### API client
+
+- **Variables are coloured:** `{{name}}` turns green when the variable is set and
+  amber when it is not, in the URL, params, headers, auth fields and body.
+- **Edit variables where you use them:** hover over one to see its value and where
+  it is stored, edit it, add a missing one or switch to another variable. Secrets
+  stay hidden and can only be replaced.
+
 ### Android emulators and rooted phones
 
 - **Capture Android emulator:** **Devices** lists running emulators and rooted
