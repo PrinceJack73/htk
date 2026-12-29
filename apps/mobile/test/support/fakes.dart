@@ -426,6 +426,12 @@ class FakeCapturePlatform implements CapturePlatform {
   bool caInstalled = false;
 
   @override
+  Future<ConnectionApp?> appForConnection(
+    int clientPort,
+    int proxyPort,
+  ) async => null;
+
+  @override
   Future<bool> isCaInstalled(String pem) async => caInstalled;
 
   @override

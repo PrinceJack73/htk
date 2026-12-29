@@ -62,6 +62,7 @@ class PhoneCaptureController extends ChangeNotifier {
            (() => LocalHttpProxy(
              source: source,
              maxConcurrentTunnels: maxConcurrentTunnels,
+             appForConnection: platform.appForConnection,
            )) {
     _wasConnected = source.isConnected;
     _connectionState?.addListener(_onConnectionChanged);

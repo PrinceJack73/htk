@@ -5,12 +5,15 @@ import android.app.Activity
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Environment
+import android.os.Process
 import android.provider.MediaStore
 import android.provider.Settings
 import android.security.KeyChain
+import android.system.OsConstants
 import android.util.Base64
 import android.util.Log
 import io.flutter.embedding.android.FlutterActivity
@@ -18,8 +21,11 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.util.concurrent.Executors
 
 /**
  * Bridges the companion to Android:
@@ -35,6 +41,7 @@ class MainActivity : FlutterActivity() {
         private const val REQUEST_NOTIFICATIONS = 4202
     }
 
+    private val lookups = Executors.newCachedThreadPool()
     private var linkChannel: MethodChannel? = null
     private var pendingLink: String? = null
     private var dartReady = false
@@ -81,6 +88,15 @@ class MainActivity : FlutterActivity() {
                     HtkVpnService.stop(this)
                     result.success(null)
                 }
+                "appForConnection" -> {
+                    val clientPort = call.argument<Int>("clientPort") ?: 0
+                    val proxyPort = call.argument<Int>("proxyPort") ?: 0
+                    // Android refuses this lookup on the main thread.
+                    lookups.execute {
+                        val app = appForConnection(clientPort, proxyPort)
+                        runOnUiThread { result.success(app) }
+                    }
+                }
                 "cacheDirectory" -> result.success(cacheDir.absolutePath)
                 "installCaCertificate" -> {
                     val path = call.argument<String>("path")
@@ -109,6 +125,7 @@ class MainActivity : FlutterActivity() {
      */
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         HtkVpnService.stop(this)
+        lookups.shutdown()
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
@@ -202,6 +219,37 @@ class MainActivity : FlutterActivity() {
                 failure.message ?: "Android could not start the capture service.",
                 null,
             )
+        }
+    }
+
+    /**
+     * The app that opened a connection to the local proxy, as id and label.
+     * Android answers this only for the app that runs the active VPN.
+     */
+    private fun appForConnection(clientPort: Int, proxyPort: Int): Map<String, String>? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return try {
+            val loopback = InetAddress.getByName("127.0.0.1")
+            val uid = getSystemService(ConnectivityManager::class.java).getConnectionOwnerUid(
+                OsConstants.IPPROTO_TCP,
+                InetSocketAddress(loopback, clientPort),
+                InetSocketAddress(loopback, proxyPort),
+            )
+            if (uid == Process.INVALID_UID) return null
+            // Null for apps without a launcher icon, which Android hides.
+            val name = packageManager.getPackagesForUid(uid)?.sorted()?.firstOrNull()
+                ?: return mapOf("id" to "uid:$uid", "label" to "")
+            val label = try {
+                packageManager.getApplicationLabel(
+                    packageManager.getApplicationInfo(name, 0),
+                ).toString()
+            } catch (_: PackageManager.NameNotFoundException) {
+                name
+            }
+            mapOf("id" to name, "label" to label)
+        } catch (failure: Exception) {
+            Log.w("HTK", "Could not look up a connection's app", failure)
+            null
         }
     }
 

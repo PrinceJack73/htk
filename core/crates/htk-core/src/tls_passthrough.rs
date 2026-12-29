@@ -83,6 +83,36 @@ impl Drop for PhoneTunnelGuard {
     }
 }
 
+/// The phone app behind a CONNECT, as the companion reports it.
+pub(crate) struct PhoneApp {
+    pub id: u64,
+    pub name: String,
+}
+
+impl PhoneApp {
+    /// Parses `<id> <label>`, both percent-encoded.
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let (id, label) = value.trim().split_once(' ').unwrap_or((value.trim(), ""));
+        if id.is_empty() {
+            return None;
+        }
+        let decode = |text: &str| -> String {
+            crate::har::percent_decode(text)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect()
+        };
+        let mut hasher = DefaultHasher::new();
+        id.hash(&mut hasher);
+        let label = decode(label);
+        Some(Self {
+            id: hasher.finish(),
+            name: if label.is_empty() { decode(id) } else { label },
+        })
+    }
+}
+
 /// Read one ClientHello. Returns every byte read, to be replayed, and a
 /// fingerprint of the TLS client (`None` when the bytes are not a ClientHello).
 pub(crate) async fn read_client_hello<R>(
@@ -122,8 +152,8 @@ where
     }
 }
 
-/// Tells apps on one phone apart by their TLS stack, so an app that rejects
-/// the certificate does not stop a browser from being decrypted.
+/// Tells apps on one phone apart by their TLS stack, for companions that do not
+/// name the app. Google's apps share Chrome's stack, so this can mix them up.
 fn fingerprint(hello: &rustls::server::ClientHello<'_>) -> u64 {
     // Browsers randomise GREASE values (0x?a?a) on every connection.
     let stable = |value: &u16| value & 0x0f0f != 0x0a0a;

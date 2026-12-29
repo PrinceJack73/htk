@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'capture_platform.dart';
 import 'proxy_tunnel.dart';
 
 /// The desktop connection surface the local proxy needs.
@@ -45,6 +46,7 @@ class LocalHttpProxy implements CaptureProxy {
     this.openTimeout = const Duration(seconds: 15),
     this.idleTimeout = const Duration(minutes: 5),
     this.maxHeaderBytes = 64 * 1024,
+    this.appForConnection,
   });
 
   final CaptureTunnelSource source;
@@ -53,6 +55,11 @@ class LocalHttpProxy implements CaptureProxy {
   final Duration openTimeout;
   final Duration idleTimeout;
   final int maxHeaderBytes;
+
+  /// Names the app behind a connection. The desktop needs it to keep reading
+  /// one app after another app refused the certificate for the same host.
+  final Future<ConnectionApp?> Function(int clientPort, int proxyPort)?
+  appForConnection;
 
   ServerSocket? _server;
   int? _port;
@@ -140,7 +147,8 @@ class LocalHttpProxy implements CaptureProxy {
     final iterator = StreamIterator<List<int>>(socket);
     try {
       socket.setOption(SocketOption.tcpNoDelay, true);
-      final head = await _readHead(iterator);
+      final clientPort = socket.remotePort;
+      var head = await _readHead(iterator);
       if (head == null) return;
       if (!_hasProxyRequestLine(head.bytes)) {
         await _writeError(socket, HttpStatus.badRequest, 'Bad Request');
@@ -155,6 +163,7 @@ class LocalHttpProxy implements CaptureProxy {
         return;
       }
 
+      head = await _withApp(head, clientPort);
       final tunnel = await source.openTunnel().timeout(openTimeout);
       _opened++;
       relay = _Relay(
@@ -180,6 +189,35 @@ class LocalHttpProxy implements CaptureProxy {
       }
       _occupancy--;
     }
+  }
+
+  /// Adds the app to a CONNECT head, which the desktop reads and never forwards.
+  Future<_Head> _withApp(_Head head, int clientPort) async {
+    final lookup = appForConnection;
+    final proxyPort = _port;
+    if (lookup == null || proxyPort == null) return head;
+    final lineEnd = head.bytes.indexOf(10) + 1;
+    final line = String.fromCharCodes(head.bytes, 0, lineEnd);
+    if (!line.toUpperCase().startsWith('CONNECT ')) return head;
+    ConnectionApp? app;
+    try {
+      app = await lookup(
+        clientPort,
+        proxyPort,
+      ).timeout(const Duration(seconds: 1));
+    } on Object {
+      // The connection matters more than its name.
+    }
+    if (app == null) return head;
+    // First, so an app cannot pass itself off as another one.
+    final header =
+        'x-htk-app: ${Uri.encodeComponent(app.id)} '
+        '${Uri.encodeComponent(app.label)}\r\n';
+    final bytes = BytesBuilder(copy: false)
+      ..add(Uint8List.sublistView(head.bytes, 0, lineEnd))
+      ..add(header.codeUnits)
+      ..add(Uint8List.sublistView(head.bytes, lineEnd));
+    return _Head(bytes.takeBytes(), head.remainder);
   }
 
   Future<_Head?> _readHead(StreamIterator<List<int>> iterator) async {

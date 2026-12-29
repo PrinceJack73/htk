@@ -51,6 +51,10 @@ export const CaptureRow = forwardRef<HTMLDivElement, CaptureRowProps>(function C
 ) {
   const parts = splitUrl(row.url);
   const hint = protocolHint(row);
+  const unreadApp =
+    row.httpVersion.toLowerCase() === 'tls'
+      ? (headerValueOf(row.requestHeaders, 'x-htk-app') ?? 'this app')
+      : null;
   const durationTone =
     row.durationMs > 400 ? 'var(--htk-warn)' : 'var(--htk-text-secondary)';
   const sizes = exchangeSizes(row);
@@ -105,9 +109,18 @@ export const CaptureRow = forwardRef<HTMLDivElement, CaptureRowProps>(function C
         >
           {parts.host || '(pending)'}
         </span>
-        <span className="htk-data min-w-0 flex-1 truncate text-[var(--htk-text-primary)]" title={row.url}>
-          {parts.path}
-        </span>
+        {unreadApp ? (
+          <span
+            className="min-w-0 flex-1 truncate pl-2 text-[11px] text-[var(--htk-warn)]"
+            title="Android apps ignore certificates you install unless their developer allows it. For your own app, allow user certificates in a debug build."
+          >
+            Not readable: {unreadApp} doesn't trust the HTK certificate
+          </span>
+        ) : (
+          <span className="htk-data min-w-0 flex-1 truncate text-[var(--htk-text-primary)]" title={row.url}>
+            {parts.path}
+          </span>
+        )}
       </span>
       <span className="flex w-[46px] shrink-0 items-center gap-1 overflow-hidden font-mono text-[9px] uppercase">
         {hint ? (

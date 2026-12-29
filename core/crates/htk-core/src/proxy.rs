@@ -33,7 +33,7 @@ use crate::{
     rules::{MockWebSocket, Rule, RuleActions},
     sse::{is_event_stream, SseLimits},
     store::BlobRef,
-    tls_passthrough::{is_certificate_rejection, read_client_hello},
+    tls_passthrough::{is_certificate_rejection, read_client_hello, PhoneApp},
     upstream::{FramedReader, Upstream, UpstreamKey, UpstreamPool},
     ws::{CapturedFrame, FrameFlushPolicy, FrameObserver},
 };
@@ -97,6 +97,8 @@ const IDLE_KEEPALIVE: Duration = Duration::from_secs(60);
 /// to report the captured exchange id on a successful upgrade. It is removed
 /// before rule matching, capture and forwarding, so it never becomes part of
 /// the captured or upstream request.
+/// Set by the companion on CONNECT: the phone app that opened the tunnel.
+const PHONE_APP_HEADER: &str = "x-htk-app";
 const RETURN_EXCHANGE_ID_HEADER: &str = "x-htk-return-exchange-id";
 
 /// Response header carrying the captured exchange id for an opted-in upgrade.
@@ -394,9 +396,22 @@ fn undecrypted_exchange(
     host: &str,
     port: u16,
     peer: SocketAddr,
-    note: &str,
+    app: Option<&PhoneApp>,
     status: u16,
 ) -> Exchange {
+    let name = app.map_or("This app", |app| &app.name);
+    let outcome = if status == 0 {
+        "rejected the HTK certificate. Its next connections pass through unread."
+    } else {
+        "does not trust the HTK certificate, so its traffic passes through unread."
+    };
+    let mut request_headers = vec![(
+        "x-htk-not-decrypted".to_string(),
+        format!("{name} {outcome}"),
+    )];
+    if let Some(app) = app {
+        request_headers.push((PHONE_APP_HEADER.to_string(), app.name.clone()));
+    }
     Exchange {
         id: format!(
             "ex_{}",
@@ -411,7 +426,7 @@ fn undecrypted_exchange(
         url: format!("https://{}/", host_authority(host, port, 443)),
         status,
         protocol: "tls".to_string(),
-        request_headers: vec![("x-htk-not-decrypted".to_string(), note.to_string())],
+        request_headers,
         response_headers: Vec::new(),
         request_trailers: Vec::new(),
         trailers: Vec::new(),
@@ -432,16 +447,11 @@ async fn relay_undecrypted(
     host: &str,
     port: u16,
     peer: SocketAddr,
+    app: Option<&PhoneApp>,
     config: &ProxyConfig,
 ) -> Result<()> {
     let started = Instant::now();
-    let mut exchange = undecrypted_exchange(
-        host,
-        port,
-        peer,
-        "This app does not trust the HTK certificate, so its traffic passes through unread.",
-        200,
-    );
+    let mut exchange = undecrypted_exchange(host, port, peer, app, 200);
     let connected = tokio::time::timeout(config.timeout, TcpStream::connect((host, port))).await;
     let mut upstream = match connected {
         Ok(Ok(stream)) => stream,
@@ -512,9 +522,22 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, config: Arc<ProxyConfig
             .acceptor_for_alpn(Some(&host), &[b"h2", b"http/1.1"])?;
         let passthrough = config.capture.tls_passthrough();
         if passthrough.is_phone(&peer) {
-            let (hello, app) = read_client_hello(&mut stream, leftover).await?;
+            let named = header(&parse_headers(&head), PHONE_APP_HEADER)
+                .and_then(|value| PhoneApp::parse(&value));
+            let (hello, fingerprint) = read_client_hello(&mut stream, leftover).await?;
+            // `None` when the bytes are not TLS.
+            let app = fingerprint.map(|print| named.as_ref().map_or(print, |app| app.id));
             if app.is_some_and(|app| passthrough.is_rejected(&host, app)) {
-                return relay_undecrypted(stream, &hello, &host, port, peer, &config).await;
+                return relay_undecrypted(
+                    stream,
+                    &hello,
+                    &host,
+                    port,
+                    peer,
+                    named.as_ref(),
+                    &config,
+                )
+                .await;
             }
             let (read, write) = stream.into_split();
             let replayed = tokio::io::join(
@@ -530,7 +553,7 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, config: Arc<ProxyConfig
                             &host,
                             port,
                             peer,
-                            "This app rejected the HTK certificate. Its next connections pass through unread.",
+                            named.as_ref(),
                             0,
                         ));
                     }
@@ -5457,15 +5480,16 @@ mod tests {
             }
         });
 
-        let connect = |roots: std::path::PathBuf, alpn: Vec<Vec<u8>>, phone: bool| {
+        let connect_as = |app: &str, roots: std::path::PathBuf, alpn: Vec<Vec<u8>>, phone: bool| {
             let capture = capture.clone();
+            let app = app.to_string();
             async move {
                 let mut socket = TcpStream::connect(proxy_addr).await.expect("connect");
                 let guard = phone.then(|| {
                     let address = socket.local_addr().expect("client address");
                     capture.tls_passthrough().register_phone(address)
                 });
-                let request = format!("CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\n\r\n");
+                let request = format!("CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\n{app}\r\n");
                 socket.write_all(request.as_bytes()).await.expect("CONNECT");
                 read_head(&mut socket).await.expect("CONNECT reply");
                 let roots = crate::ca::load_certificates(&roots).expect("roots");
@@ -5480,6 +5504,7 @@ mod tests {
                 result.map(|stream| (stream, guard))
             }
         };
+        let connect = |roots, alpn, phone| connect_as("", roots, alpn, phone);
         let own_ca = origin_dir.join("ca.pem");
 
         // Traffic that is not from a phone is never passed through.
@@ -5502,7 +5527,15 @@ mod tests {
         // After the certificate may have been installed, decryption is retried.
         assert!(connect(proxy_ca_file.clone(), vec![], true).await.is_err());
         capture.tls_passthrough().forget_rejections();
-        assert!(connect(proxy_ca_file, vec![], true).await.is_ok());
+        assert!(connect(proxy_ca_file.clone(), vec![], true).await.is_ok());
+
+        // Same TLS stack, different apps: Google's apps look like Chrome.
+        let search = "x-htk-app: com.google.search Caf%C3%A9\r\n";
+        let chrome = "x-htk-app: com.android.chrome Chrome\r\n";
+        assert!(connect_as(search, own_ca, vec![], true).await.is_err());
+        assert!(connect_as(chrome, proxy_ca_file, vec![], true)
+            .await
+            .is_ok());
 
         tokio::time::sleep(Duration::from_millis(100)).await;
         capture.flush().await;
@@ -5515,7 +5548,12 @@ mod tests {
             .map(|row| row.status)
             .collect();
         statuses.sort_unstable();
-        assert_eq!(statuses, [0, 200, 200], "rejection, relay, relay");
+        assert_eq!(statuses, [0, 0, 200, 200], "two rejections, two relays");
+        let named = rows.iter().any(|row| {
+            row.request_headers
+                .contains(&(PHONE_APP_HEADER.to_string(), "Café".to_string()))
+        });
+        assert!(named, "the row says which app refused");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

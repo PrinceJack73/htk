@@ -130,7 +130,10 @@ Encryption & credentials → Install a certificate. Android installs it as a
 or ignore user CAs are not decryptable. When such an app rejects the CA over a
 phone tunnel, the desktop relays that app's later connections to the host end to
 end for five minutes (`tls_passthrough.rs`) so it stays online; `GetCaCertificate`
-resets this so decryption is retried after an install. Proxy-only capture does not cover
+resets this so decryption is retried after an install. The companion names the
+app in an `x-htk-app` header on `CONNECT`, from `getConnectionOwnerUid`. TLS
+fingerprints alone are only the fallback: Google's apps look like Chrome.
+Proxy-only capture does not cover
 QUIC/non-proxy-aware stacks.
 
 **Android 9 and older.** `VpnService.Builder.setHttpProxy()` is API 29+, so

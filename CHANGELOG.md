@@ -40,6 +40,15 @@ All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.
   certificates, so capture cut them off and the desktop showed nothing. The
   desktop now passes their traffic through unread and lists it as **TLS**.
   Browsers and debug builds are still decrypted.
+- **Chrome stays readable next to Google's apps:** a Google app that refused the
+  certificate also stopped Chrome from being decrypted for the same site,
+  leaving only `CONNECT` rows. The companion now tells the desktop which app
+  opened each connection. Update both.
+- **Site certificates last 90 days and renew themselves:** Chrome and apps built
+  on its network stack refuse five-year certificates from a system-trusted CA.
+  The CA you installed stays the same.
+- **Unreadable rows say why:** they name the app that does not trust the HTK
+  certificate.
 - **The right certificate file is easy to pick:** the saved file is named after
   the certificate, so a leftover from another desktop or an earlier install is
   no longer mistaken for it. The Capture tab also warns while capturing without

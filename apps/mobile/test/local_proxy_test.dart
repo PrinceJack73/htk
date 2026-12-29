@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:htk_companion/src/capture/capture_platform.dart';
 import 'package:htk_companion/src/capture/local_http_proxy.dart';
 import 'package:htk_companion/src/capture/proxy_tunnel.dart';
 
@@ -100,6 +101,52 @@ void main() {
       request,
     );
     expect(proxy.activeTunnels, 1);
+  });
+
+  test('names the app on CONNECT, ahead of what the app sent', () async {
+    final source = FakeCaptureTunnelSource();
+    final ports = <int>[];
+    final proxy = LocalHttpProxy(
+      source: source,
+      appForConnection: (clientPort, proxyPort) async {
+        ports.addAll([clientPort, proxyPort]);
+        return const ConnectionApp(id: 'com.example.app', label: 'My Café');
+      },
+    );
+    addTearDown(proxy.stop);
+    final port = await proxy.start();
+    final client = await Socket.connect(InternetAddress.loopbackIPv4, port);
+    addTearDown(client.destroy);
+
+    client.write(
+      'CONNECT a.test:443 HTTP/1.1\r\nx-htk-app: other\r\n\r\nhello',
+    );
+    await client.flush();
+    const expected =
+        'CONNECT a.test:443 HTTP/1.1\r\n'
+        'x-htk-app: com.example.app My%20Caf%C3%A9\r\n'
+        'x-htk-app: other\r\n\r\nhello';
+    final echoed = await readExactly(client, expected.length);
+
+    expect(utf8.decode(echoed), expected);
+    expect(ports, [client.port, port]);
+  });
+
+  test('a failed app lookup does not break the connection', () async {
+    final proxy = LocalHttpProxy(
+      source: FakeCaptureTunnelSource(),
+      appForConnection: (_, _) => throw StateError('no lookup'),
+    );
+    addTearDown(proxy.stop);
+    final client = await Socket.connect(
+      InternetAddress.loopbackIPv4,
+      await proxy.start(),
+    );
+    addTearDown(client.destroy);
+
+    const request = 'CONNECT a.test:443 HTTP/1.1\r\n\r\n';
+    client.write(request);
+    expect(utf8.decode(await readExactly(client, request.length)), request);
   });
 
   test('relays CONNECT headers, TLS bytes and backpressure chunks', () async {

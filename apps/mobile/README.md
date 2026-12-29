@@ -114,7 +114,8 @@ is off; iOS shows “Android only for now”.
    Android stores it as a **user CA**, not a system CA. HTTPS cannot be read
    until this is done. Most apps other than browsers ignore user CAs: after an
    app rejects the CA, the desktop relays its connections to that host unread
-   for five minutes and lists them as `CONNECT` rows marked **TLS**.
+   for five minutes and lists them as `CONNECT` rows that name the app. To read
+   your own app, allow user certificates in its debug build.
 2. **Enable capture.** The app starts the local proxy on `127.0.0.1` and waits
    for it to listen, then starts the VPN. Android asks for VPN consent once.
 3. Use any app that honours the system HTTP proxy. Captured exchanges appear in

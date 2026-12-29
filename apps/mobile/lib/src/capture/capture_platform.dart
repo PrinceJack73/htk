@@ -58,6 +58,14 @@ class CaInstallResult {
   final String? file;
 }
 
+/// An app on this phone, as shown on the desktop.
+class ConnectionApp {
+  const ConnectionApp({required this.id, required this.label});
+
+  final String id;
+  final String label;
+}
+
 class CapturePlatformException implements Exception {
   const CapturePlatformException(this.message, {this.cause});
 
@@ -78,6 +86,9 @@ abstract class CapturePlatform {
   Future<void> stopVpn();
   Future<VpnRuntimeStatus> vpnStatus();
   Future<String> cacheDirectory();
+
+  /// The app that connected to the local proxy, or null when unknown.
+  Future<ConnectionApp?> appForConnection(int clientPort, int proxyPort);
   Future<CaInstallResult> installCaCertificate(String path);
 
   /// Whether exactly this CA is in Android's user trust store.
@@ -197,6 +208,23 @@ class MethodChannelCapturePlatform implements CapturePlatform {
       );
     } on Object catch (error) {
       throw CapturePlatformException(_messageFor(error), cause: error);
+    }
+  }
+
+  @override
+  Future<ConnectionApp?> appForConnection(int clientPort, int proxyPort) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'appForConnection',
+        {'clientPort': clientPort, 'proxyPort': proxyPort},
+      );
+      final id = raw?['id'];
+      if (id is! String || id.isEmpty) return null;
+      final label = raw?['label'];
+      return ConnectionApp(id: id, label: label is String ? label : '');
+    } on Object {
+      // Capture works without it.
+      return null;
     }
   }
 
