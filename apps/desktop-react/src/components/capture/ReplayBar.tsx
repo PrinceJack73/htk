@@ -3,6 +3,8 @@ import type { Header } from '@shared/contract';
 import { ActionButton } from './ui';
 
 export interface ReplayOverrides {
+  method?: string;
+  url?: string;
   headers?: Header[];
   removeHeaders?: string[];
   bodyBase64?: string;

@@ -2227,6 +2227,8 @@ impl CaptureService for Daemon {
             _ => None,
         };
         let overrides = replay::ReplayOverrides {
+            method: request.override_method.clone(),
+            url: request.override_url.clone(),
             headers: request
                 .override_headers
                 .iter()
@@ -3225,6 +3227,8 @@ pub async fn replay(
 
     let request = ReplayExchangeRequest {
         exchange_id: exchange_id.to_string(),
+        override_method: None,
+        override_url: None,
         override_headers: headers
             .into_iter()
             .map(|(name, value)| ProtoHeader {

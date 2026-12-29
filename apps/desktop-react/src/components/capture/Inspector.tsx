@@ -6,6 +6,7 @@ import {
   Copy,
   FileJson,
   KeyRound,
+  MoreHorizontal,
   Pencil,
   Play,
   Search,
@@ -22,6 +23,13 @@ import type {
 } from '@shared/contract';
 import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs';
 import { CopyButton } from '@/components/motion/copy-button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/motion/dropdown-menu';
 import { MethodPill } from '@/components/htk/MethodPill';
 import { StatusDot } from '@/components/htk/StatusDot';
 import {
@@ -56,12 +64,13 @@ import { JwtDialog } from './JwtDialog';
 import { OpenApiDialog } from './OpenApiDialog';
 import { OverviewTab } from './OverviewTab';
 import { ProtoSchemaDialog } from './ProtoSchemaDialog';
+import { ReplayDialog, type ReplayEditorFocus } from './ReplayDialog';
 import { ResponseDiffDialog } from './ResponseDiffDialog';
 import { ShareReportDialog } from './ShareReportDialog';
 import { SseTab } from './SseTab';
 import { TrailersTab } from './TrailersTab';
 import type { ReplayOverrides } from './ReplayBar';
-import { ActionButton, EmptyState, IconAction, InlineError, InlineNote } from './ui';
+import { ActionButton, EmptyState, IconAction, InlineError, InlineNote, actionClass } from './ui';
 import type { BlobCache } from './useBlobCache';
 import { cn } from '@/lib/utils';
 
@@ -86,7 +95,8 @@ type ActiveDialog =
   | { kind: 'diff' }
   | { kind: 'openapi'; request: ContractRequest }
   | { kind: 'explain'; responseBody: string }
-  | { kind: 'proto' };
+  | { kind: 'proto' }
+  | { kind: 'replay'; focus: ReplayEditorFocus };
 
 function describeError(error: unknown): string {
   if (error instanceof Error) {
@@ -236,6 +246,8 @@ export function CaptureInspector({
       setReplayStatus(null);
       try {
         const params: ReplayParams = { exchangeId: row.id };
+        if (overrides.method !== undefined) params.method = overrides.method;
+        if (overrides.url !== undefined) params.url = overrides.url;
         if (overrides.headers !== undefined) params.headers = overrides.headers;
         if (overrides.removeHeaders !== undefined) params.removeHeaders = overrides.removeHeaders;
         if (overrides.bodyBase64 !== undefined) params.bodyBase64 = overrides.bodyBase64;
@@ -259,6 +271,22 @@ export function CaptureInspector({
   const reportCopyError = useCallback((err: unknown) => {
     setActionError(`Could not copy: ${describeError(err)}`);
   }, []);
+
+  const copyCurl = useCallback(async () => {
+    if (!row) return;
+    try {
+      await navigator.clipboard.writeText(
+        buildCurlCommand({
+          method: row.method,
+          url: row.url,
+          headers: headersToRecord(row.requestHeaders),
+        }),
+      );
+      flash('Copied as cURL');
+    } catch (err) {
+      setActionError(`Could not copy: ${describeError(err)}`);
+    }
+  }, [row, flash]);
 
   const responseBodyText = useMemo(() => {
     if (!row?.responseBody?.blobId || dialog?.kind !== 'explain') return '';
@@ -490,72 +518,90 @@ export function CaptureInspector({
           counts are captured; payload bytes are not stored.
         </div>
       ) : null}
-      <div className="flex min-h-9 shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2 py-1 scrollbar-hide">
+      <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-2 py-1">
         <ActionButton kind="outline" disabled={replayBusy} onClick={() => void handleReplay({})}>
           <Play size={11} /> {replayBusy ? 'Replaying…' : 'Replay'}
         </ActionButton>
-        <ActionButton kind="quiet" onClick={() => setTab('headers')}>
-          <Pencil size={11} /> Edit headers
-        </ActionButton>
-        <ActionButton kind="quiet" onClick={() => setTab('body')}>
-          <Pencil size={11} /> Edit body
-        </ActionButton>
-        <CopyButton
-          key={`curl-${row.id}`}
-          value={() =>
-            buildCurlCommand({
-              method: row.method,
-              url: row.url,
-              headers: headersToRecord(row.requestHeaders),
-            })
-          }
-          label="Copy as cURL"
-          showLabel
-          onError={reportCopyError}
-        />
-        <ActionButton kind="quiet" disabled={actionBusy === 'code'} onClick={() => void openCode()}>
-          <Copy size={11} /> Copy as…
-        </ActionButton>
-        <ActionButton kind="quiet" disabled={actionBusy === 'share'} onClick={() => void openShare()}>
-          <ArrowDownToLine size={11} /> Share report
-        </ActionButton>
-        <ActionButton kind="quiet" onClick={() => setDialog({ kind: 'diff' })}>
-          <ShieldCheck size={11} /> Diff
-        </ActionButton>
         <ActionButton
           kind="quiet"
-          disabled={actionBusy === 'contract'}
-          onClick={() => void openContract()}
+          disabled={replayBusy}
+          onClick={() => setDialog({ kind: 'replay', focus: 'request' })}
         >
-          <FileJson size={11} /> Contract
+          <Pencil size={11} /> Edit
         </ActionButton>
-        <ActionButton
-          kind="quiet"
-          disabled={actionBusy === 'explain'}
-          onClick={() => void openExplain()}
-        >
-          <Search size={11} /> Explain
-        </ActionButton>
-        <ActionButton kind="quiet" onClick={() => setDialog({ kind: 'cookies' })}>
-          <Cookie size={11} /> Cookie jar
-        </ActionButton>
-        {jwt ? (
-          <ActionButton kind="quiet" onClick={() => setDialog({ kind: 'jwt', token: jwt })}>
-            <KeyRound size={11} /> JWT
-          </ActionButton>
-        ) : null}
-        <ActionButton kind="quiet" onClick={openProto}>
-          <Braces size={11} /> Proto schema
-        </ActionButton>
-        {onSendToApi ? (
-          <ActionButton
-            kind="quiet"
-            disabled={actionBusy === 'api'}
-            onClick={() => void sendToApi()}
-          >
-            <Send size={11} /> Send to API
-          </ActionButton>
-        ) : null}
+        <DropdownMenu>
+          <DropdownMenuTrigger>
+            <button type="button" className={actionClass('quiet')}>
+              <MoreHorizontal size={12} /> More
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-[236px]">
+            <DropdownMenuItem className="text-[12px]" onSelect={() => void copyCurl()}>
+              <Copy size={12} /> Copy as cURL
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              className="text-[12px]"
+              disabled={actionBusy === 'code'}
+              onSelect={() => void openCode()}
+            >
+              <Copy size={12} /> Copy as…
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              className="text-[12px]"
+              disabled={actionBusy === 'share'}
+              onSelect={() => void openShare()}
+            >
+              <ArrowDownToLine size={12} /> Share report
+            </DropdownMenuItem>
+            <DropdownMenuItem className="text-[12px]" onSelect={() => setDialog({ kind: 'diff' })}>
+              <ShieldCheck size={12} /> Diff
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              className="text-[12px]"
+              disabled={actionBusy === 'contract'}
+              onSelect={() => void openContract()}
+            >
+              <FileJson size={12} /> Contract
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              className="text-[12px]"
+              disabled={actionBusy === 'explain'}
+              onSelect={() => void openExplain()}
+            >
+              <Search size={12} /> Explain
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              className="text-[12px]"
+              onSelect={() => setDialog({ kind: 'cookies' })}
+            >
+              <Cookie size={12} /> Cookie jar
+            </DropdownMenuItem>
+            {jwt ? (
+              <DropdownMenuItem
+                className="text-[12px]"
+                onSelect={() => setDialog({ kind: 'jwt', token: jwt })}
+              >
+                <KeyRound size={12} /> JWT
+              </DropdownMenuItem>
+            ) : null}
+            <DropdownMenuItem className="text-[12px]" onSelect={openProto}>
+              <Braces size={12} /> Proto schema
+            </DropdownMenuItem>
+            {onSendToApi ? (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  className="text-[12px]"
+                  disabled={actionBusy === 'api'}
+                  onSelect={() => void sendToApi()}
+                >
+                  <Send size={12} /> Send to API
+                </DropdownMenuItem>
+              </>
+            ) : null}
+          </DropdownMenuContent>
+        </DropdownMenu>
       </div>
 
       {actionError || notice || replayStatus ? (
@@ -741,6 +787,18 @@ export function CaptureInspector({
           }
           responseContentType={headerValueOf(row.responseHeaders, 'content-type') ?? ''}
           onApply={onProtoSchemaApply}
+          onClose={() => setDialog(null)}
+        />
+      ) : null}
+      {dialog?.kind === 'replay' ? (
+        <ReplayDialog
+          key={row.id}
+          row={row}
+          blobCache={blobCache}
+          initialFocus={dialog.focus}
+          busy={replayBusy}
+          status={replayStatus}
+          onReplay={handleReplay}
           onClose={() => setDialog(null)}
         />
       ) : null}

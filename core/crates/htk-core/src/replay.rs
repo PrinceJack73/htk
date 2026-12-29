@@ -54,6 +54,10 @@ const HOP_BY_HOP: &[&str] = &[
 /// Optional edits applied to the stored request before it is sent.
 #[derive(Debug, Clone, Default)]
 pub struct ReplayOverrides {
+    /// Replaces the stored request method when present.
+    pub method: Option<String>,
+    /// Replaces the stored request URL when present.
+    pub url: Option<String>,
     /// Replaces a header with the same (case-insensitive) name, else appends.
     pub headers: Vec<(String, String)>,
     /// Drops stored headers with these (case-insensitive) names before
@@ -162,8 +166,32 @@ struct ReplayState {
 
 impl ReplayState {
     fn build(exchange: &Exchange, overrides: &ReplayOverrides, body: Vec<u8>) -> Result<Self> {
+        let method = match overrides
+            .method
+            .as_deref()
+            .map(str::trim)
+            .filter(|method| !method.is_empty())
+        {
+            Some(method) => {
+                if !method.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || b"!#$%&'*+-.^_`|~".contains(&byte)
+                }) {
+                    bail!("invalid HTTP method {method:?}");
+                }
+                method.to_ascii_uppercase()
+            }
+            None => exchange.method.clone(),
+        };
+        let url = overrides
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .unwrap_or(&exchange.url)
+            .to_string();
         // Validate the URL before any network work.
-        split_url(&exchange.url)?;
+        split_url(&url)?;
 
         let mut headers = exchange.request_headers.clone();
         for name in &overrides.remove_headers {
@@ -176,8 +204,8 @@ impl ReplayState {
         headers.retain(|(name, _)| !HOP_BY_HOP.iter().any(|hop| name.eq_ignore_ascii_case(hop)));
 
         Ok(Self {
-            method: exchange.method.clone(),
-            url: exchange.url.clone(),
+            method,
+            url,
             headers,
             body,
             trailers: exchange.request_trailers.clone(),
@@ -769,6 +797,7 @@ mod tests {
             headers: vec![("X-Seed".to_string(), "overridden".to_string())],
             remove_headers: vec!["Accept".to_string()],
             body: Some(b"replay".to_vec()),
+            ..ReplayOverrides::default()
         };
         let outcome = replay(&store, "ex_replay", &overrides, Duration::from_secs(5))
             .await
@@ -794,6 +823,45 @@ mod tests {
         assert!(lower.contains("content-length: 6"));
         assert!(lower.contains("connection: close"));
         assert_eq!(sent_body, "replay");
+    }
+
+    #[tokio::test]
+    async fn overrides_method_and_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let origin = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let (head, _) = read_head(&mut stream).await.expect("head");
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await
+                .expect("response");
+            head
+        });
+
+        let store = temp_store("override-method-url");
+        let ex = exchange("http://127.0.0.1:1/old");
+        store.insert(&ex).expect("insert");
+        let overrides = ReplayOverrides {
+            method: Some("get".to_string()),
+            url: Some(format!("http://{addr}/new?q=1")),
+            ..ReplayOverrides::default()
+        };
+        let outcome = replay(&store, "ex_replay", &overrides, Duration::from_secs(5))
+            .await
+            .expect("replay")
+            .expect("exchange exists");
+        assert_eq!(outcome.request_method, "GET");
+        assert_eq!(outcome.request_url, format!("http://{addr}/new?q=1"));
+        assert_eq!(outcome.response.status, 200);
+
+        let head = origin.await.expect("origin");
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.starts_with("get /new?q=1 http/1.1\r\n"));
+        assert!(lower.contains(&format!("host: {addr}\r\n")));
+        assert!(!lower.contains("stale.example"));
     }
 
     #[derive(Debug)]

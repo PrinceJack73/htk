@@ -3,80 +3,18 @@ import { Plus, RotateCcw, X } from 'lucide-react';
 import type { ExchangeRow, Header } from '@shared/contract';
 import { ActionButton, SectionLabel } from './ui';
 import { ReplayBar } from './ReplayBar';
+import {
+  buildHeaderDraftOverrides,
+  countHeaderDraftChanges,
+  headerDraftKey,
+  seedHeaderDraft,
+  type HeaderDraftRow,
+  type HeaderReplayOverrides,
+} from '@/lib/replay-draft';
 import { cn } from '@/lib/utils';
 import { Switch } from '@/components/motion/switch';
 
-interface DraftRow {
-  id: string;
-  capturedName?: string;
-  capturedValue?: string;
-  name: string;
-  value: string;
-  enabled: boolean;
-}
-
-function seedDraft(headers: Header[]): DraftRow[] {
-  return headers.map((header, index) => ({
-    id: `captured-${index}-${header.name}`,
-    capturedName: header.name,
-    capturedValue: header.value,
-    name: header.name,
-    value: header.value,
-    enabled: true,
-  }));
-}
-
-function capturedKeyOf(headers: Header[]): string {
-  return headers.map((header) => `${header.name}\u0000${header.value}`).join('\u0001');
-}
-
-export interface HeaderReplayOverrides {
-  headers?: Header[];
-  removeHeaders?: string[];
-}
-
-function buildOverrides(row: ExchangeRow, rows: DraftRow[]): { headers?: Header[]; removeHeaders?: string[] } {
-  const capturedNames = new Set(row.requestHeaders.map((header) => header.name));
-  const keptCaptured = new Set(
-    rows.filter((draft) => draft.capturedName !== undefined).map((draft) => draft.capturedName!),
-  );
-  const removals: string[] = [];
-  for (const name of capturedNames) {
-    const draft = rows.find((item) => item.capturedName === name);
-    if (!draft || !draft.enabled) removals.push(name);
-  }
-  for (const draft of rows) {
-    if (draft.capturedName !== undefined && !keptCaptured.has(draft.capturedName) && !removals.includes(draft.capturedName)) {
-      removals.push(draft.capturedName);
-    }
-  }
-  const overrides: Header[] = [];
-  let changed = false;
-  for (const draft of rows) {
-    if (!draft.enabled) continue;
-    const name = draft.capturedName ?? draft.name.trim();
-    if (!name) continue;
-    if (draft.capturedName === undefined) changed = true;
-    else if (draft.value !== draft.capturedValue) changed = true;
-    overrides.push({ name, value: draft.value });
-  }
-  if (removals.length > 0) changed = true;
-  if (!changed) return {};
-  return { headers: overrides, removeHeaders: removals };
-}
-
-function countChanges(row: ExchangeRow, rows: DraftRow[]): number {
-  let count = 0;
-  for (const captured of row.requestHeaders) {
-    const draft = rows.find((item) => item.capturedName === captured.name);
-    if (!draft || !draft.enabled) count += 1;
-    else if (draft.value !== captured.value) count += 1;
-  }
-  for (const draft of rows) {
-    if (draft.capturedName === undefined && draft.enabled && (draft.name.trim() || draft.value)) count += 1;
-  }
-  return count;
-}
+export type { HeaderReplayOverrides } from '@/lib/replay-draft';
 
 function HeaderTable({ headers }: { headers: Header[] }) {
   if (headers.length === 0) {
@@ -119,16 +57,16 @@ export function HeadersTab({
   replayStatus: string | null;
   onReplay: (overrides: HeaderReplayOverrides) => Promise<void>;
 }) {
-  const [rows, setRows] = useState<DraftRow[]>(() => seedDraft(row.requestHeaders));
+  const [rows, setRows] = useState<HeaderDraftRow[]>(() => seedHeaderDraft(row.requestHeaders));
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
   const dirtyRef = useRef(false);
   const nextIdRef = useRef(0);
   const [focusNameId, setFocusNameId] = useState<string | null>(null);
-  const capturedKey = capturedKeyOf(row.requestHeaders);
+  const capturedKey = headerDraftKey(row.requestHeaders);
 
   useEffect(() => {
-    setRows(seedDraft(row.requestHeaders));
+    setRows(seedHeaderDraft(row.requestHeaders));
     dirtyRef.current = false;
     setFocusNameId(null);
     // Reseed when switching exchanges.
@@ -138,16 +76,16 @@ export function HeadersTab({
   useEffect(() => {
     // Live headers may arrive after the row is shown; re-seed only while clean.
     if (!dirtyRef.current) {
-      setRows(seedDraft(row.requestHeaders));
+      setRows(seedHeaderDraft(row.requestHeaders));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [capturedKey]);
 
-  const changes = countChanges(row, rows);
+  const changes = countHeaderDraftChanges(row, rows);
   const markDirty = () => {
     dirtyRef.current = true;
   };
-  const update = (id: string, patch: Partial<DraftRow>) => {
+  const update = (id: string, patch: Partial<HeaderDraftRow>) => {
     markDirty();
     setRows((current) => current.map((item) => (item.id === id ? { ...item, ...patch } : item)));
   };
@@ -155,10 +93,14 @@ export function HeadersTab({
     markDirty();
     setRows((current) => current.filter((item) => item.id !== id));
   };
-  const resetRow = (draft: DraftRow) => {
+  const resetRow = (draft: HeaderDraftRow) => {
     markDirty();
-    if (draft.capturedName !== undefined) {
-      update(draft.id, { value: draft.capturedValue ?? '', enabled: true });
+    if (draft.capturedIndex !== undefined) {
+      update(draft.id, {
+        name: draft.capturedName ?? '',
+        value: draft.capturedValue ?? '',
+        enabled: true,
+      });
     } else {
       update(draft.id, { name: '', value: '', enabled: true });
     }
@@ -173,7 +115,7 @@ export function HeadersTab({
     setFocusNameId(id);
   };
   const replay = async () => {
-    await onReplay(buildOverrides(row, rows));
+    await onReplay(buildHeaderDraftOverrides(row, rows));
   };
 
   return (
@@ -197,7 +139,7 @@ export function HeadersTab({
               kind="quiet"
               disabled={changes === 0}
               onClick={() => {
-                setRows(seedDraft(row.requestHeaders));
+                setRows(seedHeaderDraft(row.requestHeaders));
                 dirtyRef.current = false;
                 setFocusNameId(null);
               }}
@@ -216,8 +158,11 @@ export function HeadersTab({
             </div>
           ) : (
             rows.map((draft) => {
-              const isNew = draft.capturedName === undefined;
-              const edited = !isNew && draft.value !== (draft.capturedValue ?? '');
+              const isNew = draft.capturedIndex === undefined;
+              const edited =
+                !isNew &&
+                (draft.name.trim() !== (draft.capturedName ?? '') ||
+                  draft.value !== (draft.capturedValue ?? ''));
               return (
                 <div
                   key={draft.id}
@@ -234,23 +179,22 @@ export function HeadersTab({
                       ariaLabel={`Enable ${draft.capturedName ?? (draft.name || 'header')}`}
                     />
                   </span>
-                  {isNew ? (
-                    <input
-                      autoFocus={focusNameId === draft.id}
-                      value={draft.name}
-                      onChange={(event) => update(draft.id, { name: event.target.value })}
-                      placeholder="header name"
-                      spellCheck={false}
-                      className="h-7 border-l border-[var(--htk-hairline)] bg-transparent px-2 font-mono text-[11px] text-[var(--htk-info)] outline-none placeholder:text-[var(--htk-text-tertiary)] focus:bg-[var(--htk-raised)]"
-                    />
-                  ) : (
-                    <span
-                      className="truncate border-l border-[var(--htk-hairline)] px-2 font-mono text-[11px] text-[var(--htk-text-secondary)]"
-                      title={draft.capturedName}
-                    >
-                      {draft.capturedName}
-                    </span>
-                  )}
+                  <input
+                    autoFocus={focusNameId === draft.id}
+                    value={draft.name}
+                    onChange={(event) => update(draft.id, { name: event.target.value })}
+                    placeholder="header name"
+                    spellCheck={false}
+                    title={draft.capturedName}
+                    className={cn(
+                      'h-7 border-l border-[var(--htk-hairline)] bg-transparent px-2 font-mono text-[11px] outline-none placeholder:text-[var(--htk-text-tertiary)] focus:bg-[var(--htk-raised)]',
+                      isNew
+                        ? 'text-[var(--htk-info)]'
+                        : draft.name.trim() !== (draft.capturedName ?? '')
+                          ? 'text-[var(--htk-warn)]'
+                          : 'text-[var(--htk-info)]',
+                    )}
+                  />
                   <input
                     value={draft.value}
                     onChange={(event) => update(draft.id, { value: event.target.value })}

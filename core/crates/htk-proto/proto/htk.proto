@@ -598,6 +598,10 @@ message ReplayExchangeRequest {
   // Captured request headers to drop before overrides are applied, matched
   // case-insensitively by name.
   repeated string remove_headers = 5;
+  // Optional request method/URL overrides. Additive; empty keeps the stored
+  // request value.
+  optional string override_method = 6;
+  optional string override_url = 7;
 }
 
 // Result of a replay. Draft v1 change: this replaces the previous

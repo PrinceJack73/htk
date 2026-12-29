@@ -308,6 +308,8 @@ export interface AppInfo {
 
 export interface ReplayParams {
   exchangeId: string;
+  method?: string;
+  url?: string;
   headers?: Header[];
   removeHeaders?: string[];
   bodyBase64?: string;

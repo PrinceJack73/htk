@@ -822,6 +822,12 @@ export class HtkGrpcClient {
       })),
       removeHeaders: params.removeHeaders ?? [],
     };
+    if (params.method !== undefined) {
+      request.overrideMethod = params.method;
+    }
+    if (params.url !== undefined) {
+      request.overrideUrl = params.url;
+    }
     if (params.bodyBase64 !== undefined) {
       request.overrideBodyBytes = Buffer.from(params.bodyBase64, 'base64');
     }

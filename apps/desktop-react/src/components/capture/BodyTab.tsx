@@ -72,29 +72,27 @@ export function BodyTab({
   // Only decode for the binary-edit guard while actually editing; view mode
   // lets BodyViewer own the single decoded copy.
   const editBinary = useMemo(() => {
-    if (mode !== 'edit' || side !== 'response' || !base64) return false;
+    if (mode !== 'edit' || side !== 'request' || !base64) return false;
     return !isProbablyText(decodeBase64(base64));
   }, [mode, side, base64]);
 
   useEffect(() => {
-    if (mode !== 'edit' || side !== 'response') return;
-    const blobId = responseBlob?.blobId ?? null;
+    if (mode !== 'edit' || side !== 'request') return;
+    const blobId = requestBlob?.blobId ?? null;
     if (!blobId || !base64) return;
     if (editBlobRef.current === blobId) return;
     editBlobRef.current = blobId;
     const text = bytesToText(decodeBase64(base64));
     baselineRef.current = text;
     setEditedText(text);
-  }, [mode, side, base64, responseBlob?.blobId]);
+  }, [mode, side, base64, requestBlob?.blobId]);
 
   const editChanged =
     mode === 'edit' &&
     baselineRef.current !== null &&
     editedText !== baselineRef.current;
   const canOverrideBody =
-    editChanged &&
-    baselineRef.current !== null &&
-    (editedText.length > 0 || baselineRef.current.length === 0);
+    editChanged && baselineRef.current !== null && !editBinary;
 
   const replay = async () => {
     if (canOverrideBody) {
@@ -110,7 +108,7 @@ export function BodyTab({
 
   const selectSide = (next: Side) => {
     setSide(next);
-    if (next === 'request') setMode('view');
+    setMode('view');
   };
 
   const sideSizes: Record<Side, string> = {
@@ -151,7 +149,7 @@ export function BodyTab({
         </div>
       );
     }
-    if (side === 'response' && mode === 'edit') {
+    if (side === 'request' && mode === 'edit') {
       if (loading && !base64) {
         return (
           <div className="flex h-full items-center justify-center font-mono text-[12px] text-[var(--htk-text-tertiary)]">
@@ -160,23 +158,23 @@ export function BodyTab({
         );
       }
       if (!base64) {
-        return <EmptyState title="No response body to edit" detail="" />;
+        return <EmptyState title="No request body to edit" detail="" />;
       }
       return (
         <div className="flex h-full min-h-0 flex-col">
           {editBinary ? (
             <div className="shrink-0 border-b border-[var(--htk-hairline)] bg-[var(--htk-surface)] px-3 py-1.5 font-mono text-[10px] text-[var(--htk-warn)]">
-              This response looks binary; text edits are disabled. Replay resends the captured bytes.
+              This request body looks binary; text edits are disabled. Replay resends the captured bytes.
             </div>
           ) : null}
           <div className="min-h-0 flex-1">
             <CodeEditor
-              key={`${row.id}-${responseBlob?.blobId ?? 'body'}`}
+              key={`${row.id}-${requestBlob?.blobId ?? 'body'}`}
               value={editedText}
-              language={bodyLanguage(responseContentType, editedText)}
+              language={bodyLanguage(requestContentType, editedText)}
               onChange={setEditedText}
               readOnly={editBinary}
-              ariaLabel="Response body editor"
+              ariaLabel="Request body editor"
               className="h-full"
             />
           </div>
@@ -213,7 +211,7 @@ export function BodyTab({
         label={canOverrideBody ? 'Replay with edits' : 'Replay'}
         onReplay={() => void replay()}
         hint={
-          side === 'response' && mode === 'edit'
+          side === 'request' && mode === 'edit'
             ? editBinary
               ? 'binary (read-only)'
               : editChanged
@@ -231,7 +229,7 @@ export function BodyTab({
             { value: 'response', label: `Response${sideSizes.response ? ` ${sideSizes.response}` : ''}` },
           ]}
         />
-        {side === 'response' ? (
+        {side === 'request' ? (
           <div className="ml-auto flex items-center gap-1.5">
             {editChanged && !editBinary ? (
               <ActionButton
@@ -254,7 +252,7 @@ export function BodyTab({
           </div>
         ) : null}
       </div>
-      <div className={cn('min-h-0 flex-1', side === 'response' && mode === 'edit' ? 'flex flex-col' : '')}>
+      <div className={cn('min-h-0 flex-1', side === 'request' && mode === 'edit' ? 'flex flex-col' : '')}>
         {renderBody()}
       </div>
     </div>
