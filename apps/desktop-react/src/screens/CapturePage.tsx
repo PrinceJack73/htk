@@ -26,6 +26,7 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from '@/components/motion/context-menu';
+import { CaptureGroupRow } from '@/components/capture/CaptureGroupRow';
 import { CaptureRow } from '@/components/capture/CaptureRow';
 import { CaptureInspector, type CapturedApiDraft } from '@/components/capture/Inspector';
 import { SessionsDialog } from '@/components/capture/SessionsDialog';
@@ -71,6 +72,12 @@ import {
   steppedSelection,
   withJarCookieHeader,
 } from '@/lib/capture-request';
+import {
+  buildCaptureList,
+  captureDomainStats,
+  captureGroupDomain,
+  type CaptureDomainStats,
+} from '@/lib/capture-groups';
 import { parseProtoSchema, type ProtoSchema } from '@/lib/capture-proto';
 import {
   captureAnnotationForTarget,
@@ -135,6 +142,9 @@ export function CapturePage({
   const [jumpValue, setJumpValue] = useState('');
   const [jumpError, setJumpError] = useState<string | null>(null);
   const [pendingRevealId, setPendingRevealId] = useState<string | null>(null);
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
+  const [groupSeenCounts, setGroupSeenCounts] = useState<Map<string, number>>(() => new Map());
+  const [activityNow, setActivityNow] = useState(() => Date.now());
 
   const listRef = useRef<HTMLDivElement>(null);
   const rowMessageTimer = useRef<number | null>(null);
@@ -144,6 +154,7 @@ export function CapturePage({
   const filterRef = useRef(filter);
   filterRef.current = filter;
   const focusRefreshRef = useRef<Set<string>>(new Set());
+  const fullGroupStatsRef = useRef<Map<string, CaptureDomainStats>>(new Map());
 
   const blobCache = useBlobCache();
   const sharedNotes = useSharedNotes();
@@ -225,6 +236,11 @@ export function CapturePage({
     return () => window.clearTimeout(timer);
   }, [query, filter.method, filter.status, filter.host, workspace.search, workspace.clearSearch]);
 
+  useEffect(() => {
+    const timer = window.setInterval(() => setActivityNow(Date.now()), 10_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   const previousSessionRef = useRef<string | null>(null);
   useEffect(() => {
     if (previousSessionRef.current === activeSessionId) return;
@@ -235,6 +251,9 @@ export function CapturePage({
       setQuery('');
       setJumpValue('');
       setJumpError(null);
+      setExpandedGroups(new Set());
+      setGroupSeenCounts(new Map());
+      fullGroupStatsRef.current = new Map();
     }
   }, [activeSessionId]);
 
@@ -345,6 +364,71 @@ export function CapturePage({
     [workspace.rows, filter, query, workspace.searching, tagsOfRow],
   );
 
+  const listItems = useMemo(() => {
+    if (!workspace.searching) {
+      const stats = captureDomainStats(workspace.rows);
+      fullGroupStatsRef.current = stats;
+      return buildCaptureList(workspace.rows, filtered, {
+        expandedDomains: expandedGroups,
+        domainStats: stats,
+      });
+    }
+    // Server search replaces `rows` with only the matches. Keep the full-capture
+    // groups we saw before the search so a 1-2 match domain stays grouped.
+    const merged = new Map(fullGroupStatsRef.current);
+    for (const [domain, stats] of captureDomainStats(workspace.rows)) {
+      const existing = merged.get(domain);
+      if (!existing) {
+        merged.set(domain, stats);
+      } else if (stats.totalCount > existing.totalCount) {
+        merged.set(domain, {
+          domain,
+          totalCount: stats.totalCount,
+          errorCount: Math.max(existing.errorCount, stats.errorCount),
+          totalBytes: Math.max(existing.totalBytes, stats.totalBytes),
+          lastSeenAt: Math.max(existing.lastSeenAt, stats.lastSeenAt),
+        });
+      }
+    }
+    return buildCaptureList(workspace.rows, filtered, {
+      expandedDomains: expandedGroups,
+      domainStats: merged,
+    });
+  }, [workspace.rows, workspace.searching, filtered, expandedGroups]);
+
+  useEffect(() => {
+    setGroupSeenCounts((previous) => {
+      let next: Map<string, number> | null = null;
+      for (const item of listItems) {
+        if (item.kind !== 'group') continue;
+        const domain = item.group.domain;
+        const seen = previous.get(domain);
+        if (seen === undefined || expandedGroups.has(domain)) {
+          if (seen !== item.group.totalCount) {
+            if (!next) next = new Map(previous);
+            next.set(domain, item.group.totalCount);
+          }
+        }
+      }
+      return next ?? previous;
+    });
+  }, [listItems, expandedGroups]);
+
+  const toggleGroup = useCallback((domain: string, totalCount: number) => {
+    setExpandedGroups((previous) => {
+      const next = new Set(previous);
+      if (next.has(domain)) next.delete(domain);
+      else next.add(domain);
+      return next;
+    });
+    setGroupSeenCounts((previous) => {
+      if (previous.get(domain) === totalCount) return previous;
+      const next = new Map(previous);
+      next.set(domain, totalCount);
+      return next;
+    });
+  }, []);
+
   const selectedRow = useMemo(
     () => (selectedId ? workspace.rows.find((row) => row.id === selectedId) ?? null : null),
     [workspace.rows, selectedId],
@@ -410,22 +494,45 @@ export function CapturePage({
   // Virtualization + keyboard navigation + jump reveal
   // -------------------------------------------------------------------------
   const virtualizer = useVirtualizer({
-    count: filtered.length,
+    count: listItems.length,
     getScrollElement: () => listRef.current,
-    estimateSize: () => 28,
+    estimateSize: (index) => (listItems[index]?.kind === 'group' ? 32 : 28),
+    getItemKey: (index) => listItems[index]?.key ?? index,
     overscan: 16,
   });
+  const selectableRows = useMemo(
+    () => listItems.flatMap((item) => (item.kind === 'row' ? [item.row] : [])),
+    [listItems],
+  );
 
   useEffect(() => {
     if (!pendingRevealId) return;
-    const index = filtered.findIndex((row) => row.id === pendingRevealId);
+    const targetRow = workspace.rows.find((row) => row.id === pendingRevealId);
+    if (targetRow) {
+      const domain = captureGroupDomain(targetRow);
+      const groupItem = listItems.find(
+        (item) => item.kind === 'group' && item.group.domain === domain,
+      );
+      if (groupItem && !expandedGroups.has(domain)) {
+        setExpandedGroups((previous) => {
+          if (previous.has(domain)) return previous;
+          const next = new Set(previous);
+          next.add(domain);
+          return next;
+        });
+        return;
+      }
+    }
+    const index = listItems.findIndex(
+      (item) => item.kind === 'row' && item.row.id === pendingRevealId,
+    );
     if (index >= 0) {
       virtualizer.scrollToIndex(index, { align: 'center' });
       setPendingRevealId(null);
-    } else if (!workspace.rows.some((row) => row.id === pendingRevealId)) {
+    } else if (!targetRow) {
       setPendingRevealId(null);
     }
-  }, [pendingRevealId, filtered, workspace.rows, virtualizer]);
+  }, [pendingRevealId, listItems, expandedGroups, workspace.rows, virtualizer]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -447,18 +554,25 @@ export function CapturePage({
             ? -1
             : 0;
       if (!delta) return;
-      if (viewsOpen || sessionsOpen || filtered.length === 0) return;
+      if (viewsOpen || sessionsOpen || selectableRows.length === 0) return;
       event.preventDefault();
-      const currentIndex = filtered.findIndex((row) => row.id === selectedId);
-      const nextIndex = steppedSelection({ current: currentIndex, delta, count: filtered.length });
+      const currentIndex = selectableRows.findIndex((row) => row.id === selectedId);
+      const nextIndex = steppedSelection({
+        current: currentIndex,
+        delta,
+        count: selectableRows.length,
+      });
       if (nextIndex < 0) return;
-      const next = filtered[nextIndex];
+      const next = selectableRows[nextIndex];
       setSelectedId(next.id);
-      virtualizer.scrollToIndex(nextIndex, { align: 'auto' });
+      const itemIndex = listItems.findIndex(
+        (item) => item.kind === 'row' && item.row.id === next.id,
+      );
+      if (itemIndex >= 0) virtualizer.scrollToIndex(itemIndex, { align: 'auto' });
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [filtered, selectedId, viewsOpen, sessionsOpen, virtualizer]);
+  }, [listItems, selectableRows, selectedId, viewsOpen, sessionsOpen, virtualizer]);
 
   useEffect(
     () => () => {
@@ -666,6 +780,10 @@ export function CapturePage({
         : sessionState === 'closed'
           ? 'var(--htk-text-tertiary)'
           : 'var(--htk-info)';
+  const visibleGroupCount = listItems.reduce(
+    (count, item) => count + (item.kind === 'group' ? 1 : 0),
+    0,
+  );
 
   return (
     <div className="flex h-full min-h-0 min-w-0">
@@ -1028,18 +1146,35 @@ export function CapturePage({
           ) : (
             <div style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative' }}>
               {virtualizer.getVirtualItems().map((virtual) => {
-                const row = filtered[virtual.index];
+                const item = listItems[virtual.index];
+                if (!item) return null;
+                const position = {
+                  position: 'absolute' as const,
+                  top: 0,
+                  left: 0,
+                  width: '100%',
+                  transform: `translateY(${virtual.start}px)`,
+                };
+                if (item.kind === 'group') {
+                  const seen = groupSeenCounts.get(item.group.domain) ?? item.group.totalCount;
+                  const newCount = item.group.expanded
+                    ? 0
+                    : Math.max(0, item.group.totalCount - seen);
+                  return (
+                    <div key={virtual.key} style={position}>
+                      <CaptureGroupRow
+                        group={item.group}
+                        filtering={anyFilterActive || workspace.searchQuery !== null}
+                        newCount={newCount}
+                        nowMs={activityNow}
+                        onToggle={() => toggleGroup(item.group.domain, item.group.totalCount)}
+                      />
+                    </div>
+                  );
+                }
+                const row = item.row;
                 return (
-                  <div
-                    key={virtual.key}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      transform: `translateY(${virtual.start}px)`,
-                    }}
-                  >
+                  <div key={virtual.key} style={position}>
                     <ContextMenu>
                       <ContextMenuTrigger>
                         <CaptureRow
@@ -1100,6 +1235,11 @@ export function CapturePage({
           <span className="shrink-0">
             {filtered.length} / {workspace.rows.length} requests
           </span>
+          {visibleGroupCount > 0 ? (
+            <span className="shrink-0 text-[var(--htk-text-tertiary)]">
+              {visibleGroupCount} {visibleGroupCount === 1 ? 'site' : 'sites'}
+            </span>
+          ) : null}
           {workspace.sessionTotal > 0 ? (
             <span className="shrink-0 text-[var(--htk-text-tertiary)]">
               {workspace.sessionTotal} stored
