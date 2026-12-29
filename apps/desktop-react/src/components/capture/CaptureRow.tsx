@@ -28,6 +28,10 @@ function protocolHint(row: ExchangeRow): { label: string; color: string } | null
       color: 'var(--htk-info)',
     };
   }
+  if (row.httpVersion.toLowerCase() === 'tls') {
+    // Relayed unread: the phone app does not trust the HTK certificate.
+    return { label: 'TLS', color: 'var(--htk-warn)' };
+  }
   if (wsLike(row)) return { label: 'WS', color: 'var(--htk-info)' };
   const protocol = row.httpVersion.toLowerCase();
   if (protocol === 'h2' || protocol.startsWith('http/2')) return { label: 'H2', color: 'var(--htk-signal)' };

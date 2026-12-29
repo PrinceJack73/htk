@@ -19,6 +19,7 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.IOException
 import java.security.KeyStore
+import java.security.MessageDigest
 
 /**
  * Bridges the companion to Android:
@@ -242,26 +243,37 @@ class MainActivity : FlutterActivity() {
     }
 
     /**
-     * Writes `htk-companion-ca.crt` (DER) to Downloads so the user can pick it
-     * in Settings. Returns the user-visible path.
+     * Writes the CA (DER) to Downloads so the user can pick it in Settings.
+     * Returns the user-visible path.
+     *
+     * The name carries the certificate's fingerprint: after a reinstall Android
+     * does not let HTK replace its earlier export, and a leftover file of
+     * another desktop must not look like this one.
      */
     private fun exportCaToDownloads(pem: String): String {
         val der = pemToDer(pem)
         if (der.isEmpty()) throw IOException("The CA file is not a certificate.")
 
-        val name = "htk-companion-ca.crt"
+        val id = MessageDigest.getInstance("SHA-256").digest(der).take(4)
+            .joinToString("") { "%02x".format(it) }
+        val name = "htk-ca-$id.crt"
         val resolver = contentResolver
         val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
         // Remove earlier exports so the picker shows exactly one file.
         try {
             resolver.delete(
                 collection,
-                "${MediaStore.Downloads.DISPLAY_NAME} = ? AND " +
+                "(${MediaStore.Downloads.DISPLAY_NAME} = ? OR " +
+                    "${MediaStore.Downloads.DISPLAY_NAME} = ?) AND " +
                     "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?",
-                arrayOf(name, "${Environment.DIRECTORY_DOWNLOADS}%"),
+                arrayOf(
+                    name,
+                    "htk-companion-ca.crt",
+                    "${Environment.DIRECTORY_DOWNLOADS}%",
+                ),
             )
         } catch (_: Exception) {
-            // Best effort: a duplicate name is harmless, MediaStore renames it.
+            // Best effort: a duplicate holds the same certificate.
         }
 
         val values = ContentValues().apply {

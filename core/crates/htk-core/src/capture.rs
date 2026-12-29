@@ -541,6 +541,8 @@ pub struct CaptureBus {
     /// Live WebSocket tunnels the control plane may inject frames into. Shared
     /// by every clone of this bus, so the daemon and proxy see one registry.
     ws_tunnels: Arc<crate::ws_tunnel::WsTunnelRegistry>,
+    /// Phone tunnels and the apps on them that refuse the HTK certificate.
+    tls_passthrough: Arc<crate::tls_passthrough::TlsPassthrough>,
 }
 
 impl CaptureBus {
@@ -631,6 +633,7 @@ impl CaptureBus {
             body_writer: None,
             frame_limits,
             ws_tunnels: Arc::new(crate::ws_tunnel::WsTunnelRegistry::new()),
+            tls_passthrough: Arc::default(),
         }
     }
 
@@ -690,6 +693,11 @@ impl CaptureBus {
     /// frame composer and to inject frames.
     pub fn ws_tunnels(&self) -> Arc<crate::ws_tunnel::WsTunnelRegistry> {
         Arc::clone(&self.ws_tunnels)
+    }
+
+    /// Shared with the daemon, which registers phone tunnels here.
+    pub fn tls_passthrough(&self) -> Arc<crate::tls_passthrough::TlsPassthrough> {
+        Arc::clone(&self.tls_passthrough)
     }
 
     /// True while a session is recording (always true without a store).

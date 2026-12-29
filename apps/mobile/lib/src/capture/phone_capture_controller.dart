@@ -87,6 +87,7 @@ class PhoneCaptureController extends ChangeNotifier {
   String? _lastError;
   String? _notice;
   String? _caPath;
+  String? _caFileName;
   String? _caFingerprint;
   bool _initialized = false;
   bool _disposed = false;
@@ -105,6 +106,9 @@ class PhoneCaptureController extends ChangeNotifier {
   String? get lastError => _lastError;
   String? get notice => _notice;
   String? get caPath => _caPath;
+
+  /// Name of the certificate file saved to Downloads, once saved.
+  String? get caFileName => _caFileName;
   String? get caFingerprint => _caFingerprint;
   int? get proxyPort => _proxyPort;
   String get proxyAddress =>
@@ -305,6 +309,7 @@ class PhoneCaptureController extends ChangeNotifier {
       final result = await _platform.installCaCertificate(file.path);
       if (_disposed) return;
       if (result.manual) {
+        _caFileName = result.file?.split('/').last;
         _caState = CaptureCaState.manualInstall;
         _notice =
             'CA saved to ${result.file ?? 'Downloads'}. Settings is open: go '

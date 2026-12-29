@@ -104,15 +104,17 @@ is off; iOS shows “Android only for now”.
      (`KeyChain.createInstallIntent`). Choose **CA certificate**, accept the
      warning, and confirm.
    - **Android 11+:** apps are no longer allowed to start CA installation. The
-     app exports `htk-companion-ca.crt` to **Downloads** and opens Settings. Go
+     app exports `htk-ca-<fingerprint>.crt` to **Downloads** and opens Settings. Go
      to **Security & privacy → More security & privacy → Encryption &
      credentials → Install a certificate → CA certificate**, accept the
      warning, and pick the saved file. The same instructions are available in
      the app with **Android 11+ install steps**, and **Open Settings again**
      reopens Settings if you leave it before finishing.
 
-   Android stores it as a **user CA**, not a system CA. HTTPS pages show a
-   certificate warning until this is done.
+   Android stores it as a **user CA**, not a system CA. HTTPS cannot be read
+   until this is done. Most apps other than browsers ignore user CAs: after an
+   app rejects the CA, the desktop relays its connections to that host unread
+   for five minutes and lists them as `CONNECT` rows marked **TLS**.
 2. **Enable capture.** The app starts the local proxy on `127.0.0.1` and waits
    for it to listen, then starts the VPN. Android asks for VPN consent once.
 3. Use any app that honours the system HTTP proxy. Captured exchanges appear in

@@ -62,14 +62,14 @@ void main() {
     mock(
       (call) async => <String, Object?>{
         'manual': true,
-        'file': 'Download/htk-companion-ca.crt',
+        'file': 'Download/htk-ca-1a2b3c4d.crt',
       },
     );
 
     final result = await platform.installCaCertificate('/tmp/htk-ca.pem');
 
     expect(result.manual, isTrue);
-    expect(result.file, 'Download/htk-companion-ca.crt');
+    expect(result.file, 'Download/htk-ca-1a2b3c4d.crt');
   });
 
   test('parses the direct Android 10 installer result', () async {

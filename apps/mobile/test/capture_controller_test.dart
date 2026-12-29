@@ -321,7 +321,7 @@ void main() {
           FakeCapturePlatform(cachePath: directory.path, manualCaInstall: true)
             ..caInstallResult = const CaInstallResult(
               manual: true,
-              file: 'Download/htk-companion-ca.crt',
+              file: 'Download/htk-ca-1a2b3c4d.crt',
             );
       final controller = PhoneCaptureController(
         source: source,
@@ -336,7 +336,8 @@ void main() {
 
       expect(controller.manualCaInstall, isTrue);
       expect(controller.caState, CaptureCaState.manualInstall);
-      expect(controller.notice, contains('Download/htk-companion-ca.crt'));
+      expect(controller.notice, contains('Download/htk-ca-1a2b3c4d.crt'));
+      expect(controller.caFileName, 'htk-ca-1a2b3c4d.crt');
       expect(controller.notice, contains('Encryption & credentials'));
       expect(platform.installedPath, isNotNull);
 

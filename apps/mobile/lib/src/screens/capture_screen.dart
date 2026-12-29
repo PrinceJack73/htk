@@ -105,7 +105,8 @@ class CaptureScreen extends StatelessWidget {
                   '1. Security & privacy → More security & privacy\n'
                   '2. Encryption & credentials → Install a certificate\n'
                   '3. CA certificate → Install anyway\n'
-                  '4. Pick htk-companion-ca.crt from Downloads',
+                  '4. Pick ${capture.caFileName ?? 'the htk-ca file'} from '
+                  'Downloads',
                   style: HtkType.body.copyWith(color: c.textPrimary),
                 ),
                 const SizedBox(height: HtkSpace.x2),
@@ -223,6 +224,15 @@ class CaptureScreen extends StatelessWidget {
             busy: capture.phase == CapturePhase.starting,
             expand: true,
             onPressed: capture.canEnable ? capture.enable : null,
+          ),
+        if (capture.isActive && capture.caState != CaptureCaState.installed)
+          Padding(
+            padding: const EdgeInsets.only(top: HtkSpace.x3),
+            child: Text(
+              'HTTPS cannot be read yet: this phone does not trust the desktop '
+              'certificate. Install it below.',
+              style: HtkType.body.copyWith(color: c.warn),
+            ),
           ),
         const HtkSectionHeader(title: 'Certificate'),
         HtkPanel(
@@ -368,11 +378,11 @@ class CaptureScreen extends StatelessWidget {
               _bullet(
                 c,
                 Icons.push_pin_outlined,
-                'Pinned apps are not decrypted',
-                'Apps that pin certificates, disable user CAs, or require '
-                    'certificate transparency will reject the desktop CA. '
-                    'Their connection still shows up, but TLS contents cannot '
-                    'be read.',
+                'Most apps are not decrypted',
+                'Android apps ignore user certificates unless their developer '
+                    'allows them. Browsers such as Chrome and your own debug '
+                    'builds can be read. Other apps keep working, and their '
+                    'connections are listed without contents.',
               ),
               const SizedBox(height: HtkSpace.x3),
               _bullet(

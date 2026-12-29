@@ -29,10 +29,13 @@ void main() {
     expect(find.text('Enable phone capture'), findsOneWidget);
     expect(find.text('Install CA certificate'), findsOneWidget);
     expect(find.text('HOW CAPTURE WORKS'), findsOneWidget);
-    expect(
-      find.textContaining('Pinned apps are not decrypted'),
-      findsOneWidget,
-    );
+    expect(find.textContaining('Most apps are not decrypted'), findsOneWidget);
+    expect(find.textContaining('HTTPS cannot be read yet'), findsNothing);
+
+    await capture.enable();
+    await tester.pump();
+    expect(find.text('CAPTURING'), findsOneWidget);
+    expect(find.textContaining('HTTPS cannot be read yet'), findsOneWidget);
   });
 
   testWidgets('iOS shows Android only for now', (tester) async {
@@ -148,7 +151,7 @@ void main() {
         FakeCapturePlatform(cachePath: '/cache', manualCaInstall: true)
           ..caInstallResult = const CaInstallResult(
             manual: true,
-            file: 'Download/htk-companion-ca.crt',
+            file: 'Download/htk-ca-1a2b3c4d.crt',
           );
     final capture = PhoneCaptureController(
       source: FakeCaptureTunnelSource(),
@@ -168,10 +171,7 @@ void main() {
       find.textContaining('Android 11+ only installs CA certificates'),
       findsOneWidget,
     );
-    expect(
-      find.textContaining('Download/htk-companion-ca.crt'),
-      findsOneWidget,
-    );
+    expect(find.textContaining('Download/htk-ca-1a2b3c4d.crt'), findsOneWidget);
     expect(find.text('Save CA & open Settings again'), findsOneWidget);
     expect(find.text('Android 11+ install steps'), findsOneWidget);
     expect(find.text('Open Settings again'), findsOneWidget);

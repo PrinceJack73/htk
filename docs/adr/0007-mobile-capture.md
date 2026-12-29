@@ -123,11 +123,14 @@ tokens are never logged.
 **CA installation.** `GetCaCertificate` → Dart writes the PEM to the app cache.
 On Android 10 the app opens `KeyChain.createInstallIntent()` with
 `EXTRA_CERTIFICATE`/`EXTRA_NAME`. On Android 11+ the OS refuses app-initiated
-CA installs, so the app exports `htk-companion-ca.crt` to Downloads through
+CA installs, so the app exports `htk-ca-<fingerprint>.crt` to Downloads through
 `MediaStore` and opens Settings; the user finishes under Settings → Security →
 Encryption & credentials → Install a certificate. Android installs it as a
 **user CA**; the app reads `AndroidCAStore` to show whether this exact CA is installed. Apps that pin certificates
-or ignore user CAs are not decryptable, and proxy-only capture does not cover
+or ignore user CAs are not decryptable. When such an app rejects the CA over a
+phone tunnel, the desktop relays that app's later connections to the host end to
+end for five minutes (`tls_passthrough.rs`) so it stays online; `GetCaCertificate`
+resets this so decryption is retried after an install. Proxy-only capture does not cover
 QUIC/non-proxy-aware stacks.
 
 **Android 9 and older.** `VpnService.Builder.setHttpProxy()` is API 29+, so

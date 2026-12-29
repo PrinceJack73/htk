@@ -33,6 +33,7 @@ use crate::{
     rules::{MockWebSocket, Rule, RuleActions},
     sse::{is_event_stream, SseLimits},
     store::BlobRef,
+    tls_passthrough::{is_certificate_rejection, read_client_hello},
     upstream::{FramedReader, Upstream, UpstreamKey, UpstreamPool},
     ws::{CapturedFrame, FrameFlushPolicy, FrameObserver},
 };
@@ -388,6 +389,83 @@ async fn handle_raw_tunnel(
     Ok(())
 }
 
+/// CONNECT entry for a phone app whose TLS HTK could not read.
+fn undecrypted_exchange(
+    host: &str,
+    port: u16,
+    peer: SocketAddr,
+    note: &str,
+    status: u16,
+) -> Exchange {
+    Exchange {
+        id: format!(
+            "ex_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ),
+        started_at: chrono::Local::now()
+            .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
+            .to_string(),
+        duration_ms: 0,
+        tls: true,
+        method: "CONNECT".to_string(),
+        url: format!("https://{}/", host_authority(host, port, 443)),
+        status,
+        protocol: "tls".to_string(),
+        request_headers: vec![("x-htk-not-decrypted".to_string(), note.to_string())],
+        response_headers: Vec::new(),
+        request_trailers: Vec::new(),
+        trailers: Vec::new(),
+        request_body_bytes: 0,
+        response_body_bytes: 0,
+        client: peer.to_string(),
+        parent_exchange_id: None,
+        session_id: None,
+        request_body: None,
+        response_body: None,
+    }
+}
+
+/// Relay TLS end to end for an app that refuses the HTK certificate.
+async fn relay_undecrypted(
+    mut client: TcpStream,
+    client_hello: &[u8],
+    host: &str,
+    port: u16,
+    peer: SocketAddr,
+    config: &ProxyConfig,
+) -> Result<()> {
+    let started = Instant::now();
+    let mut exchange = undecrypted_exchange(
+        host,
+        port,
+        peer,
+        "This app does not trust the HTK certificate, so its traffic passes through unread.",
+        200,
+    );
+    let connected = tokio::time::timeout(config.timeout, TcpStream::connect((host, port))).await;
+    let mut upstream = match connected {
+        Ok(Ok(stream)) => stream,
+        failed => {
+            exchange.status = 502;
+            exchange.duration_ms = started.elapsed().as_millis() as u64;
+            config.capture.record(&exchange);
+            bail!("undecrypted relay to {host}:{port} failed: {failed:?}");
+        }
+    };
+    let _ = upstream.set_nodelay(true);
+    config.capture.record(&exchange);
+    upstream.write_all(client_hello).await?;
+    let relayed = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    if let Ok((sent, received)) = &relayed {
+        exchange.request_body_bytes = client_hello.len() + *sent as usize;
+        exchange.response_body_bytes = *received as usize;
+    }
+    exchange.duration_ms = started.elapsed().as_millis() as u64;
+    config.capture.record_update(&exchange);
+    relayed.context("undecrypted relay")?;
+    Ok(())
+}
+
 mod incoming {
     use super::*;
 
@@ -432,26 +510,68 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, config: Arc<ProxyConfig
         let acceptor = config
             .ca
             .acceptor_for_alpn(Some(&host), &[b"h2", b"http/1.1"])?;
-        let mut tls = acceptor
+        let passthrough = config.capture.tls_passthrough();
+        if passthrough.is_phone(&peer) {
+            let (hello, app) = read_client_hello(&mut stream, leftover).await?;
+            if app.is_some_and(|app| passthrough.is_rejected(&host, app)) {
+                return relay_undecrypted(stream, &hello, &host, port, peer, &config).await;
+            }
+            let (read, write) = stream.into_split();
+            let replayed = tokio::io::join(
+                AsyncReadExt::chain(std::io::Cursor::new(hello), read),
+                write,
+            );
+            let tls = match acceptor.accept(replayed).await {
+                Ok(tls) => tls,
+                Err(error) => {
+                    if let Some(app) = app.filter(|_| is_certificate_rejection(&error)) {
+                        passthrough.remember(&host, app);
+                        config.capture.record(&undecrypted_exchange(
+                            &host,
+                            port,
+                            peer,
+                            "This app rejected the HTK certificate. Its next connections pass through unread.",
+                            0,
+                        ));
+                    }
+                    return Err(error).context("TLS handshake with client failed");
+                }
+            };
+            return serve_tls(tls, peer, &config, (host, port)).await;
+        }
+        let tls = acceptor
             .accept(stream)
             .await
             .context("TLS handshake with client failed")?;
-        if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
-            return h2_server::serve(tls, peer, Arc::clone(&config), (host, port)).await;
-        }
-        let (inner_head, inner_leftover) = read_head(&mut tls).await?;
-        serve_connection(
-            &mut tls,
-            inner_head,
-            inner_leftover,
-            peer,
-            &config,
-            Some((host, port)),
-        )
-        .await
+        serve_tls(tls, peer, &config, (host, port)).await
     } else {
         serve_connection(&mut stream, head, leftover, peer, &config, None).await
     }
+}
+
+/// Serve a decrypted CONNECT tunnel with the protocol the client negotiated.
+async fn serve_tls<S>(
+    mut tls: tokio_rustls::server::TlsStream<S>,
+    peer: SocketAddr,
+    config: &Arc<ProxyConfig>,
+    (host, port): (String, u16),
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+        return h2_server::serve(tls, peer, Arc::clone(config), (host, port)).await;
+    }
+    let (inner_head, inner_leftover) = read_head(&mut tls).await?;
+    serve_connection(
+        &mut tls,
+        inner_head,
+        inner_leftover,
+        peer,
+        config,
+        Some((host, port)),
+    )
+    .await
 }
 
 /// One client connection; HTTP keep-alive means several requests may arrive.
@@ -1153,9 +1273,7 @@ where
         client.write_all(response_head.as_bytes()).await?;
         if return_exchange_id {
             client
-                .write_all(
-                    format!("\r\n{EXCHANGE_ID_HEADER}: {}\r\n\r\n", meta.id).as_bytes(),
-                )
+                .write_all(format!("\r\n{EXCHANGE_ID_HEADER}: {}\r\n\r\n", meta.id).as_bytes())
                 .await?;
         } else {
             client.write_all(b"\r\n\r\n").await?;
@@ -5298,6 +5416,106 @@ mod tests {
         assert!(second.payload_truncated);
         assert_eq!(second.payload_size, 4, "remaining exchange payload budget");
         assert!(second.payload_blob.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A phone app that ignores user CAs keeps working, and one that trusts
+    /// HTK on the same phone and host is still decrypted.
+    #[tokio::test]
+    async fn phone_apps_that_reject_the_ca_are_relayed_unread() {
+        crate::init_crypto();
+        let (config, capture, dir, store_dir) =
+            mqtt_test_config("passthrough", crate::ws::FrameLimits::default());
+        let origin_dir = dir.join("origin-ca");
+        let origin_ca = Arc::new(Ca::load_or_create(&origin_dir).expect("origin CA"));
+        let proxy_ca_file = dir.join("proxy-ca.pem");
+        std::fs::write(&proxy_ca_file, config.ca.ca_pem()).expect("proxy CA file");
+        capture.start_session("phone").expect("session");
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin bind");
+        let origin_port = origin.local_addr().expect("origin address").port();
+        let acceptor = origin_ca
+            .acceptor_for_alpn(Some("127.0.0.1"), &[])
+            .expect("acceptor");
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = origin.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(socket).await {
+                        let _ = tls.write_all(b"from the real server").await;
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+        let proxy = TcpListener::bind("127.0.0.1:0").await.expect("proxy bind");
+        let proxy_addr = proxy.local_addr().expect("proxy address");
+        tokio::spawn(async move {
+            while let Ok((socket, peer)) = proxy.accept().await {
+                let config = Arc::clone(&config);
+                tokio::spawn(async move { handle(socket, peer, config).await });
+            }
+        });
+
+        let connect = |roots: std::path::PathBuf, alpn: Vec<Vec<u8>>, phone: bool| {
+            let capture = capture.clone();
+            async move {
+                let mut socket = TcpStream::connect(proxy_addr).await.expect("connect");
+                let guard = phone.then(|| {
+                    let address = socket.local_addr().expect("client address");
+                    capture.tls_passthrough().register_phone(address)
+                });
+                let request = format!("CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\n\r\n");
+                socket.write_all(request.as_bytes()).await.expect("CONNECT");
+                read_head(&mut socket).await.expect("CONNECT reply");
+                let roots = crate::ca::load_certificates(&roots).expect("roots");
+                let mut tls = crate::ca::client_config_with_extra_roots(&roots).expect("client");
+                tls.alpn_protocols = alpn;
+                let name = ServerName::try_from("127.0.0.1").expect("name");
+                let result = TlsConnector::from(Arc::new(tls))
+                    .connect(name, socket)
+                    .await;
+                // Let the proxy see the alert before the tunnel is forgotten.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                result.map(|stream| (stream, guard))
+            }
+        };
+        let own_ca = origin_dir.join("ca.pem");
+
+        // Traffic that is not from a phone is never passed through.
+        for _ in 0..2 {
+            assert!(connect(own_ca.clone(), vec![], false).await.is_err());
+        }
+        // The first phone connection is rejected, the next reaches the server.
+        assert!(connect(own_ca.clone(), vec![], true).await.is_err());
+        let (mut tls, _guard) = connect(own_ca.clone(), vec![], true)
+            .await
+            .expect("relayed");
+        let mut body = Vec::new();
+        tls.read_to_end(&mut body).await.expect("relayed body");
+        assert_eq!(body, b"from the real server");
+        drop(tls);
+
+        // Another app on the same phone trusts HTK and is still decrypted.
+        let browser = vec![b"http/1.1".to_vec()];
+        assert!(connect(proxy_ca_file.clone(), browser, true).await.is_ok());
+        // After the certificate may have been installed, decryption is retried.
+        assert!(connect(proxy_ca_file.clone(), vec![], true).await.is_err());
+        capture.tls_passthrough().forget_rejections();
+        assert!(connect(proxy_ca_file, vec![], true).await.is_ok());
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        capture.flush().await;
+        let store = Store::open(&store_dir).expect("store");
+        let session = store.list_sessions(1).expect("sessions").remove(0);
+        let rows = store.session_exchanges(&session.id).expect("rows");
+        let mut statuses: Vec<_> = rows
+            .iter()
+            .filter(|row| row.protocol == "tls")
+            .map(|row| row.status)
+            .collect();
+        statuses.sort_unstable();
+        assert_eq!(statuses, [0, 200, 200], "rejection, relay, relay");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

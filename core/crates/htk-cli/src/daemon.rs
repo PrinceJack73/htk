@@ -191,10 +191,9 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         PairingSessions::new(),
     )
     .context("open companion pairing state")?;
-    let api_client = ApiClient::new(Arc::clone(&pool), upstream_tls.clone())
-        .with_cookie_jar(Arc::new(htk_core::CookieJar::open(
-            api_root.join("api-cookies.json"),
-        )));
+    let api_client = ApiClient::new(Arc::clone(&pool), upstream_tls.clone()).with_cookie_jar(
+        Arc::new(htk_core::CookieJar::open(api_root.join("api-cookies.json"))),
+    );
     let proxy_config = ProxyConfig {
         listen: config.proxy,
         ca,
@@ -513,7 +512,7 @@ fn tunnel_stream(
     mut incoming: tonic::Streaming<TunnelData>,
     upstream: TcpStream,
     idle_timeout: Duration,
-    permit: OwnedSemaphorePermit,
+    permit: impl Send + 'static,
 ) -> ReceiverStream<Result<TunnelData, Status>> {
     let (tx, rx) = mpsc::channel(TUNNEL_OUTGOING_QUEUE);
     let (mut tcp_read, mut tcp_write) = upstream.into_split();
@@ -2748,11 +2747,17 @@ impl CaptureService for Daemon {
         let upstream = TcpStream::connect(proxy).await.map_err(|error| {
             Status::unavailable(format!("connect to the local proxy failed: {error}"))
         })?;
+        // The proxy sees this socket's address as its client, which is how it
+        // knows the traffic comes from a phone.
+        let phone = upstream
+            .local_addr()
+            .map(|address| self.capture.tls_passthrough().register_phone(address))
+            .map_err(|error| Status::internal(format!("local proxy address: {error}")))?;
         let stream = tunnel_stream(
             request.into_inner(),
             upstream,
             self.tunnels.idle_timeout(),
-            permit,
+            (permit, phone),
         );
         Ok(Response::new(Box::pin(stream)))
     }
@@ -2782,6 +2787,9 @@ impl CaptureService for Daemon {
                 path.display()
             )));
         }
+        // The phone fetches this when it checks whether the certificate is
+        // installed, so apps that refused it before may accept it now.
+        self.capture.tls_passthrough().forget_rejections();
         // The trust anchor only: the private key lives beside it and is never
         // returned over any RPC.
         Ok(Response::new(CaCertificate {

@@ -22,6 +22,15 @@ All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.
   paired desktop's CA.
 - **The HTK icon returns to HTK** after installing the certificate; it used to
   reopen the Android Settings page.
+- **Apps keep working while capturing:** most Android apps ignore user-installed
+  certificates, so capture cut them off and the desktop showed nothing. The
+  desktop now passes their traffic through unread and lists it as **TLS**.
+  Browsers and debug builds are still decrypted.
+- **The right certificate file is easy to pick:** the saved file is named after
+  the certificate, so a leftover from another desktop or an earlier install is
+  no longer mistaken for it. The Capture tab also warns while capturing without
+  a trusted certificate.
+- **IPv6 is no longer blocked** for apps while the capture VPN is on.
 - **Fewer dropped connections while capturing:** the desktop accepted only 32
   tunnels per device while the phone opened up to 64. Both limits are now 64,
   and a refused tunnel answers `502` instead of closing without a response.

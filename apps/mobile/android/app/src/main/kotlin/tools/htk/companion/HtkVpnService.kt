@@ -10,6 +10,7 @@ import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.system.OsConstants
 import java.net.InetSocketAddress
 
 /**
@@ -108,6 +109,9 @@ class HtkVpnService : VpnService() {
             val builder = Builder()
                 .setSession("HTK Companion capture")
                 .addAddress("10.111.222.1", 32)
+                // Without this Android blocks IPv6 for every app while the VPN is
+                // up, because the VPN itself only has an IPv4 address.
+                .allowFamily(OsConstants.AF_INET6)
                 // Proxy-only: Android sends HTTP through this loopback proxy.
                 // No routes are added and the tun descriptor is never read.
                 .setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", requestedPort))

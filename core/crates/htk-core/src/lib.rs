@@ -27,6 +27,7 @@ pub mod replay;
 pub mod rules;
 pub mod sse;
 pub mod store;
+pub mod tls_passthrough;
 pub mod upstream;
 pub mod ws;
 pub mod ws_tunnel;
