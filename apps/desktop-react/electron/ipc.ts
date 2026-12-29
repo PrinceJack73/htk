@@ -29,7 +29,7 @@ import type {
   WebSocketSendParams,
 } from '../shared/contract';
 import type { WebContents } from 'electron';
-import type { DaemonSupervisor } from './daemon';
+import { resolveDaemonBinary, type DaemonSupervisor } from './daemon';
 import type { DesktopShell } from './desktop';
 import {
   openFileDialog,
@@ -169,6 +169,7 @@ export function registerIpc(ctx: IpcContext): void {
     node: process.versions.node,
     isPackaged: app.isPackaged,
     dataDirectory: dataDirectory(),
+    htkPath: resolveDaemonBinary(),
   }));
 
   ipcMain.handle('app:openExternal', (_event, url: string) =>

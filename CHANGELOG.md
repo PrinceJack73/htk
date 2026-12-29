@@ -5,6 +5,17 @@ All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.
 
 ## [Unreleased] — 2026-12-27
 
+### AI access (MCP)
+
+- **AI coding tools can use your collections:** Claude Code, Cursor and other
+  MCP clients can create collections, add or update requests, send them and run
+  their tests through `htk mcp`. Turn it on under **Settings > AI access**,
+  which also has the setup command to copy.
+- **Limited by default:** off until you turn it on, reaches only this computer
+  and hosts you approve, cannot delete anything and hides secrets.
+- **Open collections update by themselves** while AI access is on, and unsaved
+  edits are merged instead of overwriting what the AI tool saved.
+
 ### Mobile companion
 
 - **QR pairing:** the pair screen has **Scan QR code**, which reads the desktop's

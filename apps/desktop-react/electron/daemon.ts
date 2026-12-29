@@ -110,7 +110,7 @@ function daemonBinaryCandidates(): string[] {
   return Array.from(new Set(candidates));
 }
 
-function resolveDaemonBinary(): string | null {
+export function resolveDaemonBinary(): string | null {
   for (const candidate of daemonBinaryCandidates()) {
     try {
       if (fs.statSync(candidate).isFile()) return candidate;

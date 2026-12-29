@@ -40,15 +40,15 @@ pub use api_client::{
 pub use api_cookie::{CookieJar, MAX_COOKIES_PER_CONTEXT, MAX_COOKIE_BYTES};
 pub use api_runner::{
     render_json as render_run_json_report, render_junit as render_run_junit_report,
-    resolve_json_path as resolve_api_json_path, run_collection, send_request, AssertionResult,
-    ExtractionReport, IterationReport, JsonPathResolution, KeychainCommandRunner, KeychainError,
-    ReportCollection, ReportFormat, RequestReport, RunOptions, RunReport, RunnerError, SecretMode,
-    SecretOptions, SecurityKeychain, SendOptions, SentResponse, MAX_ASSERTIONS,
-    MAX_ASSERTION_JSON_BYTES,
+    resolve_json_path as resolve_api_json_path, run_collection, run_collection_requests,
+    send_request, split_api_url, AssertionResult, ExtractionReport, IterationReport,
+    JsonPathResolution, KeychainCommandRunner, KeychainError, ReportCollection, ReportFormat,
+    RequestReport, RunOptions, RunReport, RunResponse, RunnerError, SecretMode, SecretOptions,
+    SecurityKeychain, SendOptions, SentResponse, MAX_ASSERTIONS, MAX_ASSERTION_JSON_BYTES,
 };
 pub use api_store::{
-    redact_api_url, redact_request_document, ApiStore, ApiStoreError, CollectionDocument,
-    HistoryEntry, HistoryInsert, HistoryPage,
+    is_sensitive_name, redact_api_url, redact_request_document, ApiStore, ApiStoreError,
+    CollectionDocument, HistoryEntry, HistoryInsert, HistoryPage,
 };
 pub use bench::{run as run_bench, BenchConfig, BenchReport, Stats};
 pub use ca::Ca;

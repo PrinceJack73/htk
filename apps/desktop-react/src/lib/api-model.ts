@@ -3033,23 +3033,6 @@ export function withLiveVariables(
     : collection;
 }
 
-/**
- * Reloading (for example after a daemon restart) must not replace edits that
- * have not been saved yet.
- */
-export function preferUnsavedCollections(
-  remote: CollectionModel[],
-  local: CollectionModel[],
-  dirtyKeys: ReadonlySet<string>,
-): CollectionModel[] {
-  const unsaved = new Map(
-    local
-      .map((collection) => [collectionKey(collection), collection] as const)
-      .filter(([key]) => dirtyKeys.has(key)),
-  );
-  return remote.map((collection) => unsaved.get(collectionKey(collection)) ?? collection);
-}
-
 export function flattenRequests(collection: CollectionModel): RequestModel[] {
   const out: RequestModel[] = [];
   const walk = (items: ApiItemModel[]) => {

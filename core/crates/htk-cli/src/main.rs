@@ -17,6 +17,7 @@ use htk_core::{
 use tracing_subscriber::{fmt, EnvFilter};
 
 mod daemon;
+mod mcp;
 mod remote;
 mod settings;
 mod share_server;
@@ -444,6 +445,13 @@ out of shell history). Workspace notes persist on disk until removed.")]
         #[arg(long, default_value_t = 4 * 1024 * 1024)]
         max_bytes: usize,
     },
+    /// Let an AI coding tool work with your API collections (MCP server).
+    ///
+    /// The AI tool starts this itself and talks to it over stdin/stdout. Turn
+    /// it on first in the desktop app under Settings > AI access.
+    #[command(after_help = "Example:
+  claude mcp add htk -- htk mcp")]
+    Mcp,
 }
 
 #[derive(Subcommand)]
@@ -610,10 +618,13 @@ enum SystemProxyAction {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    init_tracing();
+    let cli = Cli::parse();
+    // For `htk mcp`, stdout carries only protocol messages.
+    if !matches!(cli.command, Command::Mcp) {
+        init_tracing();
+    }
     init_crypto();
 
-    let cli = Cli::parse();
     match cli.command {
         Command::Proxy {
             listen,
@@ -1101,6 +1112,7 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::Mcp => mcp::serve(api_root()).await,
         Command::Api { action } => match action {
             ApiAction::Run {
                 collection,

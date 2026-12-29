@@ -55,6 +55,14 @@ import {
 } from '@/lib/accent';
 import { cn } from '@/lib/utils';
 import { APP_VERSION } from '@/lib/app-version';
+import {
+  claudeCodeCommand,
+  loadMcpSettings,
+  mcpServersConfig,
+  parseAllowedHosts,
+  saveMcpSettings,
+  type McpSettings,
+} from '@/lib/mcp-settings';
 
 export { DevicesPage, SystemPage };
 
@@ -1248,6 +1256,8 @@ export function SettingsPage({
             </div>
           </SectionCard>
 
+          <AiAccessSection htkPath={info?.htkPath ?? null} />
+
           <PluginsSection />
 
           <RequestlyPackagesSection />
@@ -1426,6 +1436,107 @@ export function SettingsPage({
         </div>
       </div>
     </div>
+  );
+}
+
+function AiAccessSection({ htkPath }: { htkPath: string | null }) {
+  const [settings, setSettings] = useState<McpSettings | null>(null);
+  const [hosts, setHosts] = useState('');
+  const [status, setStatus] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    void loadMcpSettings().then((loaded) => {
+      setSettings(loaded);
+      setHosts(loaded.allowedHosts.join('\n'));
+    });
+  }, []);
+
+  const attempt = async (action: () => Promise<void>, done: string) => {
+    setError(null);
+    setStatus(null);
+    try {
+      await action();
+      setStatus(done);
+    } catch (err) {
+      setError(describeError(err));
+    }
+  };
+  const save = (next: McpSettings, done: string) =>
+    attempt(async () => {
+      await saveMcpSettings(next);
+      setSettings(next);
+    }, done);
+  const saveHosts = () => {
+    const parsed = parseAllowedHosts(hosts);
+    if (parsed.problem || !settings) {
+      setStatus(null);
+      setError(parsed.problem);
+      return;
+    }
+    setHosts(parsed.hosts.join('\n'));
+    void save({ ...settings, allowedHosts: parsed.hosts }, 'Approved hosts saved.');
+  };
+  const copy = (text: string) =>
+    attempt(() => navigator.clipboard.writeText(text), 'Copied.');
+
+  const program = htkPath ?? 'htk';
+  return (
+    <SectionCard
+      title="AI access (MCP)"
+      description="Let AI coding tools such as Claude Code or Cursor add requests to your collections, send them and run their tests. They cannot delete anything, and secrets are hidden from them."
+    >
+      <div className="p-3 pt-2">
+        <ToggleRow
+          label="Allow AI tools"
+          hint="Off by default; applies immediately"
+          checked={settings?.enabled ?? false}
+          onChange={(enabled) => {
+            if (settings) {
+              void save(
+                { ...settings, enabled },
+                enabled ? 'AI access is on.' : 'AI access is off.',
+              );
+            }
+          }}
+          disabled={!settings}
+        />
+        <Field
+          label="Approved hosts"
+          hint="One per line. This computer is always allowed; leave production out."
+          value={hosts}
+          onChange={(value) => {
+            setHosts(value);
+            setError(null);
+            setStatus(null);
+          }}
+          placeholder="staging.example.com"
+          disabled={!settings}
+          textarea
+        />
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <ActionButton onClick={saveHosts} disabled={!settings}>
+            Save hosts
+          </ActionButton>
+          <ActionButton variant="quiet" onClick={() => void copy(claudeCodeCommand(program))}>
+            <Copy size={12} /> Copy Claude Code command
+          </ActionButton>
+          <ActionButton variant="quiet" onClick={() => void copy(mcpServersConfig(program))}>
+            <Copy size={12} /> Copy config for other tools
+          </ActionButton>
+        </div>
+        {status ? (
+          <div role="status" className="mt-1.5 font-mono text-[11px] text-[var(--htk-signal)]">
+            {status}
+          </div>
+        ) : null}
+        {error ? (
+          <div role="alert" className="mt-1.5 font-mono text-[11px] text-[var(--htk-danger)]">
+            {error}
+          </div>
+        ) : null}
+      </div>
+    </SectionCard>
   );
 }
 

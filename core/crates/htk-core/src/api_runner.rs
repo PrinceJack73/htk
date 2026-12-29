@@ -372,6 +372,27 @@ pub async fn run_collection(
     client: &ApiClient,
     options: &RunOptions,
 ) -> Result<RunReport, RunnerError> {
+    run_collection_requests(client, options, &[])
+        .await
+        .map(|(report, _)| report)
+}
+
+/// What one request in a run got back, with known secret values scrubbed.
+#[derive(Debug, Clone)]
+pub struct RunResponse {
+    pub headers: Vec<(String, String)>,
+    /// `None` when the body is not UTF-8 text.
+    pub body: Option<String>,
+    pub body_bytes: usize,
+}
+
+/// [`run_collection`] limited to the request ids in `only` (empty runs all),
+/// also returning each response in the order the requests ran.
+pub async fn run_collection_requests(
+    client: &ApiClient,
+    options: &RunOptions,
+    only: &[String],
+) -> Result<(RunReport, Vec<Option<RunResponse>>), RunnerError> {
     let started = Instant::now();
     let mut warnings = Vec::new();
 
@@ -382,6 +403,17 @@ pub async fn run_collection(
             collection.name
         )));
     }
+    if !only.is_empty() {
+        collection
+            .requests
+            .retain(|request| only.contains(&request.id));
+        if collection.requests.is_empty() {
+            return Err(RunnerError::Config(
+                "none of the selected requests are in this collection".to_string(),
+            ));
+        }
+    }
+    let mut responses = Vec::new();
     validate_overrides(options)?;
 
     let mut environment = match &options.environment_path {
@@ -529,6 +561,16 @@ pub async fn run_collection(
             .await;
 
             run_scope.extend(outcome.extracted.clone());
+            // Values taken from a response (tokens, mostly) are later sent as
+            // credentials, so hide them here as well.
+            for value in outcome.extracted.values().filter(|value| value.len() >= 8) {
+                redactor.add(value);
+            }
+            responses.push(outcome.response.map(|response| RunResponse {
+                headers: response.headers,
+                body_bytes: response.body.len(),
+                body: String::from_utf8(response.body).ok(),
+            }));
             report.requests += 1;
             report.assertions += outcome.assertions.len();
             let failed_assertions = outcome
@@ -571,7 +613,15 @@ pub async fn run_collection(
     report.duration_ms = started.elapsed().as_millis() as u64;
     report.warnings = warnings;
     redactor.scrub_report(&mut report);
-    Ok(report)
+    for response in responses.iter_mut().flatten() {
+        for (_, value) in &mut response.headers {
+            *value = redactor.scrub(value);
+        }
+        if let Some(body) = &mut response.body {
+            *body = redactor.scrub(body);
+        }
+    }
+    Ok((report, responses))
 }
 
 /// One single-shot `htk api send`.
@@ -1528,7 +1578,7 @@ fn load_collection(
         id
     };
     let version = int_value(map.get("version"), 1);
-    if version > 2 {
+    if version > 3 {
         warnings.push(format!(
             "Collection version {version} is newer than this runner; \
              unknown fields were ignored."
@@ -2619,6 +2669,15 @@ fn json_scalar_text(value: &Value) -> String {
         Value::Null => "null".to_string(),
         other => other.to_string(),
     }
+}
+
+/// Split a URL from its decoded query rows, as a saved request stores them.
+pub fn split_api_url(url: &str) -> (String, Vec<(String, String)>) {
+    let (base, rows) = split_url_query(url);
+    (
+        base,
+        rows.into_iter().map(|row| (row.key, row.value)).collect(),
+    )
 }
 
 fn split_url_query(url: &str) -> (String, Vec<KeyValue>) {

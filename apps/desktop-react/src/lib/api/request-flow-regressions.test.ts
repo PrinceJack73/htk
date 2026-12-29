@@ -10,7 +10,6 @@ import {
   mergeUrlParams,
   newCollectionModel,
   parseCollection,
-  preferUnsavedCollections,
   requestFromHistoryDocument,
   requestUrlText,
   updateRequest,
@@ -23,6 +22,7 @@ import {
   saveEnvironment,
   saveGlobals,
 } from './environments';
+import { reconcileCollections } from './merge-collections';
 import { ScriptRuntimeVariables } from './scripts';
 
 function setup(patch: Partial<RequestModel> = {}) {
@@ -123,8 +123,9 @@ describe('unsaved collection edits', () => {
   it('survive a reload, while clean collections take the saved copy', () => {
     const local = { ...setup().collection, docId: 'col_1' };
     const remote = { ...setup().collection, docId: 'col_1' };
-    expect(preferUnsavedCollections([remote], [local], new Set(['col_1']))[0]).toBe(local);
-    expect(preferUnsavedCollections([remote], [local], new Set())[0]).toBe(remote);
+    const bases = new Map([['col_1', remote]]);
+    expect(reconcileCollections([remote], [local], new Set(['col_1']), bases)[0]).toBe(local);
+    expect(reconcileCollections([remote], [local], new Set(), bases)[0]).toBe(remote);
   });
 });
 

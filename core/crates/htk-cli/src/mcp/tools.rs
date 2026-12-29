@@ -1,0 +1,635 @@
+//! The tools an AI client can call.
+
+use std::{path::PathBuf, sync::Arc};
+
+use htk_core::{
+    is_sensitive_name, run_collection_requests, ApiClient, ApiStore, ApiStoreError,
+    CollectionDocument, CookieJar, RequestReport, RunOptions, RunResponse, UpstreamPool,
+};
+use serde_json::{json, Value};
+
+use super::{
+    access::{Access, OFF_MESSAGE},
+    collections::{self, text, MASK},
+};
+use crate::SecretsArg;
+
+/// Longest response body returned by `send_request` and per request in a run.
+const SEND_BODY_CHARS: usize = 20_000;
+const RUN_BODY_CHARS: usize = 2_000;
+const MAX_REQUEST_TIMEOUT_MS: u64 = 60_000;
+
+type ToolResult = Result<Value, String>;
+
+pub struct Tools {
+    root: PathBuf,
+    store: ApiStore,
+    pool: Arc<UpstreamPool>,
+    /// Kept apart from the user's own cookies, so the AI is never signed in
+    /// as them.
+    cookies: Arc<CookieJar>,
+    /// Two calls at once must not both create "the" missing collection.
+    creating: tokio::sync::Mutex<()>,
+}
+
+pub fn definitions() -> Value {
+    let collection = json!({"type": "string", "description": "Collection id or name."});
+    let environment = json!({"type": "string", "description": "Environment id or name from list_environments. Leave out to use only the collection's variables."});
+    let read = json!({"readOnlyHint": true, "openWorldHint": false});
+    let write = json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false});
+    let send = json!({"readOnlyHint": false, "destructiveHint": true, "openWorldHint": true});
+    let values = json!({"type": ["string", "number", "boolean", "null"]});
+    json!([
+        {
+            "name": "list_collections",
+            "title": "List API collections",
+            "description": "List the user's saved API collections.",
+            "inputSchema": {"type": "object", "additionalProperties": false},
+            "annotations": read,
+        },
+        {
+            "name": "get_collection",
+            "title": "Read an API collection",
+            "description": "Show a collection's variables and requests. Pass request to see one request in full, with its headers, body and tests. Secrets are shown as [redacted].",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "collection": collection,
+                    "request": {"type": "string", "description": "Request id or name."},
+                },
+                "required": ["collection"],
+                "additionalProperties": false,
+            },
+            "annotations": read,
+        },
+        {
+            "name": "list_environments",
+            "title": "List environments",
+            "description": "List the user's environments and the names of their variables. Values are not shown.",
+            "inputSchema": {"type": "object", "additionalProperties": false},
+            "annotations": read,
+        },
+        {
+            "name": "create_collection",
+            "title": "Create an API collection",
+            "description": "Create a collection. If one with this name exists it is reused, and only missing variables are added. Set a baseUrl variable so requests can use paths such as /users.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "variables": {"type": "object", "additionalProperties": values, "description": "For example {\"baseUrl\": \"http://localhost:3000\"}. Do not put secrets here."},
+                },
+                "required": ["name"],
+                "additionalProperties": false,
+            },
+            "annotations": write,
+        },
+        {
+            "name": "save_request",
+            "title": "Add or update an API request",
+            "description": "Save an endpoint in a collection. If the same method and path is already saved, that request is updated and only the fields you pass change; otherwise it is added. To save a second case for the same endpoint (such as a wrong password), pass separate_case: true and a different name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "collection": collection,
+                    "method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]},
+                    "url": {"type": "string", "description": "A path such as /users/{{userId}} (uses the baseUrl variable), or a full URL."},
+                    "name": {"type": "string"},
+                    "folder": {"type": "string", "description": "Folder for a new request, such as Users or Users/Admin. Created if missing."},
+                    "headers": {"type": "object", "additionalProperties": values, "description": "Merged by name; null removes one. For sign-in use a variable: {\"Authorization\": \"Bearer {{token}}\"}."},
+                    "params": {"type": "object", "additionalProperties": values, "description": "Query parameters, merged by name; null removes one."},
+                    "json_body": {"description": "JSON request body. null removes the body."},
+                    "text_body": {"type": ["string", "null"], "description": "Any other body. Set the Content-Type header too."},
+                    "tests": {
+                        "type": "array",
+                        "description": "Checks on the response, merged by name.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "type": {"type": "string", "enum": ["status", "duration", "header", "body", "contentType"]},
+                                "operator": {"type": "string", "enum": ["equals", "inRange", "oneOf", "lessThan", "atMost", "exists", "contains", "equalsJson", "jsonPathExists", "jsonPathEquals", "jsonPathContains"], "description": "status: equals, inRange (200-299 or 2xx), oneOf (200,201). duration in ms: lessThan, atMost. header: exists, equals, contains. body: contains, equalsJson, jsonPathExists, jsonPathEquals, jsonPathContains. contentType: contains."},
+                                "target": {"type": "string", "description": "Header name, or JSON path such as $.data.id."},
+                                "expected": {"description": "Expected value."},
+                            },
+                            "required": ["type", "operator"],
+                        },
+                    },
+                    "replace_tests": {"type": "boolean", "description": "Remove the saved tests first."},
+                    "extract": {
+                        "type": "array",
+                        "description": "Save response values as variables for later requests in the same run, such as a token from login.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "source": {"type": "string", "enum": ["json", "header", "status"]},
+                                "path": {"type": "string", "description": "JSON path or header name."},
+                            },
+                            "required": ["name"],
+                        },
+                    },
+                    "request_id": {"type": "string", "description": "Update this request instead of matching by method and path."},
+                    "separate_case": {"type": "boolean"},
+                },
+                "required": ["collection"],
+                "additionalProperties": false,
+            },
+            "annotations": write,
+        },
+        {
+            "name": "send_request",
+            "title": "Send one saved request",
+            "description": "Send one saved request for real, check its tests and return the response. Only this computer and hosts the user approved can be reached. If it needs a value extracted by another request (such as a login token), use run_collection with both.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "collection": collection,
+                    "request": {"type": "string", "description": "Request id or name."},
+                    "environment": environment,
+                },
+                "required": ["collection", "request"],
+                "additionalProperties": false,
+            },
+            "annotations": send,
+        },
+        {
+            "name": "run_collection",
+            "title": "Run a collection's tests",
+            "description": "Send a collection's requests for real, in saved order, and report which tests pass. Only this computer and hosts the user approved can be reached. Responses are included for failed requests.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "collection": collection,
+                    "requests": {"type": "array", "items": {"type": "string"}, "description": "Only these requests (ids or names). Leave out to run all."},
+                    "environment": environment,
+                    "stop_on_failure": {"type": "boolean"},
+                },
+                "required": ["collection"],
+                "additionalProperties": false,
+            },
+            "annotations": send,
+        },
+    ])
+}
+
+fn invalid(message: String) -> ApiStoreError {
+    ApiStoreError::InvalidArgument(message)
+}
+
+impl Tools {
+    pub fn open(root: PathBuf) -> anyhow::Result<Self> {
+        Ok(Self {
+            store: ApiStore::open(&root)?,
+            pool: Arc::new(UpstreamPool::default()),
+            cookies: Arc::new(CookieJar::open(root.join("mcp-cookies.json"))),
+            creating: tokio::sync::Mutex::new(()),
+            root,
+        })
+    }
+
+    /// `None` when there is no such tool.
+    pub async fn call(&self, name: &str, arguments: &Value) -> Option<ToolResult> {
+        let definitions = definitions();
+        let definition = definitions
+            .as_array()?
+            .iter()
+            .find(|tool| tool["name"] == name)?;
+        let access = Access::load(&self.root);
+        if !access.enabled {
+            return Some(Err(OFF_MESSAGE.to_string()));
+        }
+        // A misspelled field must not be dropped silently.
+        let known = definition["inputSchema"]["properties"].as_object();
+        let unknown = arguments
+            .as_object()?
+            .keys()
+            .find(|key| !known.is_some_and(|known| known.contains_key(*key)));
+        if let Some(key) = unknown {
+            return Some(Err(format!("{name} has no argument {key:?}")));
+        }
+        Some(match name {
+            "list_collections" => self.list_collections(),
+            "get_collection" => self.get_collection(arguments),
+            "list_environments" => self.list_environments(),
+            "create_collection" => self.create_collection(arguments).await,
+            "save_request" => self.save_request(arguments),
+            "send_request" => self.run(arguments, access, true).await,
+            "run_collection" => self.run(arguments, access, false).await,
+            _ => return None,
+        })
+    }
+
+    fn stored(&self) -> Result<Vec<CollectionDocument>, String> {
+        self.store
+            .list_collections()
+            .map_err(|error| error.to_string())
+    }
+
+    fn collection(&self, arguments: &Value) -> Result<(CollectionDocument, Value), String> {
+        let wanted = text(arguments, "collection").trim();
+        if wanted.is_empty() {
+            return Err("collection is required".into());
+        }
+        let stored = self.stored()?;
+        let by_id = stored.iter().find(|collection| collection.id == wanted);
+        let found = match by_id {
+            Some(collection) => collection,
+            None => {
+                let named: Vec<_> = stored
+                    .iter()
+                    .filter(|collection| collection.name.trim().eq_ignore_ascii_case(wanted))
+                    .collect();
+                match named.as_slice() {
+                    [collection] => *collection,
+                    [] => {
+                        return Err(format!(
+                            "No collection {wanted:?}. Use list_collections, or create_collection \
+                             to make it."
+                        ))
+                    }
+                    several => {
+                        return Err(format!(
+                            "Several collections are named {wanted:?}; use an id: {}",
+                            several
+                                .iter()
+                                .map(|collection| collection.id.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ))
+                    }
+                }
+            }
+        };
+        let document = serde_json::from_str(&found.document).map_err(|error| error.to_string())?;
+        Ok((found.clone(), document))
+    }
+
+    fn list_collections(&self) -> ToolResult {
+        let collections: Vec<Value> = self
+            .stored()?
+            .iter()
+            .map(|collection| {
+                let document: Value =
+                    serde_json::from_str(&collection.document).unwrap_or_default();
+                json!({
+                    "id": collection.id,
+                    "name": collection.name,
+                    "requests": collections::requests(&document).len(),
+                })
+            })
+            .collect();
+        Ok(json!({ "collections": collections }))
+    }
+
+    fn get_collection(&self, arguments: &Value) -> ToolResult {
+        let (collection, document) = self.collection(arguments)?;
+        let request = text(arguments, "request");
+        if !request.is_empty() {
+            let id = collections::find_request(&document, request)?;
+            return Ok(collections::details(&document, &id));
+        }
+        let mut outline = collections::outline(&document);
+        outline["id"] = json!(collection.id);
+        outline["name"] = json!(collection.name);
+        Ok(outline)
+    }
+
+    /// `(id, name, variable names, path)` of every environment.
+    fn environments(&self) -> Vec<(String, String, Vec<String>, PathBuf)> {
+        let Ok(entries) = std::fs::read_dir(self.root.join("api-environments")) else {
+            return Vec::new();
+        };
+        let mut environments: Vec<_> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .filter_map(|path| {
+                let value: Value =
+                    serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+                let id = path.file_stem()?.to_str()?.to_string();
+                let names = value["variables"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|row| match text(row, "key") {
+                        "" => text(row, "name").to_string(),
+                        key => key.to_string(),
+                    })
+                    .collect();
+                Some((id, text(&value, "name").to_string(), names, path))
+            })
+            .collect();
+        environments.sort();
+        environments
+    }
+
+    fn list_environments(&self) -> ToolResult {
+        let environments: Vec<Value> = self
+            .environments()
+            .into_iter()
+            .map(|(id, name, variables, _)| json!({"id": id, "name": name, "variables": variables}))
+            .collect();
+        Ok(json!({ "environments": environments }))
+    }
+
+    async fn create_collection(&self, arguments: &Value) -> ToolResult {
+        let name = text(arguments, "name").trim();
+        if name.is_empty() {
+            return Err("name is required".into());
+        }
+        let _creating = self.creating.lock().await;
+        let variables = arguments.get("variables");
+        let existing = self
+            .stored()?
+            .into_iter()
+            .find(|collection| collection.name.trim().eq_ignore_ascii_case(name));
+        if let Some(existing) = existing {
+            let mut preview =
+                serde_json::from_str(&existing.document).map_err(|error| error.to_string())?;
+            let mut added = collections::add_variables(&mut preview, variables)?;
+            if !added.is_empty() {
+                added = self
+                    .store
+                    .update_collection(&existing.id, |document| {
+                        collections::add_variables(document, variables).map_err(invalid)
+                    })
+                    .map_err(|error| error.to_string())?
+                    .1;
+            }
+            return Ok(json!({
+                "action": "already existed",
+                "id": existing.id,
+                "name": existing.name,
+                "variables_added": added,
+            }));
+        }
+        let mut document = json!({
+            "version": 3,
+            "id": collections::new_id("col"),
+            "name": name,
+            "variables": [],
+            "auth": {"type": "none"},
+            "items": [],
+        });
+        let added = collections::add_variables(&mut document, variables)?;
+        let saved = self
+            .store
+            .save_collection(CollectionDocument {
+                id: String::new(),
+                name: name.to_string(),
+                document: document.to_string(),
+                updated_at_unix_ms: 0,
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(json!({
+            "action": "created", "id": saved.id, "name": saved.name, "variables_added": added,
+        }))
+    }
+
+    fn save_request(&self, arguments: &Value) -> ToolResult {
+        let (collection, _) = self.collection(arguments)?;
+        let (_, (request, id, created)) = self
+            .store
+            .update_collection(&collection.id, |document| {
+                let (id, created) =
+                    collections::save_request(document, arguments).map_err(invalid)?;
+                Ok((collections::details(document, &id), id, created))
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(json!({
+            "action": if created { "added" } else { "updated" },
+            "collection": collection.name,
+            "request_id": id,
+            "request": request,
+        }))
+    }
+
+    async fn run(&self, arguments: &Value, access: Access, single: bool) -> ToolResult {
+        let (collection, document) = self.collection(arguments)?;
+        let mut only = Vec::new();
+        if single {
+            only.push(collections::find_request(
+                &document,
+                text(arguments, "request"),
+            )?);
+        } else if let Some(requests) = arguments.get("requests") {
+            for request in requests.as_array().ok_or("requests must be a list")? {
+                let request = request.as_str().ok_or("requests must be ids or names")?;
+                only.push(collections::find_request(&document, request)?);
+            }
+        }
+        let environment_path = match text(arguments, "environment").trim() {
+            "" => None,
+            wanted => Some(
+                self.environments()
+                    .into_iter()
+                    .find(|(id, name, _, _)| id == wanted || name.eq_ignore_ascii_case(wanted))
+                    .ok_or_else(|| {
+                        format!("No environment {wanted:?}. Use list_environments to see them.")
+                    })?
+                    .3,
+            ),
+        };
+        let scripted = collections::requests(&document)
+            .iter()
+            .filter(|(_, request)| {
+                only.is_empty() || only.iter().any(|id| id == text(request, "id"))
+            })
+            .any(|(_, request)| {
+                ["preRequest", "postResponse"]
+                    .iter()
+                    .any(|phase| !text(&request["scripts"], phase).trim().is_empty())
+            });
+
+        let globals = self.root.join("api-globals.json");
+        let options = RunOptions {
+            collection_path: self
+                .store
+                .collections_dir()
+                .join(format!("{}.json", collection.id)),
+            environment_path,
+            globals_path: globals.is_file().then_some(globals),
+            iterations: None,
+            data_path: None,
+            fail_fast: arguments.get("stop_on_failure") == Some(&json!(true)),
+            timeout_ms: single.then_some(MAX_REQUEST_TIMEOUT_MS),
+            http_version: None,
+            secrets: crate::secret_options(SecretsArg::Auto, None)?,
+        };
+        let client = ApiClient::new(Arc::clone(&self.pool), None)
+            .with_cookie_jar(Arc::clone(&self.cookies))
+            .with_host_policy(Arc::new(move |host, port| access.check(host, port)));
+        let (report, responses) = run_collection_requests(&client, &options, &only)
+            .await
+            .map_err(|error| error.to_string())?;
+
+        let requests: Vec<Value> = report
+            .iterations
+            .iter()
+            .flat_map(|iteration| &iteration.requests)
+            .zip(&responses)
+            .map(|(request, response)| request_result(request, response.as_ref(), single))
+            .collect();
+        let mut warnings: Vec<String> = report
+            .warnings
+            .iter()
+            .chain(
+                report
+                    .iterations
+                    .iter()
+                    .flat_map(|iteration| &iteration.requests)
+                    .flat_map(|request| &request.warnings),
+            )
+            .map(|warning| mask_tokens(warning))
+            .collect();
+        warnings.sort();
+        warnings.dedup();
+        if scripted {
+            warnings.push(
+                "Some of these requests have scripts. Scripts only run inside the HTK app, so \
+                 results here can differ."
+                    .into(),
+            );
+        }
+        let mut result = if single {
+            requests.into_iter().next().unwrap_or_default()
+        } else {
+            json!({
+                "passed": report.is_success(),
+                "requests_run": report.requests,
+                "checks_passed": report.passed,
+                "checks_failed": report.failed,
+                "requests": requests,
+            })
+        };
+        if !warnings.is_empty() {
+            result["warnings"] = json!(warnings);
+        }
+        Ok(result)
+    }
+}
+
+fn request_result(request: &RequestReport, response: Option<&RunResponse>, single: bool) -> Value {
+    let failed_tests: Vec<Value> = request
+        .assertions
+        .iter()
+        .filter(|test| !test.passed)
+        .map(|test| {
+            // The text quotes the value that was found.
+            if is_sensitive_name(&test.description) || is_sensitive_name(&test.name) {
+                json!({"name": test.name, "result": "failed (value hidden)"})
+            } else {
+                json!({"name": test.name, "result": mask_tokens(&test.description)})
+            }
+        })
+        .collect();
+    let mut result = json!({
+        "name": request.name,
+        "method": request.method,
+        "url": mask_tokens(&request.url),
+        "status": request.status,
+        "duration_ms": request.duration_ms,
+        "passed": request.passed,
+        "tests": request.assertions.len(),
+        "failed_tests": failed_tests,
+    });
+    if let Some(error) = &request.error {
+        result["error"] = json!(mask_tokens(error));
+    }
+    if let Some(response) = response.filter(|_| single || !request.passed) {
+        let limit = if single {
+            SEND_BODY_CHARS
+        } else {
+            RUN_BODY_CHARS
+        };
+        if single {
+            result["response_headers"] = response
+                .headers
+                .iter()
+                .map(|(name, value)| {
+                    let value = if is_sensitive_name(name) {
+                        MASK.to_string()
+                    } else {
+                        mask_tokens(value)
+                    };
+                    json!(format!("{name}: {value}"))
+                })
+                .collect();
+        }
+        match &response.body {
+            Some(body) => {
+                let body = mask_body(body);
+                let cut: String = body.chars().take(limit).collect();
+                if cut.len() < body.len() {
+                    result["response_body_cut_short"] = json!(true);
+                }
+                result["response_body"] = json!(cut);
+            }
+            None => {
+                result["response_body"] = json!(format!("(binary, {} bytes)", response.body_bytes));
+            }
+        }
+    }
+    result
+}
+
+/// Hide values under secret-looking keys in JSON, and tokens anywhere.
+pub fn mask_body(body: &str) -> String {
+    fn walk(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, entry) in map {
+                    let variable = entry
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("{{") && text.ends_with("}}"));
+                    if is_sensitive_name(key) && !entry.is_object() && !entry.is_array() {
+                        if !variable && !entry.is_null() {
+                            *entry = json!(MASK);
+                        }
+                    } else {
+                        walk(entry);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(walk),
+            _ => {}
+        }
+    }
+    match serde_json::from_str::<Value>(body) {
+        Ok(mut value) if value.is_object() || value.is_array() => {
+            walk(&mut value);
+            mask_tokens(&serde_json::to_string_pretty(&value).unwrap_or_default())
+        }
+        // A form body reads like a query string.
+        _ if body.contains('=') && !body.contains(char::is_whitespace) => {
+            mask_tokens(&htk_core::redact_api_url(&format!("?{body}"))[1..])
+        }
+        _ => mask_tokens(body),
+    }
+}
+
+/// Hide JSON Web Tokens, whatever surrounds them.
+pub fn mask_tokens(value: &str) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find("eyJ") {
+        let end = rest[start..]
+            .find(|c| !word(c))
+            .map_or(rest.len(), |length| start + length);
+        let token = &rest[start..end];
+        out.push_str(&rest[..start]);
+        out.push_str(if token.matches('.').count() >= 2 {
+            MASK
+        } else {
+            token
+        });
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}

@@ -28,7 +28,6 @@ import {
   splitUrlQuery,
   applySavedIdentity,
   collectionKey,
-  preferUnsavedCollections,
   withLiveVariables,
   updateItemMeta,
   updateRequest,
@@ -165,6 +164,8 @@ import {
   resolveRequestlyScriptModules,
 } from './api/requestly-package-bridge';
 import { buildGrpcurlCommand } from './api/snippets';
+import { loadMcpSettings } from './mcp-settings';
+import { mergeCollections, reconcileCollections } from './api/merge-collections';
 import { detectApiImportFormat, type ApiImportFormat } from './api/importers/detect';
 import {
   encodePostmanEnvironment,
@@ -549,6 +550,8 @@ export function useApiWorkspace(connected: boolean) {
   const connectedRef = useRef(connected);
   connectedRef.current = connected;
   const savedCollectionKeysRef = useRef<Set<string>>(new Set());
+  /** Each collection as last read or saved: the common version for a merge. */
+  const collectionBasesRef = useRef<Map<string, CollectionModel>>(new Map());
   const sessionSecretsRef = useRef<Set<string>>(new Set());
   const oauthProviderRef = useRef<OAuth2TokenProvider | null>(null);
   if (!oauthProviderRef.current) oauthProviderRef.current = new OAuth2TokenProvider();
@@ -972,11 +975,20 @@ export function useApiWorkspace(connected: boolean) {
           document: await restoreAuthSecrets(doc.document, doc.name, warnings),
         })),
       );
-      const parsed = preferUnsavedCollections(
-        restored.map((doc) => parseCollection(doc, warnings)),
+      const stored = restored.map((doc) => parseCollection(doc, warnings));
+      const parsed = reconcileCollections(
+        stored,
         collectionsRef.current,
         dirtyRef.current,
+        collectionBasesRef.current,
       );
+      for (const collection of stored) {
+        const key = collectionKey(collection);
+        const known = collectionBasesRef.current.get(key);
+        if (!known || known.updatedAtUnixMs <= collection.updatedAtUnixMs) {
+          collectionBasesRef.current.set(key, collection);
+        }
+      }
       const remoteKeys = new Set(parsed.map(collectionKey));
       savedCollectionKeysRef.current = new Set(remoteKeys);
       const localOnly = collectionsRef.current.filter(
@@ -1011,6 +1023,37 @@ export function useApiWorkspace(connected: boolean) {
   useEffect(() => {
     if (!connected) return;
     void loadCollections();
+  }, [connected, loadCollections]);
+
+  // An AI tool (`htk mcp`) saves collections from outside this window.
+  useEffect(() => {
+    if (!connected) return;
+    let stopped = false;
+    let checking = false;
+    const check = async () => {
+      if (checking || document.hidden) return;
+      checking = true;
+      try {
+        if (!(await loadMcpSettings()).enabled) return;
+        const docs = await window.htk.api.listCollections();
+        const changed = docs.some(
+          (doc) =>
+            (collectionBasesRef.current.get(doc.id)?.updatedAtUnixMs ?? 0) < doc.updatedAtUnixMs,
+        );
+        if (changed && !stopped) await loadCollections();
+      } catch {
+        // The connection state is shown elsewhere; the next check tries again.
+      } finally {
+        checking = false;
+      }
+    };
+    const timer = window.setInterval(() => void check(), 3000);
+    window.addEventListener('focus', check);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', check);
+    };
   }, [connected, loadCollections]);
 
   // Closing, quitting or reloading would lose these; the shell asks first.
@@ -1128,8 +1171,33 @@ export function useApiWorkspace(connected: boolean) {
 
   const saveQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const persistCollectionInternal = useCallback(
-    (collection: CollectionModel): Promise<CollectionModel> => {
+    (submitted: CollectionModel): Promise<CollectionModel> => {
       const save = async () => {
+        let collection = submitted;
+        const base = collectionBasesRef.current.get(collection.docId);
+        if (collection.docId && base) {
+          const doc = (await window.htk.api.listCollections()).find(
+            (item) => item.id === submitted.docId,
+          );
+          if (doc && doc.updatedAtUnixMs > base.updatedAtUnixMs) {
+            // Changed outside this window since it was read: keep both sides.
+            const remote = parseCollection({
+              ...doc,
+              document: await restoreAuthSecrets(doc.document, doc.name, []),
+            });
+            const merged = mergeCollections(base, submitted, remote);
+            collection = merged;
+            collectionBasesRef.current.set(submitted.docId, remote);
+            commitCollections((prev) =>
+              prev.map((item) => {
+                if (item === submitted) return merged;
+                return item.docId === submitted.docId
+                  ? mergeCollections(base, item, remote)
+                  : item;
+              }),
+            );
+          }
+        }
         const document = collectionToDocument(collection);
         // Passwords, tokens and keys go to the secret store, not the file.
         const secured = await protectAuthSecrets(document.document);
@@ -1152,6 +1220,7 @@ export function useApiWorkspace(connected: boolean) {
         const updated = identify(collection);
         const newKey = collectionKey(updated);
         savedCollectionKeysRef.current.add(newKey);
+        collectionBasesRef.current.set(newKey, updated);
         commitCollections((prev) =>
           prev.map((item) => {
             if (collectionKey(item) !== oldKey) return item;

@@ -52,7 +52,7 @@ pub struct CollectionDocument {
 }
 
 /// Header/query/auth names whose values must never reach API history.
-pub(crate) fn is_sensitive_name(name: &str) -> bool {
+pub fn is_sensitive_name(name: &str) -> bool {
     let name = name.trim().to_ascii_lowercase();
     if matches!(
         name.as_str(),
@@ -502,6 +502,41 @@ impl ApiStore {
         &self,
         collection: CollectionDocument,
     ) -> Result<CollectionDocument, ApiStoreError> {
+        let _lock = self.lock_collections()?;
+        self.save_collection_locked(collection)
+    }
+
+    /// Change the stored collection `id` in place. The desktop service and
+    /// `htk mcp` are separate processes, so the read and the write happen under
+    /// one file lock. An error from `edit` leaves the file untouched.
+    pub fn update_collection<T>(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut serde_json::Value) -> Result<T, ApiStoreError>,
+    ) -> Result<(CollectionDocument, T), ApiStoreError> {
+        let _lock = self.lock_collections()?;
+        let mut stored = self
+            .list_collections()?
+            .into_iter()
+            .find(|collection| collection.id == id)
+            .ok_or_else(|| ApiStoreError::NotFound(format!("unknown collection {id}")))?;
+        let mut document: serde_json::Value = serde_json::from_str(&stored.document)?;
+        let result = edit(&mut document)?;
+        stored.document = document.to_string();
+        Ok((self.save_collection_locked(stored)?, result))
+    }
+
+    /// Held until the returned file is dropped.
+    fn lock_collections(&self) -> Result<File, ApiStoreError> {
+        let file = File::create(self.collections_dir.join(".lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn save_collection_locked(
+        &self,
+        collection: CollectionDocument,
+    ) -> Result<CollectionDocument, ApiStoreError> {
         let parsed: serde_json::Value =
             serde_json::from_str(&collection.document).map_err(|error| {
                 ApiStoreError::InvalidArgument(format!(
@@ -537,7 +572,8 @@ impl ApiStore {
             id: id.clone(),
             name,
             document: collection.document,
-            updated_at_unix_ms: now_ms(),
+            // Always moves forward, so a reader can tell two quick saves apart.
+            updated_at_unix_ms: now_ms().max(collection.updated_at_unix_ms.saturating_add(1)),
         };
         let bytes = serde_json::to_vec_pretty(&saved)?;
         atomic_write(&self.collection_path(&id), &bytes)?;

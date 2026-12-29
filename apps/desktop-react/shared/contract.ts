@@ -301,6 +301,8 @@ export interface AppInfo {
   node: string;
   isPackaged: boolean;
   dataDirectory: string;
+  /** The htk service program, when it was found. */
+  htkPath: string | null;
 }
 
 

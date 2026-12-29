@@ -70,6 +70,9 @@ const HOP_BY_HOP: &[&str] = &[
     "host",
 ];
 
+/// Decides whether a request may go to `host:port`.
+pub type HostPolicy = Arc<dyn Fn(&str, u16) -> std::result::Result<(), String> + Send + Sync>;
+
 /// Runtime configuration for [`ApiClient`].
 #[derive(Clone)]
 pub struct ApiClient {
@@ -88,6 +91,8 @@ pub struct ApiClient {
     cookie_jar: Option<Arc<CookieJar>>,
     /// Last observed TLS certificate metadata per upstream pool key.
     cert_cache: Arc<Mutex<HashMap<UpstreamKey, ConnectTimings>>>,
+    /// Checked for every hop, redirects and token requests included.
+    host_policy: Option<HostPolicy>,
 }
 
 impl ApiClient {
@@ -100,7 +105,22 @@ impl ApiClient {
             max_body_bytes: MAX_MULTIPART_BODY_BYTES,
             cookie_jar: None,
             cert_cache: Arc::new(Mutex::new(HashMap::new())),
+            host_policy: None,
         }
+    }
+
+    /// Refuse destinations the policy rejects. `None` (the default) allows all.
+    pub fn with_host_policy(mut self, policy: HostPolicy) -> Self {
+        self.host_policy = Some(policy);
+        self
+    }
+
+    fn check_host(&self, url: &str) -> Result<()> {
+        if let Some(policy) = &self.host_policy {
+            let target = split_target(url)?;
+            policy(&target.host, target.port).map_err(|reason| anyhow!(reason))?;
+        }
+        Ok(())
     }
 
     /// The connection pool for a request's trust level. Alt-Svc/SVCB discovery
@@ -182,6 +202,16 @@ impl ApiClient {
                 );
             }
             let prepare_started = Instant::now();
+            if let Err(error) = self.check_host(&hop.url) {
+                return self.failure(
+                    hop.url,
+                    redirects,
+                    started,
+                    redirect_set_cookies,
+                    timings,
+                    error,
+                );
+            }
 
             // Headers are recomputed for every hop: the cookie jar is
             // re-evaluated for the (possibly redirected) origin, and a Digest
@@ -771,6 +801,7 @@ impl ApiClient {
         verify_tls: bool,
         mode: StreamingMode,
     ) -> Result<ApiStreamResponseHead> {
+        self.check_host(&hop.url)?;
         match mode {
             StreamingMode::H1 => {
                 self.open_h1_stream_hop(hop, headers, target, timeout, verify_tls)
@@ -1012,6 +1043,7 @@ impl ApiClient {
         redirect_count: u32,
         mode: StreamingMode,
     ) -> Result<ApiBidiHead> {
+        self.check_host(&hop.url)?;
         let target = split_target(&hop.url)?;
         match mode {
             StreamingMode::H2 => self.open_h2_bidi_hop(spec, &hop, redirect_count).await,
