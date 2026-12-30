@@ -35,7 +35,7 @@ hickory-resolver = { version = "=0.26.3", default-features = false, features = [
 rusqlite = { version = "0.32", features = ["bundled"] }
 zstd = "0.13"
 flate2 = "1"
-brotli-decompressor = "4"
+brotli-decompressor = "6"
 sha2 = "0.10"
 # Pairing codes and device tokens come from the OS CSPRNG.
 getrandom = "0.2"
