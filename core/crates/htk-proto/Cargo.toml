@@ -10,7 +10,7 @@ description = "HTK client contract: protobuf types, gRPC client and server."
 
 [dependencies]
 tonic = { version = "0.12", features = ["transport"] }
-prost = "0.13"
+prost = "0.14"
 bytes = "1"
 
 [build-dependencies]
