@@ -364,7 +364,7 @@ export function ImportDialog({
                 setUrlInput(value);
                 if (error) setError(null);
               }}
-              placeholder="https://apiv2.grabandgo.pk/scalar or https://example.com/openapi/v1.json"
+              placeholder="https://api.example.com/scalar or https://example.com/openapi/v1.json"
               disabled={working}
               className="flex-1"
               onKeyDown={(event) => {

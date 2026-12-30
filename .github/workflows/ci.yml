@@ -46,6 +46,28 @@ jobs:
       # once the baseline is pinned to a runner image.
       - run: flutter test --exclude-tags golden
 
+  desktop-react:
+    name: React + Electron desktop
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: apps/desktop-react
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop-react/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test
+        run: npm test
+      - name: Build
+        run: npm run build
+
   # ADR-0005: the core must stay buildable for every mobile target.
   cross-compile:
     name: Cross-compile (mobile)

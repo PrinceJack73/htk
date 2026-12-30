@@ -3,7 +3,9 @@ name = "htk-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "HTK2 headless CLI (Phase 0 spike: `htk proxy`)."
+repository.workspace = true
+homepage.workspace = true
+description = "HTK headless CLI and daemon."
 
 [[bin]]
 name = "htk"

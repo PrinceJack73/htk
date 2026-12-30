@@ -31,8 +31,19 @@
     "electron",
     "react"
   ],
-  "author": "",
+  "author": "HTK contributors",
   "license": "AGPL-3.0-or-later",
+  "homepage": "https://github.com/PrinceJack73/htk#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PrinceJack73/htk.git"
+  },
+  "bugs": {
+    "url": "https://github.com/PrinceJack73/htk/issues"
+  },
+  "engines": {
+    "node": ">=22"
+  },
   "type": "commonjs",
   "dependencies": {
     "@grpc/grpc-js": "^1.14.7",

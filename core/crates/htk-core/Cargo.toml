@@ -3,7 +3,9 @@ name = "htk-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "HTK2 proxy core: CA, interception, capture ingest."
+repository.workspace = true
+homepage.workspace = true
+description = "HTK proxy core: CA, interception, capture and storage."
 
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]

@@ -9,6 +9,8 @@ exclude = ["vendor/h3"]
 version = "0.10.30"
 edition = "2021"
 license = "AGPL-3.0-or-later"
+repository = "https://github.com/PrinceJack73/htk"
+homepage = "https://github.com/PrinceJack73/htk"
 
 [workspace.dependencies]
 anyhow = "1"

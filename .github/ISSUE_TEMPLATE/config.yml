@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/PrinceJack73/htk/security/advisories/new
+    about: Please report security issues privately, not in public issues.
+  - name: Read the security model
+    url: https://github.com/PrinceJack73/htk/blob/main/docs/security-model.md
+    about: Understand the proxy CA, captured data and opt-in feature risks.

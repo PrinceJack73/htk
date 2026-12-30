@@ -34,11 +34,11 @@ const scalarHtml = `<!doctype html>
 
 describe('normalizeImportUrl', () => {
   it('accepts http/https URLs and defaults missing schemes to https', () => {
-    expect(normalizeImportUrl('https://apiv2.grabandgo.pk/scalar')).toBe(
-      'https://apiv2.grabandgo.pk/scalar',
+    expect(normalizeImportUrl('https://api.example.com/scalar')).toBe(
+      'https://api.example.com/scalar',
     );
-    expect(normalizeImportUrl('apiv2.grabandgo.pk/openapi/v1.json')).toBe(
-      'https://apiv2.grabandgo.pk/openapi/v1.json',
+    expect(normalizeImportUrl('api.example.com/openapi/v1.json')).toBe(
+      'https://api.example.com/openapi/v1.json',
     );
     expect(normalizeImportUrl(' http://localhost:8080/openapi.json ')).toBe(
       'http://localhost:8080/openapi.json',
@@ -61,12 +61,12 @@ describe('Scalar API docs discovery', () => {
   });
 
   it('extracts Scalar source URLs in page-relative and origin-root forms', () => {
-    expect(discoverScalarSpecUrls(scalarHtml, 'https://apiv2.grabandgo.pk/scalar')).toEqual([
-      'https://apiv2.grabandgo.pk/openapi/v1.json',
+    expect(discoverScalarSpecUrls(scalarHtml, 'https://api.example.com/scalar')).toEqual([
+      'https://api.example.com/openapi/v1.json',
     ]);
-    expect(discoverScalarSpecUrls(scalarHtml, 'https://apiv2.grabandgo.pk/scalar/')).toEqual([
-      'https://apiv2.grabandgo.pk/scalar/openapi/v1.json',
-      'https://apiv2.grabandgo.pk/openapi/v1.json',
+    expect(discoverScalarSpecUrls(scalarHtml, 'https://api.example.com/scalar/')).toEqual([
+      'https://api.example.com/scalar/openapi/v1.json',
+      'https://api.example.com/openapi/v1.json',
     ]);
   });
 
@@ -74,30 +74,30 @@ describe('Scalar API docs discovery', () => {
     const calls: string[] = [];
     const fetchMock: ImportUrlFetcher = async (url) => {
       calls.push(url);
-      if (url === 'https://apiv2.grabandgo.pk/scalar/') {
+      if (url === 'https://api.example.com/scalar/') {
         return response(scalarHtml, {
           headers: [{ name: 'content-type', value: 'text/html; charset=utf-8' }],
         });
       }
-      if (url === 'https://apiv2.grabandgo.pk/scalar/openapi/v1.json') {
+      if (url === 'https://api.example.com/scalar/openapi/v1.json') {
         return response('{"message":"not found"}', { status: 404 });
       }
-      if (url === 'https://apiv2.grabandgo.pk/openapi/v1.json') {
+      if (url === 'https://api.example.com/openapi/v1.json') {
         return response('{"openapi":"3.1.1","info":{"title":"GrabAndGo.Api | v1"}}');
       }
       return response('', { status: 404 });
     };
     const loaded = await loadImportDocumentFromUrl(
-      'https://apiv2.grabandgo.pk/scalar/',
+      'https://api.example.com/scalar/',
       fetchMock,
     );
-    expect(loaded.sourceUrl).toBe('https://apiv2.grabandgo.pk/openapi/v1.json');
-    expect(loaded.discoveredFrom).toBe('https://apiv2.grabandgo.pk/scalar/');
+    expect(loaded.sourceUrl).toBe('https://api.example.com/openapi/v1.json');
+    expect(loaded.discoveredFrom).toBe('https://api.example.com/scalar/');
     expect(loaded.content).toContain('GrabAndGo.Api');
     expect(calls).toEqual([
-      'https://apiv2.grabandgo.pk/scalar/',
-      'https://apiv2.grabandgo.pk/scalar/openapi/v1.json',
-      'https://apiv2.grabandgo.pk/openapi/v1.json',
+      'https://api.example.com/scalar/',
+      'https://api.example.com/scalar/openapi/v1.json',
+      'https://api.example.com/openapi/v1.json',
     ]);
   });
 
@@ -105,24 +105,24 @@ describe('Scalar API docs discovery', () => {
     const calls: string[] = [];
     const fetchMock: ImportUrlFetcher = async (url) => {
       calls.push(url);
-      if (url === 'https://apiv2.grabandgo.pk/scalar') {
+      if (url === 'https://api.example.com/scalar') {
         return response(scalarHtml, {
           headers: [{ name: 'content-type', value: 'text/html' }],
         });
       }
-      if (url === 'https://apiv2.grabandgo.pk/openapi/v1.json') {
+      if (url === 'https://api.example.com/openapi/v1.json') {
         return response('{"openapi":"3.1.1"}');
       }
       return response('', { status: 404 });
     };
     const loaded = await loadImportDocumentFromUrl(
-      'https://apiv2.grabandgo.pk/scalar',
+      'https://api.example.com/scalar',
       fetchMock,
     );
-    expect(loaded.sourceUrl).toBe('https://apiv2.grabandgo.pk/openapi/v1.json');
+    expect(loaded.sourceUrl).toBe('https://api.example.com/openapi/v1.json');
     expect(calls).toEqual([
-      'https://apiv2.grabandgo.pk/scalar',
-      'https://apiv2.grabandgo.pk/openapi/v1.json',
+      'https://api.example.com/scalar',
+      'https://api.example.com/openapi/v1.json',
     ]);
   });
 

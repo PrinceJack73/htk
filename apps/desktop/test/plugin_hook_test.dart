@@ -60,7 +60,7 @@ void main() {
           responseHeaders: const {'content-type': 'application/json'},
         ),
         requestBody:
-            '{"username":"zari","password":"hunter2","token":"abc123"}',
+            '{"username":"alice","password":"hunter2","token":"abc123"}',
         responseBody: '{"ok":true,"secret":"response-secret"}',
       );
 

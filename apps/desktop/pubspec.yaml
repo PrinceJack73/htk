@@ -1,5 +1,7 @@
 name: htk_desktop
-description: "HTK2 — HTTP/TLS debugging proxy, desktop client."
+description: "HTK — HTTP/TLS debugging proxy, Flutter desktop client."
+homepage: https://github.com/PrinceJack73/htk
+repository: https://github.com/PrinceJack73/htk
 publish_to: 'none'
 version: 0.10.30+52
 

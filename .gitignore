@@ -12,6 +12,27 @@ apps/desktop/macos/Flutter/ephemeral/
 *.jsonl
 .htk/
 *.dmg
+*.zip
+
+# local secrets, certificates and signing material
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.cer
+*.der
+*.p8
+*.p12
+*.pfx
+*.mobileprovision
+*.keystore
+*.jks
+*.log
+
+# local editor/tool state
+.idea/
+.vscode/
 
 # rust
 **/*.rs.bk

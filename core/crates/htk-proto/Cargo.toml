@@ -3,7 +3,10 @@ name = "htk-proto"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "HTK2 client contract: protobuf types, gRPC client and server."
+repository.workspace = true
+homepage.workspace = true
+publish = false
+description = "HTK client contract: protobuf types, gRPC client and server."
 
 [dependencies]
 tonic = { version = "0.12", features = ["transport"] }

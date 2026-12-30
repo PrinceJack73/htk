@@ -49,3 +49,44 @@ jobs:
             dist/*.dmg.sha256
           if-no-files-found: error
           retention-days: 14
+
+  desktop-react:
+    name: Package React + Electron desktop (macOS arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop-react/package-lock.json
+
+      - name: Build daemon
+        run: cargo build --release --manifest-path core/Cargo.toml --target aarch64-apple-darwin -p htk-cli
+
+      - name: Install dependencies
+        working-directory: apps/desktop-react
+        run: npm ci
+
+      - name: Package
+        working-directory: apps/desktop-react
+        run: npm run package:mac:arm64
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: htk-desktop-react-macos-arm64
+          path: |
+            apps/desktop-react/release/*.dmg
+            apps/desktop-react/release/*.zip
+          if-no-files-found: error
+          retention-days: 14

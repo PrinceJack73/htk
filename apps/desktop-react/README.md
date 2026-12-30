@@ -1,10 +1,9 @@
 # HTK desktop (React + Electron)
 
-Electron desktop app for HTK. It shares the Rust `htk` daemon and protobuf
-contract (`core/crates/htk-proto/proto/htk.proto`) with the Flutter desktop app
-in `apps/desktop`, which remains the shipping `0.10.30` release while this app
-is prepared for cutover. The package version tracks the workspace release
-(`package.json` is `0.10.30`).
+Current Electron desktop app for HTK. It shares the Rust `htk` daemon and
+protobuf contract (`core/crates/htk-proto/proto/htk.proto`) with the earlier
+Flutter desktop UI in `apps/desktop`. The package version tracks the workspace
+release (`package.json` is `0.10.30`).
 
 ## Stack
 

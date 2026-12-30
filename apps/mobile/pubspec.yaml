@@ -1,5 +1,7 @@
 name: htk_companion
 description: "HTK Companion — remote mobile capture for the HTK debugging proxy."
+homepage: https://github.com/PrinceJack73/htk
+repository: https://github.com/PrinceJack73/htk
 publish_to: 'none'
 version: 0.2.4+6
 
