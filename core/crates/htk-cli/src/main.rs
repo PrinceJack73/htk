@@ -476,8 +476,8 @@ enum ApiAction {
         /// Explicit collection file (wins over the positional argument).
         #[arg(long = "collection", value_name = "PATH")]
         collection_file: Option<PathBuf>,
-        /// Environment id from ~/.htk/api-environments or a path to an
-        /// environment JSON file.
+        /// Environment id or name as saved in the desktop app, or a path to
+        /// an environment JSON file.
         #[arg(long)]
         environment: Option<String>,
         /// Globals document path (default `~/.htk/api-globals.json`).
@@ -540,8 +540,8 @@ enum ApiAction {
         /// Inline JSON request document, or a path to a JSON file.
         #[arg(long, value_name = "PATH|JSON")]
         request: String,
-        /// Environment id from ~/.htk/api-environments or a path to an
-        /// environment JSON file.
+        /// Environment id or name as saved in the desktop app, or a path to
+        /// an environment JSON file.
         #[arg(long)]
         environment: Option<String>,
         /// Globals document path (default `~/.htk/api-globals.json`).
@@ -1284,9 +1284,9 @@ async fn api_send(args: ApiSendArgs) -> i32 {
 
 async fn api_send_inner(args: ApiSendArgs) -> Result<i32, String> {
     let document = load_send_document(&args.request)?;
-    let environment_path = match &args.environment {
-        Some(value) => Some(resolve_environment(value)?),
-        None => None,
+    let (environment_path, environment) = match &args.environment {
+        Some(value) => resolve_environment(&api_root(), value)?,
+        None => (None, None),
     };
     let globals_path = {
         let path = expand(args.globals.clone());
@@ -1299,6 +1299,7 @@ async fn api_send_inner(args: ApiSendArgs) -> Result<i32, String> {
         &htk_core::SendOptions {
             request: document,
             environment_path,
+            environment,
             globals_path,
             timeout_ms: args.timeout_ms,
             http_version: args.http_version,
@@ -1505,9 +1506,9 @@ async fn api_run_inner(args: ApiRunArgs) -> Result<i32, String> {
     }
     let destinations = report_destinations(&args)?;
     let collection_path = resolve_collection(&args)?;
-    let environment_path = match &args.environment {
-        Some(value) => Some(resolve_environment(value)?),
-        None => None,
+    let (environment_path, environment) = match &args.environment {
+        Some(value) => resolve_environment(&api_root(), value)?,
+        None => (None, None),
     };
     let globals_path = {
         let path = expand(args.globals.clone());
@@ -1528,6 +1529,7 @@ async fn api_run_inner(args: ApiRunArgs) -> Result<i32, String> {
     let options = RunOptions {
         collection_path,
         environment_path,
+        environment,
         globals_path,
         iterations: args.iterations,
         data_path,
@@ -1715,10 +1717,14 @@ fn resolve_collection(args: &ApiRunArgs) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn resolve_environment(value: &str) -> Result<PathBuf, String> {
+/// A file to load, or the saved environment with this id or name.
+fn resolve_environment(
+    root: &Path,
+    value: &str,
+) -> Result<(Option<PathBuf>, Option<serde_json::Value>), String> {
     let candidate = expand(value.to_string());
     if candidate.is_file() {
-        return Ok(candidate);
+        return Ok((Some(candidate), None));
     }
     if looks_like_path(value) {
         return Err(format!(
@@ -1726,20 +1732,8 @@ fn resolve_environment(value: &str) -> Result<PathBuf, String> {
             candidate.display()
         ));
     }
-    let id = value.trim();
-    if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
-        return Err(format!("invalid environment id {value:?}"));
-    }
-    let path = api_root()
-        .join("api-environments")
-        .join(format!("{id}.json"));
-    if !path.is_file() {
-        return Err(format!(
-            "unknown environment {id:?} (looked for {})",
-            path.display()
-        ));
-    }
-    Ok(path)
+    let found = mcp::environments::find(root, value.trim())?;
+    Ok((None, Some(found.document)))
 }
 
 fn looks_like_path(value: &str) -> bool {
@@ -2576,6 +2570,33 @@ mod tests {
         assert!(seen[0].starts_with("GET /echo?who=globals "));
         assert!(seen[0].contains("x-token: s3cret"));
         assert!(seen[0].contains("authorization: Bearer s3cret"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn environments_resolve_by_id_name_or_path() {
+        let root = send_root();
+        std::fs::create_dir_all(root.join("api-environments")).expect("folder");
+        std::fs::write(
+            root.join("api-environments.json"),
+            r#"{"version":1,"environments":[{"id":"env_1","name":"Staging","variables":[]}]}"#,
+        )
+        .expect("environments");
+        let flutter = root.join("api-environments").join("env_2.json");
+        std::fs::write(&flutter, r#"{"name":"Old","variables":[]}"#).expect("environment");
+
+        for (value, id) in [("env_1", "env_1"), ("staging", "env_1"), ("env_2", "env_2")] {
+            let (path, document) = resolve_environment(&root, value).expect(value);
+            assert!(path.is_none());
+            assert_eq!(document.expect("document")["id"], id);
+        }
+        let by_path = resolve_environment(&root, &flutter.display().to_string());
+        assert_eq!(by_path, Ok((Some(flutter), None)));
+        let unknown = resolve_environment(&root, "nope").unwrap_err();
+        assert!(
+            unknown.contains("Staging") && unknown.contains("Old"),
+            "{unknown}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

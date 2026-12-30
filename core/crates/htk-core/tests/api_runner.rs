@@ -236,6 +236,7 @@ fn options(collection: &Path) -> RunOptions {
     RunOptions {
         collection_path: collection.to_path_buf(),
         environment_path: None,
+        environment: None,
         globals_path: None,
         iterations: None,
         data_path: None,
@@ -1107,6 +1108,7 @@ fn send_options(request: Value) -> SendOptions {
     SendOptions {
         request,
         environment_path: None,
+        environment: None,
         globals_path: None,
         timeout_ms: Some(5000),
         http_version: None,

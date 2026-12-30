@@ -289,7 +289,7 @@ htk api run col_8f2a1c --secrets keychain --environment staging
   values) → environment → collection → globals. `{{name}}` is recursive with
   the desktop depth cap (5) and cycle protection; `\{{name}}` emits a literal
   `{{name}}`; unresolved names stay literal and become warnings.
-  `--environment <id|path>` reads `~/.htk/api-environments/<id>.json` (or a
+  `--environment <id|path>` takes an environment's id or name (or a
   path) and `--globals <path>` reads `~/.htk/api-globals.json`; malformed
   files are warnings, not fatal. Secret variables are resolved without
   writing values to disk:

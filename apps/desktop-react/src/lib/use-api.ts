@@ -68,6 +68,8 @@ import {
   deleteEnvironment as deleteEnvironmentStore,
   environmentKeyValues,
   globalsKeyValues,
+  adoptOutsideChanges,
+  environmentTexts,
   loadEnvironmentData,
   newApiVariable,
   newEnvironment,
@@ -600,6 +602,7 @@ export function useApiWorkspace(connected: boolean) {
     },
     [],
   );
+  const environmentsSeenRef = useRef<Map<string, string>>(new Map());
   const [environmentsLoading, setEnvironmentsLoading] = useState(false);
   const [environmentsError, setEnvironmentsError] = useState<string | null>(null);
   const [environmentWarnings, setEnvironmentWarnings] = useState<string[]>([]);
@@ -740,6 +743,7 @@ export function useApiWorkspace(connected: boolean) {
         const saved = await saveGlobalsStore(globals);
         warns = [...warns, ...saved.warnings];
       }
+      environmentsSeenRef.current = environmentTexts(envs);
       setEnvironments(envs);
       setGlobals(globals);
       setActiveEnvironmentId(active && envs.some((env) => env.id === active) ? active : null);
@@ -1055,6 +1059,43 @@ export function useApiWorkspace(connected: boolean) {
       window.removeEventListener('focus', check);
     };
   }, [connected, loadCollections]);
+
+  // It changes environments too, and those do not need the service.
+  useEffect(() => {
+    let stopped = false;
+    let checking = false;
+    const check = async () => {
+      if (checking || document.hidden || !environmentsLoadedRef.current) return;
+      checking = true;
+      try {
+        if (!(await loadMcpSettings()).enabled) return;
+        const { environments: stored } = await loadEnvironmentData();
+        if (stopped) return;
+        const next = adoptOutsideChanges(
+          environmentsRef.current,
+          stored,
+          environmentsSeenRef.current,
+        );
+        // Merged, so an environment deleted here is not taken for a new one.
+        environmentsSeenRef.current = new Map([
+          ...environmentsSeenRef.current,
+          ...environmentTexts(stored),
+        ]);
+        if (next !== environmentsRef.current) setEnvironments(next);
+      } catch {
+        // The next check tries again.
+      } finally {
+        checking = false;
+      }
+    };
+    const timer = window.setInterval(() => void check(), 3000);
+    window.addEventListener('focus', check);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', check);
+    };
+  }, [setEnvironments]);
 
   // Closing, quitting or reloading would lose these; the shell asks first.
   useEffect(() => {

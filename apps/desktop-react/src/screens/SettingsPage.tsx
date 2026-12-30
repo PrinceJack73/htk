@@ -1576,7 +1576,7 @@ function AiAccessSection({ htkPath }: { htkPath: string | null }) {
   return (
     <SectionCard
       title="AI access (MCP)"
-      description="Let AI coding tools such as Claude Code or Cursor add requests to your collections, send them and run their tests. They cannot delete anything, and secrets are hidden from them."
+      description="Let AI coding tools such as Claude Code or Cursor add requests to your collections, change variables, send requests and run their tests. They cannot delete anything, and secrets are hidden from them."
     >
       <div className="p-3 pt-2">
         <ToggleRow
@@ -1595,7 +1595,7 @@ function AiAccessSection({ htkPath }: { htkPath: string | null }) {
         />
         <Field
           label="Hosts it may call"
-          hint="One per line. This computer is always allowed; leave production out."
+          hint="One per line. This computer and any IPv4 address are always allowed; host names must be listed. Leave production out."
           value={hosts}
           onChange={(value) => {
             setHosts(value);

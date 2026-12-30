@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use super::{
     access::{Access, OFF_MESSAGE, TRAFFIC_OFF_MESSAGE},
     collections::{self, text, MASK},
+    environments,
 };
 use crate::SecretsArg;
 
@@ -70,6 +71,37 @@ pub fn definitions() -> Value {
             "description": "List the user's environments and the names of their variables. Values are not shown.",
             "inputSchema": {"type": "object", "additionalProperties": false},
             "annotations": read,
+        },
+        {
+            "name": "create_environment",
+            "title": "Create an environment",
+            "description": "Create an environment, such as Staging, with its variables. Environment variables win over collection variables of the same name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "variables": {"type": "object", "additionalProperties": values, "description": "For example {\"baseUrl\": \"http://192.168.1.20:3000\"}. Do not put secrets here."},
+                },
+                "required": ["name"],
+                "additionalProperties": false,
+            },
+            "annotations": write,
+        },
+        {
+            "name": "set_variables",
+            "title": "Change or add variables",
+            "description": "Change the value of variables in an environment or a collection, and add the ones that are missing. Other variables stay as they are. Pass either environment or collection. Variables the user marked as secret cannot be changed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "environment": {"type": "string", "description": "Environment id or name from list_environments."},
+                    "collection": collection,
+                    "variables": {"type": "object", "additionalProperties": {"type": ["string", "number", "boolean"]}, "description": "New values by name, for example {\"baseUrl\": \"http://192.168.1.20:3000\"}. Do not put secrets here."},
+                },
+                "required": ["variables"],
+                "additionalProperties": false,
+            },
+            "annotations": write,
         },
         {
             "name": "create_collection",
@@ -142,7 +174,7 @@ pub fn definitions() -> Value {
         {
             "name": "send_request",
             "title": "Send one saved request",
-            "description": "Send one saved request for real, check its tests and return the response. Only this computer and hosts the user approved can be reached. If it needs a value extracted by another request (such as a login token), use run_collection with both.",
+            "description": "Send one saved request for real, check its tests and return the response. Only this computer, IPv4 addresses, private IPv6 addresses and host names the user approved can be reached. If it needs a value extracted by another request (such as a login token), use run_collection with both.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -158,7 +190,7 @@ pub fn definitions() -> Value {
         {
             "name": "run_collection",
             "title": "Run a collection's tests",
-            "description": "Send a collection's requests for real, in saved order, and report which tests pass. Only this computer and hosts the user approved can be reached. Responses are included for failed requests.",
+            "description": "Send a collection's requests for real, in saved order, and report which tests pass. Only this computer, IPv4 addresses, private IPv6 addresses and host names the user approved can be reached. Responses are included for failed requests.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -263,6 +295,8 @@ impl Tools {
             "list_collections" => self.list_collections(),
             "get_collection" => self.get_collection(arguments),
             "list_environments" => self.list_environments(),
+            "create_environment" => self.create_environment(arguments),
+            "set_variables" => self.set_variables(arguments),
             "create_collection" => self.create_collection(arguments).await,
             "save_request" => self.save_request(arguments),
             "search_traffic" | "get_traffic" | "import_traffic" if !access.traffic => {
@@ -355,45 +389,48 @@ impl Tools {
         Ok(outline)
     }
 
-    /// `(id, name, variable names, path)` of every environment.
-    fn environments(&self) -> Vec<(String, String, Vec<String>, PathBuf)> {
-        let Ok(entries) = std::fs::read_dir(self.root.join("api-environments")) else {
-            return Vec::new();
-        };
-        let mut environments: Vec<_> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "json")
-            })
-            .filter_map(|path| {
-                let value: Value =
-                    serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
-                let id = path.file_stem()?.to_str()?.to_string();
-                let names = value["variables"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|row| match text(row, "key") {
-                        "" => text(row, "name").to_string(),
-                        key => key.to_string(),
-                    })
-                    .collect();
-                Some((id, text(&value, "name").to_string(), names, path))
-            })
-            .collect();
-        environments.sort();
-        environments
-    }
-
     fn list_environments(&self) -> ToolResult {
-        let environments: Vec<Value> = self
-            .environments()
-            .into_iter()
-            .map(|(id, name, variables, _)| json!({"id": id, "name": name, "variables": variables}))
+        let environments: Vec<Value> = environments::load(&self.root)?
+            .iter()
+            .map(|environment| {
+                json!({
+                    "id": environment.id,
+                    "name": environment.name,
+                    "variables": collections::variable_names(&environment.document),
+                })
+            })
             .collect();
         Ok(json!({ "environments": environments }))
+    }
+
+    fn create_environment(&self, arguments: &Value) -> ToolResult {
+        let name = text(arguments, "name").trim();
+        if name.is_empty() {
+            return Err("name is required".into());
+        }
+        environments::create(&self.root, name, arguments.get("variables"))
+    }
+
+    fn set_variables(&self, arguments: &Value) -> ToolResult {
+        let variables = arguments.get("variables").ok_or("variables is required")?;
+        let environment = text(arguments, "environment").trim();
+        let in_collection = !text(arguments, "collection").trim().is_empty();
+        if in_collection != environment.is_empty() {
+            return Err("pass either environment or collection".into());
+        }
+        if !in_collection {
+            return environments::set_variables(&self.root, environment, variables);
+        }
+        let (collection, _) = self.collection(arguments)?;
+        let (_, mut result) = self
+            .store
+            .update_collection(&collection.id, |document| {
+                collections::set_variables(document, variables).map_err(invalid)
+            })
+            .map_err(|error| error.to_string())?;
+        result["collection"] = json!(collection.name);
+        result["id"] = json!(collection.id);
+        Ok(result)
     }
 
     async fn create_collection(&self, arguments: &Value) -> ToolResult {
@@ -482,17 +519,9 @@ impl Tools {
                 only.push(collections::find_request(&document, request)?);
             }
         }
-        let environment_path = match text(arguments, "environment").trim() {
+        let environment = match text(arguments, "environment").trim() {
             "" => None,
-            wanted => Some(
-                self.environments()
-                    .into_iter()
-                    .find(|(id, name, _, _)| id == wanted || name.eq_ignore_ascii_case(wanted))
-                    .ok_or_else(|| {
-                        format!("No environment {wanted:?}. Use list_environments to see them.")
-                    })?
-                    .3,
-            ),
+            wanted => Some(environments::find(&self.root, wanted)?.document),
         };
         let scripted = collections::requests(&document)
             .iter()
@@ -511,7 +540,8 @@ impl Tools {
                 .store
                 .collections_dir()
                 .join(format!("{}.json", collection.id)),
-            environment_path,
+            environment_path: None,
+            environment,
             globals_path: globals.is_file().then_some(globals),
             iterations: None,
             data_path: None,

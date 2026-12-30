@@ -179,6 +179,126 @@ async fn only_approved_hosts_are_reached_even_through_a_redirect() {
     assert!(access.check("staging.test", 443).is_err());
     assert!(access.check("[::1]", 80).is_ok());
     assert!(access.check("0.0.0.0", 80).is_err());
+    for open in [
+        "8.8.8.8",
+        "172.32.0.1",
+        "192.168.1.20",
+        "10.0.0.2",
+        "172.16.5.4",
+        "[fd00::1]",
+        "::ffff:10.0.0.2",
+    ] {
+        assert!(access.check(open, 3000).is_ok(), "{open}");
+    }
+    for other in [
+        "255.255.255.255",
+        "8.8.8.8.evil.test",
+        "169.254.169.254",
+        "[2001:4860::1]",
+        "192.168.1.20.evil.test",
+    ] {
+        assert!(access.check(other, 80).is_err(), "{other}");
+    }
+}
+
+/// As the React desktop saves them.
+fn save_environments(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    let file = dir.path().join("api-environments.json");
+    let stored = json!({"version": 1, "future": 1, "environments": [
+        {"version": 1, "id": "env_1", "name": "Staging", "variables": [
+            {"id": "v1", "key": "baseUrl", "value": "http://old.test", "secret": false, "enabled": false},
+            {"id": "v2", "key": "apiKey", "value": "", "secret": true, "enabled": true},
+        ]},
+        {"version": 1, "id": "env_2", "name": "Other", "variables": []},
+    ]});
+    std::fs::write(&file, stored.to_string()).unwrap();
+    file
+}
+
+#[tokio::test]
+async fn changes_and_adds_environment_variables() {
+    let (dir, tools) = tools(true, &[]);
+    let (base, _) = api().await;
+    let file = save_environments(&dir);
+    let read = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+
+    let set = json!({"environment": "staging", "variables": {"baseUrl": base, "retries": 3}});
+    let done = call(&tools, "set_variables", set).await.unwrap();
+    assert_eq!(done["updated"], json!(["baseUrl"]));
+    assert_eq!(done["added"], json!(["retries"]));
+    let stored = read();
+    assert_eq!(stored["future"], 1);
+    assert_eq!(stored["environments"][1]["name"], "Other");
+    let rows = &stored["environments"][0]["variables"];
+    assert_eq!(rows[0]["id"], "v1");
+    assert_eq!(rows[0]["value"], json!(base));
+    assert_eq!(rows[0]["enabled"], true);
+    assert_eq!(rows[2]["value"], "3");
+
+    // The new value is used, and wins over the collection's.
+    let blocked = json!({"name": "C", "variables": {"baseUrl": "http://blocked.test"}});
+    call(&tools, "create_collection", blocked).await.unwrap();
+    let me = json!({"collection": "C", "method": "GET", "url": "/me", "name": "Me"});
+    call(&tools, "save_request", me).await.unwrap();
+    let send = json!({"collection": "C", "request": "Me", "environment": "Staging"});
+    let sent = call(&tools, "send_request", send).await.unwrap();
+    assert_eq!(sent["status"], 401, "{sent}");
+
+    let own = json!({"collection": "C", "variables": {"baseUrl": base}});
+    let own = call(&tools, "set_variables", own).await.unwrap();
+    assert_eq!(own["updated"], json!(["baseUrl"]));
+    let send = json!({"collection": "C", "request": "Me"});
+    let sent = call(&tools, "send_request", send).await.unwrap();
+    assert_eq!(sent["status"], 401, "{sent}");
+
+    let before = read();
+    for bad in [
+        json!({"environment": "Staging", "variables": {"baseUrl": "x", "apiKey": "stolen"}}),
+        json!({"environment": "Staging", "variables": {"baseUrl": null}}),
+        json!({"environment": "Staging", "variables": {"new": "[redacted]"}}),
+        json!({"environment": "Staging", "variables": {"{{x}}": "1"}}),
+        json!({"environment": "Staging", "variables": {}}),
+        json!({"environment": "Missing", "variables": {"a": "1"}}),
+        json!({"environment": "Staging", "collection": "C", "variables": {"a": "1"}}),
+        json!({"variables": {"a": "1"}}),
+    ] {
+        let shown = bad.to_string();
+        assert!(call(&tools, "set_variables", bad).await.is_err(), "{shown}");
+    }
+    assert_eq!(read(), before);
+}
+
+#[tokio::test]
+async fn creates_environments_and_never_replaces_a_damaged_file() {
+    let (dir, tools) = tools(true, &[]);
+    // One saved by the Flutter desktop stays where it is.
+    let folder = dir.path().join("api-environments");
+    std::fs::create_dir(&folder).unwrap();
+    let flutter = json!({"id": "env_f", "name": "Old", "variables": []});
+    std::fs::write(folder.join("env_f.json"), flutter.to_string()).unwrap();
+
+    let make = json!({"name": "Local", "variables": {"baseUrl": "http://192.168.1.20"}});
+    let made = call(&tools, "create_environment", make.clone()).await;
+    assert_eq!(made.unwrap()["action"], "created");
+    let again = call(&tools, "create_environment", make.clone()).await;
+    assert!(again.unwrap_err().contains("already exists"));
+    let set = json!({"environment": "Old", "variables": {"a": "1"}});
+    call(&tools, "set_variables", set).await.unwrap();
+    assert!(std::fs::read_to_string(folder.join("env_f.json"))
+        .unwrap()
+        .contains("\"a\""));
+
+    let list = call(&tools, "list_environments", json!({})).await.unwrap();
+    assert_eq!(list["environments"][0]["name"], "Local");
+    assert_eq!(list["environments"][0]["variables"], json!(["baseUrl"]));
+    assert_eq!(list["environments"][1]["name"], "Old");
+    assert!(!list.to_string().contains("192.168"));
+
+    let file = dir.path().join("api-environments.json");
+    std::fs::write(&file, "{ damaged").unwrap();
+    let refused = call(&tools, "create_environment", json!({"name": "New"})).await;
+    assert!(refused.unwrap_err().contains("damaged"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ damaged");
 }
 
 #[tokio::test]
@@ -537,7 +657,7 @@ async fn speaks_the_old_and_the_new_protocol() {
     assert_eq!(old.len(), 6, "{old:?}");
     assert_eq!(old[0]["error"]["code"], PARSE_ERROR);
     assert_eq!(old[1]["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(old[2]["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(old[2]["result"]["tools"].as_array().unwrap().len(), 12);
     assert!(old[2]["result"].get("resultType").is_none());
     assert_eq!(old[3]["result"]["isError"], false);
     assert_eq!(old[4]["error"]["code"], INVALID_PARAMS);

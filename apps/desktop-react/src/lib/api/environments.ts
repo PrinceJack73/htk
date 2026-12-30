@@ -276,6 +276,60 @@ export async function loadEnvironmentData(): Promise<LoadedEnvironmentData> {
   return { environments, globals, activeEnvironmentId, hasActiveRecord, warnings };
 }
 
+const savedText = (environment: ApiEnvironmentModel) =>
+  JSON.stringify(environmentToJson(environment));
+
+/** What each environment looked like on disk, to notice a change from outside. */
+export function environmentTexts(environments: ApiEnvironmentModel[]): Map<string, string> {
+  return new Map(environments.map((item) => [item.id, savedText(item)]));
+}
+
+/**
+ * Take over environments that another program (`htk mcp`) added or changed
+ * since `seen`. Returns `current` itself when there is nothing new.
+ */
+export function adoptOutsideChanges(
+  current: ApiEnvironmentModel[],
+  stored: ApiEnvironmentModel[],
+  seen: Map<string, string>,
+): ApiEnvironmentModel[] {
+  let next = current;
+  for (const item of stored) {
+    const text = savedText(item);
+    if (seen.get(item.id) === text) continue;
+    const index = next.findIndex((known) => known.id === item.id);
+    // Known before but gone here: deleted in this window.
+    if (index < 0 && seen.has(item.id)) continue;
+    if (index >= 0 && savedText(next[index]) === text) continue;
+    next = index < 0 ? [...next, item] : next.map((known, i) => (i === index ? item : known));
+  }
+  return next;
+}
+
+/**
+ * Bring a changed environment into an editor without losing what was typed.
+ * `base` is what the editor started from; a row edited here wins.
+ */
+export function mergeVariableDraft(
+  base: ApiVariableModel[],
+  draft: ApiVariableModel[],
+  latest: ApiVariableModel[],
+): ApiVariableModel[] {
+  const stored = (rows: ApiVariableModel[]) => JSON.stringify(rows.map(variableToJson));
+  // The draft itself was just saved.
+  if (stored(draft) === stored(latest)) return latest.map((row) => ({ ...row }));
+  const same = (a?: ApiVariableModel, b?: ApiVariableModel) =>
+    JSON.stringify(a) === JSON.stringify(b);
+  const byId = (rows: ApiVariableModel[], id: string) => rows.find((row) => row.id === id);
+  const merged = draft.flatMap((row) => {
+    if (!same(row, byId(base, row.id))) return [row];
+    const newest = byId(latest, row.id);
+    return newest ? [{ ...newest }] : [];
+  });
+  const added = latest.filter((row) => !byId(base, row.id) && !byId(draft, row.id));
+  return [...merged, ...added.map((row) => ({ ...row }))];
+}
+
 async function loadEnvironmentsForUpdate(
   warnings: string[],
 ): Promise<ApiEnvironmentModel[]> {

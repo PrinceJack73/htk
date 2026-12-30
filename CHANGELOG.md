@@ -11,8 +11,16 @@ All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.
   MCP clients can create collections, add or update requests, send them and run
   their tests through `htk mcp`. Turn it on under **Settings > AI access**,
   which also has the setup command to copy.
-- **Limited by default:** off until you turn it on, reaches only this computer
-  and hosts you approve, cannot delete anything and hides secrets.
+- **AI tools can manage variables:** they can create environments, and change or
+  add variables in environments and collections. An open HTK window shows the
+  change within seconds. Variables marked as secret can only be changed by you.
+- **Environments from this app are found:** `htk mcp` looked for them where the
+  older desktop app keeps them, so AI tools saw none.
+- **Limited by default:** off until you turn it on, reaches only this computer,
+  IPv4 addresses and host names you approve, cannot delete anything and hides
+  secrets.
+- **`htk api run` and `htk api send` find your environments:** `--environment`
+  takes the id or name of an environment saved in this app.
 - **AI tools can work from captured traffic:** they can look up what your app
   really sent and turn it into a collection with tests. This needs its own
   switch, **Share captured traffic**, and covers only the hosts you list.

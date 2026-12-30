@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { ApiWorkspace } from '@/lib/use-api';
 import {
+  mergeVariableDraft,
   newApiVariable,
   type ApiEnvironmentModel,
   type ApiGlobalsModel,
@@ -51,6 +52,7 @@ export function EnvironmentPanel({
     action: () => void;
   } | null>(null);
   const selectedEnvRef = useRef<ApiEnvironmentModel | null>(null);
+  const shownGlobalsRef = useRef<ApiGlobalsModel | null>(null);
 
   const loadSelection = (next: Selection) => {
     setSelection(next);
@@ -78,6 +80,9 @@ export function EnvironmentPanel({
   useEffect(() => {
     // Refresh when the selected environment document changes after save/sync.
     if (selection.kind === 'globals') {
+      // Another environment changing must not reset unsaved globals.
+      if (workspace.globals === shownGlobalsRef.current) return;
+      shownGlobalsRef.current = workspace.globals;
       setDraftGlobals({
         variables: workspace.globals.variables.map((variable) => ({ ...variable })),
       });
@@ -87,9 +92,18 @@ export function EnvironmentPanel({
     } else {
       const env = workspace.environments.find((item) => item.id === selection.id);
       if (env && env !== selectedEnvRef.current) {
+        const base = selectedEnvRef.current;
         selectedEnvRef.current = env;
-        setName(env.name);
-        setDraftVariables(env.variables.map((variable) => ({ ...variable })));
+        if (base?.id === env.id) {
+          // Saved, or changed by a script or an AI tool while being edited.
+          if (env.name !== base.name) setName(env.name);
+          setDraftVariables((draft) =>
+            mergeVariableDraft(base.variables, draft, env.variables),
+          );
+        } else {
+          setName(env.name);
+          setDraftVariables(env.variables.map((variable) => ({ ...variable })));
+        }
       }
     }
   }, [workspace.environments, workspace.globals, selection]);

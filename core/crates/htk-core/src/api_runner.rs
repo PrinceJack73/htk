@@ -98,6 +98,8 @@ pub struct RunOptions {
     /// Optional environment document. A malformed file is a warning, not an
     /// error (the run continues with globals/collection variables).
     pub environment_path: Option<PathBuf>,
+    /// An environment document that is already loaded. Wins over the path.
+    pub environment: Option<Value>,
     /// Optional globals document (`~/.htk/api-globals.json`).
     pub globals_path: Option<PathBuf>,
     /// Explicit iteration count. Defaults to the number of data rows, else 1.
@@ -416,10 +418,11 @@ pub async fn run_collection_requests(
     let mut responses = Vec::new();
     validate_overrides(options)?;
 
-    let mut environment = match &options.environment_path {
-        Some(path) => load_environment(path, &mut warnings),
-        None => None,
-    };
+    let mut environment = chosen_environment(
+        options.environment.as_ref(),
+        options.environment_path.as_deref(),
+        &mut warnings,
+    );
     let mut globals = match &options.globals_path {
         Some(path) => load_globals(path, &mut warnings),
         None => Vec::new(),
@@ -635,6 +638,8 @@ pub struct SendOptions {
     pub request: Value,
     /// Optional environment document (id/path resolution is the CLI's job).
     pub environment_path: Option<PathBuf>,
+    /// An environment document that is already loaded. Wins over the path.
+    pub environment: Option<Value>,
     /// Optional globals document (`~/.htk/api-globals.json`).
     pub globals_path: Option<PathBuf>,
     /// Override the request timeout in milliseconds.
@@ -680,10 +685,11 @@ pub async fn send_request(
     validate_send_overrides(options.timeout_ms, options.http_version.as_deref())?;
 
     let mut warnings = Vec::new();
-    let mut environment = match &options.environment_path {
-        Some(path) => load_environment(path, &mut warnings),
-        None => None,
-    };
+    let mut environment = chosen_environment(
+        options.environment.as_ref(),
+        options.environment_path.as_deref(),
+        &mut warnings,
+    );
     let mut globals = match &options.globals_path {
         Some(path) => load_globals(path, &mut warnings),
         None => Vec::new(),
@@ -770,6 +776,7 @@ pub async fn send_request(
     let options = RunOptions {
         collection_path: PathBuf::new(),
         environment_path: None,
+        environment: None,
         globals_path: None,
         iterations: None,
         data_path: None,
@@ -1611,6 +1618,19 @@ fn load_collection(
     })
 }
 
+fn chosen_environment(
+    document: Option<&Value>,
+    path: Option<&Path>,
+    warnings: &mut Vec<String>,
+) -> Option<LoadedEnvironment> {
+    match document {
+        Some(document) => document
+            .as_object()
+            .map(|map| parse_environment(map, "environment")),
+        None => load_environment(path?, warnings),
+    }
+}
+
 fn load_environment(path: &Path, warnings: &mut Vec<String>) -> Option<LoadedEnvironment> {
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,
@@ -1639,23 +1659,20 @@ fn load_environment(path: &Path, warnings: &mut Vec<String>) -> Option<LoadedEnv
         ));
         return None;
     };
-    let name = as_string(map.get("name")).unwrap_or_else(|| {
-        path.file_stem()
-            .and_then(std::ffi::OsStr::to_str)
-            .unwrap_or("environment")
-            .to_string()
-    });
-    let id = as_string(map.get("id")).unwrap_or_else(|| {
-        path.file_stem()
-            .and_then(std::ffi::OsStr::to_str)
-            .unwrap_or_default()
-            .to_string()
-    });
-    Some(LoadedEnvironment {
-        id,
-        name,
+    let stem = path
+        .file_stem()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("environment");
+    Some(parse_environment(map, stem))
+}
+
+/// `fallback` stands in for a missing id or name.
+fn parse_environment(map: &serde_json::Map<String, Value>, fallback: &str) -> LoadedEnvironment {
+    LoadedEnvironment {
+        id: as_string(map.get("id")).unwrap_or_else(|| fallback.to_string()),
+        name: as_string(map.get("name")).unwrap_or_else(|| fallback.to_string()),
         variables: variable_rows(map.get("variables").or_else(|| map.get("values"))),
-    })
+    }
 }
 
 fn load_globals(path: &Path, warnings: &mut Vec<String>) -> Vec<Variable> {

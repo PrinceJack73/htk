@@ -730,8 +730,8 @@ fn file_modified_ms(path: &Path) -> Option<i64> {
 }
 
 /// Write via a sibling temporary file and rename, so a crash can never leave a
-/// half-written collection behind.
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ApiStoreError> {
+/// half-written file behind. Only the user may read it.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ApiStoreError> {
     let parent = path
         .parent()
         .ok_or_else(|| ApiStoreError::Internal(format!("{} has no parent", path.display())))?;
@@ -746,7 +746,11 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ApiStoreError> {
         now_nanos()
     ));
     {
-        let mut file = File::create(&temporary)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }

@@ -16,7 +16,8 @@ AI access.";
 pub struct Access {
     #[serde(default)]
     pub enabled: bool,
-    /// `host` (any port) or `host:port`, besides this computer.
+    /// `host` (any port) or `host:port`, besides this computer and IPv4
+    /// addresses.
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
     /// Separate from `enabled`: captures can hold anything the user browsed.
@@ -49,12 +50,24 @@ impl Access {
             .collect()
     }
 
+    /// Whether a request may be sent there. The user chose to need no
+    /// approval for IPv4 addresses, public ones included; names and public IPv6
+    /// addresses still need it. Link-local addresses are left out because cloud
+    /// machines serve credentials there.
     pub fn check(&self, host: &str, port: u16) -> Result<(), String> {
         let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
         let local = host == "localhost"
             || host
                 .parse::<IpAddr>()
-                .is_ok_and(|address| address.is_loopback());
+                .is_ok_and(|address| match address.to_canonical() {
+                    IpAddr::V4(address) => {
+                        !(address.is_link_local()
+                            || address.is_unspecified()
+                            || address.is_multicast()
+                            || address.is_broadcast())
+                    }
+                    IpAddr::V6(address) => address.is_loopback() || address.is_unique_local(),
+                });
         let approved = self.allowed_hosts.iter().any(|entry| {
             let entry = entry.trim().to_ascii_lowercase();
             entry.trim_matches(['[', ']']) == host

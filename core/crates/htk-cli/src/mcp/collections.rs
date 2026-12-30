@@ -605,6 +605,77 @@ pub fn add_variables(
     Ok(added)
 }
 
+/// The variable list of a collection or an environment.
+pub fn variable_rows(document: &Value) -> &[Value] {
+    match rows(document, "variables") {
+        [] => rows(document, "values"),
+        variables => variables,
+    }
+}
+
+pub fn variable_names(document: &Value) -> Vec<&str> {
+    variable_rows(document).iter().map(row_name).collect()
+}
+
+/// Change or add variables, and tell which were which. Secrets live in the
+/// desktop's secret storage, which only the desktop can write.
+pub fn set_variables(document: &mut Value, variables: &Value) -> Result<Value, String> {
+    let variables = variables
+        .as_object()
+        .filter(|variables| !variables.is_empty())
+        .ok_or("variables must be an object of name: value")?;
+    let (mut added, mut updated) = (Vec::new(), Vec::new());
+    for (name, value) in variables {
+        if name.trim().is_empty() || name.trim() != name || name.contains(['{', '}']) {
+            return Err(format!("{name:?} is not a variable name"));
+        }
+        if value.is_null() {
+            return Err(format!(
+                "{name} is null. Variables cannot be removed here; pass \"\" to empty one."
+            ));
+        }
+        if scalar(value)?.contains(MASK) {
+            return Err(masked(name));
+        }
+        let saved = variable_rows(document)
+            .iter()
+            .find(|row| row_name(row) == name);
+        if saved.is_some_and(|row| {
+            row.get("secret") == Some(&json!(true))
+                || text(row, "type").eq_ignore_ascii_case("secret")
+        }) {
+            return Err(format!(
+                "{name} is a secret, so only the user can change it, in the HTK desktop app. \
+                 Nothing was changed."
+            ));
+        }
+        if saved.is_some() {
+            updated.push(name.clone());
+        } else {
+            added.push(name.clone());
+        }
+    }
+    let field = if rows(document, "variables").is_empty() && !rows(document, "values").is_empty() {
+        "values"
+    } else {
+        "variables"
+    };
+    merge_rows(
+        document,
+        field,
+        Some(&Value::Object(variables.clone())),
+        false,
+    )?;
+    for row in document[field].as_array_mut().into_iter().flatten() {
+        if variables.contains_key(row_name(row)) {
+            if let Some(row) = row.as_object_mut() {
+                row.remove("disabled");
+            }
+        }
+    }
+    Ok(json!({"added": added, "updated": updated}))
+}
+
 /// `value` as the AI may see it: secrets masked, `{{variables}}` kept.
 pub fn shown(name: &str, value: &str) -> Value {
     let mut literal = String::new();

@@ -48,7 +48,7 @@ pub use api_runner::{
     SecurityKeychain, SendOptions, SentResponse, MAX_ASSERTIONS, MAX_ASSERTION_JSON_BYTES,
 };
 pub use api_store::{
-    is_sensitive_name, redact_api_url, redact_request_document, ApiStore, ApiStoreError,
+    atomic_write, is_sensitive_name, redact_api_url, redact_request_document, ApiStore, ApiStoreError,
     CollectionDocument, HistoryEntry, HistoryInsert, HistoryPage,
 };
 pub use bench::{run as run_bench, BenchConfig, BenchReport, Stats};
