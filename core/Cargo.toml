@@ -31,7 +31,7 @@ http = "1"
 regex = "1"
 sha1 = "0.10"
 h3 = "=0.0.8"
-h3-quinn = "=0.0.10"
+h3-quinn = "=0.0.12"
 quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 
 # Temporary fork: adds RFC 9220 `:protocol=websocket` to `h3` 0.0.8.
