@@ -41,7 +41,7 @@ jobs:
         run: apps/desktop/tool/package_macos.sh
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: htk-macos
           path: |
@@ -82,7 +82,7 @@ jobs:
         run: npm run package:mac:arm64
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: htk-desktop-react-macos-arm64
           path: |
