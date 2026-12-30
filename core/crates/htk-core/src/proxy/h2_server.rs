@@ -62,8 +62,10 @@ where
         let (request, respond) = match result {
             Ok(pair) => pair,
             Err(error) => {
-                debug!(%error, "h2 client stream rejected");
-                continue;
+                // Always fatal to the connection, and reported again by every
+                // further call: carrying on would spin a CPU core forever.
+                debug!(%error, "h2 client connection failed");
+                break;
             }
         };
         let config = StdArc::clone(&config);

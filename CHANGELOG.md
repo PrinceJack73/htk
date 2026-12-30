@@ -27,6 +27,11 @@ All notable user-visible changes to HTK2. Versions follow `apps/desktop/pubspec.
 - **Open collections update by themselves** while AI access is on, and unsaved
   edits are merged instead of overwriting what the AI tool saved.
 
+### Fixes
+
+- **No more high CPU use while idle:** each HTTP/2 connection that a browser or app
+  dropped abruptly kept a CPU core busy until HTK was restarted.
+
 ### API client
 
 - **Variables are coloured:** `{{name}}` turns green when the variable is set and

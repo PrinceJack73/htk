@@ -5479,6 +5479,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A broken connection used to be polled forever, at full CPU.
+    #[test]
+    fn a_failed_h2_client_connection_ends() {
+        crate::init_crypto();
+        let (config, _capture, _dir, _store_dir) =
+            mqtt_test_config("h2-failed", crate::ws::FrameLimits::default());
+        let (done, ended) = std::sync::mpsc::channel();
+        // Its own thread, so that a regression fails instead of hanging.
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async move {
+                let (mut client, server) = tokio::io::duplex(64 * 1024);
+                client
+                    .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                    .await
+                    .expect("preface");
+                // Valid SETTINGS, then one whose length is not a multiple of 6.
+                client
+                    .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 4, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .expect("frames");
+                let peer = "127.0.0.1:1".parse().expect("peer");
+                let _ = h2_server::serve(server, peer, config, ("h2.test".into(), 443)).await;
+                let _ = done.send(());
+            });
+        });
+        ended
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the connection must end after a fatal error");
+    }
+
     /// A phone app that ignores user CAs keeps working, and one that trusts
     /// HTK on the same phone and host is still decrypted.
     #[tokio::test]
