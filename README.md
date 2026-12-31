@@ -1,13 +1,85 @@
+<div align="center">
+
+<img src="apps/desktop-react/public/icon.png" width="88" alt="HTK icon" />
+
 # HTK
 
-HTK is a cross-platform HTTP/TLS debugging proxy: a Rust proxy/daemon core, an
-Electron + React desktop app, a Flutter desktop UI, and Android/iOS companion
-apps for remote capture.
+**Open-source local proxy and API client for real traffic — desktop, browser, mobile, HTTP/3, gRPC, WebSocket, SSE and MQTT.**
+
+[![Latest release](https://img.shields.io/github/v/release/PrinceJack73/htk?style=for-the-badge&label=release&color=C8F751)](https://github.com/PrinceJack73/htk/releases/latest)
+[![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-C8F751?style=for-the-badge)](LICENSE)
+[![Platforms: Windows • macOS • Android](https://img.shields.io/badge/platforms-Windows%20%E2%80%A2%20macOS%20%E2%80%A2%20Android-6EA8FE?style=for-the-badge)](#downloads)
+
+**[Download v0.10.30](https://github.com/PrinceJack73/htk/releases/tag/v0.10.30)** ·
+[Windows](#downloads) · [macOS](#downloads) · [Android Companion](#downloads) ·
+[Documentation](#documentation) · [Security model](docs/security-model.md)
+
+</div>
+
+![HTK live capture view showing HTTP/2 and HTTP/3 traffic, headers and a JSON response body](docs/assets/screenshots/capture.png)
+
+HTK is a cross-platform HTTP/TLS debugging proxy and API client: a Rust
+proxy/daemon core, an Electron + React desktop app, a Flutter desktop UI, and
+Android/iOS companion apps for remote capture. Traffic, rules and collections
+stay on your machine, and the project is licensed AGPL-3.0-or-later.
 
 **Status:** v0.10.30. The current desktop app is in
 [`apps/desktop-react`](apps/desktop-react/README.md). The earlier Flutter
 desktop UI remains in [`apps/desktop`](apps/desktop/README.md), and the mobile
 companions are in [`apps/mobile`](apps/mobile/README.md).
+
+## Why HTK
+
+- **One local tool for real traffic** — inspect HTTPS from browsers, desktop
+  apps and phones, then replay, edit, mock or turn requests into API collections.
+- **Modern protocols included** — HTTP/3 (QUIC), HTTP/2, WebSocket, SSE, gRPC,
+  Socket.IO and MQTT.
+- **Desktop + mobile capture** — pair the Android companion over pinned TLS,
+  capture on-device through a proxy-only VPN, or use **Devices** for emulators
+  and rooted phones.
+- **Debug and modify** — rules, mocks, breakpoints, response overrides,
+  redirects, header/body rewrites and request replay.
+- **Open source and local-first** — AGPL-3.0-or-later, no telemetry or
+  auto-update, encrypted team bundles, opt-in MCP/AI access.
+
+## Downloads
+
+Latest release: **[v0.10.30](https://github.com/PrinceJack73/htk/releases/tag/v0.10.30)** ·
+[Checksums (SHA256SUMS.txt)](https://github.com/PrinceJack73/htk/releases/download/v0.10.30/SHA256SUMS.txt)
+
+| Platform | Artifact | Notes |
+|---|---|---|
+| Windows x64 | [htk-0.10.30-win-x64.exe](https://github.com/PrinceJack73/htk/releases/download/v0.10.30/htk-0.10.30-win-x64.exe) | NSIS installer; unsigned, so SmartScreen may warn — choose **More info → Run anyway** |
+| macOS arm64 | [htk-0.10.30-mac-arm64.dmg](https://github.com/PrinceJack73/htk/releases/download/v0.10.30/htk-0.10.30-mac-arm64.dmg) | Apple Silicon; signed with an Apple Development certificate but not notarized; right-click → **Open** on first launch if Gatekeeper prompts |
+| Android | [htk-companion-0.2.4-android-universal.apk](https://github.com/PrinceJack73/htk/releases/download/v0.10.30/htk-companion-0.2.4-android-universal.apk) | HTK Companion app; release build uses debug signing (testing/verification only) |
+
+Builds for macOS Intel (`package:mac:x64`), Linux (`package:linux`) and the Rust
+daemon are available from source. See
+[`apps/desktop-react/README.md`](apps/desktop-react/README.md) and
+[`docs/packaging.md`](docs/packaging.md).
+
+## Screenshots
+
+| API client | Rules & mocks |
+|---|---|
+| ![HTK API client sending a POST request and showing the JSON response](docs/assets/screenshots/api-client.png) | ![HTK interception rules editor with header, mock and breakpoint rules](docs/assets/screenshots/rules.png) |
+
+## How HTK compares
+
+HTK is not trying to replace every feature of every API platform. It is built
+for the moment you need to **see what an app actually sent, change it, and repeat
+it** without moving between a proxy, a mock tool and an API client.
+
+| Tool | Strong at | Where HTK differs |
+|---|---|---|
+| **Postman** | API collaboration, workspaces and a large integration ecosystem | HTK is open source and local-first, with native MITM capture, breakpoints, mocks and protocol workspaces alongside the API client |
+| **Requestly** | Browser-extension interception and quick request rewriting | HTK combines a desktop MITM proxy, Android companion capture, an API client and encrypted team bundles in one app |
+| **Charles Proxy** | Classic cross-platform proxy inspection with breakpoints and rewrites | HTK is open source and adds an API client, HTTP/3/QUIC tooling, gRPC/MQTT workspaces and MCP/AI access |
+| **Proxyman** | Polished native macOS/iOS debugging | HTK is open source and cross-platform (Windows, macOS, Android) with an API client and automation-friendly CLI daemon |
+
+Feature sets change; check each vendor's current docs before choosing. Other
+open-source options such as mitmproxy and HTTP Toolkit are also excellent
+choices with different trade-offs.
 
 ## Features
 
