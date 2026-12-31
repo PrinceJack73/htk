@@ -56,7 +56,7 @@ pub fn set(enabled: bool, target: &ProxyTarget, service: Option<&str>) -> Result
     Ok(service)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const WINDOWS_INTERNET_SETTINGS: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
@@ -110,7 +110,7 @@ fn set_windows(enabled: bool, target: &ProxyTarget, service: Option<&str>) -> Re
     Ok("Windows (current user)".to_string())
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn refresh_wininet() -> Result<()> {
     use base64::Engine as _;
 
