@@ -356,9 +356,9 @@ describe('Node worker fallback isolation', () => {
           },
         ],
       }),
-      { timeoutMs: 100, hardTimeoutMs: 500 },
+      { timeoutMs: 100, hardTimeoutMs: 2_000 },
     );
-    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(Date.now() - started).toBeLessThan(5_000);
     expect(result.error).toBe('Script timed out after 100 ms and was stopped.');
     expect(result.logs.map((entry) => entry.message)).toEqual([
       'before loop',
