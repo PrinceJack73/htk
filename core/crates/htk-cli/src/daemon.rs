@@ -6051,9 +6051,9 @@ mod tests {
             .with_max_response_bytes(32 * 1024 * 1024);
         });
 
-        // Safe: the origin redirects before the client sends any DATA. Delay the
-        // queued DATA/close messages so the response head deterministically wins
-        // the driver's redirect race.
+        // Safe: the origin redirects before the client sends any DATA. Hold the
+        // queued DATA/close messages until the redirected response head is
+        // observed so the response head deterministically wins the redirect race.
         let redirect_url = format!("https://127.0.0.1:{}/bidi-redirect", origin.port());
         let final_url = format!("https://127.0.0.1:{}/bidi-final", origin.port());
         let document = format!(
@@ -6064,7 +6064,7 @@ mod tests {
             document: document.clone(),
             data: Vec::new(),
         };
-        let rest = vec![
+        let rest = [
             ApiStreamClientMessage {
                 kind: "data".to_string(),
                 data: b"hello".to_vec(),
@@ -6075,21 +6075,30 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let inbound =
-            tokio_stream::once(open).chain(tokio_stream::iter(rest).then(|message| async move {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                message
-            }));
+        let (inbound_tx, inbound_rx) = mpsc::channel(4);
+        inbound_tx.send(open).await.expect("send open message");
+        let mut inbound_tx = Some(inbound_tx);
 
         let mut client = start_local_capture_client(Arc::clone(&daemon)).await;
         let mut stream = client
-            .bidi_api_request(authorized(inbound, &token).expect("authorized"))
+            .bidi_api_request(
+                authorized(ReceiverStream::new(inbound_rx), &token).expect("authorized"),
+            )
             .await
             .expect("stream")
             .into_inner();
         let mut events = Vec::new();
         while let Some(event) = stream.next().await {
-            events.push(event.expect("event"));
+            let event = event.expect("event");
+            if event.kind == "headers" {
+                if let Some(tx) = inbound_tx.take() {
+                    for message in rest.iter().cloned() {
+                        tx.send(message).await.expect("send bidi message");
+                    }
+                    drop(tx);
+                }
+            }
+            events.push(event);
         }
         let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
         assert_eq!(kinds.first(), Some(&"headers"), "{kinds:?}");

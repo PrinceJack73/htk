@@ -153,17 +153,19 @@ fn text_mode_frame_chunks(frames: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let encoded = base64::engine::general_purpose::STANDARD
         .encode(joined)
         .into_bytes();
-    encoded
-        .chunks(5)
-        .map(|chunk| chunk.to_vec())
-        .collect()
+    encoded.chunks(5).map(|chunk| chunk.to_vec()).collect()
 }
 
 #[tokio::test]
 async fn h2c_prior_knowledge_supports_unary_server_streaming_and_bidi() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
-    let seen = Arc::new(Mutex::new(Vec::<(String, String, Vec<(String, String)>, Vec<u8>)>::new()));
+    let seen = Arc::new(Mutex::new(Vec::<(
+        String,
+        String,
+        Vec<(String, String)>,
+        Vec<u8>,
+    )>::new()));
     let recorded = Arc::clone(&seen);
     tokio::spawn(async move {
         loop {
@@ -200,10 +202,12 @@ async fn h2c_prior_knowledge_supports_unary_server_streaming_and_bidi() {
                             received.extend_from_slice(&chunk);
                             let _ = body.flow_control().release_capacity(chunk.len());
                         }
-                        recorded
-                            .lock()
-                            .expect("seen")
-                            .push((method, path.clone(), headers, received));
+                        recorded.lock().expect("seen").push((
+                            method,
+                            path.clone(),
+                            headers,
+                            received,
+                        ));
 
                         let response = http::Response::builder()
                             .status(200)
@@ -301,7 +305,12 @@ async fn h2c_prior_knowledge_supports_unary_server_streaming_and_bidi() {
         .finish(&[], Duration::from_secs(5))
         .await
         .expect("finish");
-    let mut response = bidi.take_response().expect("response").head(Duration::from_secs(5)).await.expect("response head");
+    let mut response = bidi
+        .take_response()
+        .expect("response")
+        .head(Duration::from_secs(5))
+        .await
+        .expect("response head");
     assert_eq!(response.status, 200);
     assert_eq!(response.protocol, StreamProtocol::H2);
     let mut bidi_body = Vec::new();
@@ -320,8 +329,9 @@ async fn h2c_prior_knowledge_supports_unary_server_streaming_and_bidi() {
         .iter()
         .any(|(method, path, headers, body)| method == "POST"
             && path == "/demo.Pinger/Unary"
-            && headers.iter().any(|(name, value)| name == "content-type"
-                && value.contains("application/grpc"))
+            && headers
+                .iter()
+                .any(|(name, value)| name == "content-type" && value.contains("application/grpc"))
             && body == &outbound));
 }
 
@@ -352,18 +362,15 @@ async fn grpc_web_binary_unary_streaming_and_trailers_status() {
     })
     .await;
     let outbound = grpc_frame(b"request");
-    let json = |path: &str, streaming: bool| {
+    let json = |path: &str| {
         format!(
             r#"{{"method":"POST","url":"http://{addr}{path}","headers":{{"content-type":"application/grpc+proto","te":"trailers"}},"body":{{"mode":"base64","base64":"{}"}},"settings":{{"http_version":"h1","grpc_protocol":"grpc-web","follow_redirects":false,"timeoutMs":5000}}}}"#,
             base64::engine::general_purpose::STANDARD.encode(&outbound),
         )
-        + if streaming { "" } else { "" }
     };
 
     // Unary gRPC-Web returns native gRPC frames plus the trailers-frame status.
-    let response = client()
-        .send(&spec(&json("/demo.Pinger/Unary", false)))
-        .await;
+    let response = client().send(&spec(&json("/demo.Pinger/Unary"))).await;
     assert_eq!(response.status, 200);
     assert!(response.error.is_none(), "{:?}", response.error);
     assert_eq!(response.protocol, "http/1.1");
@@ -379,7 +386,7 @@ async fn grpc_web_binary_unary_streaming_and_trailers_status() {
 
     // Server streaming gRPC-Web forwards frames and trailer status.
     let mut head = client()
-        .send_streaming(&spec(&json("/demo.Pinger/Stream", true)))
+        .send_streaming(&spec(&json("/demo.Pinger/Stream")))
         .await
         .expect("grpc-web stream");
     assert_eq!(head.status, 200);
@@ -408,9 +415,7 @@ async fn grpc_web_binary_unary_streaming_and_trailers_status() {
         .any(|(name, value)| name == "grpc-message" && value == "OK"));
 
     // A trailers-only error response preserves the non-OK status/message.
-    let error = client()
-        .send(&spec(&json("/demo.Pinger/Error", false)))
-        .await;
+    let error = client().send(&spec(&json("/demo.Pinger/Error"))).await;
     assert_eq!(error.status, 200);
     assert!(error.error.is_none(), "{:?}", error.error);
     assert!(error.body.is_empty());
@@ -427,7 +432,10 @@ async fn grpc_web_binary_unary_streaming_and_trailers_status() {
     assert_eq!(seen.len(), 3);
     for request in &seen {
         assert_eq!(request.method, "POST");
-        assert_eq!(request.header("content-type"), Some("application/grpc-web+proto"));
+        assert_eq!(
+            request.header("content-type"),
+            Some("application/grpc-web+proto")
+        );
         assert_eq!(request.header("x-grpc-web"), Some("1"));
         assert_eq!(request.header("te"), None);
         assert_eq!(request.body, outbound);
@@ -436,7 +444,7 @@ async fn grpc_web_binary_unary_streaming_and_trailers_status() {
 
 #[tokio::test]
 async fn grpc_web_text_base64_unary_and_streaming() {
-    let frames = vec![grpc_frame(b"alpha"), grpc_frame(b"beta")];
+    let frames = [grpc_frame(b"alpha"), grpc_frame(b"beta")];
     let all_frames = frames.concat();
     let mut body_with_trailers = all_frames.clone();
     body_with_trailers.extend_from_slice(&trailer_frame("0", "OK"));
@@ -461,7 +469,7 @@ async fn grpc_web_text_base64_unary_and_streaming() {
     let outbound_b64 = base64::engine::general_purpose::STANDARD.encode(&outbound);
     let json = format!(
         r#"{{"method":"POST","url":"http://{addr}/demo.Pinger/Text","headers":{{"content-type":"application/grpc+proto"}},"body":{{"mode":"base64","base64":"{}"}},"settings":{{"grpc_protocol":"grpc-web-text","follow_redirects":false,"timeoutMs":5000}}}}"#,
-        base64::engine::general_purpose::STANDARD.encode(&grpc_frame(b"text-request"))
+        base64::engine::general_purpose::STANDARD.encode(grpc_frame(b"text-request"))
     );
     let response = client().send(&spec(&json)).await;
     assert_eq!(response.status, 200);
@@ -555,8 +563,12 @@ fn exposes_grpc_protocol_settings_and_defaults() {
     assert_eq!(parsed.settings.http_version, "h2c");
     assert_eq!(parsed.settings.grpc_protocol, GrpcProtocol::GrpcWebText);
     assert!(!parsed.settings.verify_tls);
-    assert_eq!(parsed.settings.grpc_protocol.content_type(), "application/grpc-web-text+proto");
-    let default = RequestSpec::parse(r#"{"method":"GET","url":"http://127.0.0.1:1/x"}"#).expect("spec");
+    assert_eq!(
+        parsed.settings.grpc_protocol.content_type(),
+        "application/grpc-web-text+proto"
+    );
+    let default =
+        RequestSpec::parse(r#"{"method":"GET","url":"http://127.0.0.1:1/x"}"#).expect("spec");
     assert_eq!(default.settings.grpc_protocol, GrpcProtocol::Grpc);
     assert!(RequestSpec::parse(
         r#"{"method":"GET","url":"http://127.0.0.1:1/x","settings":{"grpc_protocol":"bogus"}}"#

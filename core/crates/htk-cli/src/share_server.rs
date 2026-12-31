@@ -191,10 +191,7 @@ fn router(state: AppState) -> Router {
             get(download_bundle).delete(delete_bundle),
         )
         .route("/s/:id", get(download_bundle))
-        .route(
-            "/v1/workspaces/:workspace/notes",
-            get(pull_workspace_notes),
-        )
+        .route("/v1/workspaces/:workspace/notes", get(pull_workspace_notes))
         .route(
             "/v1/workspaces/:workspace/notes/sync",
             post(sync_workspace_notes),
@@ -451,6 +448,7 @@ impl NotesStore {
     }
 
     async fn prepare(&self) -> Result<()> {
+        #[cfg(unix)]
         let existed = tokio::fs::metadata(&self.root).await.is_ok();
         tokio::fs::create_dir_all(&self.root)
             .await
@@ -537,9 +535,9 @@ fn valid_workspace(workspace: &str) -> bool {
 fn valid_item_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ITEM_ID_LEN
-        && id.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
-        })
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
 }
 
 fn contains_control(value: &str) -> bool {
@@ -598,14 +596,20 @@ fn prepare_incoming(item: IncomingNoteItem) -> Result<PreparedNote, String> {
         ));
     }
     if contains_control(target) {
-        return Err(format!("note {} target contains a control character", item.id));
+        return Err(format!(
+            "note {} target contains a control character",
+            item.id
+        ));
     }
     let author_id = item.author_id.trim();
     if author_id.is_empty() || author_id.len() > MAX_AUTHOR_ID_LEN {
         return Err(format!("note {} has an invalid author id", item.id));
     }
     if contains_control(author_id) {
-        return Err(format!("note {} author id contains a control character", item.id));
+        return Err(format!(
+            "note {} author id contains a control character",
+            item.id
+        ));
     }
     let author_name = item.author_name.trim();
     if author_name.is_empty() || author_name.chars().count() > MAX_AUTHOR_NAME_CHARS {
@@ -615,7 +619,10 @@ fn prepare_incoming(item: IncomingNoteItem) -> Result<PreparedNote, String> {
         ));
     }
     if contains_control(author_name) {
-        return Err(format!("note {} author name contains a control character", item.id));
+        return Err(format!(
+            "note {} author name contains a control character",
+            item.id
+        ));
     }
     if item.updated_at_unix_ms == 0 {
         return Err(format!("note {} has no updated timestamp", item.id));
@@ -706,7 +713,10 @@ async fn pull_workspace_notes(
     let _guard = lock.lock().await;
     let document = state.notes.load(&workspace).await.map_err(|error| {
         tracing::error!(%error, "failed to load workspace notes");
-        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "share relay storage error")
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "share relay storage error",
+        )
     })?;
     let items = document.items_sorted();
     Ok(Json(PullResponse {
@@ -764,16 +774,20 @@ async fn sync_workspace_notes(
                 format!("duplicate note id in sync: {:?}", item.id),
             ));
         }
-        prepared.push(prepare_incoming(item).map_err(|message| {
-            ApiError::new(StatusCode::BAD_REQUEST, message)
-        })?);
+        prepared.push(
+            prepare_incoming(item)
+                .map_err(|message| ApiError::new(StatusCode::BAD_REQUEST, message))?,
+        );
     }
 
     let lock = state.notes.lock_for(&workspace).await;
     let _guard = lock.lock().await;
     let mut document = state.notes.load(&workspace).await.map_err(|error| {
         tracing::error!(%error, "failed to load workspace notes");
-        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "share relay storage error")
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "share relay storage error",
+        )
     })?;
     let original_revision = document.revision;
     let mut accepted = Vec::new();
@@ -994,6 +1008,7 @@ impl BundleStore {
     }
 
     async fn prepare(&self) -> Result<()> {
+        #[cfg(unix)]
         let existed = tokio::fs::metadata(&self.root).await.is_ok();
         tokio::fs::create_dir_all(&self.root)
             .await
@@ -1260,9 +1275,10 @@ mod tests {
             .body(Body::empty())
             .expect("request");
         if let Some(auth) = auth {
-            request
-                .headers_mut()
-                .insert(header::AUTHORIZATION, HeaderValue::from_str(auth).expect("auth"));
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(auth).expect("auth"),
+            );
         }
         request
     }
@@ -1275,9 +1291,10 @@ mod tests {
             .body(Body::from(body.to_string()))
             .expect("request");
         if let Some(auth) = auth {
-            request
-                .headers_mut()
-                .insert(header::AUTHORIZATION, HeaderValue::from_str(auth).expect("auth"));
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(auth).expect("auth"),
+            );
         }
         request
     }
@@ -1608,7 +1625,7 @@ mod tests {
         let (router, store) = app(&config(dir.path(), None, 4 * 1024 * 1024)).await;
         let uploaded = upload(&router, &envelope()).await;
         let path = store.path_for(&uploaded.id);
-        let file = File::open(&path).expect("open");
+        let file = File::options().write(true).open(&path).expect("open");
         file.set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1)))
             .expect("backdate");
         drop(file);
@@ -1634,7 +1651,10 @@ mod tests {
         let expired = store.put(&envelope()).await.expect("expired");
         let fresh = store.put(&envelope()).await.expect("fresh");
         let expired_path = store.path_for(&expired.id);
-        let file = File::open(&expired_path).expect("open");
+        let file = File::options()
+            .write(true)
+            .open(&expired_path)
+            .expect("open");
         file.set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1)))
             .expect("backdate");
         drop(file);
@@ -1654,7 +1674,7 @@ mod tests {
         let fresh = dir.path().join(".tmp-fresh");
         tokio::fs::write(&stale, b"partial").await.expect("stale");
         tokio::fs::write(&fresh, b"partial").await.expect("fresh");
-        let file = File::open(&stale).expect("open");
+        let file = File::options().write(true).open(&stale).expect("open");
         file.set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1)))
             .expect("backdate");
         drop(file);
@@ -1831,7 +1851,10 @@ mod tests {
         assert_eq!(edited_result["conflicts"], serde_json::json!([]));
         assert_eq!(edited_result["revision"], 2);
         assert_eq!(edited_result["items"][0]["author_name"], "Bob");
-        assert_eq!(edited_result["items"][0]["tags"], serde_json::json!(["auth", "flaky"]));
+        assert_eq!(
+            edited_result["items"][0]["tags"],
+            serde_json::json!(["auth", "flaky"])
+        );
         assert_eq!(edited_result["items"][0]["created_at_unix_ms"], 1_000);
 
         // Client A deletes on top of revision 2 -> tombstone propagates.
@@ -1878,7 +1901,13 @@ mod tests {
 
         // A strictly newer edit may win LWW even after a tombstone, and the
         // response reports that the overwritten tombstone conflicted.
-        let mut revived = note_item("cap_1", "capture:GET api.test/users", "Back again", 2, 4_000);
+        let mut revived = note_item(
+            "cap_1",
+            "capture:GET api.test/users",
+            "Back again",
+            2,
+            4_000,
+        );
         revived["author_id"] = serde_json::json!("user-b");
         revived["author_name"] = serde_json::json!("Bob");
         let revived_result: serde_json::Value = response_json(
@@ -1939,7 +1968,10 @@ mod tests {
         assert_eq!(bob_result["revision"], 2);
         assert_eq!(bob_result["accepted"], serde_json::json!(["cmt_1"]));
         assert_eq!(bob_result["conflicts"][0]["resolution"], "local-wins");
-        assert_eq!(bob_result["conflicts"][0]["server_item"]["note"], "Original");
+        assert_eq!(
+            bob_result["conflicts"][0]["server_item"]["note"],
+            "Original"
+        );
         assert_eq!(bob_result["items"][0]["note"], "Bob edit");
 
         // Alice edits the same base revision 1 with an older timestamp ->
@@ -1963,7 +1995,10 @@ mod tests {
         .await;
         assert_eq!(alice_result["accepted"], serde_json::json!([]));
         assert_eq!(alice_result["conflicts"][0]["resolution"], "server-wins");
-        assert_eq!(alice_result["conflicts"][0]["server_item"]["author_name"], "Bob");
+        assert_eq!(
+            alice_result["conflicts"][0]["server_item"]["author_name"],
+            "Bob"
+        );
         assert_eq!(alice_result["items"][0]["note"], "Bob edit");
         assert_eq!(alice_result["revision"], 2);
 
@@ -1987,7 +2022,10 @@ mod tests {
         .await;
         assert_eq!(newer_result["revision"], 3);
         assert_eq!(newer_result["conflicts"][0]["resolution"], "local-wins");
-        assert_eq!(newer_result["conflicts"][0]["server_item"]["note"], "Bob edit");
+        assert_eq!(
+            newer_result["conflicts"][0]["server_item"]["note"],
+            "Bob edit"
+        );
         assert_eq!(newer_result["items"][0]["note"], "Alice newer");
     }
 

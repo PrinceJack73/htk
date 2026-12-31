@@ -1090,6 +1090,10 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
+fn json_path(path: &std::path::Path) -> String {
+    serde_json::to_string(&path.to_string_lossy()).expect("encode JSON path")
+}
+
 #[tokio::test]
 async fn multipart_sends_text_and_file_fields_with_a_safe_boundary() {
     let (addr, seen) = start_h1_origin(|_| response("200 OK", &[], b"ok"));
@@ -1104,9 +1108,9 @@ async fn multipart_sends_text_and_file_fields_with_a_safe_boundary() {
                 {{"name":"title","value":"hello"}},
                 {{"name":"tag","value":"one"}},
                 {{"name":"tag","value":"two"}},
-                {{"name":"file","path":"{path}","filename":"a.txt"}}
+                {{"name":"file","path":{path},"filename":"a.txt"}}
             ]}}}}}}"#,
-            path = file.display()
+            path = json_path(&file)
         ),
     )
     .await;
@@ -1150,10 +1154,10 @@ async fn multipart_sanitizes_filenames_and_infers_content_types() {
 
     let spec_json = format!(
         r#"{{"method":"POST","url":"http://{addr}/upload","body":{{"mode":"multipart","multipart":{{"fields":[
-            {{"name":"f","path":"{path}","filename":"../evil\r\nname.weird"}},
-            {{"name":"typed","path":"{path}","filename":"data.bin","content_type":"application/x-custom"}}
+            {{"name":"f","path":{path},"filename":"../evil\r\nname.weird"}},
+            {{"name":"typed","path":{path},"filename":"data.bin","content_type":"application/x-custom"}}
         ]}}}}}}"#,
-        path = file.display()
+        path = json_path(&file)
     );
     let result = send(&client(), &spec_json).await;
     assert_eq!(result.status, 200, "{:?}", result.error);
@@ -1183,8 +1187,8 @@ fn multipart_rejects_missing_oversized_and_escaping_files() {
     let url = "http://127.0.0.1:1/upload";
 
     let missing_spec = format!(
-        r#"{{"method":"POST","url":"{url}","body":{{"mode":"multipart","multipart":{{"fields":[{{"name":"f","path":"{path}"}}]}}}}}}"#,
-        path = missing.display()
+        r#"{{"method":"POST","url":"{url}","body":{{"mode":"multipart","multipart":{{"fields":[{{"name":"f","path":{path}}}]}}}}}}"#,
+        path = json_path(&missing)
     );
     let error = RequestSpec::parse(&missing_spec).expect_err("missing file");
     assert!(
@@ -1193,8 +1197,8 @@ fn multipart_rejects_missing_oversized_and_escaping_files() {
     );
 
     let oversized_spec = format!(
-        r#"{{"method":"POST","url":"{url}","body":{{"mode":"multipart","multipart":{{"fields":[{{"name":"f","path":"{path}"}}]}}}}}}"#,
-        path = file.display()
+        r#"{{"method":"POST","url":"{url}","body":{{"mode":"multipart","multipart":{{"fields":[{{"name":"f","path":{path}}}]}}}}}}"#,
+        path = json_path(&file)
     );
     let error = RequestSpec::parse_with_limits(&oversized_spec, 16).expect_err("oversized");
     assert!(
@@ -1214,8 +1218,8 @@ fn multipart_rejects_missing_oversized_and_escaping_files() {
         let link = dir.join("link.bin");
         std::os::unix::fs::symlink(&file, &link).expect("symlink");
         let link_spec = format!(
-            r#"{{"method":"POST","url":"{url}","body":{{"mode":"multipart","multipart":{{"fields":[{{"name":"f","path":"{path}"}}]}}}}}}"#,
-            path = link.display()
+            r#"{{"method":"POST","url":"{url}","body":{{"mode":"multipart","multipart":{{"fields":[{{"name":"f","path":{path}}}]}}}}}}"#,
+            path = json_path(&link)
         );
         let error = RequestSpec::parse_with_limits(&link_spec, 16).expect_err("symlink cap");
         assert!(
@@ -1225,8 +1229,8 @@ fn multipart_rejects_missing_oversized_and_escaping_files() {
     }
 
     let directory_spec = format!(
-        r#"{{"method":"POST","url":"{url}","body":{{"mode":"multipart","multipart":{{"fields":[{{"name":"f","path":"{path}"}}]}}}}}}"#,
-        path = dir.display()
+        r#"{{"method":"POST","url":"{url}","body":{{"mode":"multipart","multipart":{{"fields":[{{"name":"f","path":{path}}}]}}}}}}"#,
+        path = json_path(&dir)
     );
     let error = RequestSpec::parse(&directory_spec).expect_err("directory");
     assert!(

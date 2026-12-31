@@ -95,7 +95,10 @@ pub fn parse_type2(message: &[u8]) -> Result<Type2Message, String> {
         let offset = read_u32(message, 44)? as usize;
         if len == 0 {
             Vec::new()
-        } else if offset.checked_add(len).is_some_and(|end| end <= message.len()) {
+        } else if offset
+            .checked_add(len)
+            .is_some_and(|end| end <= message.len())
+        {
             message[offset..offset + len].to_vec()
         } else {
             return Err("NTLM Type 2 target info is out of bounds".to_string());
@@ -186,7 +189,10 @@ pub fn authenticate_message_with(
             | NEGOTIATE_TARGET_INFO
             | NEGOTIATE_128
             | NEGOTIATE_56);
-    flags |= NEGOTIATE_UNICODE | NEGOTIATE_NTLM | NEGOTIATE_EXTENDED_SESSIONSECURITY | NEGOTIATE_ALWAYS_SIGN;
+    flags |= NEGOTIATE_UNICODE
+        | NEGOTIATE_NTLM
+        | NEGOTIATE_EXTENDED_SESSIONSECURITY
+        | NEGOTIATE_ALWAYS_SIGN;
     flags &= !(NEGOTIATE_SIGN | NEGOTIATE_SEAL | NEGOTIATE_VERSION);
 
     let mut payload = Vec::new();
@@ -303,7 +309,7 @@ fn md4(data: &[u8]) -> [u8; 16] {
     let mut c = 0x98ba_dcfeu32;
     let mut d = 0x1032_5476u32;
 
-    for chunk in message.chunks_exact(64) {
+    for chunk in message.as_chunks::<64>().0 {
         let mut x = [0u32; 16];
         for (index, word) in x.iter_mut().enumerate() {
             *word = u32::from_le_bytes([
@@ -324,10 +330,30 @@ fn md4(data: &[u8]) -> [u8; 16] {
                 _ => (c & d) | (!c & a),
             };
             match index % 4 {
-                0 => a = a.wrapping_add(f).wrapping_add(x[index]).rotate_left(s1[index % 4]),
-                1 => d = d.wrapping_add(f).wrapping_add(x[index]).rotate_left(s1[index % 4]),
-                2 => c = c.wrapping_add(f).wrapping_add(x[index]).rotate_left(s1[index % 4]),
-                _ => b = b.wrapping_add(f).wrapping_add(x[index]).rotate_left(s1[index % 4]),
+                0 => {
+                    a = a
+                        .wrapping_add(f)
+                        .wrapping_add(x[index])
+                        .rotate_left(s1[index % 4])
+                }
+                1 => {
+                    d = d
+                        .wrapping_add(f)
+                        .wrapping_add(x[index])
+                        .rotate_left(s1[index % 4])
+                }
+                2 => {
+                    c = c
+                        .wrapping_add(f)
+                        .wrapping_add(x[index])
+                        .rotate_left(s1[index % 4])
+                }
+                _ => {
+                    b = b
+                        .wrapping_add(f)
+                        .wrapping_add(x[index])
+                        .rotate_left(s1[index % 4])
+                }
             }
         }
 
@@ -341,10 +367,34 @@ fn md4(data: &[u8]) -> [u8; 16] {
                 _ => (c & d) | (c & a) | (d & a),
             };
             match index % 4 {
-                0 => a = a.wrapping_add(f).wrapping_add(x[k]).wrapping_add(0x5a82_7999).rotate_left(s2[index % 4]),
-                1 => d = d.wrapping_add(f).wrapping_add(x[k]).wrapping_add(0x5a82_7999).rotate_left(s2[index % 4]),
-                2 => c = c.wrapping_add(f).wrapping_add(x[k]).wrapping_add(0x5a82_7999).rotate_left(s2[index % 4]),
-                _ => b = b.wrapping_add(f).wrapping_add(x[k]).wrapping_add(0x5a82_7999).rotate_left(s2[index % 4]),
+                0 => {
+                    a = a
+                        .wrapping_add(f)
+                        .wrapping_add(x[k])
+                        .wrapping_add(0x5a82_7999)
+                        .rotate_left(s2[index % 4])
+                }
+                1 => {
+                    d = d
+                        .wrapping_add(f)
+                        .wrapping_add(x[k])
+                        .wrapping_add(0x5a82_7999)
+                        .rotate_left(s2[index % 4])
+                }
+                2 => {
+                    c = c
+                        .wrapping_add(f)
+                        .wrapping_add(x[k])
+                        .wrapping_add(0x5a82_7999)
+                        .rotate_left(s2[index % 4])
+                }
+                _ => {
+                    b = b
+                        .wrapping_add(f)
+                        .wrapping_add(x[k])
+                        .wrapping_add(0x5a82_7999)
+                        .rotate_left(s2[index % 4])
+                }
             }
         }
 
@@ -354,19 +404,40 @@ fn md4(data: &[u8]) -> [u8; 16] {
             let f = b ^ c ^ d;
             let value = x[*k];
             match step % 4 {
-                0 => a = a.wrapping_add(f).wrapping_add(value).wrapping_add(0x6ed9_eba1).rotate_left(s3[step % 4]),
-                1 => d = {
-                    let f = a ^ b ^ c;
-                    d.wrapping_add(f).wrapping_add(value).wrapping_add(0x6ed9_eba1).rotate_left(s3[step % 4])
-                },
-                2 => c = {
-                    let f = d ^ a ^ b;
-                    c.wrapping_add(f).wrapping_add(value).wrapping_add(0x6ed9_eba1).rotate_left(s3[step % 4])
-                },
-                _ => b = {
-                    let f = c ^ d ^ a;
-                    b.wrapping_add(f).wrapping_add(value).wrapping_add(0x6ed9_eba1).rotate_left(s3[step % 4])
-                },
+                0 => {
+                    a = a
+                        .wrapping_add(f)
+                        .wrapping_add(value)
+                        .wrapping_add(0x6ed9_eba1)
+                        .rotate_left(s3[step % 4])
+                }
+                1 => {
+                    d = {
+                        let f = a ^ b ^ c;
+                        d.wrapping_add(f)
+                            .wrapping_add(value)
+                            .wrapping_add(0x6ed9_eba1)
+                            .rotate_left(s3[step % 4])
+                    }
+                }
+                2 => {
+                    c = {
+                        let f = d ^ a ^ b;
+                        c.wrapping_add(f)
+                            .wrapping_add(value)
+                            .wrapping_add(0x6ed9_eba1)
+                            .rotate_left(s3[step % 4])
+                    }
+                }
+                _ => {
+                    b = {
+                        let f = c ^ d ^ a;
+                        b.wrapping_add(f)
+                            .wrapping_add(value)
+                            .wrapping_add(0x6ed9_eba1)
+                            .rotate_left(s3[step % 4])
+                    }
+                }
             }
         }
 
@@ -401,7 +472,10 @@ mod tests {
             hex(&md4(b"message digest")),
             "d9130a8164549fe818874806e1c7014b"
         );
-        assert_eq!(hex(&md4(&utf16le("password"))), "8846f7eaee8fb117ad06bdd830b7586c");
+        assert_eq!(
+            hex(&md4(&utf16le("password"))),
+            "8846f7eaee8fb117ad06bdd830b7586c"
+        );
     }
 
     #[test]
@@ -459,10 +533,7 @@ mod tests {
         assert!(nt_len > 16);
         assert_eq!(domain_len, "Domain".encode_utf16().count() * 2);
         assert_eq!(user_len, "User".encode_utf16().count() * 2);
-        assert_eq!(
-            ws_len,
-            "WORKSTATION".encode_utf16().count() * 2
-        );
+        assert_eq!(ws_len, "WORKSTATION".encode_utf16().count() * 2);
         let nt_offset = read_u32(&msg, 24).unwrap() as usize;
         let client_blob = &msg[nt_offset + 16..nt_offset + nt_len];
         assert_eq!(&client_blob[..8], &[1, 1, 0, 0, 0, 0, 0, 0]);

@@ -6,11 +6,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::Engine as _;
 use htk_core::{
     init_crypto, Ca, CaptureBus, CapturedFrame, FrameLimits, ProxyConfig, RuleStore, Store,
     UpstreamPool, WsDirection,
 };
-use base64::Engine as _;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -160,7 +160,10 @@ async fn websocket_upgrade_returns_opted_in_exchange_id_without_capturing_marker
     let head = read_head(&mut client).await;
     assert!(head.starts_with("HTTP/1.1 101"), "expected 101:\n{head}");
     let exchange_id = exchange_id_from_head(&head).expect("returned exchange id");
-    assert!(exchange_id.starts_with("ex_"), "unexpected exchange id: {exchange_id}");
+    assert!(
+        exchange_id.starts_with("ex_"),
+        "unexpected exchange id: {exchange_id}"
+    );
     assert_eq!(read_server_frame(&mut client).await.1, b"hello");
     drop(client);
 
@@ -175,7 +178,10 @@ async fn websocket_upgrade_returns_opted_in_exchange_id_without_capturing_marker
         {
             break exchange;
         }
-        assert!(Instant::now() < deadline, "returned exchange was not captured");
+        assert!(
+            Instant::now() < deadline,
+            "returned exchange was not captured"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert_eq!(exchange.status, 101);
@@ -219,11 +225,9 @@ async fn websocket_connect_tunnel_returns_exchange_id_and_captures_tls_upgrade()
 
     let authority = format!("127.0.0.1:{}", origin_addr.port());
     let mut raw = TcpStream::connect(proxy_addr).await.expect("connect proxy");
-    raw.write_all(
-        format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes(),
-    )
-    .await
-    .expect("CONNECT");
+    raw.write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes())
+        .await
+        .expect("CONNECT");
     raw.flush().await.expect("flush");
     let connect_head = read_head(&mut raw).await;
     assert!(
@@ -278,9 +282,10 @@ async fn websocket_connect_tunnel_returns_exchange_id_and_captures_tls_upgrade()
         "unexpected captured url: {}",
         exchange.url
     );
-    assert!(exchange.request_headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("x-custom") && value == "tls"
-    }));
+    assert!(exchange
+        .request_headers
+        .iter()
+        .any(|(name, value)| { name.eq_ignore_ascii_case("x-custom") && value == "tls" }));
     assert!(exchange
         .request_headers
         .iter()
@@ -325,16 +330,16 @@ async fn http_exchange_returns_opted_in_exchange_id_without_capturing_marker() {
          X-Htk-Return-Exchange-Id: 1\r\n\
          X-Custom: poll\r\n\r\n"
     );
-    client
-        .write_all(request.as_bytes())
-        .await
-        .expect("request");
+    client.write_all(request.as_bytes()).await.expect("request");
     client.flush().await.expect("flush");
 
     let head = read_head(&mut client).await;
     assert!(head.starts_with("HTTP/1.1 200"), "expected 200:\n{head}");
     let exchange_id = exchange_id_from_head(&head).expect("returned exchange id");
-    assert!(exchange_id.starts_with("ex_"), "unexpected exchange id: {exchange_id}");
+    assert!(
+        exchange_id.starts_with("ex_"),
+        "unexpected exchange id: {exchange_id}"
+    );
     let mut body = [0u8; 5];
     client.read_exact(&mut body).await.expect("body");
     assert_eq!(&body, b"hello");
@@ -399,7 +404,6 @@ async fn fragmented_messages_reassemble_and_search_once() {
     wire.extend_from_slice(&client_frame(0, &[0xbe, 0xef], true));
     client.write_all(&wire).await.expect("binary fragments");
     client.flush().await.expect("flush");
-    drop(client);
 
     let store = Store::open(&store_dir).expect("open store");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -482,6 +486,9 @@ async fn fragmented_messages_reassemble_and_search_once() {
             .matched,
         1
     );
+    // Keep the client open until the relayed frames are captured: closing a
+    // socket with unread server frames pending resets the connection on Windows.
+    drop(client);
 }
 
 /// The control plane (daemon `SendWebSocketFrame`) injects through the live
@@ -1642,7 +1649,7 @@ async fn start_proxy_capture(
     let addr = probe.local_addr().expect("proxy addr");
     drop(probe);
 
-    let dir = std::env::temp_dir().join(format!("htk-ws-{}-{addr}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("htk-ws-{}-{}", std::process::id(), addr.port()));
     let _ = std::fs::remove_dir_all(&dir);
     let store_dir = dir.join("store");
     let ca = Arc::new(Ca::load_or_create(&dir.join("ca")).expect("CA"));

@@ -416,13 +416,11 @@ async fn response_overrides_rewrite_status_and_body() {
             .find(|exchange| exchange.url.ends_with("/body"))
         {
             let body = exchange.response_body.as_ref().expect("captured body");
-            let bytes = store
-                .get_blob(&body.id)
-                .expect("read blob")
-                .expect("blob exists");
-            assert_eq!(bytes, b"replaced body");
-            assert_eq!(exchange.response_body_bytes, bytes.len());
-            break;
+            if let Some(bytes) = store.get_blob(&body.id).expect("read blob") {
+                assert_eq!(bytes, b"replaced body");
+                assert_eq!(exchange.response_body_bytes, bytes.len());
+                break;
+            }
         }
         assert!(std::time::Instant::now() < deadline, "capture not written");
         tokio::time::sleep(Duration::from_millis(50)).await;

@@ -85,8 +85,10 @@ fn decode_string(tag: u8, content: &[u8]) -> Option<String> {
         0x1e => {
             // BMPString: UTF-16BE.
             let units: Vec<u16> = content
-                .chunks_exact(2)
-                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_be_bytes(*pair))
                 .collect();
             String::from_utf16(&units).ok()
         }

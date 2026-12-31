@@ -173,10 +173,10 @@ impl ReplayState {
             .filter(|method| !method.is_empty())
         {
             Some(method) => {
-                if !method.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric()
-                        || b"!#$%&'*+-.^_`|~".contains(&byte)
-                }) {
+                if !method
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+                {
                     bail!("invalid HTTP method {method:?}");
                 }
                 method.to_ascii_uppercase()
@@ -833,9 +833,7 @@ mod tests {
             let (mut stream, _) = listener.accept().await.expect("accept");
             let (head, _) = read_head(&mut stream).await.expect("head");
             stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                )
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await
                 .expect("response");
             head

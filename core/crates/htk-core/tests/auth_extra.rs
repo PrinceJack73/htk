@@ -152,12 +152,7 @@ fn parse_auth_params(header: &str) -> BTreeMap<String, String> {
     params
 }
 
-fn verify_digest_header(
-    request: &Seen,
-    header: &str,
-    algorithm: &str,
-    qop: &str,
-) -> bool {
+fn verify_digest_header(request: &Seen, header: &str, algorithm: &str, qop: &str) -> bool {
     let params = parse_auth_params(header);
     let Some(response) = params.get("response") else {
         return false;
@@ -400,7 +395,8 @@ fn verify_type3(message: &[u8]) -> bool {
     }
     let read_buf = |offset: usize| -> (usize, usize) {
         let len = u16::from_le_bytes(message[offset..offset + 2].try_into().unwrap()) as usize;
-        let start = u32::from_le_bytes(message[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        let start =
+            u32::from_le_bytes(message[offset + 4..offset + 8].try_into().unwrap()) as usize;
         (start, len)
     };
     let (nt_offset, nt_len) = read_buf(20);
@@ -494,9 +490,13 @@ async fn ntlm_v2_completes_three_message_handshake_on_one_connection() {
     assert_eq!(seen.len(), 3);
     assert!(seen[0].header("authorization").is_none());
     assert!(seen[0].body.is_empty());
-    assert!(seen[1].header("authorization").is_some_and(|h| h.starts_with("NTLM ")));
+    assert!(seen[1]
+        .header("authorization")
+        .is_some_and(|h| h.starts_with("NTLM ")));
     assert!(seen[1].body.is_empty());
-    assert!(seen[2].header("authorization").is_some_and(|h| h.starts_with("NTLM ")));
+    assert!(seen[2]
+        .header("authorization")
+        .is_some_and(|h| h.starts_with("NTLM ")));
     assert_eq!(seen[2].body, b"hello");
 }
 

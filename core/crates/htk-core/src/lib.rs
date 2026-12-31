@@ -33,10 +33,9 @@ pub mod ws;
 pub mod ws_tunnel;
 
 pub use api_client::{
-    decode_body,
-    ApiBidiHead, ApiClient, ApiResponse, ApiStreamHead, GrpcProtocol, RequestAuth, RequestSettings,
-    RequestSpec, StreamProtocol, MAX_MULTIPART_BODY_BYTES, MAX_MULTIPART_FILE_BYTES,
-    MAX_RESPONSE_BYTES, MAX_TIMEOUT_MS,
+    decode_body, ApiBidiHead, ApiClient, ApiResponse, ApiStreamHead, GrpcProtocol, RequestAuth,
+    RequestSettings, RequestSpec, StreamProtocol, MAX_MULTIPART_BODY_BYTES,
+    MAX_MULTIPART_FILE_BYTES, MAX_RESPONSE_BYTES, MAX_TIMEOUT_MS,
 };
 pub use api_cookie::{CookieJar, MAX_COOKIES_PER_CONTEXT, MAX_COOKIE_BYTES};
 pub use api_runner::{
@@ -48,8 +47,8 @@ pub use api_runner::{
     SecurityKeychain, SendOptions, SentResponse, MAX_ASSERTIONS, MAX_ASSERTION_JSON_BYTES,
 };
 pub use api_store::{
-    atomic_write, is_sensitive_name, redact_api_url, redact_request_document, ApiStore, ApiStoreError,
-    CollectionDocument, HistoryEntry, HistoryInsert, HistoryPage,
+    atomic_write, is_sensitive_name, redact_api_url, redact_request_document, ApiStore,
+    ApiStoreError, CollectionDocument, HistoryEntry, HistoryInsert, HistoryPage,
 };
 pub use bench::{run as run_bench, BenchConfig, BenchReport, Stats};
 pub use ca::Ca;
@@ -65,7 +64,9 @@ pub use pause::{
 pub use proxy::{run, ProxyConfig};
 pub use rules::{Rule, RuleSet, RuleStore};
 pub use sse::{is_event_stream, SseEvent, SseLimits, SseParser};
-pub use store::{BlobRef, HostTraffic, SearchPage, SessionRow, SseEventPage, SseEventRow, Store, WsFrameRow};
+pub use store::{
+    BlobRef, HostTraffic, SearchPage, SessionRow, SseEventPage, SseEventRow, Store, WsFrameRow,
+};
 pub use upstream::{Upstream, UpstreamKey, UpstreamPool};
 pub use ws::{
     CapturedFrame, FrameLimits, FrameObserver, FrameParser, MAX_EXCHANGE_PAYLOAD,

@@ -194,7 +194,11 @@ async fn start_proxy() -> SocketAddr {
     let addr = probe.local_addr().expect("proxy addr");
     drop(probe);
 
-    let dir = std::env::temp_dir().join(format!("htk-conformance-{}-{addr}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "htk-conformance-{}-{}",
+        std::process::id(),
+        addr.port()
+    ));
     let ca = Arc::new(Ca::load_or_create(&dir.join("ca")).expect("CA"));
     let capture = CaptureBus::open(&dir.join("capture.jsonl")).expect("capture sink");
 
@@ -516,7 +520,11 @@ async fn wait_for_capture(proxy: SocketAddr, url: &str) -> anyhow::Result<Value>
 
 fn capture_path(proxy: SocketAddr) -> PathBuf {
     std::env::temp_dir()
-        .join(format!("htk-conformance-{}-{proxy}", std::process::id()))
+        .join(format!(
+            "htk-conformance-{}-{}",
+            std::process::id(),
+            proxy.port()
+        ))
         .join("capture.jsonl")
 }
 

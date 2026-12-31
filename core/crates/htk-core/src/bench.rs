@@ -196,7 +196,8 @@ async fn start_proxy() -> Result<SocketAddr> {
     let addr = probe.local_addr()?;
     drop(probe);
 
-    let dir = std::env::temp_dir().join(format!("htk-bench-{}-{addr}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("htk-bench-{}-{}", std::process::id(), addr.port()));
     let ca = Arc::new(Ca::load_or_create(&dir.join("ca"))?);
     let capture = CaptureBus::open(&dir.join("capture.jsonl"))?;
 

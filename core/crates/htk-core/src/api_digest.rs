@@ -462,8 +462,7 @@ mod tests {
 
         let headers = vec![(
             "WWW-Authenticate".to_string(),
-            r#"Digest realm="t", nonce="n", algorithm=SHA-256, qop="auth,auth-int""#
-                .to_string(),
+            r#"Digest realm="t", nonce="n", algorithm=SHA-256, qop="auth,auth-int""#.to_string(),
         )];
         let parsed = find_challenge_with_defaults(&headers, defaults)
             .expect("parse")
@@ -520,7 +519,9 @@ mod tests {
             "cnonce1",
         );
         assert!(
-            header.contains("response=\"539eac4aa7fb5925c6652ad8015637bbad6ba39313de87afb6360b31c42c988b\""),
+            header.contains(
+                "response=\"539eac4aa7fb5925c6652ad8015637bbad6ba39313de87afb6360b31c42c988b\""
+            ),
             "{header}"
         );
         assert!(header.contains("qop=auth-int"));

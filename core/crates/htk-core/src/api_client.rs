@@ -1261,12 +1261,14 @@ impl ApiClient {
         match http_version {
             "h1" => {
                 self.send_tcp(
-                    hop,
-                    headers,
-                    &target,
-                    timeout,
-                    TimeoutTarget::H1,
-                    verify_tls,
+                    TcpRequest {
+                        hop,
+                        headers,
+                        target: &target,
+                        timeout,
+                        mode: TimeoutTarget::H1,
+                        verify_tls,
+                    },
                     timings,
                 )
                 .await
@@ -1274,12 +1276,14 @@ impl ApiClient {
             "h2" => {
                 // HTTPS negotiates h2 via ALPN; plaintext uses prior-knowledge h2c.
                 self.send_tcp(
-                    hop,
-                    headers,
-                    &target,
-                    timeout,
-                    TimeoutTarget::H2,
-                    verify_tls,
+                    TcpRequest {
+                        hop,
+                        headers,
+                        target: &target,
+                        timeout,
+                        mode: TimeoutTarget::H2,
+                        verify_tls,
+                    },
                     timings,
                 )
                 .await
@@ -1289,12 +1293,14 @@ impl ApiClient {
                     bail!("http_version \"h2c\" requires an http:// URL");
                 }
                 self.send_tcp(
-                    hop,
-                    headers,
-                    &target,
-                    timeout,
-                    TimeoutTarget::H2,
-                    verify_tls,
+                    TcpRequest {
+                        hop,
+                        headers,
+                        target: &target,
+                        timeout,
+                        mode: TimeoutTarget::H2,
+                        verify_tls,
+                    },
                     timings,
                 )
                 .await
@@ -1327,12 +1333,14 @@ impl ApiClient {
                     timings.socket_ms += elapsed_ms(h3_probe_started);
                 }
                 self.send_tcp(
-                    hop,
-                    headers,
-                    &target,
-                    timeout,
-                    TimeoutTarget::Auto,
-                    verify_tls,
+                    TcpRequest {
+                        hop,
+                        headers,
+                        target: &target,
+                        timeout,
+                        mode: TimeoutTarget::Auto,
+                        verify_tls,
+                    },
                     timings,
                 )
                 .await
@@ -1343,14 +1351,17 @@ impl ApiClient {
     /// HTTP/1.1 or HTTP/2 over TCP. `mode` selects the negotiation rules.
     async fn send_tcp(
         &self,
-        hop: &Hop,
-        headers: &[(String, String)],
-        target: &Target,
-        timeout: Duration,
-        mode: TimeoutTarget,
-        verify_tls: bool,
+        request: TcpRequest<'_>,
         timings: &mut ApiTimings,
     ) -> Result<SentResponse> {
+        let TcpRequest {
+            hop,
+            headers,
+            target,
+            timeout,
+            mode,
+            verify_tls,
+        } = request;
         let key = UpstreamKey {
             tls: target.tls,
             host: target.host.clone(),
@@ -1478,12 +1489,14 @@ impl ApiClient {
         // Probe without credentials, without a body.
         let first = ntlm_exchange(
             &mut upstream,
-            hop,
-            &base_headers,
-            None,
-            &[],
-            timeout,
-            self.max_response_bytes,
+            NtlmRequest {
+                hop,
+                headers: &base_headers,
+                authorization: None,
+                body: &[],
+                timeout,
+                cap: self.max_response_bytes,
+            },
             timings,
         )
         .await?;
@@ -1502,12 +1515,14 @@ impl ApiClient {
                 base64::engine::general_purpose::STANDARD.encode(api_ntlm::negotiate_message());
             let second = ntlm_exchange(
                 &mut upstream,
-                hop,
-                &base_headers,
-                Some(&type1),
-                &[],
-                timeout,
-                self.max_response_bytes,
+                NtlmRequest {
+                    hop,
+                    headers: &base_headers,
+                    authorization: Some(&type1),
+                    body: &[],
+                    timeout,
+                    cap: self.max_response_bytes,
+                },
                 timings,
             )
             .await?;
@@ -1525,12 +1540,14 @@ impl ApiClient {
         let type3 = base64::engine::general_purpose::STANDARD.encode(type3);
         ntlm_exchange(
             &mut upstream,
-            hop,
-            &base_headers,
-            Some(&type3),
-            &hop.body,
-            timeout,
-            self.max_response_bytes,
+            NtlmRequest {
+                hop,
+                headers: &base_headers,
+                authorization: Some(&type3),
+                body: &hop.body,
+                timeout,
+                cap: self.max_response_bytes,
+            },
             timings,
         )
         .await
@@ -1815,6 +1832,24 @@ impl ApiClient {
         config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
         Ok(config)
     }
+}
+
+struct TcpRequest<'a> {
+    hop: &'a Hop,
+    headers: &'a [(String, String)],
+    target: &'a Target,
+    timeout: Duration,
+    mode: TimeoutTarget,
+    verify_tls: bool,
+}
+
+struct NtlmRequest<'a> {
+    hop: &'a Hop,
+    headers: &'a [(String, String)],
+    authorization: Option<&'a str>,
+    body: &'a [u8],
+    timeout: Duration,
+    cap: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2631,7 +2666,6 @@ impl RequestSpec {
         }
         let grpc_protocol =
             GrpcProtocol::parse(settings.grpc_protocol.as_deref().unwrap_or("grpc"))?;
-        let mut headers = headers;
         let mut body_bytes = body_bytes;
         if grpc_protocol.is_grpc_web() {
             set_header(
@@ -2693,14 +2727,17 @@ fn set_cookie_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
 /// Send one HTTP/1.1 request for the NTLM handshake on an existing upstream.
 async fn ntlm_exchange(
     upstream: &mut Upstream,
-    hop: &Hop,
-    headers: &[(String, String)],
-    authorization: Option<&str>,
-    body: &[u8],
-    timeout: Duration,
-    cap: usize,
+    request: NtlmRequest<'_>,
     timings: &mut ApiTimings,
 ) -> Result<SentResponse> {
+    let NtlmRequest {
+        hop,
+        headers,
+        authorization,
+        body,
+        timeout,
+        cap,
+    } = request;
     let target = split_target(&hop.url)?;
     let default_port = if target.tls { 443 } else { 80 };
     let host = if target.host.contains(':') && !target.host.starts_with('[') {
@@ -3701,7 +3738,7 @@ impl Base64StreamDecoder {
         if self.pending.len() == 1 || self.pending.len() > 3 {
             bail!("truncated base64 data in grpc-web-text response");
         }
-        while self.pending.len() % 4 != 0 {
+        while !self.pending.len().is_multiple_of(4) {
             self.pending.push(b'=');
         }
         let group = std::mem::take(&mut self.pending);

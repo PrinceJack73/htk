@@ -820,12 +820,14 @@ where
                 return proxy_h2_response(
                     client,
                     pending,
-                    client_keep_alive,
-                    &meta,
-                    &matched,
-                    &actions,
-                    config,
-                    return_exchange_id,
+                    ResponseContext {
+                        meta: &meta,
+                        matched: &matched,
+                        actions: &actions,
+                        config,
+                        client_keep_alive,
+                        return_exchange_id,
+                    },
                 )
                 .await;
             }
@@ -837,12 +839,14 @@ where
                 return proxy_h3_response(
                     client,
                     *pending,
-                    client_keep_alive,
-                    &meta,
-                    &matched,
-                    &actions,
-                    config,
-                    return_exchange_id,
+                    ResponseContext {
+                        meta: &meta,
+                        matched: &matched,
+                        actions: &actions,
+                        config,
+                        client_keep_alive,
+                        return_exchange_id,
+                    },
                 )
                 .await;
             }
@@ -1091,12 +1095,14 @@ where
                     return proxy_h3_response(
                         client,
                         pending,
-                        client_keep_alive,
-                        &meta,
-                        &matched,
-                        &actions,
-                        config,
-                        return_exchange_id,
+                        ResponseContext {
+                            meta: &meta,
+                            matched: &matched,
+                            actions: &actions,
+                            config,
+                            client_keep_alive,
+                            return_exchange_id,
+                        },
                     )
                     .await;
                 }
@@ -1138,12 +1144,14 @@ where
                         return proxy_h2_response(
                             client,
                             pending,
-                            client_keep_alive,
-                            &meta,
-                            &matched,
-                            &actions,
-                            config,
-                            return_exchange_id,
+                            ResponseContext {
+                                meta: &meta,
+                                matched: &matched,
+                                actions: &actions,
+                                config,
+                                client_keep_alive,
+                                return_exchange_id,
+                            },
                         )
                         .await;
                     }
@@ -1216,12 +1224,14 @@ where
                             return proxy_h2_response(
                                 client,
                                 pending,
-                                client_keep_alive,
-                                &meta,
-                                &matched,
-                                &actions,
-                                config,
-                                return_exchange_id,
+                                ResponseContext {
+                                    meta: &meta,
+                                    matched: &matched,
+                                    actions: &actions,
+                                    config,
+                                    client_keep_alive,
+                                    return_exchange_id,
+                                },
                             )
                             .await;
                         }
@@ -1922,21 +1932,34 @@ where
     Ok(client_keep_alive)
 }
 
+#[derive(Clone, Copy)]
+struct ResponseContext<'a> {
+    meta: &'a ExchangeMeta,
+    matched: &'a [crate::rules::Rule],
+    actions: &'a crate::rules::RuleActions,
+    config: &'a ProxyConfig,
+    client_keep_alive: bool,
+    return_exchange_id: bool,
+}
+
 /// Write an h2 response back to the HTTP/1.1 client. DATA frames are relayed
 /// as-is when a Content-Length is known, otherwise with chunked framing.
 async fn proxy_h2_response<S>(
     client: &mut S,
     pending: h2_upstream::PendingResponse,
-    client_keep_alive: bool,
-    meta: &ExchangeMeta,
-    matched: &[crate::rules::Rule],
-    actions: &crate::rules::RuleActions,
-    config: &ProxyConfig,
-    return_exchange_id: bool,
+    ctx: ResponseContext<'_>,
 ) -> Result<bool>
 where
     S: AsyncWrite + Unpin,
 {
+    let ResponseContext {
+        meta,
+        matched,
+        actions,
+        config,
+        client_keep_alive,
+        return_exchange_id,
+    } = ctx;
     let h2_upstream::PendingResponse {
         mut status,
         headers: mut response_headers,
@@ -2211,16 +2234,19 @@ where
 async fn proxy_h3_response<S>(
     client: &mut S,
     pending: h3_upstream::PendingResponse,
-    client_keep_alive: bool,
-    meta: &ExchangeMeta,
-    matched: &[crate::rules::Rule],
-    actions: &crate::rules::RuleActions,
-    config: &ProxyConfig,
-    return_exchange_id: bool,
+    ctx: ResponseContext<'_>,
 ) -> Result<bool>
 where
     S: AsyncWrite + Unpin,
 {
+    let ResponseContext {
+        meta,
+        matched,
+        actions,
+        config,
+        client_keep_alive,
+        return_exchange_id,
+    } = ctx;
     let h3_upstream::PendingResponse {
         mut status,
         headers: mut response_headers,
@@ -2991,7 +3017,6 @@ where
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 async fn relay_normal_h1<S, U>(
     client: &mut S,
@@ -5170,8 +5195,8 @@ mod tests {
         assert_eq!(exchange.status, 101);
         assert_eq!(exchange.protocol, "mqtt");
         assert!(!exchange.tls);
-        let sent = (connect.len() + publish.len()) as usize;
-        let received = (connack.len() + server_publish.len()) as usize;
+        let sent = connect.len() + publish.len();
+        let received = connack.len() + server_publish.len();
         assert_eq!(exchange.request_body_bytes, sent);
         assert_eq!(exchange.response_body_bytes, received);
         assert!(exchange
@@ -5395,7 +5420,7 @@ mod tests {
     async fn raw_mqtt_tunnel_applies_frame_and_exchange_payload_limits() {
         let client_payload = vec![0xab; 300];
         let client_packet = mqtt_test_packet(0x30, &client_payload);
-        let server_packet = mqtt_test_packet(0x20, &vec![0xcd; 90]);
+        let server_packet = mqtt_test_packet(0x20, &[0xcd; 90]);
         let client_expected = client_packet.clone();
         let server_reply = server_packet.clone();
         let origin = tokio::net::TcpListener::bind("127.0.0.1:0")

@@ -242,7 +242,7 @@ fn matching_request(
         .collect();
     if let (true, Some(name)) = (matches.len() > 1, name) {
         let named = |request: &&Value| text(request, "name").eq_ignore_ascii_case(name);
-        if matches.iter().any(|request| named(request)) {
+        if matches.iter().any(&named) {
             matches.retain(named);
         }
     }
