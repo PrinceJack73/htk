@@ -1,6 +1,6 @@
 # Phase 1 — core to daemon
 
-Small-team sequence from `PLAN.md`. Status is updated as slices land.
+Small-team sequence for Phase 1. Status is updated as slices land.
 
 ## Done
 

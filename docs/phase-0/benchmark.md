@@ -55,7 +55,7 @@ The original gate ("≤ 5% p50 vs direct") is undefined without a network profil
 - **meets** the gate at 20 ms and 50 ms RTT (+3.8%, +0.3%);
 - absolute overhead stays under 1 ms in every profile.
 
-**Updated gate (in `PLAN.md`):** ≤ 5% p50 at ≥ 20 ms RTT, and ≤ 1 ms absolute p50 overhead at loopback.
+**Updated gate:** ≤ 5% p50 at ≥ 20 ms RTT, and ≤ 1 ms absolute p50 overhead at loopback.
 
 ## Findings for Phase 1
 

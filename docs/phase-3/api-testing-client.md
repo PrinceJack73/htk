@@ -11,7 +11,7 @@ environments, tests and collection runs, alongside HTK's capture/proxy tooling.
 | **Baseline** | `c90b8aa` (RPC contract), app `0.3.1+4` |
 | **Owner** | TBD |
 | **Last updated** | 2026-11-29 |
-| **Related** | [`PLAN.md`](../../PLAN.md), [`docs/phase-1`](../phase-1/README.md), [`docs/phase-2`](../phase-2/README.md), [`docs/design/ui-direction.md`](../design/ui-direction.md) |
+| **Related** | [`docs/phase-1`](../phase-1/README.md), [`docs/phase-2`](../phase-2/README.md), [`docs/design/ui-direction.md`](../design/ui-direction.md) |
 
 ## 1. Goal
 

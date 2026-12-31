@@ -821,7 +821,7 @@ deliberately corrupted expectation. See [`conformance.md`](conformance.md).
 | 20 ms RTT, 1 KB | 22.49 ms | 23.35 ms | +3.8% |
 | 50 ms RTT, 1 KB | 52.72 ms | 52.85 ms | +0.3% |
 
-Loopback throughput: ~22k req/s proxied (JSONL capture enabled). Gate updated in `PLAN.md` to a profile-aware
+Loopback throughput: ~22k req/s proxied (JSONL capture enabled). The gate was updated to a profile-aware
 form, because a sub-millisecond denominator makes percentages meaningless.
 
 ## Baselines to carry into Phase 1
