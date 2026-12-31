@@ -8246,7 +8246,7 @@ mod tests {
                 authorized(
                     RemoteAccessRequest {
                         enabled: true,
-                        listen: format!("127.0.0.1:{port}"),
+                        listen: "127.0.0.1:0".to_string(),
                     },
                     &token,
                 )
@@ -8256,8 +8256,28 @@ mod tests {
             .expect("restart remote")
             .into_inner();
         assert!(restarted.enabled, "{:?}", restarted.error);
+        let restarted_port = restarted
+            .listen
+            .rsplit(':')
+            .next()
+            .and_then(|port| port.parse::<u16>().ok())
+            .expect("restarted ephemeral port");
+        let restarted_channel = Channel::from_shared(format!("https://127.0.0.1:{restarted_port}"))
+            .expect("uri")
+            .tls_config(
+                ClientTlsConfig::new()
+                    .ca_certificate(Certificate::from_pem(
+                        daemon.pairing.remote.identity().ca_pem().as_bytes(),
+                    ))
+                    .domain_name("localhost"),
+            )
+            .expect("tls")
+            .connect()
+            .await
+            .expect("reconnect remote listener");
+        let mut restarted_capture = CaptureServiceClient::new(restarted_channel);
 
-        let listed = capture
+        let listed = restarted_capture
             .list_sessions(
                 authorized(ListSessionsRequest { limit: 10 }, &claimed.access_token)
                     .expect("authorized"),
